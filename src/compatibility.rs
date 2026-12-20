@@ -482,6 +482,12 @@ pub struct Compatibility {
 /// removes a volume, and `retiring` in a volume's provisioning record. An
 /// older leader leaves `managed_volumes` out, which would read as no app
 /// declaring any volume, so its answer must never reach a newer node.
+/// A sidecar's own stop settings (#1315): `stop_signal`, `stop_grace`,
+/// `pre_stop` and `pre_stop_timeout` on `SidecarSpec`, in every applied
+/// config the council stores and every app spec nodes exchange, and the
+/// stop policy they make in a sidecar's runtime spec and adoption record.
+/// An older node refuses a spec with the fields; this bump already keeps
+/// it out of the cluster.
 /// A fault's type as data (#2353): `FaultSummary`, each row of `GET
 /// /v1/fault` and of a routed injection's answer, carries a required
 /// `kind`, the fault's `FaultType`, beside the `fault_type` text. The

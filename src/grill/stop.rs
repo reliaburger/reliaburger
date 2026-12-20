@@ -262,18 +262,42 @@ impl StopPolicy {
     /// The policy an app declares, or `None` when it sets none of the stop
     /// fields and so stops the way every app always has.
     pub fn from_app(spec: &AppSpec) -> Option<Self> {
-        let pre_stop = (!spec.pre_stop.is_empty()).then(|| PreStop {
-            command: spec.pre_stop.clone(),
-            timeout: spec
-                .pre_stop_timeout
-                .map_or(DEFAULT_PRE_STOP_TIMEOUT, StopDuration::duration),
+        Self::from_fields(
+            spec.stop_signal,
+            spec.stop_grace,
+            &spec.pre_stop,
+            spec.pre_stop_timeout,
+        )
+    }
+
+    /// The policy a sidecar declares (#1315), from its own fields: a
+    /// sidecar never takes its app's.
+    pub fn from_sidecar(sidecar: &crate::config::app::SidecarSpec) -> Option<Self> {
+        Self::from_fields(
+            sidecar.stop_signal,
+            sidecar.stop_grace,
+            &sidecar.pre_stop,
+            sidecar.pre_stop_timeout,
+        )
+    }
+
+    /// The policy the four stop fields make, `None` when none is set.
+    fn from_fields(
+        signal: Option<StopSignal>,
+        grace: Option<StopDuration>,
+        pre_stop: &[String],
+        pre_stop_timeout: Option<StopDuration>,
+    ) -> Option<Self> {
+        let pre_stop = (!pre_stop.is_empty()).then(|| PreStop {
+            command: pre_stop.to_vec(),
+            timeout: pre_stop_timeout.map_or(DEFAULT_PRE_STOP_TIMEOUT, StopDuration::duration),
         });
-        if spec.stop_signal.is_none() && spec.stop_grace.is_none() && pre_stop.is_none() {
+        if signal.is_none() && grace.is_none() && pre_stop.is_none() {
             return None;
         }
         Some(Self {
-            signal: spec.stop_signal,
-            grace: spec.stop_grace.map(StopDuration::duration),
+            signal,
+            grace: grace.map(StopDuration::duration),
             pre_stop,
         })
     }
@@ -400,6 +424,31 @@ mod tests {
                     timeout: Duration::from_secs(5),
                 }),
             })
+        );
+    }
+
+    /// #1315: a sidecar stops by its own fields, not its app's.
+    #[test]
+    fn a_sidecars_stop_fields_parse_into_its_own_policy() {
+        let spec = app("stop_signal = \"SIGINT\"\n[[sidecar]]\nname = \"logs\"\n\
+             stop_signal = \"SIGQUIT\"\nstop_grace = \"20s\"\npre_stop = [\"flush\"]\n\
+             [[sidecar]]\nname = \"proxy\"\n")
+        .unwrap();
+        assert_eq!(
+            StopPolicy::from_sidecar(&spec.sidecar[0]),
+            Some(StopPolicy {
+                signal: Some(StopSignal::Quit),
+                grace: Some(Duration::from_secs(20)),
+                pre_stop: Some(PreStop {
+                    command: vec!["flush".into()],
+                    timeout: DEFAULT_PRE_STOP_TIMEOUT,
+                }),
+            })
+        );
+        assert_eq!(
+            StopPolicy::from_sidecar(&spec.sidecar[1]),
+            None,
+            "a sidecar with no stop fields doesn't take its app's"
         );
     }
 

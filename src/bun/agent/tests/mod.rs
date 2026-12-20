@@ -1108,6 +1108,10 @@ async fn a_rolling_replacement_with_no_job_work_to_yield_rolls_back_at_once() {
 /// owned here. The retry then rolled over the leftover, and the rolling
 /// path refused it as full. A retried first deploy is a replacement like
 /// any other, so it waits for job work to yield too.
+///
+/// Since #2951 the retry replaces the failed replica in place, so it reuses
+/// the room that replica held. Here the retry also grows the app to two
+/// replicas, and the second one's room is the job work's to give up.
 #[tokio::test]
 async fn a_retried_first_deploy_on_a_node_full_of_job_work_waits_for_it_to_yield() {
     let (mut agent, _, _, grill) = test_agent_with_grill();
@@ -1128,13 +1132,361 @@ async fn a_retried_first_deploy_on_a_node_full_of_job_work_waits_for_it_to_yield
         .unwrap();
     let ended = tokio::spawn(end_attempt_once_web_claims(budget.clone(), attempt));
 
-    let events = drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await;
+    let events = drain_deploy(&mut agent, budgeted_web("web:v1", 2)).await;
 
     expect_complete(&events);
     assert!(waited_for_job_work(&events), "{events:?}");
     assert!(ended.await.unwrap().is_some(), "no claim was made");
-    assert_eq!(web_instances(&agent).len(), 1);
+    assert_eq!(web_instances(&agent).len(), 2);
     assert!(reported_refusals(&mut agent).await.is_empty());
+}
+
+/// Whether a deploy's events say it replaced never-healthy replicas in
+/// place (#2951).
+fn replaced_in_place(events: &[ApplyEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(event, ApplyEvent::Progress { message } if message.contains("never became healthy"))
+    })
+}
+
+/// #2951: an agent with room for exactly one 500m replica of `web`, whose
+/// first start failed and left that replica owned here, never healthy.
+async fn agent_with_a_failed_first_start_and_room_for_one() -> (TestAgent, MockGrill) {
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    agent
+        .execution_budget()
+        .set_capacity(crate::meat::Resources::new(500, 1 << 30, 0));
+    grill.set_fail_start(true);
+    let first = drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await;
+    assert!(
+        matches!(first.last(), Some(ApplyEvent::Error { .. })),
+        "{first:?}"
+    );
+    grill.set_fail_start(false);
+    (agent, grill)
+}
+
+/// #2951: a retry over a replica that never became healthy has nothing to
+/// keep serving, so it replaces the replica in place (stop, then start)
+/// instead of rolling over it. On a node with room for exactly one
+/// replica it used to be refused for the room the failed replica held,
+/// with "rolled back — old instances preserved" for an app applied once.
+#[tokio::test]
+async fn a_retried_first_deploy_replaces_its_never_healthy_replica_in_place() {
+    let (mut agent, _grill) = agent_with_a_failed_first_start_and_room_for_one().await;
+
+    let events = drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await;
+
+    expect_complete(&events);
+    assert!(replaced_in_place(&events), "{events:?}");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ApplyEvent::RolloutAborted { .. })),
+        "{events:?}"
+    );
+    assert_eq!(web_instances(&agent).len(), 1, "{events:?}");
+    assert_eq!(live_web_ids(&agent).len(), 1, "{events:?}");
+    assert!(reported_refusals(&mut agent).await.is_empty());
+}
+
+/// #2951: a new version applied over replicas that never became healthy
+/// (the fix for a broken first version, say) replaces them in place too.
+#[tokio::test]
+async fn a_new_version_over_never_healthy_replicas_replaces_them_in_place() {
+    let (mut agent, _grill) = agent_with_a_failed_first_start_and_room_for_one().await;
+
+    let events = drain_deploy(&mut agent, budgeted_web("web:v2", 1)).await;
+
+    expect_complete(&events);
+    assert!(replaced_in_place(&events), "{events:?}");
+    assert_eq!(
+        web_instances(&agent)
+            .into_iter()
+            .map(|(_, image)| image)
+            .collect::<Vec<_>>(),
+        vec!["web:v2".to_string()]
+    );
+}
+
+/// #2951: when the replacement in place fails too, nothing was rolled
+/// over, so nothing is rolled back: the deploy fails as a first deploy
+/// does, and the leader isn't told a rollout failed.
+#[tokio::test]
+async fn a_failed_replacement_in_place_fails_like_a_first_deploy_not_a_rollout() {
+    let (mut agent, grill) = agent_with_a_failed_first_start_and_room_for_one().await;
+    grill.set_fail_start(true);
+
+    let events = drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await;
+
+    assert!(replaced_in_place(&events), "{events:?}");
+    assert!(
+        matches!(events.last(), Some(ApplyEvent::Error { message, .. })
+            if !message.contains("rolled back")),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ApplyEvent::RolloutAborted { .. })),
+        "{events:?}"
+    );
+    // The failed replacement was discarded, so the next retry starts the
+    // replica afresh, in the room the failed one left.
+    grill.set_fail_start(false);
+    let retry = drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await;
+    expect_complete(&retry);
+    assert_eq!(live_web_ids(&agent).len(), 1, "{retry:?}");
+    assert!(reported_refusals(&mut agent).await.is_empty());
+}
+
+/// #2951 review: a new version replacing never-healthy replicas in place
+/// that fails too is a rollout failure, not a retried first deploy. It's
+/// reported, with nothing rolled back, so the leader marks the version and
+/// a #1776 rollout doesn't wait on the node for ever.
+#[tokio::test]
+async fn a_failed_new_version_in_place_reports_the_rollout_failure() {
+    let (mut agent, grill) = agent_with_a_failed_first_start_and_room_for_one().await;
+    grill.set_fail_start(true);
+
+    let events = drain_deploy(&mut agent, budgeted_web("web:v2", 1)).await;
+
+    assert!(replaced_in_place(&events), "{events:?}");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            ApplyEvent::RolloutAborted {
+                rolled_back: false,
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+    assert!(
+        matches!(events.last(), Some(ApplyEvent::Error { message, .. })
+            if !message.contains("rolled back")),
+        "{events:?}"
+    );
+}
+
+/// #2951 review: a blue-green app has no blue worth keeping when its
+/// replicas never became healthy, so it's replaced in place too.
+#[tokio::test]
+async fn a_blue_green_app_replaces_never_healthy_replicas_in_place() {
+    let blue_green = |image: &str| {
+        Config::parse(&format!(
+            "[app.web]\nimage = '{image}'\nreplicas = 1\ncpu = '500m'\nmemory = '64Mi'\n\
+             [app.web.deploy]\nstrategy = 'blue-green'\n"
+        ))
+        .unwrap()
+    };
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    agent
+        .execution_budget()
+        .set_capacity(crate::meat::Resources::new(500, 1 << 30, 0));
+    grill.set_fail_start(true);
+    let first = drain_deploy(&mut agent, blue_green("web:v1")).await;
+    assert!(
+        matches!(first.last(), Some(ApplyEvent::Error { .. })),
+        "{first:?}"
+    );
+    grill.set_fail_start(false);
+
+    let events = drain_deploy(&mut agent, blue_green("web:v2")).await;
+
+    expect_complete(&events);
+    assert!(replaced_in_place(&events), "{events:?}");
+    assert_eq!(live_web_ids(&agent).len(), 1, "{events:?}");
+}
+
+/// #2951 review: a share with one replica that became ready and one that
+/// never did has a replica serving, so the deploy rolls over both.
+#[tokio::test]
+async fn a_share_with_a_ready_replica_is_rolled_over() {
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    expect_complete(&drain_deploy(&mut agent, budgeted_web("web:v1", 2)).await);
+    let never = InstanceId(live_web_ids(&agent)[1].clone());
+    let instance = agent.supervisor.get_instance_mut(&never).unwrap();
+    instance.state = ContainerState::Failed;
+    instance.became_ready = false;
+
+    let events = drain_deploy(&mut agent, budgeted_web("web:v2", 2)).await;
+
+    expect_complete(&events);
+    assert!(!replaced_in_place(&events), "{events:?}");
+}
+
+/// #2951 review: a replica that was healthy and now crash-loops goes
+/// through the real restart path, which keeps what it earned, so a deploy
+/// still rolls over it.
+#[tokio::test]
+async fn a_healthy_replica_that_crash_loops_is_still_rolled_over() {
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    expect_complete(&drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await);
+    let id = InstanceId(live_web_ids(&agent)[0].clone());
+    for _ in 0..2 {
+        agent.observe_app_exit(&id).await;
+    }
+    let instance = agent.supervisor.get_instance(&id).unwrap();
+    assert_ne!(instance.state, ContainerState::Running);
+    assert!(
+        instance.restart_count > 0 || instance.retry_pending,
+        "{:?} restarts {}",
+        instance.state,
+        instance.restart_count
+    );
+    assert!(instance.became_ready);
+
+    let events = drain_deploy(&mut agent, budgeted_web("web:v2", 1)).await;
+
+    expect_complete(&events);
+    assert!(!replaced_in_place(&events), "{events:?}");
+}
+
+/// #2951 review: after a Bun restart, an adopted replica with a health
+/// check has to pass a probe again before it counts as having been ready.
+/// Until then it's in its startup, which a deploy rolls over: a replica
+/// that served before the restart is never stopped first.
+#[tokio::test]
+async fn an_adopted_replica_earns_ready_again_with_a_probe() {
+    let root = tempfile::tempdir().unwrap();
+    let records = root.path().join("records");
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    agent.set_records_dir(records.clone());
+    grill.set_pid(std::process::id());
+    let config = Config::parse(&listening(
+        "[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 1\n",
+    ))
+    .unwrap();
+    expect_complete(&drain_deploy(&mut agent, config).await);
+    let id = InstanceId(live_web_ids(&agent)[0].clone());
+    assert!(agent.supervisor.get_instance(&id).unwrap().became_ready);
+    drop(agent);
+
+    let (mut restarted, _, _, grill) = test_agent_with_grill();
+    grill.set_pid(std::process::id());
+    restarted.set_records_dir(records);
+    grill.set_adopt_result(&id, true);
+    assert_eq!(restarted.adopt_recorded_instances().await.unwrap(), 1);
+    assert!(!restarted.supervisor.get_instance(&id).unwrap().became_ready);
+
+    // Adoption leaves it `Running`; its next passing probe earns it.
+    restarted
+        .supervisor
+        .process_health_result(
+            &id,
+            crate::bun::health::HealthStatus::Healthy,
+            Instant::now(),
+        )
+        .unwrap();
+    assert!(restarted.supervisor.get_instance(&id).unwrap().became_ready);
+}
+
+/// #2951 review: right after a Bun restart, an adopted replica is
+/// `Running` but hasn't passed a probe yet, so it hasn't earned
+/// `became_ready`. A deploy over it still rolls over it: a running replica
+/// is never replaced in place, whatever the flag says.
+#[tokio::test]
+async fn a_deploy_over_an_adopted_replica_not_yet_probed_rolls_over_it() {
+    let root = tempfile::tempdir().unwrap();
+    let records = root.path().join("records");
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    agent.set_records_dir(records.clone());
+    grill.set_pid(std::process::id());
+    let web = |image: &str| {
+        Config::parse(&listening(&format!(
+            "[app.web]\nimage = \"{image}\"\nport = 8080\nreplicas = 1\n"
+        )))
+        .unwrap()
+    };
+    expect_complete(&drain_deploy(&mut agent, web("web:v1")).await);
+    let id = InstanceId(live_web_ids(&agent)[0].clone());
+    drop(agent);
+
+    let (mut restarted, _, _, grill) = test_agent_with_grill();
+    grill.set_pid(std::process::id());
+    restarted.set_records_dir(records);
+    grill.set_adopt_result(&id, true);
+    assert_eq!(restarted.adopt_recorded_instances().await.unwrap(), 1);
+    let adopted = restarted.supervisor.get_instance(&id).unwrap();
+    assert!(!adopted.became_ready);
+    assert_eq!(adopted.state, ContainerState::Running);
+
+    let events = drain_deploy(&mut restarted, web("web:v2")).await;
+
+    expect_complete(&events);
+    assert!(!replaced_in_place(&events), "{events:?}");
+}
+
+/// #2951: a replica on its first attempt, still waiting for its first
+/// healthy probe, may yet become ready, so a deploy rolls over it. Once it
+/// has restarted without ever becoming ready, the deploy replaces it in
+/// place, even mid-way through its next startup.
+#[tokio::test]
+async fn a_replica_still_on_its_first_startup_is_rolled_over_but_a_restarted_one_is_not() {
+    for (restarts, in_place) in [(0, false), (1, true)] {
+        let (mut agent, _, _, grill) = test_agent_with_grill();
+        grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+        let config = Config::parse(&listening(
+            "[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 1\n",
+        ))
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel(256);
+        agent.deploy(config, &tx).await;
+        drop(tx);
+        while rx.recv().await.is_some() {}
+        let (id, state) = agent
+            .supervisor
+            .list_instances()
+            .iter()
+            .find(|instance| instance.app_name == "web")
+            .map(|instance| (instance.id.clone(), instance.state))
+            .unwrap();
+        assert_eq!(state, ContainerState::HealthWait);
+        agent
+            .supervisor
+            .get_instance_mut(&id)
+            .unwrap()
+            .restart_count = restarts;
+
+        let events = drain_deploy(
+            &mut agent,
+            Config::parse(&listening(
+                "[app.web]\nimage = \"web:v2\"\nport = 8080\nreplicas = 1\n",
+            ))
+            .unwrap(),
+        )
+        .await;
+
+        expect_complete(&events);
+        assert_eq!(replaced_in_place(&events), in_place, "{events:?}");
+    }
+}
+
+/// #2951: a replica that was healthy once is rolled over as before, even
+/// when it has failed since: replacing in place is only for replicas that
+/// never had anything to keep serving.
+#[tokio::test]
+async fn a_replica_that_was_healthy_once_is_still_rolled_over() {
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    expect_complete(&drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await);
+    let id = InstanceId(live_web_ids(&agent)[0].clone());
+    agent.supervisor.get_instance_mut(&id).unwrap().state = ContainerState::Failed;
+
+    let events = drain_deploy(&mut agent, budgeted_web("web:v2", 1)).await;
+
+    expect_complete(&events);
+    assert!(!replaced_in_place(&events), "{events:?}");
+    assert!(
+        events.iter().any(|event| matches!(event,
+            ApplyEvent::Progress { message } if message.contains("rolling redeploy"))),
+        "{events:?}"
+    );
 }
 
 /// An agent whose 1000m budget another app's lease holds whole, so a fresh
@@ -6038,6 +6390,7 @@ async fn a_restore_is_refused_while_an_instance_awaits_its_restart() {
             identity_mount: None,
             launch_failure: None,
             restart_cause: None,
+            became_ready: false,
         },
     );
     agent

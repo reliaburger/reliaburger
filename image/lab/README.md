@@ -227,7 +227,7 @@ The steps run in this order, whatever order you name them in, and each leaves `r
 | `stopsoak` | Stops the last soak's sampler, boot-log listener and channel server | script |
 | `netboot` | Writes `start-netboot.sh` (never wipes) | you start it, with sudo |
 | `install` | Wipes and reinstalls every machine, confirmed by `relish machines` | you start the install netboot |
-| `claim` | `relish machines claim`, then checks every node is alive | script |
+| `claim` | `relish machines claim` with the lab's operator key, then checks every node is alive | script |
 | `console` | The dashboard on each monitor (#2150); optional | you |
 | `chaos` | The chaos suite after a cold boot (#2242, #286) | script |
 | `fallback` | A broken update falls back (#2143), twice (#2602), and out of tries stays up (#2581) | script |
@@ -244,6 +244,20 @@ The steps run in this order, whatever order you name them in, and each leaves `r
 | `record` | Writes `docs/qualification/DATE-vX.Y.Z-hardware.md` (runs every time) | script |
 
 A step that couldn't run stops the lane and leaves no marker. A check that ran and failed is a `fail` line in `results/verdicts.tsv`, which the record turns into its table, and the lane carries on, so one bad check doesn't cost the afternoon. `LAB_UNATTENDED=1` turns every question into a failure instead of a wait, and records the console check as not checked. If the lane stops half way, through Ctrl-C or a failed command, it switches back on any plug it turned off and lifts a network cut before it exits.
+
+### Bun upgrades on the lab
+
+A cluster bun upgrade needs two signatures: the release key's, and the operator's, checked against each node's `[upgrades] external_signing_key` ([Upgrading bun](../../docs/manual/12_operations.md#upgrading-bun)). A claim without that key leaves nodes that refuse every `relish upgrade start` with a 409 ([#3101](https://github.com/reliaburger/reliaburger/issues/3101)). So the `claim` step makes an operator key on the Mac the first time, with `relish dev keygen`, keeps it in the lab folder as `operator-key/release.key` and `release.pub`, and passes the public half to the claim with `--external-signing-key`. A second claim in the same folder reuses it. relish records it in `cluster/fleet.json`, so a unit added later with `relish machines claim` trusts it too.
+
+To upgrade the lab's bun to a release's, countersign that release's binary with the key and pass the envelope `countersign-bun.sh` writes:
+
+```sh
+gh release download <tag> -p bun-linux-x86_64 -p bun-linux-x86_64.sig
+./countersign-bun.sh ~/wyse-lab/lab-v0.4.1 bun-linux-x86_64
+~/wyse-lab/lab-v0.4.1/relish upgrade start --binary bun-linux-x86_64 --sig bun-linux-x86_64.lab.sig
+```
+
+It writes `bun-linux-x86_64.lab.sig` and leaves the release's `.sig` as it came. The binary still needs a release signature the running bun trusts: a bun built from source, as a lab image's is, has none, so it can't be the target. The operator key is not the lab OS key ([#2967](https://github.com/reliaburger/reliaburger/issues/2967)): it is made on the Mac and never leaves it, so no image, CI run or release trusts it, and losing it costs a new claim. `image/tests/test_run_lab.py` and `image/tests/test_lab_countersign.py` cover both scripts.
 
 ### What the lane never does
 

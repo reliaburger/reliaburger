@@ -1,0 +1,6 @@
+NODE                 ADDRESS                STATE            COUNCIL  LEADER  VERSION      CPU   MEM  DISK  ALLOCATED
+rb-b61af60035e1-3    192.168.104.3:9443     alive,cordoned   yes      -       v0.4.0       11%   38%   41%  cpu 20% mem 7%
+rb-b61af60035e1-1    192.168.104.1:9443     alive            yes      yes     v0.4.0       13%   40%   42%  cpu 13% mem 4%
+rb-b61af60035e1-2    192.168.104.4:9443     alive            yes      -       v0.4.0        7%   36%   42%  cpu 10% mem 3%
+
+rb-b61af60035e1-3 is cordoned by a drain (set by token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923 at 2026-12-19T21:28:45Z): it takes no new work (relish drain status)
