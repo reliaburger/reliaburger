@@ -268,6 +268,8 @@ pub struct DrainStatus {
     pub phase: DrainPhase,
     /// Who started it.
     pub set_by: String,
+    /// Whose drain it is: an operator's, or an OS rollout's (#661).
+    pub owner: DrainOwner,
     /// When it started.
     pub started_at_unix_secs: u64,
     /// When it times out.
@@ -387,6 +389,7 @@ pub fn status(
         node: node.to_string(),
         phase: DrainPhase::Draining,
         set_by: record.set_by.clone(),
+        owner: record.owner.clone(),
         started_at_unix_secs: record.started_at_unix_secs,
         deadline_unix_secs: record.deadline_unix_secs(),
         force: record.force,
@@ -588,6 +591,34 @@ mod tests {
         ];
         // Four replicas, two here, max_unavailable = 1: one may stop now.
         assert_eq!(releasable(&leaving, 2, 3, 0), BTreeSet::from([1]));
+    }
+
+    /// #3120's `wtf` tells an OS rollout's drain from an operator's, so
+    /// every status read carries whose drain it is, and the JSON says so.
+    #[test]
+    fn the_status_says_whose_drain_it_is() {
+        let mut desired = crate::council::types::DesiredState::default();
+        draining(&mut desired, "n1", false);
+        let read = status(&desired, "n1", 0, Some(Vec::new())).unwrap();
+        assert_eq!(read.owner, DrainOwner::Operator);
+        assert_eq!(
+            serde_json::to_value(&read).unwrap()["owner"]["kind"],
+            "operator"
+        );
+
+        desired.drains.get_mut("n1").unwrap().owner = DrainOwner::OsRollout {
+            rollout_id: "os-1".into(),
+        };
+        let read = status(&desired, "n1", 0, Some(Vec::new())).unwrap();
+        assert_eq!(
+            read.owner,
+            DrainOwner::OsRollout {
+                rollout_id: "os-1".into()
+            }
+        );
+        let json = serde_json::to_value(&read).unwrap();
+        assert_eq!(json["owner"]["kind"], "os_rollout");
+        assert_eq!(json["owner"]["rollout_id"], "os-1");
     }
 
     #[test]

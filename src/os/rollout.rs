@@ -836,6 +836,9 @@ mod tests {
             node: node.into(),
             phase: DrainPhase::Drained,
             set_by: crate::cluster::cordon::os_rollout_setter("r1"),
+            owner: crate::cluster::drain::DrainOwner::OsRollout {
+                rollout_id: "r1".into(),
+            },
             started_at_unix_secs: 0,
             deadline_unix_secs: DRAIN_TIMEOUT.as_secs(),
             force: false,

@@ -85,7 +85,7 @@ Changing it:
 | `council recover`, `council re-enrol` | what was restored or removed, and the epochs |
 | `decommission-node` | the retirement record |
 | `cordon`, `uncordon` | the `node`, whether it's still `cordoned`, and `cordoned_by`, as `nodes` prints it |
-| `drain`, `drain status` | the drain: `node`, `phase` (`draining`, `drained`, `timed_out`), `set_by`, `started_at_unix_secs`, `deadline_unix_secs`, `force`, and the replicas it's `moving`, the `blocked` ones with their `blocker` (`managed_volume`, `host_path`), the ones it `stopped`, the daemon copies that `stays`, the `jobs` still holding work there, the replicas the node is still `stopping` after they moved, and `awaiting_report` when there's no fresh report from the node yet; `drain` prints it when it stops following |
+| `drain`, `drain status` | the drain: `node`, `phase` (`draining`, `drained`, `timed_out`), `set_by`, `owner` (`{"kind": "operator"}`, or `{"kind": "os_rollout", "rollout_id": ...}` for a node an OS rollout is draining), `started_at_unix_secs`, `deadline_unix_secs`, `force`, and the replicas it's `moving`, the `blocked` ones with their `blocker` (`managed_volume`, `host_path`), the ones it `stopped`, the daemon copies that `stays`, the `jobs` still holding work there, the replicas the node is still `stopping` after they moved, and `awaiting_report` when there's no fresh report from the node yet; `drain` prints it when it stops following |
 
 On your machine:
 

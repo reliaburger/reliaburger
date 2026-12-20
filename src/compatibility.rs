@@ -501,7 +501,9 @@ pub struct Compatibility {
 /// The OS rollout drains through drain records (#661): `OsNodePhase`
 /// gains `DrainStalled` and `OsNodeRecord` a required `skip_drain`, in
 /// `DesiredState::os_rollout` and `GET /v1/os/rollout`; `DrainRecord` a
-/// required `owner` (`DrainOwner`). An older node can't read them.
+/// required `owner` (`DrainOwner`), which `DrainStatus` carries too, in
+/// `GET /v1/nodes/{node}/drain` (relayed from the leader) and `relish
+/// drain status -o json`. An older node can't read them.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
