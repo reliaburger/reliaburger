@@ -1919,10 +1919,11 @@ struct OutputSink {
 
 /// The node's count of the chunks it still runs, by run.
 ///
-/// A `std::sync::Mutex`, not Tokio's: a chunk leaves the count in
-/// [`LiveChunk`]'s `Drop`, which is synchronous and can't await a lock.
-/// Every critical section is one map update or one copy of a small map,
-/// and none is held across an `.await`.
+/// A `std::sync::Mutex`, not Tokio's, because it's needed in `Drop`: a
+/// chunk leaves the count in [`LiveChunk`]'s `Drop`, which is synchronous
+/// and can't await a lock. Every critical section is short (one map
+/// update, or one copy of a small map), synchronous, and never held
+/// across an `.await`.
 #[derive(Clone, Default)]
 struct LiveChunks(Arc<std::sync::Mutex<BTreeMap<u64, u64>>>);
 

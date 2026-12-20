@@ -15051,6 +15051,21 @@ async fn setup_with_council_and_members(
     CancellationToken,
     Arc<RwLock<Vec<NodeMembershipInfo>>>,
 ) {
+    setup_with_council_members_and_reports(tokens, council, names, None).await
+}
+
+/// [`setup_with_council_and_members`], with a reporting tree when
+/// `aggregated` is given, as a leader has.
+async fn setup_with_council_members_and_reports(
+    tokens: Vec<crate::sesame::types::ApiToken>,
+    council: Arc<crate::council::CouncilNode>,
+    names: &[&str],
+    aggregated: Option<tokio::sync::watch::Receiver<crate::reporting::aggregator::AggregatedState>>,
+) -> (
+    Router,
+    CancellationToken,
+    Arc<RwLock<Vec<NodeMembershipInfo>>>,
+) {
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
     let shutdown = CancellationToken::new();
     let mut agent = BunAgent::new(
@@ -15092,7 +15107,7 @@ async fn setup_with_council_and_members(
         9117,
         None,
         None,
-        None,
+        aggregated,
         "default".to_string(),
         None,
         crate::bun::build_runner::BuildSettings::with_timeout(900),
@@ -15190,6 +15205,96 @@ async fn a_maintenance_verb_given_a_name_no_node_has_names_the_live_nodes() {
         before.map(|log| log.index + 1),
         "uncordon is one council entry"
     );
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+}
+
+/// The review of #3134, through the real route. The API's live members
+/// are gossip's `Alive` ones only, and the drain took "not among them" for
+/// "gone". A draining node that misses one probe turns `Suspect`, and its
+/// drain then read `drained` while it still ran everything: `relish drain`
+/// would exit 0 and an operator might power it off. A suspect node's drain
+/// waits for its report; only a node gossip confirms dead has gone.
+#[tokio::test]
+async fn a_suspect_nodes_drain_waits_for_its_report_and_a_dead_nodes_is_drained() {
+    use crate::mustard::state::NodeState;
+    let (admin, plaintext) = named_user_token("alice", crate::sesame::types::ApiRole::Admin);
+    let council = seeded_council("drain-api-suspect").await;
+    // A leader with a reporting tree that has heard from nobody.
+    let (_reports_tx, reports_rx) =
+        tokio::sync::watch::channel(crate::reporting::aggregator::AggregatedState::default());
+    let (app, shutdown, membership) = setup_with_council_members_and_reports(
+        vec![admin],
+        council.clone(),
+        &["n-a", "n-b"],
+        Some(reports_rx),
+    )
+    .await;
+    let known = KnownMembers::default();
+    let app = app.layer(axum::Extension(known.clone()));
+    let roster = |state_of_b: NodeState| {
+        [("n-a", NodeState::Alive), ("n-b", state_of_b)]
+            .into_iter()
+            .map(|(name, state)| RosterMember {
+                info: NodeMembershipInfo {
+                    node_id: crate::meat::NodeId::new(name),
+                    address: "127.0.0.1:1".parse().unwrap(),
+                    api_advertised: true,
+                    jobs: None,
+                },
+                gossip_address: "127.0.0.1:2".parse().unwrap(),
+                state,
+                incarnation: 1,
+                labels: Default::default(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let nobody_retired = std::collections::BTreeSet::new();
+    known
+        .refresh(
+            roster(NodeState::Alive),
+            &nobody_retired,
+            std::time::Instant::now(),
+        )
+        .await;
+
+    let (status, body) =
+        post_authenticated(app.clone(), "/v1/nodes/n-b/drain", &plaintext, "", None).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let read = async || {
+        let (status, body) =
+            get_authenticated(app.clone(), "/v1/nodes/n-b/drain", &plaintext).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+    };
+
+    // One missed probe: gossip suspects n-b, and the API's live list drops it.
+    membership
+        .write()
+        .await
+        .retain(|member| member.node_id.0 != "n-b");
+    known
+        .refresh(
+            roster(NodeState::Suspect),
+            &nobody_retired,
+            std::time::Instant::now(),
+        )
+        .await;
+    let suspect = read().await;
+    assert_eq!(suspect["phase"], "draining", "{suspect}");
+    assert_eq!(suspect["awaiting_report"], true, "{suspect}");
+
+    // Gossip confirms it dead: it runs nothing, and the drain is done.
+    known
+        .refresh(
+            roster(NodeState::Dead),
+            &nobody_retired,
+            std::time::Instant::now(),
+        )
+        .await;
+    let dead = read().await;
+    assert_eq!(dead["phase"], "drained", "{dead}");
+    assert_eq!(dead["awaiting_report"], false, "{dead}");
     shutdown.cancel();
     council.shutdown().await.unwrap();
 }
