@@ -3065,6 +3065,21 @@ listen. The lane can't simply retry the mint, since a mint that did reach
 Bun would leave a second admin token behind, so it waits for the API to
 answer first and lists the wait among its deviations.
 
+That deviation didn't last. A person on a slow terminal, or one pasting the
+whole block at once, hits the same gap, so the gap belonged in the guide,
+not in the lane. §3.4 now waits for `/v1/health` itself, up to two minutes,
+before `relish token create`. The lane's own wait and its deviation line
+went, and `by_hand.py` refuses a guide whose §3.4 mints before it waits:
+the lane keeps the guide honest about the fix it once papered over.
+
+The three lanes then joined the nightly on the train's tip, on probation,
+the same safety valve 0.3.6's gate gave a new check: each runs against the
+night's staged build after the fast soaks, its record lands beside theirs,
+and its row in the night's README says `(probation)`. A failure there is
+triaged like any other, but it neither turns the night red nor skips the
+job final. Proving a fix stays out: its full Rust build would compete with
+the soaks for the quiet host.
+
 The operations lane's first full run found two problems in the lane, not in
 Reliaburger. Right after the council came back, `relish wtf` called the
 hello service critical, with no healthy backends, while all three replicas
@@ -15504,7 +15519,10 @@ between runs, such as the port leases that keep two agents' suites off each
 other's ports, go to `$RELIABURGER_SHARED_TMPDIR`, which the guard points at
 the real one. It is the same shape as `make check-ignored`: a property every
 test should have, checked by a script, so it stays true without anyone
-remembering it.
+remembering it. At first only the portable suites ran under it, because they
+run on every change. But the gated suites leak in the same `$TMPDIR`, and
+`make test-cluster` makes a data directory for every Bun it starts, so now
+they run under it too: a leak in `make test-linux` fails `make test-linux`.
 
 The guard's first days on the train found one leak that was the product's,
 not a test's: a `.tmp*` directory holding nothing but `os-update.json`. The
@@ -15896,13 +15914,31 @@ target being built, means `test-cluster` inside `make test-cluster` and
 `test` inside `make test`:
 
 ```make
-RUN_STARTED = mkdir -p "$(TARGET_DIR)" && date +%s > "$(TARGET_DIR)/test-run-$@-started" && ...
-RUN_TMPDIR = TMPDIR="$$(cat "$(TARGET_DIR)/test-run-$@-tmpdir")"
+RUN_STARTED = mkdir -p "$(TARGET_DIR)" && date +%s > "$(TARGET_DIR)/test-run-$@-started"
+TMP_GUARD_RUN = python3 scripts/ci/tmp_leaks.py ... --root-file "$(TARGET_DIR)/test-run-$@-tmpdir" --sticky --
+
+test-cluster:
+	$(RUN_STARTED)
+	RELIABURGER_CLUSTER_TESTS=1 $(TMP_GUARD_RUN) $(NEXTEST) ... || { $(LEFTOVER_CHECK); exit 1; }
+	$(LEFTOVER_CHECK)
 ```
 
-Each target gets its own start time and its own `TMPDIR`, so a `make test`
-and a `make test-cluster` side by side in one checkout don't read each
-other's files. The directory is made sticky and world-writable, as `/tmp`
+Each target gets its own start time and its own `TMPDIR`, which the leak
+guard makes and names in the file, so a `make test` and a `make test-cluster`
+side by side in one checkout don't read each other's files. The environment
+assignment goes before the guard, not after: the guard runs the rest of the
+line as a command, and `RELIABURGER_CLUSTER_TESTS=1` isn't one.
+
+`make test-linux` changes two of these settings for itself, with a
+conditional on `MAKECMDGOALS`, the goals named on make's command line. Its
+directory goes under `/var/tmp`, because Ubuntu 26.04's `/tmp` is a tmpfs,
+with no block device for the disk-throttle test to throttle. And it exports
+`CARGO_PROFILE_TEST_DEBUG=0`: with full debug info the lib tests' rustc took
+about 15.5 GiB, more than a 16 GiB VM could give it. Passing that to nextest
+alone isn't enough, since the recipe's `cargo test --no-run` prebuild would
+still build with debug info, and nextest would then build everything again
+without it. An exported variable reaches both. The guard's
+`--sticky` makes the directory sticky and world-writable, as `/tmp`
 is, because `make test-linux` runs as root and its containers may run as
 another user that still needs to reach a volume under it. A rule nobody
 checks erodes, so a small Python test reads the `Makefile` and fails when a

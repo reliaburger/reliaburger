@@ -163,7 +163,6 @@ verdict=PASS
     printf -- '- §2.1 sets `VERSION` and `BASE_URL` to the candidate'"'"'s, and the lane also checks each installed binary against `candidate.json`.\n'
     printf -- '- §3.1 writes the root CA backup to `/root` and seals it with `--passphrase-file`, as the guide says to in a script.\n'
     printf -- '- §4.1 and §4.2 pipe over `ssh user@NODE`; the lane runs the two ends on the two VMs and joins them on the host, since the VMs hold no SSH keys for each other.\n'
-    printf -- '- Before §3.4 mints the admin token, the lane waits for Bun'"'"'s API to answer on 127.0.0.1:9117: `systemctl status` calls Bun active before it listens, and the mint isn'"'"'t retried.\n'
     printf -- '- §5 (relish on a laptop) isn'"'"'t run: node 1 is the management host for §6 and §7, with §3.4'"'"'s environment.\n'
     printf -- '- The checks and the `relish` commands from §3.3 on (`systemctl status`, `relish status`, `nodes`, `council`, `apply`, `apps`, `inspect`, the curls) are retried every 5 s for up to 60 to 300 s, as a reader retries while the cluster comes up; the install, `relish init`, the token, the joins and the files never are.\n'
     printf -- '- Every node.toml also has a `[testing]` table, so the catalogue pulse may lease test namespaces:\n\n```toml\n'

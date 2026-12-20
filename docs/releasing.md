@@ -1744,8 +1744,14 @@ in three ways, besides the candidate build's reuse of a passing CI run
 
 A nightly runs the long tiers on the tip of the release's train, one after
 another on the quiet host: the power-cut and reboot runs, the V02 and jobs
-fast soaks and, for a release that needs the full gate (below), the job
-final. It runs only when a release is close: the evening before a planned
+fast soaks, the gate lanes on probation and, for a release that needs the
+full gate (below), the job final. The lanes on probation are 0.4.1's
+operations, by-hand and SSH setup lanes
+([below](#a-gate-scaled-to-the-release)), each against the night's staged
+build on Lima VMs of its own: their records sit beside the soaks', and the
+README marks their rows `(probation)`, but they never make a night red or
+stop the job final. Proving a fix (`qualify-agent-patch.sh`) isn't a nightly
+lane: its full Rust build needs a quiet host. It runs only when a release is close: the evening before a planned
 freeze, when the train should be nearly frozen, so that
 [`freeze-check`](#code-freeze) can use its evidence and the gate gets
 shorter. The rest of the time the Studio is busy with agents and long runs

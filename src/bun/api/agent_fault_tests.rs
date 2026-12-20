@@ -29,6 +29,9 @@ struct GameDay {
     short: String,
     /// A human admin.
     alice: String,
+    /// The one-node council behind the router, for state a request can't
+    /// make, such as a lease that lapsed.
+    council: Arc<crate::council::CouncilNode>,
     _directory: tempfile::TempDir,
     _shutdown: tokio_util::sync::CancellationToken,
 }
@@ -135,7 +138,7 @@ async fn game_day(
         capabilities,
         None,
         Some(events),
-        Some(council),
+        Some(council.clone()),
     )
     .await;
     GameDay {
@@ -146,6 +149,7 @@ async fn game_day(
         loose: loose.plaintext,
         short: short.plaintext,
         alice,
+        council,
         _directory: directory,
         _shutdown: shutdown,
     }
@@ -325,6 +329,80 @@ async fn the_grant_needs_a_lease_on_the_app_or_its_namespace() {
     .await;
     let (status, body) = day.inject(&day.chaos, web()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A lease that lapsed mid game day is the likeliest reason an agent's
+/// second experiment is refused: a lease lasts two minutes unless taken
+/// with `--ttl`. The refusal says so, and how to keep the next one.
+#[tokio::test]
+async fn a_lapsed_lease_refusal_says_it_lapsed_and_how_to_keep_the_next() {
+    let day = game_day("agent-fault-lapsed", agent_chaos_policy()).await;
+    // A live lease on `api` gives the agent's holder identity as the API
+    // records it; the lapsed one on the namespace is written ten minutes
+    // in the past, with the shortest lifetime.
+    day.lease(
+        &day.chaos,
+        serde_json::json!({"kind": "app", "namespace": "shop-staging", "app": "api"}),
+    )
+    .await;
+    let holder = day
+        .council
+        .read_desired(|desired| {
+            desired
+                .agent_leases
+                .leases
+                .values()
+                .next()
+                .map(|lease| lease.holder.clone())
+        })
+        .await
+        .unwrap();
+    let now = crate::testkit::lease::now_unix_millis();
+    day.council
+        .write(crate::council::RaftRequest::LeaseTake {
+            request: crate::proposal::lease::LeaseRequest {
+                target: crate::proposal::lease::LeaseTarget::namespace("shop-staging"),
+                holder,
+                purpose: "game day".to_string(),
+                ttl_ms: crate::proposal::lease::MIN_LEASE_TTL_MS,
+            },
+            observed_at_unix_ms: now - 10 * 60 * 1000,
+        })
+        .await
+        .unwrap();
+
+    let (status, body) = day
+        .inject(
+            &day.chaos,
+            fault("web", "shop-staging", serde_json::json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let text = body.to_string();
+    assert!(text.contains("namespace:shop-staging lapsed"), "{body}");
+    assert!(
+        text.contains("relish agent lease take namespace shop-staging") && text.contains("--ttl"),
+        "{body}"
+    );
+    assert!(
+        text.contains("relish agent lease renew namespace shop-staging --ttl"),
+        "{body}"
+    );
+    assert!(day.faults().await.is_empty());
+}
+
+/// Without any lease of its own on the app, the refusal names no lapse.
+#[tokio::test]
+async fn a_refusal_with_no_lease_at_all_mentions_no_lapse() {
+    let day = game_day("agent-fault-never-leased", agent_chaos_policy()).await;
+    let (status, body) = day
+        .inject(
+            &day.chaos,
+            fault("web", "shop-staging", serde_json::json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(!body.to_string().contains("lapsed"), "{body}");
 }
 
 /// A person's `--break-lease` stops new injections at once.

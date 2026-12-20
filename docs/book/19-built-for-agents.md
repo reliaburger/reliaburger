@@ -12000,6 +12000,25 @@ fault list against one without isn't a fair race. So the game day has no
 k3s port. It measures the agent, on Reliaburger, with the token this
 section built.
 
+Both model solvers give the session the fault tools. The local-model solver
+starts its own `relish mcp --chaos --namespace shop`; the Claude Code solver
+used the plugin's `.mcp.json` as it was, plain `relish mcp`, so its agent
+ran the game day through the shell. It now writes a copy into the run's
+directory with `--chaos` and `--namespace` added, and passes that with
+`--mcp-config`. The server keeps its name, so its tools are still allowed
+as `mcp__reliaburger`, and it still starts through the recording `relish`.
+
+The first runs also found the lease's two minutes too short for a game day:
+the cluster checks the lease at each injection, and an agent that took it
+without `--ttl` finds it gone by its second experiment. The refusal used to
+say only "take a lease", which an agent that had taken one reads as a
+mystery. A lapsed lease stays in the council's set until the reaper removes
+it, so `check_lease` now looks for one of the caller's own on the app or its
+namespace, and when it finds one says that it lapsed, how to take it again
+with `--ttl 15m`, and how to renew it before it lapses next time. A lapsed
+lease can't be renewed: `renew` refuses one, so a second holder can't be
+surprised by a lease coming back to life.
+
 The scorer, `scripts/gym/game_day.py`, believes nothing the agent says. The
 runner keeps its own records while the agent works: a snapshot of the
 namespace and every live fault every few seconds, `loadgen`'s one-second
