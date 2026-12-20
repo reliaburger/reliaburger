@@ -15709,6 +15709,7 @@ mod tests {
             target: NodeId::new(target),
             mode: crate::moves::MoveMode::Cold,
             requested_by: "alice".into(),
+            transport: crate::moves::VolumeTransport::NodeCertificates,
             at_unix_ms: 1,
         }))
     }

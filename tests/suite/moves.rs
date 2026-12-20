@@ -8,6 +8,7 @@
 //! reports. These protect the orchestration; they aren't evidence that a
 //! real runtime stops and starts anything (that's `make test-cluster`).
 
+use reliaburger::moves::serving::VolumeTransferPolicy;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -495,6 +496,7 @@ async fn node_api(
     council: &Arc<CouncilNode>,
     node_name: &str,
     volumes_dir: std::path::PathBuf,
+    policy: Option<VolumeTransferPolicy>,
 ) -> (
     std::net::SocketAddr,
     mpsc::Sender<reliaburger::bun::agent::AgentCommand>,
@@ -540,6 +542,10 @@ async fn node_api(
         None,
         None,
     );
+    let router = match policy {
+        Some(policy) => router.layer(axum::Extension(policy)),
+        None => router,
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -552,7 +558,13 @@ async fn node_api(
 #[tokio::test]
 async fn a_volume_travels_with_its_replica() {
     let council = single_node_leader().await;
-    let router = api_router(&council);
+    // This cluster has no node certificates: only the development opt-in
+    // lets it move a volume (#657 step 2 review, S2-4).
+    let insecure = VolumeTransferPolicy {
+        allow_insecure: true,
+    };
+    let refusing = api_router(&council);
+    let router = api_router(&council).layer(axum::Extension(insecure));
     let (status, body) = post(
         &router,
         "/v1/apply",
@@ -583,8 +595,33 @@ async fn a_volume_travels_with_its_replica() {
     std::fs::create_dir_all(a_live.join("pg")).unwrap();
     std::fs::write(a_live.join("pg/PG_VERSION"), b"16\n").unwrap();
     std::fs::write(a_live.join("ledger"), b"write 1\nwrite 2\n").unwrap();
-    let (a_address, a_agent) = node_api(&council, "node-a", a_dir.path().to_path_buf()).await;
-    let (_b_address, b_agent) = node_api(&council, "node-b", b_dir.path().to_path_buf()).await;
+    let (a_address, a_agent) = node_api(
+        &council,
+        "node-a",
+        a_dir.path().to_path_buf(),
+        Some(insecure),
+    )
+    .await;
+    let (_b_address, b_agent) = node_api(
+        &council,
+        "node-b",
+        b_dir.path().to_path_buf(),
+        Some(insecure),
+    )
+    .await;
+
+    let (status, body) = post(
+        &refusing,
+        "/v1/moves",
+        r#"{"app":"db","namespace":"default","to":"node-b"}"#,
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("allow_insecure_volume_transfer"), "{body}");
+    assert!(
+        council.desired_state().await.moves.records.is_empty(),
+        "a refused move never starts"
+    );
 
     let (status, body) = post(
         &router,
@@ -595,6 +632,19 @@ async fn a_volume_travels_with_its_replica() {
     assert_eq!(status, 200, "{body}");
     let record: MoveRecord = serde_json::from_str(&body).unwrap();
     assert!(record.carries_volumes);
+
+    // A source without the opt-in serves no volume to a peer it can't
+    // identify, whatever the leader decided.
+    let (strict_a, _strict_agent) =
+        node_api(&council, "node-a", a_dir.path().to_path_buf(), None).await;
+    let refused = reqwest::Client::new()
+        .get(format!("http://{strict_a}/v1/moves/{}/volumes", record.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+    let body = refused.text().await.unwrap();
+    assert!(body.contains("allow_insecure_volume_transfer"), "{body}");
 
     let mut directory = reliaburger::mustard::directory::NodeDirectory::default();
     directory.endpoints.insert(

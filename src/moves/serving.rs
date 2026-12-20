@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use super::node::MoveOrder;
-use super::types::MoveId;
+use super::types::{MoveId, VolumeTransport};
 use super::volume::VolumeManifest;
 
 #[derive(Default)]
@@ -66,5 +66,63 @@ pub fn manifests(node: &str, id: MoveId) -> Option<Arc<Vec<VolumeManifest>>> {
 pub fn keep_manifests(node: &str, id: MoveId, manifests: Arc<Vec<VolumeManifest>>) {
     if let Some(served) = served().get_mut(&(node.to_string(), id)) {
         served.manifests = Some(manifests);
+    }
+}
+
+/// This node's rule for moving volumes on a cluster without node
+/// certificates, from `[security] allow_insecure_volume_transfer`. Bun hands
+/// it to the API as an `axum::Extension`; an API without one refuses, as
+/// the default config does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VolumeTransferPolicy {
+    /// Move volumes between nodes that can't prove who they are
+    /// (development only).
+    pub allow_insecure: bool,
+}
+
+impl VolumeTransferPolicy {
+    /// How a target would pull a moved replica's volumes on a cluster whose
+    /// node-to-node traffic is `https` (node certificates) or not.
+    pub fn transport(policy: Option<&Self>, https: bool) -> VolumeTransport {
+        match (https, policy.is_some_and(|policy| policy.allow_insecure)) {
+            (true, _) => VolumeTransport::NodeCertificates,
+            (false, true) => VolumeTransport::InsecureOptIn,
+            (false, false) => VolumeTransport::Unauthenticated,
+        }
+    }
+
+    /// Whether a source may serve a volume to a peer that showed no node
+    /// certificate.
+    pub fn serves_unidentified(policy: Option<&Self>, https: bool) -> bool {
+        VolumeTransferPolicy::transport(policy, https) == VolumeTransport::InsecureOptIn
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_certificates_decide_unless_absent_and_opted_in() {
+        let on = VolumeTransferPolicy {
+            allow_insecure: true,
+        };
+        let off = VolumeTransferPolicy::default();
+        let cases = [
+            (None, true, VolumeTransport::NodeCertificates),
+            (Some(&on), true, VolumeTransport::NodeCertificates),
+            (None, false, VolumeTransport::Unauthenticated),
+            (Some(&off), false, VolumeTransport::Unauthenticated),
+            (Some(&on), false, VolumeTransport::InsecureOptIn),
+        ];
+        for (policy, https, transport) in cases {
+            assert_eq!(VolumeTransferPolicy::transport(policy, https), transport);
+        }
+        assert!(VolumeTransferPolicy::serves_unidentified(Some(&on), false));
+        assert!(!VolumeTransferPolicy::serves_unidentified(None, false));
+        assert!(
+            !VolumeTransferPolicy::serves_unidentified(Some(&on), true),
+            "on a TLS cluster a peer always shows its certificate"
+        );
     }
 }

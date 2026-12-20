@@ -3768,6 +3768,12 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         Some(status_reader),
         Some(Arc::clone(&task_arrays)),
     );
+    // Whether this node moves volumes without node certificates (#657, S2-4).
+    let app = app.layer(axum::Extension(
+        reliaburger::moves::serving::VolumeTransferPolicy {
+            allow_insecure: config.security.allow_insecure_volume_transfer,
+        },
+    ));
     let app = match &registry_forwarder {
         Some(forwarder) => app.layer(axum::Extension(
             reliaburger::pickle::authority::RegistryReadAuthority {
