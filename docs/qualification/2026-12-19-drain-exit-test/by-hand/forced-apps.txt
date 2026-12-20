@@ -1,0 +1,14 @@
+NAMESPACE      APP                  STATE      READY   RESTARTS NODES                    AGE
+default        db                   down       0/1     0        -                        -
+default        files                down       0/1     0        -                        -
+default        ship                 running    3/3     0        rb-b61af60035e1-1,rb-b61af60035e1-2,rb-b61af60035e1-3 3m
+default        solo                 running    1/1     0        rb-b61af60035e1-1        3m
+default        web                  running    3/3     0        rb-b61af60035e1-1,rb-b61af60035e1-2 3m
+App: db (namespace default)
+  Replicas:  1 desired, 0 running
+
+no instances found for db
+App: files (namespace default)
+  Replicas:  1 desired, 0 running
+
+no instances found for files

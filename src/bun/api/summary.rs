@@ -407,23 +407,7 @@ async fn local_app_instances(state: &ApiState) -> Vec<AppInstances> {
         Ok(statuses) => statuses,
         Err(_) => return Vec::new(),
     };
-    let mut apps: std::collections::BTreeMap<(String, String), AppInstances> = Default::default();
-    for status in statuses {
-        let entry = apps
-            .entry((status.namespace.clone(), status.app_name.clone()))
-            .or_insert_with(|| AppInstances {
-                app: status.app_name.clone(),
-                namespace: status.namespace.clone(),
-                running: 0,
-                not_running: 0,
-            });
-        if status.is_ready() {
-            entry.running += 1;
-        } else {
-            entry.not_running += 1;
-        }
-    }
-    apps.into_values().collect()
+    crate::bun::summary::count_app_instances(statuses)
 }
 
 /// The Smoker faults this node holds.

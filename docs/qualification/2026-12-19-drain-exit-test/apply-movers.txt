@@ -1,0 +1,3 @@
+  app dq-ship: committed to the cluster
+  app dq-web: committed to the cluster
+applied 2 app(s); the scheduler places them now (watch with `relish apps`)

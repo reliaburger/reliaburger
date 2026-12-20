@@ -38,11 +38,12 @@ pub(super) struct EgressBinding {
     /// Original namespace identity, including workloads without an egress policy.
     pub source_namespace: Option<u32>,
     /// The cgroups of the instance's sidecars that its namespace identity
-    /// (and its `allow_from` grants) may be written for (#2693). Each runs
-    /// in a cgroup of its own beside the instance's, so the kernel holds a
-    /// source entry for each, and the owner answers for it. A cgroup is
-    /// recorded before its first entry is written and dropped only once
-    /// its entries are gone.
+    /// (and its `allow_from` grants) may be written for (#2693), and its
+    /// egress allowlist too (#1315). Each runs in a cgroup of its own
+    /// beside the instance's, so the kernel holds a source entry, and any
+    /// allowlist, for each, and the owner answers for it. A cgroup is
+    /// recorded before its first entry is written, which is before its
+    /// sidecar starts, and dropped only once its entries are gone.
     pub sidecar_cgroups: BTreeSet<u64>,
     /// Original allowlist, re-resolved periodically while the instance is live.
     pub allow: Vec<String>,
@@ -192,6 +193,81 @@ impl EgressBinding {
     pub(super) fn source_cgroups(&self) -> impl Iterator<Item = u64> + '_ {
         std::iter::once(self.cgroup_id).chain(self.sidecar_cgroups.iter().copied())
     }
+
+    /// Whether `cgroup` is the instance's own or one of its sidecars', so
+    /// this owner's allowlist binds it (#1315).
+    pub(super) fn answers_for(&self, cgroup: u64) -> bool {
+        self.cgroup_id == cgroup || self.sidecar_cgroups.contains(&cgroup)
+    }
+}
+
+/// Whether `cgroup` is one of `candidates` (by `id_of`, a directory's
+/// cgroup id) and still holds a process (#1315): its `cgroup.procs` lists
+/// one, or can't be read. Egress state is deleted only for a cgroup that's
+/// gone or empty, so a slip in the bookkeeping that forgets a live sidecar
+/// denies more instead of letting it go anywhere.
+#[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+pub(super) fn populated_cgroup(
+    cgroup: u64,
+    candidates: &[std::path::PathBuf],
+    id_of: impl Fn(&Path) -> Option<u64>,
+) -> bool {
+    candidates
+        .iter()
+        .filter(|path| id_of(path) == Some(cgroup))
+        .any(|path| {
+            std::fs::read_to_string(path.join("cgroup.procs"))
+                .map_or(true, |procs| !procs.trim().is_empty())
+        })
+}
+
+/// What a sidecar's launch gets from its instance's kernel policy (#1315).
+#[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SidecarBinding {
+    /// Bind its cgroup to this namespace identity, and to the owner's
+    /// allowlist if it has one.
+    Bind { source_namespace: u32 },
+    /// The kernel holds no policy for its instance: nothing to bind.
+    Nothing,
+    /// Its instance has an allowlist nothing can hold it to here.
+    Refuse,
+}
+
+/// What a sidecar's launch gets (#1315), from its instance's `owner`,
+/// whether its instance was launched with an allowlist (`launched_allowlist`,
+/// from the instance's own spec, never the app's current one), and whether
+/// the runtime starts the sidecar in the cgroup its spec names
+/// (`runs_in_cgroup`). An allowlist the kernel can't hold the sidecar to
+/// refuses the launch rather than run it unbound.
+#[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+pub(super) fn sidecar_binding(
+    owner: Option<&EgressBinding>,
+    launched_allowlist: bool,
+    runs_in_cgroup: bool,
+) -> SidecarBinding {
+    let owner = owner.filter(|owner| owner.phase == PolicyPhase::Owned);
+    let allowlist = launched_allowlist || owner.is_some_and(|owner| !owner.allow.is_empty());
+    match owner.and_then(|owner| owner.source_namespace) {
+        Some(source_namespace) if runs_in_cgroup => SidecarBinding::Bind { source_namespace },
+        _ if allowlist => SidecarBinding::Refuse,
+        _ => SidecarBinding::Nothing,
+    }
+}
+
+/// Every cgroup the kernel must hold to an allowlist: each owned binding
+/// with one, its own cgroup and its sidecars' (#1315). A sidecar runs in a
+/// cgroup of its own, and an allowlist on the app's alone would let it
+/// reach what the app can't.
+#[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+pub(super) fn egress_cgroups<'a>(
+    owners: impl IntoIterator<Item = &'a EgressBinding>,
+) -> std::collections::HashSet<u64> {
+    owners
+        .into_iter()
+        .filter(|owner| owner.phase == PolicyPhase::Owned && !owner.allow.is_empty())
+        .flat_map(EgressBinding::source_cgroups)
+        .collect()
 }
 
 /// The kernel source cgroups this boot's owners answer for: each owned
@@ -440,6 +516,98 @@ mod tests {
             sidecar_cgroups_to_record(&live, &BTreeSet::new(), &std::collections::HashSet::new())
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn an_allowlist_binds_the_sidecars_cgroups_as_well_as_the_instances() {
+        let mut owners = kitchen_owner(&[10726, 10727]);
+        let owner = owners.values_mut().next().unwrap();
+        assert!(owner.answers_for(10625) && owner.answers_for(10726));
+        assert!(!owner.answers_for(7266));
+        // No allowlist, nothing to enforce: the source entries are enough.
+        assert!(egress_cgroups(owners.values()).is_empty());
+        let owner = owners.values_mut().next().unwrap();
+        owner.allow = vec!["203.0.113.1:443".into()];
+        assert_eq!(
+            egress_cgroups(owners.values()),
+            std::collections::HashSet::from([10625, 10726, 10727])
+        );
+        owners.values_mut().next().unwrap().phase = PolicyPhase::Retired;
+        assert!(egress_cgroups(owners.values()).is_empty());
+    }
+
+    /// #1315 (review): a sidecar launch binds only where the runtime uses
+    /// the cgroup it names, and an allowlist from the instance's own launch
+    /// or its owner, never one it can't enforce, refuses it.
+    #[test]
+    fn a_sidecar_binds_only_where_its_instances_policy_can_hold_it() {
+        let namespace = crate::onion::vip::name_to_id("default");
+        let owners = kitchen_owner(&[]);
+        let owner = owners.values().next().unwrap();
+        assert_eq!(
+            sidecar_binding(Some(owner), false, true),
+            SidecarBinding::Bind {
+                source_namespace: namespace
+            }
+        );
+        // Rootless runc and the like start it elsewhere: binding the cgroup
+        // its spec names would bind nothing.
+        assert_eq!(
+            sidecar_binding(Some(owner), false, false),
+            SidecarBinding::Nothing
+        );
+        assert_eq!(
+            sidecar_binding(Some(owner), true, false),
+            SidecarBinding::Refuse
+        );
+        // An allowlist with no namespace identity to bind it under.
+        let mut sourceless = owner.clone();
+        sourceless.source_namespace = None;
+        sourceless.allow = vec!["203.0.113.1:443".into()];
+        assert_eq!(
+            sidecar_binding(Some(&sourceless), false, true),
+            SidecarBinding::Refuse
+        );
+        // No owner: the instance's own launch decides, not the app's spec.
+        assert_eq!(sidecar_binding(None, true, true), SidecarBinding::Refuse);
+        assert_eq!(sidecar_binding(None, false, true), SidecarBinding::Nothing);
+        let mut retired = owner.clone();
+        retired.phase = PolicyPhase::Retired;
+        retired.allow = vec!["203.0.113.1:443".into()];
+        // A retired owner binds nothing; the instance's launch still decides.
+        assert_eq!(
+            sidecar_binding(Some(&retired), true, true),
+            SidecarBinding::Refuse
+        );
+    }
+
+    /// #1315 (review, round 3): only a cgroup that's gone or empty may lose
+    /// its egress state.
+    #[test]
+    fn a_cgroup_with_a_process_in_it_counts_as_populated() {
+        let root = tempfile::tempdir().unwrap();
+        let (busy, empty, gone) = (
+            root.path().join("busy"),
+            root.path().join("empty"),
+            root.path().join("gone"),
+        );
+        std::fs::create_dir(&busy).unwrap();
+        std::fs::write(busy.join("cgroup.procs"), "4242\n").unwrap();
+        std::fs::create_dir(&empty).unwrap();
+        std::fs::write(empty.join("cgroup.procs"), "").unwrap();
+        let candidates = vec![busy.clone(), empty.clone(), gone.clone()];
+        let id_of = |path: &Path| {
+            if path == busy {
+                Some(1)
+            } else if path == empty {
+                Some(2)
+            } else {
+                None
+            }
+        };
+        assert!(populated_cgroup(1, &candidates, id_of));
+        assert!(!populated_cgroup(2, &candidates, id_of));
+        assert!(!populated_cgroup(3, &candidates, id_of), "gone");
     }
 
     #[test]
