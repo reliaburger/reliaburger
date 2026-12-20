@@ -95,6 +95,7 @@ fn desired_apps() {
         managed_volumes: Vec::new(),
         stopped: false,
         rollout_failed: None,
+        rollout_waiting_on: Vec::new(),
         owner: Some("db-failover".into()),
         cpu_autoscale: None,
     }];

@@ -1359,6 +1359,19 @@ finish. `-o json` prints both, as `history` and `rollouts`. The leader also
 records every rollout's start, each step and the end as `deploy` events, so
 `relish events --app web` shows a rollout as it happens.
 
+A node that has left the cluster in the middle of its step keeps it, and
+with it its part of the budget: it may have been half-way through, and
+the rest of the rollout waits. If the app's replicas can move, they move once
+the node has been gone for the lapse grace, and the step ends. If they
+can't (a managed volume on that node, or no room elsewhere), `relish
+history`, `relish wtf` and `relish agent context` name the node: bring it
+back, or retire it with `relish decommission-node NODE --workloads-stopped
+--reason WHY` so its replicas move
+([#3082](https://github.com/reliaburger/reliaburger/issues/3082)). And a
+rollout of an app that has no node placed (scaled to zero, or nowhere to go)
+stays in flight until the app has nodes again, which then start the version
+as a first placement.
+
 Each node keeps its last 50 deploys per app.
 
 In a cluster, `relish rollback` takes its target from the council, which keeps

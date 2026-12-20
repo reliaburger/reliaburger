@@ -1415,6 +1415,9 @@ fn check_rollouts(inputs: &WtfInputs, report: &mut WtfReport) {
         .iter()
         .filter(|app| app_matches(inputs.app.as_deref(), &app.app))
     {
+        for wait in &app.rollout_waiting_on {
+            report.warnings.push(rollout_waiting_finding(app, wait));
+        }
         let Some(failure) = &app.rollout_failed else {
             continue;
         };
@@ -1435,6 +1438,39 @@ fn check_rollouts(inputs: &WtfInputs, report: &mut WtfReport) {
             cause: None,
             strands: Vec::new(),
         });
+    }
+}
+
+/// #3082: a node out of the cluster holds a step of an app's rollout, and
+/// with it part of the rollout's budget, so the rest of the rollout waits
+/// on it until it comes back or leaves the placement.
+fn rollout_waiting_finding(
+    app: &ReplicaObservation,
+    wait: &crate::cluster::rollout::RolloutWait,
+) -> WtfFinding {
+    let node = &wait.node;
+    WtfFinding {
+        id: "rollout-waiting".to_string(),
+        title: format!(
+            "app {}/{}'s rollout {} waits on {node}, which is out of the cluster",
+            app.app, app.namespace, wait.rollout
+        ),
+        details: vec![format!(
+            "{node} holds a step of the rollout, granted {}, and with it part of the \
+             rollout's budget; the rest of the rollout waits until {node} reports again or \
+             its replicas move",
+            crate::relish::commands::rfc3339(wait.granted_at_unix_ms / 1000)
+                .unwrap_or_else(|| "earlier".to_string())
+        )],
+        suggestion: format!(
+            "bring {node} back (start bun, or the machine) and the rollout carries on; if \
+             {node} is gone for good, `relish decommission-node {node} --workloads-stopped \
+             --reason <why>` retires it, its replicas move and the step ends"
+        ),
+        correlated_events: Vec::new(),
+        affected_resource: app_resource(&app.app, &app.namespace),
+        cause: None,
+        strands: Vec::new(),
     }
 }
 
@@ -3621,6 +3657,7 @@ pub(super) mod tests {
                     volume_home_away: None,
                     unschedulable: None,
                     rollout_failed: None,
+                    rollout_waiting_on: Vec::new(),
                     refused_sidecars: Vec::new(),
                     crashing_sidecars: Vec::new(),
                     health: Vec::new(),
@@ -3768,6 +3805,7 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
@@ -6343,6 +6381,7 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             launch_failures: Vec::new(),
@@ -6464,6 +6503,7 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: vec![LaunchFailureObservation {
                 node: "node-1".to_string(),
                 instance: "default__web-0__sidecar-proxy".to_string(),
@@ -6520,6 +6560,7 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
             crashing_sidecars: vec![crate::relish::wtf::SidecarObservation {
                 node: "node-1".to_string(),
@@ -6565,6 +6606,7 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
@@ -6623,6 +6665,7 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
@@ -6659,6 +6702,7 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
@@ -6693,6 +6737,7 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
@@ -6748,6 +6793,7 @@ pub(super) mod tests {
                 reason: crate::meat::types::UnplacedReason::NoLabelMatch,
             }),
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
@@ -6851,6 +6897,7 @@ pub(super) mod tests {
                 reason: crate::meat::types::UnplacedReason::NoLabelMatch,
             }),
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
@@ -6917,6 +6964,7 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
@@ -7062,6 +7110,7 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
@@ -7128,6 +7177,7 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
@@ -7181,6 +7231,7 @@ pub(super) mod tests {
                 reason: "api-g1-0 failed its health check".to_string(),
                 at_unix_ms: 1,
             }),
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
@@ -7205,6 +7256,53 @@ pub(super) mod tests {
         assert!(report.ok.iter().any(|ok| ok.id == "replicas"));
     }
 
+    /// #3082: a rollout step held by a node out of the cluster is a warning
+    /// that names the node and both ways out.
+    #[test]
+    fn a_rollout_waiting_on_a_node_out_of_the_cluster_is_a_warning() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![ReplicaObservation {
+            app: "api".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 1,
+            placed: BTreeMap::from([("node-1".to_string(), 1)]),
+            running: BTreeMap::from([("node-1".to_string(), 1)]),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            rollout_waiting_on: vec![crate::cluster::rollout::RolloutWait {
+                node: "node-2".to_string(),
+                rollout: 3,
+                granted_at_unix_ms: 1_000,
+            }],
+            refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
+            launch_failures: Vec::new(),
+            cpu_autoscale: None,
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "rollout-waiting")
+            .expect("a step held by an absent node is a warning");
+        assert_eq!(
+            finding.title,
+            "app api/default's rollout 3 waits on node-2, which is out of the cluster"
+        );
+        assert!(
+            finding
+                .suggestion
+                .contains("relish decommission-node node-2")
+        );
+    }
+
     /// #423: a volume app waiting for its home node is an outage, so it is
     /// critical, and it names the node and both ways out.
     #[test]
@@ -7221,6 +7319,7 @@ pub(super) mod tests {
             volume_home_away: Some("node-2".to_string()),
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
@@ -7270,6 +7369,7 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
@@ -7296,6 +7396,7 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),

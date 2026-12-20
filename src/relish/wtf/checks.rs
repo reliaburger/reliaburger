@@ -381,11 +381,12 @@ pub const CHECKS: &[CheckKind] = &[
     },
     CheckKind {
         id: "rollouts",
-        findings: &["rollout-failed"],
+        findings: &["rollout-failed", "rollout-waiting"],
         sources: &[],
         tests: "Reads whether an app's current spec failed to roll out on a node, which \
-                holds its other nodes on the previous spec. Each one is a warning. With \
-                none there's no row.",
+                holds its other nodes on the previous spec, and whether a node out of the \
+                cluster holds a step of an app's rollout (#3082). Each one is a warning. \
+                With none there's no row.",
         docs: "01_deploy-an-app.md#rolling-deploys",
         manual: "deploy-an-app",
     },
