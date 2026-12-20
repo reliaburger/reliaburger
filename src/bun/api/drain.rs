@@ -345,36 +345,9 @@ async fn node_activity(
         return Some(NodeActivity::default());
     };
     let node_id = crate::meat::NodeId::new(node);
-    // Copied out in one statement: never hold a watch borrow across an await.
-    let reported = {
-        let reports = aggregated.borrow();
-        reports
-            .reports
-            .get(&node_id)
-            .filter(|_| reports.report_is_fresh(&node_id))
-            .map(|report| {
-                report
-                    .running_apps
-                    .iter()
-                    .map(|instance| crate::cluster::drain::DrainWorkload {
-                        app: crate::meat::types::AppId::new(
-                            &instance.app_name,
-                            &instance.namespace,
-                        ),
-                        ordinal: instance.instance_id,
-                    })
-                    .collect::<Vec<_>>()
-            })
-    };
     let job_chunks = state.task_arrays.live_chunks_on(&node_id).await;
-    if let (Some(replicas), Some(job_chunks)) = (reported, job_chunks) {
-        return Some(NodeActivity {
-            replicas,
-            job_chunks,
-        });
-    }
     // The API's membership lists live members only.
-    let member = match &state.membership {
+    let is_member = match &state.membership {
         Some(membership) => membership
             .read()
             .await
@@ -382,7 +355,9 @@ async fn node_activity(
             .any(|member| member.node_id == node_id),
         None => true,
     };
-    (!member).then(NodeActivity::default)
+    // Borrowed last, for this one statement: never hold a watch borrow
+    // across an await.
+    crate::cluster::drain::node_activity(&aggregated.borrow(), &node_id, job_chunks, is_member)
 }
 
 async fn drain_status_response(

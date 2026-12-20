@@ -2743,27 +2743,12 @@ fn drain_status(
     now_unix_secs: u64,
 ) -> Option<reliaburger::cluster::drain::DrainStatus> {
     let node_id = NodeId::new(node);
-    let runs = {
-        let reports = leader.aggregated_rx.borrow();
-        reports
-            .reports
-            .get(&node_id)
-            .filter(|_| reports.report_is_fresh(&node_id))
-            .map(|report| {
-                report
-                    .running_apps
-                    .iter()
-                    .map(|instance| reliaburger::cluster::drain::DrainWorkload {
-                        app: AppId::new(&instance.app_name, &instance.namespace),
-                        ordinal: instance.instance_id,
-                    })
-                    .collect()
-            })
-            .map(|replicas| reliaburger::cluster::drain::NodeActivity {
-                replicas,
-                job_chunks: 0,
-            })
-    };
+    let runs = reliaburger::cluster::drain::node_activity(
+        &leader.aggregated_rx.borrow(),
+        &node_id,
+        Some(0),
+        true,
+    );
     reliaburger::cluster::drain::status(desired, node, now_unix_secs, runs)
 }
 

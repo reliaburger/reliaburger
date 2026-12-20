@@ -691,6 +691,14 @@ is `awaiting_report`, never zero. A leader with nothing to tell a node used
 to skip its call; now it keeps calling until the node says zero, or a chunk
 killed just as its run ended would hold a drain open for ever.
 
+One function, `drain::node_activity`, builds a `NodeActivity` from the
+leader's reports and the node's count, and it's a plain function of its
+arguments: no locks, no `await`. The drain's API route calls it, and so does
+anything else that has to wait for a node to empty, such as an OS rollout
+before its reboot. Two copies of "is this node really empty?" would
+eventually disagree, and the one that said yes too early would be the one
+holding the reboot.
+
 `NodeActivity` carries both inputs, and `DrainStatus::job_chunks_running`
 shows the count. The CLI gives it a line only when no run holds work on the
 node any more, which is when it can only mean chunks still stopping.

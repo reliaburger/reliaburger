@@ -301,6 +301,49 @@ pub struct NodeActivity {
     pub job_chunks: u64,
 }
 
+/// What `node` itself last said it runs, for [`status`], from the two
+/// things a leader holds about it: its state report in `reports`, the
+/// leader's aggregated reports, and `job_chunks`, its answer to the
+/// leader's last task sync (`TaskArrayService::live_chunks_on`).
+///
+/// `None` when either is missing for a node that is still a member: a
+/// report that isn't fresh counts as missing, and so does a chunk count
+/// the leader can't vouch for, which is never read as zero. A node that
+/// has left (`is_member` false) runs nothing, so it gets an empty
+/// activity whatever is missing.
+///
+/// The drain's API route and anything else that waits for a node to empty
+/// (an OS rollout before its reboot) build the activity here, so they
+/// can't come to different answers about the same node.
+pub fn node_activity(
+    reports: &crate::reporting::aggregator::AggregatedState,
+    node: &crate::meat::NodeId,
+    job_chunks: Option<u64>,
+    is_member: bool,
+) -> Option<NodeActivity> {
+    let replicas = reports
+        .reports
+        .get(node)
+        .filter(|_| reports.report_is_fresh(node))
+        .map(|report| {
+            report
+                .running_apps
+                .iter()
+                .map(|instance| DrainWorkload {
+                    app: AppId::new(&instance.app_name, &instance.namespace),
+                    ordinal: instance.instance_id,
+                })
+                .collect::<Vec<_>>()
+        });
+    match (replicas, job_chunks) {
+        (Some(replicas), Some(job_chunks)) => Some(NodeActivity {
+            replicas,
+            job_chunks,
+        }),
+        _ => (!is_member).then(NodeActivity::default),
+    }
+}
+
 impl DrainStatus {
     /// Whether anything is left that the drain waits for.
     pub fn has_work_left(&self) -> bool {
@@ -772,6 +815,90 @@ mod tests {
         assert!(done.stopping.is_empty() && done.blocked.is_empty());
         assert_eq!(done.stopped.len(), 1);
         assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
+    }
+
+    /// The leader's reports with a fresh one from `node` that lists
+    /// `default/web` replica 3.
+    fn reports_with(node: &NodeId) -> crate::reporting::aggregator::AggregatedState {
+        use crate::reporting::types::{
+            AppResourceUsage, ReportHealthStatus, ResourceUsage, RunningApp, StateReport,
+        };
+        let report = StateReport {
+            has_buildah: false,
+            node_id: node.clone(),
+            timestamp: std::time::SystemTime::now(),
+            running_apps: vec![RunningApp {
+                execution: None,
+                app_name: "web".into(),
+                namespace: "default".into(),
+                instance_id: 3,
+                image: "web:1".into(),
+                port: None,
+                health_status: ReportHealthStatus::Healthy,
+                uptime: std::time::Duration::from_secs(1),
+                resource_usage: AppResourceUsage::default(),
+            }],
+            cached_specs: vec![],
+            rollouts: Vec::new(),
+            resource_usage: ResourceUsage {
+                cpu_used_millicores: 0,
+                memory_used_mb: 0,
+                disk_used_mb: 0,
+                gpu_used: 0,
+                gpu_total: 0,
+                allocated_ports: vec![],
+                cpu_total_millicores: 1000,
+                memory_total_mb: 1024,
+            },
+            event_log: vec![],
+            job_reservations: Default::default(),
+            capacity_refusals: Vec::new(),
+        };
+        let mut reports = crate::reporting::aggregator::AggregatedState::default();
+        reports.reports.insert(node.clone(), report);
+        reports.receive_deadlines.insert(
+            node.clone(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+        );
+        reports
+    }
+
+    /// #3098: the drain's API and the OS rollout build a node's activity
+    /// from the same two sources with this one function. A chunk count the
+    /// leader can't vouch for stays unknown, and so does a stale report;
+    /// only a node that has left is taken to run nothing.
+    #[test]
+    fn a_nodes_activity_is_unknown_unless_its_report_and_its_chunk_count_are_both_fresh() {
+        let node = NodeId::new("n1");
+        let reports = reports_with(&node);
+        let web = DrainWorkload {
+            app: AppId::new("web", "default"),
+            ordinal: 3,
+        };
+
+        assert_eq!(
+            node_activity(&reports, &node, Some(2), true),
+            Some(NodeActivity {
+                replicas: vec![web],
+                job_chunks: 2,
+            })
+        );
+        assert_eq!(
+            node_activity(&reports, &node, None, true),
+            None,
+            "an unknown chunk count is not zero"
+        );
+        let mut stale = reports.clone();
+        stale.stale_nodes.insert(node.clone());
+        assert_eq!(node_activity(&stale, &node, Some(0), true), None);
+        let unheard = crate::reporting::aggregator::AggregatedState::default();
+        assert_eq!(node_activity(&unheard, &node, Some(0), true), None);
+
+        // A node that has left runs nothing, whatever is missing.
+        assert_eq!(
+            node_activity(&unheard, &node, None, false),
+            Some(NodeActivity::default())
+        );
     }
 
     /// #3098: a requeued chunk leaves the node in the council's state the
