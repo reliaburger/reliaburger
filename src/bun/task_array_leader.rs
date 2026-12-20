@@ -3922,7 +3922,11 @@ mod tests {
         // node learnt of it from the next tick's request, a whole interval
         // later. With one tick and no second for an hour, the tasks run
         // only if the grant goes out in the tick that commits it.
-        let data = tempfile::tempdir().unwrap();
+        // Not a `TempDir`: a node sync the stopped leader loop gave up on
+        // keeps running on its blocking thread, and would create
+        // `task-arrays/control.fence` again after this body deleted it
+        // (#3119, as #3039).
+        let data = crate::process_scratch::ScratchDir::new();
         let executed = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (service, shutdown) = one_tick_leader(data.path(), Arc::clone(&executed), 40).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
