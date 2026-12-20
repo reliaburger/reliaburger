@@ -749,11 +749,55 @@ result it has just read. Dropping first makes "finished" imply "not live".
 The count rides in every sync answer, as `NodeSyncResponse::live_chunks`, and
 covers every run, listed in the call or not: a cancelled run's chunks count
 until they've stopped too. The leader keeps the latest in `LiveChunkCounts`,
-with one rule that took a second look to get right. A count stands only while
-it answers the *last* call sent to that node. A call may tell a node about
-chunks it hasn't started yet, so an older answer can be too low, and from the
-moment a call goes out the node's count is unknown until it answers. Unknown
-is `awaiting_report`, never zero. A leader with nothing to tell a node used
+with one rule that took three looks to get right.
+
+The first version kept the latest answer, full stop, and that was wrong in
+one direction: a call may tell a node about chunks it hasn't started yet, so
+an answer from before that call can be too low. The second version
+overcorrected. It made a node's count unknown from the moment *any* call
+went out until the node answered it. That was safe, and it made `drained`
+blink. The leader calls every node on every sync round while any run is
+active, so for a millisecond or two per round a drained node's count was
+unknown, and a status read in that window said `draining`. On a quickstart
+cluster it showed once in fourteen reads, enough to fail a script that
+checks the phase right after `relish drain` exits 0.
+
+The fix came from asking what can actually raise a node's count. A node
+starts a chunk only when a call lists one it isn't running. So we keep,
+beside each answer, what the call it answered told the node it holds:
+
+```rust
+pub fn asked(&mut self, node: &NodeId, held: &HeldSet) {
+    let count = self.nodes.entry(node.clone()).or_default();
+    if count
+        .answer
+        .as_ref()
+        .is_some_and(|(answered, _)| answered != held)
+    {
+        count.answer = None;
+    }
+    count.told = held.clone();
+}
+```
+
+`Option::is_some_and` takes a closure and answers `true` only for a `Some`
+whose value passes it, which saves a `match` with a `None => false` arm. A
+call that tells the node the same chunks as the one it last answered leaves
+the answer standing: nothing in it can start anything, so the answer can
+only be too high for a moment (a chunk finished since), never too low. A
+call that tells it anything different, more chunks or fewer, makes the
+count unknown until the node answers that. More, because of the grant.
+Fewer, because a count taken before a requeue shouldn't pass for one taken
+after. And once an answer is dropped it stays dropped until a real answer
+replaces it: telling the node the old thing again doesn't bring the old
+answer back, because a call that got no answer may still have been acted
+on.
+
+Does that hold for a drain in particular? The node is drained when the
+council holds none of its work there and its count is a known zero. From
+then on every call tells it the same thing, nothing, so the zero stands for
+as long as the node holds nothing. Unknown is still `awaiting_report`, never
+zero, and a new leader still starts with no answers at all. A leader with nothing to tell a node used
 to skip its call; now it keeps calling until the node says zero, or a chunk
 killed just as its run ended would hold a drain open for ever.
 
@@ -985,8 +1029,12 @@ a cancel ends them: a chunk taken back is stopped and counted until it has, so
 is a chunk of a run the leader no longer lists, and a finished chunk waiting
 to be retired isn't;
 `live_chunks_are_counted_by_run_and_a_run_with_none_is_not_listed` runs two
-runs and takes chunks back from each. `a_nodes_live_chunk_count_is_unknown_until_it_answers_the_last_call`
-pins the leader's rule, and a snapshot pins what `relish drain status` prints
+runs and takes chunks back from each. `a_nodes_live_chunk_count_is_unknown_until_it_answers_what_it_was_last_told`
+and `a_call_that_tells_a_node_nothing_new_leaves_its_answer_standing` pin the
+leader's rule from both sides, `a_drained_node_stays_drained_while_the_leader_keeps_calling_it`
+runs sync rounds over a drained node's status, the cluster test reads a
+drained node's status as fast as the API answers for three seconds and
+fails on anything but `drained`, and a snapshot pins what `relish drain status` prints
 for three runs. The state
 machine's tests write `DrainStart` and `Uncordon` and check the mark moves
 with them (one `Uncordon` clears the operator's mark and the drain together,

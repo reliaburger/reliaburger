@@ -126,32 +126,62 @@ pub struct NodeView {
 /// stopped the chunks the drain took back, which the council's state can't
 /// say: there, a requeued chunk left the node the moment it was requeued.
 ///
-/// A count stands only while it answers the last call sent to the node.
-/// A call may tell a node about chunks it hasn't started yet, so from the
-/// moment one goes out the older count may be too low, and the node's
-/// count is unknown until it answers.
+/// An answer stands for as long as every call since has told the node
+/// the same held chunks as the call it answered. A node starts a chunk
+/// only when a call lists one it isn't running, so a call that tells it
+/// nothing new can't raise its count: the answer may be too high for a
+/// moment (a chunk finished since), never too low. So a drained node's
+/// "runs nothing" stays put while the leader keeps calling it (#3134's
+/// status flapped to `draining` whenever a call was out).
+///
+/// A call that tells the node something different, more chunks or fewer,
+/// makes its count unknown from the moment it goes out until the node
+/// answers a call that says the same: after a grant the old count may be
+/// too low, and after a requeue it is from before the requeue. Unknown is
+/// never read as "runs nothing".
 #[derive(Debug, Default)]
 pub struct LiveChunkCounts {
-    /// Each node's chunks by run (batch id); `None` while a call is out.
-    nodes: HashMap<NodeId, Option<BTreeMap<u64, u64>>>,
+    nodes: HashMap<NodeId, NodeChunkCount>,
+}
+
+/// One node's entry in [`LiveChunkCounts`].
+#[derive(Debug, Default)]
+struct NodeChunkCount {
+    /// What the last call sent told the node it holds. One call is out per
+    /// node at a time, so this is the call the next answer answers.
+    told: HeldSet,
+    /// The node's chunks by run (batch id), by its last answer, and what
+    /// the call it answered told it; `None` while the answer is unknown.
+    answer: Option<(HeldSet, BTreeMap<u64, u64>)>,
 }
 
 impl LiveChunkCounts {
-    /// A call went out to `node`.
-    pub fn asked(&mut self, node: &NodeId) {
-        self.nodes.insert(node.clone(), None);
+    /// A call went out to `node`, telling it that it holds `held`.
+    pub fn asked(&mut self, node: &NodeId, held: &HeldSet) {
+        let count = self.nodes.entry(node.clone()).or_default();
+        if count
+            .answer
+            .as_ref()
+            .is_some_and(|(answered, _)| answered != held)
+        {
+            count.answer = None;
+        }
+        count.told = held.clone();
     }
 
     /// `node` answered its call: it still runs `live_chunks`, by run.
     pub fn answered(&mut self, node: &NodeId, live_chunks: BTreeMap<u64, u64>) {
-        self.nodes.insert(node.clone(), Some(live_chunks));
+        let count = self.nodes.entry(node.clone()).or_default();
+        count.answer = Some((count.told.clone(), live_chunks));
     }
 
     /// How many chunks `node` still runs, by run, or `None` when this
-    /// leader can't say: it hasn't called the node yet, or a call is out.
-    /// An empty map is a node known to run nothing.
+    /// leader can't say: it hasn't heard from the node, or it has told the
+    /// node something its last answer doesn't cover. An empty map is a
+    /// node known to run nothing.
     pub fn of(&self, node: &NodeId) -> Option<&BTreeMap<u64, u64>> {
-        self.nodes.get(node)?.as_ref()
+        let (_, live_chunks) = self.nodes.get(node)?.answer.as_ref()?;
+        Some(live_chunks)
     }
 
     /// Whether `node` is known to run nothing, so a leader with nothing to
@@ -2062,12 +2092,13 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
         // Held over the loop only: nothing in it awaits.
         let mut live = state.task_arrays.live_chunks.lock().await;
         live.retain(&target_nodes);
-        // Before this tick's calls go out: an answer to an older call says
-        // nothing about a node this tick calls again.
+        // Before this tick's calls go out, so each answer is paired with
+        // the call it answers.
         note_live_chunks(&mut live, &arrived);
         // Built with the state's lock released (#2444).
         for (node, url, mut request) in round.plan.requests(targets, &memory.templates) {
-            told.insert(node.clone(), held_chunks(&request));
+            let held = held_chunks(&request);
+            told.insert(node.clone(), held.clone());
             if memory.calls.is_waiting_on(&node) {
                 continue;
             }
@@ -2084,7 +2115,7 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
             }
             memory.templates.mark(&node, &request);
             let known = round.known.clone();
-            live.asked(&node);
+            live.asked(&node, &held);
             start_sync(state, &mut memory.calls, node, url, request, known);
         }
     }
@@ -2285,7 +2316,7 @@ async fn send_new_grants(
     for (node, url, mut request) in follow_ups(told, requests, calls) {
         request.version = version;
         templates.mark(&node, &request);
-        live.asked(&node);
+        live.asked(&node, &held_chunks(&request));
         start_sync(state, calls, node, url, request, known.clone());
     }
 }
@@ -4056,34 +4087,88 @@ mod tests {
         }
     }
 
-    /// #3098: a node's count of live chunks stands only while it answers
-    /// the last call sent to it. A leader that hasn't called the node, or
-    /// whose call is still out, can't say what the node runs, and a drain
-    /// must not take that for "nothing".
-    #[test]
-    fn a_nodes_live_chunk_count_is_unknown_until_it_answers_the_last_call() {
-        let mut live = LiveChunkCounts::default();
-        assert_eq!(live.of(&node("a")), None, "never called");
-        live.asked(&node("a"));
-        assert_eq!(live.of(&node("a")), None, "the call is out");
-        let by_run = BTreeMap::from([(7, 1), (9, 1)]);
-        live.answered(&node("a"), by_run.clone());
-        assert_eq!(live.of(&node("a")), Some(&by_run), "which runs, not a sum");
-        assert!(!live.idle(&node("a")), "it is still stopping chunks");
-        // The next call may tell it about chunks it hasn't started: the
-        // whole answer is unknown again, not just one run's count.
-        live.asked(&node("a"));
-        assert_eq!(live.of(&node("a")), None);
-        assert!(!live.idle(&node("a")));
-        live.answered(&node("a"), BTreeMap::new());
-        assert_eq!(live.of(&node("a")), Some(&BTreeMap::new()));
-        assert!(live.idle(&node("a")), "known to run nothing");
+    /// What a call tells a node it holds: these chunks of run 1, at
+    /// attempt 1.
+    fn holding(chunks: &[u32]) -> HeldSet {
+        chunks.iter().map(|chunk| (1, ChunkId(*chunk), 1)).collect()
+    }
 
+    /// #3098: a leader that hasn't heard from a node can't say what it
+    /// runs, and neither can one that has told the node something its last
+    /// answer doesn't cover: after a grant the old count may be too low,
+    /// and after a requeue it is from before the requeue. A drain must not
+    /// take either for "nothing".
+    #[test]
+    fn a_nodes_live_chunk_count_is_unknown_until_it_answers_what_it_was_last_told() {
+        let mut live = LiveChunkCounts::default();
+        let a = node("a");
+        assert_eq!(live.of(&a), None, "never called");
+        live.asked(&a, &holding(&[0, 1]));
+        assert_eq!(live.of(&a), None, "the first call is out");
+        let two = BTreeMap::from([(1, 2)]);
+        live.answered(&a, two.clone());
+        assert_eq!(live.of(&a), Some(&two), "which runs, not a sum");
+        assert!(!live.idle(&a));
+
+        // A grant: the node may start a chunk the old count doesn't have.
+        live.asked(&a, &holding(&[0, 1, 2]));
+        assert_eq!(live.of(&a), None, "the count may be too low");
+        live.answered(&a, BTreeMap::from([(1, 3)]));
+
+        // A requeue: the count is from before it, and isn't read as current.
+        live.asked(&a, &holding(&[]));
+        assert_eq!(live.of(&a), None, "a count from before the requeue");
+        assert!(!live.idle(&a));
+        // The node says it is still stopping one of them.
+        let one = BTreeMap::from([(1, 1)]);
+        live.answered(&a, one.clone());
+        assert_eq!(live.of(&a), Some(&one));
+
+        // A call that told it something new and got no answer: it may have
+        // acted on it. Telling it the old thing again doesn't bring the
+        // old answer back.
+        live.asked(&a, &holding(&[5]));
+        assert_eq!(live.of(&a), None);
+        live.asked(&a, &holding(&[]));
+        assert_eq!(live.of(&a), None, "nothing vouches for the old answer now");
+        live.answered(&a, BTreeMap::new());
+        assert!(live.idle(&a), "known to run nothing");
+
+        live.asked(&node("b"), &holding(&[]));
         live.answered(&node("b"), BTreeMap::new());
         live.retain(&[node("b")]);
-        assert_eq!(live.of(&node("a")), None, "it left the cluster");
+        assert_eq!(live.of(&a), None, "it left the cluster");
         live.clear();
         assert_eq!(live.of(&node("b")), None, "this node stopped leading");
+    }
+
+    /// The integration check of #3134 saw a drained node's status flap to
+    /// `draining` whenever the leader had a call out to it. A call that
+    /// tells a node the same held chunks as the one it last answered can't
+    /// make it start anything, so its answer stands while that call is out.
+    #[test]
+    fn a_call_that_tells_a_node_nothing_new_leaves_its_answer_standing() {
+        let mut live = LiveChunkCounts::default();
+        let a = node("a");
+        live.asked(&a, &holding(&[]));
+        live.answered(&a, BTreeMap::new());
+        for _round in 0..3 {
+            live.asked(&a, &holding(&[]));
+            assert!(live.idle(&a), "a call is out, and it still runs nothing");
+            live.answered(&a, BTreeMap::new());
+            assert!(live.idle(&a));
+        }
+
+        // The same holds for a node at work: its count stands between
+        // calls that tell it the same chunks.
+        live.asked(&a, &holding(&[0]));
+        let one = BTreeMap::from([(1, 1)]);
+        live.answered(&a, one.clone());
+        live.asked(&a, &holding(&[0]));
+        assert_eq!(live.of(&a), Some(&one));
+        // A failed call that told it nothing new changes nothing either.
+        live.asked(&a, &holding(&[0]));
+        assert_eq!(live.of(&a), Some(&one));
     }
 
     #[test]

@@ -2388,6 +2388,32 @@ async fn a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_bac
         "cluster_task_arrays: drained {drained_name}; a status caught requeued chunks still \
          stopping: {saw_stopping}"
     );
+    // Drained stays drained (the integration check of #3134): the run goes
+    // on elsewhere, so the leader calls this node on every 100 ms sync
+    // round, and no read may catch it "draining" again while a call is out.
+    // Read as fast as the API answers, across some thirty rounds.
+    let sampling = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut samples = 0u32;
+    while tokio::time::Instant::now() < sampling {
+        let status: Value = http
+            .get(api(
+                &nodes[leader],
+                &format!("/v1/nodes/{drained_name}/drain"),
+            ))
+            .bearer_auth(&created.plaintext)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            status["phase"], "drained",
+            "a drained node read as not drained on sample {samples}: {status}"
+        );
+        samples += 1;
+    }
+    eprintln!("cluster_task_arrays: {drained_name} stayed drained across {samples} reads");
     assert!(
         saw_the_run_named,
         "no status named run {batch_id} while the node still ran its chunks"

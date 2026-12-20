@@ -1031,6 +1031,52 @@ mod tests {
         }
     }
 
+    /// The integration check of #3134: once a node is drained, its status
+    /// stays `drained` while the leader keeps calling it, round after
+    /// round, with a call out or not. Before, every call made the node's
+    /// chunk count unknown until it answered, and the phase flapped to
+    /// `draining`. A requeue in between still makes it wait.
+    #[test]
+    fn a_drained_node_stays_drained_while_the_leader_keeps_calling_it() {
+        use crate::bun::task_array_leader::{HeldSet, LiveChunkCounts};
+        use crate::meat::task_array::ChunkId;
+        let node = NodeId::new("n1");
+        let mut reports = reports_with(&node);
+        reports.reports.get_mut(&node).unwrap().running_apps.clear();
+        let mut desired = crate::council::types::DesiredState::default();
+        draining(&mut desired, "n1", false);
+        let phase = |live: &LiveChunkCounts| {
+            let activity = node_activity(
+                &reports,
+                &node,
+                live.of(&node).cloned(),
+                NodePresence::Present,
+            );
+            status(&desired, "n1", 120, activity).unwrap().phase
+        };
+        let nothing = HeldSet::new();
+        let held: HeldSet = [(7, ChunkId(0), 1)].into_iter().collect();
+
+        let mut live = LiveChunkCounts::default();
+        assert_eq!(phase(&live), DrainPhase::Draining, "not heard from yet");
+        // The drain takes its chunk back, and the node stops it.
+        live.asked(&node, &held);
+        live.answered(&node, BTreeMap::from([(7, 1)]));
+        assert_eq!(phase(&live), DrainPhase::Draining);
+        live.asked(&node, &nothing);
+        assert_eq!(phase(&live), DrainPhase::Draining, "told, not answered");
+        live.answered(&node, BTreeMap::new());
+        assert_eq!(phase(&live), DrainPhase::Drained);
+
+        // Sync rounds go on, for the runs other nodes still work on.
+        for _round in 0..5 {
+            live.asked(&node, &nothing);
+            assert_eq!(phase(&live), DrainPhase::Drained, "a call is out");
+            live.answered(&node, BTreeMap::new());
+            assert_eq!(phase(&live), DrainPhase::Drained);
+        }
+    }
+
     /// #3098: a requeued chunk leaves the node in the council's state the
     /// moment it's requeued, while the node still runs its tasks. The node
     /// isn't drained until it says it runs no chunk.
