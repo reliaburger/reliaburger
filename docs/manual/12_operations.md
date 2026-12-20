@@ -623,9 +623,12 @@ lets the move activate; the source keeps its old copy as
 `<volume>.move-tombstone-<id>-e<epoch>` beside the volume for a day, then
 removes it (sooner with `relish volumes delete`; never while the move waits
 for you to resolve it, and not while an instance of the app runs on that
-node). On this train only
-plain-directory volumes move: an app whose managed volume has a `size` is
-refused, and so is a target whose volumes directory is on Btrfs. A moved
+node). Every kind of
+managed volume moves: a plain directory, a loop-ext4 volume or a Btrfs
+subvolume with a quota. The target gives the copy the kind a new volume of
+that size would get on it (so a loop volume moved onto a Btrfs node becomes
+a subvolume with the same quota), and refuses a sized volume it can't
+enforce (a node without root), before anything stops. A moved
 file never keeps its setuid or setgid bits; sockets and FIFOs stay behind
 (the app makes them again), and extended attributes, ACLs and modification
 times aren't carried yet. Without node certificates a cluster can't tell

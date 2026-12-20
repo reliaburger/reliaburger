@@ -180,7 +180,7 @@ impl MoveGuard {
             self.refuse(&order, reason);
         }
         for order in incoming {
-            let reason = target_refusal(&volumes_dir).await;
+            let reason = target_refusal(&volumes_dir, order.sized).await;
             self.refuse(&order, reason);
         }
     }
@@ -640,25 +640,24 @@ async fn import_volumes(
     })
     .await
     .map_err(|_| "the source didn't send its manifests in time".to_string())??;
-    // Until step 3, only plain-directory volumes move: a volumes directory
-    // on Btrfs would make the switched-in copy a subvolume's place.
-    if crate::grill::btrfs::is_btrfs(&volumes_dir) {
-        return Err(
-            "this node's volumes directory is on Btrfs, and moves carry only plain-directory \
-             volumes so far"
-                .into(),
-        );
-    }
+    // A sized volume reserves its whole size here (a loop image is
+    // allocated in full); an unsized one needs its files.
     let needed: u64 = manifests
         .iter()
-        .flat_map(|manifest| &manifest.entries)
-        .map(|entry| match &entry.kind {
-            crate::moves::volume::EntryKind::File {
-                size,
-                link_of: None,
-                ..
-            } => *size,
-            _ => 0,
+        .map(|manifest| {
+            let files: u64 = manifest
+                .entries
+                .iter()
+                .map(|entry| match &entry.kind {
+                    crate::moves::volume::EntryKind::File {
+                        size,
+                        link_of: None,
+                        ..
+                    } => *size,
+                    _ => 0,
+                })
+                .sum();
+            files.max(manifest.size_bytes.unwrap_or(0))
         })
         .sum();
     // The statvfs field types differ between platforms, so the casts are
@@ -696,6 +695,7 @@ async fn import_volumes(
         let (id, epoch, volume) = (order.id, order.epoch, manifest.volume.clone());
         let written = written.clone();
         let stop = stop.clone();
+        let staging_dir = volumes_dir.clone();
         tokio::task::spawn_blocking(move || {
             let fetch = |path: &str, offset: u64, len: u64| -> std::io::Result<Vec<u8>> {
                 if stop.load(Ordering::Relaxed) {
@@ -722,6 +722,16 @@ async fn import_volumes(
                 })
             };
             let cancelled = |_| stop.load(Ordering::Relaxed);
+            // The staging root, made as this node would make the volume: a
+            // plain directory, a Btrfs subvolume, or a mounted loop image
+            // (#657 step 3).
+            crate::grill::volume::VolumeManager::new(staging_dir)
+                .prepare_move_staging(
+                    &paths.staged,
+                    Path::new(&manifest.volume),
+                    manifest.size_bytes,
+                )
+                .map_err(|error| format!("staging {}: {error}", manifest.volume))?;
             crate::moves::volume::import(&manifest, id, epoch, &paths, fetch, cancelled)
                 .map(|_| ())
                 .map_err(|error| error.to_string())
@@ -747,12 +757,19 @@ async fn switch_in(volumes_dir: &Path, order: &MoveOrder) -> Result<(), String> 
             )
             .map_err(|error| error.to_string())?;
             let paths = crate::moves::volume::MovePaths::of(&live, order.id);
+            let size_bytes = crate::moves::volume::read_receipt(&paths.receipt)
+                .map_err(|error| error.to_string())?
+                .and_then(|receipt| receipt.size_bytes);
+            // A mounted loop staging can't be renamed.
+            crate::grill::volume::release_move_staging(&paths.staged)
+                .map_err(|error| error.to_string())?;
             if !crate::moves::volume::switch(&paths, order.id).map_err(|error| error.to_string())? {
                 return Err(format!("no imported copy of {volume} for {}", order.id));
             }
-            // So the next deploy takes it as provisioned, not as a new
-            // volume to make over it (#657 step 2 review, S2-1).
-            crate::grill::volume::record_moved_plain_volume(&live)
+            // So the next deploy takes it as provisioned, as the backend
+            // this node made it with, not as a new volume to make over it
+            // (#657 step 2 review, S2-1; step 3).
+            crate::grill::volume::record_moved_volume(&live, size_bytes)
                 .map_err(|error| error.to_string())?;
         }
         Ok(())
@@ -776,9 +793,8 @@ async fn clear_staging(volumes_dir: &Path, order: &MoveOrder) -> Result<(), Stri
             )
             .map_err(|error| error.to_string())?;
             let paths = crate::moves::volume::MovePaths::of(&live, order.id);
-            if paths.staged.exists() {
-                std::fs::remove_dir_all(&paths.staged).map_err(|error| error.to_string())?;
-            }
+            crate::grill::volume::discard_move_staging(&paths.staged)
+                .map_err(|error| error.to_string())?;
             match std::fs::remove_file(&paths.receipt) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                     return Err(error.to_string());
@@ -806,6 +822,9 @@ async fn tombstone_source(volumes_dir: &Path, order: &MoveOrder) -> Result<(), S
                 Path::new(volume),
             )
             .map_err(|error| error.to_string())?;
+            // A mounted loop volume can't be renamed; the replica has
+            // stopped here, so nothing uses it.
+            crate::grill::volume::release_moved_source(&live).map_err(|error| error.to_string())?;
             if let Some(tomb) = crate::moves::volume::tombstone(&live, order.id, order.epoch)
                 .map_err(|error| error.to_string())?
                 && !tomb.exists()
@@ -878,13 +897,7 @@ async fn source_refusal(
             // before refusing (#657 step 2 review round 3).
             let recorded = once_more_on_error(|| crate::grill::volume::recorded_backend(&live));
             match recorded {
-                Ok(Some(crate::grill::btrfs::VolumeBackend::Plain)) => {}
-                Ok(Some(backend)) => {
-                    return Some(format!(
-                        "volume {volume} is a {backend:?} volume, and moves carry only plain \
-                         directories so far"
-                    ));
-                }
+                Ok(Some(_)) => {}
                 Ok(None) => {
                     return Some(format!(
                         "volume {volume} has no provisioning record, so this node can't tell \
@@ -910,16 +923,29 @@ fn once_more_on_error<T, E>(mut read: impl FnMut() -> Result<T, E>) -> Result<T,
 }
 
 /// Why this node, as a target, can't import a move's volumes, if it can't.
-async fn target_refusal(volumes_dir: &Path) -> Option<String> {
+async fn target_refusal(volumes_dir: &Path, sized: bool) -> Option<String> {
     let volumes_dir = volumes_dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        crate::grill::btrfs::is_btrfs(&volumes_dir).then(|| {
-            "its volumes directory is on Btrfs, and moves carry only plain directories so far"
-                .to_string()
-        })
+        unenforceable_size(
+            sized,
+            crate::grill::btrfs::is_btrfs(&volumes_dir),
+            cfg!(target_os = "linux") && nix::unistd::geteuid().is_root(),
+        )
     })
     .await
     .unwrap_or_else(|error| Some(format!("checking the volumes directory failed: {error}")))
+}
+
+/// Why a target can't take a move with a sized volume, if it can't: the
+/// backend a fresh sized volume would get here is a plain directory, which
+/// has no limit (#657 step 3; a deploy is refused the same way).
+fn unenforceable_size(sized: bool, on_btrfs: bool, linux_root: bool) -> Option<String> {
+    let backend = crate::grill::btrfs::select_backend(on_btrfs, linux_root, sized);
+    (sized && backend == crate::grill::btrfs::VolumeBackend::Plain).then(|| {
+        "a volume of this move has a size, and this node can't enforce one (it needs root for a \
+         loop-ext4 volume or a Btrfs quota)"
+            .to_string()
+    })
 }
 
 /// Leave one replica out of the assignment.
@@ -1003,6 +1029,27 @@ fn observed(statuses: &[InstanceStatus], moves: &NodeMoves) -> Vec<Observed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #657 step 3: a target takes a sized volume only where a fresh one of
+    /// that size could be enforced: as root, on a loop image or under a
+    /// Btrfs quota.
+    #[test]
+    fn a_target_refuses_a_size_it_cant_enforce_before_anything_stops() {
+        assert!(unenforceable_size(false, false, false).is_none());
+        assert!(
+            unenforceable_size(true, false, true).is_none(),
+            "a loop image"
+        );
+        assert!(
+            unenforceable_size(true, true, true).is_none(),
+            "a Btrfs quota"
+        );
+        assert!(unenforceable_size(true, false, false).is_some(), "no root");
+        assert!(
+            unenforceable_size(true, true, false).is_some(),
+            "Btrfs without root"
+        );
+    }
 
     #[test]
     fn a_check_reads_once_more_before_it_gives_up() {
@@ -1106,6 +1153,7 @@ mod tests {
             phase: MovePhase::RecoveryRequired,
             volumes: vec!["/data".into()],
             peer: Some(crate::meat::NodeId("b".into())),
+            sized: false,
         }];
         let http = crate::cluster::ClusterHttp::plaintext();
         let (_directory_tx, directory) =
@@ -1194,6 +1242,7 @@ mod tests {
                         id: MoveId(1),
                         volumes: Vec::new(),
                         peer: None,
+                        sized: false,
                         replica: web(1),
                         epoch: 0,
                         phase,

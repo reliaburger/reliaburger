@@ -47,6 +47,9 @@ pub struct MoveOrder {
     /// a source. A target fetches the volumes from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer: Option<NodeId>,
+    /// Whether one of the volumes has a size the target must enforce.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sized: bool,
 }
 
 /// The moves one node takes part in.
@@ -464,6 +467,7 @@ mod tests {
             phase,
             volumes: Vec::new(),
             peer: None,
+            sized: false,
         }
     }
 

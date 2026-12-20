@@ -1,6 +1,6 @@
 # Moves: carrying a replica to another node
 
-**Status:** Partly shipped: being built for 0.4.1 ([#657](https://github.com/reliaburger/reliaburger/issues/657)): step 1's record and fences are in the code; the orchestration, volume transfer (step 2) and the loop-ext4 and Btrfs backends (step 3) are not yet.
+**Status:** Partly shipped: being built for 0.4.1 ([#657](https://github.com/reliaburger/reliaburger/issues/657)): step 1's record and fences are in the code; the orchestration, volume transfer (step 2) and the loop-ext4 and Btrfs backends (step 3) are on their review branches.
 **Reconciled against:** not reconciled
 **Sketches:** the `relish move` commands, volume transfer and everything under "Open seams"
 
@@ -125,14 +125,28 @@ with the volume transfer in step 2.
 
 A volume app may move unless another of its replicas uses the app's volume
 on the source or the target (a managed volume is per app per node;
-`SharedVolume`), or one of its managed volumes has a `size` (`SizedVolume`:
-loop-ext4 and Btrfs quota volumes are step 3). Its record says it
-`carries_volumes` and which, and the leader then takes `SourceFenced` to
-`StateReady` only on the target's `Imported` report. The source refuses to
-serve a volume whose record names another backend than a plain directory,
-and the target refuses to import onto a volumes directory on Btrfs, so a
-copy never lands where a later deploy would make a different volume over
-it.
+`SharedVolume`). Its record says it `carries_volumes`, which, and whether
+one has a size (`sized_volumes`), and the leader then takes `SourceFenced`
+to `StateReady` only on the target's `Imported` report.
+
+Every backend moves (step 3). The data always travels as the verified file
+tree; what changes is how each end holds it. The source's manifest carries
+the volume's recorded size, under the digest, and for a loop-ext4 volume
+leaves out the filesystem's own `lost+found`. The source mounts a loop
+volume's image before it walks it (after a reboot nothing has, and the walk
+would read the empty mountpoint), and unmounts it before it renames it to
+its tombstone, image and record with it. The target makes its staging with
+the backend a fresh volume of that size would get on that node
+(`VolumeManager::prepare_move_staging`, through the same `select_backend` a
+deploy uses): a plain directory, a Btrfs subvolume with the quota, or a
+loop image of the size mounted at the staging path. The import fills that
+root rather than replacing it. At the switch the target unmounts a loop
+staging, renames the image with the directory, and records the volume with
+the backend it made and the moved size, so the next deploy takes it as
+provisioned (and remounts a loop image as it would after a reboot). So a
+volume can change backend as it moves, a loop volume onto a Btrfs node
+becoming a subvolume with the same quota, and always gets the one that node
+would have given it.
 
 The import deadline measures a stall, not the volume's size: the target
 reports `Importing` with the bytes it has written, and every bit of progress
@@ -144,8 +158,9 @@ before activation, sees an import that keeps copying as alive.
 
 Each node checks, before the source stops anything, that it can carry the
 move (`MoveGuard::vet`, before `admit` in every pass): a source serves only
-volumes recorded as plain directories, and on a cluster without node
-certificates only with its own opt-in; a target can't import onto Btrfs. A
+volumes with a provisioning record, and on a cluster without node
+certificates only with its own opt-in; a target refuses a sized volume it
+can't enforce (no root, so neither a loop image nor a Btrfs quota). A
 node that can't says so (`MoveReport::Refused`); a refusing source never
 fences, a refusing target never reports `Prepared`, and the leader cancels
 the move in `Requested` or `Prepared`, so the replica never stops for a move
@@ -249,8 +264,8 @@ directory sync, receipt write and receipt rename, and check that exactly one
 copy is authoritative: before the receipt the source's; from it on the
 target's, which the switch completes.
 
-Not yet: loop-ext4 and Btrfs backends (step 3), xattrs and ACLs, pulling
-the image while the move is prepared, and a resumable transfer (an interrupted import starts again).
+Not yet: xattrs and ACLs, pulling the image while the move is prepared
+([#3142](https://github.com/reliaburger/reliaburger/issues/3142)), and a resumable transfer (an interrupted import starts again).
 
 ## Activation is a one-way door
 

@@ -282,6 +282,7 @@ impl Simulation {
                 phase: record.phase,
                 volumes: Vec::new(),
                 peer: None,
+                sized: false,
             };
             if record.source == me {
                 moves.outgoing.push(order.clone());

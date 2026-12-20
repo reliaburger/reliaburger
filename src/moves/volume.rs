@@ -103,7 +103,12 @@ pub struct VolumeManifest {
     pub root: RootMeta,
     /// Every entry, parents before children.
     pub entries: Vec<Entry>,
-    /// The SHA-256 of the move, the epoch, the volume and every entry.
+    /// The volume's size limit, from its provisioning record (loop-ext4 or
+    /// a Btrfs quota); `None` for an unsized volume (#657 step 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    /// The SHA-256 of the move, the epoch, the volume, its size and every
+    /// entry.
     pub digest: String,
 }
 
@@ -216,10 +221,26 @@ impl VolumeManifest {
             &self.volume,
             self.root,
             &self.entries,
+            self.size_bytes,
         );
         // Plain data: serialising can't fail.
         hasher.update(serde_json::to_vec(&unsigned).unwrap_or_default());
         hex::encode(hasher.finalize())
+    }
+
+    /// The manifest for a volume of `size_bytes` whose root is a
+    /// filesystem's own root (a loop-ext4 volume), which leaves out that
+    /// filesystem's `lost+found`: the target's filesystem has its own. Signs
+    /// it again. Source side.
+    pub fn shaped(mut self, size_bytes: Option<u64>, filesystem_root: bool) -> Self {
+        if filesystem_root {
+            self.entries.retain(|entry| {
+                entry.path != "lost+found" && !entry.path.starts_with("lost+found/")
+            });
+        }
+        self.size_bytes = size_bytes;
+        self.digest = self.compute_digest();
+        self
     }
 
     /// Refuse a manifest that isn't for `move_id` at `epoch`, or that could
@@ -345,6 +366,7 @@ pub fn build_manifest(
         volume: volume.to_string(),
         root: root_meta,
         entries,
+        size_bytes: None,
         digest: String::new(),
     };
     manifest.digest = manifest.compute_digest();
@@ -525,12 +547,46 @@ fn sidecar_of(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Rename `from` to `to` with its provisioning record, if it has one.
+/// A loop volume's image beside it, `<volume>.img` (#657 step 3).
+pub fn image_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".img");
+    path.with_file_name(name)
+}
+
+/// Remove everything inside `dir`, keeping `dir` itself. Never follows a
+/// symlink. Blocking.
+fn clear_contents(dir: &Path) -> Result<(), TransferError> {
+    let entries = fs::read_dir(dir).map_err(io_error(format!("read {}", dir.display())))?;
+    for entry in entries {
+        let entry = entry.map_err(io_error(format!("read {}", dir.display())))?;
+        let path = entry.path();
+        let is_dir = entry
+            .file_type()
+            .map_err(io_error(format!("read {}", path.display())))?
+            .is_dir();
+        let removed = if is_dir {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        removed.map_err(io_error(format!("clear {}", path.display())))?;
+    }
+    Ok(())
+}
+
+/// Rename `from` to `to` with its provisioning record and its loop image,
+/// if it has them. Each part is renamed only if it's still there, so a
+/// rename a crash interrupted finishes when run again.
 fn rename_with_sidecar(from: &Path, to: &Path) -> Result<(), TransferError> {
-    let record = sidecar_of(from);
-    if record.exists() {
-        fs::rename(&record, sidecar_of(to))
-            .map_err(io_error(format!("move {} aside", record.display())))?;
+    for (part, target) in [
+        (sidecar_of(from), sidecar_of(to)),
+        (image_path(from), image_path(to)),
+    ] {
+        if part.exists() {
+            fs::rename(&part, &target)
+                .map_err(io_error(format!("move {} aside", part.display())))?;
+        }
     }
     fs::rename(from, to).map_err(io_error(format!("rename {}", from.display())))
 }
@@ -551,6 +607,9 @@ pub struct Receipt {
     pub epoch: u64,
     /// The manifest's digest: what the staged copy holds.
     pub manifest_digest: String,
+    /// The volume's size limit, which its record takes at the switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
 }
 
 /// Where an import can be told to fail, for the crash tests: after each
@@ -594,14 +653,17 @@ pub fn import(
     {
         return Ok(receipt);
     }
-    if paths.staged.exists() {
-        fs::remove_dir_all(&paths.staged)
-            .map_err(io_error(format!("clear {}", paths.staged.display())))?;
-    }
+    // The target may have made the staging root itself (a Btrfs subvolume,
+    // or a loop image mounted there): fill it, clearing what an earlier
+    // attempt left, rather than replace it.
     let parent = paths.staged.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(parent).map_err(io_error(format!("create {}", parent.display())))?;
-    fs::create_dir(&paths.staged)
-        .map_err(io_error(format!("create {}", paths.staged.display())))?;
+    if paths.staged.is_dir() {
+        clear_contents(&paths.staged)?;
+    } else {
+        fs::create_dir_all(parent).map_err(io_error(format!("create {}", parent.display())))?;
+        fs::create_dir(&paths.staged)
+            .map_err(io_error(format!("create {}", paths.staged.display())))?;
+    }
 
     let stop = |step: Step, crash: &mut dyn FnMut(Step) -> bool| -> Result<(), TransferError> {
         if crash(step) {
@@ -659,6 +721,7 @@ pub fn import(
         move_id,
         epoch,
         manifest_digest: manifest.digest.clone(),
+        size_bytes: manifest.size_bytes,
     };
     let bytes = serde_json::to_vec(&receipt).map_err(|error| TransferError::Io {
         context: "encode the receipt".into(),
@@ -829,6 +892,10 @@ pub fn switch(paths: &MovePaths, id: MoveId) -> Result<bool, TransferError> {
                     .map_err(io_error("move a stale volume record aside"))?;
                 sync_dir(parent)?;
             }
+            if image_path(&paths.staged).exists() {
+                fs::rename(image_path(&paths.staged), image_path(&paths.live))
+                    .map_err(io_error("move the staged loop image in"))?;
+            }
             fs::rename(&paths.staged, &paths.live)
                 .map_err(io_error(format!("rename {}", paths.staged.display())))?;
             sync_dir(parent)?;
@@ -998,6 +1065,7 @@ mod tests {
                     gid: 0,
                 },
                 entries: entries.clone(),
+                size_bytes: None,
                 digest: String::new(),
             });
             let paths = MovePaths::of(&target.path().join("data"), ID);
@@ -1143,6 +1211,97 @@ mod tests {
         assert!(tomb.ends_with("data.move-tombstone-m7-e3"));
         assert_eq!(tombstone(&live, ID, 3).unwrap(), Some(tomb.clone()));
         assert_eq!(fs::read(tomb.join("x")).unwrap(), b"x");
+    }
+
+    /// #657 step 3: a loop volume's image travels with its directory and
+    /// record, at the switch and into the tombstone, so the next deploy
+    /// mounts the moved image and nothing claims an image that isn't there.
+    #[test]
+    fn a_loop_image_travels_with_its_volume() {
+        let source = tempfile::tempdir().unwrap();
+        sample(source.path());
+        let manifest = build_manifest(source.path(), ID, 3, "/data").unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let live = target.path().join("data");
+        let paths = MovePaths::of(&live, ID);
+        fs::create_dir_all(&paths.staged).unwrap();
+        fs::write(image_path(&paths.staged), b"staged image").unwrap();
+        import(&manifest, ID, 3, &paths, local_fetch(source.path()), |_| {
+            false
+        })
+        .unwrap();
+        assert!(switch(&paths, ID).unwrap());
+        assert_eq!(fs::read(image_path(&live)).unwrap(), b"staged image");
+        assert!(!image_path(&paths.staged).exists());
+
+        let tomb = tombstone(&live, ID, 3).unwrap().unwrap();
+        assert_eq!(fs::read(image_path(&tomb)).unwrap(), b"staged image");
+        assert!(!image_path(&live).exists());
+    }
+
+    /// The target makes its staging root itself (a Btrfs subvolume, or a
+    /// loop image mounted there), so an import fills that root rather than
+    /// replacing it, clearing what an earlier attempt left inside.
+    #[test]
+    fn an_import_fills_a_staging_root_made_for_it() {
+        let source = tempfile::tempdir().unwrap();
+        sample(source.path());
+        let manifest = build_manifest(source.path(), ID, 3, "/data").unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let paths = MovePaths::of(&target.path().join("data"), ID);
+        fs::create_dir_all(paths.staged.join("left/over")).unwrap();
+        let root = fs::metadata(&paths.staged).unwrap().ino();
+        import(&manifest, ID, 3, &paths, local_fetch(source.path()), |_| {
+            false
+        })
+        .unwrap();
+        assert_eq!(
+            fs::metadata(&paths.staged).unwrap().ino(),
+            root,
+            "the same root"
+        );
+        assert!(!paths.staged.join("left").exists());
+        assert_eq!(
+            fs::read(paths.staged.join("db/PG_VERSION")).unwrap(),
+            b"16\n"
+        );
+    }
+
+    /// A loop volume's root is an ext4 filesystem's root, which has its own
+    /// `lost+found`: the manifest leaves it out (the target's filesystem has
+    /// one), and carries the volume's size, under the digest.
+    #[test]
+    fn a_filesystem_roots_manifest_leaves_out_lost_and_found_and_carries_the_size() {
+        let source = tempfile::tempdir().unwrap();
+        sample(source.path());
+        fs::create_dir(source.path().join("lost+found")).unwrap();
+        fs::write(source.path().join("lost+found/#12"), b"x").unwrap();
+        let manifest = build_manifest(source.path(), ID, 3, "/data")
+            .unwrap()
+            .shaped(Some(1 << 30), true);
+        assert!(
+            manifest
+                .entries
+                .iter()
+                .all(|entry| !entry.path.starts_with("lost+found"))
+        );
+        assert_eq!(manifest.size_bytes, Some(1 << 30));
+        manifest.validate(ID, 3).unwrap();
+        let mut altered = manifest.clone();
+        altered.size_bytes = Some(1 << 20);
+        assert!(
+            altered.validate(ID, 3).is_err(),
+            "the size is under the digest"
+        );
+
+        let target = tempfile::tempdir().unwrap();
+        let paths = MovePaths::of(&target.path().join("data"), ID);
+        let receipt = import(&manifest, ID, 3, &paths, local_fetch(source.path()), |_| {
+            false
+        })
+        .unwrap();
+        assert_eq!(receipt.size_bytes, Some(1 << 30));
+        assert_eq!(read_receipt(&paths.receipt).unwrap(), Some(receipt));
     }
 
     /// #657 step 2 review round 2, R2S-3: a cancelled move stops its

@@ -605,6 +605,63 @@ impl VolumeManager {
         Ok(())
     }
 
+    /// Make the staging root a cold move imports a volume of `size_bytes`
+    /// into (#657 step 3), with the backend a fresh volume of that size
+    /// would get on this node: a plain directory, a Btrfs subvolume with
+    /// its quota, or a loop image of that size mounted there. A staging an
+    /// earlier attempt made is used again. A size this node can't enforce
+    /// is refused, as a deploy of it would be. Blocking.
+    pub(crate) fn prepare_move_staging(
+        &self,
+        staged: &Path,
+        mount_path: &Path,
+        size_bytes: Option<u64>,
+    ) -> Result<super::btrfs::VolumeBackend, VolumeError> {
+        use super::btrfs::VolumeBackend;
+        let backend = super::btrfs::select_backend(
+            super::btrfs::is_btrfs(&self.volumes_dir),
+            cfg!(target_os = "linux") && is_root(),
+            size_bytes.is_some(),
+        );
+        let size = size_bytes.map(|bytes| format!("{bytes} bytes"));
+        refuse_unenforced_size(backend, mount_path, size.as_deref())?;
+        match backend {
+            VolumeBackend::Plain => std::fs::create_dir_all(staged)?,
+            VolumeBackend::BtrfsSubvolume if !staged.exists() => {
+                if let Some(parent) = staged.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                super::btrfs::create_subvolume(staged, size_bytes, &self.volumes_dir).map_err(
+                    |reason| VolumeError::CreateFailed {
+                        path: staged.display().to_string(),
+                        reason,
+                    },
+                )?;
+            }
+            VolumeBackend::BtrfsSubvolume => {}
+            VolumeBackend::LoopMount => {
+                std::fs::create_dir_all(staged)?;
+                if loop_image_path(staged).is_file() {
+                    self.remount_loop(staged)?;
+                } else if let Some(bytes) = size_bytes {
+                    self.setup_loop_mount(staged, bytes)?;
+                }
+            }
+        }
+        Ok(backend)
+    }
+
+    /// Make a volume ready for a cold move to read (#657 step 3): a loop
+    /// volume's image must be mounted, or the move would read the empty
+    /// mountpoint beneath it (after a reboot nothing has mounted it yet).
+    /// Blocking.
+    pub(crate) fn prepare_move_source(&self, host_path: &Path) -> Result<(), VolumeError> {
+        if recorded_backend(host_path)? == Some(super::btrfs::VolumeBackend::LoopMount) {
+            self.remount_loop(host_path)?;
+        }
+        Ok(())
+    }
+
     /// Mount a provisioned loop volume's image again if it isn't mounted.
     #[cfg(target_os = "linux")]
     fn remount_loop(&self, path: &Path) -> Result<(), VolumeError> {
@@ -769,21 +826,96 @@ pub(crate) fn recorded_backend(
     Ok(read_sidecar(host_path)?.map(|sidecar| sidecar.backend))
 }
 
-/// Record a volume a cold move switched in (#657) as a plain directory, so
-/// the next deploy takes it as provisioned instead of making a new one
-/// over it. A record already there is left alone.
-pub(crate) fn record_moved_plain_volume(host_path: &Path) -> Result<(), VolumeError> {
+/// A volume's recorded backend and size, if it has a record (#657 step 3:
+/// the source's manifest carries the size).
+pub(crate) fn recorded_volume(
+    host_path: &Path,
+) -> Result<Option<(super::btrfs::VolumeBackend, Option<u64>)>, VolumeError> {
+    Ok(read_sidecar(host_path)?
+        .map(|sidecar| (sidecar.backend, recorded_size(host_path, &sidecar))))
+}
+
+/// Unmount a loop-backed move staging before the switch renames it: a
+/// mountpoint can't be renamed. Nothing to do for any other staging.
+/// Blocking.
+pub(crate) fn release_move_staging(staged: &Path) -> Result<(), VolumeError> {
+    unmount_if_mounted(staged)
+}
+
+/// Unmount a loop volume before the source renames it to its tombstone.
+/// Blocking.
+pub(crate) fn release_moved_source(host_path: &Path) -> Result<(), VolumeError> {
+    if loop_image_path(host_path).is_file() {
+        unmount_if_mounted(host_path)?;
+    }
+    Ok(())
+}
+
+/// Remove a move's staging, whatever made it: unmount a loop image and
+/// remove it, then the root (a Btrfs subvolume's root goes with `rmdir`
+/// once empty, as root). Blocking.
+pub(crate) fn discard_move_staging(staged: &Path) -> Result<(), VolumeError> {
+    unmount_if_mounted(staged)?;
+    let image = loop_image_path(staged);
+    if image.exists() {
+        std::fs::remove_file(&image)?;
+    }
+    if staged.exists() {
+        std::fs::remove_dir_all(staged)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn unmount_if_mounted(path: &Path) -> Result<(), VolumeError> {
+    if !super::rootfs::is_mountpoint(path) {
+        return Ok(());
+    }
+    let status = std::process::Command::new("umount").arg(path).status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(VolumeError::CreateFailed {
+            path: path.display().to_string(),
+            reason: "umount failed".to_string(),
+        })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unmount_if_mounted(_path: &Path) -> Result<(), VolumeError> {
+    Ok(())
+}
+
+/// Record a volume a cold move switched in (#657) as this node made its
+/// staging: a loop image beside it is a loop volume of `size_bytes`, a
+/// Btrfs volumes directory (as root) a subvolume with that quota, anything
+/// else a plain directory. The next deploy then takes it as provisioned
+/// instead of making a new one over it. A record already there is left
+/// alone.
+pub(crate) fn record_moved_volume(
+    host_path: &Path,
+    size_bytes: Option<u64>,
+) -> Result<(), VolumeError> {
+    use super::btrfs::VolumeBackend;
     if read_sidecar(host_path)?.is_some() {
         return Ok(());
     }
+    let backend = if loop_image_path(host_path).is_file() {
+        VolumeBackend::LoopMount
+    } else if cfg!(target_os = "linux") && is_root() && super::btrfs::is_btrfs(host_path) {
+        VolumeBackend::BtrfsSubvolume
+    } else {
+        VolumeBackend::Plain
+    };
     write_sidecar(
         host_path,
         &VolumeSidecar {
             schema: 1,
-            backend: super::btrfs::VolumeBackend::Plain,
+            backend,
             owner: None,
-            quota_bytes: None,
-            size_bytes: None,
+            quota_bytes: size_bytes.filter(|_| backend == VolumeBackend::BtrfsSubvolume),
+            size_bytes,
             retiring: false,
         },
     )
@@ -806,11 +938,21 @@ fn set_aside_move_leftovers(host_path: &Path) -> Result<(), VolumeError> {
         let Some(id) = entry_name.strip_prefix(&prefix) else {
             continue;
         };
+        if id.ends_with(".img") {
+            continue; // renamed with its directory below
+        }
         let orphan = parent.join(format!("{name}.move-orphan-{id}"));
+        // A loop staging is mounted while it imports, and a mountpoint
+        // can't be renamed; its image goes with it (#657 step 3).
+        unmount_if_mounted(&entry.path())?;
+        let image = loop_image_path(&entry.path());
+        if image.is_file() {
+            std::fs::rename(&image, loop_image_path(&orphan))?;
+        }
         if !orphan.exists() {
             std::fs::rename(entry.path(), &orphan)?;
         }
-        record_moved_plain_volume(&orphan)?;
+        record_moved_volume(&orphan, None)?;
         let receipt = parent.join(format!("{name}.move-receipt-{id}.json"));
         match std::fs::remove_file(&receipt) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -1364,6 +1506,110 @@ mod tests {
         assert!(!dir.path().join("default/db/data").exists());
     }
 
+    /// #657 step 3: a target makes its staging with the backend a fresh
+    /// volume of that size would get on this node. Unprivileged and off
+    /// Btrfs that's a plain directory, so a sized volume is refused, as a
+    /// deploy of it would be, before any byte is copied.
+    #[test]
+    fn move_staging_takes_the_backend_a_fresh_volume_would_and_refuses_an_unenforced_size() {
+        if is_root() {
+            return; // the root path is `move_staging_for_a_sized_volume_is_a_mounted_loop_image`
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let staged = dir.path().join("default/db/data.move-staged-m4");
+        assert_eq!(
+            manager
+                .prepare_move_staging(&staged, Path::new("/data"), None)
+                .unwrap(),
+            super::super::btrfs::VolumeBackend::Plain
+        );
+        assert!(staged.is_dir());
+        let sized = dir.path().join("default/db/logs.move-staged-m4");
+        let error = manager
+            .prepare_move_staging(&sized, Path::new("/logs"), Some(1 << 30))
+            .unwrap_err();
+        assert!(
+            matches!(error, VolumeError::SizeUnenforceable { .. }),
+            "{error}"
+        );
+    }
+
+    /// The switched-in copy's record says how this node made it: a loop
+    /// image beside it is a loop volume of the moved size; otherwise a
+    /// plain directory (off Btrfs).
+    #[test]
+    fn a_moved_volumes_record_says_how_this_node_made_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("default/db/data");
+        std::fs::create_dir_all(&plain).unwrap();
+        record_moved_volume(&plain, None).unwrap();
+        assert_eq!(
+            recorded_volume(&plain).unwrap(),
+            Some((super::super::btrfs::VolumeBackend::Plain, None))
+        );
+        let looped = dir.path().join("default/db/logs");
+        std::fs::create_dir_all(&looped).unwrap();
+        std::fs::write(loop_image_path(&looped), b"").unwrap();
+        record_moved_volume(&looped, Some(1 << 30)).unwrap();
+        assert_eq!(
+            recorded_volume(&looped).unwrap(),
+            Some((super::super::btrfs::VolumeBackend::LoopMount, Some(1 << 30)))
+        );
+    }
+
+    /// As root on Linux: a sized volume's staging is a loop image of that
+    /// size mounted at the staging path, which the import fills; released,
+    /// switched in and recorded, the next deploy mounts the moved image and
+    /// finds the data.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run with make test-linux"]
+    fn a_moved_loop_volume_is_mounted_by_the_next_deploy_with_its_data() {
+        assert!(is_root(), "needs root");
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = VolumeManager::new(source_dir.path().to_path_buf());
+        let live = source
+            .create_managed_volume("default", "db", Path::new("/data"), Some("64Mi"))
+            .unwrap();
+        std::fs::write(live.join("ledger"), b"write 1\n").unwrap();
+        source.prepare_move_source(&live).unwrap();
+        let (backend, size) = recorded_volume(&live).unwrap().unwrap();
+        assert_eq!(backend, super::super::btrfs::VolumeBackend::LoopMount);
+        let id = crate::moves::MoveId(4);
+        let manifest = crate::moves::volume::build_manifest(&live, id, 1, "/data")
+            .unwrap()
+            .shaped(size, true);
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let target = VolumeManager::new(target_dir.path().to_path_buf());
+        let moved = target_dir.path().join("default/db/data");
+        let paths = crate::moves::volume::MovePaths::of(&moved, id);
+        assert_eq!(
+            target
+                .prepare_move_staging(&paths.staged, Path::new("/data"), size)
+                .unwrap(),
+            super::super::btrfs::VolumeBackend::LoopMount
+        );
+        assert!(super::super::rootfs::is_mountpoint(&paths.staged));
+        let fetch =
+            |path: &str, offset, len| crate::moves::volume::read_chunk(&live, path, offset, len);
+        let receipt =
+            crate::moves::volume::import(&manifest, id, 1, &paths, fetch, |_| false).unwrap();
+        release_move_staging(&paths.staged).unwrap();
+        assert!(crate::moves::volume::switch(&paths, id).unwrap());
+        record_moved_volume(&moved, receipt.size_bytes).unwrap();
+
+        let mounted = target
+            .create_managed_volume("default", "db", Path::new("/data"), Some("64Mi"))
+            .unwrap();
+        assert!(super::super::rootfs::is_mountpoint(&mounted));
+        assert_eq!(std::fs::read(mounted.join("ledger")).unwrap(), b"write 1\n");
+        for path in [&live, &mounted] {
+            let _ = std::process::Command::new("umount").arg(path).status();
+        }
+    }
+
     /// #657 step 2 review round 3: the owed switch is recorded under the
     /// normalised mount path, and a spec may spell it with a trailing slash
     /// or a doubled one; either spelling still waits for the moved copy
@@ -1434,7 +1680,7 @@ mod tests {
         let live = dir.path().join("default/db/data");
         std::fs::create_dir_all(&live).unwrap();
         std::fs::write(live.join("ledger"), b"write 1\n").unwrap();
-        record_moved_plain_volume(&live).unwrap();
+        record_moved_volume(&live, None).unwrap();
         assert_eq!(
             recorded_backend(&live).unwrap(),
             Some(super::super::btrfs::VolumeBackend::Plain)
@@ -1456,7 +1702,7 @@ mod tests {
         let live = dir.path().join("default/db/data");
         std::fs::create_dir_all(&live).unwrap();
         std::fs::write(live.join("ledger"), b"write 1\n").unwrap();
-        record_moved_plain_volume(&live).unwrap();
+        record_moved_volume(&live, None).unwrap();
         let path = manager
             .create_managed_volume("default", "db", Path::new("/data"), None)
             .unwrap();
@@ -2013,13 +2259,13 @@ mod tests {
 
             assert!(failed.is_err(), "{step:?}: {failed:?}");
             assert!(
-                !crate::grill::rootfs::is_mountpoint(&path),
+                !super::super::rootfs::is_mountpoint(&path),
                 "{step:?}: left mounted"
             );
             assert!(!loop_image_path(&path).exists(), "{step:?}: image left");
             vm.loop_fault = None;
             let again = vm.create_managed_volume("default", "db", Path::new("/data"), Some("16Mi"));
-            let mounted = crate::grill::rootfs::is_mountpoint(&path);
+            let mounted = super::super::rootfs::is_mountpoint(&path);
             let _ = std::process::Command::new("umount").arg(&path).status();
             assert_eq!(again.unwrap(), path, "{step:?}");
             assert!(mounted, "{step:?}: retry didn't mount");

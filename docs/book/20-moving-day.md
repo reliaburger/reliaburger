@@ -1277,3 +1277,32 @@ already knows to refuse while an instance of the app runs on the node, to
 hold the app's volumes against a deploy while it works, and to finish a
 removal a crash interrupted. A second way to delete a volume would have to
 learn all of that again.
+
+### Every kind of volume
+
+Step 2 moved only plain directories. A volume with a `size` is a loop-ext4
+image mounted at the volume's path, or a Btrfs subvolume under a quota, and
+it seemed to need a transfer of its own: copy the image, send the
+subvolume. We didn't do that. The data still travels as the same verified
+file tree; only the two ends change.
+
+At the target, the staging is made the way a deploy on that node would make
+a new volume of that size. `select_backend` picks a plain directory, a
+subvolume or a loop image, and the import fills that root instead of making
+its own. That one decision buys a lot: a volume can change backend as it
+moves, and it always ends up as the kind that node would have given it, so
+the next deploy, which reads the record, sees nothing unusual.
+
+At the source, the work is about mounts. A loop volume is only its data
+while its image is mounted, and after a reboot nothing has mounted it yet.
+Walking it then would read the empty mountpoint and send an empty volume,
+with every digest checking out, because the digests describe what was
+walked. So the source mounts the image before it builds the manifest. It
+also has to unmount before it can rename the volume to its tombstone: Linux
+won't rename a mountpoint. The image, `<volume>.img`, travels beside the
+directory in every rename, at the switch and into the tombstone.
+
+The size itself goes in the manifest, under its digest, and in the receipt,
+so the switch can record it. And an ext4 filesystem's root has a
+`lost+found` the target's own filesystem already has, so a loop volume's
+manifest leaves it out.

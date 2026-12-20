@@ -247,6 +247,10 @@ pub struct MoveRecord {
     /// it was requested.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<String>,
+    /// Whether one of them has a size (loop-ext4 or a Btrfs quota), which
+    /// the target must be able to enforce (#657 step 3).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sized_volumes: bool,
     /// Who asked for it: a person's or token's name, or `drain`.
     pub requested_by: String,
     /// When it was requested, in milliseconds since the Unix epoch.
@@ -507,12 +511,6 @@ pub enum MoveRefusal {
          a volume belongs to its app on each node, so this replica can't move its copy alone"
     )]
     SharedVolume(String),
-    /// A sized managed volume: loop-ext4 or a Btrfs quota, not carried yet.
-    #[error(
-        "app {0} has a managed volume with a size (loop-ext4 or a Btrfs quota), and moves \
-         carry only plain-directory volumes so far"
-    )]
-    SizedVolume(String),
     /// The cluster has no node certificates, so nothing proves which node
     /// pulls the volume, and the leader hasn't opted in.
     #[error(
@@ -665,6 +663,7 @@ impl Moves {
                         } else {
                             Vec::new()
                         },
+                        sized_volumes: admission.managed_volumes && admission.sized_volumes,
                         requested_by: requested_by.clone(),
                         requested_at_unix_ms: *at_unix_ms,
                         changed_at_unix_ms: *at_unix_ms,
@@ -792,9 +791,6 @@ impl Moves {
         }
         if admission.host_paths {
             return Err(MoveRefusal::HostPath(app));
-        }
-        if admission.managed_volumes && admission.sized_volumes {
-            return Err(MoveRefusal::SizedVolume(app));
         }
         if admission.managed_volumes && transport == VolumeTransport::Unauthenticated {
             return Err(MoveRefusal::InsecureVolumeTransfer(app));
@@ -1015,6 +1011,22 @@ mod tests {
         }
     }
 
+    /// #657 step 3: a sized volume (loop-ext4 or a Btrfs quota) moves; the
+    /// record says so, for the target to check it can enforce the size.
+    #[test]
+    fn a_sized_volume_moves_and_its_record_says_so() {
+        let mut moves = Moves::default();
+        let sized = Admission {
+            managed_volumes: true,
+            sized_volumes: true,
+            volumes: vec!["/data".into()],
+            ..admission()
+        };
+        moves.apply(&request(0, "b"), &sized).unwrap();
+        assert!(moves.records[&MoveId(1)].sized_volumes);
+        assert!(moves.records[&MoveId(1)].carries_volumes);
+    }
+
     #[test]
     fn progress_moves_the_record_only_forward_and_only_while_importing() {
         let mut moves = Moves::default();
@@ -1192,15 +1204,6 @@ mod tests {
                 },
                 "b",
                 MoveRefusal::HostPath("default/web".into()),
-            ),
-            (
-                Admission {
-                    managed_volumes: true,
-                    sized_volumes: true,
-                    ..admission()
-                },
-                "b",
-                MoveRefusal::SizedVolume("default/web".into()),
             ),
             (
                 Admission {

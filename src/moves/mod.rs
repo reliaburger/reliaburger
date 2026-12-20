@@ -76,6 +76,7 @@ pub fn node_view(
             phase: record.phase,
             volumes: volumes(),
             peer: Some(peer.clone()),
+            sized: record.sized_volumes,
         };
         let live = !record.phase.is_finished();
         // A source also hears of a move that has just ended, so it labels
@@ -184,6 +185,7 @@ mod view_tests {
             requested_at_unix_ms: 1,
             changed_at_unix_ms: 1,
             imported_bytes: 0,
+            sized_volumes: false,
             reason: None,
             stopped_in: None,
         };
