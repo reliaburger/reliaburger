@@ -1254,3 +1254,26 @@ A second round of review found that the fixes had sharp edges of their own:
   long copy. So the leader now commits progress to the record every few
   minutes (`MoveChange::Progress`), and a test drives a 45-minute import
   through it.
+
+### Letting go of the old copy
+
+The source keeps its old copy as a tombstone so that, if anything is wrong
+with the moved one, the data is still there. Keeping it for ever would leak
+a volume's worth of disk on every move, so a day later the node removes it.
+
+The first draft counted that day from the council's record of the move.
+That's the obvious clock, and it's wrong: the council keeps only the last
+50 finished moves, and a drain can finish 50 moves in an afternoon. Once a
+move's record is gone, nothing would ever remove its tombstone. So the
+source writes its own ledger, `move-tombstones.json`, beside its move fence,
+when it renames the copy aside. Each entry is the replica, the move, the
+volume and the time. The removal reads only the ledger and the node's
+latest poll: a move the poll still lists as waiting for recovery keeps its
+tombstone however old it is, and anything else goes once its day is up.
+
+It goes through the agent's `VolumeRemove`, the command behind `relish
+volumes delete`, rather than a `remove_dir_all` of its own. That command
+already knows to refuse while an instance of the app runs on the node, to
+hold the app's volumes against a deploy while it works, and to finish a
+removal a crash interrupted. A second way to delete a volume would have to
+learn all of that again.

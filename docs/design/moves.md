@@ -230,7 +230,17 @@ aren't carried yet either.
    the leader keeps telling the source about for a while), the source renames
    its copy, record and all, to `<volume>.move-tombstone-<id>-e<epoch>`.
    Nothing mounts it again. It shows in `relish volumes` as a volume no app
-   declares, so `relish volumes delete` can remove it.
+   declares, so `relish volumes delete` can remove it sooner; otherwise the
+   source removes it itself a day after it set it aside
+   (`moves::tombstones::RETENTION_MS`), through the same removal. The day is
+   counted from the source's own ledger (`move-tombstones.json` in its state
+   directory, written when it renames the copy), not from the council's
+   record, which keeps only the last 50 finished moves and could forget a
+   move before its tombstone is due. A tombstone whose move waits for an
+   operator's recovery stays however old it is: the source hears of such a
+   move for as long as it waits. The removal is refused, and tried again on
+   the next pass, while an instance of the app runs on the node, as
+   `relish volumes delete` is.
 5. **Claims.** While a move holds its replica, `relish volumes delete` and
    `relish wtf` treat both copies as claimed (`VolumeClaim::Moving`).
 
@@ -239,9 +249,8 @@ directory sync, receipt write and receipt rename, and check that exactly one
 copy is authoritative: before the receipt the source's; from it on the
 target's, which the switch completes.
 
-Not yet: loop-ext4 and Btrfs backends (step 3), xattrs and ACLs, the
-tombstone's retention and removal, pulling the image while the move is
-prepared, and a resumable transfer (an interrupted import starts again).
+Not yet: loop-ext4 and Btrfs backends (step 3), xattrs and ACLs, pulling
+the image while the move is prepared, and a resumable transfer (an interrupted import starts again).
 
 ## Activation is a one-way door
 

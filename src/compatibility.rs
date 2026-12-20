@@ -513,6 +513,8 @@ pub struct Compatibility {
 /// each order's `volumes` and `peer`, and the node-to-node
 /// `GET /v1/moves/{id}/volumes[/chunk]` a target fetches a source's frozen
 /// copy over.
+/// Step 3 adds the source's tombstone ledger, `move-tombstones.json` in a
+/// node's state directory (schema 1).
 ///
 /// The cordon record (#2106): `DesiredState::cordons` (no serde default),
 /// each mark with its `set_by` and `set_at_unix_ms`, `RaftRequest::Cordon`

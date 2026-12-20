@@ -620,8 +620,10 @@ A replica with a managed volume carries it: once the source has stopped,
 the target copies the volume from the source over the cluster's node
 certificates, checks every file against the source's digest, and only then
 lets the move activate; the source keeps its old copy as
-`<volume>.move-tombstone-<id>-e<epoch>` beside the volume, which
-`relish volumes` lists and `relish volumes delete` removes. On this train only
+`<volume>.move-tombstone-<id>-e<epoch>` beside the volume for a day, then
+removes it (sooner with `relish volumes delete`; never while the move waits
+for you to resolve it, and not while an instance of the app runs on that
+node). On this train only
 plain-directory volumes move: an app whose managed volume has a `size` is
 refused, and so is a target whose volumes directory is on Btrfs. A moved
 file never keeps its setuid or setgid bits; sockets and FIFOs stay behind

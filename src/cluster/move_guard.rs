@@ -1028,6 +1028,148 @@ mod tests {
     use crate::moves::node::{MoveOrder, NodeMoves, ReplicaGrant};
     use crate::moves::{MoveId, MovePhase};
 
+    /// A tombstone set aside `age_ms` ago for move `id`, on disk under
+    /// `volumes_dir` with the record a move's rename carries.
+    fn tombstone_aged(
+        volumes_dir: &Path,
+        id: u64,
+        age_ms: u64,
+        now: u64,
+    ) -> crate::moves::tombstones::Tombstone {
+        let manager = crate::grill::volume::VolumeManager::new(volumes_dir.to_path_buf());
+        let live = manager
+            .create_managed_volume("default", "web", Path::new("/data"), None)
+            .unwrap();
+        std::fs::write(live.join("ledger"), b"old\n").unwrap();
+        crate::moves::volume::tombstone(&live, MoveId(id), 2)
+            .unwrap()
+            .unwrap();
+        crate::moves::tombstones::Tombstone {
+            replica: web(0),
+            id: MoveId(id),
+            epoch: 2,
+            volume: "/data".into(),
+            set_aside_at_unix_ms: now - age_ms,
+        }
+    }
+
+    /// An agent that answers `VolumeRemove` as the real one does, through
+    /// `retire_managed_volume`, and counts the removals it was asked for.
+    fn remover(
+        volumes_dir: PathBuf,
+    ) -> (
+        tokio::sync::mpsc::Sender<crate::bun::agent::AgentCommand>,
+        Arc<std::sync::atomic::AtomicU64>,
+    ) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let asked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = asked.clone();
+        tokio::spawn(async move {
+            while let Some(command) = rx.recv().await {
+                if let crate::bun::agent::AgentCommand::VolumeRemove {
+                    namespace,
+                    app_name,
+                    path,
+                    response,
+                    ..
+                } = command
+                {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    let manager = crate::grill::volume::VolumeManager::new(volumes_dir.clone());
+                    let _ = response.send(
+                        manager
+                            .retire_managed_volume(&namespace, &app_name, &path)
+                            .map_err(Into::into),
+                    );
+                }
+            }
+        });
+        (tx, asked)
+    }
+
+    /// #657 step 3: a source's tombstone goes a day after it was set aside,
+    /// through the same removal `relish volumes delete` uses, whatever the
+    /// council's record of the move says by then; a younger one, and one
+    /// whose move still needs it (waiting for an operator's recovery), stay.
+    #[tokio::test]
+    async fn a_tombstone_goes_a_day_after_it_was_set_aside_unless_its_move_needs_it() {
+        let day = crate::moves::tombstones::RETENTION_MS;
+        let now = 10 * day;
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let due = tombstone_aged(dirs[0].path(), 4, day, now);
+        let young = tombstone_aged(dirs[1].path(), 5, day - 1, now);
+        let held = tombstone_aged(dirs[2].path(), 6, 2 * day, now);
+        let outgoing = vec![MoveOrder {
+            id: MoveId(6),
+            replica: web(0),
+            epoch: 2,
+            phase: MovePhase::RecoveryRequired,
+            volumes: vec!["/data".into()],
+            peer: Some(crate::meat::NodeId("b".into())),
+        }];
+        let http = crate::cluster::ClusterHttp::plaintext();
+        let (_directory_tx, directory) =
+            tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory::default());
+        for (dir, tombstone, removed) in [
+            (&dirs[0], &due, true),
+            (&dirs[1], &young, false),
+            (&dirs[2], &held, false),
+        ] {
+            let mut guard = MoveGuard::default();
+            guard.tombstones.note(tombstone.clone());
+            let (cmd_tx, asked) = remover(dir.path().to_path_buf());
+            let links = VolumeLinks {
+                cmd_tx: &cmd_tx,
+                cluster_http: &http,
+                service_token: &None,
+                directory: &directory,
+                node_name: "a",
+                policy: Default::default(),
+            };
+            guard
+                .remove_due_tombstones(&links, dir.path(), &outgoing, now)
+                .await;
+            let on_disk = dir
+                .path()
+                .join("default/web")
+                .join(tombstone.mount_path().trim_start_matches('/'));
+            assert_eq!(!on_disk.exists(), removed, "{}", tombstone.id);
+            assert_eq!(guard.tombstones.is_empty(), removed, "{}", tombstone.id);
+            assert_eq!(asked.load(Ordering::Relaxed), u64::from(removed));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tombstone_already_gone_is_forgotten_without_asking() {
+        let day = crate::moves::tombstones::RETENTION_MS;
+        let dir = tempfile::tempdir().unwrap();
+        let mut guard = MoveGuard::default();
+        guard.tombstones.note(crate::moves::tombstones::Tombstone {
+            replica: web(0),
+            id: MoveId(4),
+            epoch: 2,
+            volume: "/data".into(),
+            set_aside_at_unix_ms: 0,
+        });
+        let (cmd_tx, asked) = remover(dir.path().to_path_buf());
+        let http = crate::cluster::ClusterHttp::plaintext();
+        let (_directory_tx, directory) =
+            tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory::default());
+        let links = VolumeLinks {
+            cmd_tx: &cmd_tx,
+            cluster_http: &http,
+            service_token: &None,
+            directory: &directory,
+            node_name: "a",
+            policy: Default::default(),
+        };
+        guard
+            .remove_due_tombstones(&links, dir.path(), &[], 2 * day)
+            .await;
+        assert!(guard.tombstones.is_empty());
+        assert_eq!(asked.load(Ordering::Relaxed), 0);
+    }
+
     fn web(ordinal: u32) -> Replica {
         Replica {
             app: AppId::new("web", "default"),

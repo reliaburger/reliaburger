@@ -81,8 +81,13 @@ pub fn node_view(
         // A source also hears of a move that has just ended, so it labels
         // its old copy as a tombstone even when the move finished between
         // two of its polls.
+        // ... and of one waiting for an operator's recovery, whose old copy
+        // it must keep however old its tombstone is.
         let handed_on = record.carries_volumes
-            && matches!(record.phase, MovePhase::Completed | MovePhase::Released);
+            && matches!(
+                record.phase,
+                MovePhase::Completed | MovePhase::Released | MovePhase::RecoveryRequired
+            );
         if &record.source == node && (live || handed_on) {
             moves.outgoing.push(order(&record.target));
         }
@@ -151,4 +156,55 @@ pub fn rollout_in_flight(
         .rollouts
         .get(app)
         .is_some_and(|rollouts| rollouts.active.is_some())
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+    use crate::meat::NodeId;
+    use crate::meat::types::AppId;
+
+    fn with_move(phase: MovePhase) -> crate::council::types::DesiredState {
+        let mut state = crate::council::types::DesiredState::default();
+        let record = MoveRecord {
+            id: MoveId(4),
+            replica: Replica {
+                app: AppId::new("db", "default"),
+                ordinal: 0,
+            },
+            source: NodeId("a".into()),
+            target: NodeId("b".into()),
+            mode: MoveMode::Cold,
+            epoch: 2,
+            spec_fingerprint: "v1".into(),
+            phase,
+            carries_volumes: true,
+            volumes: vec!["/data".into()],
+            requested_by: "alice".into(),
+            requested_at_unix_ms: 1,
+            changed_at_unix_ms: 1,
+            imported_bytes: 0,
+            reason: None,
+            stopped_in: None,
+        };
+        state.moves.records.insert(record.id, record);
+        state
+    }
+
+    /// #657 step 3: a source keeps its tombstone while the move waits for an
+    /// operator's recovery, so it must hear of that move, and of one that has
+    /// just ended (to label its old copy), but not of one long cancelled.
+    #[test]
+    fn a_source_hears_of_a_volume_move_that_needs_recovery_or_has_just_ended() {
+        let source = NodeId("a".into());
+        for (phase, heard) in [
+            (MovePhase::RecoveryRequired, true),
+            (MovePhase::Completed, true),
+            (MovePhase::Released, true),
+            (MovePhase::Cancelled, false),
+        ] {
+            let (_, moves) = node_view(&with_move(phase), &source);
+            assert_eq!(!moves.outgoing.is_empty(), heard, "{phase}");
+        }
+    }
 }
