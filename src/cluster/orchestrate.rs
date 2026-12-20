@@ -1670,11 +1670,13 @@ pub fn plan_pass(
                     .filter(|p| liveness.keeps(app_id, p, spec, cache))
                     .cloned()
                     .collect();
-                // With more than it wants (a scale-down, or an uncordon
-                // part-way through a drain's surge), it keeps the serving
-                // replicas first, then the lowest ordinals: a surge's
-                // replacement may hold a lower ordinal than the old
-                // replica it hasn't yet taken over from (the review of #3090).
+                // The rule for every fixed-replica app with more than it
+                // wants (a scale-down, or an uncordon part-way through a
+                // drain's surge): keep the serving replicas first, then
+                // the lowest ordinals. A surge's replacement may hold a
+                // lower ordinal than the old replica it hasn't yet taken
+                // over from (the review of #3090), and a scale-down
+                // shouldn't retire a healthy replica to keep a failing one.
                 holding
                     .sort_by_key(|p| (!cache.is_serving(&p.node_id, app_id, p.ordinal), p.ordinal));
                 holding.truncate(want);
@@ -9357,6 +9359,8 @@ image = "web:v1"
         assert_eq!(ordinals[2], (2, "n3"));
     }
 
+    /// With nothing to choose between the replicas (here none is reported
+    /// serving; the same holds when all are), a scale-down goes by ordinal.
     #[test]
     fn a_scale_down_retires_the_highest_ordinals() {
         let app = AppId::new("frontend", "default");
@@ -9375,6 +9379,43 @@ image = "web:v1"
 
         assert_eq!(decisions.len(), 1, "{decisions:?}");
         assert_eq!(ordinals_of(&decisions[0]), [(0, "n1"), (1, "n2")]);
+    }
+
+    /// #3098: the rule for an app with more placements than it wants is
+    /// general, not the drain's own. A plain scale-down keeps the replicas
+    /// that serve before lower ordinals that don't, so it never retires a
+    /// healthy replica to keep a failing one. The survivors' ordinals then
+    /// have a gap, and the next scale-up fills it.
+    #[test]
+    fn a_scale_down_keeps_serving_replicas_before_lower_ordinals() {
+        let app = AppId::new("frontend", "default");
+        let mut desired = DesiredState::default();
+        desired.scheduling.insert(
+            app.clone(),
+            placed_as(&app_spec(100, 2), &[("n1", 0), ("n2", 1), ("n3", 2)]),
+        );
+        desired.apps.insert(app.clone(), app_spec(100, 2));
+        let (mut cache, alive) = three_node_cache();
+        // Replica 0 is failing its health check; 1 and 2 serve.
+        cache.record_serving_instance(&NodeId::new("n2"), &app, 1);
+        cache.record_serving_instance(&NodeId::new("n3"), &app, 2);
+
+        let decisions =
+            plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
+
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!(ordinals_of(&decisions[0]), [(1, "n2"), (2, "n3")]);
+
+        // Scaled back up to three, the new replica takes the free ordinal 0.
+        desired
+            .scheduling
+            .insert(app.clone(), decisions[0].placements.clone());
+        desired.apps.insert(app.clone(), app_spec(100, 3));
+        let decisions =
+            plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        let numbers: Vec<u32> = ordinals_of(&decisions[0]).iter().map(|o| o.0).collect();
+        assert_eq!(numbers, [0, 1, 2]);
     }
 
     /// A rolling deploy changes the spec, not the placements; a resize is the

@@ -25,11 +25,16 @@
 //!   finish.
 //!
 //! [`status`] reads all of it from the council's desired state, and checks
-//! it against what the drained node itself last reported running: a
-//! replica the drain moved off stops with its grace and its `pre_stop`
-//! hook, so the node isn't drained until its own fresh report shows it
-//! gone. The leader holds the reports, so the API answers a drain's status
-//! there. A drain whose deadline passes with work left is timed out: the
+//! it against what the drained node itself last said it runs
+//! ([`NodeActivity`]): a replica the drain moved off stops with its grace
+//! and its `pre_stop` hook, so the node isn't drained until its own fresh
+//! report shows it gone. A requeued chunk is the same: the council's state
+//! takes it from the node at once, but the node only hears at the leader's
+//! next task sync, and then stops the chunk's tasks with their grace. Job
+//! tasks aren't in a node's report, so the node counts the chunks it still
+//! runs in its answer to that sync, and it isn't drained until the count
+//! is zero (#3098). The leader holds the reports and the sync answers, so
+//! the API answers a drain's status there. A drain whose deadline passes with work left is timed out: the
 //! node stays cordoned and the status lists what's left. Nothing is torn
 //! down because a clock ran out.
 
@@ -267,13 +272,33 @@ pub struct DrainStatus {
     pub stays: Vec<DrainWorkload>,
     /// Job work still held on the node.
     pub jobs: Vec<HeldJobWork>,
-    /// Replicas the drain moved or stopped that the node still reports
-    /// running: their stop (the grace, a `pre_stop` hook) hasn't finished.
+    /// Replicas the drain moved or stopped that haven't finished stopping:
+    /// ones the node still reports running (the grace, a `pre_stop` hook),
+    /// and ones a forced drain has recorded as stopped whose placement the
+    /// leader's next scheduling pass hasn't dropped yet.
     pub stopping: Vec<DrainWorkload>,
-    /// Whether the answer lacks a fresh report from the node, so it can't
-    /// say yet that the node stopped what the drain moved off it. A new
-    /// leader has none for a few seconds.
+    /// How many chunks of job work the node says it still runs: ones it
+    /// holds, and ones the drain took back whose tasks it hasn't finished
+    /// stopping (#3098).
+    pub job_chunks_running: u64,
+    /// Whether the answer lacks a fresh report from the node, or its
+    /// answer to the leader's last task sync, so it can't say yet that the
+    /// node stopped what the drain moved off it. A new leader has neither
+    /// for a few seconds.
     pub awaiting_report: bool,
+}
+
+/// What a draining node itself last said it runs, which [`status`] checks
+/// the council's state against.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeActivity {
+    /// The replicas in its fresh report, as app and ordinal. Job tasks
+    /// aren't among them: a node reports its supervisor's instances, and
+    /// tasks run outside the supervisor.
+    pub replicas: Vec<DrainWorkload>,
+    /// The job chunks it still runs, by its answer to the leader's last
+    /// task sync.
+    pub job_chunks: u64,
 }
 
 impl DrainStatus {
@@ -283,6 +308,7 @@ impl DrainStatus {
             || !self.blocked.is_empty()
             || !self.jobs.is_empty()
             || !self.stopping.is_empty()
+            || self.job_chunks_running > 0
             || self.awaiting_report
     }
 }
@@ -290,20 +316,22 @@ impl DrainStatus {
 /// The drain on `node` as the council's desired state has it at `now`, or
 /// `None` when the node isn't draining.
 ///
-/// `node_runs` is what the node's fresh report says it runs, as app and
-/// ordinal (empty for a node that has left the cluster), or `None` with no
-/// fresh report. A replica it runs that isn't committed there any more is
-/// still stopping, and the drain isn't done until it has stopped.
+/// `activity` is what the node itself last said it runs (nothing, for a
+/// node that has left the cluster), or `None` when the leader lacks its
+/// fresh report or its answer to the last task sync. A replica it runs
+/// that isn't committed there any more is still stopping, and so is a
+/// chunk it still runs; the drain isn't done until both have stopped.
 pub fn status(
     desired: &crate::council::types::DesiredState,
     node: &str,
     now_unix_secs: u64,
-    node_runs: Option<Vec<DrainWorkload>>,
+    activity: Option<NodeActivity>,
 ) -> Option<DrainStatus> {
     let record = desired.drains.get(node)?;
     let mut moving = Vec::new();
     let mut blocked = Vec::new();
     let mut stays = Vec::new();
+    let mut stopping = Vec::new();
     let mut apps: Vec<&AppId> = desired.scheduling.keys().collect();
     apps.sort();
     for app in apps {
@@ -324,6 +352,18 @@ pub fn status(
             match classify(spec) {
                 AppDrain::Moves => moving.push(workload),
                 AppDrain::Stays => stays.push(workload),
+                // A forced drain records its stops in the entry that forces
+                // it, a pass before the leader drops the placements. Until
+                // then the replica isn't blocked any more, and it hasn't
+                // stopped: it's stopping.
+                AppDrain::Blocked(_)
+                    if record
+                        .forced_stops
+                        .iter()
+                        .any(|stop| stop.app == *app && stop.ordinal == ordinal) =>
+                {
+                    stopping.push(workload);
+                }
                 AppDrain::Blocked(blocker) => blocked.push(BlockedWorkload {
                     app: app.clone(),
                     ordinal,
@@ -347,21 +387,18 @@ pub fn status(
             })
         })
         .collect();
-    let awaiting_report = node_runs.is_none();
-    let mut stopping: Vec<DrainWorkload> = node_runs
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|running| {
-            !desired
-                .scheduling
-                .get(&running.app)
-                .is_some_and(|placements| {
-                    placements
-                        .iter()
-                        .any(|p| p.node_id.0 == node && p.ordinal == running.ordinal)
-                })
-        })
-        .collect();
+    let awaiting_report = activity.is_none();
+    let activity = activity.unwrap_or_default();
+    stopping.extend(activity.replicas.into_iter().filter(|running| {
+        !desired
+            .scheduling
+            .get(&running.app)
+            .is_some_and(|placements| {
+                placements
+                    .iter()
+                    .any(|p| p.node_id.0 == node && p.ordinal == running.ordinal)
+            })
+    }));
     stopping.sort_by(|a, b| (&a.app, a.ordinal).cmp(&(&b.app, b.ordinal)));
     stopping.dedup();
     let mut status = DrainStatus {
@@ -377,6 +414,7 @@ pub fn status(
         stays,
         jobs,
         stopping,
+        job_chunks_running: activity.job_chunks,
         awaiting_report,
     };
     status.phase = if !status.has_work_left() {
@@ -568,12 +606,12 @@ mod tests {
             desired.scheduling.insert(app, placements);
         }
         assert!(
-            status(&desired, "n1", 0, Some(Vec::new())).is_none(),
+            status(&desired, "n1", 0, Some(NodeActivity::default())).is_none(),
             "not draining"
         );
         draining(&mut desired, "n1", false);
 
-        let drain = status(&desired, "n1", 120, Some(Vec::new())).unwrap();
+        let drain = status(&desired, "n1", 120, Some(NodeActivity::default())).unwrap();
         assert_eq!(drain.phase, DrainPhase::Draining);
         assert_eq!(drain.deadline_unix_secs, 160);
         assert_eq!(
@@ -595,7 +633,7 @@ mod tests {
         assert!(drain.jobs.is_empty());
 
         // Past the deadline with work left: timed out, nothing dropped.
-        let late = status(&desired, "n1", 160, Some(Vec::new())).unwrap();
+        let late = status(&desired, "n1", 160, Some(NodeActivity::default())).unwrap();
         assert_eq!(late.phase, DrainPhase::TimedOut);
         assert_eq!(late.blocked.len(), 1);
 
@@ -617,7 +655,7 @@ mod tests {
         );
         desired.scheduling.insert(db.clone(), Vec::new());
         desired.drains.get_mut("n1").unwrap().forced_stops = stops;
-        let done = status(&desired, "n1", 500, Some(Vec::new())).unwrap();
+        let done = status(&desired, "n1", 500, Some(NodeActivity::default())).unwrap();
         assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
         assert_eq!(done.stopped.len(), 1);
         assert_eq!(done.stays.len(), 1);
@@ -649,15 +687,16 @@ mod tests {
             .insert(ship.clone(), vec![placed("n1", 0)]);
         draining(&mut desired, "n1", false);
         let runs = |workloads: &[(&AppId, u32)]| {
-            Some(
-                workloads
+            Some(NodeActivity {
+                replicas: workloads
                     .iter()
                     .map(|(app, ordinal)| DrainWorkload {
                         app: (*app).clone(),
                         ordinal: *ordinal,
                     })
                     .collect(),
-            )
+                job_chunks: 0,
+            })
         };
 
         let stopping = status(&desired, "n1", 120, runs(&[(&web, 0), (&ship, 0)])).unwrap();
@@ -676,6 +715,88 @@ mod tests {
         let done = status(&desired, "n1", 120, runs(&[(&ship, 0)])).unwrap();
         assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
         assert!(done.stopping.is_empty() && !done.awaiting_report);
+    }
+
+    /// #3098, found by #656's exit test on the quickstart cluster: a forced
+    /// drain records its stops in the entry that forces it, and the leader
+    /// drops their placements a pass later. In between, the first answer
+    /// listed the replica as both blocked and stopped. It is neither
+    /// blocked nor gone: it's stopping, and the node isn't drained.
+    #[test]
+    fn a_forced_stop_still_placed_is_stopping_not_blocked_and_not_drained() {
+        let mut desired = crate::council::types::DesiredState::default();
+        let db = AppId::new("db", "default");
+        desired.apps.insert(db.clone(), with_volume("db:1", None));
+        desired.scheduling.insert(db.clone(), vec![placed("n1", 0)]);
+        draining(&mut desired, "n1", true);
+        desired.drains.get_mut("n1").unwrap().forced_stops = forced_stops(&desired, "n1");
+        let replica = DrainWorkload {
+            app: db.clone(),
+            ordinal: 0,
+        };
+        let runs = |replicas: Vec<DrainWorkload>| {
+            Some(NodeActivity {
+                replicas,
+                job_chunks: 0,
+            })
+        };
+
+        // The first answer: the placement is still there, and the node
+        // still runs the replica.
+        let first = status(&desired, "n1", 120, runs(vec![replica.clone()])).unwrap();
+        assert!(first.blocked.is_empty(), "{first:?}");
+        assert_eq!(first.stopping, vec![replica.clone()]);
+        assert_eq!(first.stopped.len(), 1);
+        assert_eq!(first.phase, DrainPhase::Draining);
+        // What `relish drain --force --no-wait -o json` prints.
+        let json = serde_json::to_value(&first).unwrap();
+        assert_eq!(json["phase"], "draining");
+        assert_eq!(json["blocked"], serde_json::json!([]));
+        assert_eq!(json["stopping"].as_array().map(Vec::len), Some(1));
+        assert_eq!(json["stopping"][0]["ordinal"], 0);
+        assert_eq!(json["stopped"][0]["blocker"], "managed_volume");
+
+        // Still placed, whatever the node's report says: not drained.
+        let unreported = status(&desired, "n1", 120, runs(Vec::new())).unwrap();
+        assert_eq!(unreported.stopping, vec![replica.clone()]);
+        assert_eq!(unreported.phase, DrainPhase::Draining);
+
+        // The pass dropped the placement and the node hasn't stopped it.
+        desired.scheduling.insert(db.clone(), Vec::new());
+        let dropped = status(&desired, "n1", 120, runs(vec![replica.clone()])).unwrap();
+        assert_eq!(dropped.stopping, vec![replica]);
+        assert_eq!(dropped.phase, DrainPhase::Draining);
+
+        // Gone from the node: drained, and listed as a forced stop.
+        let done = status(&desired, "n1", 120, runs(Vec::new())).unwrap();
+        assert!(done.stopping.is_empty() && done.blocked.is_empty());
+        assert_eq!(done.stopped.len(), 1);
+        assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
+    }
+
+    /// #3098: a requeued chunk leaves the node in the council's state the
+    /// moment it's requeued, while the node still runs its tasks. The node
+    /// isn't drained until it says it runs no chunk.
+    #[test]
+    fn a_node_is_drained_only_once_it_has_stopped_the_chunks_the_drain_took_back() {
+        let mut desired = crate::council::types::DesiredState::default();
+        draining(&mut desired, "n1", false);
+        let running = |job_chunks| {
+            Some(NodeActivity {
+                replicas: Vec::new(),
+                job_chunks,
+            })
+        };
+
+        let stopping = status(&desired, "n1", 120, running(2)).unwrap();
+        assert!(stopping.jobs.is_empty(), "the council holds none there");
+        assert_eq!(stopping.job_chunks_running, 2);
+        assert_eq!(stopping.phase, DrainPhase::Draining);
+        let late = status(&desired, "n1", 160, running(2)).unwrap();
+        assert_eq!(late.phase, DrainPhase::TimedOut);
+
+        let done = status(&desired, "n1", 120, running(0)).unwrap();
+        assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
     }
 
     #[test]

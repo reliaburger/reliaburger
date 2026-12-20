@@ -121,6 +121,55 @@ pub struct NodeView {
     pub counters: NodeArrayCounters,
 }
 
+/// How many chunks each node last said it still runs, as this leader
+/// heard it (#3098). A drain reads it to know when the drained node has
+/// stopped the chunks the drain took back, which the council's state can't
+/// say: there, a requeued chunk left the node the moment it was requeued.
+///
+/// A count stands only while it answers the last call sent to the node.
+/// A call may tell a node about chunks it hasn't started yet, so from the
+/// moment one goes out the older count may be too low, and the node's
+/// count is unknown until it answers.
+#[derive(Debug, Default)]
+pub struct LiveChunkCounts {
+    /// `None` while a call is out.
+    nodes: HashMap<NodeId, Option<u64>>,
+}
+
+impl LiveChunkCounts {
+    /// A call went out to `node`.
+    pub fn asked(&mut self, node: &NodeId) {
+        self.nodes.insert(node.clone(), None);
+    }
+
+    /// `node` answered its call: it still runs `live_chunks` chunks.
+    pub fn answered(&mut self, node: &NodeId, live_chunks: u64) {
+        self.nodes.insert(node.clone(), Some(live_chunks));
+    }
+
+    /// How many chunks `node` still runs, or `None` when this leader
+    /// can't say: it hasn't called the node yet, or a call is out.
+    pub fn of(&self, node: &NodeId) -> Option<u64> {
+        self.nodes.get(node).copied().flatten()
+    }
+
+    /// Whether `node` is known to run nothing, so a leader with nothing to
+    /// tell it needn't call it.
+    pub fn idle(&self, node: &NodeId) -> bool {
+        self.of(node) == Some(0)
+    }
+
+    /// Forget every node but `nodes`.
+    pub fn retain(&mut self, nodes: &[NodeId]) {
+        self.nodes.retain(|node, _| nodes.contains(node));
+    }
+
+    /// Forget everything: this node stopped leading.
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+    }
+}
+
 /// Task-array settings, the node executor and the leader's in-memory
 /// view, shared by the API handlers and the leader loop.
 pub struct TaskArrayService {
@@ -156,6 +205,8 @@ pub struct TaskArrayService {
     local_ids: Mutex<crate::meat::batch_ids::BatchIds>,
     /// What each node last said about each array, by batch id.
     views: Mutex<HashMap<u64, BTreeMap<NodeId, NodeView>>>,
+    /// How many chunks each node last said it still runs.
+    live_chunks: Mutex<LiveChunkCounts>,
     rates: Mutex<HashMap<u64, super::task_rates::RateSample>>,
     /// Where the leader sends failed and unknown-outcome run notifications.
     pub(crate) job_notifier: Option<crate::mayo::webhook::WebhookDispatcher>,
@@ -219,6 +270,7 @@ impl TaskArrayService {
             local: Mutex::new(TaskArrays::default()),
             local_ids: Mutex::new(crate::meat::batch_ids::BatchIds::default()),
             views: Mutex::new(HashMap::new()),
+            live_chunks: Mutex::new(LiveChunkCounts::default()),
             rates: Mutex::new(HashMap::new()),
             job_notifier: None,
         }
@@ -302,6 +354,13 @@ impl TaskArrayService {
             .get(&batch_id)
             .map(|views| views.values().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// How many chunks `node` still runs, by its answer to this leader's
+    /// last sync call, or `None` when this node can't say (see
+    /// [`LiveChunkCounts::of`]). Only a leader can.
+    pub async fn live_chunks_on(&self, node: &NodeId) -> Option<u64> {
+        self.live_chunks.lock().await.of(node)
     }
 }
 
@@ -1959,6 +2018,7 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
     if !is_leading(state).await {
         *memory = LeaderMemory::default();
         state.task_arrays.rates.lock().await.clear();
+        state.task_arrays.live_chunks.lock().await.clear();
         return;
     }
     super::job_apply::settle(state).await;
@@ -1997,22 +2057,40 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
     // first, so those nodes are free to be called again now.
     let mut arrived = memory.calls.gather_ready();
     let mut told: HashMap<NodeId, HeldSet> = HashMap::new();
-    // Built with the state's lock released (#2444).
-    for (node, url, mut request) in round.plan.requests(targets, &memory.templates) {
-        told.insert(node.clone(), held_chunks(&request));
-        if memory.calls.is_waiting_on(&node) {
-            continue;
+    {
+        // Held over the loop only: nothing in it awaits.
+        let mut live = state.task_arrays.live_chunks.lock().await;
+        live.retain(&target_nodes);
+        // Before this tick's calls go out: an answer to an older call says
+        // nothing about a node this tick calls again.
+        note_live_chunks(&mut live, &arrived);
+        // Built with the state's lock released (#2444).
+        for (node, url, mut request) in round.plan.requests(targets, &memory.templates) {
+            told.insert(node.clone(), held_chunks(&request));
+            if memory.calls.is_waiting_on(&node) {
+                continue;
+            }
+            request.version = round.version;
+            // A node still stopping chunks of a run that has since ended
+            // is called until it says they're gone (#3098): its last
+            // answer would otherwise stand, and a drain would wait on it
+            // for ever.
+            if request.arrays.is_empty()
+                && memory.last_known.get(&node) == Some(&round.known)
+                && live.idle(&node)
+            {
+                continue;
+            }
+            memory.templates.mark(&node, &request);
+            let known = round.known.clone();
+            live.asked(&node);
+            start_sync(state, &mut memory.calls, node, url, request, known);
         }
-        request.version = round.version;
-        if request.arrays.is_empty() && memory.last_known.get(&node) == Some(&round.known) {
-            continue;
-        }
-        memory.templates.mark(&node, &request);
-        let known = round.known.clone();
-        start_sync(state, &mut memory.calls, node, url, request, known);
     }
     let deadline = tokio::time::Instant::now() + sync_deadline(state.task_arrays.sync_interval);
-    arrived.extend(memory.calls.gather_until(deadline).await);
+    let answered = memory.calls.gather_until(deadline).await;
+    note_live_chunks(&mut *state.task_arrays.live_chunks.lock().await, &answered);
+    arrived.extend(answered);
     let mut answers: Vec<(NodeId, NodeSyncResponse)> = Vec::new();
     for SyncAnswer {
         node,
@@ -2134,6 +2212,15 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
     }
 }
 
+/// Record what each node that answered says it still runs.
+fn note_live_chunks(live: &mut LiveChunkCounts, answers: &[SyncAnswer]) {
+    for SyncAnswer { node, answer, .. } in answers {
+        if let Ok(response) = answer {
+            live.answered(node, response.live_chunks);
+        }
+    }
+}
+
 /// Call a node with `request`, tracked in `calls` so this tick or a later
 /// one collects the answer.
 fn start_sync(
@@ -2193,9 +2280,11 @@ async fn send_new_grants(
     if !is_leading(state).await {
         return;
     }
+    let mut live = state.task_arrays.live_chunks.lock().await;
     for (node, url, mut request) in follow_ups(told, requests, calls) {
         request.version = version;
         templates.mark(&node, &request);
+        live.asked(&node);
         start_sync(state, calls, node, url, request, known.clone());
     }
 }
@@ -2826,6 +2915,7 @@ mod tests {
     /// chunk it holds finished.
     fn answer_for(arrays: &TaskArrays, node: &NodeId, slots: u32) -> NodeSyncResponse {
         NodeSyncResponse {
+            live_chunks: 0,
             arrays: arrays
                 .active()
                 .map(|(batch_id, record)| ArrayProgress {
@@ -3020,6 +3110,7 @@ mod tests {
     /// `for_good` says whether the refusal is the node's configuration.
     fn refusal_for(arrays: &TaskArrays, reason: &str, for_good: bool) -> NodeSyncResponse {
         NodeSyncResponse {
+            live_chunks: 0,
             arrays: arrays
                 .active()
                 .map(|(batch_id, _)| ArrayProgress {
@@ -3398,6 +3489,7 @@ mod tests {
         }
         let attempt = arrays.get(1).unwrap().state.attempt_of(ChunkId(0));
         let short = NodeSyncResponse {
+            live_chunks: 0,
             arrays: vec![progress(0, vec![done(0, attempt, 9)])],
         };
         let answers = [(node("a"), short)];
@@ -3502,6 +3594,7 @@ mod tests {
         assert!(plan.runs.iter().all(|run| run.shared.template.is_none()));
         // A node that lost a template (it restarted) gets it back.
         let unknown = NodeSyncResponse {
+            live_chunks: 0,
             arrays: vec![ArrayProgress {
                 template_unknown: true,
                 ..refused_progress(3, "no copy")
@@ -3964,6 +4057,33 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    /// #3098: a node's count of live chunks stands only while it answers
+    /// the last call sent to it. A leader that hasn't called the node, or
+    /// whose call is still out, can't say what the node runs, and a drain
+    /// must not take that for "nothing".
+    #[test]
+    fn a_nodes_live_chunk_count_is_unknown_until_it_answers_the_last_call() {
+        let mut live = LiveChunkCounts::default();
+        assert_eq!(live.of(&node("a")), None, "never called");
+        live.asked(&node("a"));
+        assert_eq!(live.of(&node("a")), None, "the call is out");
+        live.answered(&node("a"), 2);
+        assert_eq!(live.of(&node("a")), Some(2));
+        assert!(!live.idle(&node("a")), "it is still stopping chunks");
+        // The next call may tell it about chunks it hasn't started.
+        live.asked(&node("a"));
+        assert_eq!(live.of(&node("a")), None);
+        assert!(!live.idle(&node("a")));
+        live.answered(&node("a"), 0);
+        assert!(live.idle(&node("a")));
+
+        live.answered(&node("b"), 0);
+        live.retain(&[node("b")]);
+        assert_eq!(live.of(&node("a")), None, "it left the cluster");
+        live.clear();
+        assert_eq!(live.of(&node("b")), None, "this node stopped leading");
     }
 
     #[test]
