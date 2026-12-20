@@ -2138,6 +2138,12 @@ mod tests {
         //! back and changes the budget.
         use super::*;
 
+        /// Whether the node publishes its pending state before it deploys,
+        /// as `spawn_placement_reconciler` does since #3116 (pinned there by
+        /// `a_node_rolling_a_new_version_stops_reporting_the_old_one_as_converged`).
+        /// Set it to `false` and this proptest finds the escape #3116 closed.
+        const PUBLISHES_PENDING_BEFORE_DEPLOY: bool = true;
+
         #[derive(Debug, Clone, Copy)]
         pub enum NodeEvent {
             Start,
@@ -2240,10 +2246,21 @@ mod tests {
                     } else {
                         step_cost(spec, self.share).1
                     };
+                    let healthy = up.saturating_sub(taken);
+                    // The reconciler publishes the app's pending state
+                    // before it deploys (#3116), so a node mid-deploy reports
+                    // nothing converged. Without that, it went on naming the
+                    // version it ran before.
+                    let share = match &self.runs {
+                        Some(runs) if !PUBLISHES_PENDING_BEFORE_DEPLOY => {
+                            on_spec(runs, healthy == self.share)
+                        }
+                        _ => NodeShare::Unsettled,
+                    };
                     NodeProgress {
                         placed: self.share,
-                        share: NodeShare::Unsettled,
-                        healthy: up.saturating_sub(taken),
+                        share,
+                        healthy,
                         reported: true,
                         heard_since_carried: false,
                     }
