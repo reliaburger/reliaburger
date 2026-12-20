@@ -994,7 +994,7 @@ async fn source_refusal(
 
 /// Run `read`, and once more after a short pause if it fails: a check
 /// that cancels a move mustn't do so on one passing I/O error. Blocking.
-fn once_more_on_error<T, E>(mut read: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+pub(crate) fn once_more_on_error<T, E>(mut read: impl FnMut() -> Result<T, E>) -> Result<T, E> {
     read().or_else(|_| {
         std::thread::sleep(std::time::Duration::from_millis(200));
         read()
@@ -1027,16 +1027,16 @@ fn files_fit(manifest: &crate::moves::volume::VolumeManifest) -> Result<(), Stri
         .iter()
         .map(|entry| match &entry.kind {
             crate::moves::volume::EntryKind::File {
-                size,
+                allocated,
                 link_of: None,
                 ..
-            } => *size,
+            } => *allocated,
             _ => 0,
         })
         .sum();
     if files > size {
         return Err(format!(
-            "volume {} holds {files} bytes of files, more than its size of {size} bytes",
+            "volume {} holds {files} bytes of files on disk, more than its size of {size} bytes",
             manifest.volume
         ));
     }
@@ -1154,6 +1154,20 @@ mod tests {
         assert!(files_fit(&manifest(Some(8192))).is_ok());
         let error = files_fit(&manifest(Some(8191))).unwrap_err();
         assert!(error.contains("8192") && error.contains("8191"), "{error}");
+    }
+
+    /// Review re-check: what a file takes on disk is its allocated blocks,
+    /// not its length. A sparse file the import writes with its holes fits
+    /// a size far below its length.
+    #[test]
+    fn a_sparse_file_counts_its_allocated_blocks_not_its_length() {
+        let source = tempfile::tempdir().unwrap();
+        let sparse = std::fs::File::create(source.path().join("sparse")).unwrap();
+        sparse.set_len(1 << 30).unwrap();
+        let manifest = crate::moves::volume::build_manifest(source.path(), MoveId(4), 1, "/data")
+            .unwrap()
+            .shaped(Some(64 << 20), false);
+        assert!(files_fit(&manifest).is_ok(), "{manifest:?}");
     }
 
     /// #657 step 3: a target takes a sized volume only where a fresh one of

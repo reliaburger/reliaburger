@@ -12,6 +12,8 @@ import re
 import shlex
 import subprocess
 import sys
+import os
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -188,6 +190,37 @@ def recipe_nextest_line(lines):
 
 class MakefilePrebuilds(unittest.TestCase):
     """The real Makefile and demo scripts compile nothing twice."""
+
+    def settings_for(self, goal, **env):
+        """What a recipe of `make GOAL` sees: the test profile's debug info
+        in its environment and the run directory's parent."""
+        environment = {k: v for k, v in os.environ.items()
+                       if k not in ("CARGO_PROFILE_TEST_DEBUG", "RUN_TMP_PARENT", "MAKEFLAGS")}
+        environment.update(env)
+        # A makefile of our own that includes the real one: macOS's make
+        # 3.81 has no --eval.
+        with tempfile.TemporaryDirectory() as directory:
+            probe = Path(directory) / "probe.mk"
+            probe.write_text(f"include {ROOT / 'Makefile'}\n"
+                             'rb-probe:\n\t@echo "[$$CARGO_PROFILE_TEST_DEBUG] $(RUN_TMP_PARENT)"\n')
+            result = subprocess.run(["make", "-s", "-C", str(ROOT), "-f", str(probe), "rb-probe",
+                                     f"MAKECMDGOALS={goal}"],
+                                    env=environment, capture_output=True, text=True, check=True)
+        return result.stdout.strip()
+
+    def test_test_linux_builds_its_tests_with_no_debug_info_before_and_in_nextest(self):
+        # The lib tests' rustc took about 15.5 GiB with full debug info and
+        # was OOM-killed in a 16 GiB VM. The setting is in the environment,
+        # so the --no-run prebuild and nextest build the same thing.
+        self.assertEqual(self.settings_for("test-linux"), "[0] /var/tmp")
+        self.assertEqual(self.settings_for("test-linux", CARGO_PROFILE_TEST_DEBUG="2"), "[2] /var/tmp")
+        self.assertEqual(self.settings_for("test-linux", RUN_TMP_PARENT="/scratch"), "[0] /scratch")
+
+    def test_other_targets_keep_the_defaults(self):
+        # Ubuntu 26.04's /tmp is a tmpfs, where the disk-io throttle test
+        # finds no block device; only test-linux moves off it.
+        self.assertEqual(self.settings_for("test"), "[] /tmp")
+        self.assertEqual(self.settings_for("test-cluster"), "[] /tmp")
 
     def test_no_make_recipe_builds_before_its_tests_with_other_features(self):
         self.assertEqual(prebuild_problems((ROOT / "Makefile").read_text()), [])

@@ -298,6 +298,12 @@ warning naming the node and the reason, and `relish apps` prints the same
 line. Applying a different spec (a scale change counts), or `relish rollback`,
 clears it; applying the same spec again doesn't (see `deploy-an-app`).
 
+A node that left the cluster in the middle of a rollout step keeps the step,
+and with it part of the rollout's budget, so the rest of the rollout waits.
+`wtf` reports it as a `rollout-waiting` warning naming the node: bring it
+back, or retire it with `relish decommission-node` so its replicas move and
+the step ends.
+
 An instance whose binary isn't on its node, or isn't executable, is `failed`
 with the reason, such as `binary not found: /usr/local/bin/ghost-server`.
 `relish apps NAME` prints it under the instance table, and `wtf` reports a critical
@@ -464,6 +470,8 @@ means, the numbers that decide it and the line of code that does (see
 | `unschedulable` | warning | Some of an app's replicas have no node |
 | `under-replicated` | warning | An app runs fewer replicas than it wants |
 | `rollout-failed` | warning | An app's spec failed to roll out on a node |
+| `rollout-waiting` | warning | A node out of the cluster holds a step of an app's rollout, so the rest of it waits |
+| `rollout-waiting-for-drain` | warning | A drain is moving an app's replicas off a node, so the rollout gives the node no step and completes once they've moved |
 | `jobs-waiting-on-nodes` | warning | A job run waits because every node that could run it is not ready, retired or cordoned by an upgrade or OS rollout |
 | `deploy-stuck` | warning | A deploy has been active for over 15 minutes |
 | `alerts-firing` | warning | An alert is firing |

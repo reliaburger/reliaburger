@@ -821,7 +821,8 @@ enum Command {
     /// Search exported Parquet log archives with SQL.
     #[command(name = "logs-search")]
     LogsSearch {
-        /// Path to exported Parquet directory.
+        /// An exported Parquet directory, or an s3:// or gs:// URL read with
+        /// this environment's credentials (AWS_* or GOOGLE_*).
         source: String,
         /// SQL query against the `logs` table.
         sql: String,

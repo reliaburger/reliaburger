@@ -720,6 +720,7 @@ mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             volume_homes: Vec::new(),
             managed_volumes: Vec::new(),
             stopped: false,
@@ -1126,6 +1127,7 @@ mod tests {
                 reason: "web-g2-0 failed its health check".to_string(),
                 at_unix_ms: 1,
             }),
+            rollout_waiting_on: Vec::new(),
             ..evidence("web", 3)
         };
         let output = render_instances(

@@ -649,11 +649,13 @@ the gap:
   prove a process the run's too, but by the time the check runs nextest has exited and a
   leftover's parent is PID 1. A workload that isn't one of our
   binaries, a `/bin/sh` loop say, isn't attributed, but its owner is, and stopping the
-  owner stops it. The gated targets that start processes run the same way, each target
+  owner stops it. The gated targets that start processes run the same way, under the
+  same leak guard (`TMP_GUARD_RUN`, [#3039](https://github.com/reliaburger/reliaburger/issues/3039)), each target
   with its own start and `TMPDIR` files (`test-run-<target>-started` and
   `test-run-<target>-tmpdir`). A policy test in `scripts/ci/test_leftover_processes.py`
   reads the `Makefile` and fails when a target runs nextest without the check, unless it is
   listed as starting no process (the lib-only, fuzz and contract targets). The CI evidence
   producer, `scripts/ci/workflow_assembly.py`, reads each owner's nextest line from the
-  `Makefile`; it strips exactly the `$(RUN_TMPDIR)` prefix and the
+  `Makefile`; it strips exactly one `$(TMP_GUARD_RUN)` (the leak guard, which must come
+  right before `$(NEXTEST)` or the image mirror, after the environment assignments) and the
   `|| { $(LEFTOVER_CHECK); exit 1; }` suffix, and refuses a line with only one of them.
