@@ -927,6 +927,19 @@ order? Bun posts to its destinations one after another, three attempts each, so 
 powered-off receiver at the head of the list would hold every other delivery back by half a
 minute. A node's own receiver is up whenever the node is.
 
+The receiver also overrides one method you'd never think to look at. Python's
+`HTTPServer.server_bind` binds the socket, then asks `socket.getfqdn` for the name of the
+address it bound, and only then does `serve_forever` get a socket that listens. That
+lookup is normally instant. After a macOS upgrade, Homebrew's Python 3.13 on the Studio
+took 35 seconds over it for 127.0.0.1, while the C library's own `getnameinfo` answered at
+once (#3051). Every Python server in the repository listened 35 seconds late, and the
+failures turned up far from the cause, as a database stand-in failed over while it was
+healthy. Nobody reads the name it looked up. So the receiver, the jobs soak's ledger and
+`scripts/release/no_lookup_http.py`, which the other scripts and tests use, bind as
+`socketserver.TCPServer` does and name the server after its address. A unit test makes
+`getfqdn` raise while each server starts, so a server that still asks fails on every
+host, not only on a slow one.
+
 Something has to fail on purpose, too. A job, `soak-observe-fail`, runs `false` every 15
 minutes, and every failed run in its history must reach a receiver as `job_run_failed`
 within 5 minutes. A run that ended within two minutes of a fault window is excused: a new
@@ -2962,6 +2975,111 @@ commit, with its tag in a comment for Dependabot to update
 refuses a `uses:` line that isn't. The toolchain action used to carry the
 compiler version in its tag (`@1.98.0`); pinned to a commit, it takes the
 version as a `toolchain:` input instead.
+
+### Lanes that follow the manual
+
+By 0.4.0 the features page still had rows the gate had never touched.
+Recovering a lost council, retiring a dead node, building a cluster by hand
+and proving a fix with `relish agent patch` were all documented, all tested
+somewhere in the suites, and none of them had ever run against a release
+candidate on real machines. A row can't be Ready on the strength of a test
+that runs the code in one process with a fake network. So 0.4.1 adds three
+lanes, each with its own disposable VMs and its own record.
+
+The by-hand lane, `qualify-by-hand.sh`, had an obvious first draft: copy
+the commands from `docs/linux-servers.md` into a script. It would have
+passed for a release or two and then quietly stopped testing the guide.
+The day someone edits §4.3 to add a flag, the script still runs the old
+command, stays green, and a reader following the guide hits a wall the gate
+never saw. So the lane doesn't keep a copy. `by_hand.py` reads the guide
+itself, files each fenced block under the numbered section above it, and
+picks out the blocks it needs: the install script from §2.1, the `node.toml`
+from §3.2, the unit file from §3.3, the join from §4.3. It changes only
+what a reader would change: the example addresses become the VMs', the
+version and download URL become the candidate's, and the
+`sha256:<ROOT_CA_FINGERPRINT>` placeholder becomes the fingerprint `relish
+init` printed. The guide pipes the master key and the join tokens over
+`ssh user@node-02`; the VMs hold no SSH keys for each other, so the lane
+runs the two ends of each pipe on the two VMs and joins them on the host.
+Every such change is listed in the record, under "Deviations from the
+guide", so nobody has to take the lane's word for what it ran.
+
+The guide is now an input to a test. If a block the lane needs moves or
+disappears, `by_hand.py` raises `GuideChanged` naming the section, and
+because `test_by_hand.py` reads the real guide, that fails `make
+test-ci-scripts` on the pull request that changed the guide, not on the
+gate a week later.
+
+The operations lane, `qualify-operations.sh`, builds its cluster the same
+way (the two scripts share `by_hand_cluster.sh`, a Bash file each one
+`source`s), adds sealed council backups, and then does what the manual's
+operations chapter says to do on the worst day: stop every node, restore
+the council from a backup on node 1, and bring the others back. The step
+that matters most is the one the manual warns about. An old voter that
+comes back without being wiped still believes in the old council, so the
+lane starts the old leader on purpose and waits for `relish council status`
+to list it as fenced. Then it does the whole thing again from node 1's own
+Raft data instead of a backup.
+
+Retiring a node is harder to observe than it sounds. `relish
+decommission-node` answers with a record, and the council counts a retired
+identity, but the promise in the design is about something else: within a
+refresh, every node refuses the retired node's certificate. So the lane
+copies node 3's certificate and key to node 1 and makes an mTLS handshake
+with it to the reporting port of nodes 1 and 2, before and after. TLS 1.3
+makes this a little subtle. The client finishes its side of the handshake
+before the server has judged the client's certificate, so a refusal doesn't
+show up in the handshake at all; it arrives as an alert on the first read.
+`operations.py probe` therefore reads one byte with a short timeout: a
+timeout means the server is waiting for a frame, so it admitted us; an
+alert, a reset or a close means it refused. The probe that runs before the
+decommission is what makes that reading trustworthy. If an admitted
+connection looked like a refusal, the "before" check would fail first, and
+the lane would never report a fence it didn't see.
+
+The third lane, `qualify-agent-patch.sh`, runs `relish agent patch` the way
+an agent would, with `-o json`, and judges each answer by its `data` rather
+than its exit code, because a failing test run is still an answer with exit
+code 0. Its canned change adds one line to Bun that logs a marker unique to
+the run, so the proof that `try` booted the patched binary is in the
+throwaway node's journal. It found a trap before it ran once. On macOS
+`patch build` makes its Lima build VM under the name `reliaburger-test`,
+which in the default `LIMA_HOME` is the shared development VM other agents
+use. The lane sets a `LIMA_HOME` of its own, so its build VM is a different
+machine with the same name, and it deletes that one afterwards. It's also
+the only one of the three that needs a quiet host: the build is a full Rust
+build.
+
+The first run of the by-hand lane, against the published 0.4.0, stopped
+after one step with no error at all. The loop read its steps from a file on
+standard input, and the first `limactl shell` inside the loop read the rest
+of that file as its own input and threw it away, so the loop saw end of file
+and finished, happy. It's the oldest trap in shell scripting (`ssh` does the
+same), and the fix is to give the loop its own descriptor: `while read -u 3
+...; done 3<steps.tsv`. The second run typed all 51 steps from the guide
+into three VMs and passed, catalogue pulse included. The third failed at
+§3.4, minting the admin token: `systemctl status` had said Bun was active,
+and a second later its API still refused connections. A person never sees
+that gap, because typing the next command takes longer than Bun takes to
+listen. The lane can't simply retry the mint, since a mint that did reach
+Bun would leave a second admin token behind, so it waits for the API to
+answer first and lists the wait among its deviations.
+
+The operations lane's first full run found two problems in the lane, not in
+Reliaburger. Right after the council came back, `relish wtf` called the
+hello service critical, with no healthy backends, while all three replicas
+were ready; ten seconds later it was clean. The catalogue catches up with
+ready instances a moment after they're ready, so the lane now asks `wtf`
+again for up to three minutes and records how long it took, as you would by
+running it twice. The second was Lima's. Its shared `user-v2` network, the
+one that lets the VMs reach each other, never delivers to a VM again once
+that VM has been stopped and started: the other nodes' ARP requests go
+unanswered. A power-off is exactly that, so the lane stands in for one. It
+cuts node 3 off from the others with an nftables table of its own and kills
+its Bun, which is all the cluster can see of a machine that lost power, and
+"power on" is a reboot from inside the guest, which keeps the network. The
+mTLS probe runs from node 1, so its verdict never depended on node 3's
+network.
 
 ### A key nobody else trusts
 
@@ -10616,9 +10734,19 @@ on what.
 
 The watchdog's integration test does on purpose what we suspect Bun does
 by accident. It builds a two-worker runtime whose threads are named
-`stall-worker`, begins a turn and then calls `std::thread::sleep` for
-1.5 s on the worker. The test checks for exactly one snapshot, with the
-`stall-worker` thread marked as the loop's, in `S`, in `nanosleep`. Earlier
+`stall-worker`, begins a turn and then blocks the worker in
+`std::sync::mpsc::Receiver::recv_timeout`, a plain blocking wait on a
+channel that only the watchdog's sink sends on, once the snapshot is taken.
+The test checks for exactly one snapshot, with the `stall-worker` thread
+marked as the loop's, in `S`, in `futex`. It first slept a fixed 1.5 s,
+which a starved watchdog could miss (#2955), and then slept in 50 ms steps
+until the snapshot came. That one failed in a CI coverage run on a runner
+short of memory (#3087): the snapshot found the worker in `R` with no
+syscall. Nothing was wrong with the watchdog. A thread that wakes from a
+sleep is runnable until a CPU picks it up, and on a busy machine that wait
+can be long; wake twenty times a second and sooner or later the snapshot
+lands in one. The watchdog reported exactly what the thread was doing. A
+single wait that nothing but the snapshot ends leaves no such window. Earlier
 we said blocking a test runtime on purpose proves only that tokio behaves
 like tokio. That's still true, and it's what we need here: a worker that
 really is stuck, for the watchdog to see.
@@ -15328,6 +15456,19 @@ other's ports, go to `$RELIABURGER_SHARED_TMPDIR`, which the guard points at
 the real one. It is the same shape as `make check-ignored`: a property every
 test should have, checked by a script, so it stays true without anyone
 remembering it.
+
+The guard's first days on the train found one leak that was the product's,
+not a test's: a `.tmp*` directory holding nothing but `os-update.json`. The
+OS slot's update task set its in-memory state to `Failed` and only then
+wrote the state file on the blocking pool. A test that saw `Failed` returned,
+its `TempDir` went, and the write still in flight recreated the directory,
+since the atomic write makes its parent first. On a node the same gap meant
+`/v1/version` could report a state the disk didn't hold yet. Now the task
+writes the file under the state's lock and changes the in-memory state after,
+as `begin` already did, and
+`a_failed_update_is_saved_before_it_is_reported` polls without sleeping and
+reads the file the moment the slot says `Failed`. It failed 10 of 10 before
+the change.
 
 ### Break the assertion's promise deliberately
 

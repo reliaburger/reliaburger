@@ -3638,6 +3638,18 @@ process inherits (the environment, global config, templates) is shared state
 between test processes, so a test workspace should take as little of it as
 it can.
 
+Git's own background work is the same kind of leak. A recent `git commit`
+ends by starting `git maintenance run --auto --detach`, and with the
+2,600 loose objects of our first commit the maintenance repacked the new
+repository about a second after `relish` had exited. A test that dropped its
+temporary directory in that second lost the race: `remove_dir_all` emptied
+`.git/objects` while the repack wrote `objects/info/packs` into it, the
+removal failed with the directory not empty, and half the workspace stayed
+in `$TMPDIR` for good (#3039). So `extract` turns it off for the new
+repository with `git config --local maintenance.auto false` and `gc.auto 0`.
+A workspace lives for one fix and never needs packing, and a local setting
+also covers the commits the agent makes there later.
+
 The state `build`, `test` and `try` leave behind goes in
 `.reliaburger-patch/state.json`: the base commit, the last build per
 platform, the last twenty test runs, and the throwaway cluster if there is

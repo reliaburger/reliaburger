@@ -156,7 +156,7 @@ test-linux: linux-root ## Run provisioned Linux runtime, network, eBPF, Btrfs an
 	$(CARGO) test --no-run --features ebpf --lib
 	$(CARGO) test --no-run --features ebpf
 	$(RUN_STARTED)
-	$(RUN_TMPDIR) RELIABURGER_RUNC_TESTS=1 RELIABURGER_NETNS_TESTS=1 RELIABURGER_EBPF_TESTS=1 RELIABURGER_BTRFS_TESTS=1 RELIABURGER_BUILDAH_TESTS=1 RELIABURGER_CGROUP_TESTS=1 RELIABURGER_NODE_PRESSURE_TESTS=1 RELIABURGER_BUN_BINARY="$(TARGET_DIR)/debug/bun" $(WITH_TEST_IMAGES) $(NEXTEST) --features ebpf --run-ignored=only -E '(binary(ebpf) | binary(build) | binary(node_pressure) | binary(test_storage) | binary(owned_network) | binary(owned_runc) | binary(kubernetes_demo) | test(/^grill::(volume|image)::tests::/) | test(/(runc_|netns|btrfs_|cgroup_|identity_dir_is_tmpfs|pinned_images_serve|resident_code::)/)) & not binary(oci_crash) & !test(/^actual_(host_reboot|bun_kernel_discovery_host_reboot)/) & !test(=a_container_reaches_a_same_node_host_app_through_its_vip) $(LINUX_EXCLUDE)' || { $(LEFTOVER_CHECK); exit 1; }
+	$(RUN_TMPDIR) RELIABURGER_RUNC_TESTS=1 RELIABURGER_NETNS_TESTS=1 RELIABURGER_EBPF_TESTS=1 RELIABURGER_BTRFS_TESTS=1 RELIABURGER_BUILDAH_TESTS=1 RELIABURGER_CGROUP_TESTS=1 RELIABURGER_NODE_PRESSURE_TESTS=1 RELIABURGER_BUN_BINARY="$(TARGET_DIR)/debug/bun" $(WITH_TEST_IMAGES) $(NEXTEST) --features ebpf --run-ignored=only -E '(binary(ebpf) | binary(build) | binary(node_pressure) | binary(test_storage) | binary(owned_network) | binary(owned_runc) | binary(kubernetes_demo) | test(/^grill::(volume|image)::(retire::)?tests::/) | test(/(runc_|netns|btrfs_|cgroup_|identity_dir_is_tmpfs|pinned_images_serve|resident_code::)/)) & not binary(oci_crash) & !test(/^actual_(host_reboot|bun_kernel_discovery_host_reboot)/) & !test(=a_container_reaches_a_same_node_host_app_through_its_vip) $(LINUX_EXCLUDE)' || { $(LEFTOVER_CHECK); exit 1; }
 	$(LEFTOVER_CHECK)
 
 linux-root:
@@ -249,8 +249,8 @@ test-gym-user: ## Test `relish gym run` on a throwaway local cluster (#1683): th
 test-gpu: ## Detect a real NVIDIA GPU (needs the GPU and nvidia-smi)
 	RELIABURGER_GPU_TESTS=1 $(NEXTEST) --lib --run-ignored=only -E 'test(=bun::gpu::tests::nvidia_detector_finds_hardware)'
 
-test-s3: ## Export logs, round-trip a council backup and interrupt a volume-snapshot upload through a throwaway local S3 server, or a real bucket with RELIABURGER_TEST_S3_URL=s3://bucket/prefix and AWS credentials
-	scripts/test-s3.sh $(NEXTEST) --lib --run-ignored=only -E 'test(=ketchup::export::tests::export_to_real_s3_manual) | test(=council::backup::tests::council_backup_round_trips_through_real_s3) | test(=bun::snapshot_worker::tests::an_interrupted_s3_upload_restarts_cleanly)'
+test-s3: ## Export and search logs, round-trip a council backup and interrupt a volume-snapshot upload through a throwaway local S3 server, or a real bucket with RELIABURGER_TEST_S3_URL=s3://bucket/prefix and AWS credentials
+	scripts/test-s3.sh $(NEXTEST) --lib --run-ignored=only -E 'test(=ketchup::export::tests::export_to_real_s3_manual) | test(=ketchup::remote_query::tests::logs_search_reads_an_s3_archive) | test(=council::backup::tests::council_backup_round_trips_through_real_s3) | test(=bun::snapshot_worker::tests::an_interrupted_s3_upload_restarts_cleanly)'
 
 check: ## Type-check without producing binaries (fast)
 	$(CARGO) check

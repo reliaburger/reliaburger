@@ -1,0 +1,12 @@
+---
+source: src/relish/volumes_cmd.rs
+expression: "render_volumes(&VolumeListing { volumes: rows, unanswered: Vec::new(), })"
+---
+NODE    NAMESPACE  APP  VOLUME  DISK       STATE
+node-1  prod       db   /data   3.0 GiB    in use
+node-1  prod       old  /data   512.0 MiB  orphaned
+node-2  prod       db   /data   1.0 MiB    orphaned
+
+prod/old /data on node-1: prod/old was deleted
+prod/db /data on node-2: prod/db keeps its volume on node-1 now, so this copy was left behind
+remove one with `relish volumes delete APP VOLUME -n NAMESPACE --node NODE`; the data is gone for good

@@ -9572,6 +9572,89 @@ image = "web:v1"
         assert_eq!(details["default__db-0"], "home: holds its volumes");
     }
 
+    /// #2121 (maintainer decision, 9 December 2026): copies a scale-down
+    /// leaves behind are flagged. The pass that scales a volume app from
+    /// three replicas to one keeps one node as its volume home, so the
+    /// other two copies read as left behind, which `relish volumes
+    /// --orphaned` and `relish wtf` report and `relish volumes delete` may
+    /// remove. The node it keeps still claims its copy.
+    #[test]
+    fn a_scale_down_leaves_the_dropped_replicas_volumes_behind() {
+        use crate::bun::volume_retirement::{
+            Unclaimed, VolumeClaim, VolumeOwnership, volume_ownership,
+        };
+        let app = AppId::new("db", "default");
+        let mut spec = app_with_volume(100);
+        spec.replicas = Replicas::Fixed(3);
+        let mut desired = DesiredState::default();
+        desired.scheduling.insert(
+            app.clone(),
+            placed_as(&spec, &[("n1", 0), ("n2", 1), ("n3", 2)]),
+        );
+        spec.replicas = Replicas::Fixed(1);
+        desired.apps.insert(app.clone(), spec.clone());
+        let (mut cache, alive) = three_node_cache();
+
+        let decisions =
+            plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
+        let decision = decisions
+            .iter()
+            .find(|decision| decision.app_id == app)
+            .expect("the scale-down is a decision");
+        desired
+            .scheduling
+            .insert(app.clone(), decision.placements.clone());
+
+        let homes: Vec<String> = volume_homes(&desired, &app, &spec)
+            .into_iter()
+            .map(|node| node.0)
+            .collect();
+        assert_eq!(homes.len(), 1, "{homes:?}");
+        let kept = homes[0].clone();
+        let evidence = crate::bun::diagnostics::DesiredAppEvidence {
+            app: "db".into(),
+            namespace: "default".into(),
+            desired_replicas: 1,
+            scheduled_replicas: 1,
+            placements: BTreeMap::from([(kept.clone(), 1)]),
+            service_port: None,
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            volume_homes: homes.clone(),
+            managed_volumes: crate::bun::volume_retirement::declared_managed_volumes(&spec),
+            stopped: false,
+            owner: None,
+            cpu_autoscale: None,
+        };
+        for node in ["n1", "n2", "n3"] {
+            let ownership = volume_ownership(
+                std::slice::from_ref(&evidence),
+                node,
+                "default",
+                "db",
+                "/data",
+            );
+            if node == kept {
+                assert_eq!(
+                    ownership,
+                    VolumeOwnership::Claimed(VolumeClaim::Placed {
+                        node: node.to_string()
+                    })
+                );
+            } else {
+                assert_eq!(
+                    ownership,
+                    VolumeOwnership::Unclaimed(Unclaimed::LeftBehind {
+                        homes: homes.clone()
+                    }),
+                    "{node}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_converged_app_records_no_decision() {
         let app = AppId::new("frontend", "default");

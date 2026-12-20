@@ -80,6 +80,7 @@ mod test_leases;
 mod ui;
 mod ui_proposals;
 mod upgrade;
+mod volumes;
 
 use acme::{acme_settings_handler, acme_status_handler};
 use addresses::{
@@ -201,6 +202,7 @@ use upgrade::{
     upgrade_cluster_rollback_handler, upgrade_resume_handler, upgrade_rollback_handler,
     upgrade_start_handler, upgrade_status_handler,
 };
+use volumes::{volume_delete_handler, volumes_handler};
 
 /// Lightweight node membership info for cross-node queries.
 ///
@@ -942,6 +944,11 @@ pub fn router_with_upgrade(
         .route(
             "/v1/snapshots/{namespace}/{app}/{name}",
             axum::routing::delete(snapshot_delete_handler),
+        )
+        .route("/v1/volumes", get(volumes_handler))
+        .route(
+            "/v1/volumes/{namespace}/{app}",
+            axum::routing::delete(volume_delete_handler),
         )
         .route("/v1/fault", post(fault_inject_handler))
         .route("/v1/fault", axum::routing::delete(fault_clear_all_handler))

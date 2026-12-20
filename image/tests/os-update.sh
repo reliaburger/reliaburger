@@ -106,7 +106,7 @@ sudo dnsmasq --interface=rbbr0 --bind-interfaces --port=0 \
 
 # The release, where the node looks for it beside the channel.
 ls -lR "$tree/releases/download"
-(cd "$tree" && exec python3 -m http.server 8000 --bind 10.42.0.1 >"$work/http.log" 2>&1) &
+python3 "$(dirname "$0")/../../scripts/release/no_lookup_http.py" 8000 --bind 10.42.0.1 --directory "$tree" >"$work/http.log" 2>&1 &
 http=$!
 channel="http://10.42.0.1:8000/releases/download/os-channel/os-channel.json"
 

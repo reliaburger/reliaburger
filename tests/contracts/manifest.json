@@ -272,6 +272,44 @@
       ]
     },
     {
+      "id": "issue-2121",
+      "issue": 2121,
+      "promise": "Owned-volume removal requires explicit selection and preserves unrelated data.",
+      "supported_paths": [
+        "Removing one named managed volume Bun provisioned deletes its storage and its record, and nothing else."
+      ],
+      "refused_paths": [
+        "A pattern, a malformed or traversing mount path, a path without a provisioning record, a symlink, a host path and anything inside another volume are refused without touching the disk."
+      ],
+      "boundaries": [
+        "Unmounting a loop-backed ext4 volume and deleting its image requires the provisioned Linux root gate; the portable plain-directory checks cannot substitute for it."
+      ],
+      "cases": [
+        {
+          "id": "issue-2121-owned_volume_removal_requires_explicit_selection_and_preserves_unrelated_data",
+          "binary": "reliaburger",
+          "test": "grill::volume::retire::tests::owned_volume_removal_requires_explicit_selection_and_preserves_unrelated_data",
+          "requires": [
+            "portable-linux"
+          ],
+          "sources": [
+            "src/grill/volume/retire.rs"
+          ]
+        },
+        {
+          "id": "issue-2121-removing_a_loop_volume_unmounts_it_and_deletes_its_image",
+          "binary": "reliaburger",
+          "test": "grill::volume::retire::tests::removing_a_loop_volume_unmounts_it_and_deletes_its_image",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume/retire.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-529",
       "issue": 529,
       "promise": "Artifact signing credentials remain useful beyond the ordinary short-lived TLS leaf window.",
@@ -9340,6 +9378,33 @@
       ],
       "boundaries": [
         "Dropping an in-process agent stands in for a SIGKILL of Bun; the cgroup and the workload process are real."
+      ]
+    },
+    {
+      "id": "issue-3070-orphaned-host-workload-does-not-stop-the-node",
+      "issue": 3070,
+      "promise": "A host workload whose process owner died while it still runs (killed with Bun's unit, or by the OOM killer) is killed through its own cgroup and its launch retired at the next look, so Bun's startup adopts nothing from it and starts, rather than refusing and crash-looping the whole node.",
+      "supported_paths": [
+        "Rootful Linux with cgroup v2, where the owner's gate puts the workload in its instance's cgroup"
+      ],
+      "cases": [
+        {
+          "id": "issue-3070-cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts",
+          "binary": "reliaburger::process_recovery",
+          "test": "cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/process_recovery.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "Without a workload cgroup (macOS, rootless, cgroup v1) the launch still refuses and Bun's startup stops, naming the process group to stop by hand."
+      ],
+      "boundaries": [
+        "Retirement still needs the process group to be gone as well as the cgroup to be empty; a group that outlives its cgroup's kill for 2 s still refuses."
       ]
     },
     {

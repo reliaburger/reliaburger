@@ -477,6 +477,11 @@ pub struct Compatibility {
 /// `author` (its token's kind and an agent's sponsor) in `FaultRequest`,
 /// the fault registry's `FaultRule` and every `FaultSummary` nodes exchange
 /// when they route, list or clear faults.
+/// Managed-volume removal (#2121): `managed_volumes` and `stopped` in the
+/// desired-apps answer (`DesiredAppEvidence`), which a node reads before it
+/// removes a volume, and `retiring` in a volume's provisioning record. An
+/// older leader leaves `managed_volumes` out, which would read as no app
+/// declaring any volume, so its answer must never reach a newer node.
 /// A sidecar's own stop settings (#1315): `stop_signal`, `stop_grace`,
 /// `pre_stop` and `pre_stop_timeout` on `SidecarSpec`, in every applied
 /// config the council stores and every app spec nodes exchange, and the
