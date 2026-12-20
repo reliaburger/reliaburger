@@ -2332,6 +2332,21 @@ async fn a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_bac
         .await
         .unwrap();
     assert!(response.status().is_success(), "{}", response.status());
+    // The drain's first answer, with the node's tasks still running.
+    let first: Value = response.json().await.unwrap();
+    // Whether `status` names the run, and nothing else, as the one whose
+    // chunks the node still runs (the review of #3125, F2).
+    let names_the_run = |status: &Value| {
+        let running = status["job_chunks_running"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no list of runs: {status}"));
+        for run in running {
+            assert_eq!(run["batch_id"], batch_id, "{status}");
+            assert!(run["chunks"].as_u64().unwrap_or(0) > 0, "{status}");
+        }
+        !running.is_empty()
+    };
+    let mut saw_the_run_named = names_the_run(&first);
 
     // Follow the status through a follower, as `relish drain` may: the
     // answer comes from the leader. The moment it says drained, every
@@ -2360,8 +2375,9 @@ async fn a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_bac
             );
             break status;
         }
-        saw_stopping |= status["jobs"].as_array().is_some_and(Vec::is_empty)
-            && status["job_chunks_running"].as_u64().unwrap_or(0) > 0;
+        let named = names_the_run(&status);
+        saw_the_run_named |= named;
+        saw_stopping |= named && status["jobs"].as_array().is_some_and(Vec::is_empty);
         assert!(
             tokio::time::Instant::now() < deadline,
             "the drain didn't finish: {status}"
@@ -2372,7 +2388,11 @@ async fn a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_bac
         "cluster_task_arrays: drained {drained_name}; a status caught requeued chunks still \
          stopping: {saw_stopping}"
     );
-    assert_eq!(done["job_chunks_running"], 0, "{done}");
+    assert!(
+        saw_the_run_named,
+        "no status named run {batch_id} while the node still ran its chunks"
+    );
+    assert_eq!(done["job_chunks_running"], json!([]), "{done}");
     assert_eq!(done["awaiting_report"], false, "{done}");
     assert_eq!(done["jobs"], json!([]), "{done}");
     // Every chunk it held went back to the queue, and none came back.

@@ -331,8 +331,8 @@ pub(super) async fn node_drain_status_handler(
 }
 
 /// What `node` says it runs: its replicas by its fresh report in this
-/// node's (the leader's) aggregated reports, and its job chunks by its
-/// answer to the leader's last task sync (#3098). `None` when either is
+/// node's (the leader's) aggregated reports, and its job chunks, by run,
+/// by its answer to the leader's last task sync (#3098). `None` when either is
 /// missing for a node that is still a member; nothing for one that has
 /// left, which runs nothing. A node with no reporting tree (a test's API)
 /// has no reports to wait for.

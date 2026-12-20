@@ -502,10 +502,14 @@ pub struct Compatibility {
 /// reason also ends the node's drain, and `RaftRequest::DrainEnd`, which
 /// earlier 0.4.1 train builds wrote, is gone. A council log holding one
 /// doesn't load; before 1.0 that cluster starts fresh.
-/// A drain's job work (#3098): `NodeSyncResponse::live_chunks`, required in
-/// every node's answer to the leader's task sync, so a leader can't take an
+/// A drain's job work (#3098): `NodeSyncResponse::live_chunks`, a map
+/// from batch id to the chunks the node still runs, required in every
+/// node's answer to the leader's task sync, so a leader can't take an
 /// answer without it for "runs nothing"; and
-/// `DrainStatus::job_chunks_running`, relayed like the two above.
+/// `DrainStatus::job_chunks_running`, one entry per run, relayed like the
+/// two above. Both were single numbers in the train's builds between
+/// #3125 and this change; a node from one of those can't sync with a
+/// leader from after it, or the other way round.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

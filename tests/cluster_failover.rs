@@ -2746,7 +2746,7 @@ fn drain_status(
     let runs = reliaburger::cluster::drain::node_activity(
         &leader.aggregated_rx.borrow(),
         &node_id,
-        Some(0),
+        Some(Default::default()),
         true,
     );
     reliaburger::cluster::drain::status(desired, node, now_unix_secs, runs)
