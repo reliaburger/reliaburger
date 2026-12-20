@@ -1588,6 +1588,7 @@ mod tests {
                         line: "exiting".to_string(),
                     },
                 ]),
+                orphan_refusals: available(Vec::new()),
             },
         }
     }
@@ -2996,6 +2997,7 @@ mod tests {
                 is_error: true,
                 line: "web: fatal: listener refused to bind".to_string(),
             }]),
+            orphan_refusals: available(Vec::new()),
         };
         inputs
     }

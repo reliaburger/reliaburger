@@ -186,7 +186,7 @@ expression: value
     },
     "summary": {
       "critical": 2,
-      "ok": 4,
+      "ok": 5,
       "unknown": 12,
       "warning": 1
     },

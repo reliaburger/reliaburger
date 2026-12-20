@@ -452,6 +452,7 @@ means, the numbers that decide it and the line of code that does (see
 | `policy-would-deny` | warning | A committed app or job breaks a deny policy |
 | `policy-audit` | warning | A committed app or job breaks an audit policy |
 | `crashloop` | critical | An app restarted 3 times in 15 minutes |
+| `orphaned-workload-refused` | critical | A host app's process owner died and Bun refused to stop its workload, which runs unsupervised; the finding names the node, the reason and the process group to kill by hand |
 | `no-backends` | critical | A service has no healthy backend |
 | `never-ready` | warning | A node gave an instance up: it never passed its health check within its `startup_timeout` |
 | `health-flapping` | warning | An instance was withdrawn 4 times in an hour without a restart, so its traffic comes and goes |

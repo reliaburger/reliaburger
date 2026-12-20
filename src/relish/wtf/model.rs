@@ -175,6 +175,27 @@ pub struct RestartObservation {
     pub reason: String,
 }
 
+/// A host workload whose process owner died and that Bun couldn't stop
+/// (#3102): its `orphaned-workload` event with outcome `refused`, with no
+/// later event saying the instance stopped or started again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrphanRefusalObservation {
+    /// The node it runs on.
+    pub node: String,
+    /// Application name.
+    pub app: String,
+    /// Application namespace.
+    pub namespace: String,
+    /// The instance whose workload still runs.
+    pub instance: String,
+    /// The workload's process group, which can only be stopped by hand.
+    pub process_group: Option<u32>,
+    /// Why Bun couldn't stop it.
+    pub refusal: String,
+    /// Unix timestamp, in seconds, of the refusal.
+    pub timestamp: u64,
+}
+
 /// One current or recent deploy operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeployObservation {
@@ -679,6 +700,8 @@ pub struct ApplicationEvidence {
     pub cpu_throttling: Evidence<Vec<CpuThrottleObservation>>,
     /// Recent logs for unhealthy applications.
     pub recent_logs: Evidence<Vec<LogObservation>>,
+    /// Orphaned host workloads Bun refused to stop (#3102).
+    pub orphan_refusals: Evidence<Vec<OrphanRefusalObservation>>,
 }
 
 /// Complete timestamped input to the pure diagnosis engine.

@@ -518,6 +518,12 @@ pub const FINDINGS: &[FindingKind] = &[
         ],
     },
     FindingKind {
+        id: "orphaned-workload-refused",
+        severities: CRITICAL,
+        meaning: "a host workload's process owner died, and Bun refused to stop the workload (no cgroup of its own to stop it by, say), so it runs unsupervised and its instance can't start again; the finding names the node, the reason and the process group to kill by hand",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "no-backends",
         severities: CRITICAL,
         meaning: "a service wants replicas but none of its backends is healthy",
