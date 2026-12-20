@@ -1137,8 +1137,10 @@ the replica's ordinal, and the leader hands them out across the whole cluster,
 so three replicas on three nodes are `-0`, `-1` and `-2` and no two share a
 name. A replica keeps its ordinal for as long as it lives. If its node dies,
 the replacement on another node takes the same name. Scaling up adds the
-lowest free ordinals, scaling down retires the highest, and a daemon set's
-replica keeps its number while its node stays eligible.
+lowest free ordinals. Scaling down keeps the replicas that are healthy and
+retires the rest, highest ordinal first: with every replica healthy that's
+simply the highest ordinals, but an unhealthy `-0` goes before a healthy
+`-2`. A daemon set's replica keeps its number while its node stays eligible.
 
 A rolling or blue-green deploy names the new instances after their generation
 and keeps the ordinal: `default__web-1` becomes `default__web-g1-1`. A

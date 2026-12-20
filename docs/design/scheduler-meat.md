@@ -740,8 +740,10 @@ Ordinals stay put. Every pass numbers an app's placements with
 `number_placements`:
 
 - A placement the pass keeps keeps its ordinal.
-- A fixed-replica app that shrinks keeps its lowest ordinals, so a scale-down
-  retires the highest.
+- A fixed-replica app with more placements than it wants keeps the replicas
+  that serve first, then the lowest ordinals (see "Scale down" in 5.4 for
+  the rule). When every replica is healthy that's the lowest ordinals, so a
+  scale-down retires the highest.
 - A new placement takes the lowest free ordinal. After a node loss that's the
   ordinal the lost replica had, so the replacement takes over its name on
   another node; on a scale-up it's the next ones up.
@@ -1052,7 +1054,7 @@ enum ScaleAction {
 When a scale action is determined:
 
 - **Scale up:** Meat runs the placement pipeline for the additional replicas, identical to initial placement.
-- **Scale down:** Meat retires the replicas with the highest ordinals, wherever they run, so the surviving replicas keep ordinals 0 to N-1 (`a_scale_down_retires_the_highest_ordinals` in `src/cluster/orchestrate.rs`). Removed instances go through the drain flow (Wrapper removes them from routing, waits for `drain_timeout`, stops them).
+- **Scale down:** the rule covers every fixed-replica app that has more placements than it wants, whatever left it with too many: a lower `replicas`, or an uncordon part-way through a drain's surge (7.7). Meat keeps the replicas their nodes report serving (running and `Healthy` in a fresh state report), lowest ordinal first, then fills what's left of the target with the others, lowest ordinal first, and retires the rest, wherever they run. With every replica healthy that retires the highest ordinals and the survivors keep ordinals 0 to N-1 (`a_scale_down_retires_the_highest_ordinals` in `src/cluster/orchestrate.rs`). With an unhealthy low ordinal, a healthy higher one survives in its place: scaling 3 to 2 while replica 0 fails its check keeps 1 and 2, where keeping the lowest ordinals would have retired a healthy replica and left one serving. The survivors' ordinals then have a gap, which the next scale-up fills, since a new placement takes the lowest free ordinal (`a_scale_down_keeps_serving_replicas_before_lower_ordinals`). A replica the leader has no fresh report for counts as not serving, so a leader that has heard from no node yet goes by ordinal alone. The rule came from the reviews of #656's drain (#3090, #3098). Removed instances go through the drain flow (Wrapper removes them from routing, waits for `drain_timeout`, stops them).
 
 #### Interaction with GitOps (Lettuce)
 
@@ -1350,7 +1352,11 @@ configured was retired (§5.2).
 - **Blocked** (a managed volume or a host path): it stays (`Liveness::keeps`). A forced drain records it in `forced_stops`; the pass drops it and lowers the app's target by one per forced stop until the drain ends, so it isn't restarted on another node's empty volume.
 - **Stays** (a daemon set's copy): it stays.
 
-Job grants skip the node as for any cordon. The task-array leader requeues chunks the node holds for runs that replay at least once; single-attempt chunks finish where they are. `drain::status` reads all of it from desired state, so any node answers `relish drain status`; a drain past its deadline with work left is `timed_out` and stops nothing. `RaftRequest::DrainEnd` (`relish uncordon`) removes the record and the mark.
+Job grants skip the node as for any cordon. The task-array leader requeues chunks the node holds for runs that replay at least once; single-attempt chunks finish where they are. The node learns a chunk was taken back from the next sync call, which no longer lists it, and stops the chunk's tasks (`TaskArrayNode::reconcile`).
+
+`drain::status` reads the drain from desired state and checks it against what the node itself says it runs (`drain::NodeActivity`): the replicas in its fresh state report, and `NodeSyncResponse::live_chunks`, its count of the chunks it still runs, by run (a map from batch id to chunks, with no entry for a run it runs none of), for every run, listed in the call or not (#3098). `DrainStatus::job_chunks_running` lists them with each run's job name, so an operator can tell which run a drain is waiting on. Job tasks run outside the supervisor, so they're never in a state report; the count is the only way the leader knows a requeued chunk has stopped. A replica a forced drain recorded as stopped is `stopping`, not `blocked`, from the entry that forced it: its placement is still there until the next pass drops it, and the node then has to stop it. A replica the node still runs after its placement left, or a count above zero, keeps the phase from `drained`, and so does a missing report or sync answer (`awaiting_report`), unless the node has gone: `drain::NodePresence::of` maps its gossip state and retirement to `Gone` only for `Dead`, `Left` or a retired node, and to `Present` for `Alive`, `Suspect` and a node the roster doesn't know, so one missed probe never empties a draining node on paper. `drain::node_activity` takes that presence, and `KnownMembers::presence` is how every caller gets it. The leader holds both (`LiveChunkCounts` for the counts, valid only while it answers the last call sent to the node), so `GET /v1/nodes/{node}/drain` forwards to the leader. A leader with no run to tell a node about keeps calling it until its count is zero. A drain past its deadline with work left is `timed_out` and stops nothing.
+
+`relish uncordon` is one entry, `RaftRequest::Uncordon` of the operator's reason: it clears the operator's mark and, if the node has a drain, removes the record and the drain mark with it (#3098). There's no request that ends a drain and leaves the operator's cordon.
 
 ## 8. Security Considerations
 

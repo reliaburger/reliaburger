@@ -2562,13 +2562,14 @@ async fn draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work
             .contains(&drained_name)
     );
 
-    // Uncordon: the drain ends, its mark goes and the daemon set reaches
-    // the node.
+    // Uncordon, in one entry: the drain ends, its mark goes and the
+    // daemon set reaches the node.
     write_through_leader(
         &nodes,
         &all,
-        RaftRequest::DrainEnd {
+        RaftRequest::Uncordon {
             node_id: drained_name.clone(),
+            reason: CordonReason::Operator,
         },
     )
     .await;
@@ -2745,7 +2746,9 @@ async fn a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement
 }
 
 /// The drain on `node` as `leader` answers it: from its desired state and
-/// the drained node's fresh report, as the API's status route does.
+/// the drained node's fresh report, as the API's status route does. These
+/// nodes have no task executor, so they run no job chunks; the task-array
+/// cluster suite drains a node that does.
 fn drain_status(
     leader: &WiredNode,
     desired: &reliaburger::council::types::DesiredState,
@@ -2753,23 +2756,12 @@ fn drain_status(
     now_unix_secs: u64,
 ) -> Option<reliaburger::cluster::drain::DrainStatus> {
     let node_id = NodeId::new(node);
-    let runs = {
-        let reports = leader.aggregated_rx.borrow();
-        reports
-            .reports
-            .get(&node_id)
-            .filter(|_| reports.report_is_fresh(&node_id))
-            .map(|report| {
-                report
-                    .running_apps
-                    .iter()
-                    .map(|instance| reliaburger::cluster::drain::DrainWorkload {
-                        app: AppId::new(&instance.app_name, &instance.namespace),
-                        ordinal: instance.instance_id,
-                    })
-                    .collect()
-            })
-    };
+    let runs = reliaburger::cluster::drain::node_activity(
+        &leader.aggregated_rx.borrow(),
+        &node_id,
+        Some(Default::default()),
+        reliaburger::cluster::drain::NodePresence::Present,
+    );
     reliaburger::cluster::drain::status(desired, node, now_unix_secs, runs)
 }
 
