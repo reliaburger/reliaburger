@@ -6474,6 +6474,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-placement-a_scale_leaves_the_running_replicas_alone",
+          "binary": "reliaburger::placement",
+          "test": "a_scale_leaves_the_running_replicas_alone",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-placement-an_image_app_is_never_placed_on_a_process_only_node",
           "binary": "reliaburger::placement",
           "test": "an_image_app_is_never_placed_on_a_process_only_node",
