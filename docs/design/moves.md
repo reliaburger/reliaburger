@@ -125,8 +125,39 @@ with the volume transfer in step 2.
 
 A volume app may move unless another of its replicas uses the app's volume
 on the source or the target (a managed volume is per app per node;
-`SharedVolume`). Its record says it `carries_volumes`, and the leader then
-takes `SourceFenced` to `StateReady` only on the target's `Imported` report.
+`SharedVolume`), or one of its managed volumes has a `size` (`SizedVolume`:
+loop-ext4 and Btrfs quota volumes are step 3). Its record says it
+`carries_volumes` and which, and the leader then takes `SourceFenced` to
+`StateReady` only on the target's `Imported` report. The source refuses to
+serve a volume whose record names another backend than a plain directory,
+and the target refuses to import onto a volumes directory on Btrfs, so a
+copy never lands where a later deploy would make a different volume over
+it.
+
+The import deadline measures a stall, not the volume's size: the target
+reports `Importing` with the bytes it has written, and every bit of progress
+starts the leader's clock for the phase again. Before it starts, the target
+checks it has the volumes' size free, plus a tenth. A cancelled move's
+staging and receipts are removed by the target, which hears of a cancelled
+move that carried volumes for as long as the council keeps it.
+
+Which moves a source serves is the leader's view from its last placement
+poll (`moves::serving`), not its own copy of the council's state; the
+manifests it builds are kept with the move, so a target asking again doesn't
+make it hash the volume again.
+
+Who may pull a volume: over TLS, only the move's target, by its node
+certificate, and only while the move is `SourceFenced` or `StateReady`. A
+cluster without TLS can't check a peer's identity: there, any holder of the
+system token (and on a cluster with no credentials at all, anything that can
+reach the API) can read a volume while a move carries it. Run volume moves
+on a cluster with node certificates.
+
+A move never carries setuid or setgid bits: the target clears them, so a
+peer can't plant a privileged binary in this node's volume. Sockets and
+FIFOs aren't carried (the app makes them again when it starts); device
+files refuse the move. Extended attributes, ACLs and modification times
+aren't carried yet either.
 
 1. **The source's cut.** Once the source has fenced and stopped the replica,
    its copy is frozen. `GET /v1/moves/{id}/volumes` (node-to-node, only to
@@ -147,7 +178,13 @@ takes `SourceFenced` to `StateReady` only on the target's `Imported` report.
    Without a receipt the staging is nothing; with one the target reports
    `Imported`.
 3. **Activation.** Before the target's reconciler deploys the replica, it
-   switches each volume in: an earlier copy at the live path (and its
+   switches each volume in (and records it as a plain-directory volume, so
+   the deploy takes it as provisioned). The target hears of a move that
+   carried volumes for as long as the replica is placed on it after
+   activation, whatever became of the move, so a move released or held for
+   recovery before the target's next poll still switches the copy in; and
+   the volume layer refuses to make a new, empty volume while a moved copy
+   is staged beside it. It switches: an earlier copy at the live path (and its
    `.volume.json` record) moves aside to `<volume>.move-displaced-<id>`, and
    the staging takes the live name. Every step is a rename, and the switch
    runs again after a crash at any point. A replica whose copy can't be

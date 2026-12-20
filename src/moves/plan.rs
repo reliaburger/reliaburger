@@ -269,6 +269,7 @@ mod tests {
             spec_fingerprint: "v1".into(),
             phase,
             carries_volumes: false,
+            volumes: Vec::new(),
             requested_by: "alice".into(),
             requested_at_unix_ms: 1_000,
             changed_at_unix_ms: 1_000,

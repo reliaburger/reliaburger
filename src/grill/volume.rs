@@ -98,6 +98,10 @@ pub enum VolumeError {
     },
     #[error("mount path {0:?} escapes the volumes directory")]
     PathTraversal(String),
+    /// A cold move's copy of this volume is staged beside it and not yet in
+    /// place (#657).
+    #[error("volume {0} is waiting for a moved copy to be switched in")]
+    MovePending(String),
     /// A snapshot restore of this volume was interrupted and hasn't been
     /// recovered yet, so the live name may not hold a complete volume.
     #[error("volume {0} has an interrupted snapshot restore awaiting recovery")]
@@ -221,6 +225,11 @@ impl VolumeManager {
         // path to a container could mount nothing, or the wrong data.
         if super::snapshot::restore_journal_path(&host_path).exists() {
             return Err(VolumeError::RestorePending(host_path.display().to_string()));
+        }
+        // A cold move's verified copy is staged beside the volume and not
+        // switched in yet (#657): wait for it rather than start empty.
+        if !host_path.exists() && move_import_pending(&host_path) {
+            return Err(VolumeError::MovePending(host_path.display().to_string()));
         }
 
         let size_bytes = size_limit
@@ -742,6 +751,52 @@ fn write_sidecar(host_path: &Path, sidecar: &VolumeSidecar) -> Result<(), Volume
     Ok(())
 }
 
+/// The backend that provisioned the volume at `host_path`, from its
+/// record; `None` when there's no record (#657: a source serves, and a
+/// target imports, only plain-directory volumes until step 3).
+pub(crate) fn recorded_backend(
+    host_path: &Path,
+) -> Result<Option<super::btrfs::VolumeBackend>, VolumeError> {
+    Ok(read_sidecar(host_path)?.map(|sidecar| sidecar.backend))
+}
+
+/// Record a volume a cold move switched in (#657) as a plain directory, so
+/// the next deploy takes it as provisioned instead of making a new one
+/// over it. A record already there is left alone.
+pub(crate) fn record_moved_plain_volume(host_path: &Path) -> Result<(), VolumeError> {
+    if read_sidecar(host_path)?.is_some() {
+        return Ok(());
+    }
+    write_sidecar(
+        host_path,
+        &VolumeSidecar {
+            schema: 1,
+            backend: super::btrfs::VolumeBackend::Plain,
+            owner: None,
+            quota_bytes: None,
+            size_bytes: None,
+            retiring: false,
+        },
+    )
+}
+
+/// Whether a cold move's import is waiting beside the volume at
+/// `host_path` (a `<volume>.move-staged-<id>` directory): provisioning an
+/// empty volume there would start the app without the data on its way.
+fn move_import_pending(host_path: &Path) -> bool {
+    let (Some(parent), Some(name)) = (host_path.parent(), host_path.file_name()) else {
+        return false;
+    };
+    let mut prefix = name.to_os_string();
+    prefix.push(".move-staged-");
+    let prefix = prefix.to_string_lossy().into_owned();
+    std::fs::read_dir(parent).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+    })
+}
+
 /// Where `namespace/app`'s managed volume for `mount_path` lives on this
 /// node, below `volumes_dir` (#657: a cold move serves and imports it).
 pub(crate) fn managed_host_path(
@@ -1237,6 +1292,59 @@ pub fn parse_volume_size(s: &str) -> Result<u64, VolumeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #657 step 2 review, S2-2: a moved copy staged beside a volume and not
+    /// switched in yet is never provisioned over with an empty volume.
+    #[test]
+    fn a_volume_waiting_for_a_moved_copy_is_not_provisioned_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let staged = dir.path().join("default/db/data.move-staged-m4");
+        std::fs::create_dir_all(&staged).unwrap();
+        let error = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap_err();
+        assert!(matches!(error, VolumeError::MovePending(_)), "{error}");
+        assert!(!dir.path().join("default/db/data").exists());
+    }
+
+    /// #657 step 2 review, S2-1: a moved copy switched in and recorded as a
+    /// plain directory is taken as provisioned; its data stays.
+    #[test]
+    fn a_switched_in_copy_recorded_as_plain_keeps_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let live = dir.path().join("default/db/data");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("ledger"), b"write 1\n").unwrap();
+        record_moved_plain_volume(&live).unwrap();
+        assert_eq!(
+            recorded_backend(&live).unwrap(),
+            Some(super::super::btrfs::VolumeBackend::Plain)
+        );
+        let path = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        assert_eq!(std::fs::read(path.join("ledger")).unwrap(), b"write 1\n");
+    }
+
+    /// The same as root on Linux, where a new volume could be made by
+    /// another backend: the recorded plain copy is still taken as is.
+    #[test]
+    #[ignore = "run with make test-linux"]
+    fn a_switched_in_copy_keeps_its_data_as_root() {
+        assert!(nix::unistd::geteuid().is_root(), "needs root");
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let live = dir.path().join("default/db/data");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("ledger"), b"write 1\n").unwrap();
+        record_moved_plain_volume(&live).unwrap();
+        let path = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        assert_eq!(std::fs::read(path.join("ledger")).unwrap(), b"write 1\n");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

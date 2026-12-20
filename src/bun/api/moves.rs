@@ -420,7 +420,7 @@ async fn served_move(
     state: &ApiState,
     peer: Option<&crate::sesame::renewal::TlsPeerCertificate>,
     id: &str,
-) -> Result<(MoveRecord, Vec<String>, std::path::PathBuf), Response> {
+) -> Result<(crate::moves::node::MoveOrder, std::path::PathBuf), Response> {
     let id: MoveId = id
         .parse()
         .map_err(|reason: String| refuse(StatusCode::BAD_REQUEST, reason))?;
@@ -430,23 +430,24 @@ async fn served_move(
             "not running in cluster mode",
         ));
     };
-    let found = council
-        .read_desired(|desired| {
-            let record = desired.moves.records.get(&id)?.clone();
-            let volumes = desired
-                .apps
-                .get(&record.replica.app)
-                .map(crate::bun::volume_retirement::declared_managed_volumes)
-                .unwrap_or_default();
-            Some((record, volumes))
-        })
-        .await;
-    let Some((record, volumes)) = found else {
-        return Err(refuse(StatusCode::NOT_FOUND, format!("no move {id}")));
+    let Some(node) = state.node_name.as_deref() else {
+        return Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this node has no name",
+        ));
     };
-    if !record.carries_volumes
+    // The move as the leader last handed it to this node, its source; not
+    // this node's own copy of the council's state, which a node outside the
+    // council may not hold (#657 step 2 review, S2-5).
+    let Some(order) = crate::moves::serving::outgoing(node, id) else {
+        return Err(refuse(
+            StatusCode::NOT_FOUND,
+            format!("this node isn't the source of a move {id} it knows of"),
+        ));
+    };
+    if order.volumes.is_empty()
         || !matches!(
-            record.phase,
+            order.phase,
             crate::moves::MovePhase::SourceFenced | crate::moves::MovePhase::StateReady
         )
     {
@@ -454,22 +455,22 @@ async fn served_move(
             StatusCode::CONFLICT,
             format!(
                 "move {id} is {}; its volumes aren't being carried now",
-                record.phase
+                order.phase
             ),
         ));
     }
-    if state.node_name.as_deref() != Some(record.source.0.as_str()) {
+    let Some(target) = order.peer.clone() else {
         return Err(refuse(
             StatusCode::CONFLICT,
-            format!("move {id}'s source is {}, not this node", record.source),
+            format!("move {id} names no target"),
         ));
-    }
-    super::addresses::authorise_node(state, council, peer, &record.target.0).await?;
+    };
+    super::addresses::authorise_node(state, council, peer, &target.0).await?;
     let volumes_dir = super::ask_agent(&state.cmd_tx, |response| AgentCommand::VolumesDir {
         response,
     })
     .await?;
-    Ok((record, volumes, volumes_dir))
+    Ok((order, volumes_dir))
 }
 
 /// `GET /v1/moves/{id}/volumes` — the source's manifests of the replica's
@@ -486,30 +487,51 @@ pub(super) async fn move_volumes_handler(
     {
         return response;
     }
-    let (record, volumes, volumes_dir) = match served_move(&state, peer.as_deref(), &id).await {
+    let (order, volumes_dir) = match served_move(&state, peer.as_deref(), &id).await {
         Ok(served) => served,
         Err(response) => return response,
     };
+    let node = state.node_name.clone().unwrap_or_default();
+    if let Some(manifests) = crate::moves::serving::manifests(&node, order.id) {
+        return Json(manifests.as_ref()).into_response();
+    }
+    let id = order.id;
     let built = tokio::task::spawn_blocking(move || {
-        volumes
+        order
+            .volumes
             .iter()
             .map(|volume| {
                 let live = crate::grill::volume::managed_host_path(
                     &volumes_dir,
-                    &record.replica.app.namespace,
-                    &record.replica.app.name,
+                    &order.replica.app.namespace,
+                    &order.replica.app.name,
                     std::path::Path::new(volume),
                 )
                 .map_err(|error| error.to_string())?;
-                crate::moves::volume::build_manifest(&live, record.id, record.epoch, volume)
+                // Only plain-directory volumes move until step 3: a loop or
+                // Btrfs volume would be copied as files and lose its quota.
+                let backend =
+                    crate::grill::volume::recorded_backend(&live).map_err(|e| e.to_string())?;
+                if let Some(other) =
+                    backend.filter(|b| *b != crate::grill::btrfs::VolumeBackend::Plain)
+                {
+                    return Err(format!(
+                        "volume {volume} is {other:?}; moves carry only plain-directory volumes so far"
+                    ));
+                }
+                crate::moves::volume::build_manifest(&live, order.id, order.epoch, volume)
                     .map_err(|error| error.to_string())
             })
             .collect::<Result<Vec<_>, String>>()
     })
     .await;
     match built {
-        Ok(Ok(manifests)) => Json(manifests).into_response(),
-        Ok(Err(reason)) => refuse(StatusCode::INTERNAL_SERVER_ERROR, reason),
+        Ok(Ok(manifests)) => {
+            let manifests = std::sync::Arc::new(manifests);
+            crate::moves::serving::keep_manifests(&node, id, manifests.clone());
+            Json(manifests.as_ref()).into_response()
+        }
+        Ok(Err(reason)) => refuse(StatusCode::CONFLICT, reason),
         Err(error) => refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     }
 }
@@ -533,17 +555,14 @@ pub(super) async fn move_volume_chunk_handler(
         Ok(query) => query,
         Err(reason) => return refuse(StatusCode::BAD_REQUEST, reason),
     };
-    let (record, volumes, volumes_dir) = match served_move(&state, peer.as_deref(), &id).await {
+    let (record, volumes_dir) = match served_move(&state, peer.as_deref(), &id).await {
         Ok(served) => served,
         Err(response) => return response,
     };
-    if !volumes.contains(&query.volume) {
+    if !record.volumes.contains(&query.volume) {
         return refuse(
             StatusCode::BAD_REQUEST,
-            format!(
-                "{} isn't a managed volume of {}",
-                query.volume, record.replica.app
-            ),
+            format!("{} isn't a volume move {} carries", query.volume, record.id),
         );
     }
     let read = tokio::task::spawn_blocking(move || {

@@ -27,6 +27,7 @@
 pub mod fence;
 pub mod node;
 pub mod plan;
+pub mod serving;
 pub mod types;
 pub mod volume;
 
@@ -66,16 +67,7 @@ pub fn node_view(
         .collect();
     let mut moves = node::NodeMoves::default();
     for record in state.moves.records.values() {
-        let volumes = || {
-            if !record.carries_volumes {
-                return Vec::new();
-            }
-            state
-                .apps
-                .get(&record.replica.app)
-                .map(crate::bun::volume_retirement::declared_managed_volumes)
-                .unwrap_or_default()
-        };
+        let volumes = || record.volumes.clone();
         let order = |peer: &crate::meat::NodeId| node::MoveOrder {
             id: record.id,
             replica: record.replica.clone(),
@@ -93,7 +85,22 @@ pub fn node_view(
         if &record.source == node && (live || handed_on) {
             moves.outgoing.push(order(&record.target));
         }
-        if &record.target == node && live {
+        // A target hears of a move that carried volumes for as long as the
+        // replica is placed on it after activation, whatever became of the
+        // move (released, or needing recovery), so it always switches the
+        // copy in before the replica starts; and of a cancelled one, so it
+        // clears what it staged.
+        let placed_here = state
+            .scheduling
+            .get(&record.replica.app)
+            .is_some_and(|placements| {
+                placements.iter().any(|placement| {
+                    placement.ordinal == record.replica.ordinal && &placement.node_id == node
+                })
+            });
+        let switch_owed = record.carries_volumes && record.phase.past_activation() && placed_here;
+        let staging_to_clear = record.carries_volumes && record.phase == MovePhase::Cancelled;
+        if &record.target == node && (live || switch_owed || staging_to_clear) {
             moves.incoming.push(order(&record.source));
         }
     }

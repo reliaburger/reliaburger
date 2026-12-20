@@ -25,8 +25,13 @@ pub struct MoveGuard {
     /// Moves whose managed volumes this node, as their target, holds a
     /// durable, verified copy of.
     imported: std::collections::BTreeSet<crate::moves::MoveId>,
-    /// Imports in flight, one task per move.
+    /// Imports in flight, one task per move, with the bytes each has
+    /// written so far.
     imports: std::collections::HashMap<crate::moves::MoveId, ImportTask>,
+    progress: std::collections::HashMap<
+        crate::moves::MoveId,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+    >,
     /// The node's managed volumes directory, once the agent has said.
     volumes_dir: Option<PathBuf>,
     /// `None` for an ephemeral test node with no state directory: its fence
@@ -134,7 +139,7 @@ impl MoveGuard {
                     && app.ordinals.contains(&replica.ordinal)
             })
         };
-        node::reports(
+        let mut reports = node::reports(
             &NodeId(node_name.to_string()),
             &assignments.epochs,
             &assignments.moves,
@@ -145,11 +150,26 @@ impl MoveGuard {
             // TODO(#657): pull it while the move is prepared, step 2.
             |_| true,
             |id| self.imported.contains(&id),
-        )
+        );
+        for (id, written) in &self.progress {
+            reports.push(MoveReport::Importing {
+                id: *id,
+                node: NodeId(node_name.to_string()),
+                bytes: written.load(std::sync::atomic::Ordering::Relaxed),
+            });
+        }
+        reports
     }
 }
 
 type ImportTask = tokio::task::JoinHandle<Result<(), String>>;
+
+/// How long a target waits for a source's manifests: the source hashes the
+/// whole volume the first time it's asked.
+const MANIFEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// The most bytes of manifests a target reads from a source.
+const MAX_MANIFEST_BYTES: u64 = 256 * 1024 * 1024;
 
 /// How a node reaches another to carry a volume.
 pub struct VolumeLinks<'a> {
@@ -161,6 +181,8 @@ pub struct VolumeLinks<'a> {
     pub service_token: &'a Option<String>,
     /// Where every node's API is.
     pub directory: &'a tokio::sync::watch::Receiver<crate::mustard::directory::NodeDirectory>,
+    /// This node's name.
+    pub node_name: &'a str,
 }
 
 impl MoveGuard {
@@ -179,6 +201,9 @@ impl MoveGuard {
         links: &VolumeLinks<'_>,
         assignments: &mut NodeAssignments,
     ) {
+        // What this node serves its frozen volumes from: the moves the
+        // leader says it's the source of (#657 step 2 review, S2-5).
+        crate::moves::serving::record_outgoing(links.node_name, &assignments.moves.outgoing);
         let carrying = assignments
             .moves
             .incoming
@@ -207,7 +232,16 @@ impl MoveGuard {
                 {
                     self.start_import(links, &volumes_dir, order);
                 }
-                phase if phase.activated() => {
+                MovePhase::Cancelled => {
+                    if let Some(task) = self.imports.remove(&order.id) {
+                        task.abort();
+                    }
+                    self.progress.remove(&order.id);
+                    if let Err(reason) = clear_staging(&volumes_dir, order).await {
+                        crate::diag!("moves: can't clear {}'s staged volumes: {reason}", order.id);
+                    }
+                }
+                phase if phase.past_activation() => {
                     let switched = switch_in(&volumes_dir, order).await;
                     if let Err(reason) = switched {
                         crate::diag!(
@@ -261,6 +295,7 @@ impl MoveGuard {
             .map(|(id, _)| *id)
             .collect();
         for id in done {
+            self.progress.remove(&id);
             let Some(task) = self.imports.remove(&id) else {
                 continue;
             };
@@ -303,11 +338,13 @@ impl MoveGuard {
         let id = order.id;
         let order = order.clone();
         let volumes_dir = volumes_dir.to_path_buf();
-        let task =
-            tokio::spawn(
-                async move { import_volumes(client, token, base, volumes_dir, order).await },
-            );
+        let written = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = written.clone();
+        let task = tokio::spawn(async move {
+            import_volumes(client, token, base, volumes_dir, order, counted).await
+        });
         self.imports.insert(id, task);
+        self.progress.insert(id, written);
     }
 }
 
@@ -319,6 +356,7 @@ async fn import_volumes(
     base: String,
     volumes_dir: PathBuf,
     order: MoveOrder,
+    written: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<(), String> {
     let get = move |url: String| {
         let mut request = client.get(url);
@@ -327,15 +365,64 @@ async fn import_volumes(
         }
         request
     };
-    let manifests: Vec<crate::moves::volume::VolumeManifest> =
-        get(format!("{base}/v1/moves/{}/volumes", order.id))
+    let manifests = tokio::time::timeout(MANIFEST_TIMEOUT, async {
+        let response = get(format!("{base}/v1/moves/{}/volumes", order.id))
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
-            .map_err(|error| format!("manifests from the source: {error}"))?
-            .json()
+            .map_err(|error| format!("manifests from the source: {error}"))?;
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_MANIFEST_BYTES)
+        {
+            return Err("the source's manifests are too large".to_string());
+        }
+        let bytes = response
+            .bytes()
             .await
             .map_err(|error| format!("manifests from the source: {error}"))?;
+        if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err("the source's manifests are too large".to_string());
+        }
+        serde_json::from_slice::<Vec<crate::moves::volume::VolumeManifest>>(&bytes)
+            .map_err(|error| format!("manifests from the source: {error}"))
+    })
+    .await
+    .map_err(|_| "the source didn't send its manifests in time".to_string())??;
+    // Until step 3, only plain-directory volumes move: a volumes directory
+    // on Btrfs would make the switched-in copy a subvolume's place.
+    if crate::grill::btrfs::is_btrfs(&volumes_dir) {
+        return Err(
+            "this node's volumes directory is on Btrfs, and moves carry only plain-directory \
+             volumes so far"
+                .into(),
+        );
+    }
+    let needed: u64 = manifests
+        .iter()
+        .flat_map(|manifest| &manifest.entries)
+        .map(|entry| match &entry.kind {
+            crate::moves::volume::EntryKind::File {
+                size,
+                link_of: None,
+                ..
+            } => *size,
+            _ => 0,
+        })
+        .sum();
+    // The statvfs field types differ between platforms, so the casts are
+    // needed on some and not on others.
+    #[allow(clippy::unnecessary_cast)]
+    let available = nix::sys::statvfs::statvfs(&volumes_dir)
+        .map(|stats| (stats.blocks_available() as u64).saturating_mul(stats.fragment_size() as u64))
+        .map_err(|error| format!("free space on {}: {error}", volumes_dir.display()))?;
+    // Keep a tenth of what's needed spare, for the logs and Raft beside it.
+    if available < needed.saturating_add(needed / 10) {
+        return Err(format!(
+            "the volumes need {needed} bytes and {} has {available} free",
+            volumes_dir.display()
+        ));
+    }
     let handle = tokio::runtime::Handle::current();
     for manifest in manifests {
         if !order.volumes.contains(&manifest.volume) {
@@ -356,6 +443,7 @@ async fn import_volumes(
         let get = get.clone();
         let handle = handle.clone();
         let (id, epoch, volume) = (order.id, order.epoch, manifest.volume.clone());
+        let written = written.clone();
         tokio::task::spawn_blocking(move || {
             let fetch = |path: &str, offset: u64, len: u64| -> std::io::Result<Vec<u8>> {
                 let request = get(chunk_url.clone()).query(&[
@@ -374,6 +462,7 @@ async fn import_volumes(
                             .and_then(reqwest::Response::error_for_status)
                             .map_err(std::io::Error::other)?;
                     let bytes = response.bytes().await.map_err(std::io::Error::other)?;
+                    written.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     Ok(bytes.to_vec())
                 })
             };
@@ -404,6 +493,41 @@ async fn switch_in(volumes_dir: &Path, order: &MoveOrder) -> Result<(), String> 
             let paths = crate::moves::volume::MovePaths::of(&live, order.id);
             if !crate::moves::volume::switch(&paths, order.id).map_err(|error| error.to_string())? {
                 return Err(format!("no imported copy of {volume} for {}", order.id));
+            }
+            // So the next deploy takes it as provisioned, not as a new
+            // volume to make over it (#657 step 2 review, S2-1).
+            crate::grill::volume::record_moved_plain_volume(&live)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Remove what a cancelled move staged here: its staged copies and their
+/// receipts. The source still owns the replica's data.
+async fn clear_staging(volumes_dir: &Path, order: &MoveOrder) -> Result<(), String> {
+    let volumes_dir = volumes_dir.to_path_buf();
+    let order = order.clone();
+    tokio::task::spawn_blocking(move || {
+        for volume in &order.volumes {
+            let live = crate::grill::volume::managed_host_path(
+                &volumes_dir,
+                &order.replica.app.namespace,
+                &order.replica.app.name,
+                Path::new(volume),
+            )
+            .map_err(|error| error.to_string())?;
+            let paths = crate::moves::volume::MovePaths::of(&live, order.id);
+            if paths.staged.exists() {
+                std::fs::remove_dir_all(&paths.staged).map_err(|error| error.to_string())?;
+            }
+            match std::fs::remove_file(&paths.receipt) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.to_string());
+                }
+                _ => {}
             }
         }
         Ok(())

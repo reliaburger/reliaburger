@@ -3917,6 +3917,7 @@ fn spawn_placement_reconciler_with_io_timeout(
                         cluster_http: &cluster_http,
                         service_token: &service_token,
                         directory: &directory_rx,
+                        node_name: &node_name,
                     },
                     &mut assignments,
                 )
@@ -10174,6 +10175,7 @@ image = "web:v1"
                 spec_fingerprint: String::new(),
                 phase: crate::moves::MovePhase::Released,
                 carries_volumes: false,
+                volumes: Vec::new(),
                 requested_by: "alice".into(),
                 requested_at_unix_ms: 1,
                 changed_at_unix_ms: 2,

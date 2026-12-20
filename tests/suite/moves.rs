@@ -606,18 +606,19 @@ async fn a_volume_travels_with_its_replica() {
     );
     let (_directory_tx, directory_rx) = tokio::sync::watch::channel(directory);
     let http = reliaburger::cluster::ClusterHttp::plaintext();
-    let links = |agent| reliaburger::cluster::move_guard::VolumeLinks {
-        cmd_tx: agent,
-        cluster_http: &http,
-        service_token: &None,
-        directory: &directory_rx,
-    };
     let mut node_a = MoveGuard::load(None).unwrap();
     let mut node_b = MoveGuard::load(None).unwrap();
     let pass = async |guard: &mut MoveGuard, node: &str, agent| {
         let mut assignments = assignment_of(&council, node, "db").await;
         guard.admit(&mut assignments).await.unwrap();
-        guard.carry_volumes(&links(agent), &mut assignments).await;
+        let links = reliaburger::cluster::move_guard::VolumeLinks {
+            cmd_tx: agent,
+            cluster_http: &http,
+            service_token: &None,
+            directory: &directory_rx,
+            node_name: node,
+        };
+        guard.carry_volumes(&links, &mut assignments).await;
         let reports = guard.reports(node, &assignments, &[]);
         council.move_reports().lock().await.extend(reports);
         assignments
@@ -637,6 +638,7 @@ async fn a_volume_travels_with_its_replica() {
     // The target imports in the background; a later pass reports it.
     let imported = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
+            pass(&mut node_a, "node-a", &a_agent).await;
             pass(&mut node_b, "node-b", &b_agent).await;
             round(&council).await;
             if the_move(&council).await.phase != MovePhase::SourceFenced {
@@ -648,6 +650,25 @@ async fn a_volume_travels_with_its_replica() {
     .await;
     assert!(imported.is_ok(), "the import never finished");
     leader_until(&council, MovePhase::ActivationAuthorised).await;
+
+    // #657 step 2 review, S2-2: the move ends (here released) before the
+    // target's next poll. The replica is still the target's, so the target
+    // still hears of the move and switches the copy in before starting it.
+    let released = council
+        .write(RaftRequest::Move(Box::new(
+            reliaburger::moves::MoveChange::Resolve {
+                id: record.id,
+                reason: "released before the target switched".into(),
+                at_unix_ms: 1,
+            },
+        )))
+        .await
+        .unwrap();
+    assert!(
+        !matches!(released, CouncilResponse::Refused { .. }),
+        "{released:?}"
+    );
+    assert_eq!(the_move(&council).await.phase, MovePhase::Released);
 
     let on_b = pass(&mut node_b, "node-b", &b_agent).await;
     assert_eq!(on_b.apps[0].ordinals, vec![0], "the target may start it");

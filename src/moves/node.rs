@@ -98,6 +98,17 @@ pub enum MoveReport {
         /// The node reporting.
         node: NodeId,
     },
+    /// The target is importing the replica's managed volumes and has
+    /// written `bytes` so far: the leader's import deadline runs from the
+    /// last progress, so a large volume isn't cancelled while it copies.
+    Importing {
+        /// The move.
+        id: MoveId,
+        /// The node reporting.
+        node: NodeId,
+        /// Bytes written so far.
+        bytes: u64,
+    },
     /// The target holds a durable, verified copy of the replica's managed
     /// volumes for the move at `epoch` (its import receipt is on disk).
     Imported {
@@ -134,6 +145,7 @@ impl MoveReport {
             | MoveReport::Fenced { id, .. }
             | MoveReport::Started { id, .. }
             | MoveReport::Imported { id, .. }
+            | MoveReport::Importing { id, .. }
             | MoveReport::Healthy { id, .. } => *id,
         }
     }
@@ -145,6 +157,7 @@ impl MoveReport {
             | MoveReport::Fenced { node, .. }
             | MoveReport::Started { node, .. }
             | MoveReport::Imported { node, .. }
+            | MoveReport::Importing { node, .. }
             | MoveReport::Healthy { node, .. } => node,
         }
     }

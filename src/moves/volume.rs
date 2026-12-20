@@ -8,8 +8,11 @@
 //! the move and its epoch, and its own digest covers every entry.
 //!
 //! The target refuses a manifest before it writes anything if any path
-//! could leave the staging directory: an absolute path, a `..`, a path
-//! through a symlink, or a symlink that points outside the volume
+//! could leave the staging directory: an absolute path, a `..`, or a path
+//! through a symlink; it also refuses a symlink whose target, read on its
+//! own, leaves the volume (a chain of links can still point outside it, but
+//! the importer never follows a link, and inside the container a link
+//! resolves in the container's root)
 //! ([`VolumeManifest::validate`]). It then imports into a private staging
 //! directory beside the volume ([`import`]), fetching each file in chunks,
 //! checking every file's digest (never size and mtime alone), syncing every
@@ -29,7 +32,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -334,7 +337,7 @@ pub fn build_manifest(
     };
     let mut entries = Vec::new();
     let mut inodes: BTreeMap<(u64, u64), String> = BTreeMap::new();
-    walk(root, "", &mut entries, &mut inodes)?;
+    walk(root, "", &mut entries, &mut inodes, &mut BTreeMap::new())?;
     let mut manifest = VolumeManifest {
         schema: MANIFEST_SCHEMA,
         move_id,
@@ -353,6 +356,7 @@ fn walk(
     prefix: &str,
     entries: &mut Vec<Entry>,
     inodes: &mut BTreeMap<(u64, u64), String>,
+    digests: &mut BTreeMap<String, String>,
 ) -> Result<(), TransferError> {
     let mut names: Vec<String> = Vec::new();
     for item in fs::read_dir(dir).map_err(io_error(format!("list {}", dir.display())))? {
@@ -385,7 +389,7 @@ fn walk(
         let file_type = meta.file_type();
         if file_type.is_dir() {
             entries.push(common(EntryKind::Dir));
-            walk(&path, &relative, entries, inodes)?;
+            walk(&path, &relative, entries, inodes, digests)?;
         } else if file_type.is_symlink() {
             let target = fs::read_link(&path)
                 .map_err(io_error(format!("read link {}", path.display())))?
@@ -400,27 +404,24 @@ fn walk(
             } else {
                 None
             };
-            let sha256 = match &link_of {
+            let sha256 = match link_of.as_ref().and_then(|first| digests.get(first)) {
                 // A hard link has its first path's contents.
-                Some(first) => entries
-                    .iter()
-                    .find_map(|entry| match &entry.kind {
-                        EntryKind::File { sha256, .. } if entry.path == *first => {
-                            Some(sha256.clone())
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_default(),
+                Some(digest) => digest.clone(),
                 None => file_digest(&path)?,
             };
             if meta.nlink() > 1 && link_of.is_none() {
                 inodes.insert(key, relative.clone());
+                digests.insert(relative.clone(), sha256.clone());
             }
             entries.push(common(EntryKind::File {
                 size: meta.len(),
                 sha256,
                 link_of,
             }));
+        } else if file_type.is_socket() || file_type.is_fifo() {
+            // A socket or a pipe is a live endpoint of a process that has
+            // stopped; the app makes it again when it starts. Not carried.
+            continue;
         } else {
             return Err(TransferError::Unsupported(relative));
         }
@@ -749,7 +750,10 @@ fn apply_metadata(manifest: &VolumeManifest, staged: &Path) -> Result<(), Transf
                 .map_err(|errno| io_error(format!("chown {}", path.display()))(errno.into()))?;
         }
         if !link {
-            fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            // Never setuid or setgid: a peer node must not be able to plant
+            // a privileged binary in this node's volume (#657 step 2
+            // review, S2-6). The sticky bit stays.
+            fs::set_permissions(path, fs::Permissions::from_mode(mode & !0o6000))
                 .map_err(io_error(format!("chmod {}", path.display())))?;
         }
         Ok::<(), TransferError>(())
@@ -1138,6 +1142,46 @@ mod tests {
         assert!(tomb.ends_with("data.move-tombstone-m7-e3"));
         assert_eq!(tombstone(&live, ID, 3).unwrap(), Some(tomb.clone()));
         assert_eq!(fs::read(tomb.join("x")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn a_moved_file_never_keeps_setuid_or_setgid() {
+        let source = tempfile::tempdir().unwrap();
+        fs::write(source.path().join("tool"), b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(
+            source.path().join("tool"),
+            fs::Permissions::from_mode(0o6755),
+        )
+        .unwrap();
+        fs::create_dir(source.path().join("shared")).unwrap();
+        fs::set_permissions(
+            source.path().join("shared"),
+            fs::Permissions::from_mode(0o1777),
+        )
+        .unwrap();
+        let manifest = build_manifest(source.path(), ID, 3, "/data").unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let paths = MovePaths::of(&target.path().join("data"), ID);
+        import(&manifest, ID, 3, &paths, local_fetch(source.path()), |_| {
+            false
+        })
+        .unwrap();
+        assert!(switch(&paths, ID).unwrap());
+        let tool = fs::metadata(paths.live.join("tool")).unwrap().mode() & 0o7777;
+        assert_eq!(tool, 0o755, "setuid and setgid dropped");
+        let shared = fs::metadata(paths.live.join("shared")).unwrap().mode() & 0o7777;
+        assert_eq!(shared, 0o1777, "the sticky bit stays");
+    }
+
+    #[test]
+    fn a_socket_in_the_volume_is_left_behind_not_a_reason_to_refuse() {
+        let source = tempfile::tempdir().unwrap();
+        fs::write(source.path().join("data"), b"x").unwrap();
+        let _socket =
+            std::os::unix::net::UnixListener::bind(source.path().join("mysql.sock")).unwrap();
+        let manifest = build_manifest(source.path(), ID, 3, "/data").unwrap();
+        let paths: Vec<&str> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["data"]);
     }
 
     #[test]

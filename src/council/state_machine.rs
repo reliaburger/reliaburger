@@ -571,6 +571,14 @@ impl StateMachineInner {
             });
         crate::moves::Admission {
             volume_sharers,
+            volumes: spec
+                .map(crate::bun::volume_retirement::declared_managed_volumes)
+                .unwrap_or_default(),
+            sized_volumes: spec.is_some_and(|spec| {
+                spec.volumes
+                    .iter()
+                    .any(|volume| volume.source.is_none() && volume.size.is_some())
+            }),
             placed_on: self.placed_on(&replica),
             spec_fingerprint: spec.map(crate::meat::deploy_types::rollout_fingerprint),
             managed_volumes: spec

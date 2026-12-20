@@ -212,6 +212,8 @@ impl Simulation {
             spec_fingerprint: Some(self.council.spec.to_string()),
             managed_volumes: false,
             volume_sharers: false,
+            volumes: Vec::new(),
+            sized_volumes: false,
             host_paths: false,
             daemon_set: false,
             target_retired: self.nodes[target].dead,
