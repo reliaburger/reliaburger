@@ -267,6 +267,24 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "drain-blocked",
+        severities: WARNING,
+        meaning: "a node is draining (`relish drain`) and workloads on it can't move: each keeps its data in a managed volume or a host path on the node. A drain never stops them by itself, so it can't finish until someone forces it or gives it up. It lists each blocked workload with its reason (`managed_volume`, `host_path`) and what else is left",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "drain-timed-out",
+        severities: WARNING,
+        meaning: "a drain's timeout passed with work left on the node. The timeout stops nothing: the node stays cordoned, what can move carries on, and the finding lists what's left",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "drain-forced-stops",
+        severities: WARNING,
+        meaning: "a forced drain (`relish drain --force`) stopped replicas that couldn't move and holds them stopped, their data still on the node, until `relish uncordon`. It names their apps in `strands`, and the apps' own `no-backends` and `under-replicated` findings name it as their `cause`",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "disk-high",
         severities: &[Severity::Warning, Severity::Critical],
         meaning: "a node's filesystem for one or more storage domains is nearly full",
@@ -613,7 +631,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "jobs-waiting-on-nodes",
         severities: WARNING,
-        meaning: "a job run waits because every node that could run it is withheld from new work: not ready, retired, or cordoned by an upgrade or OS rollout",
+        meaning: "a job run waits because every node that could run it is withheld from new work: not ready, egress enforcement degraded, retired, or cordoned (by an operator, a drain, a bun upgrade, an OS rollout or a node-drain fault). It names each node with its cause, and every reason a cordoned one is held for and who set it",
         thresholds: &[],
     },
     FindingKind {

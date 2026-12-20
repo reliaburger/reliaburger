@@ -1408,6 +1408,85 @@ mistake. The routes now refuse such a request themselves, with a 401 that
 says there are no API tokens yet. `GET /v1/nodes/{node}/drain` reads, but it
 names every app on the node, so it refuses a scoped token.
 
+### What `wtf` says about it
+
+The first run on a real cluster found the gap. We drained a node with a 45
+second timeout, let it time out with a volume app and a host-path app
+blocked, and asked `relish wtf`. It said `0 critical, 0 warning`. Then we
+forced the drain and asked again: `service db/default has no healthy
+backends`, critical, with advice to check the health check and the logs.
+Both answers were true and neither was any use. `relish status` and `relish
+nodes` already named the cordon, because they read the record. `wtf` didn't.
+
+So `wtf` got a `cordons` check (`check_cordons` in
+`src/relish/wtf/diagnose.rs`). Its evidence is one `Vec<CordonObservation>`:
+each cordoned node with its marks, from the same capacity view `relish nodes`
+reads, and its `DrainStatus` if it has one, from the same route `relish drain
+status` reads. No new API field: everything `wtf` needed was already served.
+
+The interesting decision was severity. `wtf` has two: critical and warning.
+A cordon is neither. Someone did it on purpose, and a tool that warns about
+every deliberate act teaches people to ignore it. So the check sorts by one
+question: does this need a person to decide something?
+
+- A plain cordon, a drain still moving work and a drained node don't. Each
+  is a note: an OK row whose text the table shows, the way the `runc` row
+  works.
+- A drain with blocked workloads does, because the drain never stops them
+  and so never finishes. That's `drain-blocked`. A drain past its timeout
+  does too: `drain-timed-out`. And a forced drain holds replicas stopped
+  until someone uncordons the node: `drain-forced-stops`.
+
+The match in `check_cordons` is short because `DrainStatus` already carries
+the answer in its fields:
+
+```rust
+if drain.phase == DrainPhase::TimedOut {
+    findings.push(drain_timed_out_finding(cordon, drain));
+} else if !drain.force && !drain.blocked.is_empty() {
+    findings.push(drain_blocked_finding(cordon, drain));
+}
+if !drain.stopped.is_empty() {
+    findings.push(drain_forced_stops_finding(cordon, drain));
+}
+```
+
+Each finding's words live in one function, so changing what `wtf` says is a
+one-line edit and the logic above never moves. Where `relish drain` and
+`relish nodes` already had the words ("2 workloads that can't move", "cordoned
+by an operator (set by alice at ...)"), `wtf` calls the same functions
+(`drain_cmd::work_left`, `nodes_cmd::cordon_reasons`) rather than writing
+them again. Three commands that describe one thing in three ways is how
+operators stop trusting all three.
+
+What about the app the forced drain stopped? We kept `no-backends` critical.
+The service is down for its callers, and it doesn't matter to them who
+stopped it. An app under a kill fault is treated the same way. What we changed
+is what the finding says next. `relate_to_forced_drains` in
+`src/relish/wtf/causes.rs` runs after the checks, finds the app's findings,
+and gives each a `cause` naming the node's `drain-forced-stops` finding, a
+detail line saying which replica the drain stopped and who started it, and a
+new suggestion: `relish uncordon`. It lives in `causes.rs`, not beside the
+check, for a mundane reason. `relish agent explain` finds where a finding is
+decided by searching `diagnose.rs` for its id, and a test insists each id
+appears in exactly one function there.
+
+Our first version of that pass was too eager, and a review caught it. It
+blamed the drain whenever the app had even one forced stop. Take an app with
+three replicas: the drain stopped one, and another is crash-looping. The
+finding said "the app isn't broken", and sent an agent off to read the
+drain's status while the crash loop went on. So the pass now asks whether the
+drain covers the whole shortfall. For `under-replicated`, the app must be
+short by no more replicas than drains stopped. For `no-backends`, drains must
+have stopped every replica it wants. If not, the finding gets one line saying
+the drain explains part of it, and keeps its own next step. A cause that's
+only half true is worse than none.
+
+`CauseRelation` grew a variant, `ForcedDrain`. Rust's `match` is exhaustive,
+so the compiler pointed at every function that describes a relation in words
+and refused to build until each had an answer for the new one. That's the
+state-machine-as-enum rule paying rent again.
+
 ## What we didn't do
 
 **The bun upgrade no longer drains.** Before this change its cordon cleared
@@ -1462,6 +1541,20 @@ nothing serving to protect, drain or none.
 
 **Ending a drain but keeping the cordon.** `relish uncordon` does both or
 neither, in one entry. See "Ending a drain in one entry" above.
+
+**A count of what moved, and a warning for a cordon left on.** `wtf` says
+what a drain still waits for, not how many replicas it has moved: the drain
+record doesn't keep that number, and once a replica has moved there's nothing
+on the node to count. Adding it means a field in `DrainRecord`, which is a
+state format change for one number. And a cordon someone forgot is only a
+note, however old it is. `wtf` has no other finding that turns on by age
+alone except the 90-day admin token, and we couldn't pick an hour count for a
+cordon that wouldn't be wrong for somebody's maintenance window.
+
+**Telling an OS rollout's drain from an operator's.** A rollout that drains
+each node before its reboot (#661) owns those drains, and `relish uncordon`
+is the wrong advice for them. `DrainStatus` doesn't say who owns a drain, so
+`wtf` can't tell yet; a `TODO(#661)` marks the spot.
 
 **A move policy.** Whether an app moves, waits or blocks will come from its
 `[app.x.move]` table (#659). Until then `classify` decides from the app's
@@ -1581,6 +1674,22 @@ another node's drain alone), the refusals, the forced stops and the snapshot. Th
 check an admin can cordon, drain and uncordon and a deployer can't; the
 task-array leader's test checks a drained node gives back a bulk array's
 chunks.
+
+`wtf`'s tests are in `src/relish/wtf/diagnose.rs`, in the section "the
+`cordons` check (#656)". They build the evidence by hand, since `diagnose` is
+a pure function of it: a node cordoned for four reasons is one note naming
+all four and who set each; a drain moving work and a drained node are notes;
+a drain with blocked workloads, and one that timed out, are warnings whose
+details and next step are compared whole, so a change of wording shows up as
+a failing test; and a forced drain is named as the cause of the apps it
+stopped, and only those, and only when it covers the whole shortfall, with
+`no-backends` still critical. Two of the
+fixtures are the exit test's own scenarios, and `src/relish/wtf_cmd.rs`
+snapshots what `relish wtf` and `relish wtf --short` print for each. The
+collector's tests in `src/relish/wtf/collect.rs` cover the plumbing: a 404
+from the leader means "not draining", a drain that can't be read degrades the
+evidence and leaves that node out, the reads go eight at a time, and a draining node that has
+stopped reporting still shows as cordoned by its drain.
 
 `draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again`
 in `tests/cluster_failover.rs` does the whole thing on three real nodes: a

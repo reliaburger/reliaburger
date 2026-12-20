@@ -565,6 +565,24 @@ pub struct ClusterEvidence {
     /// Job runs waiting because every node that could run them is withheld
     /// from new work (#2763).
     pub job_waits: Evidence<Vec<JobWaitObservation>>,
+    /// The cordoned nodes, with every reason and who set it, and each
+    /// draining node's drain (#656).
+    pub cordons: Evidence<Vec<CordonObservation>>,
+}
+
+/// One cordoned node (#656): every reason the cordon record holds it for,
+/// as `relish nodes` shows them, and its drain when it has one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CordonObservation {
+    /// Node identifier.
+    pub node_id: String,
+    /// Every reason it's cordoned for, with who set each and when.
+    pub cordoned_by: Vec<crate::cluster::cordon::NodeCordon>,
+    /// Where its drain stands, as `relish drain status` reads it from the
+    /// leader; `None` when it isn't draining, or when the drain couldn't
+    /// be read (the evidence is then degraded and says why).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain: Option<crate::cluster::drain::DrainStatus>,
 }
 
 /// A job run waiting because every node that could run it is withheld,
@@ -745,7 +763,7 @@ pub struct WtfCause {
     pub relation: CauseRelation,
 }
 
-/// How a dead node, or a fault, causes an app's finding.
+/// How a dead node, a fault or a forced drain causes an app's finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CauseRelation {
@@ -759,6 +777,8 @@ pub enum CauseRelation {
     AwaitingReplacement,
     /// An active Smoker fault acts on the app (#2842).
     Fault,
+    /// A forced drain holds its replicas stopped (#656).
+    ForcedDrain,
 }
 
 /// A diagnostic check whose evidence could not be established.

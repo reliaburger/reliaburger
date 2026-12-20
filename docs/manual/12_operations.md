@@ -620,6 +620,16 @@ each under `stopped`, never as moved. Until the node has finished stopping
 one, the status lists it under `stopping` too, and the node isn't drained
 yet.
 
+`relish wtf` shows all of it, so whoever looks at the cluster while you're
+at lunch sees why a node is quiet. A cordon, a drain that's moving work and a
+drained node are each an OK row naming who set it. A drain with blocked
+workloads (`drain-blocked`), one past its timeout (`drain-timed-out`) and a
+forced one holding replicas stopped (`drain-forced-stops`) are warnings that
+list the workloads and the commands above. An app a forced drain stopped
+still shows as down, because it is, and its finding says the drain stopped it
+and that `relish uncordon` brings it back
+([diagnostics](07_diagnostics.md#cordons-and-drains)).
+
 `relish uncordon` ends the drain and clears your cordon. A node an upgrade, an
 OS rollout or a fault also holds stays cordoned until that clears too, and the
 command says which. All three verbs need an unscoped admin token, like
