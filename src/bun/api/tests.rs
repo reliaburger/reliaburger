@@ -290,7 +290,7 @@ async fn seeded_council_with_log(
 
 /// [`seeded_council_with_log`], with the cluster's init result too: its
 /// `node_certificate` is a valid TLS identity for `node-1`.
-async fn seeded_council_with_init(
+pub(super) async fn seeded_council_with_init(
     tag: &str,
 ) -> (
     Arc<crate::council::CouncilNode>,

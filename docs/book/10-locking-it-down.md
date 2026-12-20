@@ -1586,7 +1586,50 @@ Notice what the limiter *doesn't* do: it doesn't read the clock. `admit(source, 
 
 Last, the log now counts toward the node's disk pressure, alongside task data (chapter 17). It stays within `audit_max_bytes` regardless, but the disk doesn't know which directory a byte belongs to.
 
-What we didn't build: a central copy. Each node's log is its own, so a node you decommission takes its history with it, and a call a follower forwards to the leader shows up on both (with the client's address on one and the follower's on the other). Shipping records to the leader, or to object storage, and chaining their hashes so tampering shows, are the obvious next steps. Neither was needed to make "who did what" answerable after a restart, which was the bug.
+### One call, one record
+
+A follower can't write to the council, so it forwards writes to the leader: `relish cordon node-3` sent to node-2 becomes node-2 posting the same request, with your token, to node-1. Both nodes run `audit_layer`, both see a success, and from the day the audit log shipped both wrote a record. `relish audit --cluster` showed every forwarded action twice, once with your address and once with the follower's (#3143).
+
+The obvious fix is one line on the leader: skip the record when the request carries the forwarding header. Can you see the problem? Anyone can set a header. A script that adds `x-reliaburger-forwarded: 1` to its own calls would vanish from the trail, which is the one place it mustn't vanish from.
+
+So the question becomes: how does the leader know a node, not a client, sent the request? It already has the answer. Nodes talk to each other over mutual TLS, and the follower's forward goes out on a connection where it presented its own node certificate. The handshake checks that certificate against the cluster's Node CAs, and `refuse_stale_tls_peer` turns away a retired node. A client has no such certificate. So the leader trusts the forwarding header only when the connection proves a node sent it:
+
+```rust
+fn proven_forwarder(request: &axum::extract::Request) -> Option<String> {
+    if !request.headers().contains_key(LEADER_FORWARDED_HEADER) {
+        return None;
+    }
+    let peer = request
+        .extensions()
+        .get::<crate::sesame::renewal::TlsPeerCertificate>()?;
+    crate::sesame::mtls::node_id_from_leaf(&peer.0)
+}
+```
+
+The `?` after `get` works on an `Option` the way it works on a `Result`: no certificate, and the function returns `None` on the spot. Then the leader writes the one record. It's still made out to you, because the forward carries your token, and `token_name` is your token's. It names the follower as `forwarded_from` and itself as `forwarded_to`, and takes your address from `x-reliaburger-forwarded-client`, which the follower set from the same task-local we met above. A node can claim any address there, but a node can already do far worse, and we only believe it from a node.
+
+That fixes the leader. The follower still has to stay quiet, and it mustn't go quiet on a client's say-so either. So the leader tells it, on its answer: once the record is synced, the response carries `x-reliaburger-audited-by: node-1`. The relay that copies the leader's answer back to you turns that header into a response extension, the same private, typed side channel `RefusedCaller` uses:
+
+```rust
+pub(crate) fn carry_leader_audit(upstream: &reqwest::header::HeaderMap, relayed: &mut Response) {
+    if let Some(leader) = upstream
+        .get(LEADER_AUDITED_HEADER)
+        .and_then(|value| value.to_str().ok())
+    {
+        relayed
+            .extensions_mut()
+            .insert(AuditedByLeader(leader.to_string()));
+    }
+}
+```
+
+`audit_layer` on the follower skips its record when the extension is there. A header you put on your request never becomes that extension: only the leader's answer is read. And the default is to record. If the leader's log write failed, or it has no log, or it's an old node, there's no confirmation, and the follower writes its own record as before. Two records are untidy; none would be a hole.
+
+The test, `a_forwarded_call_is_recorded_once_by_the_leader_naming_both_nodes`, runs it for real: the leader's router served over TLS with a node-1 certificate, the follower's client presenting node-2's, both signed by the cluster's own Node CA. A cordon through the follower leaves no record there and one on the leader, with `forwarded_from = node-2` and the test client's address. The same test then sends the forwarding headers straight to the leader with no client certificate, and checks it's recorded as an ordinary call, with no confirmation sent back.
+
+One case keeps both records: a plaintext development cluster. There's no certificate to prove anything, so the leader treats a forward like any other call. That's the honest answer for a cluster that doesn't authenticate its nodes.
+
+What we didn't build: a central copy. Each node's log is its own, so a node you decommission takes its history with it. Shipping records to the leader, or to object storage, and chaining their hashes so tampering shows, are the obvious next steps. Neither was needed to make "who did what" answerable after a restart, which was the bug.
 
 ## Join token validation
 

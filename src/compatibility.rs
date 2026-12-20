@@ -504,6 +504,11 @@ pub struct Compatibility {
 /// cordon reason, and `RaftRequest::DrainStart` and `DrainEnd`; and
 /// `DrainStatus::stopping` and `awaiting_report`, which a follower relays
 /// from the leader's answer to `GET /v1/nodes/{node}/drain`.
+/// One record for a forwarded call (#3143): a follower's forward to the
+/// leader carries `x-reliaburger-forwarded-client`, and the leader's answer
+/// `x-reliaburger-audited-by` once it has recorded the call; a follower that
+/// gets it records nothing. Neither header changes what an older node does,
+/// and this bump already keeps one out of the cluster.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

@@ -7,7 +7,7 @@ use tower::ServiceExt;
 
 use super::audit::{AUDITED_ROUTES, HANDLER_AUDITED_ROUTES, UNAUDITED_ROUTES};
 use super::tests::{
-    lease_static_capabilities, named_user_token, seeded_council,
+    lease_static_capabilities, named_user_token, seeded_council, seeded_council_with_init,
     setup_with_auth_leases_events_and_council, setup_with_auth_readiness_leases_and_events,
     workload_fault_static_capabilities,
 };
@@ -328,8 +328,9 @@ async fn delete_exec_upgrade_and_decommission_are_audited() {
     upgrade_abort_is_audited_where_it_was_asked().await;
 }
 
-/// An upgrade call a worker forwards to the leader is recorded on the
-/// worker, which is where the operator's request arrived.
+/// An upgrade call a worker forwards to a leader that doesn't say it
+/// recorded the call (#3143) is recorded on the worker, which is where the
+/// operator's request arrived.
 async fn upgrade_abort_is_audited_where_it_was_asked() {
     use crate::council::CouncilNode;
     use crate::council::log_store::MemLogStore;
@@ -1276,4 +1277,282 @@ async fn a_boot_log_change_is_audited_with_its_target() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(audit.records("os.boot_logs_set").await.len(), 2);
     shutdown.cancel();
+}
+
+/// A TLS identity for `node`, signed by the seeded cluster's own Node CA,
+/// so a node serving or calling with it is one the cluster trusts.
+fn cluster_node_identity(
+    init: &crate::sesame::init::InitResult,
+    node: &str,
+    serial: u64,
+) -> crate::sesame::identity_store::NodeIdentity {
+    use crate::sesame::types::{CaRole, SerialNumber};
+
+    let state = &init.security_state;
+    let node_ca = state.active_ca(CaRole::Node).unwrap();
+    let root_ca = state.active_ca(CaRole::Root).unwrap();
+    let (keypair, params) =
+        crate::sesame::ca::ca_signing_material(node_ca, &init.master_secret).unwrap();
+    let (certificate_der, private_key_der, serial) =
+        crate::sesame::ca::issue_node_cert(node, SerialNumber(serial), &keypair, &params).unwrap();
+    crate::sesame::identity_store::NodeIdentity {
+        node_id: node.to_string(),
+        certificate_der,
+        private_key_der,
+        serial,
+        ca_generation: node_ca.generation,
+        node_ca_der: node_ca.certificate_der.clone(),
+        root_ca_der: root_ca.certificate_der.clone(),
+        trust: crate::sesame::trust::TrustSet::from_state(state).unwrap(),
+        not_before: std::time::SystemTime::UNIX_EPOCH,
+        not_after: std::time::SystemTime::UNIX_EPOCH,
+    }
+}
+
+/// A follower: its router, its council, which isn't the leader, and the
+/// channel ends its router needs kept open.
+struct Follower {
+    app: Router,
+    council: Arc<crate::council::CouncilNode>,
+    _directory: tokio::sync::watch::Sender<crate::mustard::directory::NodeDirectory>,
+    _commands: mpsc::Receiver<AgentCommand>,
+}
+
+/// A follower whose gossip directory names the leader at `leader_api`, and
+/// which reaches it with `cluster_http`.
+async fn follower_router(
+    tokens: Vec<crate::sesame::types::ApiToken>,
+    events: Arc<RwLock<EventStore>>,
+    leader_api: std::net::SocketAddr,
+    cluster_http: crate::cluster::ClusterHttp,
+) -> Follower {
+    use crate::council::CouncilNode;
+    use crate::council::log_store::MemLogStore;
+    use crate::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
+    use crate::council::state_machine::CouncilStateMachine;
+    use crate::council::types::CouncilConfig;
+
+    let council = Arc::new(
+        CouncilNode::new(
+            2,
+            CouncilConfig::default(),
+            InMemoryRaftNetworkFactory::new(2, InMemoryRaftRouter::new()),
+            MemLogStore::new(),
+            CouncilStateMachine::new(),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let (directory_tx, directory_rx) =
+        tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory {
+            leader: Some(crate::mustard::message::LeaderHint {
+                node_id: crate::meat::NodeId::new("node-1"),
+                term: 1,
+                recovery_epoch: 0,
+                api_address: leader_api,
+                reporting_address: leader_api,
+            }),
+            ..Default::default()
+        });
+    let (commands, receiver) = mpsc::channel(4);
+    let store = crate::sesame::auth::new_token_store();
+    *store.write().await = tokens;
+    let app = router_with_upgrade(
+        commands,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(council.clone()),
+        Some(store),
+        Some("internal".into()),
+        None,
+        None,
+        None,
+        None,
+        9117,
+        Some(events),
+        None,
+        None,
+        "default".to_string(),
+        Some("node-2".to_string()),
+        crate::bun::build_runner::BuildSettings::with_timeout(900),
+        cluster_http,
+        5050,
+        "http",
+        256 * 1024 * 1024,
+        false,
+        crate::bun::capabilities::StaticCapabilities::default(),
+        crate::bun::readiness::ReadinessTracker::new(),
+        None,
+        None,
+        None,
+        None,
+    )
+    .layer(axum::Extension(LeaderDirectory(directory_rx)));
+    Follower {
+        app,
+        council,
+        _directory: directory_tx,
+        _commands: receiver,
+    }
+}
+
+/// #3143: an audited call a follower forwards to the leader over node mTLS
+/// is in the trail once, on the leader, as the person who asked, naming
+/// both nodes and the client's own address. Before the fix the follower
+/// recorded it too, so `relish audit` showed every such action twice.
+#[tokio::test]
+async fn a_forwarded_call_is_recorded_once_by_the_leader_naming_both_nodes() {
+    let (council, _log, init) = seeded_council_with_init("audit-forwarded").await;
+    let (admin, admin_key) = named_user_token("operator", ApiRole::Admin);
+    let principal = principal_of(&admin, &admin_key);
+    let leader_audit = audited();
+    let (leader_app, leader_shutdown) = setup_with_auth_leases_events_and_council(
+        vec![admin.clone()],
+        Some("internal".into()),
+        crate::bun::readiness::ReadinessTracker::new(),
+        lease_static_capabilities(),
+        None,
+        Some(Arc::clone(&leader_audit.events)),
+        Some(council.clone()),
+    )
+    .await;
+    // The leader serves its API over TLS, as a clustered node does.
+    let leader_identity = cluster_node_identity(&init, "node-1", 901);
+    let config = crate::sesame::mtls::build_api_server_config(
+        &leader_identity,
+        crate::sesame::mtls::CrlHandle::default(),
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leader_api = listener.local_addr().unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    tokio::spawn(crate::sesame::connection::serve_router_over_tls(
+        listener,
+        tokio_rustls::TlsAcceptor::from(config),
+        leader_app,
+        crate::sesame::connection::ConnectionTimeouts::PRODUCTION,
+        stop.clone(),
+    ));
+    // The follower reaches it with its own node certificate.
+    let follower_identity = cluster_node_identity(&init, "node-2", 902);
+    let cluster_http = crate::cluster::ClusterHttp::secure(
+        crate::sesame::mtls::build_cluster_http_client(
+            &follower_identity,
+            crate::sesame::mtls::CrlHandle::default(),
+        )
+        .unwrap(),
+    );
+    let follower_audit = audited();
+    let follower = follower_router(
+        vec![admin],
+        Arc::clone(&follower_audit.events),
+        leader_api,
+        cluster_http,
+    )
+    .await;
+
+    for (path, action) in [
+        ("/v1/nodes/node-3/cordon", "node.cordoned"),
+        ("/v1/nodes/node-3/uncordon", "node.uncordoned"),
+    ] {
+        let (status, reply) = call(&follower.app, "POST", path, &admin_key, "").await;
+        assert_eq!(status, StatusCode::OK, "{path}: {reply}");
+        assert!(
+            follower_audit.records(action).await.is_empty(),
+            "the follower recorded {action} as well as the leader"
+        );
+        let records = leader_audit.records(action).await;
+        assert_eq!(records.len(), 1, "{action}: {records:?}");
+        let record = &records[0];
+        assert_eq!(record.principal, principal);
+        assert_eq!(detail(record, "token_name"), Some("operator"));
+        assert_eq!(detail(record, "forwarded_from"), Some("node-2"));
+        assert_eq!(detail(record, "forwarded_to"), Some("node-1"));
+        assert_eq!(record.node.as_deref(), Some("node-1"));
+        assert_eq!(
+            record.source_address.as_deref(),
+            Some(caller().to_string().as_str()),
+            "the record names the client, not the follower"
+        );
+        assert!(record.message.contains("forwarded by node-2"), "{record:?}");
+    }
+
+    // A client that sends the forwarding headers straight to the leader,
+    // with no node certificate, is recorded as itself, and isn't told
+    // anything was recorded for a node.
+    let anonymous = crate::sesame::mtls::build_ca_pinned_client(leader_identity.trust.clone())
+        .unwrap()
+        .post(format!("https://{leader_api}/v1/nodes/node-4/cordon"))
+        .bearer_auth(&admin_key)
+        .header(super::LEADER_FORWARDED_HEADER, "1")
+        .header(super::FORWARDED_CLIENT_HEADER, "198.51.100.7:1")
+        .header(super::FORWARDED_FOR_USER_HEADER, "1")
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status().as_u16(), 200);
+    assert!(
+        !anonymous
+            .headers()
+            .contains_key(super::LEADER_AUDITED_HEADER)
+    );
+    let records = leader_audit.records("node.cordoned").await;
+    let forged: Vec<_> = records
+        .iter()
+        .filter(|record| detail(record, "target_node") == Some("node-4"))
+        .collect();
+    assert_eq!(forged.len(), 1, "{records:?}");
+    assert_eq!(detail(forged[0], "forwarded_from"), None);
+    let source = forged[0].source_address.as_deref().unwrap_or_default();
+    assert!(source.starts_with("127.0.0.1:"), "{source}");
+
+    stop.cancel();
+    leader_shutdown.cancel();
+    follower.council.shutdown().await.unwrap();
+    council.shutdown().await.unwrap();
+}
+
+/// #3143: headers a client sets can neither hide an audited call nor change
+/// its record. Without a node's TLS certificate the forwarding headers are
+/// ignored, and the leader's "recorded" answer means nothing on a request.
+#[tokio::test]
+async fn client_set_forwarding_headers_neither_hide_nor_alter_the_record() {
+    let (token, plaintext) = named_user_token("alice", ApiRole::Deployer);
+    let principal = principal_of(&token, &plaintext);
+    let audit = audited();
+    let app = answering_agent_router(vec![token], Arc::clone(&audit.events)).await;
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/delete/web/default")
+        .header("authorization", format!("Bearer {plaintext}"))
+        .header(super::LEADER_FORWARDED_HEADER, "1")
+        .header(super::FORWARDED_CLIENT_HEADER, "198.51.100.7:1")
+        .header(super::FORWARDED_FOR_USER_HEADER, "1")
+        .header(super::LEADER_AUDITED_HEADER, "node-1")
+        .extension(axum::extract::ConnectInfo(caller()))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        !response
+            .headers()
+            .contains_key(super::LEADER_AUDITED_HEADER)
+    );
+    let records = audit.records("app.deleted").await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record = &records[0];
+    assert_eq!(record.principal, principal);
+    assert_eq!(detail(record, "token_name"), Some("alice"));
+    assert_eq!(detail(record, "forwarded_from"), None);
+    assert_eq!(detail(record, "forwarded_to"), None);
+    assert_eq!(
+        record.source_address.as_deref(),
+        Some(caller().to_string().as_str())
+    );
 }
