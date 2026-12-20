@@ -629,7 +629,8 @@ transition per tick:
 1. **Pending → Draining.** The node is drained (#661): the entry that moves
    it writes the OS rollout's mark in the council's cordon record (#2106)
    and a drain record (`DesiredState::drains`, set by `OS rollout <id>`,
-   timed from the node's `since`, 30-minute timeout, never forced), so the
+   timed from the node's `since` when this run first drains it and kept
+   through `Updating`, 30-minute timeout, never forced), so the
    drain planner moves its work as `relish drain` does (scheduler §7.7):
    surge first, never below an app's budget. An operator's own drain on the
    node is left alone and outlives the rollout. A council member moves only

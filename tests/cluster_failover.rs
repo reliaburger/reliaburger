@@ -2953,7 +2953,14 @@ async fn an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after
         let Some(rollout) = &desired.os_rollout else {
             break;
         };
-        assert_eq!(rollout.phase, OsRolloutPhase::Running, "{rollout:?}");
+        // A finished rollout stays in the slot until the leader clears it.
+        assert!(
+            matches!(
+                rollout.phase,
+                OsRolloutPhase::Running | OsRolloutPhase::Completed
+            ),
+            "{rollout:?}"
+        );
         let held: Vec<&str> = rollout
             .nodes
             .iter()

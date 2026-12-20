@@ -877,7 +877,10 @@ happened to start that way would have had their drain ended by the rollout.
 A field the operator can't write can't be spoofed by a name. The record's start time is the node's
 `since`, which the leader wrote into the rollout, because the state machine
 mustn't read a clock: every replica applies the same entry, maybe minutes
-apart after a restart, and must end up with the same state. A drain an
+apart after a restart, and must end up with the same state. The record
+keeps that start when the node moves on to updating: rewriting it would
+read, in the timeline, as a second drain of the same node. A resumed run
+has a new id, and its drain starts afresh. A drain an
 operator started on the node is theirs. The rollout waits on it but never
 rewrites it, and it outlives the rollout. The other way round, `relish
 uncordon` on a node the rollout is about to reboot ends the operator's own

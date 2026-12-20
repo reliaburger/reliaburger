@@ -663,8 +663,8 @@ impl StateMachineInner {
     }
 
     /// Write the OS rollout's drains (#661): every node it holds is drained
-    /// through the same record `relish drain` writes, timed from when the
-    /// node entered its phase, so the drain planner moves its work. The
+    /// through the same record `relish drain` writes, timed from when this
+    /// run first drained the node, so the drain planner moves its work. The
     /// rollout's own records for nodes it no longer holds go. An operator's
     /// drain on a node is theirs: the rollout leaves it alone, and it
     /// outlives the rollout.
@@ -680,11 +680,18 @@ impl StateMachineInner {
             .drains
             .retain(|node, record| !record.owned_by_os_rollout() || holders.contains_key(node));
         for (node, since_ms) in holders {
+            // An operator's drain is theirs. One this run already holds
+            // keeps its start, so moving from draining to updating isn't a
+            // second drain in the timeline (the review of #3131); a resumed
+            // run has a new id, so its drain starts afresh.
+            let current = crate::cluster::drain::DrainOwner::OsRollout {
+                rollout_id: rollout_id.clone(),
+            };
             if self
                 .state
                 .drains
                 .get(&node)
-                .is_some_and(|record| !record.owned_by_os_rollout())
+                .is_some_and(|record| !record.owned_by_os_rollout() || record.owner == current)
             {
                 continue;
             }
@@ -10748,10 +10755,14 @@ mod tests {
 
         // Rebooting: still drained, so nothing moves back on.
         rollout.nodes[0].phase = OsNodePhase::Updating;
+        rollout.nodes[0].since = 1_400;
         inner.apply_request(&RaftRequest::OsRolloutUpdate {
             rollout: Box::new(rollout.clone()),
         });
-        assert!(inner.state.drains.contains_key("n1"));
+        // The same drain, started when the node started draining: a new
+        // start time would read as a second drain of the node in the
+        // timeline (the review of #3131).
+        assert_eq!(inner.state.drains["n1"].started_at_unix_secs, 1_000);
 
         rollout.nodes[0].phase = OsNodePhase::Done;
         inner.apply_request(&RaftRequest::OsRolloutUpdate {
