@@ -820,10 +820,10 @@ name = "Parquet export and SQL search"
 status = "beta"
 since = "0.1.0"
 summary = "Logs and metrics export as Parquet to disk or object storage, and `relish logs-search` queries them with SQL."
-restrictions = "From 0.4.1 the gate exports node 1's logs to a local S3 server (SeaweedFS) on the soak host, on probation. `relish logs-search` can't read an `s3://` or `gs://` archive in 0.4.0: copy it locally first."
+restrictions = "From 0.4.1 the gate exports node 1's logs to a local S3 server (SeaweedFS) on the soak host, on probation. Before 0.4.1, `relish logs-search` couldn't read an `s3://` or `gs://` archive, only a local copy."
 issues = []
 docs = ["docs/manual/04_observability.md#remote-metrics-archives", "docs/manual/04_observability.md#logs"]
-evidence = "Gate: offline export runs 3 times in the 0.2.7 V02 fast tier, to file://. `make test-s3` in CI since 0.2.6 (#1534). From 0.4.1 the soak's s3 feature (scripts/release/soak_features/s3.py, on probation) checks every Parquet file leaving node 1's store is in the bucket byte for byte, and runs `relish logs-search` over the bucket each cycle; against 0.4.0's relish that search fails with DataFusion's 'No suitable object store found for s3://' (found 19 December 2026 with a local SeaweedFS)."
+evidence = "Gate: offline export runs 3 times in the 0.2.7 V02 fast tier, to file://. `make test-s3` in CI since 0.2.6 (#1534) exports to S3, and since 0.4.1 also searches an archive there with `relish logs-search`. From 0.4.1 the soak's s3 feature (scripts/release/soak_features/s3.py, on probation) checks every Parquet file leaving node 1's store is in the bucket byte for byte, and runs `relish logs-search` over the bucket each cycle."
 
 [[group.feature]]
 name = "Alerts and webhooks"
