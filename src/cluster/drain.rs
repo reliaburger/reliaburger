@@ -358,7 +358,9 @@ impl StepPlan {
 /// holders' steps. A replica that already holds a drain's step counts as
 /// stopped, whether its node has stopped it or not. The step spends 1 of
 /// `max_unavailable` when its stop leaves the app short of its count, and
-/// 0 when the replacement already serves.
+/// 0 when the replacement already serves. A step that spends is granted
+/// only while every step in the ledger, with it, stays within
+/// `max_unavailable`.
 ///
 /// **Release.** A drain's step is released when the drain has ended, or
 /// the app no longer moves or wants no replica. One that spends nothing is
@@ -455,11 +457,17 @@ pub fn plan_app_steps(inputs: &StepInputs<'_>) -> StepPlan {
         return plan;
     }
 
-    let floor = floor(
-        want,
-        max_unavailable,
-        spent_elsewhere(rollouts, roll_unavailable),
-    );
+    let spent = spent_elsewhere(rollouts, roll_unavailable);
+    let floor = floor(want, max_unavailable, spent);
+    // What the drain's steps may still spend. The floor alone isn't
+    // enough: a step granted earlier keeps its price until it's released,
+    // even when a replica has come back since and its stop would now cost
+    // nothing. A new step that spends on top of it would put the ledger
+    // over the budget, so it waits for the pass to use the first one.
+    let mut left = max_unavailable
+        .saturating_sub(spent)
+        .saturating_sub(pending_cost)
+        .saturating_sub(spending);
     let must_keep = want.saturating_sub(staying);
     let may_stop = on_draining
         .saturating_sub(must_keep)
@@ -474,6 +482,10 @@ pub fn plan_app_steps(inputs: &StepInputs<'_>) -> StepPlan {
         } else {
             0
         };
+        if unavailable > left {
+            break;
+        }
+        left -= unavailable;
         let Some(replica) = replicas
             .iter()
             .find(|replica| replica.ordinal == candidate.ordinal)
@@ -1300,6 +1312,47 @@ mod tests {
         );
         commit(&mut rollouts, next);
         assert_eq!(rollouts.unavailable_in_flight(), 1);
+    }
+
+    /// A step keeps the price it was granted at until it's released. If a
+    /// replica comes back before the pass has used the step, the serving
+    /// count alone would let a second replica stop early; the ledger
+    /// wouldn't. The second waits for the pass (found by
+    /// `a_drain_and_a_rollout_spend_one_budget` at 20,000 cases).
+    #[test]
+    fn a_step_not_yet_used_holds_its_price_against_the_next_grant() {
+        let rollouts = AppRollouts {
+            relocating: vec![step(3, "n1", StepHolder::Drain, 1)],
+            ..AppRollouts::default()
+        };
+        // Replica 3 holds its step and still runs; the three others serve,
+        // so by the serving count replica 0 could stop early too.
+        let replicas = [
+            view(0, "n1", Some(true)),
+            view(3, "n1", Some(true)),
+            view(1, "n2", Some(true)),
+            view(2, "n3", Some(true)),
+            view(4, "n2", Some(false)),
+        ];
+        assert!(plan(3, 1, 0, &rollouts, &replicas).is_empty());
+        // With two to spare it may.
+        let granted = plan(3, 2, 0, &rollouts, &replicas);
+        assert_eq!(granted.relocate.len(), 1);
+        assert_eq!(
+            (granted.relocate[0].ordinal, granted.relocate[0].unavailable),
+            (0, 1)
+        );
+        // The pass has stopped replica 3 and the app has its three: the
+        // step is released and replica 0 gets its own in the same plan.
+        let stopped = [
+            view(0, "n1", Some(true)),
+            view(1, "n2", Some(true)),
+            view(2, "n3", Some(true)),
+            view(4, "n2", Some(false)),
+        ];
+        let next = plan(3, 1, 0, &rollouts, &stopped);
+        assert_eq!(next.relocated, [3]);
+        assert_eq!(next.relocate.len(), 1);
     }
 
     /// A drain's steps go when the drain ends, when the app stops, and

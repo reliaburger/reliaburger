@@ -621,6 +621,16 @@ soon as the pass has dropped its replica. One that cost 1 is held while the
 app is still short by it, oldest released first, and the release and the
 next grant travel in one advance.
 
+The property test (it's in the Tests section) then found the mirror image,
+after sixteen thousand cases. A step keeps the price it was granted at. Say
+a replica's step costs 1, and before the pass gets to stop that replica,
+another replica that had failed comes back. By the serving count there's
+room again for a second early stop. Grant it, and the ledger holds two steps
+at 1 each against a budget of 1. So a grant has to pass two checks: the
+floor, and the ledger. A step that spends is granted only while every step
+in the ledger, with it, stays within `max_unavailable`. The second replica
+waits one tick for the pass to use the first step.
+
 A drain's steps also go when the drain ends, when the app is stopped or
 deleted, and when the app no longer moves (someone gave it a volume). No
 clock releases one. A drain past its timeout keeps its steps, for the same
