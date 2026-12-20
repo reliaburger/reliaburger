@@ -220,6 +220,9 @@ pub struct RolloutContext {
     /// Each drained node's drain, as `relish drain status` reads it: from
     /// the council's record and the node's own fresh report.
     pub drains: BTreeMap<String, DrainStatus>,
+    /// For a drain awaiting its node's answers, which one is missing, so
+    /// the pause names the right thing to look at.
+    pub missing: BTreeMap<String, MissingAnswer>,
     /// How many nodes gossip lists as members now. With one, a drain has
     /// nowhere to move anything.
     pub live_nodes: usize,
@@ -276,7 +279,11 @@ pub async fn step<C: OsControl>(
             let left = if alone || node.skip_drain {
                 Vec::new()
             } else {
-                left_on(&node.node_id, context.drains.get(&node.node_id))
+                left_on(
+                    &node.node_id,
+                    context.drains.get(&node.node_id),
+                    context.missing.get(&node.node_id).copied(),
+                )
             };
             let waited = context.now.saturating_sub(node.since);
             if !left.is_empty() {
@@ -339,7 +346,11 @@ pub async fn step<C: OsControl>(
 /// and stays there through the reboot, as it did before drains (#2120).
 /// Until cold moves (#657) that's every volume app. A daemon set's copy
 /// stays too.
-fn left_on(node_id: &str, drain: Option<&DrainStatus>) -> Vec<String> {
+fn left_on(
+    node_id: &str,
+    drain: Option<&DrainStatus>,
+    missing: Option<MissingAnswer>,
+) -> Vec<String> {
     let Some(drain) = drain else {
         return vec![format!("no drain on {node_id} to read yet")];
     };
@@ -379,7 +390,16 @@ fn left_on(node_id: &str, drain: Option<&DrainStatus>) -> Vec<String> {
         )
     }));
     if drain.awaiting_report {
-        left.push(format!("no fresh report from {node_id}"));
+        left.push(match missing {
+            Some(MissingAnswer::Report) => format!("no fresh report from {node_id}"),
+            Some(MissingAnswer::TaskSync) => format!(
+                "no answer from {node_id} to the task-array leader's sync, which counts \
+                 the job chunks it still runs"
+            ),
+            Some(MissingAnswer::Both) | None => {
+                format!("no fresh report or task-array sync answer from {node_id}")
+            }
+        });
     }
     left
 }
@@ -614,6 +634,39 @@ pub struct HeldNode {
     pub presence: crate::cluster::drain::NodePresence,
 }
 
+/// Which of a held node's answers the leader lacks: its fresh report, its
+/// answer to the task-array leader's sync (the job chunks it runs), or
+/// both. Either missing leaves its drain awaiting its report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingAnswer {
+    Report,
+    TaskSync,
+    Both,
+}
+
+/// For each node in `held` that hasn't gone, the answer the leader still
+/// lacks from it, if any (the review of #3106).
+pub fn missing_answers(
+    aggregated: &crate::reporting::aggregator::AggregatedState,
+    held: &BTreeMap<String, HeldNode>,
+) -> BTreeMap<String, MissingAnswer> {
+    held.iter()
+        .filter(|(_, known)| known.presence == crate::cluster::drain::NodePresence::Present)
+        .filter_map(|(node, known)| {
+            let node_id = crate::meat::NodeId::new(node);
+            let reported = aggregated.report_is_fresh(&node_id);
+            let synced = known.job_chunks.is_some();
+            let missing = match (reported, synced) {
+                (true, true) => return None,
+                (false, true) => MissingAnswer::Report,
+                (true, false) => MissingAnswer::TaskSync,
+                (false, false) => MissingAnswer::Both,
+            };
+            Some((node.clone(), missing))
+        })
+        .collect()
+}
+
 /// Each drained node's drain, as `relish drain status` reads it: the
 /// council's record checked against what the node runs, by its own fresh
 /// report and what `held` says of it. Built with the same
@@ -747,10 +800,17 @@ pub async fn run_rollout<C: OsControl>(
         }
         // Read in one statement, with no other watch borrow held and
         // nothing awaited: two borrows at once can deadlock (#1273).
-        let drains = drains(&desired, &rollout, &aggregated_rx.borrow(), &held, now);
+        let (drains, missing) = {
+            let reports = aggregated_rx.borrow();
+            (
+                drains(&desired, &rollout, &reports, &held, now),
+                missing_answers(&reports, &held),
+            )
+        };
         let context = RolloutContext {
             quorum_ok: crate::upgrade::orchestrator::live_quorum_headroom_ok(configured, live),
             drains,
+            missing,
             live_nodes: members.len(),
             now,
         };
@@ -889,6 +949,7 @@ mod tests {
         RolloutContext {
             quorum_ok: true,
             drains: BTreeMap::new(),
+            missing: BTreeMap::new(),
             live_nodes: 3,
             now,
         }
@@ -1098,7 +1159,7 @@ mod tests {
         let running = read(Some(BTreeMap::from([(7, 2)])), NodePresence::Present);
         assert_eq!(running.job_chunks_running.len(), 1);
         assert_eq!(running.job_chunks_running[0].chunks, 2);
-        let left = left_on("w1", Some(&running));
+        let left = left_on("w1", Some(&running), None);
         assert!(
             left.contains(&"2 chunks of run 7 still running".to_string()),
             "{left:?}"
@@ -1111,10 +1172,37 @@ mod tests {
             "not told to update"
         );
 
+        let unanswered = read(None, NodePresence::Present);
+        assert!(unanswered.awaiting_report, "no answer yet");
+        // The review of #3106 round 4 (R4-2): the report is fresh, so the
+        // reason names what is missing, the task sync's answer.
+        let held = BTreeMap::from([(
+            "w1".to_string(),
+            HeldNode {
+                job_chunks: None,
+                presence: NodePresence::Present,
+            },
+        )]);
+        let missing = missing_answers(&aggregated, &held);
+        assert_eq!(missing.get("w1"), Some(&MissingAnswer::TaskSync));
+        let left = left_on("w1", Some(&unanswered), missing.get("w1").copied());
         assert!(
-            read(None, NodePresence::Present).awaiting_report,
-            "no answer yet"
+            left.iter()
+                .any(|why| why.contains("task-array leader's sync")),
+            "{left:?}"
         );
+        assert!(!left.iter().any(|why| why.contains("report")), "{left:?}");
+        // No report and no answer: both named.
+        let mut silent = held.clone();
+        silent.insert(
+            "w2".to_string(),
+            HeldNode {
+                job_chunks: Some(BTreeMap::new()),
+                presence: NodePresence::Present,
+            },
+        );
+        let missing = missing_answers(&aggregated, &silent);
+        assert_eq!(missing.get("w2"), Some(&MissingAnswer::Report));
         assert!(!read(Some(BTreeMap::new()), NodePresence::Present).has_work_left());
         let gone = read(None, NodePresence::Gone);
         assert!(!gone.awaiting_report, "a node that left runs nothing");

@@ -939,6 +939,14 @@ the one-entry uncordon above) and `DecommissionNode` now end by calling the
 same sync. A rule that holds "after every entry that changes the rollout"
 has to hold after every entry that changes what the rule reads, too.
 
+Removing and re-adding had a cost of its own, which the next review found.
+The record that came back was timed from the node's current phase, so
+uncordoning a node mid-update gave its drain a new start: a second
+"started" in the timeline, and a fresh 30 minutes on the record. So the
+uncordon now leaves alone a drain the running rollout owns on a node it
+holds. Only an operator's drain there is removed, and the rollout's own
+takes its place in the same entry.
+
 The leader then reads each held node's drain with `drain::status`, the same
 function `relish drain status` calls, with what the node runs: its fresh
 report from the leader's aggregated state, and the task-array leader's live
@@ -950,7 +958,9 @@ passed "don't know" would see every node awaiting its report and stall. So
 `run_rollout` holds the same `TaskArrayService` the API does, asks it for
 each held node's chunks by run, and builds what the node runs with the same
 `drain::node_activity` function as `relish drain status`, so the two can't
-disagree. `left_on` turns the status into a list of what's left:
+disagree. When the drain waits on an answer, the pause names which one is
+missing, the node's report or its answer to the task-array sync, since they
+fail for different reasons and an operator should look in the right place. `left_on` turns the status into a list of what's left:
 replicas still moving, replicas the node still reports stopping, job chunks
 it holds or is still running, and a missing report. Empty means the node may reboot. Blocked work
 isn't on the list. A volume app keeps its data on the node, and it rides

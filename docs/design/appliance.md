@@ -656,8 +656,8 @@ A node's drain record is the rollout's (`DrainOwner::OsRollout`) while the
 rollout holds the node. `DrainStart`, `Uncordon` of the operator's reason
 (which ends a drain, #3098) and `DecommissionNode` end with the same sync as
 the rollout's entries, so `relish uncordon` ends an operator's drain there
-and the rollout's is back in the same entry, still timed from the node's
-`since`;
+and the rollout's is back in the same entry. The uncordon leaves a drain the
+running rollout owns on a node it holds untouched, start time included;
 `relish os abort` ends the rollout's.
 
 **Pauses.** The rollout pauses, marking the node Failed, when:
