@@ -144,7 +144,7 @@ fn waiting_is_over(status: &DrainStatus) -> bool {
 /// The runs whose chunks the node is still stopping: it runs them though
 /// the run holds no work there any more, because the drain took them back.
 /// A run that still holds work there has its own line for what runs.
-fn chunks_stopping(status: &DrainStatus) -> Vec<&RunningChunks> {
+pub(crate) fn chunks_stopping(status: &DrainStatus) -> Vec<&RunningChunks> {
     status
         .job_chunks_running
         .iter()
@@ -159,7 +159,7 @@ fn chunks_stopping(status: &DrainStatus) -> Vec<&RunningChunks> {
 
 /// A run, as every line names it: `run 9 (backup)`, or `run 9 (task
 /// array)` when it belongs to no job.
-fn run_label(batch_id: u64, job: Option<&str>) -> String {
+pub(crate) fn run_label(batch_id: u64, job: Option<&str>) -> String {
     format!("run {batch_id} ({})", job.unwrap_or("task array"))
 }
 

@@ -428,20 +428,29 @@ async fn wtf_collects_a_cordon_and_its_drain_through_the_api() {
     );
     let drain = cordons[0].drain.as_ref().expect("its drain was read");
     assert_eq!(drain.set_by, "bob");
-    // The node runs nothing, so there's nothing to wait for.
-    assert_eq!(drain.phase, crate::cluster::drain::DrainPhase::Drained);
+    // node-1 reports that it runs no replica, but this leader has no answer
+    // from it to a task sync, so it can't say the node runs no job chunk
+    // (#3098): the drain isn't drained, and its minute passed long ago.
+    assert!(drain.awaiting_report);
+    assert!(drain.job_chunks_running.is_empty());
+    assert_eq!(drain.phase, crate::cluster::drain::DrainPhase::TimedOut);
 
     let report = crate::relish::wtf::diagnose(&inputs);
-    let note = report
-        .ok
+    assert!(report.ok.iter().all(|ok| ok.id != "cordons"));
+    let finding = report
+        .warnings
         .iter()
-        .find(|ok| ok.id == "cordons")
-        .expect("a cordons row");
+        .find(|finding| finding.id == "drain-timed-out")
+        .expect("a timed-out drain");
+    assert_eq!(finding.affected_resource, "node.node-1");
     assert_eq!(
-        note.description,
-        "node node-1 is drained and stays cordoned (started by bob at 2026-12-19T21:28:45Z): \
-         do the maintenance, then `relish uncordon node-1`; also cordoned by an operator (set \
-         by alice at 2026-12-19T21:28:45Z)"
+        finding.details,
+        [
+            "started by bob at 2026-12-19T21:28:45Z, timed out 2026-12-19T21:29:45Z",
+            "left: no fresh report from node-1 yet",
+            "waiting for a fresh report from node-1, to see it stopped what moved",
+            "also cordoned by an operator (set by alice at 2026-12-19T21:28:45Z)",
+        ]
     );
 
     server.abort();
