@@ -1402,6 +1402,10 @@ pub struct TickInputs<'a> {
     /// new chunks; the chunks they already hold still run, and their
     /// results still count (#2754).
     pub withheld: BTreeSet<NodeId>,
+    /// Nodes being drained (#656). A run that replays at least once has
+    /// its chunks there taken back, like a lost holder's; a single-attempt
+    /// run's are left to finish, and the drain waits for them.
+    pub drained: BTreeSet<NodeId>,
 }
 
 /// Ticks in a row a holder may report a chunk the state refuses before
@@ -1541,6 +1545,15 @@ pub fn plan_tick_reporting(
             .cloned()
             .collect();
         lost.extend(stuck);
+        if replay_unknown {
+            let draining: Vec<NodeId> = record
+                .state
+                .holders()
+                .filter(|node| inputs.drained.contains(*node) && !lost.contains(node))
+                .cloned()
+                .collect();
+            lost.extend(draining);
+        }
         for node in lost {
             if replay_unknown {
                 writes.push(TaskArrayWrite::Requeue {
@@ -2075,6 +2088,10 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
             withheld: super::withheld::withheld_causes(&target_nodes, &unready, view.desired)
                 .into_keys()
                 .collect(),
+            drained: view
+                .desired
+                .map(|desired| desired.drains.keys().map(NodeId::new).collect())
+                .unwrap_or_default(),
         };
         let mut refused = Vec::new();
         let writes = plan_tick_reporting(view.arrays, budget.as_mut(), &inputs, &mut refused);
@@ -2845,6 +2862,7 @@ mod tests {
             eligible: answers.iter().map(|(node, _)| node.clone()).collect(),
             stuck: BTreeSet::new(),
             withheld: BTreeSet::new(),
+            drained: BTreeSet::new(),
         }
     }
 
@@ -2957,6 +2975,45 @@ mod tests {
         assert!(results.iter().any(|(from, _)| *from == node("a")));
         assert!(grants.iter().all(|(to, _)| *to == node("b")), "{grants:?}");
         assert!(!grants.is_empty());
+    }
+
+    /// #656: a drain takes back a bulk array's chunks from the drained
+    /// node, at the next attempt, so another node runs them. A cordon alone
+    /// (withheld, not drained) leaves them, as the test above shows.
+    #[test]
+    fn a_drained_node_gives_back_a_bulk_arrays_chunks() {
+        let mut arrays = running_arrays(1);
+        let heard = HashMap::new();
+        let first = [
+            (node("a"), answer_for(&arrays, &node("a"), 10)),
+            (node("b"), answer_for(&arrays, &node("b"), 10)),
+        ];
+        for entry in tick_entries(plan_tick(&arrays, None, &inputs(&first, &heard))) {
+            arrays.apply(&entry, || 0).unwrap();
+        }
+        assert!(arrays.get(1).unwrap().state.held_by(&node("a")).is_some());
+
+        // "a" is still running its chunks: it answers with none finished.
+        let mut still_running = answer_for(&arrays, &node("a"), 0);
+        for progress in &mut still_running.arrays {
+            progress.finished.clear();
+        }
+        let answers = [
+            (node("a"), still_running),
+            (node("b"), answer_for(&arrays, &node("b"), 10)),
+        ];
+        let mut drained = inputs(&answers, &heard);
+        drained.withheld = BTreeSet::from([node("a")]);
+        drained.drained = BTreeSet::from([node("a")]);
+        let writes = plan_tick(&arrays, None, &drained);
+        assert!(
+            writes.iter().any(|write| matches!(
+                write,
+                TaskArrayWrite::Requeue { batch_id: 1, node: from, .. } if *from == node("a")
+            )),
+            "{writes:?}"
+        );
+        assert!(!granted_to(&writes).contains(&node("a")));
     }
 
     /// A node's answer refusing every running array for `reason`;

@@ -849,6 +849,94 @@ impl StateMachineInner {
         );
     }
 
+    /// Make the cordon record's drain marks match the drain records: each
+    /// draining node cordoned for `Drain`, set by whoever started its
+    /// drain, and no other node (#656).
+    fn sync_drain_cordons(&mut self) {
+        use crate::cluster::cordon::CordonReason;
+        let released: Vec<String> = self
+            .state
+            .cordons
+            .holding(CordonReason::Drain)
+            .filter(|node| !self.state.drains.contains_key(*node))
+            .map(str::to_string)
+            .collect();
+        for node in released {
+            self.state.cordons.clear(&node, CordonReason::Drain);
+        }
+        for (node, record) in &self.state.drains {
+            self.state.cordons.set(
+                node,
+                CordonReason::Drain,
+                &record.set_by,
+                record.started_at_unix_secs.saturating_mul(1000),
+            );
+        }
+    }
+
+    /// Why a mark naming `node_id`, set by `set_by` at `set_at_unix_ms`,
+    /// can't be written: the checks an operator's cordon and a drain share.
+    /// `set_by` is printed in `relish nodes` and the timeline, so a control
+    /// character in it could rewrite the operator's terminal.
+    fn refuse_mark(&self, node_id: &str, set_by: &str, set_at_unix_ms: u64) -> Option<String> {
+        use crate::cluster::cordon::{MAX_CORDONED_NODES, MAX_SET_BY_BYTES};
+        if let Err(refusal) = crate::cluster::retirement::validate_node_id(node_id) {
+            return Some(refusal.into());
+        }
+        if set_by.is_empty()
+            || set_by.len() > MAX_SET_BY_BYTES
+            || set_by.chars().any(char::is_control)
+        {
+            return Some(format!(
+                "a cordon names who set it, in at most {MAX_SET_BY_BYTES} bytes \
+                 with no control characters"
+            ));
+        }
+        if set_at_unix_ms == 0 {
+            return Some("a cordon says when it was set".into());
+        }
+        if !self.state.cordons.is_cordoned(node_id)
+            && self.state.cordons.len() >= MAX_CORDONED_NODES
+        {
+            return Some(format!(
+                "the cordon record holds {MAX_CORDONED_NODES} nodes"
+            ));
+        }
+        if self
+            .state
+            .security_state
+            .crl
+            .retired_nodes
+            .contains_key(node_id)
+        {
+            return Some(format!("node {node_id} is retired"));
+        }
+        None
+    }
+
+    /// Why a drain can't start, if it can't: the checks every mark gets,
+    /// and a timeout within bounds.
+    fn refuse_drain_start(
+        &self,
+        node_id: &str,
+        set_by: &str,
+        started_at_unix_secs: u64,
+        timeout_secs: u64,
+    ) -> Option<String> {
+        if let Some(refusal) =
+            self.refuse_mark(node_id, set_by, started_at_unix_secs.saturating_mul(1000))
+        {
+            return Some(refusal);
+        }
+        if timeout_secs == 0 || timeout_secs > crate::cluster::drain::MAX_TIMEOUT_SECS {
+            return Some(format!(
+                "a drain's timeout is between 1 second and {} seconds",
+                crate::cluster::drain::MAX_TIMEOUT_SECS
+            ));
+        }
+        None
+    }
+
     /// `holders` less any retired node. A decommissioned node takes no work
     /// at all, and its marks went with it; a run that still lists it mustn't
     /// put them back on its next step.
@@ -1005,46 +1093,11 @@ impl StateMachineInner {
                 set_by,
                 set_at_unix_ms,
             } => {
-                use crate::cluster::cordon::{MAX_CORDONED_NODES, MAX_SET_BY_BYTES};
-                if let Some(refusal) = self.refuse_cordon_write(node_id, *reason) {
+                if let Some(refusal) = self
+                    .refuse_cordon_write(node_id, *reason)
+                    .or_else(|| self.refuse_mark(node_id, set_by, *set_at_unix_ms))
+                {
                     return Some(CouncilResponse::Refused { reason: refusal });
-                }
-                // `set_by` is printed in `relish nodes` and the timeline, so
-                // a control character in it could rewrite the operator's
-                // terminal.
-                if set_by.is_empty()
-                    || set_by.len() > MAX_SET_BY_BYTES
-                    || set_by.chars().any(char::is_control)
-                {
-                    return Some(CouncilResponse::Refused {
-                        reason: format!(
-                            "a cordon names who set it, in at most {MAX_SET_BY_BYTES} bytes \
-                             with no control characters"
-                        ),
-                    });
-                }
-                if *set_at_unix_ms == 0 {
-                    return Some(CouncilResponse::Refused {
-                        reason: "a cordon says when it was set".into(),
-                    });
-                }
-                if !self.state.cordons.is_cordoned(node_id)
-                    && self.state.cordons.len() >= MAX_CORDONED_NODES
-                {
-                    return Some(CouncilResponse::Refused {
-                        reason: format!("the cordon record holds {MAX_CORDONED_NODES} nodes"),
-                    });
-                }
-                if self
-                    .state
-                    .security_state
-                    .crl
-                    .retired_nodes
-                    .contains_key(node_id)
-                {
-                    return Some(CouncilResponse::Refused {
-                        reason: format!("node {node_id} is retired"),
-                    });
                 }
                 self.state
                     .cordons
@@ -1055,6 +1108,49 @@ impl StateMachineInner {
                     return Some(CouncilResponse::Refused { reason: refusal });
                 }
                 self.state.cordons.clear(node_id, *reason);
+            }
+            RaftRequest::DrainStart {
+                node_id,
+                set_by,
+                started_at_unix_secs,
+                timeout_secs,
+                force,
+            } => {
+                if let Some(refusal) =
+                    self.refuse_drain_start(node_id, set_by, *started_at_unix_secs, *timeout_secs)
+                {
+                    return Some(CouncilResponse::Refused { reason: refusal });
+                }
+                // A replica a forced drain stopped stays stopped until the
+                // drain ends, even if the drain is started again unforced.
+                let mut forced_stops = self
+                    .state
+                    .drains
+                    .get(node_id)
+                    .map(|record| record.forced_stops.clone())
+                    .unwrap_or_default();
+                if *force {
+                    for stop in crate::cluster::drain::forced_stops(&self.state, node_id) {
+                        if !forced_stops.contains(&stop) {
+                            forced_stops.push(stop);
+                        }
+                    }
+                }
+                self.state.drains.insert(
+                    node_id.clone(),
+                    crate::cluster::drain::DrainRecord {
+                        set_by: set_by.clone(),
+                        started_at_unix_secs: *started_at_unix_secs,
+                        timeout_secs: *timeout_secs,
+                        force: *force,
+                        forced_stops,
+                    },
+                );
+                self.sync_drain_cordons();
+            }
+            RaftRequest::DrainEnd { node_id } => {
+                self.state.drains.remove(node_id);
+                self.sync_drain_cordons();
             }
             RaftRequest::AppSpec { app_id, spec } => {
                 if self
@@ -3223,6 +3319,8 @@ impl StateMachineInner {
                 // new one, and the upgrade and the OS rollout skip a retired
                 // node when they write theirs.
                 self.state.cordons.clear_node(node_id);
+                // Nor does a drain: nothing will run there again.
+                self.state.drains.remove(node_id);
                 let released_endpoint_consumer = self.state.endpoint_consumers.remove(node_id);
                 let retirement = NodeRetirement {
                     node_id: node_id.clone(),
@@ -10350,6 +10448,7 @@ mod tests {
     fn a_direct_write_never_sets_or_clears_a_subsystems_reason() {
         let mut inner = StateMachineInner::default();
         for reason in [
+            CordonReason::Drain,
             CordonReason::Upgrade,
             CordonReason::OsRollout,
             CordonReason::Fault,
@@ -10814,6 +10913,138 @@ mod tests {
         inner.apply_request(&cordon("n1", CordonReason::Operator, "alice"));
         let json = serde_json::to_vec(&inner.state).unwrap();
         let restored: DesiredState = serde_json::from_slice(&json).unwrap();
+        assert_eq!(restored.cordons, inner.state.cordons);
+    }
+
+    // ---- drains (#656) ----
+
+    fn drain_start(node: &str, set_by: &str, timeout_secs: u64, force: bool) -> RaftRequest {
+        RaftRequest::DrainStart {
+            node_id: node.into(),
+            set_by: set_by.into(),
+            started_at_unix_secs: 1_000,
+            timeout_secs,
+            force,
+        }
+    }
+
+    /// A volume app placed on `node`, for a forced drain to stop.
+    fn volume_app_on(inner: &mut StateMachineInner, node: &str) -> crate::meat::types::AppId {
+        let app = crate::meat::types::AppId::new("db", "default");
+        let mut spec: crate::config::AppSpec = toml::from_str(r#"image = "db:1""#).unwrap();
+        spec.volumes.push(crate::config::types::VolumeSpec {
+            path: "/data".into(),
+            source: None,
+            size: None,
+        });
+        inner.state.apps.insert(app.clone(), spec);
+        inner.state.scheduling.insert(
+            app.clone(),
+            vec![crate::meat::types::Placement {
+                node_id: crate::meat::types::NodeId::new(node),
+                resources: Default::default(),
+                ordinal: 0,
+            }],
+        );
+        app
+    }
+
+    #[test]
+    fn a_drain_cordons_its_node_in_the_same_entry_until_it_ends() {
+        let mut inner = StateMachineInner::default();
+        inner.apply_request(&cordon("n1", CordonReason::Operator, "alice"));
+        assert_eq!(
+            inner.apply_request(&drain_start("n1", "bob", 600, false)),
+            None
+        );
+        let record = &inner.state.drains["n1"];
+        assert_eq!(record.set_by, "bob");
+        assert_eq!(record.deadline_unix_secs(), 1_600);
+        assert!(inner.state.cordons.holds("n1", CordonReason::Drain));
+        assert_eq!(
+            inner
+                .state
+                .cordons
+                .of_node("n1")
+                .iter()
+                .find(|mark| mark.reason == CordonReason::Drain)
+                .map(|mark| mark.set_by.as_str()),
+            Some("bob")
+        );
+
+        assert_eq!(
+            inner.apply_request(&RaftRequest::DrainEnd {
+                node_id: "n1".into()
+            }),
+            None
+        );
+        assert!(inner.state.drains.is_empty());
+        assert!(!inner.state.cordons.holds("n1", CordonReason::Drain));
+        assert!(
+            inner.state.cordons.holds("n1", CordonReason::Operator),
+            "ending the drain leaves the operator's own cordon"
+        );
+        // Ending it again changes nothing: a retried uncordon lands.
+        assert_eq!(
+            inner.apply_request(&RaftRequest::DrainEnd {
+                node_id: "n1".into()
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn a_drain_needs_a_node_a_setter_and_a_sane_timeout() {
+        let mut inner = StateMachineInner::default();
+        for request in [
+            drain_start("", "bob", 600, false),
+            drain_start("n1", "", 600, false),
+            drain_start("n1", &"x".repeat(257), 600, false),
+            drain_start("n1", "bob", 0, false),
+            drain_start(
+                "n1",
+                "bob",
+                crate::cluster::drain::MAX_TIMEOUT_SECS + 1,
+                false,
+            ),
+        ] {
+            assert!(is_refused(inner.apply_request(&request)), "{request:?}");
+        }
+        assert!(inner.state.drains.is_empty());
+        assert!(inner.state.cordons.is_empty());
+    }
+
+    /// A forced drain records what it stopped, in the entry that forced
+    /// it, and those stay stopped if the drain is started again unforced.
+    #[test]
+    fn a_forced_drain_records_what_it_stops() {
+        let mut inner = StateMachineInner::default();
+        let db = volume_app_on(&mut inner, "n1");
+        inner.apply_request(&drain_start("n1", "bob", 600, false));
+        assert!(inner.state.drains["n1"].forced_stops.is_empty());
+
+        inner.apply_request(&drain_start("n1", "bob", 600, true));
+        let stops = inner.state.drains["n1"].forced_stops.clone();
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0].app, db);
+        assert_eq!(
+            stops[0].blocker,
+            crate::cluster::drain::Blocker::ManagedVolume
+        );
+
+        inner.apply_request(&drain_start("n1", "bob", 900, false));
+        assert_eq!(inner.state.drains["n1"].forced_stops, stops);
+        assert_eq!(inner.state.drains["n1"].timeout_secs, 900);
+    }
+
+    #[test]
+    fn drains_survive_a_snapshot() {
+        let mut inner = StateMachineInner::default();
+        volume_app_on(&mut inner, "n1");
+        inner.apply_request(&drain_start("n1", "bob", 600, true));
+        let json = serde_json::to_vec(&inner.state).unwrap();
+        let restored: DesiredState = serde_json::from_slice(&json).unwrap();
+        assert_eq!(restored.drains, inner.state.drains);
         assert_eq!(restored.cordons, inner.state.cordons);
     }
 
