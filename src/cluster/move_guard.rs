@@ -38,6 +38,10 @@ pub struct MoveGuard {
     /// lives in memory only.
     path: Option<PathBuf>,
     fence: MoveFence,
+    /// The volumes this node set aside as a source, and when; saved at
+    /// `tombstones_path` when the node has a state directory.
+    tombstones: crate::moves::tombstones::TombstoneLedger,
+    tombstones_path: Option<PathBuf>,
 }
 
 impl MoveGuard {
@@ -50,9 +54,26 @@ impl MoveGuard {
             Some(path) => fence::load(path)?,
             None => MoveFence::default(),
         };
+        let tombstones_path = state_dir.map(crate::moves::tombstones::path);
+        // An unreadable ledger only means old tombstones wait for an
+        // operator: nothing runs or is lost because of it, so the node
+        // starts.
+        let tombstones = match &tombstones_path {
+            Some(path) => crate::moves::tombstones::load(path).unwrap_or_else(|error| {
+                crate::diag!(
+                    "moves: can't read the tombstone ledger {}: {error}; old tombstones stay \
+                     until `relish volumes delete`",
+                    path.display()
+                );
+                Default::default()
+            }),
+            None => Default::default(),
+        };
         Ok(Self {
             path,
             fence,
+            tombstones,
+            tombstones_path,
             ..Self::default()
         })
     }
@@ -204,6 +225,13 @@ impl MoveGuard {
         // What this node serves its frozen volumes from: the moves the
         // leader says it's the source of (#657 step 2 review, S2-5).
         crate::moves::serving::record_outgoing(links.node_name, &assignments.moves.outgoing);
+        if !self.tombstones.is_empty()
+            && let Some(volumes_dir) = self.volumes_dir(links).await
+        {
+            let outgoing = assignments.moves.outgoing.clone();
+            self.remove_due_tombstones(links, &volumes_dir, &outgoing, now_unix_ms())
+                .await;
+        }
         let carrying = assignments
             .moves
             .incoming
@@ -256,89 +284,116 @@ impl MoveGuard {
         }
         let live: std::collections::BTreeSet<_> = incoming.iter().map(|order| order.id).collect();
         self.imported.retain(|id| live.contains(id));
-        for order in assignments.moves.outgoing.iter().filter(|order| {
-            !order.volumes.is_empty()
-                && (order.phase.activated()
-                    || matches!(order.phase, MovePhase::Completed | MovePhase::Released))
-        }) {
-            if let Err(reason) = tombstone_source(&volumes_dir, order).await {
-                crate::diag!(
-                    "moves: can't label {}'s old volume: {reason}",
-                    order.replica
-                );
-            }
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or_default();
-        let expired: Vec<MoveOrder> = assignments
+        let now = now_unix_ms();
+        for order in assignments
             .moves
             .outgoing
             .iter()
-            .filter(|order| !order.volumes.is_empty())
-            .filter(|order| {
-                order.ended_at_unix_ms.is_some_and(|ended| {
-                    now.saturating_sub(ended) >= crate::moves::volume::TOMBSTONE_RETENTION_MS
-                })
-            })
-            .cloned()
-            .collect();
-        for order in expired {
-            self.remove_tombstones(links, &volumes_dir, &order).await;
+            .filter(|order| !order.volumes.is_empty() && order.phase.past_activation())
+        {
+            match tombstone_source(&volumes_dir, order).await {
+                Ok(()) => self.note_tombstones(order, now).await,
+                Err(reason) => crate::diag!(
+                    "moves: can't label {}'s old volume: {reason}",
+                    order.replica
+                ),
+            }
         }
     }
 
-    /// Remove a move's tombstones once their retention has passed, through
-    /// the same path `relish volumes delete` takes (#2121): the agent
-    /// refuses while an instance of the app runs here, and a removal a crash
-    /// interrupted finishes on the next pass.
-    async fn remove_tombstones(
-        &self,
+    /// Note a move's tombstones in the ledger, durably, the first time this
+    /// node sees them set aside.
+    async fn note_tombstones(&mut self, order: &MoveOrder, now_unix_ms: u64) {
+        let mut changed = false;
+        for volume in &order.volumes {
+            changed |= self
+                .tombstones
+                .note(crate::moves::tombstones::Tombstone {
+                    replica: order.replica.clone(),
+                    id: order.id,
+                    epoch: order.epoch,
+                    volume: volume.clone(),
+                    set_aside_at_unix_ms: now_unix_ms,
+                });
+        }
+        if changed {
+            self.save_tombstones().await;
+        }
+    }
+
+    async fn save_tombstones(&self) {
+        let Some(path) = self.tombstones_path.clone() else {
+            return;
+        };
+        let ledger = self.tombstones.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            crate::moves::tombstones::save(&path, &ledger)
+        })
+        .await;
+        if !matches!(saved, Ok(Ok(()))) {
+            crate::diag!("moves: can't save the tombstone ledger: {saved:?}");
+        }
+    }
+
+    /// Remove the tombstones whose day has passed, through the same path
+    /// `relish volumes delete` takes (#2121): the agent refuses while an
+    /// instance of the app runs here, and the next pass asks again. A move
+    /// the leader still lists as in flight or needing recovery keeps its
+    /// tombstones whatever their age.
+    pub async fn remove_due_tombstones(
+        &mut self,
         links: &VolumeLinks<'_>,
         volumes_dir: &Path,
-        order: &MoveOrder,
+        outgoing: &[MoveOrder],
+        now_unix_ms: u64,
     ) {
-        for volume in &order.volumes {
-            let mount = crate::moves::volume::tombstone_mount_path(volume, order.id, order.epoch);
-            let Ok(path) = crate::grill::volume::managed_host_path(
-                volumes_dir,
-                &order.replica.app.namespace,
-                &order.replica.app.name,
-                Path::new(&mount),
-            ) else {
-                continue;
-            };
-            let mut record = path.clone().into_os_string();
-            record.push(".volume.json");
-            if !path.exists() && !Path::new(&record).exists() {
+        let held = |id| {
+            outgoing.iter().any(|order| {
+                order.id == id
+                    && !matches!(order.phase, MovePhase::Completed | MovePhase::Released)
+            })
+        };
+        let due = self.tombstones.due(now_unix_ms, held);
+        let mut changed = false;
+        for tombstone in due {
+            let mount = tombstone.mount_path();
+            if !tombstone_on_disk(volumes_dir, &tombstone) {
+                // Gone already: an operator removed it, or a removal
+                // finished just before a crash.
+                changed |= self.tombstones.forget(&tombstone);
                 continue;
             }
             let (response, answer) = tokio::sync::oneshot::channel();
             let asked = links
                 .cmd_tx
                 .send(crate::bun::agent::AgentCommand::VolumeRemove {
-                    namespace: order.replica.app.namespace.clone(),
-                    app_name: order.replica.app.name.clone(),
+                    namespace: tombstone.replica.app.namespace.clone(),
+                    app_name: tombstone.replica.app.name.clone(),
                     path: mount.clone(),
                     node: links.node_name.to_string(),
                     response,
                 })
                 .await;
             if asked.is_err() {
-                return;
+                break;
             }
             match tokio::time::timeout(std::time::Duration::from_secs(60), answer).await {
-                Ok(Ok(Ok(_))) => crate::diag!(
-                    "moves: removed {}'s tombstone {mount}: its retention passed",
-                    order.replica
-                ),
+                Ok(Ok(Ok(_))) => {
+                    crate::diag!(
+                        "moves: removed {}'s tombstone {mount}: its day passed",
+                        tombstone.replica
+                    );
+                    changed |= self.tombstones.forget(&tombstone);
+                }
                 Ok(Ok(Err(error))) => crate::diag!(
                     "moves: can't remove {}'s tombstone {mount} yet: {error}",
-                    order.replica
+                    tombstone.replica
                 ),
                 _ => {}
             }
+        }
+        if changed {
+            self.save_tombstones().await;
         }
     }
 
@@ -635,6 +690,29 @@ async fn tombstone_source(volumes_dir: &Path, order: &MoveOrder) -> Result<(), S
     .map_err(|error| error.to_string())?
 }
 
+/// Whether a tombstone, or the record of one half removed, is still on
+/// disk.
+fn tombstone_on_disk(volumes_dir: &Path, tombstone: &crate::moves::tombstones::Tombstone) -> bool {
+    let Ok(path) = crate::grill::volume::managed_host_path(
+        volumes_dir,
+        &tombstone.replica.app.namespace,
+        &tombstone.replica.app.name,
+        Path::new(&tombstone.mount_path()),
+    ) else {
+        return false;
+    };
+    let mut record = path.clone().into_os_string();
+    record.push(".volume.json");
+    path.exists() || Path::new(&record).exists()
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default()
+}
+
 /// Leave one replica out of the assignment.
 fn strip_replica(assignments: &mut NodeAssignments, replica: &Replica) {
     for app in &mut assignments.apps {
@@ -745,7 +823,6 @@ mod tests {
                         id: MoveId(1),
                         volumes: Vec::new(),
                         peer: None,
-                        ended_at_unix_ms: None,
                         replica: web(1),
                         epoch: 0,
                         phase,

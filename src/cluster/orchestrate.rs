@@ -5212,7 +5212,6 @@ mod tests {
                     phase: MovePhase::Prepared,
                     volumes: Vec::new(),
                     peer: None,
-                    ended_at_unix_ms: None,
                 }],
                 incoming: vec![],
             },

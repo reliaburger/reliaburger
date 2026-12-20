@@ -47,11 +47,6 @@ pub struct MoveOrder {
     /// a source. A target fetches the volumes from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer: Option<NodeId>,
-    /// When the move ended, for one that has (in milliseconds since the
-    /// Unix epoch, by the leader's clock): a source keeps its tombstone
-    /// until [`crate::moves::volume::TOMBSTONE_RETENTION_MS`] after it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ended_at_unix_ms: Option<u64>,
 }
 
 /// The moves one node takes part in.
@@ -456,7 +451,6 @@ mod tests {
             phase,
             volumes: Vec::new(),
             peer: None,
-            ended_at_unix_ms: None,
         }
     }
 

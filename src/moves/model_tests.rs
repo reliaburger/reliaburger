@@ -282,7 +282,6 @@ impl Simulation {
                 phase: record.phase,
                 volumes: Vec::new(),
                 peer: None,
-                ended_at_unix_ms: None,
             };
             if record.source == me {
                 moves.outgoing.push(order.clone());

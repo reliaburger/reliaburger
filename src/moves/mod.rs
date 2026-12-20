@@ -28,6 +28,7 @@ pub mod fence;
 pub mod node;
 pub mod plan;
 pub mod serving;
+pub mod tombstones;
 pub mod types;
 pub mod volume;
 
@@ -75,10 +76,6 @@ pub fn node_view(
             phase: record.phase,
             volumes: volumes(),
             peer: Some(peer.clone()),
-            ended_at_unix_ms: record
-                .phase
-                .is_finished()
-                .then_some(record.changed_at_unix_ms),
         };
         let live = !record.phase.is_finished();
         // A source also hears of a move that has just ended, so it labels
