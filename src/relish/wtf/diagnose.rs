@@ -7248,6 +7248,7 @@ pub(super) mod tests {
                 reason: crate::cluster::rollout::RolloutWaitReason::Drain,
             }],
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
