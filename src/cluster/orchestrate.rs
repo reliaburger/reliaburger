@@ -397,8 +397,15 @@ pub fn spawn_leader_scheduler(
                 .collect();
             // `reports` is a copy, so no watch borrow is held across these
             // awaits.
+            // A drain whose record has just gone gets a last look too.
+            let drain_nodes: BTreeSet<String> = desired
+                .drains
+                .keys()
+                .chain(seen_drains.remembered().map(|(node, _)| node))
+                .cloned()
+                .collect();
             let mut drain_activities = BTreeMap::new();
-            for node in desired.drains.keys() {
+            for node in &drain_nodes {
                 let activity = drain_view
                     .activity(&desired, &reports, &live_members, &NodeId::new(node))
                     .await;
@@ -1663,6 +1670,48 @@ fn drain_statuses(
         .collect()
 }
 
+/// A last look at each drain `observer` remembers whose record has gone:
+/// how it would stand now if it were still on, from what its node says it
+/// runs now. An operator can uncordon a node the moment `relish drain
+/// status` calls it drained, up to a tick before this loop would have seen
+/// that, and the status from the tick before would then describe work that
+/// has since stopped. Empty, and free, on every tick no drain ends.
+fn ended_drain_statuses(
+    observer: &crate::cluster::drain_events::DrainObserver,
+    desired: &crate::council::types::DesiredState,
+    activities: &BTreeMap<String, Option<crate::cluster::drain::NodeActivity>>,
+    now_unix_secs: u64,
+) -> BTreeMap<String, crate::cluster::drain::DrainStatus> {
+    let gone: Vec<(&String, &crate::cluster::drain::DrainStatus)> = observer
+        .remembered()
+        .filter(|(node, _)| !desired.drains.contains_key(*node))
+        .collect();
+    if gone.is_empty() {
+        return BTreeMap::new();
+    }
+    // The state with each ended drain's record put back, as the observer
+    // last saw it, so `drain::status` judges it by the one set of rules.
+    let mut as_it_was = desired.clone();
+    for (node, last) in &gone {
+        as_it_was.drains.insert(
+            (*node).clone(),
+            crate::cluster::drain::DrainRecord {
+                set_by: last.set_by.clone(),
+                started_at_unix_secs: last.started_at_unix_secs,
+                timeout_secs: last
+                    .deadline_unix_secs
+                    .saturating_sub(last.started_at_unix_secs),
+                force: last.force,
+                forced_stops: last.stopped.clone(),
+            },
+        );
+    }
+    drain_statuses(&as_it_was, activities, now_unix_secs)
+        .into_iter()
+        .filter(|(node, _)| !desired.drains.contains_key(node))
+        .collect()
+}
+
 /// Record on this node what changed in the cluster's drains since
 /// `observer` last looked, for `relish timeline` (#659). The leader's loop
 /// calls it every tick; `activities` is what each draining node last said
@@ -1674,7 +1723,9 @@ pub(crate) async fn record_drain_changes(
     now: u64,
     events: Option<&Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
 ) {
-    let changes = observer.observe(&drain_statuses(desired, activities, now), now);
+    let statuses = drain_statuses(desired, activities, now);
+    let ended = ended_drain_statuses(observer, desired, activities, now);
+    let changes = observer.observe_with_ends(&statuses, &ended, now);
     let Some(events) = events else {
         return;
     };
@@ -12344,6 +12395,62 @@ image = "web:v1"
         assert_eq!(
             changes(&events.read().await.recent(10, None, None)),
             ["started", "drained"]
+        );
+    }
+
+    /// The leader's tick takes a last look at a drain whose record has gone:
+    /// a node that finished emptying and was uncordoned inside one tick is
+    /// recorded as drained, then as ended, not as ended with work left.
+    #[tokio::test]
+    async fn a_drain_that_ends_between_ticks_is_judged_by_a_last_look() {
+        use crate::bun::events::EventStore;
+        use crate::cluster::drain::{DrainWorkload, NodeActivity};
+
+        let web = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(web.clone(), app_spec(100, 1));
+        // The pass has already moved web's replica to n2.
+        desired
+            .scheduling
+            .insert(web.clone(), placed_as(&app_spec(100, 1), &[("n2", 1)]));
+        let events = Arc::new(tokio::sync::RwLock::new(EventStore::new()));
+        let mut observer = crate::cluster::drain_events::DrainObserver::default();
+        record_drain_changes(&mut observer, &desired, &BTreeMap::new(), 1, Some(&events)).await;
+        drain_node(&mut desired, "n1", false);
+        // n1 still runs the old replica: it's stopping.
+        let stopping = BTreeMap::from([(
+            "n1".to_string(),
+            Some(NodeActivity {
+                replicas: vec![DrainWorkload {
+                    app: web.clone(),
+                    ordinal: 0,
+                }],
+                job_chunks: BTreeMap::new(),
+            }),
+        )]);
+        record_drain_changes(&mut observer, &desired, &stopping, 2, Some(&events)).await;
+
+        // Before the next tick it stops, and the operator uncordons.
+        desired.drains.clear();
+        desired
+            .cordons
+            .clear("n1", crate::cluster::cordon::CordonReason::Drain);
+        let idle = BTreeMap::from([("n1".to_string(), Some(NodeActivity::default()))]);
+        record_drain_changes(&mut observer, &desired, &idle, 4, Some(&events)).await;
+        let recorded = events.read().await.recent(10, None, None);
+        let said: Vec<(&str, &str)> = recorded
+            .iter()
+            .map(|event| (event.details["change"].as_str(), event.message.as_str()))
+            .collect();
+        assert_eq!(
+            said[1..],
+            [
+                (
+                    "drained",
+                    "n1 is drained after 4s: it stays cordoned until relish uncordon n1"
+                ),
+                ("ended", "drain of n1 ended: the node was drained"),
+            ]
         );
     }
 

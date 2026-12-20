@@ -983,6 +983,27 @@ send someone looking for a second drain. The requests are in the durable
 audit log either way, and `relish drain status` always says where a drain
 stands now.
 
+One of those blind spots turned out to be a lie, not a gap, and an
+integration run on a real cluster found it three times out of three. Drain a
+node, poll `relish drain status` until it says `drained`, uncordon at once.
+The API answers from the live state, so it knew the node was drained. The
+loop hadn't ticked yet, up to two seconds behind, and its last status still
+listed a replica as stopping. Then the record was gone, and the observer
+wrote the only thing it knew: "ended with 1 replica still stopping: it stays
+where it is". No `drained` event, and a sentence that was wrong twice. The
+replica had stopped; and a stopping replica never "stays" anyway.
+
+A stale status is fine for noticing that something changed and no good for
+saying what's true now. So when a record has gone, the loop takes a last
+look: it puts the record back into a copy of the state, asks `drain::status`
+how that drain would stand at this moment, with what the node reports now,
+and hands the answer to `observe_with_ends`. A drain that was drained when it
+ended gets its `drained` event and then "ended: the node was drained". The
+copy costs a clone of the desired state, but only on a tick where a drain
+ended. And the end's sentence now sorts what's left by what becomes of it:
+what hadn't moved stays where it is, what was stopping still stops, job work
+there carries on.
+
 We record the end from the record disappearing, not from the request that
 removes it. Today that's `relish uncordon`. An OS rollout that owns its
 drains (#661) will end them by itself, and the observer won't need to know.

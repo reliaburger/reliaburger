@@ -2847,7 +2847,7 @@ async fn a_drain_reads_back_in_the_timeline_from_its_request_to_its_end() {
     )
     .await;
     // A few more ticks of the leader's loop, so anything said twice shows.
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
     let entries = cluster_timeline(asked, Some(bearer)).await;
     // The forced request starts the drain again, so two starts in all.
     assert_eq!(drain_changes(&entries, &drained_name, "started"), 2);
@@ -2872,6 +2872,77 @@ async fn a_drain_reads_back_in_the_timeline_from_its_request_to_its_end() {
             "{request}"
         );
     }
+    // The bug an integration run found: uncordon the moment the API says
+    // "drained", before the leader's loop has ticked. The timeline still
+    // records the node drained, once, and an end that says so, never one
+    // that claims work was left.
+    let second = placed_nodes(&nodes, &all, "web")
+        .await
+        .into_iter()
+        .find(|node| *node != drained_name)
+        .expect("web runs on another node");
+    post_node_route(
+        asked,
+        bearer,
+        &format!("/v1/nodes/{second}/drain"),
+        r#"{"timeout_secs": 600}"#,
+    )
+    .await;
+    // Poll the status as the API's route works it out (these nodes have
+    // no task executor, so the route itself can't vouch for job chunks),
+    // every 100 ms, far inside the loop's two-second tick.
+    let poll_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let desired = nodes[leader].council.desired_state().await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let status = drain_status(&nodes[leader], &desired, &second, now);
+        if status
+            .as_ref()
+            .is_some_and(|status| status.phase == reliaburger::cluster::drain::DrainPhase::Drained)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < poll_deadline,
+            "{second} never drained: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    post_node_route(
+        &nodes[leader],
+        bearer,
+        &format!("/v1/nodes/{second}/uncordon"),
+        "",
+    )
+    .await;
+    wait_until(
+        "the second drain's end in the timeline",
+        Duration::from_secs(60),
+        async || {
+            let entries = cluster_timeline(asked, Some(bearer)).await;
+            drain_changes(&entries, &second, "ended") >= 1
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let entries = cluster_timeline(asked, Some(bearer)).await;
+    assert_eq!(drain_changes(&entries, &second, "drained"), 1);
+    assert_eq!(drain_changes(&entries, &second, "ended"), 1);
+    let ended: Vec<String> = entries
+        .iter()
+        .filter(|entry| entry.kind == "drain")
+        .filter(|entry| entry.details.get("change").map(String::as_str) == Some("ended"))
+        .map(|entry| entry.message.lines().join(" "))
+        .filter(|message| message.contains(&second))
+        .collect();
+    assert_eq!(
+        ended,
+        [format!("drain of {second} ended: the node was drained")]
+    );
+    let entries = cluster_timeline(asked, Some(bearer)).await;
     // As `-o json` prints them: the kind is a word a reader can match.
     let json = serde_json::to_value(&entries).unwrap();
     assert!(

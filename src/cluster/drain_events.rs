@@ -35,6 +35,12 @@
 //!   The old leader's ring is still read by the timeline while that node
 //!   is up; a leader that restarts takes its events with it.
 //!
+//! A tick's delay must not turn into a false statement, though. When a
+//! drain's record goes, the loop takes a last look at the node
+//! ([`DrainObserver::observe_with_ends`]) and the end is described from
+//! that, not from the status a tick old: a node that finished emptying and
+//! was uncordoned within one tick is recorded as drained, then as ended.
+//!
 //! The requests themselves are in the durable audit log whatever happens
 //! here, and `relish drain status` always says where a drain stands now.
 //!
@@ -111,11 +117,38 @@ impl DrainObserver {
         self.seen = None;
     }
 
-    /// What changed since the last look, given every drain's status `now`
-    /// (by node) at `now_unix_secs`, and remember `now`.
+    /// The drains this leader remembers, each with the status it last saw.
+    /// The loop reads it to take a last look at a drain whose record has
+    /// gone ([`DrainObserver::observe_with_ends`]).
+    pub fn remembered(&self) -> impl Iterator<Item = (&String, &DrainStatus)> {
+        self.seen
+            .iter()
+            .flatten()
+            .map(|(node, seen)| (node, &seen.status))
+    }
+
+    /// [`DrainObserver::observe_with_ends`] with no last look at the drains
+    /// that ended: each is described from the status seen a tick before.
     pub fn observe(
         &mut self,
         now: &BTreeMap<String, DrainStatus>,
+        now_unix_secs: u64,
+    ) -> Vec<DrainEvent> {
+        self.observe_with_ends(now, &BTreeMap::new(), now_unix_secs)
+    }
+
+    /// What changed since the last look, given every drain's status `now`
+    /// (by node) at `now_unix_secs`, and remember `now`.
+    ///
+    /// `ended` is a last look at each drain whose record has gone since:
+    /// how it would stand now if it were still on. A tick is long enough
+    /// for a node to finish emptying and be uncordoned, and then the status
+    /// from the tick before describes work that has since stopped. With a
+    /// last look, such a drain is recorded as drained and then as ended.
+    pub fn observe_with_ends(
+        &mut self,
+        now: &BTreeMap<String, DrainStatus>,
+        ended: &BTreeMap<String, DrainStatus>,
         now_unix_secs: u64,
     ) -> Vec<DrainEvent> {
         let Some(seen) = self.seen.as_mut() else {
@@ -143,9 +176,19 @@ impl DrainObserver {
             .cloned()
             .collect();
         for node in gone {
-            if let Some(before) = seen.remove(&node) {
-                events.push(ended_event(&before));
+            let Some(before) = seen.remove(&node) else {
+                continue;
+            };
+            let Some(last_look) = ended.get(&node) else {
+                events.push(ended_event(&before.status, &before.apps));
+                continue;
+            };
+            let mut apps = before.apps.clone();
+            apps.extend(apps_of(last_look));
+            if last_look.phase == DrainPhase::Drained && !before.said_drained {
+                events.push(drained_event(last_look, now_unix_secs, &apps));
             }
+            events.push(ended_event(last_look, &apps));
         }
         for (node, status) in now {
             let before = seen.get(node);
@@ -414,9 +457,29 @@ fn started_event(
     life_event(status, EventSeverity::Info, message, details)
 }
 
-/// What a drain still waits for, in words, and how many things that is;
-/// the same facts go into `details` by name.
-fn work_left(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> (String, usize) {
+/// What a drain still waits for.
+struct Left {
+    /// In words: `1 replica still to move and 1 replica blocked`.
+    words: String,
+    /// Replicas that hadn't moved or are blocked: when the drain ends they
+    /// stay where they are.
+    staying: usize,
+    /// Replicas the node is still stopping: they stop whether or not the
+    /// drain goes on.
+    stopping: usize,
+    /// Job runs holding work there and chunks still running.
+    job_work: usize,
+}
+
+impl Left {
+    fn total(&self) -> usize {
+        self.staying + self.stopping + self.job_work
+    }
+}
+
+/// What a drain still waits for, in words and by kind; the same facts go
+/// into `details` by name.
+fn work_left(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> Left {
     let names = |workloads: &[DrainWorkload]| {
         workloads
             .iter()
@@ -442,9 +505,9 @@ fn work_left(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> (S
         }
     }
     let mut left = Vec::new();
-    let mut total = 0;
+    let staying = status.moving.len() + blocked.len();
+    let mut job_work = status.jobs.len();
     if !status.moving.is_empty() {
-        total += status.moving.len();
         left.push(format!(
             "{} still to move",
             count(status.moving.len(), "replica", "replicas")
@@ -452,7 +515,6 @@ fn work_left(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> (S
         details.insert("moving".to_string(), names(&status.moving));
     }
     if !blocked.is_empty() {
-        total += blocked.len();
         left.push(format!(
             "{} blocked",
             count(blocked.len(), "replica", "replicas")
@@ -470,7 +532,6 @@ fn work_left(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> (S
         details.insert("blocked".to_string(), named.join(", "));
     }
     if !stopping.is_empty() {
-        total += stopping.len();
         left.push(format!(
             "{} still stopping",
             count(stopping.len(), "replica", "replicas")
@@ -478,7 +539,6 @@ fn work_left(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> (S
         details.insert("stopping".to_string(), names(&stopping));
     }
     if !status.jobs.is_empty() {
-        total += status.jobs.len();
         left.push(format!(
             "{} still holding work",
             count(status.jobs.len(), "job run", "job runs")
@@ -508,7 +568,7 @@ fn work_left(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> (S
             )
         };
         let all: u64 = runs.iter().map(|run| run.chunks).sum();
-        total = total.saturating_add(usize::try_from(all).unwrap_or(usize::MAX));
+        job_work = job_work.saturating_add(usize::try_from(all).unwrap_or(usize::MAX));
         // One or two runs are named; more would outgrow the line.
         let running = if runs.len() <= RUNS_NAMED {
             let named: Vec<String> = runs
@@ -551,13 +611,18 @@ fn work_left(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> (S
     if left.is_empty() {
         left.push("work left".to_string());
     }
-    (list_words(&left), total)
+    Left {
+        words: list_words(&left),
+        staying,
+        stopping: stopping.len(),
+        job_work,
+    }
 }
 
 /// The timeout passing with work left.
 fn timed_out_event(status: &DrainStatus, apps: &BTreeSet<AppId>) -> DrainEvent {
     let mut details = life_details("timed_out", status, apps);
-    let (left, _) = work_left(status, &mut details);
+    let left = work_left(status, &mut details).words;
     let timeout = status
         .deadline_unix_secs
         .saturating_sub(status.started_at_unix_secs);
@@ -595,10 +660,12 @@ fn drained_event(status: &DrainStatus, now_unix_secs: u64, apps: &BTreeSet<AppId
     life_event(status, EventSeverity::Info, message, details)
 }
 
-/// The drain's record going away, with how things stood when it did.
-fn ended_event(before: &Seen) -> DrainEvent {
-    let status = &before.status;
-    let mut details = life_details("ended", status, &before.apps);
+/// The drain's record going away, with how things stood: `status` is the
+/// last look at it, or the status seen a tick before when there's none.
+/// What hadn't moved stays where it is; what the node was already stopping
+/// stops all the same, so the end never says that "stays".
+fn ended_event(status: &DrainStatus, apps: &BTreeSet<AppId>) -> DrainEvent {
+    let mut details = life_details("ended", status, apps);
     details.insert(
         "phase".to_string(),
         match status.phase {
@@ -611,21 +678,31 @@ fn ended_event(before: &Seen) -> DrainEvent {
     let mut message = if status.phase == DrainPhase::Drained {
         format!("drain of {} ended: the node was drained", status.node)
     } else {
-        let (left, total) = work_left(status, &mut details);
-        if total == 0 {
+        let left = work_left(status, &mut details);
+        let mut after = Vec::new();
+        if left.staying > 0 {
+            after.push("what hadn't moved stays where it is");
+        }
+        if left.stopping > 0 {
+            after.push("what was stopping still stops");
+        }
+        if left.job_work > 0 {
+            after.push("job work there carries on");
+        }
+        let after = match after.as_slice() {
+            [] => String::new(),
+            [only] => (*only).to_string(),
+            [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+        };
+        if left.total() == 0 {
             format!(
                 "drain of {} ended before the node reported it had stopped everything",
                 status.node
             )
         } else {
             format!(
-                "drain of {} ended with {left}: {}",
-                status.node,
-                if total == 1 {
-                    "it stays where it is"
-                } else {
-                    "they stay where they are"
-                }
+                "drain of {} ended with {}: {after}",
+                status.node, left.words
             )
         }
     };
@@ -1169,8 +1246,8 @@ mod tests {
         assert_eq!(events[0].severity, EventSeverity::Info);
         assert_eq!(
             events[0].message,
-            "drain of n1 ended with 1 replica still to move and 1 replica blocked: they stay \
-             where they are"
+            "drain of n1 ended with 1 replica still to move and 1 replica blocked: what \
+             hadn't moved stays where it is"
         );
         assert_eq!(events[0].details["phase"], "draining");
         assert_eq!(events[0].details["set_by"], "alice");
@@ -1191,6 +1268,71 @@ mod tests {
              starts there again"
         );
         assert_eq!(events[0].details["phase"], "drained");
+    }
+
+    /// The bug an integration run found: `relish uncordon` straight after
+    /// `relish drain status` says "drained" beats the leader's next tick.
+    /// The observer last saw a replica still stopping, and said the drain
+    /// "ended with 1 replica still stopping: it stays where it is", which
+    /// was untrue twice over. With a last look at the node it records the
+    /// node drained, and then the end.
+    #[test]
+    fn a_drain_uncordoned_before_the_next_tick_is_recorded_drained_and_then_ended() {
+        let mut observer = leading();
+        let mut draining = status("n1");
+        draining.stopping = vec![workload("web", 0)];
+        observer.observe(&one(draining.clone()), 1_001);
+
+        let mut last_look = draining.clone();
+        last_look.stopping.clear();
+        last_look.phase = DrainPhase::Drained;
+        let events = observer.observe_with_ends(&BTreeMap::new(), &one(last_look), 1_003);
+        assert_eq!(changes(&events), ["drained", "ended"]);
+        assert_eq!(
+            events[0].message,
+            "n1 is drained after 3s: it stays cordoned until relish uncordon n1"
+        );
+        assert_eq!(events[1].message, "drain of n1 ended: the node was drained");
+        assert_eq!(events[1].details["phase"], "drained");
+    }
+
+    /// The last look decides what the end says, not the status a tick old.
+    /// What was only stopping isn't said to "stay": it stops. What hadn't
+    /// moved, or is blocked, does stay.
+    #[test]
+    fn an_end_says_what_stays_and_what_still_stops() {
+        let end_with = |last_look: DrainStatus| {
+            let mut observer = leading();
+            observer.observe(&one(status("n1")), 1_001);
+            observer
+                .observe_with_ends(&BTreeMap::new(), &one(last_look), 1_003)
+                .pop()
+                .unwrap()
+                .message
+        };
+        let mut stopping = status("n1");
+        stopping.stopping = vec![workload("web", 0), workload("web", 1)];
+        assert_eq!(
+            end_with(stopping),
+            "drain of n1 ended with 2 replicas still stopping: what was stopping still stops"
+        );
+        let mut mixed = status("n1");
+        mixed.moving = vec![workload("api", 0)];
+        mixed.blocked = vec![blocked("db", 0, Blocker::ManagedVolume)];
+        mixed.stopping = vec![workload("web", 0)];
+        assert_eq!(
+            end_with(mixed),
+            "drain of n1 ended with 1 replica still to move, 1 replica blocked and 1 replica \
+             still stopping: what hadn't moved stays where it is, and what was stopping still \
+             stops"
+        );
+        // A drained node said so already: the end doesn't say it twice.
+        let mut observer = leading();
+        let mut drained = status("n1");
+        drained.phase = DrainPhase::Drained;
+        observer.observe(&one(drained.clone()), 1_001);
+        let events = observer.observe_with_ends(&BTreeMap::new(), &one(drained), 1_003);
+        assert_eq!(changes(&events), ["ended"]);
     }
 
     /// Job work a drain waits for is counted at the start and named when

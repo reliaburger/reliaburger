@@ -77,6 +77,7 @@ impl Leader {
         let idle = desired
             .drains
             .keys()
+            .chain(self.drains.remembered().map(|(node, _)| node))
             .map(|node| {
                 let activity = crate::cluster::drain::NodeActivity::default();
                 (node.clone(), Some(activity))
