@@ -335,12 +335,13 @@ pub struct ArrayProgress {
 pub struct NodeSyncResponse {
     /// One entry per assignment in the request, in the same order.
     pub arrays: Vec<ArrayProgress>,
-    /// Chunks this node is still running, of every run, whether this call
-    /// lists them or not. A chunk the leader took back, or one of a run it
-    /// no longer lists, counts until its tasks have stopped, so a drain
-    /// knows when the node has let go of job work (#3098). A chunk that
-    /// finished and waits to be retired doesn't count.
-    pub live_chunks: u64,
+    /// How many chunks this node is still running, by run (batch id), for
+    /// every run, whether this call lists it or not; a run with none isn't
+    /// in the map. A chunk the leader took back, or one of a run it no
+    /// longer lists, counts until its tasks have stopped, so a drain knows
+    /// when the node has let go of job work, and of which run (#3098). A
+    /// chunk that finished and waits to be retired doesn't count.
+    pub live_chunks: BTreeMap<u64, u64>,
 }
 
 /// One task's durable outcome, as `relish batch results` shows it.
@@ -666,8 +667,8 @@ pub struct TaskArrayNode {
     /// Fires when Bun starts stopping: no array starts another attempt
     /// (#1965).
     draining: CancellationToken,
-    /// Chunks still running, for [`NodeSyncResponse::live_chunks`].
-    live_chunks: Arc<std::sync::atomic::AtomicU64>,
+    /// Chunks still running, by run, for [`NodeSyncResponse::live_chunks`].
+    live_chunks: LiveChunks,
     /// Runs at the start of the control-fence check, so a test can make
     /// the disk hang there.
     #[cfg(test)]
@@ -725,7 +726,7 @@ impl TaskArrayNode {
             sync_gate: Arc::new(Semaphore::new(1)),
             definitions: Mutex::new(HashMap::new()),
             draining: CancellationToken::new(),
-            live_chunks: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            live_chunks: LiveChunks::default(),
             runner: Arc::new(runner),
             arrays: Mutex::new(HashMap::new()),
             #[cfg(test)]
@@ -1004,7 +1005,7 @@ impl TaskArrayNode {
                     .iter()
                     .map(|a| refused(a.batch_id, reason.into()))
                     .collect(),
-                live_chunks: self.live_chunks.load(Ordering::Relaxed),
+                live_chunks: self.live_chunks.by_run(),
             });
         }
         let running: Vec<u64> = request.arrays.iter().map(|a| a.batch_id).collect();
@@ -1089,7 +1090,7 @@ impl TaskArrayNode {
             response.arrays.push(progress);
         }
         // Read last, so a chunk this call started is counted.
-        response.live_chunks = self.live_chunks.load(Ordering::Relaxed);
+        response.live_chunks = self.live_chunks.by_run();
         Ok(response)
     }
 
@@ -1460,7 +1461,7 @@ impl TaskArrayNode {
             // Taken here, in grant and then chunk order, so the earliest
             // held chunk takes slots first and finishes first (#1030).
             let turn = run.pool.take_turn();
-            let live = LiveChunk::count(&self.live_chunks);
+            let live = self.live_chunks.count(assignment.batch_id);
             tokio::spawn(run_chunk(
                 live,
                 Arc::clone(&run.pool),
@@ -1916,20 +1917,56 @@ struct OutputSink {
     syncs: Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// The node's count of the chunks it still runs, by run.
+///
+/// A `std::sync::Mutex`, not Tokio's, because it's needed in `Drop`: a
+/// chunk leaves the count in [`LiveChunk`]'s `Drop`, which is synchronous
+/// and can't await a lock. Every critical section is short (one map
+/// update, or one copy of a small map), synchronous, and never held
+/// across an `.await`.
+#[derive(Clone, Default)]
+struct LiveChunks(Arc<std::sync::Mutex<BTreeMap<u64, u64>>>);
+
+impl LiveChunks {
+    /// Count one more running chunk of `batch_id`, until the guard drops.
+    fn count(&self, batch_id: u64) -> LiveChunk {
+        *self.lock().entry(batch_id).or_insert(0) += 1;
+        LiveChunk {
+            counts: self.clone(),
+            batch_id,
+        }
+    }
+
+    /// The count as it stands: each run with a chunk still running.
+    fn by_run(&self) -> BTreeMap<u64, u64> {
+        self.lock().clone()
+    }
+
+    // A poisoned lock still guards a usable map: no update leaves it half
+    // done.
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, u64>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// One running chunk in the node's count of live chunks. Dropping it takes
 /// the chunk out of the count, however the chunk's task ends.
-struct LiveChunk(Arc<std::sync::atomic::AtomicU64>);
-
-impl LiveChunk {
-    fn count(live: &Arc<std::sync::atomic::AtomicU64>) -> Self {
-        live.fetch_add(1, Ordering::Relaxed);
-        Self(Arc::clone(live))
-    }
+struct LiveChunk {
+    counts: LiveChunks,
+    batch_id: u64,
 }
 
 impl Drop for LiveChunk {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        let mut counts = self.counts.lock();
+        if let Some(chunks) = counts.get_mut(&self.batch_id) {
+            *chunks = chunks.saturating_sub(1);
+            if *chunks == 0 {
+                counts.remove(&self.batch_id);
+            }
+        }
     }
 }
 
@@ -2035,9 +2072,7 @@ async fn run_chunk(
     telemetry.record_durations(&labels, &outcome.result.duration_counts);
     // Before the result is published: the leader stops calling a node once
     // nothing is running, and a chunk whose result it has already read
-    // mustn't still count as live in the last answer it keeps. The lock on
-    // `finished` orders the two: a sync that reads this result took the
-    // lock after it was put there, so it sees the count already lowered.
+    // mustn't still count as live in the last answer it keeps.
     drop(live);
     // Keyed by attempt too: a taken-back run finishing late mustn't
     // overwrite the result of the chunk's newer grant on this node.
@@ -3186,7 +3221,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
             let response = node.sync(request).await.unwrap();
-            if response.live_chunks == 0 {
+            if response.live_chunks.is_empty() {
                 return response;
             }
             assert!(
@@ -3213,10 +3248,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let node = node_with_stuck_tasks(root.path());
         let held = request(vec![assignment(1, 20, &[(0, 1), (1, 1)])]);
-        assert_eq!(node.sync(&held).await.unwrap().live_chunks, 2);
+        let two_of_run_1 = BTreeMap::from([(1, 2)]);
+        assert_eq!(node.sync(&held).await.unwrap().live_chunks, two_of_run_1);
         // Still running a while later: nothing ends them.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(node.sync(&held).await.unwrap().live_chunks, 2);
+        assert_eq!(node.sync(&held).await.unwrap().live_chunks, two_of_run_1);
 
         let taken_back = request(vec![assignment(1, 20, &[])]);
         let response = sync_until_nothing_is_live(&node, &taken_back).await;
@@ -3234,9 +3270,45 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let node = node_with_stuck_tasks(root.path());
         let held = request(vec![assignment(1, 20, &[(0, 1)])]);
-        assert_eq!(node.sync(&held).await.unwrap().live_chunks, 1);
+        assert_eq!(
+            node.sync(&held).await.unwrap().live_chunks,
+            BTreeMap::from([(1, 1)])
+        );
         let response = sync_until_nothing_is_live(&node, &request(Vec::new())).await;
         assert!(response.arrays.is_empty());
+    }
+
+    /// #3098 (review of #3125, F2): one number can't say which run a
+    /// drained node is stuck on. The node counts its live chunks by run,
+    /// and a run drops out of the count when its last chunk has stopped,
+    /// while another run's chunks are still counted.
+    #[tokio::test]
+    async fn live_chunks_are_counted_by_run_and_a_run_with_none_is_not_listed() {
+        let root = tempfile::tempdir().unwrap();
+        let node = node_with_stuck_tasks(root.path());
+        let both = request(vec![
+            assignment(7, 30, &[(0, 1), (1, 1), (2, 1)]),
+            assignment(9, 20, &[(0, 1)]),
+        ]);
+        assert_eq!(
+            node.sync(&both).await.unwrap().live_chunks,
+            BTreeMap::from([(7, 3), (9, 1)])
+        );
+
+        // The leader takes back run 9's chunk and one of run 7's.
+        let fewer = request(vec![
+            assignment(7, 30, &[(0, 1), (2, 1)]),
+            assignment(9, 20, &[]),
+        ]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let live = node.sync(&fewer).await.unwrap().live_chunks;
+            if live == BTreeMap::from([(7, 2)]) {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{live:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// A finished chunk waits for the leader to retire it, but nothing of
@@ -3252,7 +3324,7 @@ mod tests {
         loop {
             let response = node.sync(&sync).await.unwrap();
             if !response.arrays[0].finished.is_empty() {
-                assert_eq!(response.live_chunks, 0, "{response:?}");
+                assert!(response.live_chunks.is_empty(), "{response:?}");
                 break;
             }
             assert!(tokio::time::Instant::now() < deadline, "{response:?}");

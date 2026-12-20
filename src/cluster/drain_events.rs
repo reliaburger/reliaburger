@@ -7,9 +7,11 @@
 //! the node is drained, and how things stood when the drain ended.
 //!
 //! Nothing here is stored. The leader's scheduling loop reads each drain's
-//! [`DrainStatus`] every tick, and [`DrainObserver`] compares it with the
-//! one it saw the tick before, exactly as the loop does for the cordon
-//! record. Each difference becomes a [`DrainEvent`], which the loop puts in
+//! [`DrainStatus`] every tick (built from the same
+//! [`node_activity`](super::drain::node_activity) the API's status route
+//! uses, so the two agree on when a node is drained), and
+//! [`DrainObserver`] compares it with the one it saw the tick before,
+//! exactly as the loop does for the cordon record. Each difference becomes a [`DrainEvent`], which the loop puts in
 //! its node's events ring, where `relish timeline` finds it. A new leader
 //! starts from what it first sees and says nothing about it: the previous
 //! leader already did.
@@ -53,6 +55,10 @@ pub const CHANGE_KEY: &str = "change";
 /// How many apps a drain event lists under `details.workloads` before it
 /// counts the rest.
 const WORKLOADS_LISTED: usize = 12;
+
+/// How many job runs a drain event names in its sentence before it counts
+/// them.
+const RUNS_NAMED: usize = 2;
 
 /// How many of an app's replicas a decision names before it counts the
 /// rest: evidence costs room in the events ring (#3004).
@@ -194,6 +200,9 @@ impl DrainObserver {
 
 /// Whether two statuses are of the same drain record, not of a drain
 /// started again on the same node.
+// TODO(#661): key a drain on its owner and its start, once a drain carries
+// a `DrainOwner`: an OS rollout's drain and an operator's on the same node
+// are two drains even when they start in the same second.
 fn same_drain(before: &DrainStatus, now: &DrainStatus) -> bool {
     before.started_at_unix_secs == now.started_at_unix_secs
         && before.deadline_unix_secs == now.deadline_unix_secs
@@ -489,17 +498,49 @@ fn work_left(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> (S
             .collect();
         details.insert("jobs".to_string(), named.join(", "));
     }
-    if status.job_chunks_running > 0 {
-        let chunks = usize::try_from(status.job_chunks_running).unwrap_or(usize::MAX);
-        total = total.saturating_add(chunks);
-        left.push(format!(
-            "{} still running",
-            count(chunks, "job chunk", "job chunks")
-        ));
-        details.insert(
-            "job_chunks_running".to_string(),
-            status.job_chunks_running.to_string(),
-        );
+    if !status.job_chunks_running.is_empty() {
+        let runs = &status.job_chunks_running;
+        let chunks = |number: u64| {
+            count(
+                usize::try_from(number).unwrap_or(usize::MAX),
+                "chunk",
+                "chunks",
+            )
+        };
+        let all: u64 = runs.iter().map(|run| run.chunks).sum();
+        total = total.saturating_add(usize::try_from(all).unwrap_or(usize::MAX));
+        // One or two runs are named; more would outgrow the line.
+        let running = if runs.len() <= RUNS_NAMED {
+            let named: Vec<String> = runs
+                .iter()
+                .map(|run| {
+                    let job = run.job.as_deref().map(|job| format!(" ({job})"));
+                    format!(
+                        "{} of run {}{}",
+                        chunks(run.chunks),
+                        run.batch_id,
+                        job.unwrap_or_default()
+                    )
+                })
+                .collect();
+            list_words(&named)
+        } else {
+            format!("{} of {} job runs", chunks(all), runs.len())
+        };
+        left.push(format!("{running} still running"));
+        let named: Vec<String> = runs
+            .iter()
+            .map(|run| {
+                let job = run.job.as_deref().map(|job| format!(" {job}"));
+                format!(
+                    "{}{} ({})",
+                    run.batch_id,
+                    job.unwrap_or_default(),
+                    chunks(run.chunks)
+                )
+            })
+            .collect();
+        details.insert("job_chunks_running".to_string(), named.join(", "));
     }
     if status.awaiting_report {
         details.insert("awaiting_report".to_string(), "true".to_string());
@@ -705,7 +746,7 @@ mod tests {
             stays: Vec::new(),
             jobs: Vec::new(),
             stopping: Vec::new(),
-            job_chunks_running: 0,
+            job_chunks_running: Vec::new(),
             awaiting_report: false,
         }
     }
@@ -918,21 +959,53 @@ mod tests {
     }
 
     /// Job chunks the node still runs keep it from being drained, and a
-    /// timeout names them.
+    /// timeout names the runs they belong to: one or two by name, more as
+    /// a count.
     #[test]
-    fn job_chunks_still_running_are_work_left() {
-        let mut observer = leading();
-        let mut draining = status("n1");
-        draining.job_chunks_running = 2;
-        observer.observe(&one(draining.clone()), 1_001);
-        draining.phase = DrainPhase::TimedOut;
-        let events = observer.observe(&one(draining), 2_800);
+    fn job_chunks_still_running_are_work_left_named_by_run() {
+        use super::super::drain::RunningChunks;
+        let run = |batch_id: u64, job: Option<&str>, chunks: u64| RunningChunks {
+            batch_id,
+            job: job.map(str::to_string),
+            chunks,
+        };
+        let timed_out_with = |running: Vec<RunningChunks>| {
+            let mut observer = leading();
+            let mut draining = status("n1");
+            draining.job_chunks_running = running;
+            observer.observe(&one(draining.clone()), 1_001);
+            draining.phase = DrainPhase::TimedOut;
+            observer.observe(&one(draining), 2_800).remove(0)
+        };
+        let one_run = timed_out_with(vec![run(12, Some("nightly"), 1)]);
         assert_eq!(
-            events[0].message,
-            "drain of n1 timed out after 30m with 2 job chunks still running: the node stays \
-             cordoned, the moves carry on and nothing blocked was stopped"
+            one_run.message,
+            "drain of n1 timed out after 30m with 1 chunk of run 12 (nightly) still running: \
+             the node stays cordoned, the moves carry on and nothing blocked was stopped"
         );
-        assert_eq!(events[0].details["job_chunks_running"], "2");
+        assert_eq!(
+            one_run.details["job_chunks_running"],
+            "12 nightly (1 chunk)"
+        );
+        let two_runs = timed_out_with(vec![run(12, Some("nightly"), 3), run(14, None, 2)]);
+        assert!(
+            two_runs.message.contains(
+                " with 3 chunks of run 12 (nightly) and 2 chunks of run 14 still running: "
+            ),
+            "{}",
+            two_runs.message
+        );
+        let many = timed_out_with(vec![run(1, None, 3), run(2, None, 2), run(3, None, 2)]);
+        assert!(
+            many.message
+                .contains(" with 7 chunks of 3 job runs still running: "),
+            "{}",
+            many.message
+        );
+        assert_eq!(
+            many.details["job_chunks_running"],
+            "1 (3 chunks), 2 (2 chunks), 3 (2 chunks)"
+        );
     }
 
     /// The timeout is recorded once, when it passes, with what's left.

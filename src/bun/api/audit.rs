@@ -821,8 +821,11 @@ async fn record_route(
         (Some(app), None) => format!(" {app}"),
         (None, Some(namespace)) => format!(" in {namespace}"),
         // An action on a node names it: a cordon, a drain, a decommission.
+        // A node that only forwarded the request to the leader has the
+        // path's `node` and nothing its handler would have added.
         (None, None) => details
             .get("target_node")
+            .or_else(|| details.get("node"))
             .map(|node| format!(" {node}"))
             .unwrap_or_default(),
     };

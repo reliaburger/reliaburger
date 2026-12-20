@@ -941,8 +941,9 @@ stops the old one; `--timeout` (default `30m`) sets when its status turns
 status changes and stops when the node is drained (exit 0), times out, or has
 only blocked work left (both exit 1, the node still cordoned). `drain status`
 lists the replicas moving, blocked (with why), stopped by `--force`, the
-daemon copies that stay, the job runs still holding chunks there, and the
-requeued chunks the node is still stopping.
+daemon copies that stay, the job runs still holding chunks there, and each
+run whose requeued chunks the node is still stopping, by run id and job
+name. The progress line names those runs too.
 `uncordon` ends the drain and clears the operator's cordon, and says which
 other reason still holds the node, if one does.
 

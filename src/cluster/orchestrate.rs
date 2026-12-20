@@ -278,6 +278,10 @@ pub struct LeaderSchedulerSettings {
     /// How long an alive node whose reports went stale keeps its placements
     /// before they move (`[reporting_tree] stale_node_grace_secs`, D28).
     pub stale_node_grace: Duration,
+    /// The members and job chunks the loop judges a drain by (#659). `bun`
+    /// passes a handle it fills once its API exists; a default one is never
+    /// filled.
+    pub drain_view: DrainView,
 }
 
 /// Spawn the leader's scheduling loop, with state reconstruction (L4).
@@ -312,6 +316,7 @@ pub fn spawn_leader_scheduler(
         dns_required,
         reconstruction: reconstruction_config,
         stale_node_grace,
+        drain_view,
     } = settings;
     let (admission, mut capacity_requests) = super::capacity::admission_channel();
     tokio::spawn(async move {
@@ -385,11 +390,19 @@ pub fn spawn_leader_scheduler(
                 .filter(|member| matches!(member.state, NodeState::Alive | NodeState::Suspect))
                 .map(|member| member.node_id.clone())
                 .collect();
+            // `reports` is a copy, so no watch borrow is held across these
+            // awaits.
+            let mut drain_activities = BTreeMap::new();
+            for node in desired.drains.keys() {
+                let activity = drain_view
+                    .activity(&desired, &reports, &live_members, &NodeId::new(node))
+                    .await;
+                drain_activities.insert(node.clone(), activity);
+            }
             record_drain_changes(
                 &mut seen_drains,
                 &desired,
-                &reports,
-                &live_members,
+                &drain_activities,
                 unix_now_secs(),
                 events.as_ref(),
             )
@@ -1557,48 +1570,87 @@ fn unix_now_secs() -> u64 {
         .unwrap_or_default()
 }
 
-/// Every drain's status as this leader sees it now, by node (#659).
+/// What the leader's loop reads to judge whether a draining node has
+/// emptied, beyond its state reports: which members have gone for good, and
+/// which job chunks each node still runs.
 ///
-/// A draining node that is no longer a live member runs nothing; one that
-/// is, with no fresh report, hasn't said yet, exactly as the API's drain
-/// status reads it.
-// TODO(#661): read the node's replicas with `drain::reported_runs` once the
-// OS rollout's drains add it.
+/// `bun` builds both for its API after it has spawned the scheduling loop,
+/// so the loop takes this handle empty and `bun` fills it once
+/// ([`DrainView::set`]). Until then the loop can't vouch for a node's job
+/// chunks, and a draining node that is still a member isn't called drained.
+#[derive(Clone, Default)]
+pub struct DrainView(Arc<std::sync::OnceLock<DrainViewParts>>);
+
+struct DrainViewParts {
+    known: crate::bun::api::KnownMembers,
+    task_arrays: Option<Arc<crate::bun::task_array_leader::TaskArrayService>>,
+}
+
+impl std::fmt::Debug for DrainView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DrainView")
+            .field("set", &self.0.get().is_some())
+            .finish()
+    }
+}
+
+impl DrainView {
+    /// Give the loop the API's view of the members and the node's
+    /// task-array service. `task_arrays` is `None` only on a node built
+    /// with no task-array service at all, where no node runs job chunks.
+    /// Setting it a second time changes nothing.
+    pub fn set(
+        &self,
+        known: crate::bun::api::KnownMembers,
+        task_arrays: Option<Arc<crate::bun::task_array_leader::TaskArrayService>>,
+    ) {
+        let _ = self.0.set(DrainViewParts { known, task_arrays });
+    }
+
+    /// What `node` itself last said it runs, built by the same
+    /// [`crate::cluster::drain::node_activity`] the drain's API route uses,
+    /// so the timeline and `relish drain status` can't disagree about when
+    /// a node is drained. `live` is the members this loop's gossip watch
+    /// lists as alive or suspect, which decides presence until the view is
+    /// set.
+    async fn activity(
+        &self,
+        desired: &crate::council::types::DesiredState,
+        reports: &AggregatedState,
+        live: &HashSet<NodeId>,
+        node: &NodeId,
+    ) -> Option<crate::cluster::drain::NodeActivity> {
+        use crate::cluster::drain::NodePresence;
+        let (presence, job_chunks) = match self.0.get() {
+            Some(parts) => {
+                let presence = parts.known.presence(desired, node).await;
+                let job_chunks = match &parts.task_arrays {
+                    Some(task_arrays) => task_arrays.live_chunks_on(node).await,
+                    None => Some(BTreeMap::new()),
+                };
+                (presence, job_chunks)
+            }
+            None if live.contains(node) => (NodePresence::Present, None),
+            None => (NodePresence::Gone, None),
+        };
+        crate::cluster::drain::node_activity(reports, node, job_chunks, presence)
+    }
+}
+
+/// Every drain's status as this leader sees it now, by node (#659), given
+/// what each draining node last said it runs (`None`: the leader can't say
+/// yet).
 fn drain_statuses(
     desired: &crate::council::types::DesiredState,
-    reports: &AggregatedState,
-    live: &HashSet<NodeId>,
+    activities: &BTreeMap<String, Option<crate::cluster::drain::NodeActivity>>,
     now_unix_secs: u64,
 ) -> BTreeMap<String, crate::cluster::drain::DrainStatus> {
     desired
         .drains
         .keys()
         .filter_map(|node| {
-            let node_id = NodeId::new(node);
-            let runs = reports
-                .reports
-                .get(&node_id)
-                .filter(|_| reports.report_is_fresh(&node_id))
-                .map(|report| {
-                    report
-                        .running_apps
-                        .iter()
-                        .map(|instance| crate::cluster::drain::DrainWorkload {
-                            app: crate::meat::types::AppId::new(
-                                &instance.app_name,
-                                &instance.namespace,
-                            ),
-                            ordinal: instance.instance_id,
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .or_else(|| (!live.contains(&node_id)).then(Vec::new));
-            // TODO(#659): the node's live job chunks, from the task-array
-            // leader's last sync, as the API's drain status counts them.
-            let activity = runs.map(|replicas| crate::cluster::drain::NodeActivity {
-                replicas,
-                job_chunks: 0,
-            });
+            // A node the caller didn't ask about is one it can't vouch for.
+            let activity = activities.get(node).cloned().flatten();
             let status = crate::cluster::drain::status(desired, node, now_unix_secs, activity)?;
             Some((node.clone(), status))
         })
@@ -1607,17 +1659,16 @@ fn drain_statuses(
 
 /// Record on this node what changed in the cluster's drains since
 /// `observer` last looked, for `relish timeline` (#659). The leader's loop
-/// calls it every tick; `live` is the members gossip still lists and `now`
-/// the time in Unix seconds.
+/// calls it every tick; `activities` is what each draining node last said
+/// it runs ([`DrainView::activity`]) and `now` the time in Unix seconds.
 pub(crate) async fn record_drain_changes(
     observer: &mut crate::cluster::drain_events::DrainObserver,
     desired: &crate::council::types::DesiredState,
-    reports: &AggregatedState,
-    live: &HashSet<NodeId>,
+    activities: &BTreeMap<String, Option<crate::cluster::drain::NodeActivity>>,
     now: u64,
     events: Option<&Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
 ) {
-    let changes = observer.observe(&drain_statuses(desired, reports, live, now), now);
+    let changes = observer.observe(&drain_statuses(desired, activities, now), now);
     let Some(events) = events else {
         return;
     };
@@ -11956,6 +12007,63 @@ image = "web:v1"
         );
     }
 
+    /// T1 of #3131's review: "drained" follows the node's job chunks as the
+    /// leader's task sync counts them. A count the leader can't vouch for is
+    /// never read as zero, a run still running chunks is named in what's
+    /// left, and once the node runs none it's drained, said once.
+    #[tokio::test]
+    async fn a_drained_node_waits_for_its_job_chunks_and_an_unknown_count_is_not_zero() {
+        use crate::bun::events::EventStore;
+        use crate::cluster::drain::NodeActivity;
+
+        let mut desired = DesiredState::default();
+        let events = Arc::new(tokio::sync::RwLock::new(EventStore::new()));
+        let mut observer = crate::cluster::drain_events::DrainObserver::default();
+        record_drain_changes(&mut observer, &desired, &BTreeMap::new(), 1, Some(&events)).await;
+        drain_node(&mut desired, "n1", false);
+        let changes = |recorded: &[crate::bun::events::ClusterEvent]| -> Vec<String> {
+            recorded
+                .iter()
+                .map(|event| event.details["change"].clone())
+                .collect()
+        };
+
+        // The leader has no answer from n1's task sync: it can't say.
+        let unknown = BTreeMap::from([("n1".to_string(), None)]);
+        for now in [2, 3] {
+            record_drain_changes(&mut observer, &desired, &unknown, now, Some(&events)).await;
+        }
+        let recorded = events.read().await.recent(10, None, None);
+        assert_eq!(changes(&recorded), ["started"], "unknown isn't drained");
+
+        // n1 answers: run 12 still runs three chunks there. The timeout
+        // passes (the drain started at 0 with 600 s).
+        let running = BTreeMap::from([(
+            "n1".to_string(),
+            Some(NodeActivity {
+                replicas: Vec::new(),
+                job_chunks: BTreeMap::from([(12, 3)]),
+            }),
+        )]);
+        record_drain_changes(&mut observer, &desired, &running, 601, Some(&events)).await;
+        let recorded = events.read().await.recent(10, None, None);
+        assert_eq!(changes(&recorded), ["started", "timed_out"]);
+        assert_eq!(
+            recorded[1].message,
+            "drain of n1 timed out after 10m with 3 chunks of run 12 still running: the node \
+             stays cordoned, the moves carry on and nothing blocked was stopped"
+        );
+        assert_eq!(recorded[1].details["job_chunks_running"], "12 (3 chunks)");
+
+        // The chunks finish: drained, once.
+        let idle = BTreeMap::from([("n1".to_string(), Some(NodeActivity::default()))]);
+        for now in [700, 701] {
+            record_drain_changes(&mut observer, &desired, &idle, now, Some(&events)).await;
+        }
+        let recorded = events.read().await.recent(10, None, None);
+        assert_eq!(changes(&recorded), ["started", "timed_out", "drained"]);
+    }
+
     /// The leader's tick records a drain's changes in its events ring: the
     /// drain's own life as `drain` events on the node, each blocked app as
     /// a `placement` decision about that app.
@@ -11969,17 +12077,16 @@ image = "web:v1"
         desired.scheduling.insert(db.clone(), placed_on(&["n1"]));
         let events = Arc::new(tokio::sync::RwLock::new(EventStore::new()));
         let mut observer = crate::cluster::drain_events::DrainObserver::default();
-        let reports = AggregatedState::default();
         // n1 is a live member with no fresh report yet.
-        let live = HashSet::from([NodeId::new("n1")]);
-        record_drain_changes(&mut observer, &desired, &reports, &live, 10, Some(&events)).await;
+        let unknown = BTreeMap::from([("n1".to_string(), None)]);
+        record_drain_changes(&mut observer, &desired, &unknown, 10, Some(&events)).await;
         assert!(
             events.read().await.recent(10, None, None).is_empty(),
             "no drain yet"
         );
 
         drain_node(&mut desired, "n1", false);
-        record_drain_changes(&mut observer, &desired, &reports, &live, 10, Some(&events)).await;
+        record_drain_changes(&mut observer, &desired, &unknown, 10, Some(&events)).await;
         let recorded = events.read().await.recent(10, None, None);
         let kinds: Vec<EventKind> = recorded.iter().map(|event| event.kind).collect();
         assert_eq!(kinds, [EventKind::Drain, EventKind::Placement]);
@@ -11991,7 +12098,7 @@ image = "web:v1"
 
         // Uncordoned: the record is gone, and that's the drain ending.
         desired.drains.clear();
-        record_drain_changes(&mut observer, &desired, &reports, &live, 10, Some(&events)).await;
+        record_drain_changes(&mut observer, &desired, &unknown, 10, Some(&events)).await;
         let recorded = events.read().await.recent(10, None, None);
         assert_eq!(recorded.len(), 3);
         assert_eq!(recorded[2].kind, EventKind::Drain);

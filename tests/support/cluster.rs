@@ -728,6 +728,14 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
                 stale_node_grace: stale_node_grace.unwrap_or(Duration::from_secs(
                     ReportingTreeSection::default().stale_node_grace_secs,
                 )),
+                drain_view: {
+                    // As `bun` fills it: the API's members and the node's
+                    // task-array service (none here means no executor, so
+                    // no node runs job chunks).
+                    let view = reliaburger::cluster::orchestrate::DrainView::default();
+                    view.set(known_members.clone(), task_arrays.clone());
+                    view
+                },
             },
             None,
             Some(Arc::clone(&event_store)),

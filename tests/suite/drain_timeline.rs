@@ -117,6 +117,8 @@ async fn the_leaders_loop_records_a_drain_starting_and_the_node_drained() {
             dns_required: false,
             reconstruction: Default::default(),
             stale_node_grace: Duration::from_secs(300),
+            // Never filled: node-9 isn't a member, so it runs nothing.
+            drain_view: Default::default(),
         },
         None,
         Some(Arc::clone(&events)),

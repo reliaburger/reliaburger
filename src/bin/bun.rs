@@ -2030,6 +2030,10 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // L1 orchestration: the leader schedules desired apps into
     // placements, every node keeps a fresh peer-API table, and every
     // node reconciles its instances against its assignments.
+    // The leader's loop judges a drain by the API's members and the
+    // task-array service, which are built further down; it gets the handle
+    // now and they go in once they exist (#659).
+    let drain_view = reliaburger::cluster::orchestrate::DrainView::default();
     if let Some((membership_rx, metrics_rx, aggregated_rx, directory_rx, roster_rx)) = orchestration
     {
         upgrade_membership_rx = Some(membership_rx.clone());
@@ -2047,6 +2051,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     stale_node_grace: std::time::Duration::from_secs(
                         config.reporting_tree.stale_node_grace_secs,
                     ),
+                    drain_view: drain_view.clone(),
                 },
                 Some(readiness.clone()),
                 Some(Arc::clone(&event_store)),
@@ -3528,6 +3533,11 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         .with_storage(&data_base)
         .await?,
     );
+    // A clustered node's leader loop can now tell when a draining node has
+    // emptied: which members have gone, and the chunks each still runs.
+    if let Some(known_members) = &api_known_members {
+        drain_view.set(known_members.clone(), Some(Arc::clone(&task_arrays)));
+    }
     if let Some(node) = &task_arrays.node {
         job_capabilities_tx.send_replace(Some(node.job_capabilities()));
     }

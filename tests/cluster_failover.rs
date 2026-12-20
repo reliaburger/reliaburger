@@ -2590,6 +2590,300 @@ async fn draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work
     fixture.root.cancel();
 }
 
+/// What `relish agent timeline` reads from `node` for the last hour: the
+/// cluster's events and audit log, merged as the command merges them.
+/// `bearer` is `None` on a cluster with no API tokens.
+async fn cluster_timeline(
+    node: &WiredNode,
+    bearer: Option<&str>,
+) -> Vec<reliaburger::relish::agent::timeline::TimelineEntry> {
+    use reliaburger::relish::agent::timeline;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let scope = timeline::Scope {
+        window: timeline::Window {
+            since: now - 3_600,
+            until: now + 60,
+        },
+        app: None,
+        namespace: None,
+        limit: 500,
+    };
+    let client = reliaburger::relish::client::BunClient::new_with_token(
+        &format!("http://127.0.0.1:{}", node.api_port),
+        bearer,
+    );
+    let inputs = timeline::collect(&client, &scope).await;
+    assert!(
+        inputs.events.is_ok(),
+        "{} can't decode the cluster's events: {:?}",
+        node.name,
+        inputs.events.as_ref().err()
+    );
+    timeline::timeline(inputs, &scope).data.entries
+}
+
+/// How many of `entries` are `drain` events recording `change` for `node`.
+fn drain_changes(
+    entries: &[reliaburger::relish::agent::timeline::TimelineEntry],
+    node: &str,
+    change: &str,
+) -> usize {
+    entries
+        .iter()
+        .filter(|entry| entry.kind == "drain")
+        .filter(|entry| entry.details.get("change").map(String::as_str) == Some(change))
+        .filter(|entry| entry.message.lines().join(" ").contains(node))
+        .count()
+}
+
+/// How many of `entries` are decisions under `rule` about `app`.
+fn decisions_about(
+    entries: &[reliaburger::relish::agent::timeline::TimelineEntry],
+    rule: &str,
+    app: &str,
+) -> usize {
+    entries
+        .iter()
+        .filter(|entry| entry.rule.as_deref() == Some(rule))
+        .filter(|entry| entry.app.as_deref() == Some(app))
+        .count()
+}
+
+/// POST to one of `node`'s maintenance routes as `bearer`, expecting 200.
+async fn post_node_route(node: &WiredNode, bearer: &str, path: &str, body: &str) {
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}{path}", node.api_port))
+        .bearer_auth(bearer)
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("{path} on {}: {error}", node.name));
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    assert!(
+        status.is_success(),
+        "{path} on {}: {status} {text}",
+        node.name
+    );
+}
+
+/// #659: a drain on three real nodes, read back the way `relish agent
+/// timeline` reads it. The request is audited; the leader's loop records
+/// one `started`, the move of the app that can move and the block of the
+/// one that can't; nothing says "drained" while the blocked replica is
+/// there. `--force` records the stop, never a move, and then exactly one
+/// `drained`. Uncordon records exactly one `ended`. A follower decodes the
+/// new `drain` kind from its peers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn a_drain_reads_back_in_the_timeline_from_its_request_to_its_end() {
+    assert!(cluster_tests_enabled());
+    let operator = reliaburger::sesame::token::create_token(
+        "alice",
+        reliaburger::sesame::types::ApiRole::Admin,
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    let bearer = operator.plaintext.as_str();
+    let mut fixture = Fixture::new();
+    let mut nodes = vec![
+        fixture
+            .start_node(360, vec![], true, Some(operator.token.clone()))
+            .await,
+    ];
+    for index in 361..363 {
+        let seed = fixture.gossip(360);
+        nodes.push(
+            fixture
+                .start_node(index, vec![seed], true, Some(operator.token.clone()))
+                .await,
+        );
+    }
+    let all = [0, 1, 2];
+    let (_, followers) = settled_roles(&nodes).await;
+    wait_until(
+        "all nodes reporting to the leader",
+        Duration::from_secs(60),
+        async || {
+            leader_state(&nodes, &all)
+                .await
+                .is_some_and(|state| state.reports.len() == 3)
+        },
+    )
+    .await;
+
+    // web can restart anywhere. db keeps a managed volume, so a drain
+    // blocks on it; written straight to the council, since validation
+    // refuses a volume on a script app and the drain only reads the spec.
+    let web: reliaburger::config::app::AppSpec =
+        toml::from_str("script = \"exec sleep 600\"\nreplicas = 3\n").unwrap();
+    let db: reliaburger::config::app::AppSpec =
+        toml::from_str("script = \"exec sleep 600\"\n[[volumes]]\npath = \"/data\"\n").unwrap();
+    for (name, spec) in [("web", web), ("db", db)] {
+        write_through_leader(
+            &nodes,
+            &all,
+            RaftRequest::AppSpec {
+                app_id: AppId::new(name, "default"),
+                spec: Box::new(spec),
+            },
+        )
+        .await;
+    }
+    wait_until(
+        "three web replicas running",
+        Duration::from_secs(90),
+        async || running_replicas(&nodes, &all, "web").await.len() == 3,
+    )
+    .await;
+    wait_until("db placed", Duration::from_secs(60), async || {
+        placed_nodes(&nodes, &all, "db").await.len() == 1
+    })
+    .await;
+    // Drain the node that holds db, so the drain meets both kinds of work.
+    let drained_name = placed_nodes(&nodes, &all, "db")
+        .await
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(
+        placed_nodes(&nodes, &all, "web")
+            .await
+            .contains(&drained_name),
+        "web runs on every node"
+    );
+    // Read the timeline through a follower, so it comes through the
+    // cluster fan-out; the first request goes straight to the leader.
+    let asked = &nodes[followers[0]];
+    let leader = wait_for_leader(&nodes, &all, Duration::from_secs(30)).await;
+
+    post_node_route(
+        &nodes[leader],
+        bearer,
+        &format!("/v1/nodes/{drained_name}/drain"),
+        r#"{"timeout_secs": 600}"#,
+    )
+    .await;
+    wait_until(
+        "web's move and db's block in the timeline",
+        Duration::from_secs(120),
+        async || {
+            let entries = cluster_timeline(asked, Some(bearer)).await;
+            decisions_about(&entries, "placement.drain_moved", "web") >= 1
+                && decisions_about(&entries, "placement.drain_blocked", "db") >= 1
+        },
+    )
+    .await;
+    let entries = cluster_timeline(asked, Some(bearer)).await;
+    assert_eq!(drain_changes(&entries, &drained_name, "started"), 1);
+    let requests: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.action.as_deref() == Some("node.drain_started"))
+        .collect();
+    assert_eq!(requests.len(), 1, "one audited request: {requests:?}");
+    assert_eq!(requests[0].details["target_node"], drained_name);
+    assert!(
+        requests[0].message.lines().join(" ").contains("by alice"),
+        "{:?}",
+        requests[0].message
+    );
+    assert_eq!(decisions_about(&entries, "placement.drain_moved", "web"), 1);
+    assert_eq!(
+        decisions_about(&entries, "placement.drain_blocked", "db"),
+        1
+    );
+    assert_eq!(decisions_about(&entries, "placement.drain_moved", "db"), 0);
+    assert_eq!(
+        drain_changes(&entries, &drained_name, "drained"),
+        0,
+        "db still blocks it"
+    );
+    assert!(
+        !placed_nodes(&nodes, &all, "web")
+            .await
+            .contains(&drained_name)
+    );
+
+    // Forced: db is stopped where it is, recorded as that, and the node is
+    // drained, said once. This request goes to the follower, which forwards
+    // it: both nodes audit what they handled, and both lines name the node.
+    post_node_route(
+        asked,
+        bearer,
+        &format!("/v1/nodes/{drained_name}/drain"),
+        r#"{"timeout_secs": 600, "force": true}"#,
+    )
+    .await;
+    wait_until(
+        "the node drained in the timeline",
+        Duration::from_secs(120),
+        async || {
+            let entries = cluster_timeline(asked, Some(bearer)).await;
+            drain_changes(&entries, &drained_name, "drained") >= 1
+        },
+    )
+    .await;
+
+    post_node_route(
+        asked,
+        bearer,
+        &format!("/v1/nodes/{drained_name}/uncordon"),
+        "",
+    )
+    .await;
+    wait_until(
+        "the drain's end in the timeline",
+        Duration::from_secs(60),
+        async || {
+            let entries = cluster_timeline(asked, Some(bearer)).await;
+            drain_changes(&entries, &drained_name, "ended") >= 1
+        },
+    )
+    .await;
+    // A few more ticks of the leader's loop, so anything said twice shows.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let entries = cluster_timeline(asked, Some(bearer)).await;
+    // The forced request starts the drain again, so two starts in all.
+    assert_eq!(drain_changes(&entries, &drained_name, "started"), 2);
+    assert_eq!(decisions_about(&entries, "placement.drain_forced", "db"), 1);
+    assert_eq!(decisions_about(&entries, "placement.drain_moved", "db"), 0);
+    assert_eq!(drain_changes(&entries, &drained_name, "drained"), 1);
+    assert_eq!(drain_changes(&entries, &drained_name, "ended"), 1);
+    assert_eq!(decisions_about(&entries, "placement.drain_moved", "web"), 1);
+    assert_eq!(
+        decisions_about(&entries, "placement.drain_blocked", "db"),
+        1
+    );
+    let requests: Vec<String> = entries
+        .iter()
+        .filter(|entry| entry.action.as_deref() == Some("node.drain_started"))
+        .map(|entry| entry.message.lines().join(" "))
+        .collect();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    for request in &requests {
+        assert!(
+            request.starts_with(&format!("node.drain_started {drained_name} by alice")),
+            "{request}"
+        );
+    }
+    // As `-o json` prints them: the kind is a word a reader can match.
+    let json = serde_json::to_value(&entries).unwrap();
+    assert!(
+        json.as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["kind"] == "drain" && entry["details"]["change"] == "ended"),
+        "{json}"
+    );
+    fixture.root.cancel();
+}
+
 /// A two-replica app with no budget to spare whose `tcp` health check
 /// probes `check_port`, a listener the test opens and closes. An instance
 /// that has passed once stays serving for a long run of failures, so with
@@ -2697,6 +2991,16 @@ async fn a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement
         desired.scheduling.get(&web).is_some_and(|p| p.len() > 2)
     })
     .await;
+    // #659: the leader's loop recorded the drain starting, once.
+    wait_until(
+        "the drain's start in the timeline",
+        Duration::from_secs(30),
+        async || {
+            let entries = cluster_timeline(&nodes[leader], None).await;
+            drain_changes(&entries, &drained_name, "started") == 1
+        },
+    )
+    .await;
 
     kill(&nodes[leader]).await;
     let survivors: Vec<usize> = all.iter().copied().filter(|&i| i != leader).collect();
@@ -2741,6 +3045,22 @@ async fn a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement
             .await
             .contains(&drained_name)
     );
+    // #659: the new leader started from what it found, so it doesn't
+    // announce the drain's start again (the old leader's event went with
+    // its ring), and it says "drained" once.
+    wait_until(
+        "the node drained in the timeline",
+        Duration::from_secs(60),
+        async || {
+            let entries = cluster_timeline(&nodes[survivors[0]], None).await;
+            drain_changes(&entries, &drained_name, "drained") >= 1
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let entries = cluster_timeline(&nodes[survivors[0]], None).await;
+    assert_eq!(drain_changes(&entries, &drained_name, "started"), 0);
+    assert_eq!(drain_changes(&entries, &drained_name, "drained"), 1);
     drop(listener);
     fixture.root.cancel();
 }
@@ -2756,27 +3076,12 @@ fn drain_status(
     now_unix_secs: u64,
 ) -> Option<reliaburger::cluster::drain::DrainStatus> {
     let node_id = NodeId::new(node);
-    let runs = {
-        let reports = leader.aggregated_rx.borrow();
-        reports
-            .reports
-            .get(&node_id)
-            .filter(|_| reports.report_is_fresh(&node_id))
-            .map(|report| {
-                report
-                    .running_apps
-                    .iter()
-                    .map(|instance| reliaburger::cluster::drain::DrainWorkload {
-                        app: AppId::new(&instance.app_name, &instance.namespace),
-                        ordinal: instance.instance_id,
-                    })
-                    .collect()
-            })
-            .map(|replicas| reliaburger::cluster::drain::NodeActivity {
-                replicas,
-                job_chunks: 0,
-            })
-    };
+    let runs = reliaburger::cluster::drain::node_activity(
+        &leader.aggregated_rx.borrow(),
+        &node_id,
+        Some(Default::default()),
+        reliaburger::cluster::drain::NodePresence::Present,
+    );
     reliaburger::cluster::drain::status(desired, node, now_unix_secs, runs)
 }
 

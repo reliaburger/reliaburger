@@ -72,13 +72,20 @@ impl Leader {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        // No reports, and no live member in the drain's eyes: the drained
-        // node runs nothing but what the council has placed on it.
+        // Every draining node reports that it runs nothing, replicas or job
+        // chunks, so what's left is what the council still places on it.
+        let idle = desired
+            .drains
+            .keys()
+            .map(|node| {
+                let activity = crate::cluster::drain::NodeActivity::default();
+                (node.clone(), Some(activity))
+            })
+            .collect();
         record_drain_changes(
             &mut self.drains,
             &desired,
-            &crate::reporting::aggregator::AggregatedState::default(),
-            &std::collections::HashSet::new(),
+            &idle,
             now + seconds_from_now,
             Some(&self.events),
         )

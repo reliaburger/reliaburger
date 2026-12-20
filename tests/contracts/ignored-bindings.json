@@ -445,6 +445,12 @@
   },
   {
     "source": "tests/cluster_failover.rs",
+    "function": "a_drain_reads_back_in_the_timeline_from_its_request_to_its_end",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_drain_reads_back_in_the_timeline_from_its_request_to_its_end"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
     "function": "a_leader_killed_during_an_apply_under_policy_leaves_the_policy_enforced",
     "binary": "reliaburger::cluster_failover",
     "test": "a_leader_killed_during_an_apply_under_policy_leaves_the_policy_enforced"
