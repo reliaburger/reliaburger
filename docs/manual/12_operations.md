@@ -513,6 +513,16 @@ relish drain status node-2
 relish uncordon node-2
 ```
 
+`node-2` stands for the node's name as `relish nodes` lists it. On a
+quickstart cluster that looks like `rb-b61af60035e1-2`: the `node-2` and `2`
+that `relish local stop` takes are its own shorthand for the VMs on your
+laptop, and the cluster doesn't know them. A name the cluster doesn't have
+gets a refusal that lists the ones it does:
+
+```text
+no live node named node-2: the live nodes are rb-b61af60035e1-1, rb-b61af60035e1-2, rb-b61af60035e1-3 (relish nodes lists them)
+```
+
 `relish cordon` keeps new work off the node. What it already runs stays where
 it is. `relish nodes` names the cordon and who set it.
 

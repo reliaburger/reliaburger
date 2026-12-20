@@ -35,26 +35,39 @@ fn unix_now_secs() -> u64 {
         .unwrap_or_default()
 }
 
+/// How many live nodes a refusal names before it says "and N more".
+const NAMED_IN_A_REFUSAL: usize = 8;
+
 /// Refuse a node gossip doesn't list as a live member, when this node
 /// knows the membership. A typo would otherwise cordon a node that
-/// doesn't exist and report success.
+/// doesn't exist and report success. The refusal names the live nodes: a
+/// node's name is what `relish nodes` shows, and `node-1` or `1`, which
+/// `relish local` takes for its own VMs, isn't one (#3098).
 // `Response` is large, but it is the reply the handler sends as-is.
 #[allow(clippy::result_large_err)]
 async fn require_member(state: &ApiState, node: &str) -> Result<(), Response> {
     let Some(membership) = &state.membership else {
         return Ok(());
     };
-    if membership
+    let mut names: Vec<String> = membership
         .read()
         .await
         .iter()
-        .any(|member| member.node_id.0 == node)
-    {
+        .map(|member| member.node_id.0.clone())
+        .collect();
+    if names.iter().any(|name| name == node) {
         return Ok(());
+    }
+    names.sort();
+    let more = names.len().saturating_sub(NAMED_IN_A_REFUSAL);
+    names.truncate(NAMED_IN_A_REFUSAL);
+    let mut listed = names.join(", ");
+    if more > 0 {
+        listed.push_str(&format!(" and {more} more"));
     }
     Err(refuse(
         StatusCode::NOT_FOUND,
-        format!("no live node named {node} (relish nodes lists them)"),
+        format!("no live node named {node}: the live nodes are {listed} (relish nodes lists them)"),
     ))
 }
 
@@ -185,6 +198,16 @@ pub(super) async fn node_uncordon_handler(
     .await
     {
         return forwarded;
+    }
+    // A node that has gone may still hold a cordon to clear, so only a
+    // name that is neither a live node nor cordoned is refused: uncordon
+    // would otherwise answer a typo with "it takes new work again".
+    let desired = council.desired_state().await;
+    if !desired.cordons.is_cordoned(&node)
+        && !desired.drains.contains_key(&node)
+        && let Err(response) = require_member(&state, &node).await
+    {
+        return response;
     }
     crate::bun::audit::annotate(crate::bun::audit::AuditNote {
         details: std::collections::BTreeMap::from([("target_node".to_string(), node.clone())]),
@@ -372,9 +395,16 @@ async fn drain_status_response(
     let activity = node_activity(state, node).await;
     match crate::cluster::drain::status(&desired, node, now, activity) {
         Some(status) => Json(status).into_response(),
-        None => refuse(
-            StatusCode::NOT_FOUND,
-            format!("{node} isn't being drained (relish drain {node} starts one)"),
-        ),
+        None => {
+            // A name that isn't a node's gets the list of names, not
+            // "isn't being drained", which would read as if it were one.
+            if let Err(response) = require_member(state, node).await {
+                return response;
+            }
+            refuse(
+                StatusCode::NOT_FOUND,
+                format!("{node} isn't being drained (relish drain {node} starts one)"),
+            )
+        }
     }
 }

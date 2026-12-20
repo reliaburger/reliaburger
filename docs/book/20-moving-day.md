@@ -723,6 +723,21 @@ it explicitly before anyone can inject a node fault. Draining for maintenance
 isn't a test, and tying it to a testing switch would turn it off on exactly
 the clusters that need it most.
 
+The routes also check the name. The exit test typed `relish cordon node-1`
+on the quickstart cluster, because `relish local stop node-1` works there
+and the manual's examples say `node-2`, and got a 404. The nodes were called
+`rb-b61af60035e1-1` to `-3`. We looked at teaching the verbs the short form
+and decided against it: `node-N` is `relish local`'s name for the Nth VM in
+its own state file on your laptop, and nothing in the cluster knows that
+order. Every other command that names a node (a fault's target, an address
+move, decommissioning) takes the name `relish nodes` shows, and a second
+naming scheme that only works on a laptop is a trap on the day you run the
+same command against real machines. So the name stays exact, the refusal
+now lists the live nodes, and the manual says what `node-2` stands for.
+Uncordon got the same check, with one exception: a node that has gone may
+still hold a cordon, so a name that's cordoned is always accepted. Before,
+`relish uncordon typo` answered "it takes new work again".
+
 A cordon and a drain record who set them, and the state machine refuses an
 empty `set_by`. A node whose API has no tokens yet (before the cluster's
 first one is made) lets every request through with no principal at all, and

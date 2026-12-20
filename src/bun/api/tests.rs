@@ -14970,6 +14970,180 @@ async fn a_cordon_or_drain_with_no_one_to_name_is_refused_clearly() {
     council.shutdown().await.unwrap();
 }
 
+/// An API with tokens, a council and a gossip membership of `names`.
+async fn setup_with_council_and_members(
+    tokens: Vec<crate::sesame::types::ApiToken>,
+    council: Arc<crate::council::CouncilNode>,
+    names: &[&str],
+) -> (
+    Router,
+    CancellationToken,
+    Arc<RwLock<Vec<NodeMembershipInfo>>>,
+) {
+    let (cmd_tx, cmd_rx) = mpsc::channel(32);
+    let shutdown = CancellationToken::new();
+    let mut agent = BunAgent::new(
+        MockGrill::new(),
+        PortAllocator::new(30000, 31000),
+        cmd_rx,
+        shutdown.clone(),
+    );
+    tokio::spawn(async move {
+        agent.run().await;
+    });
+    let store = crate::sesame::auth::new_token_store();
+    *store.write().await = tokens;
+    let membership = Arc::new(RwLock::new(
+        names
+            .iter()
+            .map(|name| NodeMembershipInfo {
+                node_id: crate::meat::NodeId::new(*name),
+                address: "127.0.0.1:1".parse().unwrap(),
+                api_advertised: true,
+                jobs: None,
+            })
+            .collect::<Vec<_>>(),
+    ));
+    let app = router_with_upgrade(
+        cmd_tx,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(council),
+        Some(store),
+        None,
+        None,
+        Some(membership.clone()),
+        None,
+        None,
+        9117,
+        None,
+        None,
+        None,
+        "default".to_string(),
+        None,
+        crate::bun::build_runner::BuildSettings::with_timeout(900),
+        crate::cluster::ClusterHttp::plaintext(),
+        5050,
+        "http",
+        256 * 1024 * 1024,
+        false,
+        crate::bun::capabilities::StaticCapabilities::default(),
+        crate::bun::readiness::ReadinessTracker::new(),
+        None,
+        None,
+        None,
+        None,
+    );
+    (app, shutdown, membership)
+}
+
+/// #3098, found by #656's exit test: `relish cordon node-1` on a quickstart
+/// cluster, whose nodes are named `rb-…-1`, got a 404 that didn't say what
+/// the names are. `node-N` is `relish local`'s shorthand and no cluster
+/// name, so the verbs still refuse it, and now name the live nodes.
+/// Uncordon used to answer such a name with success.
+#[tokio::test]
+async fn a_maintenance_verb_given_a_name_no_node_has_names_the_live_nodes() {
+    let (admin, plaintext) = named_user_token("alice", crate::sesame::types::ApiRole::Admin);
+    let council = seeded_council("drain-api-names").await;
+    let (app, shutdown, membership) = setup_with_council_and_members(
+        vec![admin],
+        council.clone(),
+        &["rb-b61a-2", "rb-b61a-1", "rb-b61a-3"],
+    )
+    .await;
+
+    for verb in ["cordon", "drain", "uncordon"] {
+        let (status, body) = post_authenticated(
+            app.clone(),
+            &format!("/v1/nodes/node-1/{verb}"),
+            &plaintext,
+            "",
+            None,
+        )
+        .await;
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::NOT_FOUND, "{verb}: {body}");
+        assert!(
+            body.contains(
+                "no live node named node-1: the live nodes are rb-b61a-1, rb-b61a-2, rb-b61a-3"
+            ),
+            "{verb}: {body}"
+        );
+    }
+    let (status, body) = get_authenticated(app.clone(), "/v1/nodes/node-1/drain", &plaintext).await;
+    let body = String::from_utf8_lossy(&body);
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains("the live nodes are rb-b61a-1"), "{body}");
+    let desired = council.desired_state().await;
+    assert!(desired.cordons.is_empty() && desired.drains.is_empty());
+
+    // A real node that isn't being drained still gets the drain's own answer.
+    let (status, body) =
+        get_authenticated(app.clone(), "/v1/nodes/rb-b61a-1/drain", &plaintext).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(String::from_utf8_lossy(&body).contains("isn't being drained"));
+
+    // A cordoned node that has since gone can still be uncordoned, in one
+    // council entry (#3098).
+    let (status, _) = post_authenticated(
+        app.clone(),
+        "/v1/nodes/rb-b61a-3/drain",
+        &plaintext,
+        "",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    membership
+        .write()
+        .await
+        .retain(|member| member.node_id.0 != "rb-b61a-3");
+    let before = council.desired_state().await.last_applied_log;
+    let (status, body) = post_authenticated(
+        app.clone(),
+        "/v1/nodes/rb-b61a-3/uncordon",
+        &plaintext,
+        "",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let desired = council.desired_state().await;
+    assert!(desired.cordons.is_empty() && desired.drains.is_empty());
+    assert_eq!(
+        desired.last_applied_log.map(|log| log.index),
+        before.map(|log| log.index + 1),
+        "uncordon is one council entry"
+    );
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+}
+
+/// A refusal names at most eight live nodes, then counts the rest.
+#[tokio::test]
+async fn a_refusal_on_a_large_cluster_names_eight_nodes_and_counts_the_rest() {
+    let (admin, plaintext) = named_user_token("alice", crate::sesame::types::ApiRole::Admin);
+    let council = seeded_council("drain-api-many-names").await;
+    let names: Vec<String> = (0..11).map(|n| format!("n{n:02}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (app, shutdown, _membership) =
+        setup_with_council_and_members(vec![admin], council.clone(), &names).await;
+    let (status, body) =
+        post_authenticated(app, "/v1/nodes/typo/cordon", &plaintext, "", None).await;
+    let body = String::from_utf8_lossy(&body);
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(
+        body.contains("the live nodes are n00, n01, n02, n03, n04, n05, n06, n07 and 3 more"),
+        "{body}"
+    );
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+}
+
 /// #656: cordon, drain and uncordon change where every tenant's work runs,
 /// so a Deployer is refused all three, and nothing reaches the council.
 #[tokio::test]
