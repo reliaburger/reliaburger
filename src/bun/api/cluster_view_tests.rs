@@ -242,6 +242,7 @@ fn history_peer(entries: Vec<DeployHistoryEntry>) -> Router {
                     )]),
                     warnings: Vec::new(),
                     spec_redaction: Default::default(),
+                    rollouts: Vec::new(),
                 }))
             }
         }),

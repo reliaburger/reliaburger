@@ -2998,6 +2998,61 @@ impl BunClient {
         Ok(retirement)
     }
 
+    /// Cordon `node` for the operator (`POST /v1/nodes/{node}/cordon`,
+    /// #656): it takes no new work.
+    pub async fn cordon_node(
+        &self,
+        node: &str,
+    ) -> Result<crate::relish::drain_cmd::CordonAnswer, RelishError> {
+        let response = self
+            .post_json(&format!("/v1/nodes/{node}/cordon"), String::new())
+            .await?;
+        serde_json::from_value(response).map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: format!("invalid cordon response: {error}"),
+        })
+    }
+
+    /// End `node`'s drain and clear the operator's cordon
+    /// (`POST /v1/nodes/{node}/uncordon`).
+    pub async fn uncordon_node(
+        &self,
+        node: &str,
+    ) -> Result<crate::relish::drain_cmd::CordonAnswer, RelishError> {
+        let response = self
+            .post_json(&format!("/v1/nodes/{node}/uncordon"), String::new())
+            .await?;
+        serde_json::from_value(response).map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: format!("invalid uncordon response: {error}"),
+        })
+    }
+
+    /// Start draining `node` (`POST /v1/nodes/{node}/drain`).
+    pub async fn drain_node(
+        &self,
+        node: &str,
+        request: &crate::bun::api::DrainRequest,
+    ) -> Result<crate::cluster::drain::DrainStatus, RelishError> {
+        let body = serde_json::to_string(request).map_err(RelishError::SerialiseJson)?;
+        let response = self
+            .post_json(&format!("/v1/nodes/{node}/drain"), body)
+            .await?;
+        serde_json::from_value(response).map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: format!("invalid drain response: {error}"),
+        })
+    }
+
+    /// Where `node`'s drain stands (`GET /v1/nodes/{node}/drain`).
+    pub async fn drain_status(
+        &self,
+        node: &str,
+    ) -> Result<crate::cluster::drain::DrainStatus, RelishError> {
+        self.get_typed_json(&format!("/v1/nodes/{node}/drain"))
+            .await
+    }
+
     /// The whole cluster at a glance (`GET /v1/cluster/summary`).
     pub async fn cluster_summary(
         &self,

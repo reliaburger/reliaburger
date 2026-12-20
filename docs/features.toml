@@ -189,11 +189,11 @@ evidence = "The gate's soak runs six apps with health checks (scripts/release/su
 name = "Rolling deploys with automatic rollback"
 status = "ready"
 since = "0.1.0"
-summary = "A new version starts beside the old, must pass its health check, and rolls back on its own if it doesn't; a cluster rolls out one node at a time. From 0.3.3 `relish apply --wait` returns once every app in the file is ready."
+summary = "A new version starts beside the old, must pass its health check, and rolls back on its own if it doesn't; a cluster rolls out within one surge and unavailable budget for the whole app. From 0.3.3 `relish apply --wait` returns once every app in the file is ready."
 restrictions = "Rolling update latency is recorded by the soak, not yet gated."
 issues = []
 docs = ["docs/manual/01_deploy-an-app.md#rolling-deploys"]
-evidence = "Gate: deploy-kill faults and the rolling update SLO in every V02 run (record only, #1405). Node-by-node rollouts since 0.2.1 (#692)."
+evidence = "Gate: deploy-kill faults and the rolling update SLO in every V02 run (record only, #1405). Node-by-node rollouts since 0.2.1 (#692); one cluster-wide budget in Raft from 0.4.1, with its property test and the leader-kill and superseding cluster tests in tests/placement.rs (#1776)."
 
 [[group.feature]]
 name = "Blue-green deploys"

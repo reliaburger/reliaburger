@@ -185,6 +185,19 @@ pub(crate) const AUDITED_ROUTES: &[AuditedRoute] = &[
         "node.decommissioned",
         Operation,
     ),
+    audited(Post, "/v1/nodes/{node}/cordon", "node.cordoned", Operation),
+    audited(
+        Post,
+        "/v1/nodes/{node}/uncordon",
+        "node.uncordoned",
+        Operation,
+    ),
+    audited(
+        Post,
+        "/v1/nodes/{node}/drain",
+        "node.drain_started",
+        Operation,
+    ),
     audited(
         Post,
         "/v1/snapshots/{namespace}/{app}",

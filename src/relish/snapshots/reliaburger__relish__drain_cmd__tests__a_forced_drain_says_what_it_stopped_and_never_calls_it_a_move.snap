@@ -1,0 +1,9 @@
+---
+source: src/relish/drain_cmd.rs
+expression: text
+---
+node-2: drained (started by alice)
+  forced: what can't move is stopped, its data left in place
+  stopped  default/db replica 0: forced; it keeps its data in a host path on this node, and stays stopped until uncordon
+  stays    system/ship replica 2: a daemon set runs on every node
+node-2 is drained and stays cordoned: do the maintenance, then `relish uncordon node-2`
