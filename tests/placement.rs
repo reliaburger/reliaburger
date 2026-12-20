@@ -762,23 +762,25 @@ async fn deleted_apps_reapplied_at_once_converge_every_cycle() {
 
     // Host apps, so each needs a port of its own: two can't share one on a
     // node (#2601).
-    let config = reliaburger::config::Config::parse(
+    let backend_port = cluster_support::listening_port();
+    let frontend_port = cluster_support::listening_port();
+    let config = reliaburger::config::Config::parse(&format!(
         r#"
         [app.backend]
         script = "exec sleep 600"
         replicas = 2
-        port = 9899
+        port = {backend_port}
 
         [app.frontend]
         script = "exec sleep 600"
         replicas = 3
-        port = 9898
+        port = {frontend_port}
         [app.frontend.ingress]
         host = "fixture.reapply.test"
     "#,
-    )
+    ))
     .unwrap();
-    listen_on_app_ports(&config);
+    assert_listening_on_app_ports(&config);
     let apps = [("backend", 2), ("frontend", 3)];
     let names = ["backend", "frontend"];
     let converged = async |cycle: usize| {
@@ -3079,14 +3081,19 @@ async fn wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings() {
     }
 }
 
-/// The `web` the spread cluster runs: a host app on port 8080, so placement
-/// puts exactly one replica on each node (#2611).
-const SPREAD_WEB: &str = r#"
+/// The `web` the spread cluster runs: a host app on `port`, so placement
+/// puts exactly one replica on each node (#2611). The port comes from
+/// [`cluster_support::listening_port`], one of the test's own (#3078).
+fn spread_web(port: u16) -> String {
+    format!(
+        r#"
     [app.web]
     script = "while true; do echo tick from $$; sleep 0.3; done"
-    port = 8080
+    port = {port}
     replicas = 3
-"#;
+"#
+    )
+}
 
 /// The same `web` with no port, for the tests that lose a node and expect
 /// its replica on a survivor: a host app with no port can run two replicas
@@ -3105,7 +3112,8 @@ async fn start_spread_web_cluster(
     first_port: u16,
     shutdown: &CancellationToken,
 ) -> [Node; 3] {
-    start_spread_cluster_running(prefix, first_port, shutdown, SPREAD_WEB).await
+    let port = cluster_support::listening_port();
+    start_spread_cluster_running(prefix, first_port, shutdown, &spread_web(port)).await
 }
 
 /// [`start_spread_web_cluster`], running `web` as `config` declares it.
@@ -3149,7 +3157,7 @@ async fn start_spread_cluster_running(
         assert!(ready, "no leader elected");
         tokio::time::sleep(Duration::from_secs(3)).await;
         let config = reliaburger::config::Config::parse(config).unwrap();
-        listen_on_app_ports(&config);
+        assert_listening_on_app_ports(&config);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let mut last_apply: Option<tokio::time::Instant> = None;
         loop {
@@ -4263,18 +4271,19 @@ async fn ingress_reaches_nodes_without_local_replicas() {
     let n2 = start_node("ingress2", base + 4, vec![local(base)], &shutdown).await;
     let n3 = start_node("ingress3", base + 8, vec![local(base)], &shutdown).await;
     let nodes = [&n1, &n2, &n3];
-    let config = reliaburger::config::Config::parse(
+    let port = cluster_support::listening_port();
+    let config = reliaburger::config::Config::parse(&format!(
         r#"
         [app.web]
         script = "exec sleep 600"
         replicas = 1
-        port = 8080
+        port = {port}
         [app.web.ingress]
         host = "remote.local"
     "#,
-    )
+    ))
     .unwrap();
-    listen_on_app_ports(&config);
+    assert_listening_on_app_ports(&config);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut converged = false;
     let mut last_apply = tokio::time::Instant::now() - Duration::from_secs(8);
@@ -5492,13 +5501,15 @@ async fn wait_for_released_web(node: &Node, count: usize) {
     }
 }
 
-/// Stand in for every app in `config` listening on its `port`, so each
-/// one's implicit TCP check passes (#634): the in-process nodes share this
-/// host, so their replicas couldn't each bind it.
-fn listen_on_app_ports(config: &reliaburger::config::Config) {
+/// Check that the test stands in for every app in `config` on its `port`,
+/// so each one's implicit TCP check passes (#634): the in-process nodes
+/// share this host, so their replicas couldn't each bind it. Every port
+/// comes from [`cluster_support::listening_port`], one of the test's own;
+/// a fixed port fails here (#3078).
+fn assert_listening_on_app_ports(config: &reliaburger::config::Config) {
     for app in config.app.values() {
         if let Some(port) = app.port {
-            cluster_support::listen_on(port);
+            cluster_support::assert_listening(port);
         }
     }
 }
@@ -5506,7 +5517,7 @@ fn listen_on_app_ports(config: &reliaburger::config::Config) {
 /// Apply `toml` through `node` until the council holds its `web` spec.
 async fn apply_web(node: &Node, toml: &str) {
     let config = reliaburger::config::Config::parse(toml).unwrap();
-    listen_on_app_ports(&config);
+    assert_listening_on_app_ports(&config);
     // A host `script` app's version is its script (#914).
     let web = config.app.get("web").unwrap();
     let wanted = (web.command.clone(), web.script.clone());
@@ -5559,14 +5570,9 @@ async fn web_rollout_view(nodes: &[&Node]) -> (Vec<usize>, Vec<String>) {
 async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy() {
     let shutdown = CancellationToken::new();
     let cluster_ports = lease_cluster_ports();
-    // A port of its own, not 8080: see [`slow_web`].
-    let cluster = start_spread_cluster_running(
-        "rs",
-        cluster_ports.base,
-        &shutdown,
-        &SPREAD_WEB.replace("8080", "18097"),
-    )
-    .await;
+    let port = cluster_support::listening_port();
+    let cluster =
+        start_spread_cluster_running("rs", cluster_ports.base, &shutdown, &spread_web(port)).await;
     let nodes: Vec<&Node> = cluster.iter().collect();
     wait_for_released_web(nodes[0], 1).await;
 
@@ -5574,10 +5580,11 @@ async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy(
     // replica runs, so a node mid-rollout serves nothing for a while.
     apply_web(
         nodes[0],
-        r#"
+        &format!(
+            r#"
         [app.web]
         script = "while true; do echo tock from $$; sleep 0.3; done"
-        port = 18097
+        port = {port}
         replicas = 3
 
         [[app.web.init]]
@@ -5587,7 +5594,8 @@ async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy(
         max_surge = 0
         max_unavailable = 1
         drain_timeout = "0s"
-    "#,
+    "#
+        ),
     )
     .await;
 
@@ -5626,10 +5634,8 @@ async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy(
 /// init make each node's step of a rollout to it last a while; the other
 /// versions start at once, so the test fits its time limit on a busy host.
 ///
-/// Each test gets a port of its own. Every test runs in its own process,
-/// and [`cluster_support::listen_on`] answers a port only while the process
-/// that bound it lives: two tests sharing 8080 lose their stand-in when the
-/// one that bound it ends, and every replica's check then fails.
+/// `port` comes from [`cluster_support::listening_port`], one of the
+/// test's own (#3078).
 fn slow_web(version: &str, slow: bool, port: u16) -> String {
     let init = if slow {
         "[[app.web.init]]\n        command = [\"/bin/sleep\", \"3\"]\n"
@@ -5652,12 +5658,6 @@ fn slow_web(version: &str, slow: bool, port: u16) -> String {
     "#
     )
 }
-
-/// The port [`a_rollout_finishes_once_through_a_leader_kill`]'s `web` uses.
-const LEADER_KILL_PORT: u16 = 18_095;
-/// The port [`a_superseding_deploy_mid_rollout_ends_at_the_newer_version`]'s
-/// `web` uses.
-const SUPERSEDING_PORT: u16 = 18_096;
 
 /// The rollout generations (`-g{n}-`) of `web` each node has run, added to
 /// `seen` from what each node runs now.
@@ -5734,6 +5734,7 @@ async fn a_rollout_finishes_once_through_a_leader_kill() {
     let cluster_ports = lease_cluster_ports();
     let base = cluster_ports.base;
     let ports = [("lk1", base), ("lk2", base + 4), ("lk3", base + 8)];
+    let web_port = cluster_support::listening_port();
     let tokens: Vec<CancellationToken> = (0..3).map(|_| root.child_token()).collect();
     let mut nodes: Vec<Option<Node>> = Vec::new();
     for (index, (name, port)) in ports.iter().enumerate() {
@@ -5759,14 +5760,14 @@ async fn a_rollout_finishes_once_through_a_leader_kill() {
         })
         .await;
         assert!(settled, "the council never settled on three voters");
-        apply_web(live[0], &slow_web("v1", false, LEADER_KILL_PORT)).await;
+        apply_web(live[0], &slow_web("v1", false, web_port)).await;
         wait_for_released_web(live[0], 1).await;
     }
 
     let mut seen = std::collections::BTreeMap::new();
     {
         let live: Vec<&Node> = nodes.iter().flatten().collect();
-        apply_web(live[0], &slow_web("v2", true, LEADER_KILL_PORT)).await;
+        apply_web(live[0], &slow_web("v2", true, web_port)).await;
         // Mid-rollout: one step finished and the next in flight.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
         loop {
@@ -5860,18 +5861,19 @@ async fn a_rollout_finishes_once_through_a_leader_kill() {
 async fn a_superseding_deploy_mid_rollout_ends_at_the_newer_version() {
     let shutdown = CancellationToken::new();
     let cluster_ports = lease_cluster_ports();
+    let web_port = cluster_support::listening_port();
     let cluster = start_spread_cluster_running(
         "sd",
         cluster_ports.base,
         &shutdown,
-        &slow_web("v1", false, SUPERSEDING_PORT),
+        &slow_web("v1", false, web_port),
     )
     .await;
     let nodes: Vec<&Node> = cluster.iter().collect();
     wait_for_released_web(nodes[0], 1).await;
 
     let mut seen = std::collections::BTreeMap::new();
-    apply_web(nodes[0], &slow_web("v2", true, SUPERSEDING_PORT)).await;
+    apply_web(nodes[0], &slow_web("v2", true, web_port)).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     loop {
         note_web_generations(&nodes, &mut seen).await;
@@ -5885,7 +5887,7 @@ async fn a_superseding_deploy_mid_rollout_ends_at_the_newer_version() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    apply_web(nodes[0], &slow_web("v3", false, SUPERSEDING_PORT)).await;
+    apply_web(nodes[0], &slow_web("v3", false, web_port)).await;
     let rollouts = wait_for_web_rollout_of(&nodes, "v3", &mut seen).await;
 
     use reliaburger::meat::deploy_types::RolloutOutcome;
@@ -6088,23 +6090,19 @@ async fn a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_plac
 async fn bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying() {
     let shutdown = CancellationToken::new();
     let cluster_ports = lease_cluster_ports();
-    // A port of its own, not 8080: see [`slow_web`].
-    let cluster = start_spread_cluster_running(
-        "rf",
-        cluster_ports.base,
-        &shutdown,
-        &SPREAD_WEB.replace("8080", "18098"),
-    )
-    .await;
+    let port = cluster_support::listening_port();
+    let cluster =
+        start_spread_cluster_running("rf", cluster_ports.base, &shutdown, &spread_web(port)).await;
     let nodes: Vec<&Node> = cluster.iter().collect();
     wait_for_released_web(nodes[0], 1).await;
 
     apply_web(
         nodes[0],
-        r#"
+        &format!(
+            r#"
         [app.web]
         script = "exec sleep 600"
-        port = 18098
+        port = {port}
         replicas = 3
 
         [app.web.health]
@@ -6112,7 +6110,8 @@ async fn bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying() {
 
         [app.web.deploy]
         health_timeout = "5s"
-    "#,
+    "#
+        ),
     )
     .await;
     let bad = desired_web(nodes[0]).await.unwrap();
@@ -6168,11 +6167,11 @@ async fn bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying() {
     assert_eq!(web.rollout_failed.as_ref(), Some(&failure));
 
     // Re-applying the same spec, as a GitOps re-sync would, keeps the mark.
-    let same = reliaburger::config::Config::parse(
+    let same = reliaburger::config::Config::parse(&format!(
         "[app.web]\nscript = \"exec sleep 600\"\n\
-         port = 18098\nreplicas = 3\n[app.web.health]\npath = \"/healthz\"\n\
+         port = {port}\nreplicas = 3\n[app.web.health]\npath = \"/healthz\"\n\
          [app.web.deploy]\nhealth_timeout = \"5s\"\n",
-    )
+    ))
     .unwrap();
     assert_eq!(
         same.app.get("web"),
@@ -6229,12 +6228,14 @@ async fn bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying() {
     // A fixed spec clears it and rolls out everywhere.
     apply_web(
         nodes[0],
-        r#"
+        &format!(
+            r#"
         [app.web]
         script = "while true; do echo fixed from $$; sleep 0.3; done"
-        port = 18098
+        port = {port}
         replicas = 3
-    "#,
+    "#
+        ),
     )
     .await;
     assert!(
@@ -6723,10 +6724,9 @@ async fn apply_wait_returns_only_once_every_node_routes_to_the_service() {
     // own port: two host apps can't share one on a node (#2601).
     for round in 0..3 {
         let queue = format!("queue{round}");
-        let port = 6379 + round;
-        // The queue listens on its port, so its implicit TCP check passes
-        // (#634).
-        cluster_support::listen_on(port);
+        // The queue listens on a port of its own, so its implicit TCP check
+        // passes (#634).
+        let port = cluster_support::listening_port();
         let (_file, source) = manifest(&format!(
             r#"
             [app.{queue}]
