@@ -451,6 +451,18 @@
   },
   {
     "source": "tests/cluster_failover.rs",
+    "function": "a_drain_and_a_rolling_deploy_spend_one_availability_budget",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_drain_and_a_rolling_deploy_spend_one_availability_budget"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "a_leader_killed_mid_drain_and_rollout_does_not_spend_the_budget_twice",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_leader_killed_mid_drain_and_rollout_does_not_spend_the_budget_twice"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
     "function": "a_leader_killed_during_an_apply_under_policy_leaves_the_policy_enforced",
     "binary": "reliaburger::cluster_failover",
     "test": "a_leader_killed_during_an_apply_under_policy_leaves_the_policy_enforced"

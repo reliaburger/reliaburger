@@ -504,6 +504,12 @@ pub struct Compatibility {
 /// cordon reason, and `RaftRequest::DrainStart`; and
 /// `DrainStatus::stopping` and `awaiting_report`, which a follower relays
 /// from the leader's answer to `GET /v1/nodes/{node}/drain`.
+/// One budget for drains and rollouts (#3098): `AppRollouts::relocating`,
+/// the replica steps a drain (and later a move) holds, and
+/// `RolloutAdvance::relocate` and `relocated`, which grant and release them
+/// inside the `RolloutsAdvanced` entry. An older node would drop the steps
+/// from the entry and stop a drain's replicas with no leave; this bump
+/// already keeps it out of the cluster.
 /// Uncordon in one entry (#3098): `RaftRequest::Uncordon` of the operator's
 /// reason also ends the node's drain, and `RaftRequest::DrainEnd`, which
 /// earlier 0.4.1 train builds wrote, is gone. A council log holding one
