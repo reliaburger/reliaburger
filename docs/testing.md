@@ -2229,6 +2229,24 @@ edit: `limactl stop VM`, then `limactl start VM`. The start truncates
 `reliaburger-test` through those ports. The power-cut runs use VMs of their
 own, under their own `LIMA_HOME`.
 
+**Every running VM on a Mac that runs tests needs the rule**, not only the
+loop script's. On 19 December a `make test-upgrade` run on the Studio lost a
+node's port through its upgrade restarts: the new binary failed its boots
+with "Address already in use", reverted, and the resumed run paused for good
+([#3080](https://github.com/reliaburger/reliaburger/issues/3080)). Throwaway
+VMs made from Lima's stock template, with no ignore rule, ran Linux suites
+beside it that day. So `make test`, `make test-cluster` and the `make
+test-upgrade` targets warn before they start about every running VM that
+forwards the test ports (`lima_forwards.py check-running`), naming the VM and
+the rule. It's a warning, not a refusal, because the VM may be another
+session's. Give a throwaway VM the rule when you make it:
+
+```sh
+limactl template copy template:ubuntu-26.04 rb-NAME.yaml
+python3 -c 'import sys; sys.path.insert(0, "scripts/release"); import lima_forwards; print(lima_forwards.RULE_YAML)' >> rb-NAME.yaml
+limactl create --name=rb-NAME rb-NAME.yaml
+```
+
 ### Latency SLOs
 
 Everything above gates internal health. A user doesn't feel an agent-loop

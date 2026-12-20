@@ -180,6 +180,70 @@ class CommandTests(unittest.TestCase):
         self.assertIn("cannot read", message)
 
 
+class RunningCheckTests(unittest.TestCase):
+    """`check-running`: the Mac's own test runs warn about every running VM.
+
+    On 19 Dec a throwaway VM made from Lima's stock template (no ignore
+    rule) ran a Linux suite beside a Mac `make test-upgrade`. A forwarded
+    guest port took a node's leased port through its upgrade restarts: the
+    new binary failed three boots with "Address already in use", reverted,
+    and the resumed run paused for good (#3080).
+    """
+
+    def run_check(self, listing):
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            code = lima_forwards.main(["check-running"], stdin=io.StringIO(listing))
+        return code, stderr.getvalue()
+
+    @staticmethod
+    def listing(*instances):
+        return "".join(json.dumps(each) + "\n" for each in instances)
+
+    def test_no_vms_is_nothing_to_report(self):
+        self.assertEqual(self.run_check(""), (0, ""))
+
+    def test_running_vms_that_ignore_the_test_ports_pass(self):
+        shared = instance(RECOMMENDED)
+        own = dict(instance(RECOMMENDED), name="rb-3080")
+        self.assertEqual(self.run_check(self.listing(shared, own)), (0, ""))
+
+    def test_a_running_vm_that_forwards_them_is_named_with_the_rule(self):
+        shared = instance(RECOMMENDED)
+        throwaway = dict(instance(None), name="rb-657")
+        code, message = self.run_check(self.listing(shared, throwaway))
+        self.assertEqual(code, 1)
+        self.assertIn("rb-657 forwards", message)
+        self.assertNotIn("reliaburger-test", message)
+        self.assertIn("tcp 127.0.0.1:27000-29999", message)
+        self.assertIn(lima_forwards.RULE_YAML, message)
+
+    def test_a_stopped_vm_forwards_nothing(self):
+        stopped = dict(instance(None), name="rb-657", status="Stopped")
+        self.assertEqual(self.run_check(self.listing(stopped)), (0, ""))
+
+    def test_every_leaking_vm_is_named(self):
+        first = dict(instance(None), name="rb-1")
+        second = dict(instance(None), name="rb-2")
+        code, message = self.run_check(self.listing(first, second))
+        self.assertEqual(code, 1)
+        self.assertIn("rb-1 forwards", message)
+        self.assertIn("rb-2 forwards", message)
+
+    def test_a_listing_it_cannot_read_is_refused(self):
+        code, message = self.run_check("not json\n")
+        self.assertEqual(code, 1)
+        self.assertIn("cannot read", message)
+
+
+class MakefileTests(unittest.TestCase):
+    def test_the_suites_that_restart_nodes_on_leased_ports_check_the_vms(self):
+        makefile = (Path(__file__).resolve().parents[2] / "Makefile").read_text()
+        for target in ("test", "test-cluster", "test-upgrade", "test-upgrade-node", "test-upgrade-cluster"):
+            recipe = makefile.split(f"\n{target}:", 1)[1].split("\n\n", 1)[0]
+            self.assertIn("$(LIMA_FORWARDS_CHECK)", recipe, target)
+
+
 class LoopScriptTests(unittest.TestCase):
     def test_the_loop_script_checks_every_vm_before_a_parallel_run(self):
         script = (Path(__file__).resolve().parent / "qualify-v02-loops-local.sh").read_text()
