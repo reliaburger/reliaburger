@@ -115,8 +115,59 @@ pub(super) struct AbortedRollout<'a> {
     pub(super) retired: usize,
     pub(super) replica_count: u32,
     pub(super) config: &'a crate::meat::deploy_types::DeployConfig,
+    /// What the rollout replaced: replicas that never became ready have
+    /// nothing to roll back to (#2951).
+    pub(super) replacing: Replacing,
     /// When this node's deploy of the app began: its history entry's start.
     pub(super) started_at: SystemTime,
+}
+
+/// What a rolling redeploy replaces (#2951).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Replacing {
+    /// Replicas that are, or once were, ready. The rollout keeps them
+    /// serving until their replacements are healthy, within the app's
+    /// `[deploy]` table, and an abort brings them back.
+    Serving,
+    /// Replicas that never became ready: a first start that failed, or a
+    /// version that never passed its health check. They have nothing to
+    /// keep serving and nothing to roll back to, so they stop first and
+    /// the new ones start in their place. That needs no room for two, and
+    /// there's nothing to roll back to.
+    NeverReady {
+        /// The deploy retries the version those replicas run, as the
+        /// reconciler retries a first deploy whose start failed (#2950).
+        /// Its failure is a failed deploy, as a first deploy's is: marking
+        /// the app's only version failed would say something nobody tried.
+        /// A new version that fails here is a rollout failure like any
+        /// other, so the leader marks it and stops granting it (#2951
+        /// review).
+        same_version: bool,
+    },
+}
+
+impl Replacing {
+    /// The `[deploy]` numbers the node rolls its share with: the app's
+    /// own, or, for replicas that never became ready, stop-first over all
+    /// of them with no rollback.
+    fn deploy_config(
+        self,
+        spec: &AppSpec,
+        existing: usize,
+    ) -> crate::meat::deploy_types::DeployConfig {
+        let mut config = crate::meat::deploy_types::DeployConfig::for_app(spec);
+        if let Replacing::NeverReady { .. } = self {
+            let replicas = u32::try_from(existing)
+                .unwrap_or(u32::MAX)
+                .max(spec.replica_ordinals().len() as u32)
+                .max(1);
+            config.strategy = crate::meat::deploy_types::DeployStrategy::Rolling;
+            config.max_surge = 0;
+            config.max_unavailable = replicas;
+            config.auto_rollback = false;
+        }
+        config
+    }
 }
 
 /// The last few hundred bytes of a runtime's captured stderr (`{stem}.stderr`),
@@ -400,9 +451,28 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 // whole new fleet before swapping; rolling replaces one at a
                 // time. Everything else about the deploy is identical. An app
                 // with a managed volume always rolls stop-first (`for_app`).
+                // Replicas that never became ready have nothing to keep
+                // serving, so they're replaced in place, stop then start,
+                // whatever the strategy: no room for two, and nothing to
+                // roll back to (#2951). The answer isn't asked again before
+                // each stop: a restarted replica can pass its first probe in
+                // between and be stopped with the rest. It never served
+                // before that, so the cost is one just-ready replica for the
+                // length of a replacement, and asking per replica would mix
+                // stop-first and surge-first in one share.
+                let replacing = if self.ops.never_became_ready(&existing).await {
+                    let fingerprint = crate::meat::deploy_types::rollout_fingerprint;
+                    Replacing::NeverReady {
+                        same_version: previous
+                            .as_ref()
+                            .is_some_and(|previous| fingerprint(previous) == fingerprint(spec)),
+                    }
+                } else {
+                    Replacing::Serving
+                };
                 let strategy = crate::meat::deploy_types::DeployConfig::for_app(spec).strategy;
-                let outcome = match strategy {
-                    crate::meat::deploy_types::DeployStrategy::BlueGreen => {
+                let outcome = match (replacing, strategy) {
+                    (Replacing::Serving, crate::meat::deploy_types::DeployStrategy::BlueGreen) => {
                         self.blue_green_redeploy(
                             app_name,
                             namespace,
@@ -415,13 +485,15 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                         )
                         .await
                     }
-                    crate::meat::deploy_types::DeployStrategy::Rolling => {
+                    (Replacing::NeverReady { .. }, _)
+                    | (Replacing::Serving, crate::meat::deploy_types::DeployStrategy::Rolling) => {
                         self.rolling_redeploy(
                             app_name,
                             namespace,
                             spec,
                             previous.as_ref(),
                             existing,
+                            replacing,
                             &events,
                             now,
                             started_at,
@@ -1131,20 +1203,25 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         spec: &AppSpec,
         previous: Option<&AppSpec>,
         existing: Vec<InstanceId>,
+        replacing: Replacing,
         events: &mpsc::Sender<ApplyEvent>,
         now: Instant,
         started_at: SystemTime,
     ) -> std::ops::ControlFlow<()> {
-        let _ = events
-            .send(ApplyEvent::Progress {
-                message: format!(
-                    "rolling redeploy {app_name} ({} existing instance(s))",
-                    existing.len()
-                ),
-            })
-            .await;
+        let message = match replacing {
+            Replacing::Serving => format!(
+                "rolling redeploy {app_name} ({} existing instance(s))",
+                existing.len()
+            ),
+            Replacing::NeverReady { .. } => format!(
+                "replacing {app_name} in place: its {} instance(s) never became healthy, \
+                 so they stop before the new ones start",
+                existing.len()
+            ),
+        };
+        let _ = events.send(ApplyEvent::Progress { message }).await;
 
-        let deploy_config = crate::meat::deploy_types::DeployConfig::for_app(spec);
+        let deploy_config = replacing.deploy_config(spec, existing.len());
 
         let deploy_gen = match self.ops.next_deploy_gen(app_name).await {
             Ok(generation) => generation,
@@ -1371,6 +1448,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                     retired,
                     replica_count,
                     config: &deploy_config,
+                    replacing,
                     started_at,
                 },
                 events,
@@ -1718,6 +1796,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             retired,
             replica_count,
             config,
+            replacing,
             started_at,
         } = rollout;
         let auto_rollback = config.auto_rollback;
@@ -1760,6 +1839,16 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 format!(
                     "rollout cleanup incomplete; remaining owners retained: {}",
                     errors.join("; ")
+                ),
+            )
+        } else if let Replacing::NeverReady { .. } = replacing {
+            (
+                crate::meat::deploy_types::DeployResult::Failed,
+                format!(
+                    "replacing {app_name} in place failed: {} of {replica_count} \
+                     replacement(s) healthy; the {retired} instance(s) it replaced never \
+                     became healthy, so there was nothing to roll back to",
+                    started.healthy.len()
                 ),
             )
         } else if auto_rollback && retired == 0 {
@@ -1833,11 +1922,15 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             ))
             .await;
         // An operator's cancellation isn't evidence that the spec is bad.
+        // Nor is the retry of a version whose replicas never became ready:
+        // it failed as a first deploy fails (#2950, #2951).
         let cancelled = self
             .operation
             .as_ref()
             .is_some_and(|operation| operation.cancellation_requested());
-        if !cancelled {
+        let retried_first_deploy =
+            matches!(replacing, Replacing::NeverReady { same_version: true });
+        if !cancelled && !retried_first_deploy {
             let _ = events
                 .send(ApplyEvent::RolloutAborted {
                     app: app_name.to_string(),
@@ -2470,6 +2563,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             retired: 0,
             replica_count,
             config: &deploy_config,
+            replacing: Replacing::Serving,
             started_at,
         };
         if new_failed {
