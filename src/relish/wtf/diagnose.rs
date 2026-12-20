@@ -3539,7 +3539,22 @@ fn drain_details(cordon: &CordonObservation, drain: &DrainStatus) -> Vec<String>
             blocked.blocker
         ));
     }
-    for stop in &drain.stopped {
+    // A forced stop the node hasn't finished is in `stopped` and in
+    // `stopping` (#3098). It's named once, as stopping, as `relish drain
+    // status` names it.
+    let forced = |app: &crate::meat::types::AppId, ordinal: u32| {
+        drain
+            .stopped
+            .iter()
+            .any(|stop| stop.app == *app && stop.ordinal == ordinal)
+    };
+    let still_stopping = |stop: &&crate::cluster::drain::ForcedStop| {
+        drain
+            .stopping
+            .iter()
+            .any(|workload| workload.app == stop.app && workload.ordinal == stop.ordinal)
+    };
+    for stop in drain.stopped.iter().filter(|stop| !still_stopping(stop)) {
         details.push(forced_stop_line(stop));
     }
     for moving in &drain.moving {
@@ -3549,8 +3564,13 @@ fn drain_details(cordon: &CordonObservation, drain: &DrainStatus) -> Vec<String>
         ));
     }
     for stopping in &drain.stopping {
+        let why = if forced(&stopping.app, stopping.ordinal) {
+            "forced, its data left in place"
+        } else {
+            "moved off"
+        };
         details.push(format!(
-            "stopping: app {}/{} replica {}: moved off, and {node} is still stopping it",
+            "stopping: app {}/{} replica {}: {why}, and {node} is still stopping it",
             stopping.app.name, stopping.app.namespace, stopping.ordinal
         ));
     }
@@ -8439,6 +8459,58 @@ pub(super) mod tests {
                  and node-3 is still stopping their tasks",
             ]
         );
+    }
+
+    /// #3098 with #656: a forced drain records its stops at once, and
+    /// lists each as `stopping` too until the node has stopped it. The
+    /// replica is named once, as a forced stop under way and never as
+    /// "moved off", and its app's outage still names the drain as its
+    /// cause.
+    #[test]
+    fn a_forced_stop_the_node_has_not_finished_is_named_once_and_still_the_cause() {
+        let mut inputs = forced_drain_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.force = true;
+        status.deadline_unix_secs = DRAIN_STARTED + 30 * 60;
+        status.stopped = vec![
+            stopped("db", Blocker::ManagedVolume),
+            stopped("files", Blocker::HostPath),
+        ];
+        // The node has stopped `files`; `db` is still in its grace.
+        status.stopping = vec![DrainWorkload {
+            app: AppId::new("db", "default"),
+            ordinal: 0,
+        }];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        assert!(cordon_notes(&report).is_empty(), "it isn't drained yet");
+        let forced = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "drain-forced-stops")
+            .expect("the forced stops");
+        assert_eq!(
+            forced.details,
+            [
+                "started by alice at 2026-12-19T21:28:45Z, times out 2026-12-19T21:58:45Z",
+                "left: 1 replica still stopping",
+                "stopped: app files/default replica 0 (host_path): forced; it keeps its data \
+                 in a host path on this node, and stays stopped until uncordon",
+                "stopping: app db/default replica 0: forced, its data left in place, and \
+                 node-3 is still stopping it",
+            ]
+        );
+        assert_eq!(forced.strands, ["app.db/default", "app.files/default"]);
+        let outage = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "no-backends")
+            .expect("db has no backend");
+        let cause = outage.cause.as_ref().expect("the drain is its cause");
+        assert_eq!(cause.id, "drain-forced-stops");
+        assert_eq!(cause.affected_resource, "node.node-3");
     }
 
     #[test]
