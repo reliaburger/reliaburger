@@ -69,6 +69,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     instance_id: id.clone(),
                 })?;
         instance.state = state;
+        instance.became_ready |= state == ContainerState::Running;
         Ok(())
     }
 
@@ -916,6 +917,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             self.supervisor
                 .reserve_adopted_execution(instance_id.clone(), request);
             let key = (record.app_name.clone(), record.namespace.clone());
+            // It has to earn readiness again: an app with a health check is
+            // ready once a probe after the restart passes (#2951 review).
+            // Until then it's in its startup, which a deploy rolls over and
+            // never replaces in place, so a replica that served before the
+            // restart is never stopped first. One that never passes is given
+            // up as never healthy, as any startup is. An app with no check is
+            // ready by running.
+            let became_ready = health_config.is_none();
             let instance = WorkloadInstance {
                 id: instance_id.clone(),
                 app_name: record.app_name.clone(),
@@ -938,6 +947,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 identity_mount,
                 launch_failure: None,
                 restart_cause: None,
+                became_ready,
             };
             self.supervisor
                 .instances

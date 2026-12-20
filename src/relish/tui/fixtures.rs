@@ -346,6 +346,7 @@ impl TestScenario {
                     running: apps * 2 - degraded,
                     desired: apps * 2,
                     not_running: degraded,
+                    ..Default::default()
                 },
                 coverage,
                 &reasons,
