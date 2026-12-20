@@ -504,10 +504,15 @@ pub struct Compatibility {
 /// each order's `volumes` and `peer`, and the node-to-node
 /// `GET /v1/moves/{id}/volumes[/chunk]` a target fetches a source's frozen
 /// copy over.
+///
 /// The cordon record (#2106): `DesiredState::cordons` (no serde default),
 /// each mark with its `set_by` and `set_at_unix_ms`, `RaftRequest::Cordon`
 /// and `Uncordon`, and `UnplacedReason::EveryNodeCordoned`. An older node
 /// can't read the entry or the snapshot; this bump already keeps it out.
+/// Drains (#656): `DesiredState::drains` (no serde default), the `drain`
+/// cordon reason, and `RaftRequest::DrainStart` and `DrainEnd`; and
+/// `DrainStatus::stopping` and `awaiting_report`, which a follower relays
+/// from the leader's answer to `GET /v1/nodes/{node}/drain`.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

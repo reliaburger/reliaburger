@@ -965,7 +965,7 @@ Relish is the CLI and interactive terminal UI for Reliaburger. Running `relish` 
 | `relish cluster create --bare-metal` | A cluster's PKI, admin token and a seed per machine, for a USB stick | (none) |
 | `relish os list\|upgrade\|status\|resume\|abort` | Roll an appliance OS release across the cluster, node by node, with A/B slots | (none — node OS updates are outside Kubernetes) |
 | `relish join` | Join a node to the cluster | `kubeadm join` |
-| `relish drain <node>` *(planned)* | Safely evacuate a node | `kubectl drain` |
+| `relish drain <node>` | Safely evacuate a node | `kubectl drain` |
 | `relish council recover` | Restore a lost council from a sealed backup | `etcdctl snapshot restore` |
 | `relish secret rotate` | Rotate encryption keys | (none — requires Sealed Secrets re-encrypt) |
 | `relish snapshot create\|list\|restore\|delete` | Manage an app's local volume snapshots | (none — requires CSI snapshotter) |
@@ -1269,7 +1269,7 @@ The following features are intentionally excluded from Reliaburger v1. Each is a
 | Windows node support | Linux only in v1. |
 | IPv6 | The current networking model (virtual IPs, eBPF hooks) is IPv4-only. IPv6 support is planned for v2. |
 | Pod affinity / anti-affinity | Replaced by simple placement hints via node labels. |
-| Pod Disruption Budgets | Reliaburger's intended drain logic respects the same constraints as rolling deploys: it never drains a node if doing so would reduce any app below `replicas - max_unavailable` healthy instances, checking all affected apps before proceeding. (The `relish drain` command itself is planned — see Section 16.) |
+| Pod Disruption Budgets | Reliaburger's drain respects the same constraints as rolling deploys: it never drains a node if doing so would reduce any app below `replicas - max_unavailable` healthy instances, checking all affected apps before proceeding. `relish drain` follows that rule: it starts each replica's replacement before it stops the old one, and names the workloads whose data keeps them on the node. |
 | Sidecars | Some use cases genuinely require co-located processes sharing a network namespace (authentication proxies, log forwarders, protocol adapters). In v1, init containers cover per-instance startup tasks and separate Apps with service discovery cover most runtime co-location needs, though at the cost of a network hop. A `sidecar` field on the App spec (co-located containers sharing the parent's network namespace and lifecycle) was planned for v2, and arrived early, in 0.2.4 (#1120). |
 | Inference engines and training frameworks | Reliaburger hosts vLLM, SGLang, llama.cpp, Ray and torchrun as ordinary workloads instead of reimplementing them. They move fast and have large communities; the platform's job is placement, devices, weights, routing and recovery. |
 | Workflow / DAG language | Job dependencies (§5.2) cover "this array after that one". Full workflows with data passing, lineage and backfills stay in Airflow, Nextflow and their peers, which drive Reliaburger through a provider and an executor. |

@@ -41,7 +41,6 @@ use super::website::read;
 /// markers naming it fail until their snippets are made real.
 const OPEN_ISSUES: &[(u32, &str)] = &[
     (362, "CA status and revocation"),
-    (656, "drain: cordon, drain and uncordon"),
     (711, "Franchise multi-cluster"),
     (1209, "GPU metrics and relish gpus"),
     (1210, "relish fault gpu"),
@@ -55,7 +54,6 @@ const OPEN_ISSUES: &[(u32, &str)] = &[
 const INLINE_PENDING: &[(&str, u32)] = &[
     ("relish ca status", 362),
     ("relish ca revoke", 362),
-    ("relish drain", 656),
     ("relish franchise", 711),
     ("relish franchise join", 711),
     ("relish franchise status", 711),
@@ -1514,7 +1512,7 @@ fn inline_spans_check_the_subcommand_and_its_flags_only() {
     assert!(check("relish help COMMAND").is_ok());
     assert!(check("relish events --severity warning").is_ok());
     assert!(check("relish -o json token list").is_ok());
-    assert!(check("relish drain").is_err());
+    assert!(check("relish gpus").is_err());
     assert!(check("relish exec --debug").is_err());
     assert!(
         check("relish exec -it web -- sh").is_ok(),

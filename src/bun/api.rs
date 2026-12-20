@@ -52,6 +52,7 @@ pub(crate) mod audit;
 mod ca;
 mod deploys;
 mod discovery;
+mod drain;
 mod env;
 mod exec_session;
 mod export;
@@ -103,6 +104,10 @@ use deploys::{
     deploys_operations_handler, rollback_handler,
 };
 use discovery::{resolve_all_handler, resolve_handler, routes_handler};
+pub use drain::DrainRequest;
+use drain::{
+    node_cordon_handler, node_drain_handler, node_drain_status_handler, node_uncordon_handler,
+};
 use env::env_handler;
 use exec_session::ws_exec_handler;
 use export::cluster_export_handler;
@@ -1031,6 +1036,12 @@ pub fn router_with_upgrade(
         .route("/v1/policies/{name}/delete", post(policy_delete_handler))
         .route("/v1/cluster/export", post(cluster_export_handler))
         .route("/v1/nodes/decommission", post(node_decommission_handler))
+        .route("/v1/nodes/{node}/cordon", post(node_cordon_handler))
+        .route("/v1/nodes/{node}/uncordon", post(node_uncordon_handler))
+        .route(
+            "/v1/nodes/{node}/drain",
+            get(node_drain_status_handler).post(node_drain_handler),
+        )
         .route("/v1/placements/{node_id}", get(placements_handler))
         .route("/v1/discovery/retire", post(producer_retirement_handler))
         .route(

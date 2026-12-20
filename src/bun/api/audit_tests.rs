@@ -305,6 +305,22 @@ async fn delete_exec_upgrade_and_decommission_are_audited() {
         records[0].details.get("reason").map(String::as_str),
         Some("powered off")
     );
+    // Cordon, drain and uncordon (#656), each naming the node.
+    for (path, action) in [
+        ("/v1/nodes/node-2/cordon", "node.cordoned"),
+        ("/v1/nodes/node-2/drain", "node.drain_started"),
+        ("/v1/nodes/node-2/uncordon", "node.uncordoned"),
+    ] {
+        let (status, reply) = call(&app, "POST", path, &admin_key, "").await;
+        assert_eq!(status, StatusCode::OK, "{path}: {reply}");
+        let records = audit.records(action).await;
+        assert_eq!(records.len(), 1, "{action}");
+        assert_eq!(
+            records[0].details.get("target_node").map(String::as_str),
+            Some("node-2"),
+            "{action}"
+        );
+    }
     shutdown.cancel();
     council.shutdown().await.unwrap();
 
