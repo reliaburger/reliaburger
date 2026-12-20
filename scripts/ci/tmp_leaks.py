@@ -1,6 +1,6 @@
 """Run a test suite under its own $TMPDIR and fail if the suite leaves anything there (#3039).
 
-Usage: tmp_leaks.py [--keep] [--parent DIR] [--root-file FILE] -- COMMAND [ARGS...]
+Usage: tmp_leaks.py [--keep] [--sticky] [--parent DIR] [--root-file FILE] -- COMMAND [ARGS...]
 
 The suite gets a fresh directory inside the caller's $TMPDIR as its TMPDIR
 (and TMP and TEMP). When the command exits, anything still in that directory
@@ -9,7 +9,9 @@ is a leak: a temporary directory a test kept, a data directory under
 cleanup. The guard lists the leftovers grouped by name, then removes the
 directory anyway, so a failed run doesn't leak either. `--keep` leaves it in
 place for a look. `--parent` makes the directory somewhere other than the
-caller's $TMPDIR, and `--root-file` writes its path to a file.
+caller's $TMPDIR, and `--root-file` writes its path to a file. `--sticky`
+makes the directory sticky and world-writable, as /tmp is, so a root-run
+suite's containers, running as other users, reach what it holds there.
 
 What a test must share with other runs, such as the test port leases, goes
 in `$RELIABURGER_SHARED_TMPDIR`, which the guard sets to the caller's own
@@ -70,18 +72,27 @@ def remove(root):
     os.chmod(root, stat.S_IRWXU)
     for directory, subdirectories, _ in os.walk(root, onerror=lambda _error: None):
         for name in subdirectories:
+            path = os.path.join(directory, name)
+            # os.walk lists a link to a directory among the subdirectories,
+            # and chmod follows it: a leaked rootfs's var/run -> /run once set
+            # the host's /run to 0700 under a root run (#3150). rmtree removes
+            # the link itself without following it.
+            if os.path.islink(path):
+                continue
             try:
-                os.chmod(os.path.join(directory, name), stat.S_IRWXU)
+                os.chmod(path, stat.S_IRWXU)
             except OSError:
                 pass
     shutil.rmtree(root, ignore_errors=True)
 
 
 def main(argv):
-    keep, parent, root_file = False, None, None
+    keep, sticky, parent, root_file = False, False, None, None
     while argv and argv[0] != "--":
         if argv[0] == "--keep":
             keep, argv = True, argv[1:]
+        elif argv[0] == "--sticky":
+            sticky, argv = True, argv[1:]
         elif argv[0] in ("--parent", "--root-file") and len(argv) > 1:
             if argv[0] == "--parent":
                 parent = argv[1]
@@ -99,6 +110,8 @@ def main(argv):
     # at 104 bytes, and absolute temporary paths in 100-byte tar headers.
     # `--parent /tmp` shortens it further.
     root = tempfile.mkdtemp(prefix="rb-", dir=parent)
+    if sticky:
+        os.chmod(root, stat.S_ISVTX | stat.S_IRWXU | stat.S_IRWXG | stat.S_IRWXO)
     if root_file is not None:
         # For leftover_processes.py, which names a process by the private
         # directory on its command line (#3017).

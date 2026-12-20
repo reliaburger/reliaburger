@@ -214,7 +214,7 @@ class WorkflowAssembly(unittest.TestCase):
         # for processes the run left behind, as `make test` does.
         self.root.joinpath('Makefile').write_text(
             'test-cluster:\n\t$(RUN_STARTED)\n'
-            "\t$(RUN_TMPDIR) RELIABURGER_CLUSTER_TESTS=1 $(NEXTEST) --run-ignored=only "
+            "\tRELIABURGER_CLUSTER_TESTS=1 $(TMP_GUARD_RUN) $(NEXTEST) --run-ignored=only "
             "-E 'binary(cluster_gossip)' || { $(LEFTOVER_CHECK); exit 1; }\n"
             '\t$(LEFTOVER_CHECK)\n')
         selectors, environment = self.w.make_selection(self.root, 'test-cluster')
@@ -223,8 +223,10 @@ class WorkflowAssembly(unittest.TestCase):
         self.assertEqual(environment, {'RELIABURGER_CLUSTER_TESTS': '1'})
 
     def test_half_a_leftover_process_check_refuses(self):
-        for line in ("$(RUN_TMPDIR) $(NEXTEST) -E 'binary(a)'",
-                     "$(NEXTEST) -E 'binary(a)' || { $(LEFTOVER_CHECK); exit 1; }"):
+        for line in ("$(TMP_GUARD_RUN) $(NEXTEST) -E 'binary(a)'",
+                     "$(NEXTEST) -E 'binary(a)' || { $(LEFTOVER_CHECK); exit 1; }",
+                     "$(TMP_GUARD_RUN) $(TMP_GUARD_RUN) $(NEXTEST) -E 'binary(a)' || { $(LEFTOVER_CHECK); exit 1; }",
+                     "$(TMP_GUARD_RUN) RELIABURGER_A=1 $(NEXTEST) -E 'binary(a)' || { $(LEFTOVER_CHECK); exit 1; }"):
             self.root.joinpath('Makefile').write_text(f'test:\n\t{line}\n')
             with self.assertRaises(c.Invalid):
                 self.w.make_selection(self.root, 'test')

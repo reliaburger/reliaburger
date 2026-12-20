@@ -451,6 +451,18 @@
   },
   {
     "source": "tests/cluster_failover.rs",
+    "function": "a_drain_and_a_rolling_deploy_spend_one_availability_budget",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_drain_and_a_rolling_deploy_spend_one_availability_budget"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "a_leader_killed_mid_drain_and_rollout_does_not_spend_the_budget_twice",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_leader_killed_mid_drain_and_rollout_does_not_spend_the_budget_twice"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
     "function": "a_leader_killed_during_an_apply_under_policy_leaves_the_policy_enforced",
     "binary": "reliaburger::cluster_failover",
     "test": "a_leader_killed_during_an_apply_under_policy_leaves_the_policy_enforced"
@@ -2544,6 +2556,12 @@
     "test": "killing_attempts_mid_array_still_completes_every_task"
   },
   {
+    "source": "tests/cluster_task_arrays.rs",
+    "function": "a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_back",
+    "binary": "reliaburger::cluster_task_arrays",
+    "test": "a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_back"
+  },
+  {
     "source": "tests/owned_task_arrays.rs",
     "function": "runc_array_attempt_can_be_paused_and_resumed",
     "binary": "reliaburger::owned_task_arrays",
@@ -2632,6 +2650,12 @@
     "function": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss",
     "binary": "reliaburger::cluster_failover",
     "test": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss"
+  },
+  {
+    "source": "tests/process_recovery.rs",
+    "function": "cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts",
+    "binary": "reliaburger::process_recovery",
+    "test": "cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts"
   },
   {
     "source": "tests/placement.rs",

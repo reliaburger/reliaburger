@@ -18,8 +18,10 @@ const BOUND: Duration = Duration::from_secs(60);
 
 /// A node running `shell`, a process app that sleeps, and its endpoint.
 struct Node {
-    root: tempfile::TempDir,
+    // Fields drop in declaration order: Bun must stop before its data
+    // directory goes, or the directory is removed under a running Bun (#3119).
     bun: BunProcess,
+    root: tempfile::TempDir,
     endpoint: String,
 }
 

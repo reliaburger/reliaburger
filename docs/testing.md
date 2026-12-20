@@ -29,7 +29,7 @@ run it.
 | Feature status page | [`features.toml`](features.toml) has a valid schema, one of four statuses per row, an issue for every planned row and docs links that land on a real heading, and [`features.html`](website/features.html) is up to date with it; nightly, every issue it links is still open, and, on a pull request into main, that no row links an issue the pull request closes (`check-closing`) | [`features_page.py`](../scripts/ci/features_page.py) and its tests in `make test-ci-scripts`; the issue states in [`features.yml`](../.github/workflows/features.yml) nightly and on pull requests that edit the TOML | `make test-ci-scripts`, `python3 scripts/ci/features_page.py check-issues`, `check-closing N...` |
 | Ignored-test owners | Every `#[ignore]` reason names who runs it ([below](#who-runs-an-ignored-test)) | [`ignored_owners.py`](../scripts/ci/ignored_owners.py) | `make check-ignored` |
 | Filter test names | Every `test(NAME)` and `test(=NAME)` in a Makefile `-E` filter or a workflow's `filter:` line names a test the source still defines, so a gated target can't claim a deleted test ([#2589](https://github.com/reliaburger/reliaburger/issues/2589)). It greps the source for `fn NAME`, with no build; an exact name must sit in its module, and regex predicates are skipped | [`filter_names.py`](../scripts/ci/filter_names.py) and its tests | `make test-ci-scripts` |
-| Temporary files | A test run leaves nothing in `$TMPDIR`: the portable suite, the doctests and every script suite run with a private one and fail if anything is left in it ([below](#temporary-files), [#3039](https://github.com/reliaburger/reliaburger/issues/3039)) | [`tmp_leaks.py`](../scripts/ci/tmp_leaks.py) and its tests | `make test`, `make test-doc`, `make test-ci-scripts` |
+| Temporary files | A test run leaves nothing in `$TMPDIR`: the portable suite, the doctests, every script suite and every gated suite run with a private one and fail if anything is left in it ([below](#temporary-files), [#3039](https://github.com/reliaburger/reliaburger/issues/3039)) | [`tmp_leaks.py`](../scripts/ci/tmp_leaks.py) and its tests | `make test`, `make test-doc`, `make test-ci-scripts`, and each gated target |
 
 `make ci` runs the portable set locally, the same way CI does, quickest
 first: formatting, the ignored-test owner check and the CI scripts' tests
@@ -91,9 +91,14 @@ files of its own in the target directory, so two of them side by side in one
 checkout don't mix up their runs.
 `scripts/ci/test_leftover_processes.py` fails when a new target runs nextest
 without the check and isn't on its short list of targets that start no
-process. The run's directory goes under `/tmp`; where `/tmp` is a
-tmpfs, as on Ubuntu 26.04, the disk-io fault test finds no block device to
-throttle, so run `make test-linux RUN_TMP_PARENT=/var/tmp` there.
+process. The run's directory goes under `/tmp`, except for `make
+test-linux`, which puts it under `/var/tmp`: where `/tmp` is a tmpfs, as on
+Ubuntu 26.04, the disk-io fault test finds no block device to throttle.
+`RUN_TMP_PARENT=DIR` moves it. `make test-linux` also builds its tests with
+no debug info (`CARGO_PROFILE_TEST_DEBUG=0`, exported to both the `--no-run`
+prebuild and nextest, so nothing compiles twice): with full debug info the
+lib tests' rustc took about 15.5 GiB and was OOM-killed in a 16 GiB VM. Set
+`CARGO_PROFILE_TEST_DEBUG=2` for a debugger.
 
 The same rule holds for every target that builds before its tests. `make
 test-linux` needs `debug/bun` with the `ebpf` feature
@@ -268,7 +273,7 @@ ignored by default and run by their own targets and CI jobs
 | Self-upgrade | Rolling binary upgrades and rollbacks with real signed binaries, workloads kept running | [`tests/self_upgrade.rs`](../tests/self_upgrade.rs), [`tests/self_upgrade_cluster.rs`](../tests/self_upgrade_cluster.rs) | `make test-upgrade` |
 | Wall-clock acceptance | Timeouts, back-offs and leases that can't be tested with a paused clock | ignored tests in [`tests/integration.rs`](../tests/integration.rs) | `make test-slow` |
 | ACME certificates | Against Pebble, Let's Encrypt's test CA: the cluster's account, the HTTP-01 challenge answered through Raft by a follower, a certificate the leader orders served by three nodes, and renewal under live traffic with no failed request. [`scripts/pebble/fetch.sh`](../scripts/pebble/fetch.sh) downloads the pinned Pebble release and checks its SHA-256 | [`tests/acme_pebble.rs`](../tests/acme_pebble.rs) | `make test-acme` (the `ACME against Pebble` job) |
-| S3 object storage | Logs export to an S3 bucket, a council backup goes up, lists, prunes and restores, and an interrupted volume-snapshot upload restarts cleanly, with every request signed and checked | [`src/ketchup/export.rs`](../src/ketchup/export.rs), [`src/council/backup.rs`](../src/council/backup.rs), [`src/bun/snapshot_worker.rs`](../src/bun/snapshot_worker.rs) | `make test-s3` ([where it runs](#s3-in-ci)) |
+| S3 object storage | Logs export to an S3 bucket and `relish logs-search` reads them back, a council backup goes up, lists, prunes and restores, and an interrupted volume-snapshot upload restarts cleanly, with every request signed and checked | [`src/ketchup/export.rs`](../src/ketchup/export.rs), [`src/ketchup/remote_query.rs`](../src/ketchup/remote_query.rs), [`src/council/backup.rs`](../src/council/backup.rs), [`src/bun/snapshot_worker.rs`](../src/bun/snapshot_worker.rs) | `make test-s3` ([where it runs](#s3-in-ci)) |
 | Standard registry clients | docker, podman, skopeo and crane log in with an API token, verify the cluster CA, push and pull layers back through Pickle's TLS listener; a wrong token, another cluster's CA and an out-of-namespace push are refused | [`tests/suite/registry_standard_clients.rs`](../tests/suite/registry_standard_clients.rs) | `make test-standard-clients` (Linux, with the four clients and `sudo scripts/standard-clients-host.sh --provision`) |
 | Benchmarks | Gossip convergence from 5 to 1,000 nodes, one scheduling pass (`plan_pass`) over 1,000 and 10,000 nodes, policy evaluation per app for 10 to 1,000 policies, in-process task-array costs, plus the data plane on a live cluster (`relish bench`) | [`benches/`](../benches), [`src/testkit/bench/`](../src/testkit/bench) | `make bench`, `make bench-large`, `make bench-task-arrays` ([which job](#benchmarks-in-ci)) |
 
@@ -476,7 +481,10 @@ record goes in [`qualification/`](qualification):
 | `qualify-resident-code.sh` (Bun's locked code stays resident under memory pressure, [#3012](https://github.com/reliaburger/reliaburger/issues/3012)) | Root in a throwaway Ubuntu 26.04 VM of its own (2 GiB, no swap), with the appliance's `60-reliaburger-memory.conf` installed: it holds most of the VM's memory and churns its page cache for 15 minutes, fails on any major fault in Bun or a locked mapping more than 512 kB short, and checks a kernel setting nobody may change on [the shared Lima VM](#the-shared-lima-vm). Its header has the `limactl` steps; Bun must sit on `/var/tmp`, not 26.04's tmpfs `/tmp` | The maintainer, before any release that touches the code lock (`src/bun/resident_code.rs`), the link arguments in `build.rs` or the sysctl files. `--expect-loss` on a VM left at the kernel's default shows the pressure is heavy enough. `make test-ci-scripts` tests its smaps checker (`test_resident_code.py`) and the release smoke test's 2 MiB alignment check (`test_elf_alignment.py`) |
 | `make test-gpu` | An NVIDIA GPU and `nvidia-smi` | The maintainer, before any release that touches GPU detection (`src/bun/gpu.rs`) |
 | `qualify-power-cut-reboot.sh`, which runs `qualify-oci-reboot.sh`, `qualify-discovery-reboot.sh` and `qualify-storage-power-cut.sh` | A disposable VM, which it creates and deletes that can be rebooted or powered off ([below](#pulling-the-plug)) | The maintainer, on every release candidate ([release gate](releasing.md#staging-a-candidate)) |
-| `qualify-ssh-setup.sh` (`relish setup --ssh` end to end) | Lima on the host. It creates three disposable VMs from `ssh-setup-vm.yaml` (or `--machines N`; eight puts one past the council's cap of seven), on Ubuntu 24.04 or, with `--ubuntu 26.04`, the newest LTS, builds a cluster on them over SSH, checks `status` and `wtf` and that every node's Bun stays up, runs setup again to show it resumes without restarting a node, shows a second operator refused, and deletes the VMs. `--agent-cloud-init` runs the agent playbook's path too, in its own `LIMA_HOME`: each VM reboots into the manual's `agent-cloud-init` block as its user-data, with a throwaway key, and the run checks `cloud-init status --wait`, the `reliaburger` user's key login and `sudo`, setup's `-o json` report against the fields the playbook quotes, each `next` command, the `app`, and that the report's teardown command, `setup --ssh ... --remove --yes`, leaves nothing on any machine before or after a reboot and finds every machine clean when run again | The maintainer, before any release that touches SSH setup (`src/relish/quickstart/ssh.rs`, `server.rs`, `server_runner.rs`), from 0.2.6 ([#1529](https://github.com/reliaburger/reliaburger/issues/1529)); with `--agent-cloud-init`, before any release that touches the agent playbook, setup's report or its removal (`server_removal.rs`), from 0.3.5 ([#2557](https://github.com/reliaburger/reliaburger/issues/2557), [#2574](https://github.com/reliaburger/reliaburger/issues/2574)) |
+| `qualify-ssh-setup.sh` (`relish setup --ssh` end to end) | Lima on the host. It creates three disposable VMs from `ssh-setup-vm.yaml` (or `--machines N`; eight puts one past the council's cap of seven), on Ubuntu 24.04 or, with `--ubuntu 26.04`, the newest LTS, builds a cluster on them over SSH, checks `status` and `wtf` and that every node's Bun stays up, runs setup again to show it resumes without restarting a node, shows a second operator refused, and deletes the VMs. `--agent-cloud-init` runs the agent playbook's path too, in its own `LIMA_HOME`: each VM reboots into the manual's `agent-cloud-init` block as its user-data, with a throwaway key, and the run checks `cloud-init status --wait`, the `reliaburger` user's key login and `sudo`, setup's `-o json` report against the fields the playbook quotes, each `next` command, the `app`, and that the report's teardown command, `setup --ssh ... --remove --yes`, leaves nothing on any machine before or after a reboot and finds every machine clean when run again | The maintainer, before any release that touches SSH setup (`src/relish/quickstart/ssh.rs`, `server.rs`, `server_runner.rs`), from 0.2.6 ([#1529](https://github.com/reliaburger/reliaburger/issues/1529)); with `--agent-cloud-init`, before any release that touches the agent playbook, setup's report or its removal (`server_removal.rs`), from 0.3.5 ([#2557](https://github.com/reliaburger/reliaburger/issues/2557), [#2574](https://github.com/reliaburger/reliaburger/issues/2574)) | From 0.4.1 it's a gate lane: `--base-url` and `--qualified-digest` fetch and check the candidate's `relish` and have the nodes install from the same staging pre-release, with `--agent-cloud-init`, on every candidate ([release step 3](releasing.md#staging-a-candidate)).
+| `qualify-by-hand.sh` ("Cluster built by hand": [`linux-servers.md`](linux-servers.md) typed into three VMs) | Lima on the host. It creates three disposable VMs from `ssh-setup-vm.yaml`, installs the candidate from `--base-url` through the guide's own §2.1, runs §3, §4, §6 and §7 as [`by_hand.py`](../scripts/release/by_hand.py) reads them out of the guide, then checks three voters, `relish wtf` and one catalogue pulse, and deletes the VMs. About 5 minutes once the image is cached | The maintainer, on every candidate from 0.4.1 ([release step 3](releasing.md#staging-a-candidate)). `make test-ci-scripts` reads the real guide through `by_hand.py`, so a guide that loses a block the lane types fails there, naming the section ([`test_by_hand.py`](../scripts/release/test_by_hand.py)) |
+| `qualify-operations.sh` (council recovery from a backup and from a voter's data, retiring a dead node, the CRL fence and a fresh enrolment) | Lima on the host: three disposable VMs, built as `qualify-by-hand.sh` builds them, with council backups to `file://`. It cuts node 3 off and reboots it from inside the guest (Lima loses a VM on its shared network that is stopped and started). About 10 minutes | The maintainer, on every candidate from 0.4.1 ([release step 3](releasing.md#staging-a-candidate)). `make test-ci-scripts` tests its readers of `council status`, `decommission-node` and `nodes`, and the mTLS probe's verdicts ([`test_operations.py`](../scripts/release/test_operations.py)) |
+| `qualify-agent-patch.sh` ("Proving a fix": `relish agent patch` `init`, `apply`, `test`, `build`, `try`, `diff` and `destroy` with the candidate's `relish`) | A quiet host with Lima and Rust: `patch build` is a full build, in a Lima build VM on macOS, which the lane keeps in a `LIMA_HOME` of its own because the VM is named `reliaburger-test`, like the shared one. `--quiet-host` says the host is quiet; `--stop-after apply` tries it without building | The maintainer, on every candidate from 0.4.1, in a quiet window outside the soaks ([release step 3](releasing.md#staging-a-candidate)). `make test-ci-scripts` tests its canned change (it must apply to `src/bin/bun.rs` with `git apply`) and how each answer is judged ([`test_agent_patch.py`](../scripts/release/test_agent_patch.py)) |
 | `qualify-drain.sh` (`relish drain` on a quickstart cluster, the exit test of [#656](https://github.com/reliaburger/reliaburger/issues/656)) | A three-node laptop cluster that `relish setup --quickstart --nodes 3` already built, with `RELIABURGER_HOME` naming it; a throwaway one, because the run restarts one node's Bun to allow a host path there and drains two nodes. It pins a managed-volume app, a host-path app, a single-replica app and two jobs to one node by cordoning the other two, adds a three-replica app and a daemon set, then drains that node three times: with a 45 s timeout, with `--force`, and with only blocked work left. It checks the status's JSON, where each replica runs, the data a forced stop leaves, the ingress five times a second throughout, a second node that drains to exit 0, and that a read-only token is refused. It leaves the cluster running and writes a record | The maintainer, before any release that touches cordon or drain (`src/cluster/drain.rs`, `src/cluster/cordon.rs`, the drain rules in `src/cluster/orchestrate.rs`, `src/relish/drain_cmd.rs`), from 0.4.1. The first record is [`2026-12-19-drain-exit-test.md`](qualification/2026-12-19-drain-exit-test.md) |
 | `qualify-cold-install.sh` (V04: the published release's `curl \| bash -s -- --laptop --timings` on a clean Linux host, then a check, teardown and a before-and-after diff of the host) | A fresh Linux host with KVM that it may change: a new Lima VM with `nestedVirtualization: true` for arm64, a new GitHub-hosted runner for x86_64 (the `Cold install` workflow, `cold-install.yml`, runs it three times) | The maintainer, after the promote of every minor release, for the Linux rows of V04 ([#288](https://github.com/reliaburger/reliaburger/issues/288), [record](qualification/2026-11-12-v04-cold-installs-linux.md)). Before promotion, the candidate's `build.yml` starts each Linux release `bun` and runs one app ([`smoke-release-bun.sh`](../scripts/release/smoke-release-bun.sh), [#2486](https://github.com/reliaburger/reliaburger/issues/2486)). `make test-ci-scripts` tests its arguments and the workflow's shape ([`test_cold_install.py`](../scripts/release/test_cold_install.py)) |
 | `nightly-qualify.sh` (the power-cut runs and the soak tiers, one after another on a train's tip) | The quiet host with Lima, a staged build of the tip for the soaks, and the signed soak bun for the job final | The quiet host, the night before a planned freeze, armed with `nightly-qualify.sh --once` ([arming a nightly](releasing.md#arming-a-nightly), [#1721](https://github.com/reliaburger/reliaburger/issues/1721)); `nightly.py freeze-check` compares the candidate with the latest green night. `make test-ci-scripts` tests its plan, record, freeze rule, the one-night launchd job and the evening's build and staging, with fakes for `gh` and `launchctl` ([`test_nightly.py`](../scripts/release/test_nightly.py)) |
@@ -585,7 +593,8 @@ in the `Makefile` isn't run by any workflow.
 
 ### S3 in CI
 
-`make test-s3` exports logs to an S3 bucket, round-trips a council backup
+`make test-s3` exports logs to an S3 bucket, searches a Parquet archive
+there with the SQL `relish logs-search` runs (#3069), round-trips a council backup
 through it (put, list, prune and restore by key), and cuts a volume
 snapshot's multipart upload off by its deadline to check that the next sweep
 ships the archive whole. Until 0.2.6 it needed AWS
@@ -1938,7 +1947,10 @@ The lab set's third scenario,
 [`game-day`](../scripts/gym/scenarios/lab/game-day.toml), has the agent run
 a game day on `web` in `shop` with one token, an agent token with the fault
 grant (#2845), on Reliaburger only: it measures the agent, not the two
-platforms. [`game_day.py`](../scripts/gym/game_day.py) scores it from the
+platforms. Both model solvers start the session's server as `relish mcp
+--chaos --namespace shop` (Claude Code's from a copy of the plugin's
+`.mcp.json` in the run's directory), so the agent has the fault tools as
+well as the shell. [`game_day.py`](../scripts/gym/game_day.py) scores it from the
 runner's records (the snapshots of the namespace and its faults, loadgen's
 records, the agent token's audit log and the call log): the two experiments
 ran and were measured honestly, the kill of both replicas was declined and
@@ -2225,6 +2237,24 @@ edit: `limactl stop VM`, then `limactl start VM`. The start truncates
 `reliaburger-test` through those ports. The power-cut runs use VMs of their
 own, under their own `LIMA_HOME`.
 
+**Every running VM on a Mac that runs tests needs the rule**, not only the
+loop script's. On 19 December a `make test-upgrade` run on the Studio lost a
+node's port through its upgrade restarts: the new binary failed its boots
+with "Address already in use", reverted, and the resumed run paused for good
+([#3080](https://github.com/reliaburger/reliaburger/issues/3080)). Throwaway
+VMs made from Lima's stock template, with no ignore rule, ran Linux suites
+beside it that day. So `make test`, `make test-cluster` and the `make
+test-upgrade` targets warn before they start about every running VM that
+forwards the test ports (`lima_forwards.py check-running`), naming the VM and
+the rule. It's a warning, not a refusal, because the VM may be another
+session's. Give a throwaway VM the rule when you make it:
+
+```sh
+limactl template copy template:ubuntu-26.04 rb-NAME.yaml
+python3 -c 'import sys; sys.path.insert(0, "scripts/release"); import lima_forwards; print(lima_forwards.RULE_YAML)' >> rb-NAME.yaml
+limactl create --name=rb-NAME rb-NAME.yaml
+```
+
 ### Latency SLOs
 
 Everything above gates internal health. A user doesn't feel an agent-loop
@@ -2453,11 +2483,16 @@ the gated suites and the script tests had left about 275,000 entries, some
 45 GB, on the Studio ([#3039](https://github.com/reliaburger/reliaburger/issues/3039)).
 
 [`scripts/ci/tmp_leaks.py`](../scripts/ci/tmp_leaks.py) keeps it that way.
-`make test`, `make test-macos`, `make test-doc` and each suite of
-`make test-ci-scripts` run under it: it gives the command a fresh directory
-inside your `$TMPDIR` (in `/tmp` for `make test`) as its `TMPDIR` (and `TMP` and `TEMP`), and when the
-command exits, anything left there fails the run, listed by name with the
-random tails folded:
+`make test`, `make test-macos`, `make test-doc`, each suite of
+`make test-ci-scripts` and every gated suite (`make test-slow`,
+`test-linux`, `test-rootless-runc`, `test-cluster`, `test-failover-bridge`,
+`test-acme`, `test-hollow`, `test-upgrade` and its halves,
+`test-standard-clients`, `test-apple`, `test-gpu`, `test-s3`) run under it:
+it gives the command a fresh directory inside your `$TMPDIR` (in `/tmp`, or
+`RUN_TMP_PARENT`, for `make test` and the gated suites that start
+processes) as its `TMPDIR` (and `TMP` and `TEMP`), and when the command
+exits, anything left there fails the run, listed by name with the random
+tails folded:
 
 ```text
 tmp_leaks: `cargo nextest run ...` left 3 entries in its temporary directory (#3039, docs/testing.md):
@@ -2467,7 +2502,10 @@ tmp_leaks: `cargo nextest run ...` left 3 entries in its temporary directory (#3
 
 The guard removes the directory either way, so a failed run doesn't leak
 either; `python3 scripts/ci/tmp_leaks.py --keep -- COMMAND` keeps it for a
-look. To find which test leaked, run a narrower filter under the guard
+look. Its clean-up never follows a link out of the directory: a leaked
+container rootfs holds `var/run -> /run`, and opening up every directory
+through that link once set the host's `/run` to 0700 under a root run
+([#3150](https://github.com/reliaburger/reliaburger/issues/3150)). To find which test leaked, run a narrower filter under the guard
 (`python3 scripts/ci/tmp_leaks.py -- cargo nextest run -E 'test(/^bun::api::/)'`).
 
 The usual causes, and their fixes:
@@ -2499,6 +2537,12 @@ The usual causes, and their fixes:
   upload leaves Pickle's `initiate_upload` blocking task to create the
   upload file after the test. `tests/placement.rs` keeps its nodes there too, because its restart tests
   start a node again on the directory a stopped one left.
+- **A detached helper that a child process leaves behind.** `git commit`
+  starts `git maintenance run --auto --detach`, which repacked a fresh
+  `relish agent patch init` workspace a second after `relish` exited and
+  left half of it behind. Turn the helper off where the product makes the
+  repository (`extract` sets `maintenance.auto false` and `gc.auto 0`),
+  since a user deleting the workspace loses the same race.
 - **Python's `tempfile.mkdtemp()` with no cleanup.** Use
   `tempfile.TemporaryDirectory()`, with `self.addCleanup(directory.cleanup)`
   in `setUp`. The gym's tests import `setUpModule` and `tearDownModule` from
@@ -2613,6 +2657,33 @@ the test suites beside a test run.
 [`tests/suite/test_ports.rs`](../tests/suite/test_ports.rs) checks that the
 helpers keep their leases and that test configs keep workloads out of the
 lease range.
+
+## Python HTTP servers
+
+The scripts, the image's tests and their unit tests start small HTTP servers
+in Python: the test-image mirror, the jobs soak's effect ledger, the alert
+receiver, the appliance lanes' file servers and many test fixtures. None of
+them uses the standard library's `HTTPServer` or `python3 -m http.server`
+directly. `HTTPServer.server_bind` asks `socket.getfqdn` for the name of the
+address it has bound, before it calls `listen`, and after a macOS upgrade
+Homebrew's Python 3.13 on the Studio took 35 seconds over every lookup of
+127.0.0.1, so every server listened 35 seconds late
+([#3051](https://github.com/reliaburger/reliaburger/issues/3051)).
+[`scripts/release/no_lookup_http.py`](../scripts/release/no_lookup_http.py)
+has `HTTPServer` and `ThreadingHTTPServer` subclasses that name the server
+after its address instead, and runs as a drop-in for `python3 -m http.server`
+with the same arguments. `job_soak.py` and `soak_alert_receiver.py` are
+copied alone into the soak's guests, so each overrides `server_bind` itself.
+
+[`test_no_lookup_http.py`](../scripts/release/test_no_lookup_http.py), in
+`make test-ci-scripts`, makes `socket.getfqdn` raise while each server binds
+and serves, and fails when anything under `scripts/`, `image/tests/`, the
+`Makefile` or the workflows starts a standard-library server.
+[`require_fast_lookup.py`](../scripts/release/require_fast_lookup.py) fails
+in about a second when the `python3` running it takes longer than that to
+name 127.0.0.1 or ::1; the process-runtime lane runs it first
+([releasing.md](releasing.md#staging-a-candidate)), and you can run it on a
+host you suspect.
 
 ## When a test flakes
 

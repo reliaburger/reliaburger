@@ -525,9 +525,27 @@ pub struct Compatibility {
 /// and `Uncordon`, and `UnplacedReason::EveryNodeCordoned`. An older node
 /// can't read the entry or the snapshot; this bump already keeps it out.
 /// Drains (#656): `DesiredState::drains` (no serde default), the `drain`
-/// cordon reason, and `RaftRequest::DrainStart` and `DrainEnd`; and
+/// cordon reason, and `RaftRequest::DrainStart`; and
 /// `DrainStatus::stopping` and `awaiting_report`, which a follower relays
 /// from the leader's answer to `GET /v1/nodes/{node}/drain`.
+/// One budget for drains and rollouts (#3098): `AppRollouts::relocating`,
+/// the replica steps a drain (and later a move) holds, and
+/// `RolloutAdvance::relocate` and `relocated`, which grant and release them
+/// inside the `RolloutsAdvanced` entry. An older node would drop the steps
+/// from the entry and stop a drain's replicas with no leave; this bump
+/// already keeps it out of the cluster.
+/// Uncordon in one entry (#3098): `RaftRequest::Uncordon` of the operator's
+/// reason also ends the node's drain, and `RaftRequest::DrainEnd`, which
+/// earlier 0.4.1 train builds wrote, is gone. A council log holding one
+/// doesn't load; before 1.0 that cluster starts fresh.
+/// A drain's job work (#3098): `NodeSyncResponse::live_chunks`, a map
+/// from batch id to the chunks the node still runs, required in every
+/// node's answer to the leader's task sync, so a leader can't take an
+/// answer without it for "runs nothing"; and
+/// `DrainStatus::job_chunks_running`, one entry per run, relayed like the
+/// two above. Both were single numbers in the train's builds between
+/// #3125 and this change; a node from one of those can't sync with a
+/// leader from after it, or the other way round.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

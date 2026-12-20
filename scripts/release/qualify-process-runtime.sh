@@ -9,7 +9,7 @@
 # (mTLS, as every cluster has) and starts Bun on the process runtime with an
 # `allowed_binaries` list. Then, on that node:
 #
-#   - an `exec` app (python3's HTTP server) comes up ready;
+#   - an `exec` app (python3's HTTP server, by no_lookup_http.py) comes up ready;
 #   - killed, it's restarted;
 #   - applied with a new command, it rolls to it;
 #   - an app with an image is refused (#914);
@@ -78,6 +78,7 @@ esac
 python=/usr/bin/python3
 [ -x "$python" ] || fail "the exec app runs $python, and there's none"
 "$python" "$here/require_python.py"
+"$python" "$here/require_fast_lookup.py"
 for tool in curl sudo; do command -v "$tool" >/dev/null || fail "$tool is required"; done
 if [ "$nodes" = 3 ]; then
     for tool in ip setpriv openssl; do command -v "$tool" >/dev/null || fail "$tool is required for --nodes 3"; done
@@ -225,7 +226,7 @@ web_app() { # web_app <directory>
     cat > "$work/web.toml" <<EOF
 [app.web]
 exec = "$python"
-command = ["-m", "http.server", "18080", "--bind", "127.0.0.1", "--directory", "$work/site/$1"]
+command = ["$here/no_lookup_http.py", "18080", "--bind", "127.0.0.1", "--directory", "$work/site/$1"]
 port = 18080
 
 [app.web.health]

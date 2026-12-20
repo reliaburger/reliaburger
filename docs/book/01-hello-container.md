@@ -3845,6 +3845,8 @@ A `Drop` doesn't run when the process is killed, though. The first version put t
 
 On the same twelve-job measurement, the owner execs per job went from 22 to 7, flushes from 277 to 112, and bytes written from 29.9 MB to 11.1 MB. This time the bytes moved with the flushes, as the last measurement said they would.
 
+And the time? That's what first made us look: a first deploy on a saturated host once took 41 to 58 seconds, against 9 on a quiet one, and its forty-odd network setup steps cost half a second to a second each ([#925](https://github.com/reliaburger/reliaburger/issues/925)). So we timed setup and one port publication through a real owner, before the batching and after it, in a Linux VM pinned to one or two CPUs with `taskset`, with and without six busy loops beside it. On two quiet CPUs it went from 633 ms to 187 ms. With the busy loops it went from 1.5 s to 0.5 s, and squeezed onto one CPU from 3.75 s to 1.5 s. Each owned command costs about what it did before; there are just a third as many of them. The seven that remain run different programs, so `ip -batch` can't swallow them, and making each one cheaper is the fresh-exec problem again, not a batching one.
+
 For a while this owned path was opt-in, and rootful Runc without eBPF quietly took the old spawn-and-record path with all of the crash windows above still open. Nothing had been released, so nobody depended on it, and we deleted it (about 1,900 lines). `RuncGrill::new` now takes the owner executable as a plain argument:
 
 ```rust
