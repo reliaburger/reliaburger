@@ -517,6 +517,12 @@ pub struct DesiredAppEvidence {
     /// spec is applied. `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_failed: Option<crate::meat::deploy_types::RolloutFailure>,
+    /// Steps of the app's rollout held by nodes that are out of the
+    /// cluster (#3082). Each holds part of the rollout's budget until the
+    /// node comes back or leaves the placement, so the rest of the
+    /// rollout waits. Empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rollout_waiting_on: Vec<crate::cluster::rollout::RolloutWait>,
     /// The token that manages the app, when a controller owns it (#1125).
     /// A controller reads this to find the apps it claimed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
