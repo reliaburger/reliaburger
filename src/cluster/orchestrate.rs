@@ -184,6 +184,16 @@ pub(crate) fn withdrawal_backlog_warning(
     ))
 }
 
+/// The leader's clock in milliseconds since the Unix epoch, for the times
+/// its rollout advances record. A clock before 1970 reads as 0.
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
 /// One app assigned to a node, as served by `/v1/placements/{node}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeAssignment {
@@ -482,6 +492,45 @@ pub fn spawn_leader_scheduler(
                 reconstruction.check_timeout(&desired, &alive, &reports);
                 if reconstruction.phase() != ReconstructionPhase::Active {
                     continue; // still learning — hold off on scheduling
+                }
+            }
+
+            // Advance every rolling app's cluster-wide rollout (#1776): start
+            // a superseding one, finish the steps whose nodes are done, and
+            // grant new steps within the app's budget. They're committed
+            // before any node is handed the spec, so a new leader finds the
+            // same steps and doesn't spend the budget twice. After the
+            // learning period: a fresh leader grants nothing until it has
+            // heard what the nodes run.
+            let advances = super::rollout::rollout_advances(
+                &desired,
+                &reports,
+                tokio::time::Instant::now(),
+                unix_now_ms(),
+            );
+            if !advances.is_empty() {
+                wrote = true;
+                for advance in &advances {
+                    crate::diag!("scheduler: {}", super::rollout::describe_advance(advance));
+                }
+                let request = RaftRequest::RolloutsAdvanced {
+                    advances: advances.clone(),
+                };
+                let committed = match council.write_within(SCHEDULER_WRITE_TIMEOUT, request).await {
+                    // Some apps' advances may still have applied.
+                    Ok(CouncilResponse::Refused { reason }) => {
+                        crate::diag!("scheduler: {reason}");
+                        true
+                    }
+                    Ok(_) => true,
+                    Err(e) => {
+                        crate::diag!("scheduler: failed to advance rollouts: {e}");
+                        false
+                    }
+                };
+                if committed {
+                    let after = council.desired_state().await;
+                    record_rollout_events(&advances, &desired, &after, events.as_ref()).await;
                 }
             }
 
@@ -1151,6 +1200,48 @@ fn provenance_events(
         .collect()
 }
 
+/// Record, on this node, the events of every advance in `advances` the
+/// council applied (#1776): those whose app's rollout record moved from
+/// the generation the advance was planned from (in `before`) to the next
+/// (in `after`).
+async fn record_rollout_events(
+    advances: &[crate::meat::deploy_types::RolloutAdvance],
+    before: &crate::council::types::DesiredState,
+    after: &crate::council::types::DesiredState,
+    events: Option<&Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
+) {
+    let Some(events) = events else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    let mut store = events.write().await;
+    for advance in advances {
+        let applied = after
+            .rollouts
+            .get(&advance.app_id)
+            .is_some_and(|rollouts| rollouts.generation == advance.generation + 1);
+        if !applied {
+            continue;
+        }
+        let planned_from = before.rollouts.get(&advance.app_id);
+        for event in super::rollout::rollout_events(advance, planned_from) {
+            store.record_with_details(
+                now,
+                crate::bun::events::EventKind::Deploy,
+                crate::bun::events::EventSeverity::Info,
+                Some(advance.app_id.name.clone()),
+                Some(advance.app_id.namespace.clone()),
+                event.node,
+                event.message,
+                event.details,
+            );
+        }
+    }
+}
+
 /// Record `placement` events on this node.
 async fn record_placement_events(
     placement: Vec<PlacementEvent>,
@@ -1355,6 +1446,13 @@ pub fn plan_pass(
         .holding(crate::cluster::cordon::CordonReason::OsRollout)
         .map(NodeId::new)
         .collect();
+    let drained: HashSet<NodeId> = desired.drains.keys().map(NodeId::new).collect();
+    let forced: HashSet<(crate::meat::types::AppId, u32)> = desired
+        .drains
+        .values()
+        .flat_map(|record| &record.forced_stops)
+        .map(|stop| (stop.app.clone(), stop.ordinal))
+        .collect();
     let liveness = Liveness {
         alive,
         suspect,
@@ -1362,6 +1460,8 @@ pub fn plan_pass(
         lapsed,
         retired: &retired,
         os_rollout_cordoned: &os_rollout_cordoned,
+        drained: &drained,
+        forced: &forced,
         dns_required,
     };
     let mut decisions = Vec::new();
@@ -1421,7 +1521,10 @@ pub fn plan_pass(
                 .collect();
             eligible.len() + held_daemons.len()
         } else {
+            // A replica a forced drain stopped isn't started again
+            // anywhere until the drain ends (#656).
             effective_replicas(spec, override_replicas, alive.len())
+                .saturating_sub(crate::cluster::drain::forced_stop_count(desired, app_id))
         };
         let requested = scheduler_resources(spec);
         let converged = desired
@@ -1540,16 +1643,42 @@ pub fn plan_pass(
         // data behind: a host app can't have a managed volume, since
         // validation refuses volumes on `exec` and `script` apps (#701).
         let collided = host_port_collisions(app_id, spec, previous, &port_sharers, cache);
+        // A drain surges a moving app's replicas off the node (#656): each
+        // keeps running while its replacement starts elsewhere.
+        let leaving: Vec<crate::meat::types::Placement> = match effective_spec.replicas {
+            Replicas::Fixed(_)
+                if crate::cluster::drain::classify(spec)
+                    == crate::cluster::drain::AppDrain::Moves =>
+            {
+                // A drained node that has died or lapsed loses its replicas
+                // the way any such node does: they're replaced, not waited for.
+                previous
+                    .iter()
+                    .filter(|p| drained.contains(&p.node_id) && !collided.contains(&p.ordinal))
+                    .filter(|p| !liveness.lost(&p.node_id))
+                    .cloned()
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
         let mut kept: Vec<crate::meat::types::Placement> = match effective_spec.replicas {
             Replicas::Fixed(_) => {
                 let mut holding: Vec<_> = previous
                     .iter()
                     .filter(|p| !collided.contains(&p.ordinal))
+                    .filter(|p| !leaving.iter().any(|l| l.ordinal == p.ordinal))
                     .filter(|p| liveness.keeps(app_id, p, spec, cache))
                     .cloned()
                     .collect();
-                holding.sort_by_key(|p| p.ordinal);
+                // With more than it wants (a scale-down, or an uncordon
+                // part-way through a drain's surge), it keeps the serving
+                // replicas first, then the lowest ordinals: a surge's
+                // replacement may hold a lower ordinal than the old
+                // replica it hasn't yet taken over from (the review of #3090).
+                holding
+                    .sort_by_key(|p| (!cache.is_serving(&p.node_id, app_id, p.ordinal), p.ordinal));
                 holding.truncate(want);
+                holding.sort_by_key(|p| p.ordinal);
                 holding
             }
             Replicas::DaemonSet => held_daemons,
@@ -1634,6 +1763,15 @@ pub fn plan_pass(
             scheduler.cluster.restore_job_reservations(credited);
         }
         *cache = scheduler.cluster;
+        let retained = retained_leaving(
+            app_id,
+            spec,
+            want,
+            &leaving,
+            &kept,
+            decision.placements.len(),
+            cache,
+        );
         if let Some(unplaced) = unplaced {
             unschedulable.insert(
                 app_id.clone(),
@@ -1652,12 +1790,15 @@ pub fn plan_pass(
                 .iter()
                 .filter(|p| !kept.iter().any(|k| k.ordinal == p.ordinal))
                 .filter(|p| !collided.contains(&p.ordinal))
+                .filter(|p| !leaving.iter().any(|l| l.ordinal == p.ordinal))
+                .filter(|p| !liveness.forced.contains(&(app_id.clone(), p.ordinal)))
                 .cloned()
                 .collect();
             stranded.sort_by_key(|p| p.ordinal);
             stranded.truncate(unplaced.missing as usize);
             kept.extend(stranded);
         }
+        kept.extend(retained);
         let kept_count = kept.len() - from_home.len().min(kept.len());
         let added_nodes: Vec<NodeId> = decision
             .placements
@@ -1696,6 +1837,63 @@ pub fn plan_pass(
         provenance,
         deferred,
     }
+}
+
+/// The replicas a drain is moving off their node that keep running this
+/// pass (#656): those with no replacement placed, and those the app's
+/// availability budget still needs. The budget is the app's replica count
+/// less its deploy's `max_unavailable`; [`crate::cluster::drain::releasable`]
+/// holds the rule and its property test.
+fn retained_leaving(
+    app_id: &crate::meat::types::AppId,
+    spec: &AppSpec,
+    want: usize,
+    leaving: &[crate::meat::types::Placement],
+    kept: &[crate::meat::types::Placement],
+    added: usize,
+    cache: &ClusterStateCache,
+) -> Vec<crate::meat::types::Placement> {
+    if leaving.is_empty() {
+        return Vec::new();
+    }
+    let serving_staying = kept
+        .iter()
+        .filter(|p| cache.is_serving(&p.node_id, app_id, p.ordinal))
+        .count();
+    // The app's own `[deploy]` budget, not the one its node rolls it out
+    // with: `for_app` lets a host app with a port go one below its count,
+    // since its replacement can't start beside it on the same node, but a
+    // drain's replacement starts on another node (the review of #3090).
+    // TODO(#1776): the drain spends the leader-held per-app budget once it
+    // lands, so a drain and a rolling deploy can't each take their share.
+    let budget = spec
+        .deploy
+        .as_ref()
+        .map(crate::meat::deploy_types::DeployConfig::from_spec)
+        .unwrap_or_default()
+        .max_unavailable;
+    let floor = want.saturating_sub(usize::try_from(budget).unwrap_or(usize::MAX));
+    let must_keep = want.saturating_sub(kept.len().saturating_add(added));
+    // A leaving replica serves unless its node's fresh report says it
+    // doesn't. The cache holds only nodes with a fresh report, so a leader
+    // that has just taken over, or whose report from the node is stale
+    // within the grace, keeps the replica rather than stop one that may be
+    // the app's only server (the review of #3090).
+    let candidates: Vec<crate::cluster::drain::Leaving> = leaving
+        .iter()
+        .map(|p| crate::cluster::drain::Leaving {
+            ordinal: p.ordinal,
+            serving: cache.get_node(&p.node_id).is_none()
+                || cache.is_serving(&p.node_id, app_id, p.ordinal),
+        })
+        .collect();
+    let released =
+        crate::cluster::drain::releasable(&candidates, serving_staying, floor, must_keep);
+    leaving
+        .iter()
+        .filter(|p| !released.contains(&p.ordinal))
+        .cloned()
+        .collect()
 }
 
 /// Admit to `quotas` what an app adds to its `committed` placements when it
@@ -2107,7 +2305,7 @@ fn placement_holds(
     if liveness.suspect.contains(node_id) {
         return true;
     }
-    if !liveness.alive.contains(node_id) || liveness.lapsed.contains(node_id) {
+    if liveness.lost(node_id) {
         return false;
     }
     if liveness.unheard.contains(node_id) {
@@ -2131,10 +2329,23 @@ struct Liveness<'a> {
     /// Nodes an OS rollout is draining or updating. A host-path app's
     /// replica stays on one through the reboot (#2120).
     os_rollout_cordoned: &'a HashSet<NodeId>,
+    /// Nodes being drained (#656). What can't move stays on one, and so
+    /// does a daemon set's copy; what can move is surged off by the pass.
+    drained: &'a HashSet<NodeId>,
+    /// Replicas a forced drain stopped, which stay stopped until it ends.
+    forced: &'a HashSet<(crate::meat::types::AppId, u32)>,
     dns_required: bool,
 }
 
 impl Liveness<'_> {
+    /// Whether `node_id` has gone: gossip no longer lists it alive, or its
+    /// reports lapsed past the grace. A suspect node hasn't gone yet: SWIM
+    /// gives it its suspicion timeout to refute.
+    fn lost(&self, node_id: &NodeId) -> bool {
+        !self.suspect.contains(node_id)
+            && (!self.alive.contains(node_id) || self.lapsed.contains(node_id))
+    }
+
     /// Whether a committed placement stays on its node this pass.
     ///
     /// A changed hard selector is the one spec change that moves a replica,
@@ -2166,10 +2377,22 @@ impl Liveness<'_> {
         {
             return false;
         }
+        if self.forced.contains(&(app_id.clone(), placement.ordinal)) {
+            return false;
+        }
         if keeps_volume_home(placement, spec, self.retired) {
             return true;
         }
         if has_host_path_volume(spec) && self.os_rollout_cordoned.contains(&placement.node_id) {
+            return true;
+        }
+        // A drain moves only what can restart elsewhere; the rest stays
+        // until it ends or is forced (#656). A drained node that has gone
+        // loses it like any other, below.
+        if self.drained.contains(&placement.node_id)
+            && !self.lost(&placement.node_id)
+            && crate::cluster::drain::classify(spec) != crate::cluster::drain::AppDrain::Moves
+        {
             return true;
         }
         if cache.capacity_refused(&placement.node_id, app_id, placement.ordinal) {
@@ -3199,6 +3422,15 @@ fn build_cluster_cache(
                     0,
                 ),
             );
+        }
+        for instance in &report.running_apps {
+            if instance.health_status == crate::reporting::types::ReportHealthStatus::Healthy {
+                cache.record_serving_instance(
+                    &member.node_id,
+                    &crate::meat::AppId::new(&instance.app_name, &instance.namespace),
+                    instance.instance_id,
+                );
+            }
         }
         for instance in &report.running_apps {
             if let Some(port) = instance.port {
@@ -4567,9 +4799,10 @@ mod tests {
              [[sidecar]]\nname = \"logs\"\ncommand = [\"/bin/ship\"]\n",
         );
         let one_sidecar = Duration::from_secs(10) + confirmation * 4;
+        // And one ask that releases the app's network after them (#1315).
         assert_eq!(
             retirement_deadline(base, Some(&state), confirmation),
-            base + one_sidecar * 2
+            base + one_sidecar * 2 + confirmation
         );
     }
 
@@ -11131,6 +11364,326 @@ image = "web:v1"
         assert_eq!(recorded[2].details["still_cordoned"], "false");
     }
 
+    /// Drain `node` as the state machine's `DrainStart` does: the record
+    /// and its cordon mark, with the forced stops a forced drain records.
+    fn drain_node(desired: &mut DesiredState, node: &str, force: bool) {
+        let forced_stops = if force {
+            crate::cluster::drain::forced_stops(desired, node)
+        } else {
+            Vec::new()
+        };
+        desired.drains.insert(
+            node.to_string(),
+            crate::cluster::drain::DrainRecord {
+                set_by: "alice".into(),
+                started_at_unix_secs: 0,
+                timeout_secs: 600,
+                force,
+                forced_stops,
+            },
+        );
+        desired.cordons.set(
+            node,
+            crate::cluster::cordon::CordonReason::Drain,
+            "alice",
+            1,
+        );
+    }
+
+    /// Two fresh nodes and a third, all ready.
+    fn three_nodes() -> ClusterStateCache {
+        let mut cache = ClusterStateCache::new();
+        for name in ["n1", "n2", "n3"] {
+            cache.set_node(sched_node(name, 4000, BTreeMap::new()));
+        }
+        cache
+    }
+
+    /// The decision for `app`, as `(node, ordinal)` pairs.
+    fn placed_pairs(
+        decisions: &[crate::meat::types::SchedulingDecision],
+        app: &AppId,
+    ) -> Vec<(String, u32)> {
+        decisions
+            .iter()
+            .find(|decision| &decision.app_id == app)
+            .map(|decision| {
+                decision
+                    .placements
+                    .iter()
+                    .map(|p| (p.node_id.0.clone(), p.ordinal))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// #656: a drain surges a replica off its node. The pass starts the
+    /// replacement elsewhere and keeps the old replica running; only once
+    /// the replacement serves does the next pass stop the old one. A
+    /// single replica never has a moment with nothing serving.
+    #[test]
+    fn a_drain_starts_the_replacement_before_it_stops_the_replica() {
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), app_spec(100, 1));
+        desired.scheduling.insert(app.clone(), placed_on(&["n1"]));
+        drain_node(&mut desired, "n1", false);
+
+        let mut cache = three_nodes();
+        cache.record_serving_instance(&NodeId::new("n1"), &app, 0);
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3"]);
+        let surged = placed_pairs(&decisions, &app);
+        assert_eq!(surged.len(), 2, "{surged:?}");
+        assert_eq!(
+            surged[0],
+            ("n1".to_string(), 0),
+            "the old one keeps running"
+        );
+        assert_ne!(surged[1].0, "n1");
+        let replacement = surged[1].clone();
+
+        // Committed; the replacement is still starting: nothing changes.
+        desired
+            .scheduling
+            .insert(app.clone(), decisions[0].placements.clone());
+        let mut cache = three_nodes();
+        cache.record_serving_instance(&NodeId::new("n1"), &app, 0);
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3"]);
+        assert!(decisions.is_empty(), "{decisions:?}");
+
+        // It serves: the old replica stops.
+        let mut cache = three_nodes();
+        cache.record_serving_instance(&NodeId::new("n1"), &app, 0);
+        cache.record_serving_instance(&NodeId::new(&replacement.0), &app, replacement.1);
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3"]);
+        assert_eq!(placed_pairs(&decisions, &app), vec![replacement]);
+    }
+
+    /// The budget is the app's replica count less `max_unavailable`: with
+    /// three replicas and none to spare, a replica on the drained node
+    /// keeps running while another of the app's replicas is down.
+    #[test]
+    fn a_drain_waits_while_the_app_is_short_of_its_budget() {
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), app_spec(100, 3));
+        desired
+            .scheduling
+            .insert(app.clone(), placed_on(&["n1", "n2", "n3"]));
+        // The replacement is already placed on n4 and serves, but n3's
+        // replica doesn't.
+        desired
+            .scheduling
+            .get_mut(&app)
+            .unwrap()
+            .push(crate::meat::types::Placement {
+                node_id: NodeId::new("n4"),
+                resources: Resources::new(100, 0, 0),
+                ordinal: 3,
+            });
+        drain_node(&mut desired, "n1", false);
+        let serving = |cache: &mut ClusterStateCache, ordinals: &[(&str, u32)]| {
+            for (node, ordinal) in ordinals {
+                cache.record_serving_instance(&NodeId::new(*node), &app, *ordinal);
+            }
+        };
+        let mut cache = three_nodes();
+        cache.set_node(sched_node("n4", 4000, BTreeMap::new()));
+        serving(&mut cache, &[("n1", 0), ("n2", 1), ("n4", 3)]);
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3", "n4"]);
+        assert!(
+            decisions.is_empty(),
+            "n1's replica is still needed: {decisions:?}"
+        );
+
+        let mut cache = three_nodes();
+        cache.set_node(sched_node("n4", 4000, BTreeMap::new()));
+        serving(&mut cache, &[("n1", 0), ("n2", 1), ("n3", 2), ("n4", 3)]);
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3", "n4"]);
+        let nodes: Vec<String> = placed_pairs(&decisions, &app)
+            .into_iter()
+            .map(|(node, _)| node)
+            .collect();
+        assert_eq!(nodes, ["n2", "n3", "n4"]);
+    }
+
+    /// With no room anywhere else, the replica stays where it is and the
+    /// app is short, not stopped.
+    #[test]
+    fn a_drain_with_no_room_elsewhere_keeps_the_replica() {
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), app_spec(100, 1));
+        desired.scheduling.insert(app.clone(), placed_on(&["n1"]));
+        drain_node(&mut desired, "n1", false);
+        let mut cache = ClusterStateCache::new();
+        cache.set_node(sched_node("n1", 4000, BTreeMap::new()));
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1"]);
+        assert!(decisions.is_empty(), "{decisions:?}");
+    }
+
+    /// A volume app blocks the drain and stays; a daemon's copy stays. A
+    /// forced drain stops the volume app and doesn't start it anywhere
+    /// else, since its data is on the drained node.
+    #[test]
+    fn a_drain_leaves_what_cannot_move_until_it_is_forced() {
+        let db = AppId::new("db", "default");
+        let mon = AppId::new("mon", "system");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(db.clone(), app_with_volume(100));
+        desired.scheduling.insert(db.clone(), placed_on(&["n1"]));
+        desired
+            .last_placed_nodes
+            .insert(db.clone(), vec![NodeId::new("n1")]);
+        let mut daemon = app_spec(100, 1);
+        daemon.replicas = Replicas::DaemonSet;
+        desired.apps.insert(mon.clone(), daemon);
+        desired
+            .scheduling
+            .insert(mon.clone(), placed_on(&["n1", "n2", "n3"]));
+        drain_node(&mut desired, "n1", false);
+
+        let decisions = plan_with_cordons(&mut three_nodes(), &desired, &["n1", "n2", "n3"]);
+        assert!(decisions.is_empty(), "{decisions:?}");
+
+        drain_node(&mut desired, "n1", true);
+        let decisions = plan_with_cordons(&mut three_nodes(), &desired, &["n1", "n2", "n3"]);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!(decisions[0].app_id, db);
+        assert!(decisions[0].placements.is_empty(), "stopped, not moved");
+
+        // Committed: it stays stopped while the drain lasts.
+        desired.scheduling.insert(db.clone(), Vec::new());
+        let decisions = plan_with_cordons(&mut three_nodes(), &desired, &["n1", "n2", "n3"]);
+        assert!(decisions.is_empty(), "{decisions:?}");
+
+        // The drain ends: it goes back home.
+        desired.drains.clear();
+        desired
+            .cordons
+            .clear("n1", crate::cluster::cordon::CordonReason::Drain);
+        let decisions = plan_with_cordons(&mut three_nodes(), &desired, &["n1", "n2", "n3"]);
+        assert_eq!(placed_pairs(&decisions, &db), vec![("n1".to_string(), 0)]);
+    }
+
+    /// The review of #3090 (H1): a leader that has no fresh report from the
+    /// drained node, just after a leader change or while its report is
+    /// stale within the grace, can't know its replica stopped serving. It
+    /// keeps the replica until the replacement serves, so a one-replica app
+    /// is never left with nothing serving.
+    #[test]
+    fn a_drain_keeps_a_replica_whose_node_it_has_no_fresh_report_from() {
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), app_spec(100, 1));
+        // Surged already: the old replica on n1, its replacement on n2.
+        desired.scheduling.insert(
+            app.clone(),
+            vec![
+                placed_on(&["n1"])[0].clone(),
+                placed_on(&["n2", "n2"])[1].clone(),
+            ],
+        );
+        drain_node(&mut desired, "n1", false);
+
+        // n1 is alive in gossip, but this leader has no report from it.
+        let mut cache = ClusterStateCache::new();
+        for name in ["n2", "n3"] {
+            cache.set_node(sched_node(name, 4000, BTreeMap::new()));
+        }
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3"]);
+        assert!(
+            decisions.is_empty(),
+            "the replacement doesn't serve yet: {decisions:?}"
+        );
+
+        // The replacement serves: the old replica may go.
+        let mut cache = ClusterStateCache::new();
+        for name in ["n2", "n3"] {
+            cache.set_node(sched_node(name, 4000, BTreeMap::new()));
+        }
+        cache.record_serving_instance(&NodeId::new("n2"), &app, 1);
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3"]);
+        assert_eq!(placed_pairs(&decisions, &app), vec![("n2".to_string(), 1)]);
+    }
+
+    /// The review of #3090 (M3): a host app with a port rolls out stop-first
+    /// on its own node, so its deploys may go one below its count. A drain's
+    /// replacement starts on another node, so the drain keeps the app's own
+    /// budget: a one-replica host app keeps its replica until the
+    /// replacement serves.
+    #[test]
+    fn a_drain_keeps_a_one_replica_host_app_until_its_replacement_serves() {
+        let app = AppId::new("api", "default");
+        let spec: AppSpec =
+            toml::from_str("exec = \"/usr/bin/api\"\nport = 8080\nreplicas = 1\n").unwrap();
+        assert!(spec.runs_on_host());
+        let leaving = placed_on(&["n1"]);
+        let mut cache = three_nodes();
+        cache.record_serving_instance(&NodeId::new("n1"), &app, 0);
+        let retained = retained_leaving(&app, &spec, 1, &leaving, &[], 1, &cache);
+        assert_eq!(retained, leaving, "nothing else serves yet");
+    }
+
+    /// The review of #3090: uncordoned mid-surge, an app has one placement
+    /// too many, and its replacement may hold a lower ordinal than the old
+    /// replica (it took a free one). The pass keeps the replicas that serve
+    /// and lets the one still starting go, not the other way round.
+    #[test]
+    fn uncordoning_mid_surge_keeps_the_serving_replicas() {
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), app_spec(100, 2));
+        // The replacement on n3 took the free ordinal 0; the old replica
+        // on n1 is ordinal 2.
+        desired.scheduling.insert(
+            app.clone(),
+            vec![
+                placed_on(&["n3"])[0].clone(),
+                placed_on(&["n1", "n2"])[1].clone(),
+                placed_on(&["x", "y", "n1"])[2].clone(),
+            ],
+        );
+        let mut cache = three_nodes();
+        cache.record_serving_instance(&NodeId::new("n2"), &app, 1);
+        cache.record_serving_instance(&NodeId::new("n1"), &app, 2);
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3"]);
+        assert_eq!(
+            placed_pairs(&decisions, &app),
+            vec![("n2".to_string(), 1), ("n1".to_string(), 2)]
+        );
+    }
+
+    /// A drained node that dies loses its replicas the way any dead node
+    /// does: the drain doesn't hold what can't move there forever, and a
+    /// moving replica is replaced, not waited for.
+    #[test]
+    fn a_drained_node_that_dies_loses_its_work_like_any_dead_node() {
+        let web = AppId::new("web", "default");
+        let cache_app = AppId::new("cache", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(web.clone(), app_spec(100, 1));
+        desired.scheduling.insert(web.clone(), placed_on(&["n1"]));
+        desired
+            .apps
+            .insert(cache_app.clone(), app_with_host_path(100));
+        desired
+            .scheduling
+            .insert(cache_app.clone(), placed_on(&["n1"]));
+        drain_node(&mut desired, "n1", false);
+
+        let mut cache = ClusterStateCache::new();
+        for name in ["n2", "n3"] {
+            cache.set_node(sched_node(name, 4000, BTreeMap::new()));
+        }
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n2", "n3"]);
+        for app in [&web, &cache_app] {
+            let placed = placed_pairs(&decisions, app);
+            assert_eq!(placed.len(), 1, "{app}: {decisions:?}");
+            assert_ne!(placed[0].0, "n1", "{app}: {decisions:?}");
+        }
+    }
+
     /// Daemon convergence: a daemon app fans out to every eligible node, so
     /// adding a node grows the placement on the next pass.
     #[test]
@@ -13205,13 +13758,15 @@ mod scheduler_policy {
         assert_eq!(lapsed_nodes(&alive, &reports, GRACE), names(&["lapsed"]));
     }
 
-    /// #692's node-by-node rollout waits on the first node that hasn't
-    /// converged. A stale node can't converge, so it held every later node
-    /// on the previous spec for as long as its reports stayed away. Once
-    /// the grace moves its replica, the rollout carries on.
+    /// #692's node-by-node rollout waits on the node rolling. A stale node
+    /// can't finish its step (#1776), so it held every later node on the
+    /// previous spec for as long as its reports stayed away. Once the grace
+    /// moves its replica, its step ends and the rollout carries on.
     #[test]
     fn a_rollout_waiting_on_a_stale_node_moves_on_after_the_grace() {
-        use crate::cluster::rollout::{Release, app_shares, plan_release};
+        use crate::cluster::rollout::{
+            NodeProgress, NodeShare, Release, plan_advance, plan_release,
+        };
 
         let app = AppId::new("web", "default");
         let previous = requesting(100, Replicas::Fixed(3));
@@ -13228,20 +13783,57 @@ mod scheduler_policy {
             .entry(app.clone())
             .or_default()
             .release(&previous);
-        let released = |desired: &DesiredState| -> Vec<String> {
-            let shares = app_shares(
-                desired,
-                &AggregatedState::default(),
-                &app,
-                tokio::time::Instant::now(),
-            );
+        let on_previous = NodeShare::Converged {
+            fingerprint: crate::meat::deploy_types::rollout_fingerprint(&previous),
+            healthy: true,
+        };
+        // The leader's tick, with `stale` silent and the rest healthy on
+        // the previous spec; then what each node is handed.
+        let released = |desired: &mut DesiredState, stale: &[&str], now: u64| -> Vec<String> {
+            let mut progress = BTreeMap::new();
+            let mut shares = BTreeMap::new();
+            for placement in &desired.scheduling[&app] {
+                let reported = !stale.contains(&placement.node_id.0.as_str());
+                let share = if reported {
+                    on_previous.clone()
+                } else {
+                    NodeShare::Unsettled
+                };
+                shares.insert(placement.node_id.clone(), share.clone());
+                progress.insert(
+                    placement.node_id.clone(),
+                    NodeProgress {
+                        placed: 1,
+                        share,
+                        healthy: u32::from(reported),
+                        reported,
+                    },
+                );
+            }
+            let rollouts = desired.rollouts.get(&app).cloned();
+            if let Some(advance) = plan_advance(&app, &current, rollouts.as_ref(), &progress, now) {
+                desired
+                    .rollouts
+                    .get_mut(&app)
+                    .unwrap()
+                    .advance(
+                        &advance,
+                        &crate::meat::deploy_types::rollout_fingerprint(&current),
+                    )
+                    .unwrap();
+            }
             plan_release(&current, desired.rollouts.get(&app), &shares)
                 .into_iter()
                 .filter(|(_, release)| matches!(release, Release::Desired))
                 .map(|(node, _)| node.0)
                 .collect()
         };
-        assert_eq!(released(&desired), ["n0"], "the rollout waits on n0");
+        assert_eq!(released(&mut desired, &[], 1), ["n0"], "n0 rolls first");
+        assert_eq!(
+            released(&mut desired, &["n0"], 2),
+            ["n0"],
+            "the rollout waits on n0"
+        );
 
         let alive = names(&["n0", "n1", "n2"]);
         let members = PassMembers {
@@ -13267,7 +13859,11 @@ mod scheduler_policy {
         assert!(!nodes_of(&decision).contains(&"n0"));
         desired.scheduling.insert(app.clone(), decision.placements);
 
-        assert_eq!(released(&desired), ["n1"], "the rollout carries on");
+        assert_eq!(
+            released(&mut desired, &["n0"], 3),
+            ["n1"],
+            "the rollout carries on"
+        );
     }
 
     /// D29: three replicas, room for two. Both are placed, and the pass says

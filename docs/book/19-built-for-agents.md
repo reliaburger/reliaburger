@@ -338,8 +338,8 @@ and `--max-bytes` to change it. `relish agent guide` was the exception for a
 long time, at 80 KiB: it was the one document an agent read whole, so
 trimming it would only cost a second call for the rest. (It outgrew that, and
 became a 20 KiB core with sections on demand; "A guide in two parts", near
-the end of the chapter, tells that story.) `relish agent schema` still gets
-40 KiB. `AgentOptions` holds `--max-bytes` as an
+the end of the chapter, tells that story.) `relish agent schema` gets
+48 KiB. `AgentOptions` holds `--max-bytes` as an
 `Option<usize>` with no clap default, and `AgentOptions::max_bytes()` fills in
 the command's own default when it's `None`, because a clap default can't
 depend on which subcommand follows the flag.
@@ -1977,6 +1977,12 @@ the header requires `value` once (a `#[schemars(transform = ...)]` function
 adds it), so the fifteen sections don't each say so. And the longest
 descriptions lost the sentences that explained the code rather than the
 field. `schema status` came back to 38.6 KB, under the 40 KiB it had.
+
+In 0.4.1 it went over again, and this time the budget moved. The
+trimmed schema had grown back to 40,869 bytes, 91 under the limit, so
+any new status field would hit it, and the sidecar counts (#1315) took
+it to 41,253. Cutting descriptions again would have meant cutting
+facts, so `schema` got 48 KiB.
 
 ### `relish apps` and `relish nodes`
 
@@ -8823,7 +8829,7 @@ biggest single piece was one sentence. Every tool takes `max_bytes`, and its
 description came from the CLI flag's help:
 
 ```text
-Largest answer to print, in bytes (at least 1024; by default 24576, 81920 for `guide` and 40960 for `schema`). A bigger answer is trimmed, marked `truncated`, and says how to get the rest
+Largest answer to print, in bytes (at least 1024; by default 24576, 81920 for `guide` and 49152 for `schema`). A bigger answer is trimmed, marked `truncated`, and says how to get the rest
 ```
 
 That's about 200 bytes, fourteen times, and through MCP it's wrong: the

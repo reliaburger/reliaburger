@@ -711,6 +711,137 @@ async fn a_scale_through_a_follower_converges_until_the_file_is_applied_again() 
     }
 }
 
+/// Every live `web` replica on `nodes`, as `node/instance` with its pid.
+async fn live_web_pids(nodes: &[&Node]) -> std::collections::BTreeMap<String, Option<u32>> {
+    let mut found = std::collections::BTreeMap::new();
+    for node in nodes {
+        let Ok(statuses) = node.client.status().await else {
+            continue;
+        };
+        found.extend(
+            statuses
+                .iter()
+                .filter(|s| {
+                    s.app_name == "web"
+                        && !matches!(s.state.as_str(), "stopped" | "stopping" | "failed")
+                })
+                .map(|s| (format!("{}/{}", node.name, s.id), s.pid)),
+        );
+    }
+    found
+}
+
+/// `relish scale` starts or stops only the difference: the replicas
+/// that were running keep their instance ids and their pids when the count
+/// goes up, and the ones that stay keep them when it comes down. The app's
+/// file names no namespace, which is what made a scale look like a new
+/// version: the leader ran a cluster rollout (#1776) and every node rolled
+/// the replicas it already ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_scale_leaves_the_running_replicas_alone() {
+    let shutdown = CancellationToken::new();
+
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("keep1", base, vec![], &shutdown).await;
+    let n2 = start_node("keep2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("keep3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let config = reliaburger::config::Config::parse(
+        r#"
+        [app.web]
+        script = "exec sleep 600"
+        replicas = 3
+    "#,
+    )
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let mut last_apply: Option<tokio::time::Instant> = None;
+    while tokio::time::Instant::now() < deadline && live_web_instances(&nodes).await < 3 {
+        if last_apply.is_none_or(|t| t.elapsed() >= Duration::from_secs(8)) {
+            let _ = tokio::time::timeout(Duration::from_secs(15), n1.client.apply(&config)).await;
+            last_apply = Some(tokio::time::Instant::now());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // What follows is a scale of a version that rolled out everywhere.
+    wait_for_released_web(&n1, 1).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let rollouts_before = web_rollouts(&n1).await.expect("web's rollout record");
+    assert_eq!(rollouts_before.active, None, "a rollout is still in flight");
+    let original = live_web_pids(&nodes).await;
+    assert_eq!(original.len(), 3, "app never came up: {original:?}");
+    assert!(
+        original.values().all(Option::is_some),
+        "a running replica has a pid: {original:?}"
+    );
+
+    // Long enough for a node-by-node roll to reach every node, were one
+    // to start: the leader's reconcile tick, then each node's replacement.
+    let settle = Duration::from_secs(20);
+    for (replicas, current) in [(5, 3), (2, 5)] {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            n1.client
+                .scale("web", "default", replicas, Some(current), false),
+        )
+        .await
+        .expect("scale did not hang")
+        .expect("scale succeeded");
+        let scaled_by = tokio::time::Instant::now() + Duration::from_secs(60);
+        while tokio::time::Instant::now() < scaled_by
+            && live_web_instances(&nodes).await != replicas as usize
+        {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        tokio::time::sleep(settle).await;
+        let now = live_web_pids(&nodes).await;
+        assert_eq!(
+            now.len(),
+            replicas as usize,
+            "the cluster didn't converge on {replicas}: {now:?}"
+        );
+        let kept: Vec<_> = original
+            .iter()
+            .filter(|(id, pid)| now.get(*id) == Some(*pid))
+            .collect();
+        // Going up keeps all three; coming down to two keeps two of them.
+        assert_eq!(
+            kept.len(),
+            original.len().min(replicas as usize),
+            "a scale to {replicas} restarted running replicas: before {original:?}, now {now:?}"
+        );
+        assert!(
+            now.keys().all(|id| !id.contains("-g")),
+            "a scale to {replicas} started a new generation: {now:?}"
+        );
+        // The leader starts no cluster rollout for it either (#1776): the
+        // record holds the one released version and the same history.
+        let rollouts = web_rollouts(&n1).await.expect("web's rollout record");
+        assert_eq!(
+            (&rollouts.active, &rollouts.history, rollouts.released.len()),
+            (&None, &rollouts_before.history, 1),
+            "a scale to {replicas} ran as a rollout"
+        );
+    }
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
 /// Every instance of `apps` on `nodes`, as `node/id:state`, or why a node
 /// didn't answer.
 async fn app_instances(nodes: &[&Node], apps: &[&str]) -> Result<Vec<String>, String> {
@@ -762,23 +893,25 @@ async fn deleted_apps_reapplied_at_once_converge_every_cycle() {
 
     // Host apps, so each needs a port of its own: two can't share one on a
     // node (#2601).
-    let config = reliaburger::config::Config::parse(
+    let backend_port = cluster_support::listening_port();
+    let frontend_port = cluster_support::listening_port();
+    let config = reliaburger::config::Config::parse(&format!(
         r#"
         [app.backend]
         script = "exec sleep 600"
         replicas = 2
-        port = 9899
+        port = {backend_port}
 
         [app.frontend]
         script = "exec sleep 600"
         replicas = 3
-        port = 9898
+        port = {frontend_port}
         [app.frontend.ingress]
         host = "fixture.reapply.test"
     "#,
-    )
+    ))
     .unwrap();
-    listen_on_app_ports(&config);
+    assert_listening_on_app_ports(&config);
     let apps = [("backend", 2), ("frontend", 3)];
     let names = ["backend", "frontend"];
     let converged = async |cycle: usize| {
@@ -3079,14 +3212,19 @@ async fn wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings() {
     }
 }
 
-/// The `web` the spread cluster runs: a host app on port 8080, so placement
-/// puts exactly one replica on each node (#2611).
-const SPREAD_WEB: &str = r#"
+/// The `web` the spread cluster runs: a host app on `port`, so placement
+/// puts exactly one replica on each node (#2611). The port comes from
+/// [`cluster_support::listening_port`], one of the test's own (#3078).
+fn spread_web(port: u16) -> String {
+    format!(
+        r#"
     [app.web]
     script = "while true; do echo tick from $$; sleep 0.3; done"
-    port = 8080
+    port = {port}
     replicas = 3
-"#;
+"#
+    )
+}
 
 /// The same `web` with no port, for the tests that lose a node and expect
 /// its replica on a survivor: a host app with no port can run two replicas
@@ -3105,7 +3243,8 @@ async fn start_spread_web_cluster(
     first_port: u16,
     shutdown: &CancellationToken,
 ) -> [Node; 3] {
-    start_spread_cluster_running(prefix, first_port, shutdown, SPREAD_WEB).await
+    let port = cluster_support::listening_port();
+    start_spread_cluster_running(prefix, first_port, shutdown, &spread_web(port)).await
 }
 
 /// [`start_spread_web_cluster`], running `web` as `config` declares it.
@@ -3149,7 +3288,7 @@ async fn start_spread_cluster_running(
         assert!(ready, "no leader elected");
         tokio::time::sleep(Duration::from_secs(3)).await;
         let config = reliaburger::config::Config::parse(config).unwrap();
-        listen_on_app_ports(&config);
+        assert_listening_on_app_ports(&config);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let mut last_apply: Option<tokio::time::Instant> = None;
         loop {
@@ -4263,18 +4402,19 @@ async fn ingress_reaches_nodes_without_local_replicas() {
     let n2 = start_node("ingress2", base + 4, vec![local(base)], &shutdown).await;
     let n3 = start_node("ingress3", base + 8, vec![local(base)], &shutdown).await;
     let nodes = [&n1, &n2, &n3];
-    let config = reliaburger::config::Config::parse(
+    let port = cluster_support::listening_port();
+    let config = reliaburger::config::Config::parse(&format!(
         r#"
         [app.web]
         script = "exec sleep 600"
         replicas = 1
-        port = 8080
+        port = {port}
         [app.web.ingress]
         host = "remote.local"
     "#,
-    )
+    ))
     .unwrap();
-    listen_on_app_ports(&config);
+    assert_listening_on_app_ports(&config);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut converged = false;
     let mut last_apply = tokio::time::Instant::now() - Duration::from_secs(8);
@@ -5492,13 +5632,15 @@ async fn wait_for_released_web(node: &Node, count: usize) {
     }
 }
 
-/// Stand in for every app in `config` listening on its `port`, so each
-/// one's implicit TCP check passes (#634): the in-process nodes share this
-/// host, so their replicas couldn't each bind it.
-fn listen_on_app_ports(config: &reliaburger::config::Config) {
+/// Check that the test stands in for every app in `config` on its `port`,
+/// so each one's implicit TCP check passes (#634): the in-process nodes
+/// share this host, so their replicas couldn't each bind it. Every port
+/// comes from [`cluster_support::listening_port`], one of the test's own;
+/// a fixed port fails here (#3078).
+fn assert_listening_on_app_ports(config: &reliaburger::config::Config) {
     for app in config.app.values() {
         if let Some(port) = app.port {
-            cluster_support::listen_on(port);
+            cluster_support::assert_listening(port);
         }
     }
 }
@@ -5506,7 +5648,7 @@ fn listen_on_app_ports(config: &reliaburger::config::Config) {
 /// Apply `toml` through `node` until the council holds its `web` spec.
 async fn apply_web(node: &Node, toml: &str) {
     let config = reliaburger::config::Config::parse(toml).unwrap();
-    listen_on_app_ports(&config);
+    assert_listening_on_app_ports(&config);
     // A host `script` app's version is its script (#914).
     let web = config.app.get("web").unwrap();
     let wanted = (web.command.clone(), web.script.clone());
@@ -5559,7 +5701,9 @@ async fn web_rollout_view(nodes: &[&Node]) -> (Vec<usize>, Vec<String>) {
 async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy() {
     let shutdown = CancellationToken::new();
     let cluster_ports = lease_cluster_ports();
-    let cluster = start_spread_web_cluster("rs", cluster_ports.base, &shutdown).await;
+    let port = cluster_support::listening_port();
+    let cluster =
+        start_spread_cluster_running("rs", cluster_ports.base, &shutdown, &spread_web(port)).await;
     let nodes: Vec<&Node> = cluster.iter().collect();
     wait_for_released_web(nodes[0], 1).await;
 
@@ -5567,10 +5711,11 @@ async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy(
     // replica runs, so a node mid-rollout serves nothing for a while.
     apply_web(
         nodes[0],
-        r#"
+        &format!(
+            r#"
         [app.web]
         script = "while true; do echo tock from $$; sleep 0.3; done"
-        port = 8080
+        port = {port}
         replicas = 3
 
         [[app.web.init]]
@@ -5580,7 +5725,8 @@ async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy(
         max_surge = 0
         max_unavailable = 1
         drain_timeout = "0s"
-    "#,
+    "#
+        ),
     )
     .await;
 
@@ -5614,6 +5760,457 @@ async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy(
     shutdown.cancel();
 }
 
+/// `web` as a host app with `port`, so it runs one replica per node and
+/// rolls stop-first, at `version` (#1776). With `slow`, three seconds of
+/// init make each node's step of a rollout to it last a while; the other
+/// versions start at once, so the test fits its time limit on a busy host.
+///
+/// `port` comes from [`cluster_support::listening_port`], one of the
+/// test's own (#3078).
+fn slow_web(version: &str, slow: bool, port: u16) -> String {
+    let init = if slow {
+        "[[app.web.init]]\n        command = [\"/bin/sleep\", \"3\"]\n"
+    } else {
+        ""
+    };
+    format!(
+        r#"
+        [app.web]
+        script = "while true; do echo {version} from $$; sleep 0.3; done"
+        port = {port}
+        replicas = 3
+
+        {init}
+        [app.web.env]
+        VERSION = "{version}"
+
+        [app.web.deploy]
+        drain_timeout = "0s"
+    "#
+    )
+}
+
+/// The rollout generations (`-g{n}-`) of `web` each node has run, added to
+/// `seen` from what each node runs now.
+async fn note_web_generations(
+    nodes: &[&Node],
+    seen: &mut std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+) {
+    let (_, generated) = web_rollout_view(nodes).await;
+    for id in generated {
+        let Some((node, instance)) = id.split_once('/') else {
+            continue;
+        };
+        let Some(generation) = instance
+            .split('-')
+            .find(|part| part.starts_with('g') && part[1..].parse::<u64>().is_ok())
+        else {
+            continue;
+        };
+        seen.entry(node.to_string())
+            .or_default()
+            .insert(generation.to_string());
+    }
+}
+
+/// Wait until `web`'s rollout of `version` has completed and been
+/// released, noting every node's generations meanwhile.
+async fn wait_for_web_rollout_of(
+    nodes: &[&Node],
+    version: &str,
+    seen: &mut std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+) -> reliaburger::meat::deploy_types::AppRollouts {
+    // Inside the placement suite's 180 s limit, so a stuck rollout says
+    // what it was waiting for.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        note_web_generations(nodes, seen).await;
+        for node in nodes {
+            let Some(rollouts) = web_rollouts(node).await else {
+                continue;
+            };
+            // `web` rolls stop-first with one unavailable: never two steps
+            // at once, a superseded rollout's carried step included.
+            if let Some(active) = &rollouts.active {
+                assert!(
+                    active.in_flight().count() <= 1,
+                    "two nodes rolled web at once: {active:#?}"
+                );
+            }
+            let released = rollouts.last_released().and_then(web_version) == Some(version);
+            let completed = rollouts.history.last().is_some_and(|ended| {
+                ended.outcome == Some(reliaburger::meat::deploy_types::RolloutOutcome::Completed)
+            });
+            if released && completed && rollouts.active.is_none() {
+                return rollouts;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "web's rollout of {version} never completed: {:?}",
+            web_rollouts(nodes[0]).await
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// #1776: kill the leader in the middle of a rollout. The rollout's steps
+/// are in Raft, so the new leader carries on with the same rollout: it
+/// finishes, no surviving node rolls twice (one new generation each), and
+/// no node is granted a second step it didn't need.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_rollout_finishes_once_through_a_leader_kill() {
+    let root = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let ports = [("lk1", base), ("lk2", base + 4), ("lk3", base + 8)];
+    let web_port = cluster_support::listening_port();
+    let tokens: Vec<CancellationToken> = (0..3).map(|_| root.child_token()).collect();
+    let mut nodes: Vec<Option<Node>> = Vec::new();
+    for (index, (name, port)) in ports.iter().enumerate() {
+        let seeds = if index == 0 {
+            vec![]
+        } else {
+            vec![local(ports[0].1)]
+        };
+        nodes.push(Some(
+            start_labelled_node(name, *port, seeds, &tokens[index], &[]).await,
+        ));
+    }
+    {
+        let live: Vec<&Node> = nodes.iter().flatten().collect();
+        let ready = wait_until(Duration::from_secs(30), || {
+            live.iter().any(|n| *n.thinks_leader.borrow())
+        })
+        .await;
+        assert!(ready, "no leader elected");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let settled = wait_until(Duration::from_secs(60), || {
+            council_membership_settled(&live, 3)
+        })
+        .await;
+        assert!(settled, "the council never settled on three voters");
+        apply_web(live[0], &slow_web("v1", false, web_port)).await;
+        wait_for_released_web(live[0], 1).await;
+    }
+
+    let mut seen = std::collections::BTreeMap::new();
+    {
+        let live: Vec<&Node> = nodes.iter().flatten().collect();
+        apply_web(live[0], &slow_web("v2", true, web_port)).await;
+        // Mid-rollout: one step finished and the next in flight.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            note_web_generations(&live, &mut seen).await;
+            let active = web_rollouts(live[0]).await.and_then(|r| r.active);
+            let midway = active.as_ref().is_some_and(|active| {
+                active.steps.iter().any(|step| !step.in_flight())
+                    && active.in_flight().next().is_some()
+            });
+            if midway {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the v2 rollout never reached its second step: {active:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let leader_index = nodes
+        .iter()
+        .flatten()
+        .position(|n| *n.thinks_leader.borrow())
+        .expect("a leader");
+    let (leader_name, leader_port) = ports[leader_index];
+    let stopped = nodes[leader_index].take().unwrap();
+    tokens[leader_index].cancel();
+    if let Some(council) = &stopped.handle.council {
+        council.shutdown().await.ok();
+    }
+    drop(stopped);
+    {
+        let others: Vec<&Node> = nodes.iter().flatten().collect();
+        let elected = wait_until(Duration::from_secs(30), || {
+            others.iter().any(|n| *n.thinks_leader.borrow())
+        })
+        .await;
+        assert!(elected, "no new leader after {leader_name} stopped");
+    }
+    let seeds = if leader_index == 0 {
+        vec![]
+    } else {
+        vec![local(ports[0].1)]
+    };
+    nodes[leader_index] = Some(
+        restart_labelled_node(leader_name, leader_port, seeds, &root.child_token(), &[]).await,
+    );
+
+    let live: Vec<&Node> = nodes.iter().flatten().collect();
+    let rollouts = wait_for_web_rollout_of(&live, "v2", &mut seen).await;
+    // One rollout, never restarted: v1 was the app's first placement, so v2
+    // is rollout 1, and it is the only one that ended.
+    let ids: Vec<u64> = rollouts.history.iter().map(|ended| ended.id).collect();
+    assert_eq!(ids, [1], "the rollout restarted: {:#?}", rollouts.history);
+    let record = &rollouts.history[0];
+    for (name, _) in ports.iter().filter(|(name, _)| *name != leader_name) {
+        let steps = record
+            .steps
+            .iter()
+            .filter(|step| step.node == *name)
+            .count();
+        assert_eq!(steps, 1, "{name} took {steps} steps: {record:#?}");
+        let generations = seen.get(*name).map_or(0, |set| set.len());
+        assert_eq!(
+            generations, 1,
+            "{name} rolled web {generations} times: {seen:?}"
+        );
+    }
+    // The killed node's replica died with it; coming back, it may start
+    // its old version first and then take its step. Never more than that.
+    let steps = record
+        .steps
+        .iter()
+        .filter(|step| step.node == leader_name)
+        .count();
+    assert!(steps <= 2, "{leader_name} took {steps} steps: {record:#?}");
+
+    root.cancel();
+    for node in nodes.iter().flatten() {
+        if let Some(council) = &node.handle.council {
+            council.shutdown().await.ok();
+        }
+    }
+}
+
+/// #1776: a newer spec applied mid-rollout supersedes it. The old rollout
+/// ends `Superseded`, the node mid-step finishes its step, and the app
+/// ends at the newer version on every node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_superseding_deploy_mid_rollout_ends_at_the_newer_version() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let web_port = cluster_support::listening_port();
+    let cluster = start_spread_cluster_running(
+        "sd",
+        cluster_ports.base,
+        &shutdown,
+        &slow_web("v1", false, web_port),
+    )
+    .await;
+    let nodes: Vec<&Node> = cluster.iter().collect();
+    wait_for_released_web(nodes[0], 1).await;
+
+    let mut seen = std::collections::BTreeMap::new();
+    apply_web(nodes[0], &slow_web("v2", true, web_port)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        note_web_generations(&nodes, &mut seen).await;
+        let active = web_rollouts(nodes[0]).await.and_then(|r| r.active);
+        if active.is_some_and(|active| active.in_flight().next().is_some()) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the v2 rollout never granted a step"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    apply_web(nodes[0], &slow_web("v3", false, web_port)).await;
+    let rollouts = wait_for_web_rollout_of(&nodes, "v3", &mut seen).await;
+
+    use reliaburger::meat::deploy_types::RolloutOutcome;
+    let outcomes: Vec<(u64, Option<RolloutOutcome>)> = rollouts
+        .history
+        .iter()
+        .map(|ended| (ended.id, ended.outcome))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            (1, Some(RolloutOutcome::Superseded)),
+            (2, Some(RolloutOutcome::Completed))
+        ],
+        "{:#?}",
+        rollouts.history
+    );
+    let v3 = rollouts.last_released().cloned().expect("v3 released");
+    assert_eq!(web_version(&v3), Some("v3"));
+    // The v3 rollout took every node to v3.
+    let fingerprint = reliaburger::meat::deploy_types::rollout_fingerprint(&v3);
+    assert_eq!(rollouts.history[1].fingerprint, fingerprint);
+    for node in &nodes {
+        let to_v3 = rollouts.history[1]
+            .steps
+            .iter()
+            .any(|step| step.node == node.name && step.fingerprint == fingerprint);
+        assert!(
+            to_v3,
+            "{} never stepped to v3: {:#?}",
+            node.name, rollouts.history
+        );
+    }
+    // `relish history` and `relish events` read the same rollouts: the
+    // history from the council through any node, the events from every
+    // node's ring, where the leader recorded them.
+    let view = nodes[1]
+        .client
+        .deploy_history("web", "default")
+        .await
+        .expect("history answers");
+    let ids: Vec<u64> = view.rollouts.iter().map(|rollout| rollout.id).collect();
+    assert_eq!(ids, [1, 2], "{:#?}", view.rollouts);
+    let events = nodes[1].client.events(1000).await.expect("events answer");
+    let said = |text: &str| {
+        events
+            .events
+            .iter()
+            .any(|event| event.message.contains(text))
+    };
+    assert!(
+        said("it supersedes rollout 1") && said("rollout 2 of default/web completed"),
+        "the rollout events are missing: {:#?}",
+        events.events
+    );
+    shutdown.cancel();
+}
+
+/// `web` at `version`, three replicas with no port, whose exec health check
+/// runs the shell `check` (#2951). `exit 1` never passes, so the replicas
+/// fail their six-second startup. A check that sleeps a while before it
+/// passes keeps each replacement starting for that long.
+fn exec_checked_web(version: &str, check: &str) -> String {
+    format!(
+        r#"
+        [app.web]
+        script = "while true; do echo {version} from $$; sleep 0.3; done"
+        replicas = 3
+
+        [app.web.env]
+        VERSION = "{version}"
+
+        [app.web.health]
+        protocol = "exec"
+        command = ["/bin/sh", "-c", "{check}"]
+        interval = 5
+        startup_timeout = 6
+
+        [app.web.deploy]
+        drain_timeout = "0s"
+    "#
+    )
+}
+
+/// Each `web` instance on `node`: its id, its state word and how often it
+/// has restarted.
+async fn web_states(node: &Node) -> Vec<(String, String, u32)> {
+    node.client
+        .status()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|status| status.app_name == "web")
+        .map(|status| (status.id, status.state, status.restart_count))
+        .collect()
+}
+
+/// #2951: a broken first version's replicas never become healthy. The
+/// version that fixes it replaces them in place on every node: each node
+/// stops its never-healthy replicas before it starts the new ones, so it
+/// never needs room for both, and nothing is rolled back or marked failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("ip1", base, vec![], &shutdown).await;
+    let n2 = start_node("ip2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("ip3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+    let elected = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(elected, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    apply_web(&n1, &exec_checked_web("v1", "exit 1")).await;
+    // Every v1 replica started and failed its startup: it was given up, or
+    // restarted (a replica without its workload identity yet is restarted,
+    // not failed). None ever became healthy.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let mut states = Vec::new();
+        for node in nodes {
+            states.extend(web_states(node).await);
+        }
+        assert!(
+            states.iter().all(|(_, state, _)| state != "ready"),
+            "a v1 replica became ready: {states:?}"
+        );
+        let all_failed_once = states
+            .iter()
+            .all(|(_, state, restarts)| state == "failed" || *restarts > 0);
+        if states.len() == 3 && all_failed_once {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "v1's replicas never all failed their startup: {states:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    // Each v2 replica takes two seconds to pass its first check: long
+    // enough to see a rolled-over v1 replica beside it.
+    apply_web(&n1, &exec_checked_web("v2", "sleep 2; exit 0")).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let mut ready = 0;
+        for node in nodes {
+            let states = web_states(node).await;
+            // A replacement in place retires the old replicas first: a
+            // node never lists a v2 replica beside a v1 one. (The v1
+            // replicas may read `stopped` between restarts, so the state
+            // doesn't tell a retired one from one waiting to restart.)
+            let new = states.iter().any(|(id, _, _)| id.contains("-g"));
+            let old_left: Vec<_> = states
+                .iter()
+                .filter(|(id, _, _)| !id.contains("-g"))
+                .collect();
+            assert!(
+                !new || old_left.is_empty(),
+                "{} rolled over its never-healthy replicas: {states:?}",
+                node.name
+            );
+            ready += states
+                .iter()
+                .filter(|(id, state, _)| id.contains("-g") && state == "ready")
+                .count();
+        }
+        if ready == 3 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "v2 never ran three ready replicas"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Nothing was rolled back, so no version is marked failed.
+    let rollouts = web_rollouts(&n1).await.unwrap_or_default();
+    assert!(rollouts.failed.is_none(), "{rollouts:#?}");
+    shutdown.cancel();
+    for node in nodes {
+        if let Some(council) = &node.handle.council {
+            council.shutdown().await.ok();
+        }
+    }
+}
+
 /// #692 (D11-B): a version that fails its health check on the first node
 /// is marked `RolloutFailed`. No other node ever gets it, nothing retries
 /// it, every replica keeps serving the old version, and a different spec
@@ -5624,16 +6221,19 @@ async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy(
 async fn bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying() {
     let shutdown = CancellationToken::new();
     let cluster_ports = lease_cluster_ports();
-    let cluster = start_spread_web_cluster("rf", cluster_ports.base, &shutdown).await;
+    let port = cluster_support::listening_port();
+    let cluster =
+        start_spread_cluster_running("rf", cluster_ports.base, &shutdown, &spread_web(port)).await;
     let nodes: Vec<&Node> = cluster.iter().collect();
     wait_for_released_web(nodes[0], 1).await;
 
     apply_web(
         nodes[0],
-        r#"
+        &format!(
+            r#"
         [app.web]
         script = "exec sleep 600"
-        port = 8080
+        port = {port}
         replicas = 3
 
         [app.web.health]
@@ -5641,7 +6241,8 @@ async fn bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying() {
 
         [app.web.deploy]
         health_timeout = "5s"
-    "#,
+    "#
+        ),
     )
     .await;
     let bad = desired_web(nodes[0]).await.unwrap();
@@ -5697,11 +6298,11 @@ async fn bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying() {
     assert_eq!(web.rollout_failed.as_ref(), Some(&failure));
 
     // Re-applying the same spec, as a GitOps re-sync would, keeps the mark.
-    let same = reliaburger::config::Config::parse(
+    let same = reliaburger::config::Config::parse(&format!(
         "[app.web]\nscript = \"exec sleep 600\"\n\
-         port = 8080\nreplicas = 3\n[app.web.health]\npath = \"/healthz\"\n\
+         port = {port}\nreplicas = 3\n[app.web.health]\npath = \"/healthz\"\n\
          [app.web.deploy]\nhealth_timeout = \"5s\"\n",
-    )
+    ))
     .unwrap();
     assert_eq!(
         same.app.get("web"),
@@ -5758,12 +6359,14 @@ async fn bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying() {
     // A fixed spec clears it and rolls out everywhere.
     apply_web(
         nodes[0],
-        r#"
+        &format!(
+            r#"
         [app.web]
         script = "while true; do echo fixed from $$; sleep 0.3; done"
-        port = 8080
+        port = {port}
         replicas = 3
-    "#,
+    "#
+        ),
     )
     .await;
     assert!(
@@ -6252,10 +6855,9 @@ async fn apply_wait_returns_only_once_every_node_routes_to_the_service() {
     // own port: two host apps can't share one on a node (#2601).
     for round in 0..3 {
         let queue = format!("queue{round}");
-        let port = 6379 + round;
-        // The queue listens on its port, so its implicit TCP check passes
-        // (#634).
-        cluster_support::listen_on(port);
+        // The queue listens on a port of its own, so its implicit TCP check
+        // passes (#634).
+        let port = cluster_support::listening_port();
         let (_file, source) = manifest(&format!(
             r#"
             [app.{queue}]

@@ -927,6 +927,21 @@ both, and its JSON carries `cordoned_by_operator`, `cordoned_by_upgrade`,
 `cordoned_by_os_rollout` and `cordoned_by_fault` beside the `cordoned`
 total. All of it reads the council's one cordon record (#2106).
 
+**`relish cordon <node>`, `relish drain <node>`, `relish drain status <node>`, `relish uncordon <node>`**
+
+The maintenance verbs (#656), all through the leader and all needing an
+unscoped admin. `cordon` writes the operator's cordon. `drain` cordons the
+node and moves what can move, surging each replica's replacement before it
+stops the old one; `--timeout` (default `30m`) sets when its status turns
+`timed_out`, `--force` stops what can't move and leaves its data, and
+`--no-wait` returns at once. Otherwise it prints a progress line whenever the
+status changes and stops when the node is drained (exit 0), times out, or has
+only blocked work left (both exit 1, the node still cordoned). `drain status`
+lists the replicas moving, blocked (with why), stopped by `--force`, the
+daemon copies that stay and the job runs still holding chunks there.
+`uncordon` ends the drain and clears the operator's cordon, and says which
+other reason still holds the node, if one does.
+
 **`relish apply <path>`**
 
 Reads a TOML config file or directory, resolves it (the same merge logic as

@@ -1,0 +1,10 @@
+rb-b61af60035e1-1: draining, 5 moving, 0 stopping, 0 blocked, 0 job runs holding work, 0 stopped
+rb-b61af60035e1-1: draining, 2 moving, 3 stopping, 0 blocked, 0 job runs holding work, 0 stopped
+rb-b61af60035e1-1: draining, 0 moving, 5 stopping, 0 blocked, 0 job runs holding work, 0 stopped
+rb-b61af60035e1-1: draining, 0 moving, 3 stopping, 0 blocked, 0 job runs holding work, 0 stopped
+rb-b61af60035e1-1: draining, 0 moving, 2 stopping, 0 blocked, 0 job runs holding work, 0 stopped
+rb-b61af60035e1-1: draining, 0 moving, 1 stopping, 0 blocked, 0 job runs holding work, 0 stopped
+rb-b61af60035e1-1: drained, 0 moving, 0 stopping, 0 blocked, 0 job runs holding work, 0 stopped
+rb-b61af60035e1-1: drained (started by token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923)
+  stays    default/dq-ship replica 0: a daemon set runs on every node
+rb-b61af60035e1-1 is drained and stays cordoned: do the maintenance, then `relish uncordon rb-b61af60035e1-1`

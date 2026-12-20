@@ -1,0 +1,6 @@
++ relish cordon rb-b61af60035e1-2
+error: API error (status 403): insufficient permissions: requires admin role
++ relish drain rb-b61af60035e1-2 --no-wait
+error: API error (status 403): insufficient permissions: requires admin role
++ relish uncordon rb-b61af60035e1-1
+error: API error (status 403): insufficient permissions: requires admin role

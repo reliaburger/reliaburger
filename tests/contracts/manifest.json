@@ -5149,6 +5149,39 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-ebpf-a_sidecar_is_held_to_its_apps_egress_allowlist",
+          "binary": "reliaburger::ebpf",
+          "test": "a_sidecar_is_held_to_its_apps_egress_allowlist",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup",
+          "binary": "reliaburger::ebpf",
+          "test": "a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere",
+          "binary": "reliaburger::ebpf",
+          "test": "no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-ebpf-egress_allowlist_still_resolves_dns",
           "binary": "reliaburger::ebpf",
           "test": "egress_allowlist_still_resolves_dns",
@@ -6051,6 +6084,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-grill-runc-tests-runc_sidecar_keeps_its_apps_network_until_it_exits",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_sidecar_keeps_its_apps_network_until_it_exits",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-grill-runc-tests-runc_a_container_cannot_use_a_network_capability_or_make_device_nodes",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_a_container_cannot_use_a_network_capability_or_make_device_nodes",
@@ -6466,6 +6510,17 @@
           "id": "legacy-ci-reliaburger-placement-a_scale_through_a_follower_converges_until_the_file_is_applied_again",
           "binary": "reliaburger::placement",
           "test": "a_scale_through_a_follower_converges_until_the_file_is_applied_again",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-placement-a_scale_leaves_the_running_replicas_alone",
+          "binary": "reliaburger::placement",
+          "test": "a_scale_leaves_the_running_replicas_alone",
           "requires": [
             "cluster-tests"
           ],
@@ -9472,7 +9527,76 @@
         "Re-applying the identical failed spec keeps RolloutFailed; only a different spec clears it."
       ],
       "boundaries": [
-        "Rollout progress comes from node reports; full leader-coordinated rollouts with a cluster-wide budget are not claimed."
+        "Rollout progress comes from node reports; the cluster-wide budget held in Raft is issue-1776-leader-coordinated-rollouts."
+      ]
+    },
+    {
+      "id": "issue-1776-leader-coordinated-rollouts",
+      "issue": 1776,
+      "promise": "The leader runs each rollout within one cluster-wide surge and unavailable budget held in Raft: a leader killed mid-rollout is replaced by one that finishes the same rollout without rolling a node twice, and a newer spec applied mid-rollout supersedes it and ends at the newer version on every node.",
+      "supported_paths": [
+        "Three-node ProcessGrill clusters wired as bun --cluster runs"
+      ],
+      "cases": [
+        {
+          "id": "issue-1776-a_rollout_finishes_once_through_a_leader_kill",
+          "binary": "reliaburger::placement",
+          "test": "a_rollout_finishes_once_through_a_leader_kill",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        },
+        {
+          "id": "issue-1776-a_superseding_deploy_mid_rollout_ends_at_the_newer_version",
+          "binary": "reliaburger::placement",
+          "test": "a_superseding_deploy_mid_rollout_ends_at_the_newer_version",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "The council refuses a rollout advance planned from an older record, one for a spec that is no longer current, and one whose steps spend more surge than the budget."
+      ],
+      "boundaries": [
+        "The budget-never-exceeded property is a unit proptest over the leader's planner and the council's apply; the cluster tests cover a leader kill and a superseding deploy, not every failure.",
+        "The node that was killed may take a second step after it restarts; every other node takes one."
+      ]
+    },
+    {
+      "id": "issue-2951-replace-never-healthy-in-place",
+      "issue": 2951,
+      "promise": "A deploy over replicas that never became healthy replaces them in place: each node stops them before it starts the new ones, so it never runs a new replica beside an old one, and nothing is rolled back or marked RolloutFailed.",
+      "supported_paths": [
+        "Three-node ProcessGrill clusters wired as bun --cluster runs"
+      ],
+      "cases": [
+        {
+          "id": "issue-2951-a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place",
+          "binary": "reliaburger::placement",
+          "test": "a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A replica that was ready once, even one that has failed since, is rolled over as before."
+      ],
+      "boundaries": [
+        "The room-for-one capacity case needs resource requests, which ProcessGrill refuses, so the agent unit tests cover it with a runc mock grill."
       ]
     },
     {
@@ -9583,6 +9707,49 @@
       ],
       "boundaries": [
         "No upgrade orchestrator runs in the in-process cluster, so the upgrade's mark comes from its UpgradeStart entry alone; the orchestrator's own steps write theirs the same way, through UpgradeUpdate, which the state machine tests pin."
+      ]
+    },
+    {
+      "id": "issue-656-drain-one-node-of-three",
+      "issue": 656,
+      "promise": "Draining a node moves each replica of an app that can restart elsewhere to another node, starting the replacement before it stops the old one, so the app's committed placements never fall below its replica count, and a leader that takes over mid-drain keeps the drained replica until a replacement serves; the drain reports the node drained only once the node's own report shows the moved replicas gone, the node stays cordoned until it is uncordoned, and then it takes new work again.",
+      "supported_paths": [
+        "In-process clusters on the real cluster runtime, with process apps, and the drain and its end written straight to the council as the API writes them"
+      ],
+      "cases": [
+        {
+          "id": "issue-656-draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again",
+          "binary": "reliaburger::cluster_failover",
+          "test": "draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/cluster/drain.rs",
+            "src/cluster/orchestrate.rs"
+          ]
+        },
+        {
+          "id": "issue-656-a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves",
+          "binary": "reliaburger::cluster_failover",
+          "test": "a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/cluster/drain.rs",
+            "src/cluster/orchestrate.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A workload whose data is on the node (a managed volume or a host path) blocks the drain by name and is never stopped unless the drain is forced; the unit tests in src/cluster/orchestrate.rs and src/cluster/drain.rs pin it, since process apps can't have volumes."
+      ],
+      "boundaries": [
+        "The availability budget is each app's replica count less its deploy's max_unavailable; the cluster-wide rollout budget (#1776) isn't spent yet.",
+        "The API routes and the relish commands are covered by the API and CLI unit tests, not by this case."
       ]
     },
     {

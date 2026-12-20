@@ -431,6 +431,12 @@ pub const ROUTE_MATRIX: &[Route] = &[
     // A node's reconciler reports a failed rollout to the leader (#692).
     route(Post, "/v1/rollouts/failed", System),
     gated(Post, "/v1/nodes/decommission", Admin, Cluster(ADMIN)),
+    // Maintenance (#656): taking a node out of service, or putting it back,
+    // changes where every tenant's work runs, so an unscoped Admin only.
+    gated(Post, "/v1/nodes/{node}/cordon", Admin, Cluster(ADMIN)),
+    gated(Post, "/v1/nodes/{node}/uncordon", Admin, Cluster(ADMIN)),
+    gated(Post, "/v1/nodes/{node}/drain", Admin, Cluster(ADMIN)),
+    route(Get, "/v1/nodes/{node}/drain", AnyToken),
     route(Get, "/v1/images", AnyToken),
     // Batch + build. `track`/`sign` are node-to-node (System).
     route(Post, "/v1/batch", Deployer),
@@ -848,6 +854,7 @@ mod tests {
         include_str!("api/faults.rs"),
         include_str!("api/acme.rs"),
         include_str!("api/addresses.rs"),
+        include_str!("api/drain.rs"),
         include_str!("api/gitops.rs"),
         include_str!("api/identity.rs"),
         include_str!("api/internal.rs"),
@@ -1291,6 +1298,9 @@ mod tests {
             "os_rollout_start_handler",
             "os_rollout_resume_handler",
             "os_rollout_abort_handler",
+            "node_cordon_handler",
+            "node_uncordon_handler",
+            "node_drain_handler",
         ] {
             let body = mounted_handler_body(source, handler).expect(handler);
             assert!(
