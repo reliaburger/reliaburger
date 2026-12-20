@@ -577,6 +577,32 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 format!("checkpointing {instance_id}'s egress owner")
             })?;
         }
+        self.write_source_pre_start(app_name, cgroup_id, source_namespace, source_identity)
+            .await?;
+        if allow.is_empty() {
+            return Ok(());
+        }
+        // Keep the enable flag while rebuilding. During a rollout the old and
+        // new instances may share a cgroup, so removing it would open a gap.
+        self.reprogram_cgroup_egress(cgroup_id, None)
+            .await
+            .map_err(|error| BunError::DeployFailed {
+                app_name: app_name.into(),
+                reason: format!("egress map programming failed for {instance_id}: {error}"),
+            })
+    }
+
+    /// Bind `cgroup` to its workload's namespace (`source_namespace`) and
+    /// write the `allow_from` grants `source_identity` (its namespace and
+    /// app) holds, before anything runs in it. Its owner has recorded it.
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    async fn write_source_pre_start(
+        &mut self,
+        app_name: &str,
+        cgroup_id: u64,
+        source_namespace: u32,
+        source_identity: (String, String),
+    ) -> Result<(), BunError> {
         let handle = self
             .onion_ebpf
             .clone()
@@ -620,17 +646,162 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 reason: error.to_string(),
             })?;
         }
-        if allow.is_empty() {
+        Ok(())
+    }
+
+    /// Make `sidecar`'s cgroup at `cgroup_path` and bind it to its
+    /// instance's namespace, grants and egress allowlist before the sidecar
+    /// is created (#1315), the way [`Self::apply_network_pre_start`] binds
+    /// the instance's own. runc joins the directory it finds, so the
+    /// sidecar's first connect already meets its app's policy. The
+    /// instance's owner records the cgroup first, so a Bun that restarts
+    /// meanwhile accounts for every entry it finds.
+    ///
+    /// Nothing to do where the instance has no source owner and no
+    /// allowlist, or where its runtime doesn't start the sidecar in the
+    /// cgroup its spec names (rootless runc). An allowlist the kernel can't
+    /// hold the sidecar to refuses the launch
+    /// ([`crate::bun::egress_owners::sidecar_binding`]).
+    /// `StillRunning` while the owner's checkpoint write is in flight.
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    pub(super) async fn prepare_sidecar_network(
+        &mut self,
+        sidecar: &InstanceId,
+        cgroup_path: &std::path::Path,
+    ) -> Result<(), BunError> {
+        let (parent, _) = crate::grill::oci::sidecar_parent(sidecar).ok_or_else(|| {
+            BunError::InstanceNotFound {
+                instance_id: sidecar.clone(),
+            }
+        })?;
+        use crate::bun::egress_owners::SidecarBinding;
+        let instance =
+            self.supervisor
+                .get_instance(&parent)
+                .ok_or_else(|| BunError::InstanceNotFound {
+                    instance_id: parent.clone(),
+                })?;
+        let (namespace, app_name) = (instance.namespace.clone(), instance.app_name.clone());
+        // The instance's own launch decides, not the app's current spec,
+        // which a rollout may have changed (#1315 review).
+        let launched_allowlist = match &instance.launch_spec {
+            Some(spec) => spec.egress.as_ref(),
+            None => self
+                .deployed_specs
+                .get(&(app_name.clone(), namespace.clone()))
+                .and_then(|spec| spec.egress.as_ref()),
+        }
+        .is_some_and(|egress| !egress.allow.is_empty());
+        let runs_in_cgroup = instance
+            .oci_spec
+            .as_ref()
+            .is_some_and(|spec| self.supervisor.grill().honours_cgroup_path_for(spec));
+        if self.onion_ebpf.is_none() {
             return Ok(());
         }
-        // Keep the enable flag while rebuilding. During a rollout the old and
-        // new instances may share a cgroup, so removing it would open a gap.
-        self.reprogram_cgroup_egress(cgroup_id, None)
+        let settled = self.settle_egress_write_outside_turn().await?;
+        discovery_ownership::still_running_unless_landed(settled, || {
+            format!("checkpointing {parent}'s egress owner")
+        })?;
+        let owner = self.egress_bindings.get(&parent).cloned();
+        let source_namespace = match crate::bun::egress_owners::sidecar_binding(
+            owner.as_ref(),
+            launched_allowlist,
+            runs_in_cgroup,
+        ) {
+            SidecarBinding::Bind { source_namespace } => source_namespace,
+            SidecarBinding::Nothing => return Ok(()),
+            SidecarBinding::Refuse => {
+                return Err(BunError::DeployFailed {
+                    app_name,
+                    reason: format!(
+                        "sidecar {sidecar}: {parent}'s egress allowlist can't be enforced on it here"
+                    ),
+                });
+            }
+        };
+        let Some(mut owner) = owner else {
+            return Ok(());
+        };
+        // LOOP-INLINE: one cgroupfs mkdir, microseconds
+        let made = tokio::fs::create_dir_all(cgroup_path).await;
+        // BLOCKING-OK: cgroupfs, an in-memory kernel interface: no disk behind it
+        let cgroup = crate::sesame::egress::cgroup_id_of_path(cgroup_path)
+            .filter(|cgroup| *cgroup != owner.cgroup_id)
+            .ok_or_else(|| BunError::DeployFailed {
+                app_name: app_name.clone(),
+                reason: match made {
+                    Err(error) => format!(
+                        "sidecar {sidecar}'s cgroup {} could not be made: {error}",
+                        cgroup_path.display()
+                    ),
+                    Ok(()) => format!(
+                        "sidecar {sidecar}'s cgroup {} has no usable id",
+                        cgroup_path.display()
+                    ),
+                },
+            })?;
+        // Bound from memory until the runtime names it, so the firewall
+        // sync keeps it meanwhile.
+        self.sidecars.remember_prestarted(sidecar, cgroup);
+        if owner.sidecar_cgroups.insert(cgroup) {
+            let deadline = self.turn_deadline();
+            let landing = self
+                .checkpoint_egress_owner(&parent, Some(owner.clone()), Some(deadline))
+                .await?;
+            discovery_ownership::still_running_unless_landed(landing, || {
+                format!("checkpointing {parent}'s sidecar cgroup")
+            })?;
+        }
+        self.write_source_pre_start(
+            &app_name,
+            cgroup,
+            source_namespace,
+            (namespace, app_name.clone()),
+        )
+        .await?;
+        if owner.allow.is_empty() {
+            return Ok(());
+        }
+        self.reprogram_cgroup_egress(cgroup, None)
             .await
             .map_err(|error| BunError::DeployFailed {
-                app_name: app_name.into(),
-                reason: format!("egress map programming failed for {instance_id}: {error}"),
+                app_name,
+                reason: format!("egress map programming failed for sidecar {sidecar}: {error}"),
             })
+    }
+
+    /// Without the eBPF data path there's no kernel policy to bind.
+    #[cfg(not(all(feature = "ebpf", target_os = "linux")))]
+    pub(super) async fn prepare_sidecar_network(
+        &mut self,
+        _sidecar: &InstanceId,
+        _cgroup_path: &std::path::Path,
+    ) -> Result<(), BunError> {
+        Ok(())
+    }
+
+    /// The cgroup directories whose egress state the sweep and departure
+    /// check before deleting it (#1315): each egress owner's own, and each
+    /// of its registered sidecars'.
+    #[cfg(all(feature = "ebpf", target_os = "linux"))]
+    pub(super) fn egress_cgroup_candidates(&self) -> Vec<std::path::PathBuf> {
+        let mut candidates = Vec::new();
+        for (id, owner) in &self.egress_bindings {
+            candidates.extend(owner.original_spec.linux.host_cgroup_path());
+            for sidecar in self.sidecars.specs_of(id) {
+                candidates.extend(
+                    crate::grill::oci::generate_sidecar_oci_spec(
+                        &sidecar,
+                        &owner.original_spec,
+                        id,
+                    )
+                    .linux
+                    .host_cgroup_path(),
+                );
+            }
+        }
+        candidates
     }
 
     /// Lift egress enforcement for a stopped instance's cgroup (L16).
@@ -669,12 +840,15 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .map_err(|error| BunError::AdoptionState(error.to_string()))?
             .map_err(|error| BunError::AdoptionState(error.to_string()))?;
         if binding.boot_id == boot_id {
-            self.reprogram_cgroup_egress(binding.cgroup_id, Some(instance_id))
-                .await
-                .map_err(|error| BunError::RetirementState {
-                    instance_id: instance_id.clone(),
-                    reason: error.to_string(),
-                })?;
+            // Its sidecars' cgroups carry its allowlist too (#1315).
+            for cgroup in binding.source_cgroups() {
+                self.reprogram_cgroup_egress(cgroup, Some(instance_id))
+                    .await
+                    .map_err(|error| BunError::RetirementState {
+                        instance_id: instance_id.clone(),
+                        reason: error.to_string(),
+                    })?;
+            }
         }
         if binding.boot_id == boot_id && binding.source_namespace.is_some() {
             // The instance's own cgroup and its sidecars' (#2693), except
@@ -764,7 +938,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 binding.phase == PolicyPhase::Owned
                     && !binding.allow.is_empty()
                     && Some(*id) != excluding
-                    && binding.cgroup_id == cgroup_id
+                    && binding.answers_for(cgroup_id)
             })
             .map(|(_, binding)| binding)
             .collect();
@@ -797,7 +971,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .egress_bindings
             .iter()
             .filter(|(_, binding)| {
-                binding.phase == PolicyPhase::Owned && binding.cgroup_id == cgroup_id
+                binding.phase == PolicyPhase::Owned && binding.answers_for(cgroup_id)
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -922,12 +1096,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             self.stop_instances_after_egress_loss(affected).await;
             return Default::default();
         };
-        let expected: std::collections::HashSet<u64> = self
-            .egress_bindings
-            .values()
-            .filter(|binding| binding.phase == PolicyPhase::Owned && !binding.allow.is_empty())
-            .map(|b| b.cgroup_id)
-            .collect();
+        // Its sidecars' cgroups too (#1315).
+        let expected = crate::bun::egress_owners::egress_cgroups(self.egress_bindings.values());
         let (capability, kernel_enforced) = {
             let mut ebpf = handle.lock().await;
             let capability = egress::EgressEnforcementCapability {
@@ -973,7 +1143,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .egress_bindings
             .iter()
             .filter(|(_, binding)| {
-                binding.phase == PolicyPhase::Owned && fence.contains(&binding.cgroup_id)
+                binding.phase == PolicyPhase::Owned
+                    && binding
+                        .source_cgroups()
+                        .any(|cgroup| fence.contains(&cgroup))
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -1213,9 +1386,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             // from all bindings: CIDR values are merged per cgroup, so a
             // delta write can't be applied entry by entry.
             binding.resolved = new_resolved;
-            if let Err(error) = self.reprogram_cgroup_egress(request.cgroup_id, None).await {
-                self.handle_egress_rewrite_failure(request.cgroup_id, error)
-                    .await;
+            // Its sidecars' cgroups hold the same allowlist (#1315).
+            let cgroups: Vec<u64> = binding.source_cgroups().collect();
+            for cgroup in cgroups {
+                if let Err(error) = self.reprogram_cgroup_egress(cgroup, None).await {
+                    self.handle_egress_rewrite_failure(cgroup, error).await;
+                }
             }
         }
     }
@@ -1282,13 +1458,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         }
         self.stop_instances_after_egress_loss(missing).await;
 
-        // 2. Kernel truth vs expected cgroups.
-        let expected: std::collections::HashSet<u64> = self
-            .egress_bindings
-            .values()
-            .filter(|binding| binding.phase == PolicyPhase::Owned && !binding.allow.is_empty())
-            .map(|b| b.cgroup_id)
-            .collect();
+        // 2. Kernel truth vs expected cgroups, sidecars' included (#1315).
+        let expected = crate::bun::egress_owners::egress_cgroups(self.egress_bindings.values());
         let (kernel_enforced, kernel_entries) = {
             let mut ebpf = handle.lock().await;
             let enforced = match egress::list_enforced_cgroups(&mut ebpf.bpf) {
@@ -1315,8 +1486,22 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             expected.iter().copied().chain(delegated).collect();
         let plan = egress::plan_egress_sweep(&owned, &kernel_enforced, &kernel_entries);
         if !plan.stale.is_empty() {
+            let candidates = self.egress_cgroup_candidates();
             let mut ebpf = handle.lock().await;
             for cgroup_id in &plan.stale {
+                // A cgroup of ours that still holds a process keeps its
+                // state: a bookkeeping slip denies more, not less (#1315).
+                // BLOCKING-OK: cgroupfs reads, in-memory kernel interface
+                if crate::bun::egress_owners::populated_cgroup(
+                    *cgroup_id,
+                    &candidates,
+                    egress::cgroup_id_of_path,
+                ) {
+                    crate::diag!(
+                        "sesame: sweep keeps egress state for cgroup {cgroup_id}: it still holds a process"
+                    );
+                    continue;
+                }
                 crate::diag!(
                     "sesame: sweep deleting kernel egress state for departed cgroup {cgroup_id}"
                 );

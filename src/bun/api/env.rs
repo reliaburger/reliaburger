@@ -126,7 +126,7 @@ fn env_config(
     });
     let mut spec = spec.clone();
     request.apply_to(&mut spec);
-    spec.namespace = Some(app_id.namespace.clone());
+    super::apps::keep_stored_namespace(&mut spec, &app_id.namespace);
     // Ordinals belong to the placement, not the spec; an apply refuses
     // them, and the leader numbers the replicas again (#398).
     spec.ordinals = None;
