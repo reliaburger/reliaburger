@@ -111,8 +111,17 @@ pub struct CordonMark {
 }
 ```
 
-For an operator, `set_by` is their principal. For the subsystems it's the run
-that holds the node (`upgrade up-1`, `OS rollout os-3`, `node-drain fault 7`),
+For an operator, `set_by` is the name of their token, the one the audit trail
+prints as "by alice". Our first version stored the principal id instead,
+`token:` and the SHA-256 of the token. That's the right thing for an audit
+record and the wrong thing for a line people read: `relish nodes` printed 64
+hex digits, and the timeline, which passes every message through the secret
+redactor, saw `token:` followed by something random and printed `set by
+token:[redacted]`. The redactor was doing its job. So the record holds the
+name (`cordon::operator_setter`, which also drops control characters and cuts
+a very long name, since a token's name is whatever its creator typed), and
+the audit record of the request keeps the id beside the same name. For the
+subsystems it's the run that holds the node (`upgrade up-1`, `OS rollout os-3`, `node-drain fault 7`),
 so `relish nodes` can say not just "the OS rollout" but which one.
 
 The time needs more care than it looks. The obvious code reads the clock when
@@ -236,8 +245,8 @@ holds 65,536, never evicting one, so the record can't grow without bound. The
 membership check belongs to whoever writes the entry. `relish cordon` and
 `relish uncordon`, which came with the drain, sit on top of these two
 requests: the route checks the node is a gossip member, stamps the time from
-the leader's clock and takes `set_by` from the caller's authenticated
-principal, never from the request body. A drain's mark gets the same checks
+the leader's clock and takes `set_by` from the name of the caller's
+authenticated principal, never from the request body. A drain's mark gets the same checks
 (`refuse_mark` in the state machine), with its start time as the mark's.
 
 ## The scheduler reads one bit

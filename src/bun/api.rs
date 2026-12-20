@@ -1729,6 +1729,8 @@ mod policy_tests;
 mod proposal_tests;
 #[cfg(test)]
 mod scale_tests;
+#[cfg(test)]
+mod set_by_tests;
 
 #[cfg(test)]
 mod cluster_view_tests;

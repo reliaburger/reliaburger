@@ -429,8 +429,8 @@ pub enum RaftRequest {
     /// entry, so whoever writes this checks the node is a member first.
     ///
     /// `POST /v1/nodes/{node}/cordon` (#656, `src/bun/api/drain.rs`) is
-    /// that writer: it takes `set_by` from the request's authenticated
-    /// principal, never from the request body, stamps `set_at_unix_ms` from
+    /// that writer: it takes `set_by` from the name of the request's
+    /// authenticated principal, never from the request body, stamps `set_at_unix_ms` from
     /// the leader's clock as `DecommissionNode` does, and refuses a node
     /// that isn't a gossip member.
     Cordon {
