@@ -9745,6 +9745,38 @@
       ]
     },
     {
+      "id": "issue-3098-drain-waits-for-requeued-chunks",
+      "issue": 3098,
+      "promise": "A drain takes a bulk run's chunks back from the drained node, the node stops their processes, and the drain's status reports the node drained only once it has: every process the node ran for those chunks is gone by then. Job tasks never appear in the node's state report, so the status reads the node's own count of live chunks. Uncordoning the node gives it the run's queued chunks again.",
+      "supported_paths": [
+        "In-process clusters on the real cluster runtime, with a task array of real host processes run through the agent's process runtime, drained, read and uncordoned through the API routes with an admin token"
+      ],
+      "cases": [
+        {
+          "id": "issue-3098-a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_back",
+          "binary": "reliaburger::cluster_task_arrays",
+          "test": "a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_back",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_task_arrays.rs",
+            "src/cluster/drain.rs",
+            "src/bun/api/drain.rs",
+            "src/bun/task_array_node.rs",
+            "src/bun/task_array_leader.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A single-attempt run's chunks are not taken back: the drain waits for them, which the task-array leader's unit tests pin."
+      ],
+      "boundaries": [
+        "Host processes only: tasks in runc containers and reusable executors go through the same take-back and the same count, but no case here runs them.",
+        "A leader change between the requeue and the node's answer is covered by the leader's unit test of the count, not by this case."
+      ]
+    },
+    {
       "id": "issue-634-readiness-withdraws-without-a-restart",
       "issue": 634,
       "promise": "An instance whose health check fails leaves every node's service view, comes back once it passes, and isn't restarted; a blue-green green set that never becomes ready never takes traffic; a rolling replacement whose port opens 20 s late is neither killed nor routed to before it's ready, then takes the traffic with no rollback.",

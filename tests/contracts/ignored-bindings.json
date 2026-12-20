@@ -2520,6 +2520,12 @@
     "test": "killing_attempts_mid_array_still_completes_every_task"
   },
   {
+    "source": "tests/cluster_task_arrays.rs",
+    "function": "a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_back",
+    "binary": "reliaburger::cluster_task_arrays",
+    "test": "a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_back"
+  },
+  {
     "source": "tests/owned_task_arrays.rs",
     "function": "runc_array_attempt_can_be_paused_and_resumed",
     "binary": "reliaburger::owned_task_arrays",

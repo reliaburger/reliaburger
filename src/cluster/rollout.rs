@@ -3438,7 +3438,7 @@ mod tests {
                     Operator::Drain(index) => cluster.draining[index % node_count] = true,
                     Operator::Undrain(index) => {
                         cluster.draining[index % node_count] = false;
-                        // The state machine's `DrainEnd`.
+                        // The state machine's `Uncordon`, which ends the drain.
                         let draining = cluster.draining.clone();
                         cluster.rollouts.drop_ended_drains(|node| {
                             (0..node_count).any(|i| draining[i] && shared::name(i) == node)

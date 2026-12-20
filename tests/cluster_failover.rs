@@ -2549,13 +2549,14 @@ async fn draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work
             .contains(&drained_name)
     );
 
-    // Uncordon: the drain ends, its mark goes and the daemon set reaches
-    // the node.
+    // Uncordon, in one entry: the drain ends, its mark goes and the
+    // daemon set reaches the node.
     write_through_leader(
         &nodes,
         &all,
-        RaftRequest::DrainEnd {
+        RaftRequest::Uncordon {
             node_id: drained_name.clone(),
+            reason: CordonReason::Operator,
         },
     )
     .await;
@@ -3019,7 +3020,9 @@ async fn a_leader_killed_mid_drain_and_rollout_does_not_spend_the_budget_twice()
 }
 
 /// The drain on `node` as `leader` answers it: from its desired state and
-/// the drained node's fresh report, as the API's status route does.
+/// the drained node's fresh report, as the API's status route does. These
+/// nodes have no task executor, so they run no job chunks; the task-array
+/// cluster suite drains a node that does.
 fn drain_status(
     leader: &WiredNode,
     desired: &reliaburger::council::types::DesiredState,
@@ -3042,6 +3045,10 @@ fn drain_status(
                         ordinal: instance.instance_id,
                     })
                     .collect()
+            })
+            .map(|replicas| reliaburger::cluster::drain::NodeActivity {
+                replicas,
+                job_chunks: 0,
             })
     };
     reliaburger::cluster::drain::status(desired, node, now_unix_secs, runs)
