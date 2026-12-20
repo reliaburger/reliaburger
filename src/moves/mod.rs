@@ -36,7 +36,7 @@ mod model_tests;
 
 pub use types::{
     Admission, Applied, MoveChange, MoveCommand, MoveId, MoveListing, MoveMode, MovePhase,
-    MoveRecord, MoveRefusal, Moves, Replica,
+    MoveRecord, MoveRefusal, Moves, Replica, VolumeTransport,
 };
 
 /// What the council tells `node` about moves with its placements: the

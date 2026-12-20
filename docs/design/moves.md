@@ -148,10 +148,17 @@ make it hash the volume again.
 
 Who may pull a volume: over TLS, only the move's target, by its node
 certificate, and only while the move is `SourceFenced` or `StateReady`. A
-cluster without TLS can't check a peer's identity: there, any holder of the
-system token (and on a cluster with no credentials at all, anything that can
-reach the API) can read a volume while a move carries it. Run volume moves
-on a cluster with node certificates.
+cluster without TLS can't check a peer's identity, so there a volume move
+is refused at admission (`InsecureVolumeTransfer`): the leader stamps each
+request with the `VolumeTransport` it sees (node certificates, the
+development opt-in, or neither), and the council refuses a volume app's
+request stamped with neither, so it never starts and nothing is stranded.
+The source checks again before it serves: without a peer certificate it
+serves a volume only if its own node config opts in. The opt-in is
+`[security] allow_insecure_volume_transfer` (default `false`), for
+development and tests: with it, any holder of the system token (and on a
+cluster with no credentials, anything that can reach the API) can read a
+volume while a move carries it.
 
 A move never carries setuid or setgid bits: the target clears them, so a
 peer can't plant a privileged binary in this node's volume. Sockets and

@@ -79,6 +79,7 @@ pub(super) async fn move_request_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
     directory: Option<axum::Extension<LeaderDirectory>>,
+    policy: Option<axum::Extension<crate::moves::serving::VolumeTransferPolicy>>,
     headers: HeaderMap,
     body: String,
 ) -> Response {
@@ -130,6 +131,12 @@ pub(super) async fn move_request_handler(
         target,
         mode: command.mode,
         requested_by,
+        // The leader's own view: a cluster with node certificates, or this
+        // node's development opt-in (#657 step 2 review, S2-4).
+        transport: crate::moves::serving::VolumeTransferPolicy::transport(
+            policy.as_deref(),
+            state.cluster_http.scheme() == "https",
+        ),
         at_unix_ms: now_unix_ms(),
     };
     match council
@@ -419,8 +426,23 @@ impl ChunkQuery {
 async fn served_move(
     state: &ApiState,
     peer: Option<&crate::sesame::renewal::TlsPeerCertificate>,
+    policy: Option<&crate::moves::serving::VolumeTransferPolicy>,
     id: &str,
 ) -> Result<(crate::moves::node::MoveOrder, std::path::PathBuf), Response> {
+    // A volume is app data: it goes only to a peer that proves it is the
+    // target, unless this node opted in for development (S2-4).
+    let https = state.cluster_http.scheme() == "https";
+    if peer.is_none()
+        && !https
+        && !crate::moves::serving::VolumeTransferPolicy::serves_unidentified(policy, https)
+    {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "this node serves a moved volume only to a node certificate, and this cluster has \
+             none; on a development cluster set `[security] allow_insecure_volume_transfer = \
+             true` on every node",
+        ));
+    }
     let id: MoveId = id
         .parse()
         .map_err(|reason: String| refuse(StatusCode::BAD_REQUEST, reason))?;
@@ -478,6 +500,7 @@ async fn served_move(
 pub(super) async fn move_volumes_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     peer: Option<axum::Extension<crate::sesame::renewal::TlsPeerCertificate>>,
+    policy: Option<axum::Extension<crate::moves::serving::VolumeTransferPolicy>>,
     State(state): State<ApiState>,
     Path(id): Path<String>,
 ) -> Response {
@@ -487,10 +510,11 @@ pub(super) async fn move_volumes_handler(
     {
         return response;
     }
-    let (order, volumes_dir) = match served_move(&state, peer.as_deref(), &id).await {
-        Ok(served) => served,
-        Err(response) => return response,
-    };
+    let (order, volumes_dir) =
+        match served_move(&state, peer.as_deref(), policy.as_deref(), &id).await {
+            Ok(served) => served,
+            Err(response) => return response,
+        };
     let node = state.node_name.clone().unwrap_or_default();
     if let Some(manifests) = crate::moves::serving::manifests(&node, order.id) {
         return Json(manifests.as_ref()).into_response();
@@ -541,6 +565,7 @@ pub(super) async fn move_volumes_handler(
 pub(super) async fn move_volume_chunk_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     peer: Option<axum::Extension<crate::sesame::renewal::TlsPeerCertificate>>,
+    policy: Option<axum::Extension<crate::moves::serving::VolumeTransferPolicy>>,
     State(state): State<ApiState>,
     Path(id): Path<String>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
@@ -555,10 +580,11 @@ pub(super) async fn move_volume_chunk_handler(
         Ok(query) => query,
         Err(reason) => return refuse(StatusCode::BAD_REQUEST, reason),
     };
-    let (record, volumes_dir) = match served_move(&state, peer.as_deref(), &id).await {
-        Ok(served) => served,
-        Err(response) => return response,
-    };
+    let (record, volumes_dir) =
+        match served_move(&state, peer.as_deref(), policy.as_deref(), &id).await {
+            Ok(served) => served,
+            Err(response) => return response,
+        };
     if !record.volumes.contains(&query.volume) {
         return refuse(
             StatusCode::BAD_REQUEST,

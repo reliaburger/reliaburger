@@ -1186,3 +1186,41 @@ HTTP, which is async. The blocking thread calls back into the runtime with
 would deadlock on one of the runtime's own worker threads. The import never
 holds the reconciler up: it runs in the background, and the reconciler
 reports `Imported` on the pass after it finishes.
+
+Review found the gaps a first version of this always has, and each one was
+a way to lose or leak the very data the move exists to keep:
+
+- **A plain directory can be mistaken for a missing volume.** The target
+  makes a volume the first time a replica starts. A copy switched in
+  without a record looked like nothing at all to the volume code, and on a
+  node that would make a loop-ext4 or Btrfs volume, it would have made a
+  new, empty one over the data. Now the switch writes a plain-directory
+  record, an app whose volume has a size is refused until step 3, and
+  `create_managed_volume` refuses (`MovePending`) to make a volume while a
+  moved copy waits beside it.
+- **A move can end before the target hears of it.** If the leader released
+  the move between activation and the target's next poll, the target never
+  saw an order to switch and started the replica on an empty volume. Now a
+  target hears of an activated volume move for as long as the replica is
+  placed on it, whatever phase the move has reached.
+- **A deadline measured in seconds punishes a large volume.** The import
+  now reports the bytes it has written (`Importing`), and the leader's
+  clock for the phase starts again whenever that number grows. Only a
+  stall times out, not a large volume.
+- **Who is asking?** The source serves a volume to the node whose
+  certificate says it's the target. A cluster without node certificates
+  can't tell, so there the council refuses a volume move before it starts.
+  The leader stamps each request with what it sees (a small enum,
+  `VolumeTransport`, which every request has to carry, so the compiler
+  catches any new way to ask for a move that forgets to say), and the
+  source checks again. Development clusters opt in with
+  `[security] allow_insecure_volume_transfer`.
+- **A file can carry more than its bytes.** A setuid binary copied from a
+  peer would run as its owner on this node, so the import clears the
+  setuid and setgid bits.
+
+Why put the transport in the request instead of having the council look it
+up? The council's state machine must decide the same way on every member,
+from the log alone. A node's config isn't in the log, so the leader that
+reads its config writes what it saw into the entry, and every member then
+decides from the entry.

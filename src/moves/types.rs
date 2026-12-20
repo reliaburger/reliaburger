@@ -289,6 +289,21 @@ pub struct MoveListing {
     pub moves: Vec<MoveRecord>,
 }
 
+/// How a target pulls a moved replica's volumes from the source's API, as
+/// the leader that admits the move sees its cluster. A volume is app data,
+/// so it may only go to a peer the source can prove is the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeTransport {
+    /// The cluster has node certificates: the source checks the target's.
+    NodeCertificates,
+    /// No node certificates, and the leader's node config sets
+    /// `[security] allow_insecure_volume_transfer` (development only).
+    InsecureOptIn,
+    /// No node certificates and no opt-in: a volume move is refused.
+    Unauthenticated,
+}
+
 /// One change to the cluster's moves: a Raft entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "change")]
@@ -305,6 +320,9 @@ pub enum MoveChange {
         mode: MoveMode,
         /// Who asked.
         requested_by: String,
+        /// How the target could pull the replica's volumes, as the leader
+        /// that took the request saw it.
+        transport: VolumeTransport,
         /// When.
         at_unix_ms: u64,
     },
@@ -472,6 +490,15 @@ pub enum MoveRefusal {
          carry only plain-directory volumes so far"
     )]
     SizedVolume(String),
+    /// The cluster has no node certificates, so nothing proves which node
+    /// pulls the volume, and the leader hasn't opted in.
+    #[error(
+        "app {0} has a managed volume, and this cluster has no node certificates to prove \
+         which node pulls it; give the cluster node certificates (`relish init`), or on a \
+         development cluster set `[security] allow_insecure_volume_transfer = true` on every \
+         node"
+    )]
+    InsecureVolumeTransfer(String),
     /// The target is cordoned: it takes no new work.
     #[error("node {0} is cordoned, so it takes no new work; uncordon it or move elsewhere")]
     TargetCordoned(String),
@@ -592,9 +619,10 @@ impl Moves {
                 target,
                 mode,
                 requested_by,
+                transport,
                 at_unix_ms,
             } => {
-                let fingerprint = self.admit(replica, source, target, admission)?;
+                let fingerprint = self.admit(replica, source, target, *transport, admission)?;
                 self.last_id += 1;
                 let id = MoveId(self.last_id);
                 self.records.insert(
@@ -688,6 +716,7 @@ impl Moves {
         replica: &Replica,
         source: &NodeId,
         target: &NodeId,
+        transport: VolumeTransport,
         admission: &Admission,
     ) -> Result<String, MoveRefusal> {
         let app = replica.app.to_string();
@@ -725,6 +754,9 @@ impl Moves {
         }
         if admission.managed_volumes && admission.sized_volumes {
             return Err(MoveRefusal::SizedVolume(app));
+        }
+        if admission.managed_volumes && transport == VolumeTransport::Unauthenticated {
+            return Err(MoveRefusal::InsecureVolumeTransfer(app));
         }
         if admission.managed_volumes && admission.volume_sharers {
             return Err(MoveRefusal::SharedVolume(app));
@@ -937,8 +969,59 @@ mod tests {
             target: node(target),
             mode: MoveMode::Cold,
             requested_by: "alice".into(),
+            transport: VolumeTransport::NodeCertificates,
             at_unix_ms: 1,
         }
+    }
+
+    /// #657 step 2 review, S2-4: a volume is pulled by the target over the
+    /// source's API. Without node certificates nothing proves which node
+    /// pulls it, so a volume move is refused before it starts unless the
+    /// leader's node config opts in for development.
+    #[test]
+    fn a_volume_move_without_node_certificates_is_refused_unless_opted_in() {
+        let volumes = Admission {
+            managed_volumes: true,
+            ..admission()
+        };
+        let over = |transport| MoveChange::Request {
+            replica: web(0),
+            source: node("a"),
+            target: node("b"),
+            mode: MoveMode::Cold,
+            requested_by: "alice".into(),
+            transport,
+            at_unix_ms: 1,
+        };
+        let mut moves = Moves::default();
+        assert_eq!(
+            moves.apply(&over(VolumeTransport::Unauthenticated), &volumes),
+            Err(MoveRefusal::InsecureVolumeTransfer("default/web".into()))
+        );
+        assert_eq!(moves, Moves::default(), "a refusal changes nothing");
+        let message = MoveRefusal::InsecureVolumeTransfer("default/web".into()).to_string();
+        assert!(
+            message.contains("allow_insecure_volume_transfer"),
+            "{message}"
+        );
+
+        for transport in [
+            VolumeTransport::NodeCertificates,
+            VolumeTransport::InsecureOptIn,
+        ] {
+            let mut moves = Moves::default();
+            assert!(
+                moves.apply(&over(transport), &volumes).is_ok(),
+                "{transport:?}"
+            );
+        }
+        let mut moves = Moves::default();
+        assert!(
+            moves
+                .apply(&over(VolumeTransport::Unauthenticated), &admission())
+                .is_ok(),
+            "an app with no managed volume moves no data, so it needs no opt-in"
+        );
     }
 
     fn advance(moves: &mut Moves, id: MoveId, to: MovePhase) -> Result<Applied, MoveRefusal> {
@@ -1209,6 +1292,7 @@ mod tests {
             target: node("c"),
             mode: MoveMode::Cold,
             requested_by: "alice".into(),
+            transport: VolumeTransport::NodeCertificates,
             at_unix_ms: 5,
         };
         let on_b = Admission {
@@ -1259,6 +1343,7 @@ mod tests {
             target: node("c"),
             mode: MoveMode::Cold,
             requested_by: "alice".into(),
+            transport: VolumeTransport::NodeCertificates,
             at_unix_ms: 6,
         };
         moves.apply(&again, &on_b).unwrap();

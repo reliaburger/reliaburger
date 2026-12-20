@@ -627,7 +627,11 @@ refused, and so is a target whose volumes directory is on Btrfs. A moved
 file never keeps its setuid or setgid bits; sockets and FIFOs stay behind
 (the app makes them again), and extended attributes, ACLs and modification
 times aren't carried yet. Without node certificates a cluster can't tell
-which node asks for a volume, so run volume moves on a cluster with TLS.
+which node asks for a volume, so there the council refuses to start a volume
+move, and a source refuses to serve one. On a development cluster you can
+opt in with `[security] allow_insecure_volume_transfer = true` on every node
+(the leader checks it to admit the move, the source to serve the volume);
+never set it in production.
 
 The council refuses a move, and says why, for a volume app with another
 replica on the source or the target (a volume belongs to its app on each

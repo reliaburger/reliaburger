@@ -501,7 +501,7 @@ pub struct Compatibility {
 /// `POST /v1/moves/report` between nodes. A node's `move-fence.json` is new
 /// durable node state at schema 1, with the council generation it belongs
 /// to. Step 2 adds `MoveRecord::carries_volumes` and `volumes`, the
-/// `Imported` and `Importing` reports,
+/// `Imported` and `Importing` reports, the request's `transport`,
 /// each order's `volumes` and `peer`, and the node-to-node
 /// `GET /v1/moves/{id}/volumes[/chunk]` a target fetches a source's frozen
 /// copy over.
