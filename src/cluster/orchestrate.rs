@@ -12245,6 +12245,108 @@ image = "web:v1"
         assert_eq!(changes(&recorded), ["started", "timed_out", "drained"]);
     }
 
+    /// #659 with #3098: what "drained" in the timeline waits for, and what
+    /// it doesn't. It waits for the node to report the moved replica gone.
+    /// It doesn't wait for the app's budget step: a step that spends 1 of
+    /// `max_unavailable` is held until the replacement serves, which can be
+    /// long after the node is empty. The node is drained all the same, and
+    /// says so once; the step's release says nothing more.
+    #[tokio::test]
+    async fn drained_follows_the_node_and_not_the_budget_step_a_slow_replacement_still_holds() {
+        use crate::bun::events::EventStore;
+        use crate::cluster::drain::{DrainWorkload, NodeActivity};
+
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        let mut spec = app_spec(100, 2);
+        spec.deploy = Some(toml::from_str("max_unavailable = 1\n").unwrap());
+        desired.apps.insert(app.clone(), spec);
+        let events = Arc::new(tokio::sync::RwLock::new(EventStore::new()));
+        let mut observer = crate::cluster::drain_events::DrainObserver::default();
+        record_drain_changes(&mut observer, &desired, &BTreeMap::new(), 1, Some(&events)).await;
+        // n1 and n2 run it; n1 drains, and its replacement is placed on n3.
+        desired
+            .scheduling
+            .insert(app.clone(), placed_on(&["n1", "n2", "n3"]));
+        drain_node(&mut desired, "n1", false);
+        let runs = |replicas: &[u32]| {
+            let replicas = replicas
+                .iter()
+                .map(|ordinal| DrainWorkload {
+                    app: app.clone(),
+                    ordinal: *ordinal,
+                })
+                .collect();
+            let activity = NodeActivity {
+                replicas,
+                job_chunks: BTreeMap::new(),
+            };
+            BTreeMap::from([("n1".to_string(), Some(activity))])
+        };
+        let changes = |recorded: &[crate::bun::events::ClusterEvent]| -> Vec<String> {
+            recorded
+                .iter()
+                .filter(|event| event.kind == crate::bun::events::EventKind::Drain)
+                .map(|event| event.details["change"].clone())
+                .collect()
+        };
+        let steps = |desired: &DesiredState| {
+            desired
+                .rollouts
+                .get(&app)
+                .map_or(0, |rollouts| rollouts.relocating.len())
+        };
+        // The replacement on n3 doesn't serve yet. The app may be one
+        // short, so n1's replica gets a step that spends the budget.
+        let slow = || {
+            let mut cache = three_nodes();
+            cache.record_serving_instance(&NodeId::new("n1"), &app, 0);
+            cache.record_serving_instance(&NodeId::new("n2"), &app, 1);
+            cache
+        };
+        record_drain_changes(&mut observer, &desired, &runs(&[0]), 2, Some(&events)).await;
+        let mut cache = slow();
+        assert_eq!(grant_drain_steps(&mut desired, &cache), 1);
+        assert_eq!(desired.rollouts[&app].relocating[0].unavailable, 1);
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3"]);
+        desired
+            .scheduling
+            .insert(app.clone(), decisions[0].placements.clone());
+        assert_eq!(
+            placed_pairs(&decisions, &app),
+            [("n2".to_string(), 1), ("n3".to_string(), 2)]
+        );
+
+        // n1 is still stopping it: not drained.
+        record_drain_changes(&mut observer, &desired, &runs(&[0]), 3, Some(&events)).await;
+        assert_eq!(
+            changes(&events.read().await.recent(10, None, None)),
+            ["started"]
+        );
+
+        // n1 reports it gone, and n3 still doesn't serve. The step is held,
+        // and the node is drained.
+        let mut cache = three_nodes();
+        cache.record_serving_instance(&NodeId::new("n2"), &app, 1);
+        assert_eq!(grant_drain_steps(&mut desired, &cache), 0);
+        assert_eq!(steps(&desired), 1, "the app is still one short");
+        record_drain_changes(&mut observer, &desired, &runs(&[]), 4, Some(&events)).await;
+        assert_eq!(
+            changes(&events.read().await.recent(10, None, None)),
+            ["started", "drained"]
+        );
+
+        // n3 serves: the step is released, and nothing more is said.
+        cache.record_serving_instance(&NodeId::new("n3"), &app, 2);
+        assert_eq!(grant_drain_steps(&mut desired, &cache), 0);
+        assert_eq!(steps(&desired), 0);
+        record_drain_changes(&mut observer, &desired, &runs(&[]), 5, Some(&events)).await;
+        assert_eq!(
+            changes(&events.read().await.recent(10, None, None)),
+            ["started", "drained"]
+        );
+    }
+
     /// The leader's tick records a drain's changes in its events ring: the
     /// drain's own life as `drain` events on the node, each blocked app as
     /// a `placement` decision about that app.
