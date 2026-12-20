@@ -122,6 +122,8 @@ pub enum EventKind {
     Autoscale,
     /// A node was cordoned for a reason, or a reason was cleared (#2106).
     Cordon,
+    /// A node's drain started, timed out, finished or ended (#659).
+    Drain,
 }
 
 /// Importance of an event.

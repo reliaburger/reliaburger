@@ -251,10 +251,22 @@ pub(super) async fn node_drain_handler(
         Ok(set_by) => set_by,
         Err(response) => return response,
     };
+    let timeout_secs = request
+        .timeout_secs
+        .unwrap_or(crate::cluster::drain::DEFAULT_TIMEOUT_SECS);
+    // The record's message says what was asked, so the timeline reads
+    // without opening the record (#659).
+    let summary = format!(
+        "timeout {}{}",
+        crate::cluster::drain_events::duration_words(timeout_secs),
+        if request.force { ", forced" } else { "" }
+    );
     crate::bun::audit::annotate(crate::bun::audit::AuditNote {
         details: std::collections::BTreeMap::from([
             ("target_node".to_string(), node.clone()),
             ("force".to_string(), request.force.to_string()),
+            ("timeout_secs".to_string(), timeout_secs.to_string()),
+            (crate::bun::audit::SUMMARY_KEY.to_string(), summary),
         ]),
         ..crate::bun::audit::AuditNote::default()
     });
@@ -263,9 +275,7 @@ pub(super) async fn node_drain_handler(
         node_id: node.clone(),
         set_by,
         started_at_unix_secs: now,
-        timeout_secs: request
-            .timeout_secs
-            .unwrap_or(crate::cluster::drain::DEFAULT_TIMEOUT_SECS),
+        timeout_secs,
         force: request.force,
     };
     if let Err(response) = write(council, start).await {

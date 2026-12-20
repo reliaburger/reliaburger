@@ -820,9 +820,17 @@ async fn record_route(
         (Some(app), Some(namespace)) => format!(" {app} in {namespace}"),
         (Some(app), None) => format!(" {app}"),
         (None, Some(namespace)) => format!(" in {namespace}"),
-        (None, None) => String::new(),
+        // An action on a node names it: a cordon, a drain, a decommission.
+        (None, None) => details
+            .get("target_node")
+            .map(|node| format!(" {node}"))
+            .unwrap_or_default(),
     };
-    let message = format!("{}{target} by {token_name}", route.action);
+    let summary = details
+        .remove(crate::bun::audit::SUMMARY_KEY)
+        .map(|summary| format!(" ({summary})"))
+        .unwrap_or_default();
+    let message = format!("{}{target} by {token_name}{summary}", route.action);
     record_caller_action(
         state,
         auth,

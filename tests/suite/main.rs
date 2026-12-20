@@ -61,6 +61,7 @@ mod dev_robustness;
 mod dns;
 mod doc_snippets;
 mod documented_manifests;
+mod drain_timeline;
 mod endpoint_withdrawal;
 mod error_chains;
 mod exec_attach;

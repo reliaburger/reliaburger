@@ -19,6 +19,7 @@ pub mod cordon;
 pub mod deploy_backoff;
 pub mod directory;
 pub mod drain;
+pub mod drain_events;
 pub mod http;
 pub mod identity;
 pub mod orchestrate;

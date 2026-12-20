@@ -498,6 +498,9 @@ pub struct Compatibility {
 /// cordon reason, and `RaftRequest::DrainStart` and `DrainEnd`; and
 /// `DrainStatus::stopping` and `awaiting_report`, which a follower relays
 /// from the leader's answer to `GET /v1/nodes/{node}/drain`.
+/// Drains in the timeline (#659): the `drain` event kind, which nodes
+/// exchange in `GET /v1/events` and a follower can't decode before this
+/// release. Nothing durable carries it: the audit log never records one.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

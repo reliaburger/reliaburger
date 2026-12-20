@@ -291,6 +291,13 @@ pub fn newest(mut records: Vec<AuditRecord>, limit: usize) -> Vec<AuditRecord> {
     records
 }
 
+/// The [`AuditNote`] detail a handler sets to say, in a few words, what the
+/// request asked for beyond its target: a drain's timeout and whether it's
+/// forced. The audit layer moves it out of the details and into the
+/// record's message, in brackets, so `relish timeline` reads without
+/// opening the record.
+pub const SUMMARY_KEY: &str = "summary";
+
 /// Facts a handler adds to the record its route's audit makes: the
 /// namespace a manifest named, the node a decommission targets, the id of
 /// the lease it created. Path parameters are picked up without one.

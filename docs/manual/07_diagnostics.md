@@ -480,8 +480,8 @@ relish timeline --since 10m --until 1762560000
 ```
 
 It merges three sources into one list, newest first: each node's events
-(deploys, restarts, health, placement, alerts, faults, audited operations),
-the audit log (applies, policy changes, refused deploys, faults, tokens,
+(deploys, restarts, health, placement, alerts, faults, cordons, drains,
+audited operations), the audit log (applies, policy changes, refused deploys, faults, tokens,
 including the ones that have left the events ring) and, with `--app`, the
 app's deploy history. `--since` and `--until` take a duration or epoch
 seconds, and a window covers at most a day; `--limit` (100 by default, at most
@@ -529,6 +529,9 @@ have no node.
 | `placement.volume_home` | An app with managed volumes went back to the nodes that hold them |
 | `placement.short` | Some replicas found no node, and why: the first constraint none met. With `unreachable`, the only ones missing sit on that node, which the leader can't reach: the app is unknown there, not short |
 | `placement.quota_blocked` | The namespace quota has no room for the app |
+| `placement.drain_moved` | A drain moved a replica off its node: its replacement was placed elsewhere first (that `placement.scored` names it under `leaving`), and the old replica stopped once the app had the serving replicas it needs without it. `stopped` names the replica and the node |
+| `placement.drain_blocked` | The app keeps its data on a draining node, so its replica stays and blocks the drain until `relish drain --force` or `relish uncordon`. `blocker` is `managed_volume` or `host_path` |
+| `placement.drain_forced` | A forced drain stopped a replica that couldn't move. Its data stays on the node, nothing starts it elsewhere, and it starts there again once the drain ends |
 | `restart.process_exited` | The process stopped, so the node restarted it within the restart budget, after the backoff |
 | `restart.start_failed` | The runtime couldn't start the instance, so the node cleaned up and tried again |
 | `restart.health_failed` | The instance failed `threshold` health probes in a row, so the node withdrew it from traffic, and it went on failing for `restart_after`, so the node restarted it. The evidence names the probe, `not_ready_seconds` and `restart_after_seconds` |
@@ -542,6 +545,13 @@ have no node.
 | `deploy.refused.policy` | An enforcing policy denied the apply |
 | `deploy.refused.owner` | The apply named an owner the caller can't speak for |
 | `deploy.refused.council` | The council refused the write: a lease, an owner elsewhere, a quota |
+
+A placement on a cluster with cordoned nodes says so. `placement.scored`,
+`placement.jobs_yield_to_apps`, `placement.daemon` and `placement.short` carry
+`cordoned`, the nodes left out and why, as in `node-2 (drain), node-3
+(operator, upgrade)`. So "no room" on a cluster with a drained node explains
+itself. [Taking a node out of service](12_operations.md#taking-a-node-out-of-service)
+shows a drain's whole timeline.
 
 The leader records one placement decision per app per change; a pass that
 changes nothing records nothing. Jobs and task arrays don't record

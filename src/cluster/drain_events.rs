@@ -1,0 +1,1056 @@
+//! What a drain leaves in the incident timeline (#659).
+//!
+//! The API's audit layer already records who asked for a cordon, a drain
+//! or an uncordon. This module records what no request can say, because it
+//! happens afterwards: what the drain found on the node, which replicas
+//! block it and why, which a forced drain stopped, that it timed out, that
+//! the node is drained, and how things stood when the drain ended.
+//!
+//! Nothing here is stored. The leader's scheduling loop reads each drain's
+//! [`DrainStatus`] every tick, and [`DrainObserver`] compares it with the
+//! one it saw the tick before, exactly as the loop does for the cordon
+//! record. Each difference becomes a [`DrainEvent`], which the loop puts in
+//! its node's events ring, where `relish timeline` finds it. A new leader
+//! starts from what it first sees and says nothing about it: the previous
+//! leader already did.
+//!
+//! Every sentence a person reads about a drain in the timeline is written
+//! in this file, so its wording has one place.
+//!
+//! The details key `change` names what happened (`started`, `timed_out`,
+//! `drained`, `ended`). #657's moves will record theirs the same way, as
+//! `move` events beside these.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::drain::{BlockedWorkload, Blocker, DrainPhase, DrainStatus, DrainWorkload, ForcedStop};
+use crate::bun::decisions::Decision;
+use crate::bun::events::{EventKind, EventSeverity};
+use crate::meat::types::AppId;
+
+/// The `details` key that says which change a `drain` event records.
+pub const CHANGE_KEY: &str = "change";
+
+/// How many apps a drain event lists under `details.workloads` before it
+/// counts the rest.
+const WORKLOADS_LISTED: usize = 12;
+
+/// One thing to record about a drain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrainEvent {
+    /// `Drain` for the drain's own life, `Placement` for a decision about
+    /// one app's replicas.
+    pub kind: EventKind,
+    /// The node being drained.
+    pub node: String,
+    /// The app it's about, when it's about one.
+    pub app: Option<AppId>,
+    /// How much it matters.
+    pub severity: EventSeverity,
+    /// What happened, in words.
+    pub message: String,
+    /// The machine-readable facts, and the decision's rule when it's one.
+    pub details: BTreeMap<String, String>,
+}
+
+/// What the leader last saw of one node's drain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seen {
+    status: DrainStatus,
+    /// Whether this drain's timeout has been recorded. A drain times out
+    /// once, however long it then stays timed out.
+    said_timed_out: bool,
+    /// Whether the node has been recorded as drained. A report that goes
+    /// missing for a tick takes the status back to draining, and its return
+    /// mustn't say "drained" twice.
+    said_drained: bool,
+    /// Every app the drain has touched since this leader first saw it, so
+    /// an app that has already moved still finds the drain's later events.
+    apps: BTreeSet<AppId>,
+}
+
+/// The leader's memory of the cluster's drains between two ticks.
+#[derive(Debug, Default)]
+pub struct DrainObserver {
+    /// `None` until this leader first looks.
+    seen: Option<BTreeMap<String, Seen>>,
+}
+
+impl DrainObserver {
+    /// Forget everything: this node no longer leads.
+    pub fn forget(&mut self) {
+        self.seen = None;
+    }
+
+    /// What changed since the last look, given every drain's status `now`
+    /// (by node) at `now_unix_secs`, and remember `now`.
+    pub fn observe(
+        &mut self,
+        now: &BTreeMap<String, DrainStatus>,
+        now_unix_secs: u64,
+    ) -> Vec<DrainEvent> {
+        let Some(seen) = self.seen.as_mut() else {
+            // The first look as leader: the previous leader recorded how
+            // things got here.
+            let seeded = now
+                .iter()
+                .map(|(node, status)| {
+                    let seen = Seen {
+                        status: status.clone(),
+                        said_timed_out: status.phase == DrainPhase::TimedOut,
+                        said_drained: status.phase == DrainPhase::Drained,
+                        apps: apps_of(status),
+                    };
+                    (node.clone(), seen)
+                })
+                .collect();
+            self.seen = Some(seeded);
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        let gone: Vec<String> = seen
+            .keys()
+            .filter(|node| !now.contains_key(*node))
+            .cloned()
+            .collect();
+        for node in gone {
+            if let Some(before) = seen.remove(&node) {
+                events.push(ended_event(&before));
+            }
+        }
+        for (node, status) in now {
+            let before = seen.get(node);
+            // `relish drain` on a node already draining writes a new
+            // record: a new start, with its own timeout.
+            let same = before.is_some_and(|before| same_drain(&before.status, status));
+            let mut next = Seen {
+                status: status.clone(),
+                said_timed_out: same && before.is_some_and(|before| before.said_timed_out),
+                said_drained: same && before.is_some_and(|before| before.said_drained),
+                apps: before.map(|before| before.apps.clone()).unwrap_or_default(),
+            };
+            next.apps.extend(apps_of(status));
+            let no_blocked = Vec::new();
+            let no_stopped = Vec::new();
+            let was_blocked = before.map_or(&no_blocked, |before| &before.status.blocked);
+            let was_stopped = before.map_or(&no_stopped, |before| &before.status.stopped);
+            let newly_stopped: Vec<&ForcedStop> = status
+                .stopped
+                .iter()
+                .filter(|stop| !was_stopped.contains(stop))
+                .collect();
+            let newly_blocked: Vec<&BlockedWorkload> = still_blocked(status)
+                .filter(|blocked| !was_blocked.contains(blocked))
+                .collect();
+            if !same {
+                events.push(started_event(
+                    status,
+                    before.is_some(),
+                    newly_stopped.len(),
+                    &next.apps,
+                ));
+            }
+            events.extend(blocked_events(node, &newly_blocked));
+            events.extend(forced_stop_events(node, &newly_stopped));
+            match status.phase {
+                DrainPhase::TimedOut if !next.said_timed_out => {
+                    next.said_timed_out = true;
+                    events.push(timed_out_event(status, &next.apps));
+                }
+                DrainPhase::Drained if !next.said_drained => {
+                    next.said_drained = true;
+                    events.push(drained_event(status, now_unix_secs, &next.apps));
+                }
+                _ => {}
+            }
+            seen.insert(node.clone(), next);
+        }
+        events
+    }
+}
+
+/// Whether two statuses are of the same drain record, not of a drain
+/// started again on the same node.
+fn same_drain(before: &DrainStatus, now: &DrainStatus) -> bool {
+    before.started_at_unix_secs == now.started_at_unix_secs
+        && before.deadline_unix_secs == now.deadline_unix_secs
+        && before.force == now.force
+        && before.set_by == now.set_by
+}
+
+/// The replicas that block the drain and that it hasn't been forced to
+/// stop. A forced stop is recorded a pass before the leader drops its
+/// placement, and for that pass the replica is listed as both.
+fn still_blocked(status: &DrainStatus) -> impl Iterator<Item = &BlockedWorkload> {
+    status.blocked.iter().filter(|blocked| {
+        !status
+            .stopped
+            .iter()
+            .any(|stop| stop.app == blocked.app && stop.ordinal == blocked.ordinal)
+    })
+}
+
+/// Every app with a replica the drain names.
+fn apps_of(status: &DrainStatus) -> BTreeSet<AppId> {
+    let workloads = status
+        .moving
+        .iter()
+        .chain(&status.stays)
+        .chain(&status.stopping)
+        .map(|workload| &workload.app);
+    workloads
+        .chain(status.blocked.iter().map(|blocked| &blocked.app))
+        .chain(status.stopped.iter().map(|stop| &stop.app))
+        .cloned()
+        .collect()
+}
+
+/// The instance name of replica `ordinal` of `app`, as events name it.
+fn instance(app: &AppId, ordinal: u32) -> String {
+    crate::grill::InstanceIdentity::new(&app.namespace, &app.name, ordinal)
+        .instance_id()
+        .0
+}
+
+/// `1 replica` or `3 replicas`.
+fn count(number: usize, one: &str, many: &str) -> String {
+    format!("{number} {}", if number == 1 { one } else { many })
+}
+
+/// `a`, `a and b` or `a, b and c`.
+fn list_words(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// A duration as people write it: `45s`, `30m`, `1h30m`.
+pub(crate) fn duration_words(seconds: u64) -> String {
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    let mut words = String::new();
+    if hours > 0 {
+        words.push_str(&format!("{hours}h"));
+    }
+    if minutes > 0 {
+        words.push_str(&format!("{minutes}m"));
+    }
+    if seconds > 0 || words.is_empty() {
+        words.push_str(&format!("{seconds}s"));
+    }
+    words
+}
+
+/// The blocker as the drain's JSON spells it.
+fn blocker_word(blocker: Blocker) -> &'static str {
+    match blocker {
+        Blocker::ManagedVolume => "managed_volume",
+        Blocker::HostPath => "host_path",
+    }
+}
+
+/// Where a blocked replica's data is.
+fn data_home(blocker: Blocker) -> &'static str {
+    match blocker {
+        Blocker::ManagedVolume => "a managed volume",
+        Blocker::HostPath => "a host path",
+    }
+}
+
+/// The apps as `details.workloads` lists them, which is how an app's own
+/// timeline (`--app`) finds an event that names no single app.
+fn workloads(apps: &BTreeSet<AppId>) -> String {
+    let mut listed: Vec<String> = apps
+        .iter()
+        .take(WORKLOADS_LISTED)
+        .map(|app| crate::bun::decisions::workload(&app.name, &app.namespace))
+        .collect();
+    if apps.len() > WORKLOADS_LISTED {
+        listed.push(format!("+{} more", apps.len() - WORKLOADS_LISTED));
+    }
+    listed.join(",")
+}
+
+/// The details every event of a drain's own life carries.
+fn life_details(
+    change: &str,
+    status: &DrainStatus,
+    apps: &BTreeSet<AppId>,
+) -> BTreeMap<String, String> {
+    let mut details = BTreeMap::from([
+        (CHANGE_KEY.to_string(), change.to_string()),
+        ("set_by".to_string(), status.set_by.clone()),
+        (
+            "timeout_secs".to_string(),
+            status
+                .deadline_unix_secs
+                .saturating_sub(status.started_at_unix_secs)
+                .to_string(),
+        ),
+        ("force".to_string(), status.force.to_string()),
+    ]);
+    if !apps.is_empty() {
+        details.insert("workloads".to_string(), workloads(apps));
+    }
+    details
+}
+
+fn life_event(
+    status: &DrainStatus,
+    severity: EventSeverity,
+    message: String,
+    details: BTreeMap<String, String>,
+) -> DrainEvent {
+    DrainEvent {
+        kind: EventKind::Drain,
+        node: status.node.clone(),
+        app: None,
+        severity,
+        message,
+        details,
+    }
+}
+
+/// The start: what the drain found on the node. `again` when the node was
+/// already draining; `to_stop` is how many replicas this start forces.
+fn started_event(
+    status: &DrainStatus,
+    again: bool,
+    to_stop: usize,
+    apps: &BTreeSet<AppId>,
+) -> DrainEvent {
+    let blocked = still_blocked(status).count();
+    let mut found = Vec::new();
+    if !status.moving.is_empty() {
+        found.push(format!(
+            "{} to move",
+            count(status.moving.len(), "replica", "replicas")
+        ));
+    }
+    if blocked > 0 {
+        found.push(format!("{} blocked", count(blocked, "replica", "replicas")));
+    }
+    if to_stop > 0 {
+        found.push(format!(
+            "{} to stop where {}",
+            count(to_stop, "replica", "replicas"),
+            if to_stop == 1 { "it is" } else { "they are" }
+        ));
+    }
+    if !status.stays.is_empty() {
+        found.push(format!(
+            "{} {}",
+            count(status.stays.len(), "daemon set copy", "daemon set copies"),
+            if status.stays.len() == 1 {
+                "stays"
+            } else {
+                "stay"
+            }
+        ));
+    }
+    if !status.jobs.is_empty() {
+        found.push(format!(
+            "{} work there",
+            count(status.jobs.len(), "job run holds", "job runs hold")
+        ));
+    }
+    if found.is_empty() {
+        found.push("nothing to move".to_string());
+    }
+    let message = format!(
+        "drain of {} started{}{}: {}",
+        status.node,
+        if again { " again" } else { "" },
+        if status.force { ", forced" } else { "" },
+        found.join(", ")
+    );
+    let mut details = life_details("started", status, apps);
+    details.insert("moving".to_string(), status.moving.len().to_string());
+    details.insert("blocked".to_string(), blocked.to_string());
+    details.insert("stays".to_string(), status.stays.len().to_string());
+    details.insert("jobs".to_string(), status.jobs.len().to_string());
+    life_event(status, EventSeverity::Info, message, details)
+}
+
+/// What a drain still waits for, in words, and how many things that is;
+/// the same facts go into `details` by name.
+fn work_left(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> (String, usize) {
+    let names = |workloads: &[DrainWorkload]| {
+        workloads
+            .iter()
+            .map(|workload| instance(&workload.app, workload.ordinal))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let blocked: Vec<&BlockedWorkload> = still_blocked(status).collect();
+    // A replica the drain was forced to stop is stopping from the moment
+    // the stop is recorded, a pass before the leader drops its placement.
+    let mut stopping = status.stopping.clone();
+    for blocked in &status.blocked {
+        let workload = DrainWorkload {
+            app: blocked.app.clone(),
+            ordinal: blocked.ordinal,
+        };
+        let forced = status
+            .stopped
+            .iter()
+            .any(|stop| stop.app == blocked.app && stop.ordinal == blocked.ordinal);
+        if forced && !stopping.contains(&workload) {
+            stopping.push(workload);
+        }
+    }
+    let mut left = Vec::new();
+    let mut total = 0;
+    if !status.moving.is_empty() {
+        total += status.moving.len();
+        left.push(format!(
+            "{} still to move",
+            count(status.moving.len(), "replica", "replicas")
+        ));
+        details.insert("moving".to_string(), names(&status.moving));
+    }
+    if !blocked.is_empty() {
+        total += blocked.len();
+        left.push(format!(
+            "{} blocked",
+            count(blocked.len(), "replica", "replicas")
+        ));
+        let named: Vec<String> = blocked
+            .iter()
+            .map(|blocked| {
+                format!(
+                    "{} ({})",
+                    instance(&blocked.app, blocked.ordinal),
+                    blocker_word(blocked.blocker)
+                )
+            })
+            .collect();
+        details.insert("blocked".to_string(), named.join(", "));
+    }
+    if !stopping.is_empty() {
+        total += stopping.len();
+        left.push(format!(
+            "{} still stopping",
+            count(stopping.len(), "replica", "replicas")
+        ));
+        details.insert("stopping".to_string(), names(&stopping));
+    }
+    if !status.jobs.is_empty() {
+        total += status.jobs.len();
+        left.push(format!(
+            "{} still holding work",
+            count(status.jobs.len(), "job run", "job runs")
+        ));
+        let named: Vec<String> = status
+            .jobs
+            .iter()
+            .map(|held| {
+                let job = held.job.as_deref().map(|job| format!(" {job}"));
+                format!(
+                    "{}{} ({})",
+                    held.batch_id,
+                    job.unwrap_or_default(),
+                    count(held.chunks as usize, "chunk", "chunks")
+                )
+            })
+            .collect();
+        details.insert("jobs".to_string(), named.join(", "));
+    }
+    if status.awaiting_report {
+        details.insert("awaiting_report".to_string(), "true".to_string());
+        if left.is_empty() {
+            left.push("no fresh report from the node".to_string());
+        }
+    }
+    if left.is_empty() {
+        left.push("work left".to_string());
+    }
+    (list_words(&left), total)
+}
+
+/// The timeout passing with work left.
+fn timed_out_event(status: &DrainStatus, apps: &BTreeSet<AppId>) -> DrainEvent {
+    let mut details = life_details("timed_out", status, apps);
+    let (left, _) = work_left(status, &mut details);
+    let timeout = status
+        .deadline_unix_secs
+        .saturating_sub(status.started_at_unix_secs);
+    let message = format!(
+        "drain of {} timed out after {} with {left}: the node stays cordoned, the moves carry \
+         on and nothing blocked was stopped",
+        status.node,
+        duration_words(timeout)
+    );
+    life_event(status, EventSeverity::Warning, message, details)
+}
+
+/// The node running nothing a drain waits for.
+fn drained_event(status: &DrainStatus, now_unix_secs: u64, apps: &BTreeSet<AppId>) -> DrainEvent {
+    let took = now_unix_secs.saturating_sub(status.started_at_unix_secs);
+    let stopped = status.stopped.len();
+    let forced = if stopped == 0 {
+        String::new()
+    } else {
+        format!(
+            "{} stopped by --force with {} data left in place; ",
+            count(stopped, "replica", "replicas"),
+            if stopped == 1 { "its" } else { "their" }
+        )
+    };
+    let message = format!(
+        "{node} is drained after {}: {forced}it stays cordoned until relish uncordon {node}",
+        duration_words(took),
+        node = status.node
+    );
+    let mut details = life_details("drained", status, apps);
+    details.insert("duration_secs".to_string(), took.to_string());
+    details.insert("forced_stops".to_string(), stopped.to_string());
+    details.insert("stays".to_string(), status.stays.len().to_string());
+    life_event(status, EventSeverity::Info, message, details)
+}
+
+/// The drain's record going away, with how things stood when it did.
+fn ended_event(before: &Seen) -> DrainEvent {
+    let status = &before.status;
+    let mut details = life_details("ended", status, &before.apps);
+    details.insert(
+        "phase".to_string(),
+        match status.phase {
+            DrainPhase::Draining => "draining",
+            DrainPhase::Drained => "drained",
+            DrainPhase::TimedOut => "timed_out",
+        }
+        .to_string(),
+    );
+    let mut message = if status.phase == DrainPhase::Drained {
+        format!("drain of {} ended: the node was drained", status.node)
+    } else {
+        let (left, total) = work_left(status, &mut details);
+        if total == 0 {
+            format!(
+                "drain of {} ended before the node reported it had stopped everything",
+                status.node
+            )
+        } else {
+            format!(
+                "drain of {} ended with {left}: {}",
+                status.node,
+                if total == 1 {
+                    "it stays where it is"
+                } else {
+                    "they stay where they are"
+                }
+            )
+        }
+    };
+    let stopped = status.stopped.len();
+    if stopped > 0 {
+        details.insert("forced_stops".to_string(), stopped.to_string());
+        message.push_str(&format!(
+            "; the {} it stopped by --force {} there again",
+            count(stopped, "replica", "replicas"),
+            if stopped == 1 { "starts" } else { "start" }
+        ));
+    }
+    life_event(status, EventSeverity::Info, message, details)
+}
+
+/// One decision per app whose replicas newly block the drain of `node`.
+fn blocked_events(node: &str, blocked: &[&BlockedWorkload]) -> Vec<DrainEvent> {
+    let mut by_app: BTreeMap<&AppId, Vec<&BlockedWorkload>> = BTreeMap::new();
+    for workload in blocked {
+        by_app.entry(&workload.app).or_default().push(workload);
+    }
+    by_app
+        .into_iter()
+        .filter_map(|(app, replicas)| {
+            // One spec, so one blocker for every replica of the app.
+            let blocker = replicas.first()?.blocker;
+            let names: Vec<String> = replicas
+                .iter()
+                .map(|replica| instance(app, replica.ordinal))
+                .collect();
+            let one = names.len() == 1;
+            let mut decision = Decision::new("placement.drain_blocked")
+                .with("blocker", blocker_word(blocker))
+                .with("draining", node);
+            for name in &names {
+                decision = decision.with(name.clone(), format!("{node}: {blocker}"));
+            }
+            Some(DrainEvent {
+                kind: EventKind::Placement,
+                node: node.to_string(),
+                app: Some(app.clone()),
+                severity: EventSeverity::Warning,
+                message: format!(
+                    "{app} blocks the drain of {node}: {} {} data in {} there, and {} until \
+                     --force or uncordon",
+                    list_words(&names),
+                    if one { "keeps its" } else { "keep their" },
+                    data_home(blocker),
+                    if one { "stays" } else { "stay" },
+                ),
+                details: decision.into_details(),
+            })
+        })
+        .collect()
+}
+
+/// One decision per app whose replicas a forced drain of `node` newly
+/// stops. A stop, never a move: the data stays where it is.
+fn forced_stop_events(node: &str, stops: &[&ForcedStop]) -> Vec<DrainEvent> {
+    let mut by_app: BTreeMap<&AppId, Vec<&ForcedStop>> = BTreeMap::new();
+    for stop in stops {
+        by_app.entry(&stop.app).or_default().push(stop);
+    }
+    by_app
+        .into_iter()
+        .filter_map(|(app, replicas)| {
+            let blocker = replicas.first()?.blocker;
+            let names: Vec<String> = replicas
+                .iter()
+                .map(|replica| instance(app, replica.ordinal))
+                .collect();
+            let one = names.len() == 1;
+            let stopped: Vec<String> = names
+                .iter()
+                .map(|name| format!("{name} on {node}"))
+                .collect();
+            let decision = Decision::new("placement.drain_forced")
+                .with("blocker", blocker_word(blocker))
+                .with("draining", node)
+                .with("stopped", stopped.join(", "));
+            Some(DrainEvent {
+                kind: EventKind::Placement,
+                node: node.to_string(),
+                app: Some(app.clone()),
+                severity: EventSeverity::Warning,
+                message: format!(
+                    "forced drain of {node} stops {}, not moved: {} data stays in {} there, \
+                     and {} there again after uncordon",
+                    list_words(&names),
+                    if one { "its" } else { "their" },
+                    data_home(blocker),
+                    if one { "it starts" } else { "they start" },
+                ),
+                details: decision.into_details(),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(node: &str) -> DrainStatus {
+        DrainStatus {
+            node: node.to_string(),
+            phase: DrainPhase::Draining,
+            set_by: "alice".to_string(),
+            started_at_unix_secs: 1_000,
+            deadline_unix_secs: 1_000 + 1_800,
+            force: false,
+            moving: Vec::new(),
+            blocked: Vec::new(),
+            stopped: Vec::new(),
+            stays: Vec::new(),
+            jobs: Vec::new(),
+            stopping: Vec::new(),
+            awaiting_report: false,
+        }
+    }
+
+    fn workload(app: &str, ordinal: u32) -> DrainWorkload {
+        DrainWorkload {
+            app: AppId::new(app, "default"),
+            ordinal,
+        }
+    }
+
+    fn blocked(app: &str, ordinal: u32, blocker: Blocker) -> BlockedWorkload {
+        BlockedWorkload {
+            app: AppId::new(app, "default"),
+            ordinal,
+            blocker,
+        }
+    }
+
+    fn one(status: DrainStatus) -> BTreeMap<String, DrainStatus> {
+        BTreeMap::from([(status.node.clone(), status)])
+    }
+
+    /// An observer that has already looked at a cluster with no drains, as
+    /// a leader that has been leading for a while has.
+    fn leading() -> DrainObserver {
+        let mut observer = DrainObserver::default();
+        assert!(observer.observe(&BTreeMap::new(), 0).is_empty());
+        observer
+    }
+
+    fn changes(events: &[DrainEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .map(|event| {
+                event
+                    .details
+                    .get(CHANGE_KEY)
+                    .or_else(|| event.details.get("rule"))
+                    .map(String::as_str)
+                    .unwrap_or("?")
+            })
+            .collect()
+    }
+
+    /// A new leader reads drains its predecessor already recorded. It
+    /// seeds its memory and says nothing, as it does for the cordon record.
+    #[test]
+    fn a_new_leaders_first_look_records_nothing() {
+        let mut observer = DrainObserver::default();
+        let mut draining = status("n1");
+        draining.blocked = vec![blocked("db", 0, Blocker::ManagedVolume)];
+        assert!(observer.observe(&one(draining.clone()), 1_010).is_empty());
+        // And nothing on the next tick either: nothing changed.
+        assert!(observer.observe(&one(draining), 1_011).is_empty());
+    }
+
+    #[test]
+    fn a_node_that_stops_leading_forgets_what_it_saw() {
+        let mut observer = leading();
+        observer.forget();
+        // Leading again, its first look only seeds.
+        assert!(observer.observe(&one(status("n1")), 1_010).is_empty());
+    }
+
+    /// The start says what the drain found on the node, which the audit
+    /// record of the request can't: that's written before anything moves.
+    #[test]
+    fn a_drain_that_starts_says_what_it_found_on_the_node() {
+        let mut observer = leading();
+        let mut draining = status("n1");
+        draining.moving = vec![workload("web", 0), workload("web", 2)];
+        draining.stays = vec![workload("logs", 4)];
+        let events = observer.observe(&one(draining), 1_001);
+        assert_eq!(changes(&events), ["started"]);
+        let started = &events[0];
+        assert_eq!(started.kind, EventKind::Drain);
+        assert_eq!(started.node, "n1");
+        assert_eq!(started.app, None);
+        assert_eq!(started.severity, EventSeverity::Info);
+        assert_eq!(
+            started.message,
+            "drain of n1 started: 2 replicas to move, 1 daemon set copy stays"
+        );
+        assert_eq!(started.details["set_by"], "alice");
+        assert_eq!(started.details["timeout_secs"], "1800");
+        assert_eq!(started.details["force"], "false");
+        assert_eq!(started.details["moving"], "2");
+        assert_eq!(started.details["blocked"], "0");
+        assert_eq!(started.details["stays"], "1");
+        // An app's own timeline (`--app web`) finds the drain through the
+        // same key an apply lists its workloads under.
+        assert_eq!(started.details["workloads"], "logs@default,web@default");
+        assert!(crate::bun::audit::touched_app(
+            None,
+            &started.details,
+            "web"
+        ));
+    }
+
+    /// Every event of a drain's life names the apps it has touched, so an
+    /// app that has already moved still sees the drain end.
+    #[test]
+    fn a_drains_later_events_still_name_the_apps_that_moved() {
+        let mut observer = leading();
+        let mut draining = status("n1");
+        draining.moving = vec![workload("web", 0)];
+        observer.observe(&one(draining.clone()), 1_001);
+        draining.moving.clear();
+        draining.phase = DrainPhase::Drained;
+        let drained = observer.observe(&one(draining), 1_100);
+        assert_eq!(drained[0].details["workloads"], "web@default");
+        let ended = observer.observe(&BTreeMap::new(), 1_200);
+        assert_eq!(ended[0].details["workloads"], "web@default");
+    }
+
+    #[test]
+    fn a_drain_of_a_node_with_nothing_to_move_says_so() {
+        let mut observer = leading();
+        let mut empty = status("n1");
+        empty.phase = DrainPhase::Drained;
+        let events = observer.observe(&one(empty), 1_001);
+        assert_eq!(changes(&events), ["started", "drained"]);
+        assert_eq!(events[0].message, "drain of n1 started: nothing to move");
+    }
+
+    /// A replica whose data is on the node blocks the drain. That's a
+    /// decision about the app, so it carries a rule, names the app (the
+    /// app's own timeline shows it) and says why.
+    #[test]
+    fn a_blocked_replica_is_a_decision_that_names_its_blocker() {
+        let mut observer = leading();
+        let mut draining = status("n1");
+        draining.blocked = vec![
+            blocked("db", 0, Blocker::ManagedVolume),
+            blocked("db", 1, Blocker::ManagedVolume),
+            blocked("cache", 0, Blocker::HostPath),
+        ];
+        let events = observer.observe(&one(draining.clone()), 1_001);
+        assert_eq!(
+            changes(&events),
+            [
+                "started",
+                "placement.drain_blocked",
+                "placement.drain_blocked"
+            ]
+        );
+        assert_eq!(events[0].message, "drain of n1 started: 3 replicas blocked");
+        let cache = &events[1];
+        assert_eq!(cache.kind, EventKind::Placement);
+        assert_eq!(cache.app, Some(AppId::new("cache", "default")));
+        assert_eq!(cache.severity, EventSeverity::Warning);
+        assert_eq!(
+            cache.message,
+            "default/cache blocks the drain of n1: default__cache-0 keeps its data in a host \
+             path there, and stays until --force or uncordon"
+        );
+        assert_eq!(
+            cache.details,
+            BTreeMap::from([
+                ("rule".to_string(), "placement.drain_blocked".to_string()),
+                ("blocker".to_string(), "host_path".to_string()),
+                ("draining".to_string(), "n1".to_string()),
+                (
+                    "default__cache-0".to_string(),
+                    "n1: keeps its data in a host path on this node".to_string()
+                ),
+            ])
+        );
+        let db = &events[2];
+        assert_eq!(db.app, Some(AppId::new("db", "default")));
+        assert_eq!(
+            db.message,
+            "default/db blocks the drain of n1: default__db-0 and default__db-1 keep their \
+             data in a managed volume there, and stay until --force or uncordon"
+        );
+        assert_eq!(db.details["blocker"], "managed_volume");
+        assert!(db.details.contains_key("default__db-0"));
+        assert!(db.details.contains_key("default__db-1"));
+
+        // Still blocked a tick later: said once.
+        assert!(observer.observe(&one(draining), 1_002).is_empty());
+    }
+
+    /// The timeout is recorded once, when it passes, with what's left.
+    #[test]
+    fn a_timeout_is_recorded_once_with_what_is_left() {
+        let mut observer = leading();
+        let mut draining = status("n1");
+        draining.moving = vec![workload("web", 2)];
+        draining.blocked = vec![blocked("db", 0, Blocker::ManagedVolume)];
+        observer.observe(&one(draining.clone()), 1_001);
+
+        draining.phase = DrainPhase::TimedOut;
+        let events = observer.observe(&one(draining.clone()), 2_800);
+        assert_eq!(changes(&events), ["timed_out"]);
+        let timed_out = &events[0];
+        assert_eq!(timed_out.kind, EventKind::Drain);
+        assert_eq!(timed_out.severity, EventSeverity::Warning);
+        assert_eq!(
+            timed_out.message,
+            "drain of n1 timed out after 30m with 1 replica still to move and 1 replica \
+             blocked: the node stays cordoned, the moves carry on and nothing blocked was stopped"
+        );
+        assert_eq!(timed_out.details["moving"], "default__web-2");
+        assert_eq!(
+            timed_out.details["blocked"],
+            "default__db-0 (managed_volume)"
+        );
+        assert_eq!(timed_out.details["timeout_secs"], "1800");
+
+        assert!(observer.observe(&one(draining), 2_801).is_empty());
+    }
+
+    /// `relish drain --force` on a draining node starts the drain again
+    /// with the stops recorded. Each stopped replica is a decision, and
+    /// it's never called a move.
+    #[test]
+    fn forcing_a_drain_records_each_stop_and_why_it_could_not_move() {
+        let mut observer = leading();
+        let mut draining = status("n1");
+        draining.blocked = vec![blocked("db", 0, Blocker::ManagedVolume)];
+        observer.observe(&one(draining.clone()), 1_001);
+        draining.phase = DrainPhase::TimedOut;
+        observer.observe(&one(draining.clone()), 2_800);
+
+        // Forced: a new start, the stop recorded, the placement not yet
+        // dropped by the leader's pass.
+        let mut forced = draining.clone();
+        forced.phase = DrainPhase::Draining;
+        forced.set_by = "bob".to_string();
+        forced.started_at_unix_secs = 2_900;
+        forced.deadline_unix_secs = 2_900 + 600;
+        forced.force = true;
+        forced.stopped = vec![ForcedStop {
+            app: AppId::new("db", "default"),
+            ordinal: 0,
+            blocker: Blocker::ManagedVolume,
+        }];
+        let events = observer.observe(&one(forced.clone()), 2_901);
+        assert_eq!(changes(&events), ["started", "placement.drain_forced"]);
+        assert_eq!(
+            events[0].message,
+            "drain of n1 started again, forced: 1 replica to stop where it is"
+        );
+        assert_eq!(events[0].details["force"], "true");
+        assert_eq!(events[0].details["set_by"], "bob");
+        let stop = &events[1];
+        assert_eq!(stop.kind, EventKind::Placement);
+        assert_eq!(stop.app, Some(AppId::new("db", "default")));
+        assert_eq!(stop.severity, EventSeverity::Warning);
+        assert_eq!(
+            stop.message,
+            "forced drain of n1 stops default__db-0, not moved: its data stays in a managed \
+             volume there, and it starts there again after uncordon"
+        );
+        assert_eq!(
+            stop.details,
+            BTreeMap::from([
+                ("rule".to_string(), "placement.drain_forced".to_string()),
+                ("blocker".to_string(), "managed_volume".to_string()),
+                ("draining".to_string(), "n1".to_string()),
+                ("stopped".to_string(), "default__db-0 on n1".to_string()),
+            ])
+        );
+
+        // The pass drops the placement and the node reports it gone.
+        forced.blocked.clear();
+        forced.phase = DrainPhase::Drained;
+        let events = observer.observe(&one(forced.clone()), 2_960);
+        assert_eq!(changes(&events), ["drained"]);
+        assert_eq!(
+            events[0].message,
+            "n1 is drained after 1m: 1 replica stopped by --force with its data left in place; \
+             it stays cordoned until relish uncordon n1"
+        );
+        assert_eq!(events[0].details["duration_secs"], "60");
+        assert_eq!(events[0].details["forced_stops"], "1");
+    }
+
+    /// A forced drain whose timeout passes before the node has stopped
+    /// what it was told to stop says that's what is left.
+    #[test]
+    fn a_forced_stop_the_node_has_not_finished_is_still_stopping() {
+        let mut observer = leading();
+        let mut forced = status("n1");
+        forced.force = true;
+        forced.blocked = vec![blocked("db", 0, Blocker::ManagedVolume)];
+        forced.stopped = vec![ForcedStop {
+            app: AppId::new("db", "default"),
+            ordinal: 0,
+            blocker: Blocker::ManagedVolume,
+        }];
+        observer.observe(&one(forced.clone()), 1_001);
+        forced.phase = DrainPhase::TimedOut;
+        let events = observer.observe(&one(forced), 2_800);
+        assert_eq!(
+            events[0].message,
+            "drain of n1 timed out after 30m with 1 replica still stopping: the node stays \
+             cordoned, the moves carry on and nothing blocked was stopped"
+        );
+        assert_eq!(events[0].details["stopping"], "default__db-0");
+        assert!(!events[0].details.contains_key("blocked"));
+    }
+
+    /// A report that goes missing takes a drained node's status back to
+    /// draining for a tick. Its return doesn't announce "drained" again.
+    #[test]
+    fn drained_is_said_once_even_when_a_report_goes_missing() {
+        let mut observer = leading();
+        let mut draining = status("n1");
+        draining.moving = vec![workload("web", 0)];
+        observer.observe(&one(draining.clone()), 1_001);
+        draining.moving.clear();
+        draining.phase = DrainPhase::Drained;
+        let events = observer.observe(&one(draining.clone()), 1_100);
+        assert_eq!(changes(&events), ["drained"]);
+        assert_eq!(
+            events[0].message,
+            "n1 is drained after 1m40s: it stays cordoned until relish uncordon n1"
+        );
+
+        let mut waiting = draining.clone();
+        waiting.phase = DrainPhase::Draining;
+        waiting.awaiting_report = true;
+        assert!(observer.observe(&one(waiting), 1_101).is_empty());
+        assert!(observer.observe(&one(draining), 1_102).is_empty());
+    }
+
+    /// The record going away is the drain ending, however that was asked
+    /// for: `relish uncordon` today, the OS rollout that owns the drain
+    /// once #661 lands. The event says how things stood.
+    #[test]
+    fn a_drain_that_ends_says_how_things_stood() {
+        let mut observer = leading();
+        let mut draining = status("n1");
+        draining.moving = vec![workload("web", 0)];
+        draining.blocked = vec![blocked("db", 0, Blocker::ManagedVolume)];
+        observer.observe(&one(draining), 1_001);
+        let events = observer.observe(&BTreeMap::new(), 1_050);
+        assert_eq!(changes(&events), ["ended"]);
+        assert_eq!(events[0].kind, EventKind::Drain);
+        assert_eq!(events[0].severity, EventSeverity::Info);
+        assert_eq!(
+            events[0].message,
+            "drain of n1 ended with 1 replica still to move and 1 replica blocked: they stay \
+             where they are"
+        );
+        assert_eq!(events[0].details["phase"], "draining");
+        assert_eq!(events[0].details["set_by"], "alice");
+
+        let mut drained = status("n2");
+        drained.phase = DrainPhase::Drained;
+        drained.stopped = vec![ForcedStop {
+            app: AppId::new("db", "default"),
+            ordinal: 0,
+            blocker: Blocker::ManagedVolume,
+        }];
+        observer.observe(&one(drained), 1_060);
+        let events = observer.observe(&BTreeMap::new(), 1_070);
+        assert_eq!(changes(&events), ["ended"]);
+        assert_eq!(
+            events[0].message,
+            "drain of n2 ended: the node was drained; the 1 replica it stopped by --force \
+             starts there again"
+        );
+        assert_eq!(events[0].details["phase"], "drained");
+    }
+
+    /// Job work a drain waits for is counted at the start and named when
+    /// it's what's left.
+    #[test]
+    fn held_job_work_is_counted_and_named() {
+        let mut observer = leading();
+        let mut draining = status("n1");
+        draining.jobs = vec![super::super::drain::HeldJobWork {
+            batch_id: 12,
+            job: Some("nightly".to_string()),
+            chunks: 3,
+            requeued: false,
+        }];
+        let events = observer.observe(&one(draining.clone()), 1_001);
+        assert_eq!(
+            events[0].message,
+            "drain of n1 started: 1 job run holds work there"
+        );
+        draining.phase = DrainPhase::TimedOut;
+        let events = observer.observe(&one(draining), 2_800);
+        assert_eq!(
+            events[0].message,
+            "drain of n1 timed out after 30m with 1 job run still holding work: the node stays \
+             cordoned, the moves carry on and nothing blocked was stopped"
+        );
+        assert_eq!(events[0].details["jobs"], "12 nightly (3 chunks)");
+    }
+}

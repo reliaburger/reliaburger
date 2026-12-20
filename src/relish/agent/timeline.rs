@@ -862,6 +862,12 @@ impl fmt::Display for TimelineReport {
     }
 }
 
+/// `data` as the table `relish timeline` prints.
+#[cfg(test)]
+pub(crate) fn render_table(data: &TimelineData) -> String {
+    TimelineReport(data.clone()).to_string()
+}
+
 /// `relish timeline`: the same merge, for a person.
 pub async fn human(
     args: &TimelineArgs,

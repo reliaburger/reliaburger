@@ -517,6 +517,162 @@ a holder on a drained node like a lost one and writes `Requeue`. A chunk of a
 single-attempt run is waited for until it finishes, because running it twice
 is exactly what its owner said not to do.
 
+### What the timeline keeps
+
+`relish drain` prints what's happening while you watch. An hour later, when
+somebody asks why `db` was down at ten past eight, you want the same story
+from `relish timeline` (chapter 19). So what does a drain leave behind?
+
+The requests were already there. The API's audit layer records every audited
+route, so `node.drain_started` and `node.uncordoned` reached the audit log
+the day the routes were written. They read badly, though: `node.drain_started
+by alice` doesn't say which node, and nothing said how long she gave it or
+whether she forced it. The layer builds its message from the app and the
+namespace, and a node action has neither. Now it names the node from the
+`target_node` detail, and a handler can add a few words under a `summary`
+detail, which the layer moves into the message:
+
+```text
+node.drain_started node-2 by alice (timeout 10m, forced)
+```
+
+That's all the audit can say, because it's written when the request is
+answered, before anything has moved. Everything after that is news the
+request doesn't have: what the drain found on the node, which replicas block
+it, that the timeout passed, that the node is drained. We didn't add a store
+for it. The chapter's cordon events already showed the pattern: the leader's
+loop keeps what it saw last tick, compares, and records the difference in its
+events ring. `src/cluster/drain_events.rs` does the same for drains.
+
+What does it compare? Not the `DrainRecord`. "Drained" and "timed out" aren't
+in the record, or anywhere else in the council: they're worked out by
+`drain::status`, from the record, the placements, the node's report and the
+clock (the next section). So the observer keeps each node's last
+`DrainStatus`, and the leader's tick hands it a fresh one per draining node:
+
+```rust
+pub fn observe(
+    &mut self,
+    now: &BTreeMap<String, DrainStatus>,
+    now_unix_secs: u64,
+) -> Vec<DrainEvent> {
+    let Some(seen) = self.seen.as_mut() else {
+        // The first look as leader: the previous leader recorded how
+        // things got here.
+        self.seen = Some(/* every status, marked as already announced */);
+        return Vec::new();
+    };
+    // ...
+}
+```
+
+`self.seen` is an `Option<BTreeMap<..>>`, and `None` means "this leader
+hasn't looked yet". `as_mut()` turns `&mut Option<T>` into `Option<&mut T>`,
+so the `let ... else` can borrow the map inside for the rest of the function
+without taking it out of `self`. A node that stops leading calls `forget()`,
+which puts `None` back.
+
+A node that's in `now` and wasn't in `seen` has a drain that **started**. One
+that's gone from `now` has a drain that **ended**. In between, the phase
+turning to `TimedOut` or `Drained` is recorded once each. That "once" needs a
+flag per drain, and a real cluster taught us why. A status with no fresh
+report from the node is `Draining`, whatever else is true, so a drained node
+whose report arrives a second late goes `Drained`, `Draining`, `Drained`.
+Comparing phases alone would announce "drained" twice. The observer keeps
+`said_drained` and `said_timed_out` beside each status and clears them only
+when the drain itself is new: `relish drain --force` on a draining node
+writes a new record with a new start, and that reads as "started again,
+forced".
+
+We record the end from the record disappearing, not from the request that
+removes it. Today that's `relish uncordon`. An OS rollout that owns its
+drains (#661) will end them by itself, and the observer won't need to know.
+For the same reason the event says "ended", and leaves "by whom" to the
+audit line next to it.
+
+The sentences are built from counts, and English makes that fiddly: "1
+replica", "2 replicas", "it stays", "they stay". Two small helpers do most of
+it. This one joins names the way a person would:
+
+```rust
+fn list_words(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+```
+
+We met slice patterns in chapter 2. The new part is `rest @ ..`: the `..`
+matches "everything else", and `name @` binds what it matched, so `rest` is
+the slice of all items but the last. Three arms cover every length a slice
+can have, and the compiler checks that they do. In Go you'd index
+`items[len(items)-1]` and hope you'd tested the empty case.
+
+#### Decisions, with rules
+
+Some of what a drain does is a decision about one app, and chapter 19 gave
+decisions a shape: an event whose `details` carry a `rule` from the catalogue
+in `src/bun/decisions.rs`, plus the evidence. A drain makes three.
+
+`placement.drain_blocked` says an app keeps its data on the node, so its
+replica stays and the drain waits. `placement.drain_forced` says a forced
+drain stopped such a replica where it was. The observer records both, per
+app, from the `blocked` and `stopped` lists of the status. The third,
+`placement.drain_moved`, comes from the scheduling pass. It fixes a hole: the
+pass that placed a replacement recorded `placement.scored`, but the later
+pass that stopped the old replica placed nothing new, so it recorded nothing.
+A replica vanished from a node and the timeline was silent. `plan_pass` now
+works out which leaving replicas this pass lets go and hands the decision
+back in `PassPlan::drain_moves`; the loop records it once the placements
+commit, like every other placement decision.
+
+Two existing rules gained evidence. A `placement.scored` made during a drain
+carries `leaving`, the replicas it replaces. And every placement rule carries
+`cordoned` when any node is, with each node's reasons: `node-2 (drain),
+node-3 (operator, upgrade)`. That's the answer to "why didn't it go on
+node-2?", sitting on the decision that didn't put it there.
+
+We kept all three under `placement.`, though a `drain.` family would read
+better. A rule's prefix is its `DecisionKind`, and a new kind is a new value
+in the schema that `relish mcp` sends a model before every conversation,
+which has a byte ceiling we've raised too often. They are placement decisions
+anyway: where a replica runs, or doesn't.
+
+One more design note. The drain's own events (`started`, `timed_out`,
+`drained`, `ended`) name no single app, so `relish timeline --app web` would
+miss them. An apply has the same problem and solved it with a `workloads`
+detail the app filter already reads. The observer remembers every app the
+drain has touched and lists them there, so an app that moved in the first
+minute still sees the drain end.
+
+The observer's tests in `drain_events.rs` feed it statuses and read the
+sentences. `a_drain_through_the_api_reads_back_as_a_timeline` in
+`src/bun/api/drain_timeline_tests.rs` does the whole thing: real requests
+through the router into a council, the leader's own tick functions and
+`plan_pass` between them, and a snapshot of the table `relish timeline`
+prints. It found a bug the unit tests hadn't. A forced drain whose timeout
+passed before the pass had dropped the placement said it "timed out with :",
+because the replica was neither blocked any more nor gone. It's "still
+stopping", and now the sentence says so.
+
+Neither of those runs the loop itself, so
+`the_leaders_loop_records_a_drain_starting_and_the_node_drained` in
+`tests/suite/drain_timeline.rs` does: `spawn_leader_scheduler` on a one-voter
+council, a `DrainStart` written to it, and nothing but the loop to record
+what follows. It has one wrinkle worth knowing. A leader's first look says
+nothing, so a drain written before that look would never be announced, and
+the test can't see when the loop has looked. It cordons a spare node first.
+If the loop records that, it had looked already; if it stays silent, it found
+the cordon there, and then clearing it is a change it has to record. Either
+way the test knows before it starts the drain, with no sleep standing in
+for "probably long enough".
+
+What isn't there yet is a move (#657). When a volume app moves cold, it'll
+record `move` events beside these, with the same `change` detail, and
+`placement.move_*` rules next to the `placement.drain_*` ones.
+
 ### Status, and the clock
 
 `drain::status` reads the drain from the council's desired state: which

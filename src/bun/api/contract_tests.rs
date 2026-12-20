@@ -199,6 +199,7 @@ fn event_kinds_and_severities() {
         EventKind::Placement,
         EventKind::Autoscale,
         EventKind::Cordon,
+        EventKind::Drain,
     ];
     let severities = [
         EventSeverity::Info,

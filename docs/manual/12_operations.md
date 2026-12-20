@@ -573,6 +573,54 @@ The leader treats it like a failing node and replaces its work there and
 then, with no surge, no budget and no names. Use `relish drain` for
 maintenance, and the fault to rehearse an outage.
 
+### Reading a drain back
+
+`relish timeline` keeps the story of a drain after `relish drain` has
+returned: who asked for what, what the scheduler decided, and what became of
+the drain. Here alice drains `node-2`, which runs `web` and a `db` with a
+managed volume. The drain times out on `db`, she forces it, and then puts the
+node back. Read it from the bottom:
+
+```text
+TIME (UTC)            SOURCE  KIND        RULE OR ACTION            NODE          APP                       MESSAGE
+2027-01-15 08:02:20   event   placement   placement.volume_home     node-1        db                        placed default/db: default__db-0 on node-2
+2027-01-15 08:02:10   event   drain       -                         node-2        -                         drain of node-2 ended: the node was drained; the 1 replica it stopped by --force starts there again
+2027-01-15 08:01:50   event   operation   node.uncordoned           node-1        -                         node.uncordoned node-2 by alice
+2027-01-15 08:01:40   event   drain       -                         node-2        -                         node-2 is drained after 10m20s: 1 replica stopped by --force with its data left in place; it stays cordoned until relish uncordon node-2
+2027-01-15 08:01:30   event   placement   placement.drain_forced    node-2        db                        forced drain of node-2 stops default__db-0, not moved: its data stays in a managed volume there, and it starts there again after uncordon
+2027-01-15 08:01:20   event   drain       -                         node-2        -                         drain of node-2 started again, forced: 1 replica to stop where it is
+2027-01-15 08:01:10   event   operation   node.drain_started        node-1        -                         node.drain_started node-2 by alice (timeout 1h, forced)
+2027-01-15 08:01:00   event   drain       -                         node-2        -                         drain of node-2 timed out after 10m with 1 replica blocked: the node stays cordoned, the moves carry on and nothing blocked was stopped
+2027-01-15 08:00:50   event   placement   placement.drain_moved     node-1        web                       moved default/web off node-2, which is draining: stopped default__web-0 there, and the app has the serving replicas it needs without it
+2027-01-15 08:00:40   event   placement   placement.scored          node-1        web                       placed default/web: default__web-1 on node-1
+2027-01-15 08:00:30   event   placement   placement.drain_blocked   node-2        db                        default/db blocks the drain of node-2: default__db-0 keeps its data in a managed volume there, and stays until --force or uncordon
+2027-01-15 08:00:20   event   drain       -                         node-2        -                         drain of node-2 started: 1 replica to move, 1 replica blocked
+2027-01-15 08:00:00   event   operation   node.drain_started        node-1        -                         node.drain_started node-2 by alice (timeout 10m)
+```
+
+The `operation` lines are the requests, from the audit trail: `relish drain`,
+`relish drain --force` and `relish uncordon`, each with who sent it. The
+`drain` lines are what happened afterwards, which no request can say: what
+the drain found on the node, that it timed out and with what left, that the
+node is drained, and how things stood when the drain ended. The `placement`
+lines are the scheduler's decisions about one app, each with a rule that
+`relish agent explain --placement db` reads back with its evidence
+([the rules](07_diagnostics.md#decisions-and-their-rules)). A `cordon` line
+(left out above) marks each reason a node is cordoned for as it's set and
+cleared.
+
+`relish timeline --app web` shows the same drain from one app's side: its own
+decisions, and the drain's lines for as long as the drain touched it. A forced
+stop is always `placement.drain_forced`, never a move, so a search for what
+moved won't claim a volume app did.
+
+The leader records these as it sees them, once a second. A drain that starts
+and ends within one second leaves only its requests, and so does one whose
+leader changes at that moment: the new leader starts from what it finds and
+doesn't repeat what the old one said. Like every event they live in the
+leader's memory, the newest 1,024, and the requests are in the audit log as
+well.
+
 ## Sizing a node's disk
 
 A node's disk holds four growing things besides images and volumes: logs,
