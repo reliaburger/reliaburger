@@ -537,7 +537,12 @@ pub(super) async fn move_volumes_handler(
                 // volume must be mounted, or the walk would read the empty
                 // mountpoint beneath it.
                 let Some((backend, size_bytes)) =
-                    crate::grill::volume::recorded_volume(&live).map_err(|e| e.to_string())?
+                    // One passing I/O error mustn't fail the source's answer
+                    // (#657 step 3 review re-check), as `vet` reads it.
+                    crate::cluster::move_guard::once_more_on_error(|| {
+                        crate::grill::volume::recorded_volume(&live)
+                    })
+                    .map_err(|e| e.to_string())?
                 else {
                     return Err(format!(
                         "volume {volume} has no provisioning record, so this node can't tell \

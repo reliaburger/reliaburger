@@ -626,7 +626,10 @@ and not while an instance of the app runs on that node). A move that didn't
 complete (released because its target was lost, or waiting for you to
 resolve it) keeps its tombstone until you remove it: it may be the only good
 copy. A tombstone the node never recorded (it crashed straight after the
-rename) also stays until you remove it. Every kind of
+rename) also stays until you remove it, and so does one whose move the node
+never saw complete (it was down while 50 later moves finished, so the
+council no longer lists it), or a released move's tombstone after a later
+move of the replica completed. `relish volumes` lists them all. Every kind of
 managed volume moves: a plain directory, a loop-ext4 volume or a Btrfs
 subvolume with a quota. The target gives the copy the kind a new volume of
 that size would get on it (so a loop volume moved onto a Btrfs node becomes

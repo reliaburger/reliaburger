@@ -64,6 +64,10 @@ pub enum EntryKind {
         /// The path of an earlier file entry this one is a hard link of.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         link_of: Option<String>,
+        /// The bytes it takes on disk (its allocated blocks): less than its
+        /// length when it has holes, which the import keeps.
+        #[serde(default)]
+        allocated: u64,
     },
     /// A symbolic link.
     Symlink {
@@ -439,6 +443,7 @@ fn walk(
                 size: meta.len(),
                 sha256,
                 link_of,
+                allocated: meta.blocks().saturating_mul(512),
             }));
         } else if file_type.is_socket() || file_type.is_fifo() {
             // A socket or a pipe is a live endpoint of a process that has
@@ -690,6 +695,7 @@ pub fn import(
                 size,
                 sha256,
                 link_of: Some(first),
+                ..
             } => {
                 let _ = (size, sha256);
                 fs::hard_link(paths.staged.join(first), &target)
@@ -700,6 +706,7 @@ pub fn import(
                 size,
                 sha256,
                 link_of: None,
+                ..
             } => {
                 write_file(&target, &entry.path, *size, sha256, &mut fetch)?;
                 stop(Step::FileSynced, &mut crash)?;
@@ -1028,6 +1035,7 @@ mod tests {
             size: 0,
             sha256: hex::encode(Sha256::digest(b"")),
             link_of: None,
+            allocated: 0,
         };
         let link = |target: &str| EntryKind::Symlink {
             target: target.into(),
@@ -1049,6 +1057,7 @@ mod tests {
                     size: 0,
                     sha256: String::new(),
                     link_of: Some("/etc/shadow".into()),
+                    allocated: 0,
                 },
             )],
         ];
