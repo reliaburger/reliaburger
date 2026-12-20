@@ -1,0 +1,226 @@
+# Moves: carrying a replica to another node
+
+**Status:** Partly shipped: being built for 0.4.1 ([#657](https://github.com/reliaburger/reliaburger/issues/657)): step 1's record and fences are in the code; the orchestration, volume transfer (step 2) and the loop-ext4 and Btrfs backends (step 3) are not yet.
+**Reconciled against:** not reconciled
+**Sketches:** the `relish move` commands, volume transfer and everything under "Open seams"
+
+Until step 2 lands, the council refuses to move an app with a managed volume,
+by name.
+
+The plan is [0.4.1, "Planned maintenance"](../plans/2026-12-06-plan-0.4.1.md),
+group 4. The mechanisms come from the
+[move plan](../plans/2026-10-09-plan-container-migration.md#cold-moves) and its
+[research](../plans/2026-09-28-research-container-migration.md#56-activation-fencing-and-recovery);
+where they disagree with the [0.4.x review](../plans/2026-11-19-review-0.4.x.md),
+the review wins.
+
+## What a move is
+
+A move hands one **logical replica**, an app's ordinal, from a source node to
+a target node. The replica keeps its ordinal, so its instance keeps its name
+(`{app}-{ordinal}`), its service name and its DNS. Its host PIDs, owner records
+and cgroups are new on the target. A cold move stops the replica on the source
+and starts it fresh on the target, carrying its managed volumes (from step 2).
+Checkpoint and live moves are Later ([#658](https://github.com/reliaburger/reliaburger/issues/658)).
+
+```sh
+relish move <namespace>/<app> --to <node> [--replica N]
+relish move status [<move-id>]
+relish move cancel <move-id>
+```
+
+The issue sketched `--mode cold`; while cold is the only mode the CLI has no
+`--mode` flag (the record and the API carry the mode). `POST /v1/moves`
+(admin), `GET /v1/moves` and `POST /v1/moves/{id}/cancel`
+(admin) serve them. The API resolves which replica is meant (the app's only
+one, or `--replica N`) and leaves admission to the council.
+
+## The record
+
+`src/moves/types.rs`. A `MoveRecord` lives in the council's
+`DesiredState::moves` and walks the research's phases:
+
+```text
+Requested -> Prepared -> SourceFenced -> StateReady -> ActivationAuthorised
+          -> Active -> SourceIndependent -> Completed
+```
+
+with `Cancelled` before activation, and `RecoveryRequired` and `Released`
+after it. Each
+change (`RaftRequest::Move`) names the move and the epoch it was decided at.
+It applies only from the phase just before the one it asks for; a repeat of a
+change already applied changes nothing; anything else is refused. So a late or
+duplicated message can't take a move backwards or skip a step.
+
+| Phase | Who moves it there | On what evidence |
+|---|---|---|
+| Requested | an operator, or a drain | admission against desired state |
+| Prepared | the leader | the target reports it holds the replica and its image |
+| SourceFenced | the leader | the source reports its fence is on disk at the move's epoch and the replica has stopped |
+| StateReady | the leader | the target holds the replica's state (nothing to carry without volumes) |
+| ActivationAuthorised | the leader | the replica is still placed on the source; commits with its placement on the target |
+| Active | the leader | the target reports it has tried to start the replica |
+| SourceIndependent | the leader | nothing on the source is needed (always true for a cold move) |
+| Completed | the leader | the target reports the replica healthy |
+| Cancelled | an operator, or the leader | before activation only: a cancel, a new spec, the replica stopped or scaled in, the target down, cordoned or retired, the source down before it fenced, or `PREPARE_DEADLINE_MS` without progress |
+| RecoveryRequired | the leader | after activation only: no start within `START_DEADLINE_MS`, or not healthy within `HEALTHY_DEADLINE_MS`. The target keeps the replica and keeps trying it; the move holds it there |
+| Released | an operator (`relish move resolve`), or the leader | after activation only: the move ends without completing and stops holding the replica, which ordinary scheduling then places. The leader releases a move whose target is down or retired, so a move never pins a replica to a node that can't run it |
+
+Deadlines run from when *this* leader first saw the move in its phase (an
+`Instant` in its memory, forgotten when it stops leading), never from a
+timestamp another leader's clock wrote into the record.
+
+## Ownership epochs and the node fence
+
+Every replica a move has touched has an **ownership epoch** in
+`Moves::epochs`; one that never moved is at 0. Activation hands the target
+`epoch + 1` in the same entry that places the replica there. A cancel before
+activation hands the source `epoch + 1`: the source may already have fenced
+the replica at the move's epoch, with its report lost on the way.
+
+Each node keeps a **move fence** (`src/moves/fence.rs`, `move-fence.json` in
+its state directory): for each replica it gave up, the highest epoch it gave
+up. A node runs a replica only at an epoch above its fence for it. The source
+writes the fence *before* it stops the replica, and stops the replica before
+it reports. So:
+
+- a Bun that crashes after writing the fence finds it on restart, and stops a
+  container that kept running;
+- an assignment from before the move, arriving late, names an epoch the fence
+  covers, and starts nothing;
+- the leader authorises activation only on the report, so the target can't
+  start before the source has stopped.
+
+The node's decision is pure (`src/moves/node.rs`): from its grants (replica
+and epoch), its moves, its fence and what it runs, it returns the actions to
+carry out in order (fence, stop, adopt, start, report), stopping at the first
+that fails. A replica still running at an older epoch than the one granted
+(a cancel that came before the fence) is the same execution, and takes the new
+epoch rather than restarting.
+
+## On a running node
+
+The leader serves two more fields at `/v1/placements/{node}`: `epochs` (each
+replica placed on the node that a move has touched, at its epoch) and `moves`
+(the moves the node is source or target of). The placement reconciler passes
+every poll through `MoveGuard::admit` (`src/cluster/move_guard.rs`) before it
+acts: it writes and syncs the fences the moves ask for, then strips each
+replica the fence doesn't allow at its granted epoch. A stripped ordinal is
+scaled in; an app with none left on the node is retired. A fence that can't
+be written skips the poll. After the pass, the guard reads the runtime's
+inventory and posts `moves::node::reports` to the leader's `POST
+/v1/moves/report` (system principal; every report must name the node whose
+certificate sent it). The leader keeps reports in memory; nodes resend them
+every pass, so a new leader learns them within one. `bun::moves::run_move_leader`
+runs on every node and, on the leader, applies `plan::next` to each move in
+flight once a second.
+
+The target reports `Prepared` as soon as it sees the move; it pulls the image
+when it starts the replica. Pulling ahead, while the move is prepared, comes
+with the volume transfer in step 2.
+
+## Activation is a one-way door
+
+`ActivationAuthorised` commits before the target can start anything. After it,
+nothing puts the source's older state back: a cancel is refused, a start that
+reported an error still counts as possibly running (the runtime can resume a
+process before it answers), and a target that never says it tried to start
+holds the move as `RecoveryRequired` after `START_DEADLINE_MS`, never rolls it
+back. Before activation the leader cancels whenever the move can't go on
+(table above); the source keeps (or gets back) the replica, which is always
+safe there. The state machine also refuses activation onto a target that's
+retired or cordoned, so a placement never lands on a node that can't take it.
+
+## What the council refuses
+
+Admission runs in the state machine, against desired state, so every node
+decides the same way. A move is refused, by name, when the app doesn't exist;
+the ordinal isn't placed on the named source; source and target are one node;
+the target is retired or cordoned (for any reason, #2106); the app is a daemon set; it reads a host path (its data
+stays on its node, as for a drain); it has a managed volume (until step 2); it
+has a rollout in flight; the replica is moving already or its last move needs
+recovery; the app already has `max(1, max_unavailable)` replicas moving; or
+`MAX_LIVE_MOVES` moves are in flight across the cluster.
+
+While a move holds a replica, a placement pass may drop it (a stop or a
+scale-in), but the state machine refuses a pass that puts it on another node,
+and the leader's planner keeps it where it is whatever its node's state.
+Activation is refused if the replica has left its source.
+
+## How we know it's safe
+
+Spike S12 is a property test, `src/moves/model_tests.rs`. It runs the real
+`apply`, the leader's `plan::next`, the node's `decide` and its fence over a
+three-node cluster with operators requesting and cancelling moves, new specs,
+leader crashes and slow elections (each new leader with fresh deadline
+clocks), partitions, reports delayed, duplicated, reordered and lost,
+assignments delayed and lost but in order per node, Buns crashing (before
+and after the fence write) while their containers keep running, stops that
+take several ticks while the runtime lists the replica as `stopping`, starts
+that fail, nodes that die with their containers and come back later or never
+(ordinary scheduling re-places a replica no move holds), and the clock
+jumping past every deadline. After every event it checks that at most one
+node runs the replica, that no node starts it at an epoch someone else has
+owned since (no stale replay), and that activation commits only once the
+source's fence is on disk and the replica has stopped. Then the faults stop,
+every move must end, and the replica must end running on exactly one live
+node, the one the council places it on.
+
+`node::decide` is the composition a real node carries out: fence, strip what
+the fence or the placement no longer allows, start what's granted, and report
+from the runtime's inventory as it stands. The real node splits that across
+`MoveGuard::admit` and `MoveGuard::reports` around its ordinary reconciler,
+and shares `fences_due`, `may_run`, `may_still_run` and `reports` with it.
+`may_still_run` is the rule a source reports `Fenced` by: any instance of the
+replica counts as running unless the runtime says it has stopped (a stopping
+instance counts, so does a failed one whose exit isn't confirmed, and so does
+one whose id names no ordinal).
+
+### What "at most one" assumes
+
+The leader treats a node as down only once gossip has called it Dead (or it
+has left) and that has held for `DOWN_AFTER` (30 s) in the leader's own view:
+a Suspect node is up, and a blip or a new leader's unsettled view doesn't
+cancel or release anything. After activation, a release puts the replica
+back to ordinary scheduling at the epoch it has, and the old target never
+gave it up, so no fence stops it. "At most one node runs the replica" is
+therefore proven under the same assumption ordinary failover makes: a node
+gossip declares dead isn't still running. For a volume app the question
+doesn't arise yet: the scheduler keeps it on the node that holds its data
+while that node is out of the cluster, released move or not
+(`a_volume_app_whose_move_was_released_still_waits_for_its_home`). A
+node-side lease ("stop what you run when you've lost the leader for longer
+than T") would close the gap; it's not built.
+
+## The report endpoint
+
+`POST /v1/moves/report` takes a node's reports only about a move that holds a
+replica, and only from the node the report's kind belongs to: `Fenced` from
+the source, the rest from the target. Anything else is refused, not stored.
+A report that doesn't fit is dropped on its own; the batch's other reports
+count. The leader keeps at most `MAX_REPORTS` and drops those about moves
+that have ended, every round. Over TLS a report must name the node whose certificate
+sent it. A cluster with no credentials at all can't tell who sent a report,
+so it has no move safety against a hostile peer that can reach its API.
+
+## The fence across councils
+
+The fence records which council its epochs belong to: the root CA and the
+recovery epoch (`moves::council_generation`), which the leader serves with
+every assignment. A council recovered with `council recover --force`, or a
+data directory from another cluster, has another, and the node drops the
+fence's entries with a loud log line instead of stripping a replica for good
+on epochs the new council never handed out. `Moves::epochs` itself is never
+pruned: it stays monotonic, which the fences rely on, and grows by one entry
+per replica ever moved.
+
+## Open seams
+
+- **The rollout budget** ([#1776](https://github.com/reliaburger/reliaburger/issues/1776)):
+  a move is refused while the app has a rollout in flight
+  (`AppRollouts::active`), and the leader cancels a move whose app gets a
+  new spec before activation. A move doesn't yet hold a step of its own in
+  the rollout's per-app budget; a drain (#656) that moves replicas will.
+  A rollout that starts after activation isn't refused: the target's
+  replica may still be starting while the rollout spends `max_unavailable`.
+  That shared spending is #656's to settle.

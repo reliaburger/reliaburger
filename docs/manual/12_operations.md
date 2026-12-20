@@ -573,6 +573,69 @@ The leader treats it like a failing node and replaces its work there and
 then, with no surge, no budget and no names. Use `relish drain` for
 maintenance, and the fault to rehearse an outage.
 
+## Moving a replica to another node
+
+`relish move` takes one replica of an app off its node and starts it on
+another, cold: it stops on the source, then starts fresh on the target. It
+keeps its ordinal, so its instance name (`web-0`), its service name and its
+DNS don't change; its processes, PIDs and cgroups are new. Moving takes an
+admin token.
+
+```sh
+relish move default/web --to node-3
+relish move status
+relish move status m4
+relish move cancel m4
+relish move resolve m4
+```
+
+An app with more than one replica needs `--replica N` to say which. The
+command prints the move as the council recorded it, and `relish move status`
+follows it through its phases, leading with the outcome: where it goes from
+and to, the phase, and what it's waiting for.
+
+A move never lets two copies run at once. The source writes a fence to its
+own disk before it stops the replica, and tells the leader only once its
+runtime no longer lists any instance of it, stopping ones included. The target
+starts the replica only after the council has committed the move's
+*activation*. From activation on, the target's copy is the current one.
+
+Before activation a move ends cancelled, and the replica stays where it was:
+when you run `relish move cancel`, when the app gets a new spec, is stopped
+or is scaled in, when the target goes down or is cordoned or retired, when
+the source dies before it stopped the replica, or after ten minutes without
+progress. After activation:
+
+- if the target doesn't confirm a start within ten minutes, or the replica
+  doesn't turn healthy within fifteen, the move is marked
+  `recovery-required`. The target keeps the replica and keeps trying it, and
+  no other node gets it. `relish move resolve ID` (admin) ends the move and
+  hands the replica back to ordinary scheduling;
+- if the target is retired, or gossip has called it dead for thirty seconds,
+  the leader resolves the move itself, and the replica is re-placed as it
+  would be without a move (a volume app waits for the node that holds its
+  data, as it always does).
+
+The council refuses a move, and says why, for an app with a managed volume
+(carrying volumes comes in a later 0.4.1 step), one that reads a host path,
+a daemon set, an app whose rollout is in flight, a replica already moving,
+and a target that's retired or cordoned; `relish move` also refuses a target
+gossip doesn't see alive. An app may have as many replicas moving at once as
+its `[deploy] max_unavailable` allows, and at least one.
+
+On a cluster with no credentials at all (a development cluster with no
+tokens and plain HTTP), nodes report their moves without proving who they
+are, so anything that can reach the API could claim a source has stopped.
+Run moves on a cluster with node certificates.
+
+Each node keeps its move fence in `move-fence.json` in its state directory.
+If Bun can't read it, the node's placement reconciler stops acting and logs
+`cannot load the move fence` every few seconds: treating it as empty could
+start a replica the node gave up. Fix or restore the file; delete it only if
+the node runs no replica a move took away from it. A fence from another
+council (one recovered with `council recover --force`, or a data directory
+from another cluster) is dropped automatically.
+
 ## Sizing a node's disk
 
 A node's disk holds four growing things besides images and volumes: logs,

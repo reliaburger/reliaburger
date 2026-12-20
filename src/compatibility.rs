@@ -495,6 +495,13 @@ pub struct Compatibility {
 /// and `generation` in the council's rollout records, and the
 /// `RaftRequest::RolloutsAdvanced` entry that changes them. An older node
 /// can't read the entry; this bump already keeps it out of the cluster.
+/// Cold moves (#657): `DesiredState::moves` (every move record and each
+/// moved replica's ownership epoch) and the `RaftRequest::Move` entry that
+/// changes it (`Resolve` and the `Released` phase from the step's review);
+/// `epochs`, `moves` and `move_generation` in `NodeAssignments`, and
+/// `POST /v1/moves/report` between nodes. A node's `move-fence.json` is new
+/// durable node state at schema 1, with the council generation it belongs
+/// to.
 ///
 /// The cordon record (#2106): `DesiredState::cordons` (no serde default),
 /// each mark with its `set_by` and `set_at_unix_ms`, `RaftRequest::Cordon`

@@ -21,6 +21,7 @@ pub mod directory;
 pub mod drain;
 pub mod http;
 pub mod identity;
+pub mod move_guard;
 pub mod orchestrate;
 pub mod placement_index;
 pub mod producer;
