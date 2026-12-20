@@ -72,8 +72,15 @@ def remove(root):
     os.chmod(root, stat.S_IRWXU)
     for directory, subdirectories, _ in os.walk(root, onerror=lambda _error: None):
         for name in subdirectories:
+            path = os.path.join(directory, name)
+            # os.walk lists a link to a directory among the subdirectories,
+            # and chmod follows it: a leaked rootfs's var/run -> /run once set
+            # the host's /run to 0700 under a root run (#3150). rmtree removes
+            # the link itself without following it.
+            if os.path.islink(path):
+                continue
             try:
-                os.chmod(os.path.join(directory, name), stat.S_IRWXU)
+                os.chmod(path, stat.S_IRWXU)
             except OSError:
                 pass
     shutil.rmtree(root, ignore_errors=True)

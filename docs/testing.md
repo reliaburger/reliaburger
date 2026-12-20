@@ -2502,7 +2502,10 @@ tmp_leaks: `cargo nextest run ...` left 3 entries in its temporary directory (#3
 
 The guard removes the directory either way, so a failed run doesn't leak
 either; `python3 scripts/ci/tmp_leaks.py --keep -- COMMAND` keeps it for a
-look. To find which test leaked, run a narrower filter under the guard
+look. Its clean-up never follows a link out of the directory: a leaked
+container rootfs holds `var/run -> /run`, and opening up every directory
+through that link once set the host's `/run` to 0700 under a root run
+([#3150](https://github.com/reliaburger/reliaburger/issues/3150)). To find which test leaked, run a narrower filter under the guard
 (`python3 scripts/ci/tmp_leaks.py -- cargo nextest run -E 'test(/^bun::api::/)'`).
 
 The usual causes, and their fixes:
