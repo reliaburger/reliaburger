@@ -2705,6 +2705,7 @@ mod tests {
             stays: Vec::new(),
             jobs: Vec::new(),
             stopping: Vec::new(),
+            job_chunks_running: Vec::new(),
             awaiting_report: false,
         }
     }

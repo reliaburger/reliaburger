@@ -3567,6 +3567,17 @@ fn drain_details(cordon: &CordonObservation, drain: &DrainStatus) -> Vec<String>
             }
         ));
     }
+    // A run whose chunks went back to the queue holds nothing on the node
+    // any more, but the node still runs their tasks until it has stopped
+    // them (#3098).
+    for running in crate::relish::drain_cmd::chunks_stopping(drain) {
+        details.push(format!(
+            "stopping: {}: {} chunk(s) back in the queue for another node, and {node} is \
+             still stopping their tasks",
+            crate::relish::drain_cmd::run_label(running.batch_id, running.job.as_deref()),
+            running.chunks
+        ));
+    }
     if drain.awaiting_report {
         details.push(format!(
             "waiting for a fresh report from {node}, to see it stopped what moved"
@@ -8190,6 +8201,7 @@ pub(super) mod tests {
             stays: Vec::new(),
             jobs: Vec::new(),
             stopping: Vec::new(),
+            job_chunks_running: Vec::new(),
             awaiting_report: false,
         }
     }
@@ -8362,6 +8374,71 @@ pub(super) mod tests {
             ]
         );
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
+    /// #3098 with #656: a bulk run's chunks go back to the queue when the
+    /// drain starts, so the run holds nothing on the node, but the node
+    /// still runs their tasks until it has stopped them. The node isn't
+    /// drained, and the note names the run.
+    #[test]
+    fn a_drain_whose_node_still_runs_requeued_chunks_names_the_run_and_is_not_drained() {
+        use crate::cluster::drain::RunningChunks;
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.job_chunks_running = vec![
+            RunningChunks {
+                batch_id: 7,
+                job: Some("backup".to_string()),
+                chunks: 1,
+            },
+            RunningChunks {
+                batch_id: 9,
+                job: None,
+                chunks: 3,
+            },
+        ];
+        assert!(status.has_work_left());
+        inputs.cluster.cordons = available(vec![draining_node(status.clone())]);
+
+        let report = diagnose(&inputs);
+
+        assert_eq!(
+            cordon_notes(&report),
+            [
+                "node node-3 is draining (started by alice at 2026-12-19T21:28:45Z, times out \
+                 2026-12-19T21:29:30Z): 4 requeued job chunks still stopping of run 7 \
+                 (backup), run 9 (task array); `relish drain status node-3` follows it"
+            ]
+        );
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+        // Past its timeout, the warning's details name each run. A run
+        // that still holds work on the node has its own line, and its
+        // chunks aren't counted as stopping.
+        status.phase = DrainPhase::TimedOut;
+        status.jobs = vec![HeldJobWork {
+            batch_id: 7,
+            job: Some("backup".to_string()),
+            chunks: 1,
+            requeued: false,
+        }];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+        let report = diagnose(&inputs);
+        assert!(cordon_notes(&report).is_empty());
+        let finding = &report.warnings[0];
+        assert_eq!(finding.id, "drain-timed-out");
+        assert_eq!(
+            finding.details,
+            [
+                "started by alice at 2026-12-19T21:28:45Z, timed out 2026-12-19T21:29:30Z",
+                "left: 1 job run holding work there, 3 requeued job chunks still stopping of \
+                 run 9 (task array)",
+                "job run 7 (backup): 1 chunk(s) held, a single-attempt run, waited for until \
+                 it finishes",
+                "stopping: run 9 (task array): 3 chunk(s) back in the queue for another node, \
+                 and node-3 is still stopping their tasks",
+            ]
+        );
     }
 
     #[test]
