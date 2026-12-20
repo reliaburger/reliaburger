@@ -2602,5 +2602,11 @@
     "function": "a_cold_move_carries_a_replica_to_another_node",
     "binary": "reliaburger::placement",
     "test": "a_cold_move_carries_a_replica_to_another_node"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "a_switched_in_copy_keeps_its_data_as_root",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::a_switched_in_copy_keeps_its_data_as_root"
   }
 ]
