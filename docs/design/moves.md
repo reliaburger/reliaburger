@@ -80,13 +80,11 @@ activation is always safe. After activation the record's clock never forces
 anything: holding a healthy move for recovery because a clock was wrong
 would cost an operator a `resolve`.
 
-The cap also needs this leader to have watched the move make no progress
-for `RECORD_CAP_GRACE_MS` (3 min) itself. Progress restarts the leader's
-phase clock (step 2's import reports do), so a move that keeps progressing
-is never capped, however long a big volume import takes, and a new leader
-hears every node's reports before it judges. Leadership that changes faster
-than three minutes never caps a stuck move; only an unhealthy council does
-that.
+The cap reads only `changed_at_unix_ms`, so anything that commits progress
+to the record moves it on. Step 2 commits a volume import's progress there
+(`MoveChange::Progress`, at most every five minutes while the bytes grow),
+so a big import that keeps progressing is never capped, however long it
+takes in all.
 
 ## Ownership epochs and the node fence
 

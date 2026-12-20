@@ -1238,8 +1238,8 @@ the truth: the node follows that council and drops its fence, and until
 then `relish wtf` says why the node is idle (`move-fence-blocked`). The
 same review caught the record-clock cap fighting the volume import step 2
 adds: a big import sits in one phase for longer than thirty minutes on
-purpose. The cap now also needs the leader to have watched three minutes
-with no progress, and an import's growing byte count restarts that clock,
-so only a move that has really stopped is cancelled. The fit check also
+purpose. Step 2 now writes an import's progress into the record every few
+minutes while the bytes grow, which moves the record's clock on, so only
+an import that has really stopped is cancelled. The fit check also
 reserves the replicas already moving to a target, so two moves can't both
 claim the same last gigabyte.
