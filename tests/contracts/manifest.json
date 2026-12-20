@@ -9731,7 +9731,7 @@
     {
       "id": "issue-3098-drain-waits-for-requeued-chunks",
       "issue": 3098,
-      "promise": "A drain takes a bulk run's chunks back from the drained node, the node stops their processes, and the drain's status reports the node drained only once it has: every process the node ran for those chunks is gone by then. Job tasks never appear in the node's state report, so the status reads the node's own count of live chunks. Uncordoning the node gives it the run's queued chunks again.",
+      "promise": "A drain takes a bulk run's chunks back from the drained node, the node stops their processes, and the drain's status reports the node drained only once it has: every process the node ran for those chunks is gone by then. Job tasks never appear in the node's state report, so the status reads the node's own count of live chunks, and names the run while the node still runs its chunks. Uncordoning the node gives it the run's queued chunks again.",
       "supported_paths": [
         "In-process clusters on the real cluster runtime, with a task array of real host processes run through the agent's process runtime, drained, read and uncordoned through the API routes with an admin token"
       ],

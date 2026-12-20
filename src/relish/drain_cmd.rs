@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use super::client::BunClient;
 use super::{OutputFormat, RelishError};
 use crate::cluster::cordon::NodeCordon;
-use crate::cluster::drain::{DrainPhase, DrainStatus};
+use crate::cluster::drain::{DrainPhase, DrainStatus, RunningChunks};
 
 /// How often `relish drain` reads the status while it waits.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -136,21 +136,44 @@ fn waiting_is_over(status: &DrainStatus) -> bool {
         || (status.moving.is_empty()
             && status.jobs.is_empty()
             && status.stopping.is_empty()
-            && status.job_chunks_running == 0
+            && status.job_chunks_running.is_empty()
             && !status.awaiting_report
             && !status.blocked.is_empty())
 }
 
-/// How many job chunks the node is still stopping: the ones it runs
-/// though no run holds work there any more, because the drain took them
-/// back. While a run still holds work there, its own line covers what
-/// runs.
-fn chunks_stopping(status: &DrainStatus) -> u64 {
-    if status.jobs.is_empty() {
-        status.job_chunks_running
-    } else {
-        0
-    }
+/// The runs whose chunks the node is still stopping: it runs them though
+/// the run holds no work there any more, because the drain took them back.
+/// A run that still holds work there has its own line for what runs.
+fn chunks_stopping(status: &DrainStatus) -> Vec<&RunningChunks> {
+    status
+        .job_chunks_running
+        .iter()
+        .filter(|running| {
+            !status
+                .jobs
+                .iter()
+                .any(|held| held.batch_id == running.batch_id)
+        })
+        .collect()
+}
+
+/// A run, as every line names it: `run 9 (backup)`, or `run 9 (task
+/// array)` when it belongs to no job.
+fn run_label(batch_id: u64, job: Option<&str>) -> String {
+    format!("run {batch_id} ({})", job.unwrap_or("task array"))
+}
+
+/// `chunks`' runs, in a line: `run 7 (backup), run 9 (task array)`.
+fn run_labels<'a>(chunks: impl IntoIterator<Item = &'a RunningChunks>) -> String {
+    chunks
+        .into_iter()
+        .map(|running| run_label(running.batch_id, running.job.as_deref()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn chunk_total<'a>(chunks: impl IntoIterator<Item = &'a RunningChunks>) -> u64 {
+    chunks.into_iter().map(|running| running.chunks).sum()
 }
 
 /// Why a drain that stopped being followed isn't done, in one line.
@@ -165,8 +188,13 @@ fn unfinished_reason(status: &DrainStatus) -> String {
     if !status.jobs.is_empty() {
         parts.push(count(status.jobs.len(), "job run", "holding work there"));
     }
-    if let Ok(stopping @ 1..) = usize::try_from(chunks_stopping(status)) {
-        parts.push(count(stopping, "requeued job chunk", "still stopping"));
+    let stopping = chunks_stopping(status);
+    if let Ok(chunks @ 1..) = usize::try_from(chunk_total(stopping.iter().copied())) {
+        parts.push(format!(
+            "{} of {}",
+            count(chunks, "requeued job chunk", "still stopping"),
+            run_labels(stopping)
+        ));
     }
     if status.awaiting_report {
         parts.push(format!("no fresh report from {} yet", status.node));
@@ -195,9 +223,16 @@ fn count(n: usize, noun: &str, rest: &str) -> String {
 
 /// One line of progress while `relish drain` waits.
 fn render_progress(status: &DrainStatus) -> String {
+    let chunks = chunk_total(&status.job_chunks_running);
+    // The follow line names the runs, so a drain stuck on one says which.
+    let runs = if status.job_chunks_running.is_empty() {
+        String::new()
+    } else {
+        format!(" of {}", run_labels(&status.job_chunks_running))
+    };
     format!(
         "{}: {}, {} moving, {} stopping, {} blocked, {} job run{} holding work, \
-         {} job chunk{} running, {} stopped",
+         {} job chunk{} running{runs}, {} stopped",
         status.node,
         status.phase,
         status.moving.len(),
@@ -205,12 +240,8 @@ fn render_progress(status: &DrainStatus) -> String {
         status.blocked.len(),
         status.jobs.len(),
         if status.jobs.len() == 1 { "" } else { "s" },
-        status.job_chunks_running,
-        if status.job_chunks_running == 1 {
-            ""
-        } else {
-            "s"
-        },
+        chunks,
+        if chunks == 1 { "" } else { "s" },
         status.stopped.len(),
     )
 }
@@ -330,7 +361,6 @@ pub fn render_status(status: &DrainStatus) -> String {
         );
     }
     for job in &status.jobs {
-        let name = job.job.as_deref().unwrap_or("task array");
         let what = if job.requeued {
             "going back to the queue"
         } else {
@@ -338,21 +368,22 @@ pub fn render_status(status: &DrainStatus) -> String {
         };
         let _ = writeln!(
             text,
-            "  job      run {} ({name}): {} chunk{} held, {what}",
-            job.batch_id,
+            "  job      {}: {} chunk{} held, {what}",
+            run_label(job.batch_id, job.job.as_deref()),
             job.chunks,
             if job.chunks == 1 { "" } else { "s" },
         );
     }
-    let stopping = chunks_stopping(status);
-    if stopping > 0 {
+    for running in chunks_stopping(status) {
         let _ = writeln!(
             text,
-            "  stopping {stopping} job chunk{}: back in the queue for another node, and {} is \
-             still stopping {}",
-            if stopping == 1 { "" } else { "s" },
+            "  stopping {}: {} chunk{} back in the queue for another node, and {} is still \
+             stopping {}",
+            run_label(running.batch_id, running.job.as_deref()),
+            running.chunks,
+            if running.chunks == 1 { "" } else { "s" },
             status.node,
-            if stopping == 1 {
+            if running.chunks == 1 {
                 "its tasks"
             } else {
                 "their tasks"
@@ -435,42 +466,81 @@ mod tests {
                 },
             ],
             stopping: Vec::new(),
-            job_chunks_running: 0,
+            job_chunks_running: Vec::new(),
             awaiting_report: false,
+        }
+    }
+
+    fn running(batch_id: u64, job: Option<&str>, chunks: u64) -> RunningChunks {
+        RunningChunks {
+            batch_id,
+            job: job.map(str::to_string),
+            chunks,
         }
     }
 
     /// #3098: a requeued chunk is off the node in the council's state
     /// while the node still stops its tasks. `relish drain` keeps
-    /// following, and the status says what it waits for.
+    /// following, and the status says which run it waits for (the review
+    /// of #3125, F2).
     #[test]
-    fn following_waits_for_the_node_to_stop_requeued_chunks() {
+    fn following_waits_for_the_node_to_stop_requeued_chunks_and_names_their_runs() {
         let mut status = draining();
         status.moving.clear();
         status.jobs.clear();
-        status.job_chunks_running = 2;
-        assert!(!waiting_is_over(&status), "two chunks still stopping");
+        status.job_chunks_running = vec![running(9, None, 2), running(12, Some("backup"), 1)];
+        assert!(!waiting_is_over(&status), "three chunks still stopping");
         let text = render_status(&status);
         assert!(
             text.contains(
-                "stopping 2 job chunks: back in the queue for another node, and node-2 is \
-                 still stopping their tasks"
+                "stopping run 9 (task array): 2 chunks back in the queue for another node, and \
+                 node-2 is still stopping their tasks"
             ),
             "{text}"
         );
         assert!(
-            unfinished_reason(&status).contains("2 requeued job chunks still stopping"),
+            text.contains(
+                "stopping run 12 (backup): 1 chunk back in the queue for another node, and \
+                 node-2 is still stopping its tasks"
+            ),
+            "{text}"
+        );
+        assert!(
+            unfinished_reason(&status).contains(
+                "3 requeued job chunks still stopping of run 9 (task array), run 12 (backup)"
+            ),
             "{}",
             unfinished_reason(&status)
         );
-        assert!(render_progress(&status).contains("2 job chunks running"));
-        // A run that still holds work there has its own line; the count
-        // then covers its chunks, and gets no line of its own.
+        assert_eq!(
+            render_progress(&status),
+            "node-2: draining, 0 moving, 0 stopping, 1 blocked, 0 job runs holding work, \
+             3 job chunks running of run 9 (task array), run 12 (backup), 0 stopped"
+        );
+        // A run that still holds work there has its own line, and gets no
+        // second one for the chunks it runs; the follow line still names it.
         let mut held = draining();
-        held.job_chunks_running = 3;
-        assert!(!render_status(&held).contains("stopping 3 job chunks"));
-        status.job_chunks_running = 0;
+        held.job_chunks_running = vec![running(9, None, 3)];
+        assert!(!render_status(&held).contains("stopping run 9"));
+        assert!(render_progress(&held).contains("3 job chunks running of run 9 (task array)"));
+        status.job_chunks_running.clear();
         assert!(waiting_is_over(&status), "only the volume app is left");
+    }
+
+    /// What `relish drain status` prints while a drained node still stops
+    /// two runs' chunks: each run on its own line.
+    #[test]
+    fn the_status_names_each_run_whose_chunks_are_still_stopping() {
+        let mut status = draining();
+        status.moving.clear();
+        status.blocked.clear();
+        status.jobs.truncate(1);
+        status.job_chunks_running = vec![
+            running(7, Some("backup"), 1),
+            running(9, None, 2),
+            running(12, Some("reindex"), 1),
+        ];
+        insta::assert_snapshot!(render_status(&status));
     }
 
     /// The review of #3090 (M2): `relish drain` doesn't stop following, or

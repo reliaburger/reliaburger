@@ -121,8 +121,8 @@ pub struct NodeView {
     pub counters: NodeArrayCounters,
 }
 
-/// How many chunks each node last said it still runs, as this leader
-/// heard it (#3098). A drain reads it to know when the drained node has
+/// How many chunks each node last said it still runs, by run, as this
+/// leader heard it (#3098). A drain reads it to know when the drained node has
 /// stopped the chunks the drain took back, which the council's state can't
 /// say: there, a requeued chunk left the node the moment it was requeued.
 ///
@@ -132,8 +132,8 @@ pub struct NodeView {
 /// count is unknown until it answers.
 #[derive(Debug, Default)]
 pub struct LiveChunkCounts {
-    /// `None` while a call is out.
-    nodes: HashMap<NodeId, Option<u64>>,
+    /// Each node's chunks by run (batch id); `None` while a call is out.
+    nodes: HashMap<NodeId, Option<BTreeMap<u64, u64>>>,
 }
 
 impl LiveChunkCounts {
@@ -142,21 +142,22 @@ impl LiveChunkCounts {
         self.nodes.insert(node.clone(), None);
     }
 
-    /// `node` answered its call: it still runs `live_chunks` chunks.
-    pub fn answered(&mut self, node: &NodeId, live_chunks: u64) {
+    /// `node` answered its call: it still runs `live_chunks`, by run.
+    pub fn answered(&mut self, node: &NodeId, live_chunks: BTreeMap<u64, u64>) {
         self.nodes.insert(node.clone(), Some(live_chunks));
     }
 
-    /// How many chunks `node` still runs, or `None` when this leader
-    /// can't say: it hasn't called the node yet, or a call is out.
-    pub fn of(&self, node: &NodeId) -> Option<u64> {
-        self.nodes.get(node).copied().flatten()
+    /// How many chunks `node` still runs, by run, or `None` when this
+    /// leader can't say: it hasn't called the node yet, or a call is out.
+    /// An empty map is a node known to run nothing.
+    pub fn of(&self, node: &NodeId) -> Option<&BTreeMap<u64, u64>> {
+        self.nodes.get(node)?.as_ref()
     }
 
     /// Whether `node` is known to run nothing, so a leader with nothing to
     /// tell it needn't call it.
     pub fn idle(&self, node: &NodeId) -> bool {
-        self.of(node) == Some(0)
+        self.of(node).is_some_and(BTreeMap::is_empty)
     }
 
     /// Forget every node but `nodes`.
@@ -356,11 +357,11 @@ impl TaskArrayService {
             .unwrap_or_default()
     }
 
-    /// How many chunks `node` still runs, by its answer to this leader's
-    /// last sync call, or `None` when this node can't say (see
-    /// [`LiveChunkCounts::of`]). Only a leader can.
-    pub async fn live_chunks_on(&self, node: &NodeId) -> Option<u64> {
-        self.live_chunks.lock().await.of(node)
+    /// How many chunks `node` still runs, by run (batch id), by its answer
+    /// to this leader's last sync call, or `None` when this node can't say
+    /// (see [`LiveChunkCounts::of`]). Only a leader can.
+    pub async fn live_chunks_on(&self, node: &NodeId) -> Option<BTreeMap<u64, u64>> {
+        self.live_chunks.lock().await.of(node).cloned()
     }
 }
 
@@ -2216,7 +2217,7 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
 fn note_live_chunks(live: &mut LiveChunkCounts, answers: &[SyncAnswer]) {
     for SyncAnswer { node, answer, .. } in answers {
         if let Ok(response) = answer {
-            live.answered(node, response.live_chunks);
+            live.answered(node, response.live_chunks.clone());
         }
     }
 }
@@ -2915,7 +2916,7 @@ mod tests {
     /// chunk it holds finished.
     fn answer_for(arrays: &TaskArrays, node: &NodeId, slots: u32) -> NodeSyncResponse {
         NodeSyncResponse {
-            live_chunks: 0,
+            live_chunks: BTreeMap::new(),
             arrays: arrays
                 .active()
                 .map(|(batch_id, record)| ArrayProgress {
@@ -3110,7 +3111,7 @@ mod tests {
     /// `for_good` says whether the refusal is the node's configuration.
     fn refusal_for(arrays: &TaskArrays, reason: &str, for_good: bool) -> NodeSyncResponse {
         NodeSyncResponse {
-            live_chunks: 0,
+            live_chunks: BTreeMap::new(),
             arrays: arrays
                 .active()
                 .map(|(batch_id, _)| ArrayProgress {
@@ -3489,7 +3490,7 @@ mod tests {
         }
         let attempt = arrays.get(1).unwrap().state.attempt_of(ChunkId(0));
         let short = NodeSyncResponse {
-            live_chunks: 0,
+            live_chunks: BTreeMap::new(),
             arrays: vec![progress(0, vec![done(0, attempt, 9)])],
         };
         let answers = [(node("a"), short)];
@@ -3594,7 +3595,7 @@ mod tests {
         assert!(plan.runs.iter().all(|run| run.shared.template.is_none()));
         // A node that lost a template (it restarted) gets it back.
         let unknown = NodeSyncResponse {
-            live_chunks: 0,
+            live_chunks: BTreeMap::new(),
             arrays: vec![ArrayProgress {
                 template_unknown: true,
                 ..refused_progress(3, "no copy")
@@ -4065,17 +4066,20 @@ mod tests {
         assert_eq!(live.of(&node("a")), None, "never called");
         live.asked(&node("a"));
         assert_eq!(live.of(&node("a")), None, "the call is out");
-        live.answered(&node("a"), 2);
-        assert_eq!(live.of(&node("a")), Some(2));
+        let by_run = BTreeMap::from([(7, 1), (9, 1)]);
+        live.answered(&node("a"), by_run.clone());
+        assert_eq!(live.of(&node("a")), Some(&by_run), "which runs, not a sum");
         assert!(!live.idle(&node("a")), "it is still stopping chunks");
-        // The next call may tell it about chunks it hasn't started.
+        // The next call may tell it about chunks it hasn't started: the
+        // whole answer is unknown again, not just one run's count.
         live.asked(&node("a"));
         assert_eq!(live.of(&node("a")), None);
         assert!(!live.idle(&node("a")));
-        live.answered(&node("a"), 0);
-        assert!(live.idle(&node("a")));
+        live.answered(&node("a"), BTreeMap::new());
+        assert_eq!(live.of(&node("a")), Some(&BTreeMap::new()));
+        assert!(live.idle(&node("a")), "known to run nothing");
 
-        live.answered(&node("b"), 0);
+        live.answered(&node("b"), BTreeMap::new());
         live.retain(&[node("b")]);
         assert_eq!(live.of(&node("a")), None, "it left the cluster");
         live.clear();

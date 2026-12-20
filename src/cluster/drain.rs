@@ -38,7 +38,7 @@
 //! node stays cordoned and the status lists what's left. Nothing is torn
 //! down because a clock ran out.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -298,15 +298,28 @@ pub struct DrainStatus {
     /// and ones a forced drain has recorded as stopped whose placement the
     /// leader's next scheduling pass hasn't dropped yet.
     pub stopping: Vec<DrainWorkload>,
-    /// How many chunks of job work the node says it still runs: ones it
-    /// holds, and ones the drain took back whose tasks it hasn't finished
-    /// stopping (#3098).
-    pub job_chunks_running: u64,
+    /// The chunks of job work the node says it still runs, by run: ones
+    /// it holds, and ones the drain took back whose tasks it hasn't
+    /// finished stopping (#3098). Empty when it runs none; when the leader
+    /// can't say, it's empty too and `awaiting_report` is set.
+    pub job_chunks_running: Vec<RunningChunks>,
     /// Whether the answer lacks a fresh report from the node, or its
     /// answer to the leader's last task sync, so it can't say yet that the
     /// node stopped what the drain moved off it. A new leader has neither
     /// for a few seconds.
     pub awaiting_report: bool,
+}
+
+/// One run's chunks a draining node still runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningChunks {
+    /// The run (`relish batch-status <id>`).
+    pub batch_id: u64,
+    /// The job's name, when the run belongs to one the cluster still
+    /// lists.
+    pub job: Option<String>,
+    /// How many of its chunks the node still runs.
+    pub chunks: u64,
 }
 
 /// What a draining node itself last said it runs, which [`status`] checks
@@ -317,9 +330,52 @@ pub struct NodeActivity {
     /// aren't among them: a node reports its supervisor's instances, and
     /// tasks run outside the supervisor.
     pub replicas: Vec<DrainWorkload>,
-    /// The job chunks it still runs, by its answer to the leader's last
-    /// task sync.
-    pub job_chunks: u64,
+    /// The job chunks it still runs, by run (batch id), by its answer to
+    /// the leader's last task sync.
+    pub job_chunks: BTreeMap<u64, u64>,
+}
+
+/// What `node` itself last said it runs, for [`status`], from the two
+/// things a leader holds about it: its state report in `reports`, the
+/// leader's aggregated reports, and `job_chunks`, its answer to the
+/// leader's last task sync (`TaskArrayService::live_chunks_on`).
+///
+/// `None` when either is missing for a node that is still a member: a
+/// report that isn't fresh counts as missing, and so does a chunk count
+/// the leader can't vouch for, which is never read as zero. A node that
+/// has left (`is_member` false) runs nothing, so it gets an empty
+/// activity whatever is missing.
+///
+/// The drain's API route and anything else that waits for a node to empty
+/// (an OS rollout before its reboot) build the activity here, so they
+/// can't come to different answers about the same node.
+pub fn node_activity(
+    reports: &crate::reporting::aggregator::AggregatedState,
+    node: &crate::meat::NodeId,
+    job_chunks: Option<BTreeMap<u64, u64>>,
+    is_member: bool,
+) -> Option<NodeActivity> {
+    let replicas = reports
+        .reports
+        .get(node)
+        .filter(|_| reports.report_is_fresh(node))
+        .map(|report| {
+            report
+                .running_apps
+                .iter()
+                .map(|instance| DrainWorkload {
+                    app: AppId::new(&instance.app_name, &instance.namespace),
+                    ordinal: instance.instance_id,
+                })
+                .collect::<Vec<_>>()
+        });
+    match (replicas, job_chunks) {
+        (Some(replicas), Some(job_chunks)) => Some(NodeActivity {
+            replicas,
+            job_chunks,
+        }),
+        _ => (!is_member).then(NodeActivity::default),
+    }
 }
 
 impl DrainStatus {
@@ -329,7 +385,7 @@ impl DrainStatus {
             || !self.blocked.is_empty()
             || !self.jobs.is_empty()
             || !self.stopping.is_empty()
-            || self.job_chunks_running > 0
+            || !self.job_chunks_running.is_empty()
             || self.awaiting_report
     }
 }
@@ -436,7 +492,20 @@ pub fn status(
         stays,
         jobs,
         stopping,
-        job_chunks_running: activity.job_chunks,
+        job_chunks_running: activity
+            .job_chunks
+            .into_iter()
+            .filter(|(_, chunks)| *chunks > 0)
+            .map(|(batch_id, chunks)| RunningChunks {
+                batch_id,
+                job: desired
+                    .task_arrays
+                    .jobs()
+                    .run(batch_id)
+                    .map(|run| run.name.clone()),
+                chunks,
+            })
+            .collect(),
         awaiting_report,
     };
     status.phase = if !status.has_work_left() {
@@ -447,31 +516,6 @@ pub fn status(
         DrainPhase::Draining
     };
     Some(status)
-}
-
-/// What `node` runs by its fresh report in `aggregated` (the leader's
-/// reports), as app and ordinal; `None` with no fresh report. The caller
-/// decides what a missing report means: a node that has left the cluster
-/// runs nothing, a member's report just hasn't come yet.
-pub fn reported_runs(
-    aggregated: &crate::reporting::aggregator::AggregatedState,
-    node: &str,
-) -> Option<Vec<DrainWorkload>> {
-    let node_id = crate::meat::NodeId::new(node);
-    aggregated
-        .reports
-        .get(&node_id)
-        .filter(|_| aggregated.report_is_fresh(&node_id))
-        .map(|report| {
-            report
-                .running_apps
-                .iter()
-                .map(|instance| DrainWorkload {
-                    app: AppId::new(&instance.app_name, &instance.namespace),
-                    ordinal: instance.instance_id,
-                })
-                .collect()
-        })
 }
 
 /// The replicas a forced drain of `node` stops: every replica there whose
@@ -771,7 +815,7 @@ mod tests {
                         ordinal: *ordinal,
                     })
                     .collect(),
-                job_chunks: 0,
+                job_chunks: BTreeMap::new(),
             })
         };
 
@@ -813,7 +857,7 @@ mod tests {
         let runs = |replicas: Vec<DrainWorkload>| {
             Some(NodeActivity {
                 replicas,
-                job_chunks: 0,
+                job_chunks: BTreeMap::new(),
             })
         };
 
@@ -850,6 +894,96 @@ mod tests {
         assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
     }
 
+    /// The leader's reports with a fresh one from `node` that lists
+    /// `default/web` replica 3.
+    fn reports_with(node: &NodeId) -> crate::reporting::aggregator::AggregatedState {
+        use crate::reporting::types::{
+            AppResourceUsage, ReportHealthStatus, ResourceUsage, RunningApp, StateReport,
+        };
+        let report = StateReport {
+            has_buildah: false,
+            node_id: node.clone(),
+            timestamp: std::time::SystemTime::now(),
+            running_apps: vec![RunningApp {
+                execution: None,
+                app_name: "web".into(),
+                namespace: "default".into(),
+                instance_id: 3,
+                image: "web:1".into(),
+                port: None,
+                health_status: ReportHealthStatus::Healthy,
+                uptime: std::time::Duration::from_secs(1),
+                resource_usage: AppResourceUsage::default(),
+            }],
+            cached_specs: vec![],
+            rollouts: Vec::new(),
+            resource_usage: ResourceUsage {
+                cpu_used_millicores: 0,
+                memory_used_mb: 0,
+                disk_used_mb: 0,
+                gpu_used: 0,
+                gpu_total: 0,
+                allocated_ports: vec![],
+                cpu_total_millicores: 1000,
+                memory_total_mb: 1024,
+            },
+            event_log: vec![],
+            job_reservations: Default::default(),
+            capacity_refusals: Vec::new(),
+        };
+        let mut reports = crate::reporting::aggregator::AggregatedState::default();
+        reports.reports.insert(node.clone(), report);
+        reports.receive_deadlines.insert(
+            node.clone(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+        );
+        reports
+    }
+
+    /// #3098: the drain's API and the OS rollout build a node's activity
+    /// from the same two sources with this one function. A chunk count the
+    /// leader can't vouch for stays unknown, and so does a stale report;
+    /// only a node that has left is taken to run nothing.
+    #[test]
+    fn a_nodes_activity_is_unknown_unless_its_report_and_its_chunk_count_are_both_fresh() {
+        let node = NodeId::new("n1");
+        let reports = reports_with(&node);
+        let web = DrainWorkload {
+            app: AppId::new("web", "default"),
+            ordinal: 3,
+        };
+
+        assert_eq!(
+            node_activity(&reports, &node, Some(BTreeMap::from([(7, 2)])), true),
+            Some(NodeActivity {
+                replicas: vec![web],
+                job_chunks: BTreeMap::from([(7, 2)]),
+            })
+        );
+        assert_eq!(
+            node_activity(&reports, &node, None, true),
+            None,
+            "an unknown chunk count is not zero"
+        );
+        let mut stale = reports.clone();
+        stale.stale_nodes.insert(node.clone());
+        assert_eq!(
+            node_activity(&stale, &node, Some(BTreeMap::new()), true),
+            None
+        );
+        let unheard = crate::reporting::aggregator::AggregatedState::default();
+        assert_eq!(
+            node_activity(&unheard, &node, Some(BTreeMap::new()), true),
+            None
+        );
+
+        // A node that has left runs nothing, whatever is missing.
+        assert_eq!(
+            node_activity(&unheard, &node, None, false),
+            Some(NodeActivity::default())
+        );
+    }
+
     /// #3098: a requeued chunk leaves the node in the council's state the
     /// moment it's requeued, while the node still runs its tasks. The node
     /// isn't drained until it says it runs no chunk.
@@ -857,21 +991,54 @@ mod tests {
     fn a_node_is_drained_only_once_it_has_stopped_the_chunks_the_drain_took_back() {
         let mut desired = crate::council::types::DesiredState::default();
         draining(&mut desired, "n1", false);
-        let running = |job_chunks| {
+        let running = |job_chunks: &[(u64, u64)]| {
             Some(NodeActivity {
                 replicas: Vec::new(),
-                job_chunks,
+                job_chunks: job_chunks.iter().copied().collect(),
             })
         };
 
-        let stopping = status(&desired, "n1", 120, running(2)).unwrap();
+        // The review of #3125 (F2): the status names each run, so an
+        // operator can tell which one the node is stuck on.
+        let stopping = status(&desired, "n1", 120, running(&[(9, 2), (7, 1)])).unwrap();
         assert!(stopping.jobs.is_empty(), "the council holds none there");
-        assert_eq!(stopping.job_chunks_running, 2);
+        assert_eq!(
+            stopping.job_chunks_running,
+            vec![
+                RunningChunks {
+                    batch_id: 7,
+                    job: None,
+                    chunks: 1,
+                },
+                RunningChunks {
+                    batch_id: 9,
+                    job: None,
+                    chunks: 2,
+                },
+            ]
+        );
         assert_eq!(stopping.phase, DrainPhase::Draining);
-        let late = status(&desired, "n1", 160, running(2)).unwrap();
+        let json = serde_json::to_value(&stopping).unwrap();
+        assert_eq!(
+            json["job_chunks_running"],
+            serde_json::json!([
+                { "batch_id": 7, "job": null, "chunks": 1 },
+                { "batch_id": 9, "job": null, "chunks": 2 },
+            ])
+        );
+        let late = status(&desired, "n1", 160, running(&[(9, 2)])).unwrap();
         assert_eq!(late.phase, DrainPhase::TimedOut);
 
-        let done = status(&desired, "n1", 120, running(0)).unwrap();
+        // Unknown is not "none": no list, and the status says it waits.
+        let unknown = status(&desired, "n1", 120, None).unwrap();
+        assert!(unknown.job_chunks_running.is_empty() && unknown.awaiting_report);
+        assert_eq!(unknown.phase, DrainPhase::Draining);
+
+        // A run listed with no chunk left doesn't hold the drain.
+        let done = status(&desired, "n1", 120, running(&[(9, 0)])).unwrap();
+        assert!(done.job_chunks_running.is_empty());
+        assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
+        let done = status(&desired, "n1", 120, running(&[])).unwrap();
         assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
     }
 
