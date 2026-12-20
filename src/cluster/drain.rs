@@ -230,6 +230,13 @@ pub fn drain_budget(spec: &AppSpec) -> u32 {
 /// the replica steps a drain doesn't hold. A drain's own steps aren't in
 /// it: the replicas they stop are already missing from the serving count
 /// the drain plans from.
+///
+/// This counts some unavailability twice, on purpose. A rollout step
+/// that has already taken its replica down is here as a step and is also
+/// missing from the serving count the floor is checked against. The
+/// leader can't tell a step that has acted from one that hasn't, so it
+/// charges both: the drain may wait a tick or two longer than a perfect
+/// ledger would make it, and never stops a replica early.
 fn spent_elsewhere(rollouts: Option<&AppRollouts>, roll_unavailable: u32) -> u32 {
     rollouts
         .into_iter()
@@ -360,7 +367,11 @@ impl StepPlan {
 /// `max_unavailable` when its stop leaves the app short of its count, and
 /// 0 when the replacement already serves. A step that spends is granted
 /// only while every step in the ledger, with it, stays within
-/// `max_unavailable`.
+/// `max_unavailable`. A replica reported not serving costs nothing to
+/// stop, so the budget can't bound how many go at once; when the app is
+/// already down by its budget or more, they get a step one at a time, and
+/// only while no other drain step is held, so a health check that flaps
+/// on a whole node doesn't stop every replica there together.
 ///
 /// **Release.** A drain's step is released when the drain has ended, or
 /// the app no longer moves or wants no replica. One that spends nothing is
@@ -475,7 +486,19 @@ pub fn plan_app_steps(inputs: &StepInputs<'_>) -> StepPlan {
         .min(REPLICA_STEPS_KEPT.saturating_sub(held.len() - plan.relocated.len()));
     let surge = u32::from(replicas.len() > want);
     let mut serving = serving_now;
+    // Whether the app is already down by its budget or more, and whether a
+    // drain step is held or granted: the two conditions under which a
+    // replica reported not serving waits its turn.
+    let at_budget = shortfall.saturating_add(spent) >= max_unavailable;
+    let drain_steps = held
+        .iter()
+        .filter(|step| step.holder == StepHolder::Drain)
+        .count();
+    let mut alone = drain_steps == plan.relocated.len();
     for candidate in release_order(&candidates, serving_other, floor, may_stop) {
+        if !candidate.serving && at_budget && !alone {
+            continue;
+        }
         let unavailable = if candidate.serving {
             serving -= 1;
             u32::from(serving < want)
@@ -492,6 +515,7 @@ pub fn plan_app_steps(inputs: &StepInputs<'_>) -> StepPlan {
         else {
             continue;
         };
+        alone = false;
         plan.relocate.push(ReplicaStep {
             ordinal: candidate.ordinal,
             from: replica.node.clone(),
@@ -502,6 +526,76 @@ pub fn plan_app_steps(inputs: &StepInputs<'_>) -> StepPlan {
         });
     }
     plan
+}
+
+/// The draining nodes a drain is moving the app's replicas off right now
+/// (the review of #3124): those with a replica that holds a drain's step,
+/// and, once at least one replacement is placed off the draining nodes,
+/// every draining node with a replica. A draining node whose replica has
+/// nowhere to go isn't one: that replica stays until there's room, so a
+/// rollout rolls it where it is instead of waiting for a move that isn't
+/// happening.
+pub fn emptying(
+    want: usize,
+    rollouts: Option<&AppRollouts>,
+    replicas: &[ReplicaView],
+    draining: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let on_draining = replicas
+        .iter()
+        .filter(|replica| draining.contains(&replica.node))
+        .count();
+    let staying = replicas.len() - on_draining;
+    let replaced = want.saturating_sub(staying) < on_draining;
+    replicas
+        .iter()
+        .filter(|replica| draining.contains(&replica.node))
+        .filter(|replica| replaced || has_drain_step(rollouts, replica.ordinal, &replica.node))
+        .map(|replica| replica.node.clone())
+        .collect()
+}
+
+/// [`emptying`] for `app` as the council's desired state has it at
+/// `now_unix_secs`, each node with when its drain started. A drain past
+/// its deadline isn't in it: it has stopped promising to finish, so
+/// nothing waits for it.
+pub fn nodes_being_emptied(
+    desired: &crate::council::types::DesiredState,
+    app: &AppId,
+    now_unix_secs: u64,
+) -> Vec<(String, u64)> {
+    if desired.drains.is_empty() {
+        return Vec::new();
+    }
+    let Some(spec) = desired.apps.get(app) else {
+        return Vec::new();
+    };
+    let Some(want) = wanted_replicas(desired, app, spec) else {
+        return Vec::new();
+    };
+    if classify(spec) != AppDrain::Moves {
+        return Vec::new();
+    }
+    let draining: BTreeSet<String> = desired.drains.keys().cloned().collect();
+    let replicas: Vec<ReplicaView> = desired
+        .scheduling
+        .get(app)
+        .into_iter()
+        .flatten()
+        .map(|placement| ReplicaView {
+            ordinal: placement.ordinal,
+            node: placement.node_id.0.clone(),
+            serving: None,
+        })
+        .collect();
+    emptying(want, desired.rollouts.get(app), &replicas, &draining)
+        .into_iter()
+        .filter_map(|node| {
+            let record = desired.drains.get(&node)?;
+            (now_unix_secs < record.deadline_unix_secs())
+                .then_some((node, record.started_at_unix_secs))
+        })
+        .collect()
 }
 
 /// The apps [`plan_steps`] has something to plan for: those with a
@@ -531,7 +625,7 @@ pub fn apps_in_motion(desired: &crate::council::types::DesiredState) -> BTreeSet
 /// How many replicas the scheduler runs of `app`: none when it's stopped,
 /// the autoscaler's count when it set one, else the spec's, less what
 /// forced drains hold stopped. `None` for a daemon set.
-fn wanted_replicas(
+pub(crate) fn wanted_replicas(
     desired: &crate::council::types::DesiredState,
     app: &AppId,
     spec: &AppSpec,
@@ -1312,6 +1406,37 @@ mod tests {
         );
         commit(&mut rollouts, next);
         assert_eq!(rollouts.unavailable_in_flight(), 1);
+    }
+
+    /// The review of #3124 (D3): replicas reported not serving cost nothing
+    /// to stop, so nothing bounded how many went in one tick. A health
+    /// check that flaps on a whole node would have stopped every replica
+    /// there at once. With the app at its budget, they go one at a time,
+    /// and only while no other drain step is held.
+    #[test]
+    fn replicas_reported_not_serving_stop_one_at_a_time_at_the_budget() {
+        let mut rollouts = AppRollouts::default();
+        // Three leaving replicas all read not serving; their replacements
+        // are placed and starting. No budget to spare.
+        let replicas = [
+            view(0, "n1", Some(false)),
+            view(1, "n1", Some(false)),
+            view(2, "n1", Some(false)),
+            view(3, "n2", Some(false)),
+            view(4, "n3", Some(false)),
+            view(5, "n2", Some(false)),
+        ];
+        let first = plan(3, 0, 0, &rollouts, &replicas);
+        assert_eq!(first.relocate.len(), 1, "{first:?}");
+        assert_eq!(first.relocate[0].unavailable, 0);
+        commit(&mut rollouts, first);
+        // Its step is still held: the next waits.
+        assert!(plan(3, 0, 0, &rollouts, &replicas).is_empty());
+
+        // With budget to spare (the app is short by three of a budget of
+        // five), they aren't held back.
+        let spare = plan(3, 5, 0, &AppRollouts::default(), &replicas);
+        assert_eq!(spare.relocate.len(), 3, "{spare:?}");
     }
 
     /// A step keeps the price it was granted at until it's released. If a

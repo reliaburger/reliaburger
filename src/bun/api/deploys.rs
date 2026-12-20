@@ -386,12 +386,13 @@ pub(super) async fn cluster_deploy_history(
                 live.insert(state.static_capabilities.node_id.clone());
             }
             let app_id = crate::meat::AppId::new(app, namespace);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or_default();
             council
                 .read_desired(|desired| {
-                    crate::cluster::rollout::steps_waiting_on_absent_nodes(
-                        desired.rollouts.get(&app_id),
-                        &live,
-                    )
+                    crate::cluster::rollout::rollout_waits(desired, &app_id, &live, now)
                 })
                 .await
         }

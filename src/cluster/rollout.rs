@@ -27,7 +27,10 @@
 //! [`crate::cluster::drain::plan_steps`] and committed in the same advance
 //! ([`rollout_advances`]). [`plan_advance`] counts what they spend before
 //! it lets a node take a replica down, and gives no step to a node whose
-//! replicas a drain is moving off: those reach the new version by moving.
+//! replicas a drain is moving off right now: those reach the new version
+//! by moving. The two planners share the ledger, not the ceiling: the
+//! rollout's is the table the node rolls with (`DeployConfig::for_app`),
+//! the drain's the app's own (`from_spec`).
 //!
 //! Everything here is pure, so each rule is a unit test.
 
@@ -258,10 +261,14 @@ pub struct NodeProgress {
     /// The node's report is fresh. A node the leader hasn't heard from
     /// lately gets no new step.
     pub reported: bool,
-    /// A drain is moving the app's replicas off the node (#3098). It gets
-    /// no new step: rolling a replica in place on a node it's about to
-    /// leave is wasted work, and its replacement starts the current
-    /// version on another node as a first placement.
+    /// A drain is moving the app's replicas off the node right now
+    /// (#3098): a replacement is placed, or a replica holds a drain's
+    /// step, and the drain hasn't timed out
+    /// ([`crate::cluster::drain::nodes_being_emptied`]). It gets no new
+    /// step: rolling a replica in place on a node it's about to leave is
+    /// wasted work, and its replacement starts the current version on
+    /// another node as a first placement. A draining node whose replica
+    /// has nowhere to go rolls like any other.
     pub leaving: bool,
     /// The leader has had two reports from the node since it first saw the
     /// node's step carried over from a superseded rollout (#3081). Until
@@ -365,8 +372,10 @@ pub fn step_cost(spec: &AppSpec, placed: u32) -> (u32, u32) {
 /// A drain's or a move's replica steps ([`AppRollouts::relocating`]) spend
 /// the same `max_unavailable` (#3098): what they spend is down before any
 /// node's step is counted. A node a drain is moving the app off
-/// ([`NodeProgress::leaving`]) gets no step, so the rollout completes only
-/// once its replicas have moved or the drain has ended.
+/// ([`NodeProgress::leaving`]) gets no step while the move is under way,
+/// so the rollout completes once its replicas have moved. A draining node
+/// whose replica has nowhere to go, or whose drain has timed out, isn't
+/// leaving, and rolls where it is.
 pub fn plan_advance(
     app_id: &AppId,
     desired: &AppSpec,
@@ -496,7 +505,13 @@ pub fn plan_advance(
             })
             .collect();
         // What a drain's or a move's replica steps spend is down too,
-        // wherever those replicas were (#3098).
+        // wherever those replicas were (#3098). This counts some of it
+        // twice, on purpose: a replica a drain stopped early is here as
+        // its step, and its replacement, placed and still starting, is
+        // `missing` on its own node above. The leader can't pair the two,
+        // so it charges both. The rollout may wait a tick or two longer
+        // than a perfect ledger would make it; it never takes a replica
+        // down early.
         let relocating_down = record
             .relocating
             .iter()
@@ -689,23 +704,21 @@ pub fn app_progress(
     reports: &AggregatedState,
     app_id: &AppId,
     now: Instant,
+    now_unix_ms: u64,
 ) -> BTreeMap<NodeId, NodeProgress> {
     let mut placed: BTreeMap<NodeId, u32> = BTreeMap::new();
     for placement in desired.scheduling.get(app_id).into_iter().flatten() {
         *placed.entry(placement.node_id.clone()).or_default() += 1;
     }
-    // A drain moves the app's replicas off its node only when they can
-    // restart elsewhere; a daemon's copy or a volume app's replica stays
-    // and rolls where it is.
-    let moves = !desired.drains.is_empty()
-        && desired.apps.get(app_id).is_some_and(|spec| {
-            crate::cluster::drain::classify(spec) == crate::cluster::drain::AppDrain::Moves
-        });
+    // Only the nodes a drain is really emptying of the app: a daemon's
+    // copy, a volume app's replica, a replica with nowhere to go and one
+    // on a node whose drain timed out all roll where they are.
+    let emptied = crate::cluster::drain::nodes_being_emptied(desired, app_id, now_unix_ms / 1000);
     placed
         .into_iter()
         .map(|(node, count)| {
             let mut progress = node_progress(reports, &node, app_id, count, now);
-            progress.leaving = moves && desired.drains.contains_key(&node.0);
+            progress.leaving = emptied.iter().any(|(emptied, _)| *emptied == node.0);
             (node, progress)
         })
         .collect()
@@ -782,7 +795,7 @@ pub fn rollout_advances(
                 // Steady state reads no reports.
                 may_gate(spec, rollouts)
                     .then(|| {
-                        let mut nodes = app_progress(desired, reports, app_id, now);
+                        let mut nodes = app_progress(desired, reports, app_id, now, now_unix_ms);
                         if let Some(active) = active {
                             for (node, progress) in nodes.iter_mut() {
                                 progress.heard_since_carried =
@@ -820,18 +833,64 @@ pub fn rollout_advances(
     advances
 }
 
-/// A step of an app's rollout held by a node that is out of the cluster
-/// (#3082): it holds its part of the budget until the node comes back, or
-/// leaves the placement (`relish decommission-node`), so the rest of the
-/// rollout waits on it.
+/// Why a rollout waits on a node.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RolloutWaitReason {
+    /// The node holds a step and is out of the cluster (#3082).
+    #[default]
+    NodeAbsent,
+    /// A drain is moving the app's replicas off the node (#3098), so the
+    /// rollout gives it no step: they reach the new version by moving.
+    Drain,
+}
+
+impl RolloutWaitReason {
+    fn is_node_absent(&self) -> bool {
+        *self == Self::NodeAbsent
+    }
+}
+
+/// A node an app's rollout waits on. Out of the cluster and holding a
+/// step (#3082): it holds its part of the budget until the node comes
+/// back, or leaves the placement (`relish decommission-node`). Or being
+/// drained (#3098): the rollout completes once its replicas have moved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RolloutWait {
-    /// The node that holds the step.
+    /// The node the rollout waits on.
     pub node: String,
-    /// The rollout the step belongs to.
+    /// The rollout.
     pub rollout: u64,
-    /// When the leader granted it, in milliseconds since the Unix epoch.
+    /// When the leader granted the node's step, or when the node's drain
+    /// started, in milliseconds since the Unix epoch.
     pub granted_at_unix_ms: u64,
+    /// Why it waits.
+    #[serde(default, skip_serializing_if = "RolloutWaitReason::is_node_absent")]
+    pub reason: RolloutWaitReason,
+}
+
+/// Everything `app_id`'s rollout in flight waits on: the steps held by
+/// nodes that aren't in `live` ([`steps_waiting_on_absent_nodes`]), and
+/// the nodes a drain is moving the app off at `now_unix_secs`, which get
+/// no step until the move is done.
+pub fn rollout_waits(
+    desired: &DesiredState,
+    app_id: &AppId,
+    live: &std::collections::HashSet<String>,
+    now_unix_secs: u64,
+) -> Vec<RolloutWait> {
+    let rollouts = desired.rollouts.get(app_id);
+    let mut waits = steps_waiting_on_absent_nodes(rollouts, live);
+    if let Some(active) = rollouts.and_then(|rollouts| rollouts.active.as_ref()) {
+        let emptied = crate::cluster::drain::nodes_being_emptied(desired, app_id, now_unix_secs);
+        waits.extend(emptied.into_iter().map(|(node, started)| RolloutWait {
+            node,
+            rollout: active.id,
+            granted_at_unix_ms: started.saturating_mul(1000),
+            reason: RolloutWaitReason::Drain,
+        }));
+    }
+    waits
 }
 
 /// The steps in flight of `rollouts`' active rollout whose nodes aren't in
@@ -850,6 +909,7 @@ pub fn steps_waiting_on_absent_nodes(
             node: step.node.clone(),
             rollout: active.id,
             granted_at_unix_ms: step.granted_at_unix_ms,
+            reason: RolloutWaitReason::NodeAbsent,
         })
         .collect()
 }
@@ -2231,6 +2291,7 @@ mod tests {
                 node: "node-1".into(),
                 rollout: 1,
                 granted_at_unix_ms: 1,
+                reason: Default::default(),
             }]
         );
         let everyone: std::collections::HashSet<String> =
@@ -3066,7 +3127,37 @@ mod tests {
                 &self.versions[self.desired]
             }
 
+            fn views(&self) -> Vec<ReplicaView> {
+                self.nodes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, replica)| {
+                        let replica = replica.as_ref()?;
+                        Some(ReplicaView {
+                            ordinal: replica.ordinal,
+                            node: name(index),
+                            serving: Some(replica.serving()),
+                        })
+                    })
+                    .collect()
+            }
+
+            fn draining(&self) -> BTreeSet<String> {
+                (0..self.nodes.len())
+                    .filter(|index| self.draining[*index])
+                    .map(name)
+                    .collect()
+            }
+
             fn progress(&self) -> BTreeMap<NodeId, NodeProgress> {
+                // A draining node is passed over only while its replica is
+                // really moving, as `app_progress` reads it.
+                let emptying = drain::emptying(
+                    self.want,
+                    Some(&self.rollouts),
+                    &self.views(),
+                    &self.draining(),
+                );
                 let mut progress = BTreeMap::new();
                 for (index, replica) in self.nodes.iter().enumerate() {
                     let Some(replica) = replica else { continue };
@@ -3082,7 +3173,7 @@ mod tests {
                             share,
                             healthy: u32::from(replica.serving()),
                             reported: true,
-                            leaving: self.draining[index],
+                            leaving: emptying.contains(&name(index)),
                             heard_since_carried: true,
                         },
                     );
@@ -3106,23 +3197,8 @@ mod tests {
                     self.rollouts.release(&spec);
                 }
                 let roll = plan_advance(&app(), &spec, Some(&self.rollouts), &progress, now);
-                let replicas: Vec<ReplicaView> = self
-                    .nodes
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, replica)| {
-                        let replica = replica.as_ref()?;
-                        Some(ReplicaView {
-                            ordinal: replica.ordinal,
-                            node: name(index),
-                            serving: Some(replica.serving()),
-                        })
-                    })
-                    .collect();
-                let draining: BTreeSet<String> = (0..self.nodes.len())
-                    .filter(|index| self.draining[*index])
-                    .map(name)
-                    .collect();
+                let replicas = self.views();
+                let draining = self.draining();
                 let steps = drain::plan_app_steps(&StepInputs {
                     want: self.want,
                     max_unavailable: self.max_unavailable,
@@ -3417,6 +3493,19 @@ mod tests {
                 cluster.nodes,
                 cluster.rollouts
             );
+            // A replica stuck on a draining node rolled where it is, so the
+            // rollout closed without waiting for the drains to end (the
+            // review of #3124).
+            for replica in cluster.nodes.iter().flatten() {
+                prop_assert!(
+                    replica.serving() && replica.version == cluster.desired,
+                    "{replica:?} never reached version {} with the drains still on: {:#?} {:#?}",
+                    cluster.desired,
+                    cluster.nodes,
+                    cluster.rollouts
+                );
+            }
+            prop_assert_eq!(cluster.rollouts.active.as_ref(), None);
 
             // Every drain ends: the rollout closes and no step is left.
             for index in 0..node_count {

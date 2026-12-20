@@ -526,15 +526,24 @@ hasn't heard from the node yet, just after an election, keeps the old
 replica until the replacement serves. If no other node has room, the replica
 stays and the drain waits.
 
-A drain and a rolling deploy of the same app spend one `max_unavailable`
-between them. The leader records a step in the council for every replica
-either may stop, so you can deploy an app while it moves: whichever takes
-the budget first, the other waits. Three things follow:
+A drain and a rolling deploy of the same app keep one ledger. The leader
+records a step in the council for every replica either may stop, and each
+counts the other's steps before it stops one, so you can deploy an app while
+it moves: whichever takes a replica first, the other waits. Each checks the
+ledger against its own ceiling. For a drain that's the app's
+`max_unavailable` as you wrote it; for a rollout it's the same number,
+except that an app with a managed volume, or a host app with a port, always
+rolls with at least 1. A few things follow:
 
-- A node being drained isn't rolled in place. Its replicas reach the new
-  version by moving: each replacement starts the new version on its new
-  node. The rollout completes once they've moved, so it waits if one has
-  nowhere to go, until there's room or you uncordon the node.
+- A node the drain is emptying isn't rolled in place. Its replicas reach the
+  new version by moving: each replacement starts the new version on its new
+  node. `relish history APP` and `relish wtf` say "waits for the drain of
+  NODE" while the rollout waits for that.
+- A replica that isn't moving is rolled where it is: one with no room
+  anywhere else, or one on a node whose drain has timed out. The rollout
+  doesn't wait for a drain that's stuck.
+- Replicas the node reports not serving cost nothing to stop. When the app
+  is already down by its budget, the drain stops them one at a time.
 - The drain's surge isn't counted against `max_surge`. While an app moves
   and rolls at once, it can run more instances over its count than
   `max_surge` says.

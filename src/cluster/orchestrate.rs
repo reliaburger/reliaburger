@@ -11926,6 +11926,116 @@ image = "web:v1"
         assert!(rollout_advances(&desired, &moved, now, 8, &mut Default::default()).is_empty());
     }
 
+    /// The review of #3124 (D2): a draining node is passed over by the
+    /// rollout only while its replica is really moving. With no room for a
+    /// replacement, or once the drain has timed out, the replica isn't
+    /// going anywhere soon, so it rolls in place like any other, and the
+    /// rollout doesn't stall on the drain.
+    #[test]
+    fn a_rollout_rolls_a_draining_nodes_replica_in_place_unless_it_is_moving() {
+        use crate::cluster::rollout::rollout_advances;
+        let app = AppId::new("web", "default");
+        let v1 = app_spec(100, 2);
+        let mut v2 = v1.clone();
+        v2.image = Some("x:2".into());
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), v2);
+        desired
+            .rollouts
+            .entry(app.clone())
+            .or_default()
+            .release(&v1);
+        desired
+            .scheduling
+            .insert(app.clone(), placed_on(&["n1", "n2"]));
+        drain_node(&mut desired, "n1", false);
+        let now = tokio::time::Instant::now();
+        let granted = |desired: &DesiredState, running: &[(&str, u32, bool)], now_unix_ms: u64| {
+            let reports = reports_running(&app, running);
+            let advances =
+                rollout_advances(desired, &reports, now, now_unix_ms, &mut Default::default());
+            advances
+                .iter()
+                .flat_map(|advance| &advance.grant)
+                .map(|step| step.node.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // No replacement is placed (there was no room): n1's replica isn't
+        // moving, so n1 takes the first step, in node order.
+        let both = [("n1", 0, true), ("n2", 1, true)];
+        assert_eq!(granted(&desired, &both, 5_000), ["n1"]);
+
+        // A replacement is placed on n3: the move is under way, so n1 is
+        // passed over and n2 rolls.
+        desired
+            .scheduling
+            .insert(app.clone(), placed_on(&["n1", "n2", "n3"]));
+        let surged = [("n1", 0, true), ("n2", 1, true)];
+        assert_eq!(granted(&desired, &surged, 5_000), ["n2"]);
+
+        // The drain has timed out (it started at 0 with 600 s): the
+        // rollout stops waiting for it.
+        assert_eq!(granted(&desired, &surged, 601_000), ["n1"]);
+    }
+
+    /// While the rollout passes a draining node over, the app's evidence
+    /// says what it waits for (the review of #3124): the node, the rollout
+    /// and when the drain started. Not when the replica isn't moving.
+    #[test]
+    fn a_rollout_waiting_for_a_drain_says_so() {
+        use crate::cluster::rollout::{RolloutWaitReason, rollout_advances, rollout_waits};
+        let app = AppId::new("web", "default");
+        let v1 = app_spec(100, 2);
+        let mut v2 = v1.clone();
+        v2.image = Some("x:2".into());
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), v2.clone());
+        desired
+            .rollouts
+            .entry(app.clone())
+            .or_default()
+            .release(&v1);
+        desired
+            .scheduling
+            .insert(app.clone(), placed_on(&["n1", "n2", "n3"]));
+        drain_node(&mut desired, "n1", false);
+        let live: HashSet<String> = ["n1", "n2", "n3"].map(String::from).into();
+        assert!(
+            rollout_waits(&desired, &app, &live, 5).is_empty(),
+            "no rollout in flight yet"
+        );
+        let reports = reports_running(&app, &[("n1", 0, true), ("n2", 1, true)]);
+        let advances = rollout_advances(
+            &desired,
+            &reports,
+            tokio::time::Instant::now(),
+            5_000,
+            &mut Default::default(),
+        );
+        let current = crate::meat::deploy_types::rollout_fingerprint(&v2);
+        desired
+            .rollouts
+            .get_mut(&app)
+            .unwrap()
+            .advance(&advances[0], &current)
+            .unwrap();
+
+        let waits = rollout_waits(&desired, &app, &live, 5);
+        assert_eq!(waits.len(), 1, "{waits:?}");
+        assert_eq!(
+            (waits[0].node.as_str(), waits[0].reason, waits[0].rollout),
+            ("n1", RolloutWaitReason::Drain, 1)
+        );
+        // Past the drain's deadline the rollout no longer waits for it.
+        assert!(rollout_waits(&desired, &app, &live, 601).is_empty());
+        // Nor while the replica has nowhere to go.
+        desired
+            .scheduling
+            .insert(app.clone(), placed_on(&["n1", "n2"]));
+        assert!(rollout_waits(&desired, &app, &live, 5).is_empty());
+    }
+
     /// A stopped app's step is released by the leader's tick, though its
     /// rollout is left alone.
     #[test]
