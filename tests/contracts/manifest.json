@@ -10445,6 +10445,17 @@
           "sources": [
             "src/grill/volume.rs"
           ]
+        },
+        {
+          "id": "issue-657-a_switch_moves_aside_an_old_copy_still_mounted_at_the_live_path",
+          "binary": "reliaburger",
+          "test": "grill::volume::tests::a_switch_moves_aside_an_old_copy_still_mounted_at_the_live_path",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume.rs"
+          ]
         }
       ],
       "refused_paths": [

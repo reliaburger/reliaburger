@@ -1318,3 +1318,15 @@ changed too: it's now monotonic time the node has kept the tombstone, saved
 in the ledger, because an appliance that set a tombstone aside before its
 first time sync could see the wall clock jump forward by years and find
 every tombstone due at once.
+
+The same review found three ways a backend could trip the move. An old copy
+of the app's volume, still loop-mounted at the target's live path from an
+earlier placement, made the switch's rename fail every time, so the switch
+now unmounts it first, and only while the switch is still to do: after it,
+that path is the moved copy a replica may be using. A Btrfs volume that is
+compressed holds more bytes than its quota, so no target could take it; the
+target now says so as soon as it reads the manifest, and a target's refusal
+cancels a move at any point before activation, not only before the stop.
+And a cancelled staging that was a Btrfs subvolume left its qgroup behind
+when its directory was removed, so it now goes with `btrfs subvolume
+delete` and `btrfs qgroup destroy`.

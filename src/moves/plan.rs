@@ -184,7 +184,7 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
                 context.source.describe()
             )));
         }
-        if matches!(record.phase, MovePhase::Requested | MovePhase::Prepared) && !fenced {
+        {
             let refusal = context.reports.iter().find_map(|report| match report {
                 MoveReport::Refused { id, node, reason }
                     if *id == record.id && (node == &record.source || node == &record.target) =>
@@ -504,7 +504,15 @@ mod tests {
                 reason: "its volume /data isn't a plain directory".into(),
             }])
         };
-        for phase in [MovePhase::Requested, MovePhase::Prepared] {
+        // A target can also find out only once the source has stopped (a
+        // volume whose files can't fit its size, review T5): the move is
+        // still cancelled before activation, and the source runs it again.
+        for phase in [
+            MovePhase::Requested,
+            MovePhase::Prepared,
+            MovePhase::SourceFenced,
+            MovePhase::StateReady,
+        ] {
             for node in ["a", "b"] {
                 let reports = refused(node);
                 let change = next(&record(phase), context(&reports, 2_000));

@@ -143,7 +143,16 @@ loop image of the size mounted at the staging path. The import fills that
 root rather than replacing it. At the switch the target unmounts a loop
 staging, renames the image with the directory, and records the volume with
 the backend it made and the moved size, so the next deploy takes it as
-provisioned (and remounts a loop image as it would after a reboot). So a
+provisioned (and remounts a loop image as it would after a reboot). Before
+it moves an older copy at the live path aside, the switch unmounts it too:
+loop mounts outlive their app, so a node may still hold one from an earlier
+placement, and Linux won't rename a mountpoint. A sized volume whose files
+add up to more than its size (a compressed or reflinked Btrfs volume can)
+fits no target: the target refuses it as soon as it reads the manifest, and
+since a refusal cancels any move before activation, the source runs the
+replica again within a pass instead of after the import's deadline. A
+cancelled staging that is a Btrfs subvolume goes with `btrfs subvolume
+delete`, and its qgroup with it. So a
 volume can change backend as it moves, a loop volume onto a Btrfs node
 becoming a subvolume with the same quota, and always gets the one that node
 would have given it.

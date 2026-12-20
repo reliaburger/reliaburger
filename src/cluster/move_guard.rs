@@ -265,7 +265,8 @@ impl MoveGuard {
             .chain(&assignments.moves.outgoing)
         {
             if let Some(reason) = self.refusals.get(&order.id)
-                && matches!(order.phase, MovePhase::Requested | MovePhase::Prepared)
+                && !order.phase.activated()
+                && !order.phase.is_finished()
             {
                 reports.push(MoveReport::Refused {
                     id: order.id,
@@ -285,7 +286,24 @@ impl MoveGuard {
     }
 }
 
-type ImportTask = tokio::task::JoinHandle<Result<(), String>>;
+type ImportTask = tokio::task::JoinHandle<Result<(), ImportFailure>>;
+
+/// Why an import didn't finish.
+#[derive(Debug)]
+enum ImportFailure {
+    /// Worth another try on the next pass (the source didn't answer, a
+    /// chunk failed its digest, the disk was briefly full).
+    Retry(String),
+    /// It can never succeed on this node: the target refuses the move, and
+    /// the leader cancels it before activation (#657 step 3 review, T5).
+    Refuse(String),
+}
+
+impl From<String> for ImportFailure {
+    fn from(reason: String) -> Self {
+        ImportFailure::Retry(reason)
+    }
+}
 
 /// How often the tombstone ledger is saved for its ageing alone.
 const TOMBSTONE_SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -595,8 +613,12 @@ impl MoveGuard {
                     crate::diag!("moves: {id}'s volumes are here, verified and durable");
                     self.imported.insert(id);
                 }
-                Ok(Err(reason)) => {
+                Ok(Err(ImportFailure::Retry(reason))) => {
                     crate::diag!("moves: importing {id}'s volumes failed: {reason}; trying again")
+                }
+                Ok(Err(ImportFailure::Refuse(reason))) => {
+                    crate::diag!("moves: this node can't take {id}'s volumes: {reason}");
+                    self.refusals.insert(id, reason);
                 }
                 Err(error) => {
                     crate::diag!("moves: importing {id}'s volumes stopped: {error}; trying again")
@@ -652,7 +674,7 @@ async fn import_volumes(
     order: MoveOrder,
     written: std::sync::Arc<std::sync::atomic::AtomicU64>,
     stop: Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Result<(), ImportFailure> {
     let get = move |url: String| {
         let mut request = client.get(url);
         if let Some(token) = &token {
@@ -686,6 +708,9 @@ async fn import_volumes(
     .map_err(|_| "the source didn't send its manifests in time".to_string())??;
     // A sized volume reserves its whole size here (a loop image is
     // allocated in full); an unsized one needs its files.
+    for manifest in &manifests {
+        files_fit(manifest).map_err(ImportFailure::Refuse)?;
+    }
     let needed: u64 = manifests
         .iter()
         .map(|manifest| {
@@ -715,15 +740,16 @@ async fn import_volumes(
         return Err(format!(
             "the volumes need {needed} bytes and {} has {available} free",
             volumes_dir.display()
-        ));
+        )
+        .into());
     }
     let handle = tokio::runtime::Handle::current();
     for manifest in manifests {
         if !order.volumes.contains(&manifest.volume) {
-            return Err(format!(
+            return Err(ImportFailure::Refuse(format!(
                 "the source sent volume {} the move doesn't carry",
                 manifest.volume
-            ));
+            )));
         }
         let live = crate::grill::volume::managed_host_path(
             &volumes_dir,
@@ -800,26 +826,42 @@ async fn switch_in(volumes_dir: &Path, order: &MoveOrder) -> Result<(), String> 
                 Path::new(volume),
             )
             .map_err(|error| error.to_string())?;
-            let paths = crate::moves::volume::MovePaths::of(&live, order.id);
-            let size_bytes = crate::moves::volume::read_receipt(&paths.receipt)
-                .map_err(|error| error.to_string())?
-                .and_then(|receipt| receipt.size_bytes);
-            // A mounted loop staging can't be renamed.
-            crate::grill::volume::release_move_staging(&paths.staged)
-                .map_err(|error| error.to_string())?;
-            if !crate::moves::volume::switch(&paths, order.id).map_err(|error| error.to_string())? {
+            if !switch_volume(&live, order.id)? {
                 return Err(format!("no imported copy of {volume} for {}", order.id));
             }
-            // So the next deploy takes it as provisioned, as the backend
-            // this node made it with, not as a new volume to make over it
-            // (#657 step 2 review, S2-1; step 3).
-            crate::grill::volume::record_moved_volume(&live, size_bytes)
-                .map_err(|error| error.to_string())?;
         }
         Ok(())
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// Make move `id`'s imported copy of the volume at `live` the live one and
+/// record it; `false` when there's no imported copy. Runs again after a
+/// crash at any point. Blocking.
+pub(crate) fn switch_volume(live: &Path, id: crate::moves::MoveId) -> Result<bool, String> {
+    let paths = crate::moves::volume::MovePaths::of(live, id);
+    let size_bytes = crate::moves::volume::read_receipt(&paths.receipt)
+        .map_err(|error| error.to_string())?
+        .and_then(|receipt| receipt.size_bytes);
+    if paths.staged.is_dir() {
+        // A mountpoint can't be renamed: neither a loop staging nor an old
+        // loop-mounted copy at the live path, which the switch moves aside
+        // (#657 step 3 review, T3). Only while the switch is still to do:
+        // after it, the live path is the moved copy a replica may use.
+        crate::grill::volume::release_move_staging(&paths.staged)
+            .map_err(|error| error.to_string())?;
+        crate::grill::volume::release_move_staging(live).map_err(|error| error.to_string())?;
+    }
+    if !crate::moves::volume::switch(&paths, id).map_err(|error| error.to_string())? {
+        return Ok(false);
+    }
+    // So the next deploy takes it as provisioned, as the backend this node
+    // made it with, not as a new volume to make over it (#657 step 2
+    // review, S2-1; step 3).
+    crate::grill::volume::record_moved_volume(live, size_bytes)
+        .map_err(|error| error.to_string())?;
+    Ok(true)
 }
 
 /// Remove what a cancelled move staged here: its staged copies and their
@@ -973,6 +1015,34 @@ async fn target_refusal(volumes_dir: &Path, sized: bool) -> Option<String> {
     .unwrap_or_else(|error| Some(format!("checking the volumes directory failed: {error}")))
 }
 
+/// Whether a volume's files can fit the size it moves with: a compressed or
+/// reflinked Btrfs volume can hold more bytes than its quota, and then no
+/// target could take it (#657 step 3 review, T5).
+fn files_fit(manifest: &crate::moves::volume::VolumeManifest) -> Result<(), String> {
+    let Some(size) = manifest.size_bytes else {
+        return Ok(());
+    };
+    let files: u64 = manifest
+        .entries
+        .iter()
+        .map(|entry| match &entry.kind {
+            crate::moves::volume::EntryKind::File {
+                size,
+                link_of: None,
+                ..
+            } => *size,
+            _ => 0,
+        })
+        .sum();
+    if files > size {
+        return Err(format!(
+            "volume {} holds {files} bytes of files, more than its size of {size} bytes",
+            manifest.volume
+        ));
+    }
+    Ok(())
+}
+
 /// Why a target can't take a move with a sized volume, if it can't: the
 /// backend a fresh sized volume would get here is a plain directory, which
 /// has no limit (#657 step 3; a deploy is refused the same way).
@@ -1066,6 +1136,25 @@ fn observed(statuses: &[InstanceStatus], moves: &NodeMoves) -> Vec<Observed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #657 step 3 review, T5: a sized volume whose files can't fit its size
+    /// on the target (a compressed or reflinked Btrfs volume holds more than
+    /// its quota) is refused at once, not after an import fills the disk.
+    #[test]
+    fn a_volume_whose_files_cant_fit_its_size_is_refused_at_once() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("a"), vec![1u8; 4096]).unwrap();
+        std::fs::write(source.path().join("b"), vec![2u8; 4096]).unwrap();
+        let manifest = |size| {
+            crate::moves::volume::build_manifest(source.path(), MoveId(4), 1, "/data")
+                .unwrap()
+                .shaped(size, false)
+        };
+        assert!(files_fit(&manifest(None)).is_ok(), "unsized");
+        assert!(files_fit(&manifest(Some(8192))).is_ok());
+        let error = files_fit(&manifest(Some(8191))).unwrap_err();
+        assert!(error.contains("8192") && error.contains("8191"), "{error}");
+    }
 
     /// #657 step 3: a target takes a sized volume only where a fresh one of
     /// that size could be enforced: as root, on a loop image or under a

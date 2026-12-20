@@ -856,6 +856,7 @@ pub(crate) fn release_moved_source(host_path: &Path) -> Result<(), VolumeError> 
 /// once empty, as root). Blocking.
 pub(crate) fn discard_move_staging(staged: &Path) -> Result<(), VolumeError> {
     unmount_if_mounted(staged)?;
+    delete_subvolume_and_qgroup(staged)?;
     let image = loop_image_path(staged);
     if image.exists() {
         std::fs::remove_file(&image)?;
@@ -863,6 +864,68 @@ pub(crate) fn discard_move_staging(staged: &Path) -> Result<(), VolumeError> {
     if staged.exists() {
         std::fs::remove_dir_all(staged)?;
     }
+    Ok(())
+}
+
+/// Delete `path` if it is a Btrfs subvolume, with its qgroup: removing a
+/// subvolume's directory leaves its qgroup behind (#657 step 3 review, T6).
+/// Nothing to do for anything else. Blocking.
+#[cfg(target_os = "linux")]
+fn delete_subvolume_and_qgroup(path: &Path) -> Result<(), VolumeError> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if !path.is_dir() || !super::btrfs::is_btrfs(path) {
+        return Ok(());
+    }
+    let root_id = |of: &Path| -> Option<String> {
+        let output = std::process::Command::new("btrfs")
+            .args(["inspect-internal", "rootid"])
+            .arg(of)
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    let (Some(id), Some(parent_id)) = (root_id(path), root_id(parent)) else {
+        return Ok(());
+    };
+    if id == parent_id {
+        return Ok(()); // a plain directory on Btrfs
+    }
+    super::btrfs::run_btrfs(&[
+        "subvolume".to_string(),
+        "delete".to_string(),
+        path.to_string_lossy().into_owned(),
+    ])
+    .map_err(|reason| VolumeError::RemoveFailed {
+        path: path.display().to_string(),
+        reason,
+    })?;
+    // A qgroup can only be destroyed once the deleted subvolume has been
+    // cleaned up, which the kernel does in the background: wait for it.
+    let _ = super::btrfs::run_btrfs(&[
+        "subvolume".to_string(),
+        "sync".to_string(),
+        parent.to_string_lossy().into_owned(),
+        id.clone(),
+    ]);
+    // With quotas off there's no qgroup to destroy, and a kernel that
+    // removes it with the subvolume leaves nothing either: neither is an
+    // error.
+    let _ = super::btrfs::run_btrfs(&[
+        "qgroup".to_string(),
+        "destroy".to_string(),
+        format!("0/{id}"),
+        parent.to_string_lossy().into_owned(),
+    ]);
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn delete_subvolume_and_qgroup(_path: &Path) -> Result<(), VolumeError> {
     Ok(())
 }
 
@@ -1610,6 +1673,44 @@ mod tests {
         }
     }
 
+    /// As root on Linux: an old copy of the app's volume still loop-mounted
+    /// at the target's live path (loop mounts outlive their app) doesn't
+    /// stop the switch: it is unmounted and moved aside, image and all, and
+    /// the moved copy takes the live path (#657 step 3 review, T3).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run with make test-linux"]
+    fn a_switch_moves_aside_an_old_copy_still_mounted_at_the_live_path() {
+        assert!(is_root(), "needs root");
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let live = manager
+            .create_managed_volume("default", "db", Path::new("/data"), Some("16Mi"))
+            .unwrap();
+        assert!(super::super::rootfs::is_mountpoint(&live));
+        std::fs::write(live.join("stale"), b"old placement\n").unwrap();
+        let id = crate::moves::MoveId(4);
+        let paths = crate::moves::volume::MovePaths::of(&live, id);
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("ledger"), b"write 1\n").unwrap();
+        let manifest = crate::moves::volume::build_manifest(source.path(), id, 1, "/data").unwrap();
+        let fetch = |path: &str, offset, len| {
+            crate::moves::volume::read_chunk(source.path(), path, offset, len)
+        };
+        crate::moves::volume::import(&manifest, id, 1, &paths, fetch, |_| false).unwrap();
+
+        let switched = crate::cluster::move_guard::switch_volume(&live, id);
+        let _ = std::process::Command::new("umount")
+            .arg(&paths.displaced)
+            .status();
+        assert_eq!(switched, Ok(true));
+        assert_eq!(std::fs::read(live.join("ledger")).unwrap(), b"write 1\n");
+        assert!(
+            loop_image_path(&paths.displaced).is_file(),
+            "the old image went aside"
+        );
+    }
+
     /// As root on Linux with Btrfs tools: a loop volume moved onto a node
     /// whose volumes directory is Btrfs lands as a subvolume with the same
     /// quota, the kind a new volume of that size gets there, and the next
@@ -1690,6 +1791,34 @@ mod tests {
             let data = std::fs::read(path.join("ledger")).map_err(|e| e.to_string())?;
             if data != b"write 1\n" {
                 return Err(format!("data {data:?}"));
+            }
+
+            // A cancelled move's staging goes with its qgroup (review T6).
+            let cancelled = crate::moves::volume::MovePaths::of(&moved, crate::moves::MoveId(5));
+            target
+                .prepare_move_staging(&cancelled.staged, Path::new("/data"), size)
+                .map_err(|e| e.to_string())?;
+            let id = std::process::Command::new("btrfs")
+                .args(["inspect-internal", "rootid"])
+                .arg(&cancelled.staged)
+                .output()
+                .map_err(|e| e.to_string())?;
+            let qgroup = format!("0/{}", String::from_utf8_lossy(&id.stdout).trim());
+            discard_move_staging(&cancelled.staged).map_err(|e| e.to_string())?;
+            if cancelled.staged.exists() {
+                return Err("the cancelled staging is still there".into());
+            }
+            let shown = std::process::Command::new("btrfs")
+                .args(["qgroup", "show"])
+                .arg(&mount)
+                .output()
+                .map_err(|e| e.to_string())?;
+            let listed = String::from_utf8_lossy(&shown.stdout);
+            if listed
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(qgroup.as_str()))
+            {
+                return Err(format!("qgroup {qgroup} is left behind:\n{listed}"));
             }
             Ok(())
         };
