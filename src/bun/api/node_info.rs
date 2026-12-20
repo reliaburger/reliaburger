@@ -556,6 +556,12 @@ pub(super) fn council_app_evidence(
                         .failed_for(&crate::meat::deploy_types::rollout_fingerprint(spec))
                         .cloned()
                 }),
+                rollout_waiting_on: live.map_or_else(Vec::new, |live| {
+                    crate::cluster::rollout::steps_waiting_on_absent_nodes(
+                        desired.rollouts.get(app_id),
+                        live,
+                    )
+                }),
                 owner: spec.owner.clone(),
                 cpu_autoscale: crate::bun::diagnostics::CpuAutoscaleEvidence::for_spec(
                     spec,

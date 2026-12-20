@@ -650,6 +650,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                             volume_home_away: None,
                             unschedulable: None,
                             rollout_failed: None,
+                            rollout_waiting_on: Vec::new(),
                             volume_homes: Vec::new(),
                             owner: spec.owner.clone(),
                             // Only a council leader runs the autoscaler.

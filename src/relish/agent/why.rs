@@ -1159,6 +1159,7 @@ mod tests {
                 reason: crate::meat::types::UnplacedReason::NoRoom,
             }),
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             volume_homes: Vec::new(),
             cpu_autoscale: None,
         }

@@ -327,6 +327,10 @@ pub fn spawn_leader_scheduler(
                 .await;
             readiness.ready(WITHDRAWAL_BACKLOG_SUBSYSTEM).await;
         }
+        // Which reports each node with a carried rollout step has sent
+        // since this leader first saw the step (#3081). Leader-local: a new
+        // leader starts it empty.
+        let mut carried_reports = super::rollout::CarriedReports::<tokio::time::Instant>::default();
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
         'tick: loop {
             let capacity_request = tokio::select! {
@@ -349,6 +353,7 @@ pub fn spawn_leader_scheduler(
             }
             was_leader = is_leader;
             if !is_leader {
+                carried_reports = super::rollout::CarriedReports::default();
                 seen_cordons = None;
                 // Only the leader judges the replicated ledger.
                 withdrawal_ledger_gauge().clear();
@@ -507,6 +512,7 @@ pub fn spawn_leader_scheduler(
                 &reports,
                 tokio::time::Instant::now(),
                 unix_now_ms(),
+                &mut carried_reports,
             );
             if !advances.is_empty() {
                 wrote = true;
@@ -3870,23 +3876,26 @@ fn spawn_placement_reconciler_with_io_timeout(
             // here. Deploying them from this cycle's older answer could start
             // a volume app on a node the leader has already moved it from.
             let mut withdrawn: HashSet<(String, String)> = HashSet::new();
+            // What a poll taken during this cycle hands each app (#3116): an
+            // earlier app's deploy can take minutes, and by the time a later
+            // app's turn comes the leader may hand it something else. Its
+            // rollout step may have moved on, and deploying the older answer
+            // would roll it outside the budget.
+            let mut refreshed: HashMap<(String, String), (String, bool)> = HashMap::new();
             for assignment in &assignments.apps {
                 let key = (assignment.name.clone(), assignment.namespace.clone());
                 if withdrawn.contains(&key) {
                     continue;
                 }
 
-                let mut spec = assignment.spec.clone();
-                // The local agent runs exactly this node's share, under the
-                // ordinals the leader gave it.
-                spec.replicas = Replicas::Fixed(assignment.ordinals.len() as u32);
-                spec.ordinals = Some(assignment.ordinals.clone());
-                // Who manages an app is the council's business, not the
-                // node's: a controller claiming it mustn't redeploy it (#1125).
-                // Nor does the node need to know which template made it (#1124).
-                spec.owner = None;
-                spec.provenance = None;
+                let spec = node_share_spec(assignment);
                 let fingerprint = serde_json::to_string(&spec).unwrap_or_default();
+                if refreshed
+                    .get(&key)
+                    .is_some_and(|fresh| *fresh != (fingerprint.clone(), assignment.held))
+                {
+                    continue; // a fresher poll hands it something else; next cycle
+                }
                 if matches!(applied.get(&key), Some(AssignmentState::Applied { fingerprint: previous }) if previous == &fingerprint)
                 {
                     continue; // already converged; don't redeploy
@@ -3964,6 +3973,11 @@ fn spawn_placement_reconciler_with_io_timeout(
                     continue;
                 }
                 applied = next;
+                // Report the pending state before the deploy starts (#3116):
+                // a node mid-deploy must not go on naming the version it ran
+                // before as converged, or the leader would end a carried
+                // rollout step on reports sent while this deploy runs.
+                publish_converged(&cmd_tx, &applied);
                 let (event_tx, event_rx) = mpsc::channel::<ApplyEvent>(32);
                 let deploy = cmd_tx.send(AgentCommand::Deploy {
                     config,
@@ -4002,6 +4016,13 @@ fn spawn_placement_reconciler_with_io_timeout(
                                 continue;
                             };
                             withdrawn.extend(seen.difference(&assigned_keys(&fresh)).cloned());
+                            for app in &fresh.apps {
+                                let spec = node_share_spec(app);
+                                refreshed.insert(
+                                    (app.name.clone(), app.namespace.clone()),
+                                    (serde_json::to_string(&spec).unwrap_or_default(), app.held),
+                                );
+                            }
                             // A retirement must not wait out a deploy of some other app.
                             let retired = retirer
                                 .retire_departed(&mut applied, &fresh_url, &fresh, Some(&key))
@@ -4101,6 +4122,19 @@ fn spawn_placement_reconciler_with_io_timeout(
             publish_converged(&cmd_tx, &applied);
         }
     })
+}
+
+/// The spec this node runs for `assignment`: its share, under the ordinals
+/// the leader gave it. Who manages an app is the council's business, not
+/// the node's: a controller claiming it mustn't redeploy it (#1125). Nor
+/// does the node need to know which template made it (#1124).
+fn node_share_spec(assignment: &NodeAssignment) -> AppSpec {
+    let mut spec = assignment.spec.clone();
+    spec.replicas = Replicas::Fixed(assignment.ordinals.len() as u32);
+    spec.ordinals = Some(assignment.ordinals.clone());
+    spec.owner = None;
+    spec.provenance = None;
+    spec
 }
 
 /// Whether a held assignment (#692) may deploy here: when this node runs
@@ -5274,6 +5308,146 @@ mod tests {
             fingerprint: serde_json::to_string(&share).unwrap(),
         };
         (share, converged)
+    }
+
+    /// #3116: while a node rolls an app to a new version, its reports must
+    /// not still name the old version as converged. The leader's guard for
+    /// a carried step (#3081) waits for reports sent after it saw the step;
+    /// a node that kept reporting "converged on v1, healthy" mid-way through
+    /// rolling v2 would end that step on them. So the reconciler publishes
+    /// the app's pending state before it asks the agent to deploy.
+    #[tokio::test]
+    async fn a_node_rolling_a_new_version_stops_reporting_the_old_one_as_converged() {
+        let new_version =
+            spec_from_toml("[app.web]\nimage = \"app:v2\"\ncommand = [\"sleep\", \"60\"]");
+        let leader = ScriptedLeader::serve(NodeAssignments {
+            apps: vec![NodeAssignment {
+                held: false,
+                name: "web".into(),
+                namespace: "default".into(),
+                ordinals: vec![0],
+                spec: new_version,
+            }],
+            ..Default::default()
+        })
+        .await;
+        let (_, converged) = converged_web_share();
+        let root = crate::process_scratch::ScratchDir::new();
+        let checkpoint = crate::cluster::applied::checkpoint_path(root.path());
+        let key = ("web".to_string(), "default".to_string());
+        crate::cluster::applied::save(&checkpoint, &[(key, converged)].into_iter().collect())
+            .unwrap();
+        let (commands, mut received) = mpsc::channel(8);
+        let reconciler = reconciler_for_deadline_test(leader.address, root.path(), commands);
+        let names_web = |rollouts: &[crate::reporting::types::RolloutReport]| {
+            rollouts.iter().any(|rollout| rollout.app_name == "web")
+        };
+        let mut last_published: Option<bool> = None;
+        let outcome = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
+            loop {
+                match received.recv().await.unwrap() {
+                    AgentCommand::Status { response } => {
+                        let _ = response.send(vec![]);
+                    }
+                    AgentCommand::SyncClusterConsumer { response, .. } => {
+                        let _ = response.send(Ok(crate::bun::agent::ConsumerUpdate {
+                            published: true,
+                            receipts: vec![],
+                            requires_allocations: false,
+                        }));
+                    }
+                    AgentCommand::AdoptedPlacementMatches { response, .. } => {
+                        let _ = response.send(false);
+                    }
+                    AgentCommand::RecordConvergedRollouts { rollouts } => {
+                        last_published = Some(names_web(&rollouts));
+                    }
+                    // What the node reports while this deploy runs is what
+                    // it published last.
+                    AgentCommand::Deploy { .. } => return last_published,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        reconciler.abort();
+        let _ = reconciler.await;
+        let published = outcome.expect("the reconciler never deployed web v2");
+        assert_eq!(
+            published,
+            Some(false),
+            "mid-deploy, the node still reported web converged on v1"
+        );
+    }
+
+    /// #3116 (follow-up 2): one reconcile cycle deploys every app from one
+    /// placement answer, in order. While `api`'s deploy runs, the leader
+    /// hands `web` another version; when `web`'s turn comes, the node must
+    /// not deploy the version the older answer named.
+    #[tokio::test]
+    async fn a_later_app_waits_for_the_fresher_answer_when_an_earlier_deploy_runs_long() {
+        let app = |name: &str, image: &str| NodeAssignment {
+            held: false,
+            name: name.into(),
+            namespace: "default".into(),
+            ordinals: vec![0],
+            spec: spec_from_toml(&format!(
+                "[app.{name}]\nimage = \"{image}\"\ncommand = [\"sleep\", \"60\"]"
+            )),
+        };
+        let leader = ScriptedLeader::serve(NodeAssignments {
+            apps: vec![app("api", "api:v1"), app("web", "web:v2")],
+            ..Default::default()
+        })
+        .await;
+        let root = crate::process_scratch::ScratchDir::new();
+        let (commands, mut received) = mpsc::channel(8);
+        let reconciler = reconciler_for_deadline_test(leader.address, root.path(), commands);
+        let answers = leader.assignments.clone();
+        let polls = leader.polls.clone();
+        let outcome = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
+            let mut api = None;
+            loop {
+                match answer_housekeeping(received.recv().await.unwrap()) {
+                    None => {}
+                    Some(AgentCommand::AdoptedPlacementMatches { response, .. }) => {
+                        let _ = response.send(false);
+                    }
+                    Some(AgentCommand::Deploy { config, events }) => {
+                        let image = config
+                            .app
+                            .values()
+                            .next()
+                            .and_then(|spec| spec.image.clone());
+                        if deployed_app(&config) == "web" {
+                            return image;
+                        }
+                        // api's deploy runs long. Meanwhile the leader hands
+                        // web v3, and the node polls again.
+                        answers.lock().unwrap().apps[1] = app("web", "web:v3");
+                        let seen = polls.load(std::sync::atomic::Ordering::SeqCst);
+                        api = Some((events, seen));
+                    }
+                    _ => {}
+                }
+                if let Some((events, seen)) = &api
+                    && polls.load(std::sync::atomic::Ordering::SeqCst) > *seen + 1
+                {
+                    let _ = events
+                        .send(ApplyEvent::Complete {
+                            created: 1,
+                            instances: vec!["default__api-0".into()],
+                        })
+                        .await;
+                    api = None;
+                }
+            }
+        })
+        .await;
+        reconciler.abort();
+        let _ = reconciler.await;
+        let deployed = outcome.expect("web was never deployed");
+        assert_eq!(deployed.as_deref(), Some("web:v3"));
     }
 
     /// #2609: `web` ran ordinal 0 here, converged. The leader grows the
@@ -11697,16 +11871,16 @@ image = "web:v1"
         let now = tokio::time::Instant::now();
         let serving = reports_running(&app, &[("n1", 0, true), ("n2", 1, true)]);
         assert!(
-            rollout_advances(&desired, &serving, now, 5).is_empty(),
+            rollout_advances(&desired, &serving, now, 5, &mut Default::default()).is_empty(),
             "no drain: steady state"
         );
         drain_node(&mut desired, "n1", false);
 
         // The replacement is still starting: nothing to commit.
         let starting = reports_running(&app, &[("n1", 0, true), ("n2", 1, false)]);
-        assert!(rollout_advances(&desired, &starting, now, 5).is_empty());
+        assert!(rollout_advances(&desired, &starting, now, 5, &mut Default::default()).is_empty());
 
-        let advances = rollout_advances(&desired, &serving, now, 5);
+        let advances = rollout_advances(&desired, &serving, now, 5, &mut Default::default());
         assert_eq!(advances.len(), 1, "{advances:?}");
         let advance = &advances[0];
         assert!(!advance.changes_rollout());
@@ -11726,7 +11900,7 @@ image = "web:v1"
             .advance(advance, &current)
             .unwrap();
         // Read from the council by any leader, the step isn't granted again.
-        assert!(rollout_advances(&desired, &serving, now, 6).is_empty());
+        assert!(rollout_advances(&desired, &serving, now, 6, &mut Default::default()).is_empty());
 
         // The pass drops the replica; the next tick releases the step.
         let mut cache = three_nodes();
@@ -11738,7 +11912,7 @@ image = "web:v1"
             .scheduling
             .insert(app.clone(), decisions[0].placements.clone());
         let moved = reports_running(&app, &[("n2", 1, true)]);
-        let advances = rollout_advances(&desired, &moved, now, 7);
+        let advances = rollout_advances(&desired, &moved, now, 7, &mut Default::default());
         assert_eq!(advances.len(), 1, "{advances:?}");
         assert_eq!(advances[0].relocated, [0]);
         assert!(advances[0].relocate.is_empty());
@@ -11749,7 +11923,7 @@ image = "web:v1"
             .advance(&advances[0], &current)
             .unwrap();
         assert!(desired.rollouts[&app].relocating.is_empty());
-        assert!(rollout_advances(&desired, &moved, now, 8).is_empty());
+        assert!(rollout_advances(&desired, &moved, now, 8, &mut Default::default()).is_empty());
     }
 
     /// A stopped app's step is released by the leader's tick, though its
@@ -11772,7 +11946,13 @@ image = "web:v1"
             .push(drain_step(0, "n1"));
         desired.stopped_apps.insert(app.clone());
         let reports = reports_running(&app, &[("n1", 0, true), ("n2", 1, true)]);
-        let advances = rollout_advances(&desired, &reports, tokio::time::Instant::now(), 5);
+        let advances = rollout_advances(
+            &desired,
+            &reports,
+            tokio::time::Instant::now(),
+            5,
+            &mut Default::default(),
+        );
         assert_eq!(advances.len(), 1, "{advances:?}");
         assert_eq!(advances[0].relocated, [0]);
         assert!(advances[0].relocate.is_empty() && !advances[0].changes_rollout());
@@ -14151,6 +14331,7 @@ mod scheduler_policy {
                         healthy: u32::from(reported),
                         reported,
                         leaving: false,
+                        heard_since_carried: true,
                     },
                 );
             }

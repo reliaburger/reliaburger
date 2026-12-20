@@ -2537,6 +2537,7 @@ pub async fn history(app: &str, namespace: &str, output: OutputFormat) -> Result
     let both = HistoryOutput {
         history: entries,
         rollouts: &view.rollouts,
+        waiting_on: &view.rollout_waiting_on,
     };
 
     match output {
@@ -2552,6 +2553,7 @@ pub async fn history(app: &str, namespace: &str, output: OutputFormat) -> Result
                     println!();
                 }
                 print!("{}", render_rollouts(&view.rollouts));
+                print!("{}", render_rollout_waits(&view.rollout_waiting_on));
             }
         }
         OutputFormat::Json => {
@@ -2575,6 +2577,27 @@ struct HistoryOutput<'a> {
         &'a [crate::bun::cluster_view::NodeTagged<crate::meat::deploy_types::DeployHistoryEntry>],
     /// The council's rollouts, oldest first, each with its steps.
     rollouts: &'a [crate::meat::deploy_types::ClusterRollout],
+    /// Steps of the rollout in flight held by nodes out of the cluster.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    waiting_on: &'a [crate::cluster::rollout::RolloutWait],
+}
+
+/// One line per rollout step held by a node out of the cluster (#3082),
+/// naming the remedy. Empty when there's none.
+fn render_rollout_waits(waits: &[crate::cluster::rollout::RolloutWait]) -> String {
+    waits
+        .iter()
+        .map(|wait| {
+            let node = &wait.node;
+            format!(
+                "rollout {} waits on {node}, which is out of the cluster (step granted {}): \
+                 bring it back, or `relish decommission-node {node} --workloads-stopped \
+                 --reason <why>` so its replicas move and the step ends\n",
+                wait.rollout,
+                rfc3339(wait.granted_at_unix_ms / 1000).unwrap_or_else(|| "-".to_string())
+            )
+        })
+        .collect()
 }
 
 /// The council's rollouts of an app (#1776), oldest first: a line per
@@ -6092,6 +6115,18 @@ mod tests {
             .unwrap();
         server.abort();
         assert_eq!((copied.files, copied.bytes), (0, 0));
+    }
+
+    #[test]
+    fn history_names_a_step_held_by_a_node_out_of_the_cluster() {
+        let text = super::render_rollout_waits(&[crate::cluster::rollout::RolloutWait {
+            node: "node-2".into(),
+            rollout: 4,
+            granted_at_unix_ms: 0,
+        }]);
+        assert!(text.starts_with("rollout 4 waits on node-2, which is out of the cluster"));
+        assert!(text.contains("relish decommission-node node-2"));
+        assert_eq!(super::render_rollout_waits(&[]), "");
     }
 
     #[test]

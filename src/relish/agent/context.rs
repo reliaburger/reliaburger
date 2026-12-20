@@ -1027,7 +1027,7 @@ pub(crate) fn finding_step(id: &str, resource: &str) -> Option<NextStep> {
             format!("relish metrics {app} --by-load{namespace_flag}"),
             "p50 and p99 per request-rate band: the rate at which latency takes off",
         ),
-        "rollout-failed" | "deploy-stuck" => (
+        "rollout-failed" | "rollout-waiting" | "deploy-stuck" => (
             format!("relish agent timeline --app {app}{namespace_flag}"),
             "the deploys and events that led here",
         ),
@@ -1470,6 +1470,7 @@ mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -2898,6 +2899,7 @@ mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),

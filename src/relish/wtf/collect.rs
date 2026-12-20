@@ -873,6 +873,7 @@ fn collect_replicas(
                 volume_home_away: desired.volume_home_away.clone(),
                 unschedulable: desired.unschedulable,
                 rollout_failed: desired.rollout_failed.clone(),
+                rollout_waiting_on: desired.rollout_waiting_on.clone(),
                 launch_failures,
                 refused_sidecars,
                 health,
@@ -1605,6 +1606,7 @@ mod tests {
                 unschedulable: None,
                 volume_homes: Vec::new(),
                 rollout_failed: None,
+                rollout_waiting_on: Vec::new(),
                 cpu_autoscale: None,
             }]),
             Ok(Vec::new()),
@@ -2165,6 +2167,7 @@ mod tests {
             unschedulable: None,
             volume_homes: Vec::new(),
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             cpu_autoscale: None,
         }]);
         let mut inputs = healthy_inputs();
