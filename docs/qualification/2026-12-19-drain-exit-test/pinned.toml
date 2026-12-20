@@ -1,0 +1,60 @@
+[app.dq-db]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", "[ -f /data/marker ] || date -u +%s > /data/marker; exec httpd -f -p 8080 -h /www"]
+port = 8080
+replicas = 1
+cpu = "50m-200m"
+memory = "16Mi-48Mi"
+[app.dq-db.health]
+path = "/"
+interval = 1
+timeout = 1
+threshold_healthy = 1
+[app.dq-db.env]
+PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+[[app.dq-db.config_file]]
+path = "/www/index.html"
+content = "dq-db\n"
+[[app.dq-db.volumes]]
+path = "/data"
+
+[app.dq-files]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", "[ -f /import/marker ] || date -u +%s > /import/marker; exec httpd -f -p 8080 -h /www"]
+port = 8080
+replicas = 1
+cpu = "50m-200m"
+memory = "16Mi-48Mi"
+[app.dq-files.health]
+path = "/"
+interval = 1
+timeout = 1
+threshold_healthy = 1
+[app.dq-files.env]
+PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+[[app.dq-files.config_file]]
+path = "/www/index.html"
+content = "dq-files\n"
+[[app.dq-files.volumes]]
+source = "/srv/reliaburger-drain-qualify"
+path = "/import"
+
+[app.dq-solo]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", "exec httpd -f -p 8080 -h /www"]
+port = 8080
+replicas = 1
+cpu = "50m-200m"
+memory = "16Mi-48Mi"
+[app.dq-solo.health]
+path = "/"
+interval = 1
+timeout = 1
+threshold_healthy = 1
+[app.dq-solo.env]
+PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+[[app.dq-solo.config_file]]
+path = "/www/index.html"
+content = "dq-solo\n"
+[app.dq-solo.ingress]
+host = "dq-solo.localhost"

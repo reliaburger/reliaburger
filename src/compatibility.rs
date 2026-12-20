@@ -482,6 +482,13 @@ pub struct Compatibility {
 /// removes a volume, and `retiring` in a volume's provisioning record. An
 /// older leader leaves `managed_volumes` out, which would read as no app
 /// declaring any volume, so its answer must never reach a newer node.
+///
+/// A sidecar's own stop settings (#1315): `stop_signal`, `stop_grace`,
+/// `pre_stop` and `pre_stop_timeout` on `SidecarSpec`, in every applied
+/// config the council stores and every app spec nodes exchange, and the
+/// stop policy they make in a sidecar's runtime spec and adoption record.
+/// An older node refuses a spec with the fields; this bump already keeps
+/// it out of the cluster.
 /// A fault's type as data (#2353): `FaultSummary`, each row of `GET
 /// /v1/fault` and of a routed injection's answer, carries a required
 /// `kind`, the fault's `FaultType`, beside the `fault_type` text. The
@@ -501,7 +508,8 @@ pub struct Compatibility {
 /// `POST /v1/moves/report` between nodes. A node's `move-fence.json` is new
 /// durable node state at schema 1, with the council generation it belongs
 /// to. Step 2 adds `MoveRecord::carries_volumes` and `volumes`, the
-/// `Imported` and `Importing` reports, the request's `transport`,
+/// `Imported`, `Importing` and `Refused` reports, the request's `transport`,
+/// `MoveChange::Progress` and `MoveRecord::imported_bytes`,
 /// each order's `volumes` and `peer`, and the node-to-node
 /// `GET /v1/moves/{id}/volumes[/chunk]` a target fetches a source's frozen
 /// copy over.

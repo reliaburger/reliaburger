@@ -575,7 +575,8 @@ pub enum Step {
 /// `fetch(path, offset, len)`, then write the receipt. A staging left by an
 /// earlier, interrupted attempt is cleared first: without a receipt it's
 /// nothing. `crash` is consulted after each durable step and stops the
-/// import there when it says so (tests only pass anything but `|_| false`).
+/// import there when it says so: a cancelled move stops its import this
+/// way, and tests inject crashes with it.
 /// Blocking I/O.
 pub fn import(
     manifest: &VolumeManifest,
@@ -1142,6 +1143,28 @@ mod tests {
         assert!(tomb.ends_with("data.move-tombstone-m7-e3"));
         assert_eq!(tombstone(&live, ID, 3).unwrap(), Some(tomb.clone()));
         assert_eq!(fs::read(tomb.join("x")).unwrap(), b"x");
+    }
+
+    /// #657 step 2 review round 2, R2S-3: a cancelled move stops its
+    /// blocking import at the next step, before any receipt, so clearing the
+    /// staging afterwards races nothing.
+    #[test]
+    fn an_import_told_to_stop_stops_before_its_receipt() {
+        let source = tempfile::tempdir().unwrap();
+        sample(source.path());
+        let manifest = build_manifest(source.path(), ID, 3, "/data").unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let paths = MovePaths::of(&target.path().join("data"), ID);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let fetch = |path: &str, offset, len| {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            read_chunk(source.path(), path, offset, len)
+        };
+        let stopped = import(&manifest, ID, 3, &paths, fetch, |_| {
+            stop.load(std::sync::atomic::Ordering::Relaxed)
+        });
+        assert!(stopped.is_err());
+        assert!(!paths.receipt.exists());
     }
 
     #[test]

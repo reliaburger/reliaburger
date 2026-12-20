@@ -816,3 +816,37 @@ async fn a_stop_answered_late_in_the_grace_still_kills_within_grace_and_confirma
     );
     assert!(took < grace + confirmation, "{took:?}");
 }
+
+/// #1315: the placement loop's allowance for a retirement counts each
+/// sidecar's own stop, its pre-stop bound and its grace where that's longer
+/// than the node's, and the extra ask that releases the app's network once
+/// the sidecars are gone.
+#[test]
+fn the_stop_allowance_counts_each_sidecars_own_stop() {
+    let config = Config::parse(
+        r#"
+        [app.web]
+        image = "web:v1"
+
+        [[app.web.sidecar]]
+        name = "logs"
+        stop_grace = "20s"
+        pre_stop = ["/bin/ship"]
+        pre_stop_timeout = "5s"
+
+        [[app.web.sidecar]]
+        name = "proxy"
+        "#,
+    )
+    .unwrap();
+    let confirmation = Duration::from_secs(1);
+    let allowance = crate::bun::agent::app_stop_allowance(&config.app["web"], confirmation);
+    // logs: 5 s pre-stop, its own 20 s grace, four confirmations; proxy: the
+    // node's 10 s and four confirmations; then one more for the release.
+    assert_eq!(allowance, Duration::from_secs((5 + 20 + 4) + (10 + 4) + 1));
+    let alone = Config::parse("[app.web]\nimage = \"web:v1\"\n").unwrap();
+    assert_eq!(
+        crate::bun::agent::app_stop_allowance(&alone.app["web"], confirmation),
+        Duration::ZERO
+    );
+}

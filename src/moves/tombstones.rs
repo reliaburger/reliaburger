@@ -185,7 +185,10 @@ mod tests {
         assert!(ledger.note(tombstone(4, 1_000)));
         let free = |_| false;
         assert!(ledger.due(1_000 + RETENTION_MS - 1, free).is_empty());
-        assert_eq!(ledger.due(1_000 + RETENTION_MS, free), vec![tombstone(4, 1_000)]);
+        assert_eq!(
+            ledger.due(1_000 + RETENTION_MS, free),
+            vec![tombstone(4, 1_000)]
+        );
     }
 
     #[test]
@@ -209,7 +212,10 @@ mod tests {
     fn a_removed_tombstone_is_forgotten() {
         let mut ledger = TombstoneLedger::default();
         ledger.note(tombstone(4, 0));
-        assert!(ledger.forget(&tombstone(4, 77)), "matched by name, not time");
+        assert!(
+            ledger.forget(&tombstone(4, 77)),
+            "matched by name, not time"
+        );
         assert!(ledger.is_empty());
         assert!(!ledger.forget(&tombstone(4, 0)));
     }

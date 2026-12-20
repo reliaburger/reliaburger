@@ -47,6 +47,11 @@ pub struct Fleet {
     /// with. Absent in directories made before it was recorded.
     #[serde(default)]
     pub council_size: Option<crate::council::CouncilSize>,
+    /// The operator key cluster bun upgrades are countersigned with, as the
+    /// cluster was created with (`--external-signing-key`), so machines
+    /// added later trust it too (#3101).
+    #[serde(default)]
+    pub external_signing_key: Option<String>,
     pub nodes: Vec<FleetNode>,
 }
 
@@ -109,13 +114,7 @@ fn peers(fleet: &Fleet) -> Vec<String> {
 }
 
 impl Fleet {
-    fn seed_config(
-        &self,
-        node: &FleetNode,
-        role: SeedRole,
-        token: Option<String>,
-        external_signing_key: &Option<String>,
-    ) -> SeedConfig {
+    fn seed_config(&self, node: &FleetNode, role: SeedRole, token: Option<String>) -> SeedConfig {
         SeedConfig {
             schema: 1,
             cluster: self.cluster.clone(),
@@ -136,7 +135,7 @@ impl Fleet {
                 token,
             }),
             upgrades: UpgradeSeed {
-                external_signing_key: external_signing_key.clone(),
+                external_signing_key: self.external_signing_key.clone(),
             },
             council_size: self.council_size.filter(|_| role == SeedRole::Create),
         }
@@ -275,6 +274,7 @@ pub fn create(options: &CreateOptions) -> Result<Created, RelishError> {
         network: options.network.clone(),
         faults: options.faults,
         council_size: Some(options.council_size),
+        external_signing_key: options.external_signing_key.clone(),
         nodes: nodes.clone(),
     };
 
@@ -298,14 +298,9 @@ pub fn create(options: &CreateOptions) -> Result<Created, RelishError> {
             files.insert("authorized_keys".to_string(), key.clone());
         }
         let config = if index == 0 {
-            fleet.seed_config(node, SeedRole::Create, None, &options.external_signing_key)
+            fleet.seed_config(node, SeedRole::Create, None)
         } else {
-            fleet.seed_config(
-                node,
-                SeedRole::Join,
-                tokens.remove(&node.name),
-                &options.external_signing_key,
-            )
+            fleet.seed_config(node, SeedRole::Join, tokens.remove(&node.name))
         };
         let path = dir.join("stick").join(stick_file(&node.mac));
         write_private(&path, &seed_tarball(&config, &files)?)?;
@@ -497,7 +492,7 @@ pub async fn add_with(
         }
         let mut with_node = fleet.clone();
         with_node.nodes.push(node.clone());
-        let config = with_node.seed_config(node, SeedRole::Join, Some(token), &None);
+        let config = with_node.seed_config(node, SeedRole::Join, Some(token));
         let path = directory.join("stick").join(stick_file(&node.mac));
         // BLOCKING-OK: relish CLI: a one-shot write before the command does anything long-lived
         write_private(&path, &seed_tarball(&config, &files)?)?;
@@ -1393,6 +1388,40 @@ mod tests {
         );
     }
 
+    /// Every seed of a new cluster carries the operator key cluster bun
+    /// upgrades are countersigned with, and fleet.json keeps it, so a
+    /// machine added later gets it too (#3101).
+    #[test]
+    fn a_new_cluster_s_seeds_and_fleet_carry_the_external_signing_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, public) = crate::upgrade::signing::generate_keypair().unwrap();
+        let key = crate::upgrade::signing::encode_public_key(&public);
+        let created = create(&CreateOptions {
+            external_signing_key: Some(key.clone()),
+            ..options(
+                dir.path(),
+                &[
+                    "d8:9e:f3:00:00:01@192.168.1.51",
+                    "d8:9e:f3:00:00:02@192.168.1.52",
+                ],
+            )
+        })
+        .unwrap();
+        for path in &created.seeds {
+            let Seed::V1 { config, .. } = Seed::from_tar_gz(&std::fs::read(path).unwrap()).unwrap()
+            else {
+                panic!("v1")
+            };
+            assert_eq!(
+                config.upgrades.external_signing_key.as_deref(),
+                Some(key.as_str())
+            );
+        }
+        let recorded: Fleet =
+            serde_json::from_slice(&std::fs::read(dir.path().join("fleet.json")).unwrap()).unwrap();
+        assert_eq!(recorded.external_signing_key, Some(key));
+    }
+
     #[test]
     fn a_machine_listed_twice_is_refused_before_anything_is_written() {
         for (machines, repeated) in [
@@ -1432,6 +1461,7 @@ mod tests {
             network: Some("192.168.1.0/24".into()),
             faults: false,
             council_size: None,
+            external_signing_key: None,
             nodes: vec![
                 FleetNode {
                     name: "home-1".into(),

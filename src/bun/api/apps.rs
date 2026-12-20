@@ -558,13 +558,28 @@ fn scaled_config(
     });
     let mut spec = spec.clone();
     spec.replicas = crate::config::Replicas::Fixed(replicas);
-    spec.namespace = Some(app_id.namespace.clone());
+    keep_stored_namespace(&mut spec, &app_id.namespace);
     // Ordinals belong to the placement, not the spec; an apply refuses
     // them, and the leader numbers the replicas again (#398).
     spec.ordinals = None;
     let mut config = Config::default();
     config.app.insert(app_id.name.clone(), spec);
     Ok(config)
+}
+
+/// Make sure the one-app config a stored-spec change applies lands on the
+/// app it was read from, without rewriting the spec's `namespace`.
+///
+/// A file that names no namespace is stored with `namespace` unset, which
+/// means `default`. Writing `Some("default")` over it changes no behaviour
+/// but does change the spec, and the rollout fingerprint with it: every
+/// node then rolls the replicas it already runs, for a scale that should
+/// start or stop only the difference. So the field is set only when
+/// the stored one names another namespace than the app's key.
+pub(super) fn keep_stored_namespace(spec: &mut crate::config::app::AppSpec, namespace: &str) {
+    if spec.namespace.as_deref().unwrap_or("default") != namespace {
+        spec.namespace = Some(namespace.to_string());
+    }
 }
 
 fn change_refused(status: StatusCode, message: String) -> Response {

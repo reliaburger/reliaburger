@@ -591,7 +591,9 @@ async fn a_volume_travels_with_its_replica() {
 
     let a_dir = tempfile::tempdir().unwrap();
     let b_dir = tempfile::tempdir().unwrap();
-    let a_live = a_dir.path().join("default/db/data");
+    let a_live = reliaburger::grill::volume::VolumeManager::new(a_dir.path().to_path_buf())
+        .create_managed_volume("default", "db", std::path::Path::new("/data"), None)
+        .unwrap();
     std::fs::create_dir_all(a_live.join("pg")).unwrap();
     std::fs::write(a_live.join("pg/PG_VERSION"), b"16\n").unwrap();
     std::fs::write(a_live.join("ledger"), b"write 1\nwrite 2\n").unwrap();
@@ -660,14 +662,16 @@ async fn a_volume_travels_with_its_replica() {
     let mut node_b = MoveGuard::load(None).unwrap();
     let pass = async |guard: &mut MoveGuard, node: &str, agent| {
         let mut assignments = assignment_of(&council, node, "db").await;
-        guard.admit(&mut assignments).await.unwrap();
         let links = reliaburger::cluster::move_guard::VolumeLinks {
             cmd_tx: agent,
             cluster_http: &http,
             service_token: &None,
             directory: &directory_rx,
             node_name: node,
+            policy: insecure,
         };
+        guard.vet(&links, &assignments).await;
+        guard.admit(&mut assignments).await.unwrap();
         guard.carry_volumes(&links, &mut assignments).await;
         let reports = guard.reports(node, &assignments, &[]);
         council.move_reports().lock().await.extend(reports);
@@ -741,4 +745,114 @@ async fn a_volume_travels_with_its_replica() {
         std::fs::read(tomb.join("ledger")).unwrap(),
         b"write 1\nwrite 2\n"
     );
+}
+
+/// #657 step 2 review round 2 (S2-1, S2-4): a source that can't serve its
+/// volume says so before it stops the replica. It never fences, the leader
+/// cancels the move, and the replica keeps running where it was. Here the
+/// volume has no provisioning record, and in the second half the source
+/// hasn't opted in to moving volumes without node certificates.
+#[tokio::test]
+async fn a_source_that_cant_serve_its_volume_refuses_before_it_stops() {
+    for (recorded, source_policy, why) in [
+        (false, true, "no provisioning record"),
+        (true, false, "allow_insecure_volume_transfer"),
+    ] {
+        let council = single_node_leader().await;
+        let insecure = VolumeTransferPolicy {
+            allow_insecure: true,
+        };
+        let router = api_router(&council).layer(axum::Extension(insecure));
+        let (status, body) = post(
+            &router,
+            "/v1/apply",
+            "[app.db]\nimage = 'db:v1'\nreplicas = 1\n[[app.db.volumes]]\npath = '/data'\n",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let db = AppId::new("db", "default");
+        let expected_log_id = council.desired_state().await.last_applied_log;
+        council
+            .write(RaftRequest::SchedulingDecisions {
+                expected_log_id,
+                decisions: vec![SchedulingDecision {
+                    app_id: db.clone(),
+                    placements: vec![Placement {
+                        node_id: NodeId::new("node-a"),
+                        resources: Resources::new(100, 0, 0),
+                        ordinal: 0,
+                    }],
+                }],
+            })
+            .await
+            .unwrap();
+        let a_dir = tempfile::tempdir().unwrap();
+        let b_dir = tempfile::tempdir().unwrap();
+        if recorded {
+            reliaburger::grill::volume::VolumeManager::new(a_dir.path().to_path_buf())
+                .create_managed_volume("default", "db", std::path::Path::new("/data"), None)
+                .unwrap();
+        } else {
+            std::fs::create_dir_all(a_dir.path().join("default/db/data")).unwrap();
+        }
+        let (_a, a_agent) = node_api(
+            &council,
+            "node-a",
+            a_dir.path().to_path_buf(),
+            Some(insecure),
+        )
+        .await;
+        let (_b, b_agent) = node_api(
+            &council,
+            "node-b",
+            b_dir.path().to_path_buf(),
+            Some(insecure),
+        )
+        .await;
+        let (status, body) = post(
+            &router,
+            "/v1/moves",
+            r#"{"app":"db","namespace":"default","to":"node-b"}"#,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+
+        let (_directory_tx, directory_rx) =
+            tokio::sync::watch::channel(reliaburger::mustard::directory::NodeDirectory::default());
+        let http = reliaburger::cluster::ClusterHttp::plaintext();
+        let mut node_a = MoveGuard::load(None).unwrap();
+        let mut node_b = MoveGuard::load(None).unwrap();
+        let pass = async |guard: &mut MoveGuard, node: &str, agent, allow_insecure| {
+            let mut assignments = assignment_of(&council, node, "db").await;
+            let links = reliaburger::cluster::move_guard::VolumeLinks {
+                cmd_tx: agent,
+                cluster_http: &http,
+                service_token: &None,
+                directory: &directory_rx,
+                node_name: node,
+                policy: VolumeTransferPolicy { allow_insecure },
+            };
+            guard.vet(&links, &assignments).await;
+            guard.admit(&mut assignments).await.unwrap();
+            guard.carry_volumes(&links, &mut assignments).await;
+            let reports = guard.reports(node, &assignments, &[]);
+            council.move_reports().lock().await.extend(reports);
+            assignments
+        };
+
+        pass(&mut node_b, "node-b", &b_agent, true).await;
+        leader_until(&council, MovePhase::Prepared).await;
+        let on_a = pass(&mut node_a, "node-a", &a_agent, source_policy).await;
+        assert!(node_a.fence().is_empty(), "a refusing source never fences");
+        assert!(
+            on_a.apps.iter().any(|app| app.name == "db"),
+            "the replica keeps running on the source"
+        );
+        round(&council).await;
+        let record = the_move(&council).await;
+        assert_eq!(record.phase, MovePhase::Cancelled, "{why}");
+        let reason = record.reason.unwrap_or_default();
+        assert!(reason.contains("node-a can't take part"), "{reason}");
+        assert!(reason.contains(why), "{reason}");
+    }
 }

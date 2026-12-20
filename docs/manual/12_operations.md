@@ -631,7 +631,13 @@ which node asks for a volume, so there the council refuses to start a volume
 move, and a source refuses to serve one. On a development cluster you can
 opt in with `[security] allow_insecure_volume_transfer = true` on every node
 (the leader checks it to admit the move, the source to serve the volume);
-never set it in production.
+never set it in production. Each node checks before anything stops: a
+source whose volume it can't serve, or a target that can't take it, refuses
+the move and the council cancels it with the reason, while the replica keeps
+running where it was. A copy left half-moved by a move that ended oddly is
+kept as `<volume>.move-orphan-<id>`. It may be incomplete (an import can stop
+part-way), so check it before you rely on it: `relish volumes` lists it and `relish
+volumes delete` removes it once you're sure you don't need it.
 
 The council refuses a move, and says why, for a volume app with another
 replica on the source or the target (a volume belongs to its app on each

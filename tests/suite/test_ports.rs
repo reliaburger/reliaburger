@@ -226,3 +226,69 @@ fn the_lease_range_lies_below_this_hosts_ephemeral_ports() {
     );
     assert!(TEST_WORKLOAD_PORTS.end <= first);
 }
+
+/// The in-process wired nodes' agents hand workloads host ports from
+/// `TEST_WORKLOAD_PORTS`, as a test Bun does. They used to take them from
+/// their gossip port + 100 to + 400, inside the lease range, and probe each
+/// one with a bind on `0.0.0.0`: a placement test's agent could hold, for a
+/// moment or (through a child spawned meanwhile, #2597) much longer, a port
+/// another test had leased, and that test's next node failed to start with
+/// "Address already in use" (#3079).
+#[test]
+fn a_wired_nodes_agent_hands_workloads_no_port_from_the_lease_range() {
+    use crate::cluster_support::{PORTS_PER_WIRED_NODE, wired_node_port_allocator};
+    for gossip_port in (TEST_PORTS.start..TEST_PORTS.end - 3 * PORTS_PER_WIRED_NODE).step_by(7) {
+        let shares: Vec<(u16, u16)> = (0..3)
+            .map(|node| {
+                wired_node_port_allocator(gossip_port + node * PORTS_PER_WIRED_NODE).range()
+            })
+            .collect();
+        for &(start, end) in &shares {
+            assert!(
+                TEST_WORKLOAD_PORTS.start <= start && end <= TEST_WORKLOAD_PORTS.end && start < end,
+                "gossip port {gossip_port}'s node hands out {start}..{end}, outside {TEST_WORKLOAD_PORTS:?}"
+            );
+        }
+        // A test's three nodes never hand out the same port.
+        for (index, a) in shares.iter().enumerate() {
+            for b in &shares[index + 1..] {
+                assert!(a.1 <= b.0 || b.1 <= a.0, "{a:?} overlaps {b:?}");
+            }
+        }
+    }
+}
+
+/// `listening_port` stands in for an app on a port of the test's own: leased
+/// for the rest of the test process, and answering on loopback before it
+/// returns. Tests used to share fixed ports such as 8080, and a test lost
+/// its stand-in when the test that bound the port first ended (#3078).
+#[test]
+fn a_listening_port_is_leased_answers_and_is_the_tests_own() {
+    let first = crate::cluster_support::listening_port();
+    let second = crate::cluster_support::listening_port();
+    assert_ne!(first, second);
+    for port in [first, second] {
+        assert!(
+            TEST_PORTS.contains(&port),
+            "{port} is outside {TEST_PORTS:?}"
+        );
+        assert!(
+            PortBlockReservation::try_reserve(port, 1)
+                .unwrap()
+                .is_none(),
+            "{port} isn't leased"
+        );
+        std::net::TcpStream::connect(("127.0.0.1", port))
+            .unwrap_or_else(|error| panic!("nothing answers on {port}: {error}"));
+        // Asking again for a port the test listens on is fine.
+        crate::cluster_support::assert_listening(port);
+    }
+}
+
+/// An app port the test didn't get from `listening_port` is refused at
+/// once, so a fixed port can't creep back into a cluster test (#3078).
+#[test]
+#[should_panic(expected = "listening_port")]
+fn an_app_port_the_test_does_not_listen_on_is_refused() {
+    crate::cluster_support::assert_listening(8080);
+}
