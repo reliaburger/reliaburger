@@ -1618,6 +1618,8 @@ fn principal_body(path: &str) -> Option<&'static str> {
             r#"{"node_id":"node-1","name":"front","generation":1,"reason":{"reason":"stopping"}}"#
         }
         "/v1/addresses/move" => r#"{"name":"front"}"#,
+        "/v1/moves" => r#"{"app":"web","namespace":"default","to":"node-2"}"#,
+        "/v1/moves/report" => r#"{"node":"node-1","reports":[]}"#,
         "/v1/rollouts/failed" => {
             r#"{"app_name":"web","namespace":"default","node":"node-1","fingerprint":"0","reason":"test"}"#
         }

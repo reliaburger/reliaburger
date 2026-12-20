@@ -4527,6 +4527,41 @@ impl BunClient {
         .map(|_| ())
     }
 
+    /// Ask the council to move one replica (`POST /v1/moves`, #657).
+    pub async fn move_request(
+        &self,
+        command: &crate::moves::MoveCommand,
+    ) -> Result<crate::moves::MoveRecord, RelishError> {
+        let body = serde_json::to_string(command).map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: error.to_string(),
+        })?;
+        let value = self.post_json("/v1/moves", body).await?;
+        serde_json::from_value(value).map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: format!("unexpected answer to a move: {error}"),
+        })
+    }
+
+    /// Every move the cluster keeps (`GET /v1/moves`).
+    pub async fn moves(&self) -> Result<crate::moves::MoveListing, RelishError> {
+        self.get_typed_json("/v1/moves").await
+    }
+
+    /// Cancel a move before activation (`POST /v1/moves/{id}/cancel`).
+    pub async fn move_cancel(&self, id: crate::moves::MoveId) -> Result<(), RelishError> {
+        self.post_json(&format!("/v1/moves/{id}/cancel"), String::new())
+            .await
+            .map(|_| ())
+    }
+
+    /// Release a move's hold on its replica (`POST /v1/moves/{id}/resolve`).
+    pub async fn move_resolve(&self, id: crate::moves::MoveId) -> Result<(), RelishError> {
+        self.post_json(&format!("/v1/moves/{id}/resolve"), String::new())
+            .await
+            .map(|_| ())
+    }
+
     pub async fn delete_policy(&self, name: &str) -> Result<(), RelishError> {
         self.post_json(
             &format!("/v1/policies/{}/delete", path_segment(name)?),

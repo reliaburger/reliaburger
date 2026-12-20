@@ -266,6 +266,22 @@ pub struct NodeAssignments {
     /// Cluster-wide ingress routes, independent of local placements.
     #[serde(default)]
     pub ingress: Vec<IngressAssignment>,
+    /// The ownership epoch of each replica placed here that a move has
+    /// touched (#657). A replica missing from it is at epoch 0. The node
+    /// runs a replica only at an epoch above its move fence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub epochs: Vec<crate::moves::node::ReplicaGrant>,
+    /// The moves this node takes part in, as source or target (#657).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::moves::node::NodeMoves::is_empty"
+    )]
+    pub moves: crate::moves::node::NodeMoves,
+    /// Which council the epochs belong to ([`crate::moves::council_generation`]).
+    /// Empty from a leader that doesn't say; the node's fence then keeps the
+    /// council it has.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub move_generation: String,
 }
 
 /// How the leader's scheduling loop is configured.
@@ -1638,6 +1654,8 @@ pub fn plan_pass(
         // would restart them for nothing. A scale-down keeps the lowest
         // ordinals, so it retires the highest. A daemon set keeps its
         // copies on nodes it can't judge yet, and is re-placed on the rest.
+        // A replica a move holds stays where the move has it, whatever its
+        // node's state: only the move hands it on (#657).
         let previous = desired
             .scheduling
             .get(app_id)
@@ -1672,8 +1690,17 @@ pub fn plan_pass(
                 let mut holding: Vec<_> = previous
                     .iter()
                     .filter(|p| !collided.contains(&p.ordinal))
-                    .filter(|p| !leaving.iter().any(|l| l.ordinal == p.ordinal))
-                    .filter(|p| liveness.keeps(app_id, p, spec, cache))
+                    .filter(|p| {
+                        // A replica a move holds stays where the move has it,
+                        // whatever a drain or its node's state says (#657);
+                        // the drain waits for the move to end.
+                        let held = desired.moves.holds(&crate::moves::Replica {
+                            app: app_id.clone(),
+                            ordinal: p.ordinal,
+                        });
+                        held || (!leaving.iter().any(|l| l.ordinal == p.ordinal)
+                            && liveness.keeps(app_id, p, spec, cache))
+                    })
                     .cloned()
                     .collect();
                 // The rule for every fixed-replica app with more than it
@@ -3794,6 +3821,25 @@ fn spawn_placement_reconciler_with_io_timeout(
                 _ = tokio::time::sleep(RECONCILE_INTERVAL) => {}
             }
         };
+        // The node's move fence (#657), read before the first pass acts:
+        // a replica the node gave up must never start again on a poll.
+        let mut move_guard = loop {
+            let dir = state_dir.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                crate::cluster::move_guard::MoveGuard::load(dir.as_deref())
+            })
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|result| result);
+            match loaded {
+                Ok(guard) => break guard,
+                Err(error) => crate::diag!("orchestrator: cannot load the move fence: {error}"),
+            }
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(RECONCILE_INTERVAL) => {}
+            }
+        };
         let mut checkpoint_verified = false;
         let mut receipt_cursor = 0usize;
         // Placements already reported as waiting for their allocation, so
@@ -3843,7 +3889,7 @@ fn spawn_placement_reconciler_with_io_timeout(
 
             let Some(ConsumerPoll {
                 leader_url,
-                assignments,
+                mut assignments,
                 requires_allocations,
             }) = poll_consumer(
                 &node_name,
@@ -3861,6 +3907,15 @@ fn spawn_placement_reconciler_with_io_timeout(
             else {
                 continue;
             };
+
+            // Fence what a move asks this node to give up, durably, before
+            // acting on anything, and leave out what the fence covers (#657).
+            if let Err(error) = move_guard.admit(&mut assignments).await {
+                crate::diag!(
+                    "orchestrator: cannot write the move fence; not acting on this poll: {error}"
+                );
+                continue;
+            }
 
             // Placements already gone from this node retire before anything
             // deploys: that costs no availability, and a deploy may take
@@ -4010,13 +4065,16 @@ fn spawn_placement_reconciler_with_io_timeout(
                         _ = tick.tick() => {
                             // The producer can need our own withdrawal receipt before
                             // it can emit the terminal deployment event.
-                            let Some(ConsumerPoll { leader_url: fresh_url, assignments: fresh, .. }) = poll_consumer(
+                            let Some(ConsumerPoll { leader_url: fresh_url, assignments: mut fresh, .. }) = poll_consumer(
                                 &node_name, &metrics_rx, &directory_rx, raft_to_api_offset,
                                 &service_token, &cmd_tx, &shutdown, &cluster_http,
                                 &mut receipt_cursor, io_timeout,
                             ).await else {
                                 continue;
                             };
+                            if move_guard.admit(&mut fresh).await.is_err() {
+                                continue;
+                            }
                             withdrawn.extend(seen.difference(&assigned_keys(&fresh)).cloned());
                             for app in &fresh.apps {
                                 let spec = node_share_spec(app);
@@ -4122,6 +4180,17 @@ fn spawn_placement_reconciler_with_io_timeout(
             backoff.retain(|key| seen.contains(key));
             awaiting.retain(|key| seen.contains(key));
             publish_converged(&cmd_tx, &applied);
+            report_moves(
+                &move_guard,
+                &node_name,
+                &assignments,
+                &cmd_tx,
+                &cluster_http,
+                &service_token,
+                &leader_url,
+                io_timeout,
+            )
+            .await;
         }
     })
 }
@@ -4137,6 +4206,56 @@ fn node_share_spec(assignment: &NodeAssignment) -> AppSpec {
     spec.owner = None;
     spec.provenance = None;
     spec
+}
+
+/// Tell the leader what this node has done about its moves (#657), from
+/// what its runtime runs once the pass has acted. A lost report is sent
+/// again on the next pass.
+#[allow(clippy::too_many_arguments)]
+async fn report_moves(
+    guard: &crate::cluster::move_guard::MoveGuard,
+    node_name: &str,
+    assignments: &NodeAssignments,
+    cmd_tx: &mpsc::Sender<AgentCommand>,
+    cluster_http: &crate::cluster::ClusterHttp,
+    service_token: &Option<String>,
+    leader_url: &str,
+    io_timeout: Duration,
+) {
+    if assignments.moves.is_empty() {
+        return;
+    }
+    let inventory = async {
+        let (response, received) = tokio::sync::oneshot::channel();
+        cmd_tx.send(AgentCommand::Status { response }).await.ok()?;
+        received.await.ok()
+    };
+    let Ok(Some(statuses)) = tokio::time::timeout(io_timeout, inventory).await else {
+        return;
+    };
+    let reports = guard.reports(node_name, assignments, &statuses);
+    if reports.is_empty() {
+        return;
+    }
+    let body = crate::moves::node::NodeReports {
+        node: node_name.to_string(),
+        reports,
+    };
+    let mut request = cluster_http
+        .client()
+        .post(format!("{leader_url}/v1/moves/report"))
+        .json(&body);
+    if let Some(token) = service_token {
+        request = request.bearer_auth(token);
+    }
+    match tokio::time::timeout(io_timeout, request.send()).await {
+        Ok(Ok(response)) if response.status().is_success() => {}
+        Ok(Ok(response)) => crate::diag!(
+            "orchestrator: the leader refused this node's move reports: {}",
+            response.status()
+        ),
+        _ => crate::diag!("orchestrator: could not send this node's move reports to the leader"),
+    }
 }
 
 /// Whether a held assignment (#692) may deploy here: when this node runs
@@ -5095,6 +5214,85 @@ mod tests {
         );
     }
 
+    /// #657 review, H1: a source whose runtime still lists its replica as
+    /// stopping (a slow stop, or a retirement that timed out) fences it, but
+    /// never reports `Fenced` until the runtime says it has stopped.
+    #[tokio::test]
+    async fn a_source_whose_stop_is_slow_reports_fenced_only_once_it_has_stopped() {
+        use crate::moves::node::{MoveOrder, MoveReport, NodeMoves};
+        use crate::moves::{MoveId, MovePhase, Replica};
+        let replica = Replica {
+            app: crate::meat::types::AppId::new("web", "default"),
+            ordinal: 0,
+        };
+        let leader = ScriptedLeader::serve(NodeAssignments {
+            apps: vec![assigned("web", "default", SCALED_WEB)],
+            moves: NodeMoves {
+                outgoing: vec![MoveOrder {
+                    id: MoveId(1),
+                    replica: replica.clone(),
+                    epoch: 0,
+                    phase: MovePhase::Prepared,
+                }],
+                incoming: vec![],
+            },
+            ..Default::default()
+        })
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (commands, mut received) = mpsc::channel(8);
+        let reconciler = reconciler_with_retire_deadline(
+            leader.address,
+            root.path(),
+            commands,
+            Duration::from_millis(500),
+        );
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let has_stopped = stopped.clone();
+        let agent = tokio::spawn(async move {
+            while let Some(command) = received.recv().await {
+                if let AgentCommand::Status { response } = command {
+                    let state = if has_stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                        "stopped"
+                    } else {
+                        "stopping"
+                    };
+                    let instance = serde_json::from_value(serde_json::json!({
+                        "id": "default__web-0", "app_name": "web", "namespace": "default",
+                        "state": state, "restart_count": 0, "host_port": null, "pid": null,
+                    }))
+                    .unwrap();
+                    let _ = response.send(vec![instance]);
+                } else if let Some(AgentCommand::Retire { .. }) = answer_housekeeping(command) {
+                    // A stop that hangs: never answered.
+                }
+            }
+        });
+        let fenced = || {
+            leader
+                .move_reports
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|report| matches!(report, MoveReport::Fenced { .. }))
+        };
+        assert!(
+            !leader.within_cycles(6, fenced).await,
+            "Fenced while the replica was still stopping"
+        );
+        let fence = crate::moves::fence::load(&crate::moves::fence::path(root.path())).unwrap();
+        assert_eq!(fence.retired_at(&replica), Some(0), "fenced on disk first");
+        stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            leader.within_cycles(6, fenced).await,
+            "never reported Fenced once stopped"
+        );
+        reconciler.abort();
+        let _ = reconciler.await;
+        agent.abort();
+        let _ = agent.await;
+    }
+
     /// A stand-in leader whose placement answer a test rewrites as it goes,
     /// counting every lease-retirement acknowledgement it receives.
     struct ScriptedLeader {
@@ -5105,6 +5303,8 @@ mod tests {
         polls: Arc<std::sync::atomic::AtomicUsize>,
         /// Every `/v1/rollouts/failed` report a node posted.
         rollout_failures: Arc<std::sync::atomic::AtomicUsize>,
+        /// Every move report a node posted (#657).
+        move_reports: Arc<std::sync::Mutex<Vec<crate::moves::node::MoveReport>>>,
         address: std::net::SocketAddr,
         server: tokio::task::JoinHandle<()>,
     }
@@ -5119,7 +5319,18 @@ mod tests {
             let reported = rollout_failures.clone();
             let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let polled = polls.clone();
+            let move_reports = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let moved = move_reports.clone();
             let router = axum::Router::new()
+                .route(
+                    "/v1/moves/report",
+                    axum::routing::post(
+                        move |axum::Json(posted): axum::Json<crate::moves::node::NodeReports>| {
+                            moved.lock().unwrap().extend(posted.reports);
+                            async { axum::http::StatusCode::OK }
+                        },
+                    ),
+                )
                 .route(
                     "/v1/rollouts/failed",
                     axum::routing::post(move || {
@@ -5150,6 +5361,7 @@ mod tests {
                 acknowledgements,
                 polls,
                 rollout_failures,
+                move_reports,
                 address,
                 server,
             }
@@ -10128,6 +10340,61 @@ image = "web:v1"
             plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
 
         assert!(decisions.is_empty(), "{decisions:?}");
+    }
+
+    /// #657 review, R2-1: a move released because its target went down
+    /// stops holding the replica, but a volume app still waits for the node
+    /// that holds its data: a release never lets it start elsewhere on an
+    /// empty volume while that node might be alive.
+    #[test]
+    fn a_volume_app_whose_move_was_released_still_waits_for_its_home() {
+        let (mut desired, mut cache) = stopped_and_applied_again(app_with_volume(100));
+        let app = AppId::new("db", "default");
+        desired.scheduling.insert(
+            app.clone(),
+            vec![crate::meat::types::Placement {
+                node_id: NodeId::new("home"),
+                resources: Resources::new(100, 0, 0),
+                ordinal: 0,
+            }],
+        );
+        let replica = crate::moves::Replica {
+            app: app.clone(),
+            ordinal: 0,
+        };
+        desired.moves.records.insert(
+            crate::moves::MoveId(1),
+            crate::moves::MoveRecord {
+                id: crate::moves::MoveId(1),
+                replica: replica.clone(),
+                source: NodeId::new("busy"),
+                target: NodeId::new("home"),
+                mode: crate::moves::MoveMode::Cold,
+                epoch: 0,
+                spec_fingerprint: String::new(),
+                phase: crate::moves::MovePhase::Released,
+                requested_by: "alice".into(),
+                requested_at_unix_ms: 1,
+                changed_at_unix_ms: 2,
+                reason: Some("target home is down".into()),
+                stopped_in: Some(crate::moves::MovePhase::ActivationAuthorised),
+            },
+        );
+        desired.moves.epochs.insert(replica.clone(), 1);
+        assert!(!desired.moves.holds(&replica));
+        // `home` is out of the cluster; only `busy` is alive.
+        let alive = HashSet::from([NodeId::new("busy")]);
+
+        let decisions =
+            plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
+
+        assert!(
+            decisions.iter().all(|decision| decision
+                .placements
+                .iter()
+                .all(|placement| placement.node_id == NodeId::new("home"))),
+            "{decisions:?}"
+        );
     }
 
     /// Decommissioning the home node is the operator saying its data is

@@ -464,6 +464,21 @@ impl StateMachineInner {
                 reason: "placement targets a retired node identity".into(),
             });
         }
+        // A replica a move holds stays where the move has it (#657): a pass
+        // may drop it (a stop or a scale-in), never place it elsewhere.
+        for replica in self.state.moves.held_of(&decision.app_id) {
+            let placed = decision
+                .placements
+                .iter()
+                .find(|placement| placement.ordinal == replica.ordinal);
+            if let Some(placement) = placed
+                && self.placed_on(replica).as_ref() != Some(&placement.node_id)
+            {
+                return Some(CouncilResponse::Refused {
+                    reason: format!("{replica} is held by a move; it stays where the move has it"),
+                });
+            }
+        }
         // An instance is named after its ordinal, so two placements
         // sharing one would give two replicas the same id (#398).
         let mut ordinals = std::collections::HashSet::new();
@@ -515,6 +530,134 @@ impl StateMachineInner {
                 });
             }
             lease.placements = owners;
+        }
+        None
+    }
+
+    /// What desired state says about a move's app, for its admission.
+    fn move_admission(&self, change: &crate::moves::MoveChange) -> crate::moves::Admission {
+        let (replica, target) = match change {
+            crate::moves::MoveChange::Request {
+                replica, target, ..
+            } => (replica.clone(), Some(target.clone())),
+            crate::moves::MoveChange::Advance { id, .. }
+            | crate::moves::MoveChange::Cancel { id, .. }
+            | crate::moves::MoveChange::Resolve { id, .. }
+            | crate::moves::MoveChange::RecoveryRequired { id, .. } => {
+                match self.state.moves.records.get(id) {
+                    Some(record) => (record.replica.clone(), Some(record.target.clone())),
+                    None => (
+                        crate::moves::Replica {
+                            app: crate::meat::types::AppId::new("", ""),
+                            ordinal: 0,
+                        },
+                        None,
+                    ),
+                }
+            }
+        };
+        let spec = self.state.apps.get(&replica.app);
+        crate::moves::Admission {
+            placed_on: self.placed_on(&replica),
+            spec_fingerprint: spec.map(crate::meat::deploy_types::rollout_fingerprint),
+            managed_volumes: spec
+                .is_some_and(|spec| spec.volumes.iter().any(|volume| volume.source.is_none())),
+            host_paths: spec.is_some_and(crate::cluster::orchestrate::has_host_path_volume),
+            daemon_set: spec
+                .is_some_and(|spec| matches!(spec.replicas, crate::config::Replicas::DaemonSet)),
+            target_retired: target.as_ref().is_some_and(|target| {
+                self.state
+                    .security_state
+                    .crl
+                    .retired_nodes
+                    .contains_key(&target.0)
+            }),
+            target_cordoned: target
+                .as_ref()
+                .is_some_and(|target| self.state.cordons.is_cordoned(&target.0)),
+            rollout_in_flight: crate::moves::rollout_in_flight(&self.state, &replica.app),
+            max_unavailable: spec.map_or(1, |spec| {
+                crate::meat::deploy_types::DeployConfig::for_app(spec).max_unavailable
+            }),
+        }
+    }
+
+    /// The node a replica's ordinal is placed on, if it is.
+    fn placed_on(&self, replica: &crate::moves::Replica) -> Option<crate::meat::NodeId> {
+        self.state
+            .scheduling
+            .get(&replica.app)?
+            .iter()
+            .find(|placement| placement.ordinal == replica.ordinal)
+            .map(|placement| placement.node_id.clone())
+    }
+
+    /// Apply a move change (#657). Activation places the replica on its
+    /// target in the same entry, and only while the replica is still placed
+    /// on its source: a stop or scale-in that took it away first leaves
+    /// nothing to activate.
+    fn apply_move(&mut self, change: &crate::moves::MoveChange) -> Option<CouncilResponse> {
+        if let crate::moves::MoveChange::Advance {
+            id,
+            to: crate::moves::MovePhase::ActivationAuthorised,
+            ..
+        } = change
+            && let Some(record) = self.state.moves.records.get(id)
+            && record.phase == crate::moves::MovePhase::StateReady
+        {
+            let replica = record.replica.clone();
+            let source = record.source.clone();
+            if self.placed_on(&replica).as_ref() != Some(&source) {
+                return Some(CouncilResponse::Refused {
+                    reason: format!(
+                        "{replica} is no longer placed on {source}, so move {id} can't activate"
+                    ),
+                });
+            }
+            // Never place a replica on a node that can't take it (#657
+            // review, H3): a retired target would also make every later
+            // placement pass of the app refused whole.
+            let target = record.target.clone();
+            if self
+                .state
+                .security_state
+                .crl
+                .retired_nodes
+                .contains_key(&target.0)
+                || self.state.cordons.is_cordoned(&target.0)
+            {
+                return Some(CouncilResponse::Refused {
+                    reason: format!(
+                        "target {target} is retired or cordoned, so move {id} can't activate"
+                    ),
+                });
+            }
+        }
+        let admission = self.move_admission(change);
+        let applied = match self.state.moves.apply(change, &admission) {
+            Ok(applied) => applied,
+            Err(refusal) => {
+                return Some(CouncilResponse::Refused {
+                    reason: refusal.to_string(),
+                });
+            }
+        };
+        if let crate::moves::Applied::Activated { replica, target } = applied {
+            let mut placements = self
+                .state
+                .scheduling
+                .get(&replica.app)
+                .cloned()
+                .unwrap_or_default();
+            for placement in &mut placements {
+                if placement.ordinal == replica.ordinal {
+                    placement.node_id = target.clone();
+                }
+            }
+            self.write_scheduling_decision(&crate::meat::SchedulingDecision {
+                app_id: replica.app.clone(),
+                placements,
+            });
         }
         None
     }
@@ -3552,6 +3695,11 @@ impl StateMachineInner {
                     return Some(CouncilResponse::Refused {
                         reason: refusal.to_string(),
                     });
+                }
+            }
+            RaftRequest::Move(change) => {
+                if let Some(refusal) = self.apply_move(change) {
+                    return Some(refusal);
                 }
             }
             RaftRequest::Address(change) => {
@@ -15813,5 +15961,273 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(std::ptr::from_ref(&*inner.state.manifest_catalog), before);
+    }
+
+    // --- Cold moves (#657) -------------------------------------------------
+
+    fn placed_web(inner: &mut StateMachineInner, spec: Box<AppSpec>, nodes: &[&str]) -> AppId {
+        let app_id = AppId::new("web", "default");
+        assert!(
+            inner
+                .apply_request(&RaftRequest::AppSpec {
+                    app_id: app_id.clone(),
+                    spec,
+                })
+                .is_none()
+        );
+        let placements = nodes
+            .iter()
+            .enumerate()
+            .map(|(ordinal, node)| Placement {
+                node_id: NodeId::new(*node),
+                resources: Resources::new(100, 0, 0),
+                ordinal: ordinal as u32,
+            })
+            .collect();
+        assert!(
+            inner
+                .apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
+                    app_id: app_id.clone(),
+                    placements,
+                }))
+                .is_none()
+        );
+        app_id
+    }
+
+    fn move_request(app_id: &AppId, ordinal: u32, source: &str, target: &str) -> RaftRequest {
+        RaftRequest::Move(Box::new(crate::moves::MoveChange::Request {
+            replica: crate::moves::Replica {
+                app: app_id.clone(),
+                ordinal,
+            },
+            source: NodeId::new(source),
+            target: NodeId::new(target),
+            mode: crate::moves::MoveMode::Cold,
+            requested_by: "alice".into(),
+            at_unix_ms: 1,
+        }))
+    }
+
+    fn move_advance(id: u64, epoch: u64, to: crate::moves::MovePhase) -> RaftRequest {
+        RaftRequest::Move(Box::new(crate::moves::MoveChange::Advance {
+            id: crate::moves::MoveId(id),
+            epoch,
+            to,
+            at_unix_ms: 2,
+        }))
+    }
+
+    fn refusal(response: Option<CouncilResponse>) -> String {
+        match response {
+            Some(CouncilResponse::Refused { reason }) => reason,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    fn node_of(inner: &StateMachineInner, app_id: &AppId, ordinal: u32) -> String {
+        inner.state.scheduling[app_id]
+            .iter()
+            .find(|placement| placement.ordinal == ordinal)
+            .map(|placement| placement.node_id.0.clone())
+            .unwrap()
+    }
+
+    #[test]
+    fn a_move_activates_by_placing_the_replica_on_its_target() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b", "c"]);
+        assert!(
+            inner
+                .apply_request(&move_request(&app_id, 1, "b", "d"))
+                .is_none()
+        );
+        for phase in [Prepared, SourceFenced, StateReady] {
+            assert!(inner.apply_request(&move_advance(1, 0, phase)).is_none());
+            assert_eq!(
+                node_of(&inner, &app_id, 1),
+                "b",
+                "still the source's at {phase}"
+            );
+        }
+        assert!(
+            inner
+                .apply_request(&move_advance(1, 0, ActivationAuthorised))
+                .is_none()
+        );
+        assert_eq!(node_of(&inner, &app_id, 1), "d");
+        assert_eq!(node_of(&inner, &app_id, 0), "a", "other replicas stay");
+        assert_eq!(
+            inner.state.last_placed_nodes[&app_id],
+            vec![NodeId::new("a"), NodeId::new("d"), NodeId::new("c")]
+        );
+        let replica = crate::moves::Replica {
+            app: app_id.clone(),
+            ordinal: 1,
+        };
+        assert_eq!(inner.state.moves.epoch(&replica), 1);
+    }
+
+    #[test]
+    fn a_move_request_is_admitted_against_desired_state() {
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b", "c"]);
+        let reason = refusal(inner.apply_request(&move_request(&app_id, 1, "a", "d")));
+        assert!(reason.contains("runs on b, not a"), "{reason}");
+        let reason = refusal(inner.apply_request(&move_request(&app_id, 7, "a", "d")));
+        assert!(reason.contains("nowhere"), "{reason}");
+        let ghost = AppId::new("ghost", "default");
+        let reason = refusal(inner.apply_request(&move_request(&ghost, 0, "a", "d")));
+        assert!(reason.contains("doesn't exist"), "{reason}");
+
+        let mut volumes = StateMachineInner::default();
+        let spec: Box<AppSpec> = Box::new(
+            toml::from_str("image = \"db:v1\"\nreplicas = 1\n[[volumes]]\npath = \"/data\"\n")
+                .unwrap(),
+        );
+        let db = placed_web(&mut volumes, spec, &["a"]);
+        let reason = refusal(volumes.apply_request(&move_request(&db, 0, "a", "b")));
+        assert!(reason.contains("managed volume"), "{reason}");
+    }
+
+    #[test]
+    fn a_move_waits_for_the_apps_rollout_to_end() {
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b"]);
+        let rollouts = crate::meat::deploy_types::AppRollouts {
+            active: Some(crate::meat::deploy_types::ClusterRollout {
+                id: 1,
+                fingerprint: "v2".into(),
+                image: None,
+                kind: crate::meat::deploy_types::RolloutKind::Deploy,
+                budget: crate::meat::deploy_types::RolloutBudget {
+                    max_surge: 1,
+                    max_unavailable: 0,
+                },
+                started_at_unix_ms: 1,
+                steps: Vec::new(),
+                steps_dropped: 0,
+                outcome: None,
+                finished_at_unix_ms: None,
+            }),
+            ..Default::default()
+        };
+        inner.state.rollouts.insert(app_id.clone(), rollouts);
+        let reason = refusal(inner.apply_request(&move_request(&app_id, 1, "b", "d")));
+        assert!(reason.contains("rolling out"), "{reason}");
+    }
+
+    #[test]
+    fn a_placement_pass_cannot_take_a_moving_replica_elsewhere() {
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b", "c"]);
+        assert!(
+            inner
+                .apply_request(&move_request(&app_id, 1, "b", "d"))
+                .is_none()
+        );
+        let elsewhere = SchedulingDecision {
+            app_id: app_id.clone(),
+            placements: ["a", "e", "c"]
+                .iter()
+                .enumerate()
+                .map(|(ordinal, node)| Placement {
+                    node_id: NodeId::new(*node),
+                    resources: Resources::new(100, 0, 0),
+                    ordinal: ordinal as u32,
+                })
+                .collect(),
+        };
+        let reason = refusal(inner.apply_request(&RaftRequest::SchedulingDecision(elsewhere)));
+        assert!(reason.contains("held by a move"), "{reason}");
+        assert_eq!(node_of(&inner, &app_id, 1), "b");
+        // A scale-in may drop it.
+        let scaled_in = SchedulingDecision {
+            app_id: app_id.clone(),
+            placements: vec![Placement {
+                node_id: NodeId::new("a"),
+                resources: Resources::new(100, 0, 0),
+                ordinal: 0,
+            }],
+        };
+        assert!(
+            inner
+                .apply_request(&RaftRequest::SchedulingDecision(scaled_in))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_move_cannot_activate_onto_a_cordoned_target() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b"]);
+        assert!(
+            inner
+                .apply_request(&move_request(&app_id, 1, "b", "d"))
+                .is_none()
+        );
+        for phase in [Prepared, SourceFenced, StateReady] {
+            assert!(inner.apply_request(&move_advance(1, 0, phase)).is_none());
+        }
+        assert!(
+            inner
+                .apply_request(&RaftRequest::Cordon {
+                    node_id: "d".into(),
+                    reason: crate::cluster::cordon::CordonReason::Operator,
+                    set_by: "alice".into(),
+                    set_at_unix_ms: 1,
+                })
+                .is_none()
+        );
+        let reason = refusal(inner.apply_request(&move_advance(1, 0, ActivationAuthorised)));
+        assert!(reason.contains("retired or cordoned"), "{reason}");
+        assert_eq!(node_of(&inner, &app_id, 1), "b");
+    }
+
+    #[test]
+    fn a_move_whose_replica_left_its_source_cannot_activate() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b"]);
+        assert!(
+            inner
+                .apply_request(&move_request(&app_id, 1, "b", "d"))
+                .is_none()
+        );
+        for phase in [Prepared, SourceFenced, StateReady] {
+            assert!(inner.apply_request(&move_advance(1, 0, phase)).is_none());
+        }
+        // The app is scaled in to one replica before activation.
+        assert!(
+            inner
+                .apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
+                    app_id: app_id.clone(),
+                    placements: vec![Placement {
+                        node_id: NodeId::new("a"),
+                        resources: Resources::new(100, 0, 0),
+                        ordinal: 0,
+                    }],
+                }))
+                .is_none()
+        );
+        let reason = refusal(inner.apply_request(&move_advance(1, 0, ActivationAuthorised)));
+        assert!(reason.contains("no longer placed on b"), "{reason}");
+        assert_eq!(inner.state.scheduling[&app_id].len(), 1);
+    }
+
+    #[test]
+    fn moves_survive_a_snapshot() {
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b"]);
+        assert!(
+            inner
+                .apply_request(&move_request(&app_id, 1, "b", "d"))
+                .is_none()
+        );
+        let json = serde_json::to_vec(&inner.state).unwrap();
+        let back: DesiredState = serde_json::from_slice(&json).unwrap();
+        assert_eq!(back.moves, inner.state.moves);
     }
 }

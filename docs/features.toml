@@ -333,7 +333,7 @@ summary = "Cordon, drain and uncordon, and cold moves that carry volumes."
 restrictions = "Today a managed-volume app stays with its node. Keeping memory across a move is planned for VM apps only (0.4.5); container checkpoints by CRIU are in Later (#658)."
 issues = [2106, 656, 657, 658, 659]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "Milestone 0.4.1, \"Planned maintenance\" (renumbered from 0.4.0 after 0.3.5); #658 in Later, the rest in 0.4.1."
+evidence = "Milestone 0.4.1, \"Planned maintenance\" (renumbered from 0.4.0 after 0.3.5); #658 in Later, the rest in 0.4.1. On the 0.4.1 train, `relish move` moves a replica with no volume cold (#657 step 1): a unit property test for the fencing and a three-node cluster test, no gate yet."
 
 [[group.feature]]
 name = "Apps as virtual machines"
@@ -731,7 +731,7 @@ summary = "Cold moves that carry an app's volumes to another node."
 restrictions = "Today an app with a managed volume moves only when its node is decommissioned, and then starts on an empty volume."
 issues = [657]
 docs = ["docs/manual/11_images-and-volumes.md#volumes"]
-evidence = "#657 in 0.4.1. The removal a move needs to clear its source copy, `relish volumes delete`, is built on the 0.4.1 train."
+evidence = "#657 in 0.4.1: its move records and fencing are on the train, and the council refuses to move an app with a managed volume until the transfer lands. The removal a move needs to clear its source copy, `relish volumes delete`, is built on the 0.4.1 train."
 
 # --- Registry and images -----------------------------------------------------
 

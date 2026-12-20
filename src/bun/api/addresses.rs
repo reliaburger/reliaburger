@@ -29,7 +29,7 @@ fn now_unix_ms() -> u64 {
 /// service token.
 // `Response` is large but it IS the HTTP reply to send on failure.
 #[allow(clippy::result_large_err)]
-async fn authorise_node(
+pub(super) async fn authorise_node(
     state: &ApiState,
     council: &crate::council::CouncilNode,
     peer: Option<&crate::sesame::renewal::TlsPeerCertificate>,
