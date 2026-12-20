@@ -740,8 +740,10 @@ Ordinals stay put. Every pass numbers an app's placements with
 `number_placements`:
 
 - A placement the pass keeps keeps its ordinal.
-- A fixed-replica app that shrinks keeps its lowest ordinals, so a scale-down
-  retires the highest.
+- A fixed-replica app with more placements than it wants keeps the replicas
+  that serve first, then the lowest ordinals (see "Scale down" in 5.4 for
+  the rule). When every replica is healthy that's the lowest ordinals, so a
+  scale-down retires the highest.
 - A new placement takes the lowest free ordinal. After a node loss that's the
   ordinal the lost replica had, so the replacement takes over its name on
   another node; on a scale-up it's the next ones up.
@@ -1052,7 +1054,7 @@ enum ScaleAction {
 When a scale action is determined:
 
 - **Scale up:** Meat runs the placement pipeline for the additional replicas, identical to initial placement.
-- **Scale down:** Meat retires the replicas with the highest ordinals, wherever they run, so the surviving replicas keep ordinals 0 to N-1 (`a_scale_down_retires_the_highest_ordinals` in `src/cluster/orchestrate.rs`). Removed instances go through the drain flow (Wrapper removes them from routing, waits for `drain_timeout`, stops them).
+- **Scale down:** the rule covers every fixed-replica app that has more placements than it wants, whatever left it with too many: a lower `replicas`, or an uncordon part-way through a drain's surge (7.7). Meat keeps the replicas their nodes report serving (running and `Healthy` in a fresh state report), lowest ordinal first, then fills what's left of the target with the others, lowest ordinal first, and retires the rest, wherever they run. With every replica healthy that retires the highest ordinals and the survivors keep ordinals 0 to N-1 (`a_scale_down_retires_the_highest_ordinals` in `src/cluster/orchestrate.rs`). With an unhealthy low ordinal, a healthy higher one survives in its place: scaling 3 to 2 while replica 0 fails its check keeps 1 and 2, where keeping the lowest ordinals would have retired a healthy replica and left one serving. The survivors' ordinals then have a gap, which the next scale-up fills, since a new placement takes the lowest free ordinal (`a_scale_down_keeps_serving_replicas_before_lower_ordinals`). A replica the leader has no fresh report for counts as not serving, so a leader that has heard from no node yet goes by ordinal alone. The rule came from the reviews of #656's drain (#3090, #3098). Removed instances go through the drain flow (Wrapper removes them from routing, waits for `drain_timeout`, stops them).
 
 #### Interaction with GitOps (Lettuce)
 

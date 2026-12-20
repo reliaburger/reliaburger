@@ -666,13 +666,50 @@ is drained, when it times out, or when only blocked work is left, since
 blocked work won't finish on its own. Only a drained node exits 0, so a script
 can't mistake "stopped waiting" for "done".
 
+### Too many replicas: one rule for everyone
+
 `relish uncordon` part-way through a surge leaves an app with one placement
-too many, and the pass trims it back like a scale-down. A scale-down keeps the
-lowest ordinals, but the replacement may have taken a free ordinal below the
-old replica's, and then trimming by ordinal would stop the old, serving
-replica and keep the one still starting. So when a pass has more placements
-to keep than it wants, it keeps the serving ones first, and only then the
-lowest ordinals.
+too many, and the pass trims it back like a scale-down. A scale-down kept the
+lowest ordinals (chapter 2), but the replacement may have taken a free
+ordinal below the old replica's, and then trimming by ordinal would stop the
+old, serving replica and keep the one still starting.
+
+We could have fixed that for drains alone. We changed the rule instead, for
+every app with a fixed replica count, so here it is in full. When an app has
+more placements than it wants, the pass keeps the replicas their nodes report
+serving, lowest ordinal first. If that doesn't reach the target, it fills up
+with the others, lowest ordinal first. The rest are retired. How the app came
+to have too many doesn't matter: an uncordon mid-surge, or you editing
+`replicas = 5` down to 3.
+
+```rust
+holding.sort_by_key(|p| (!cache.is_serving(&p.node_id, app_id, p.ordinal), p.ordinal));
+holding.truncate(want);
+holding.sort_by_key(|p| p.ordinal);
+```
+
+It's the tuple key from `releasable` again. `false` sorts before `true`, so
+`!is_serving` puts the serving replicas at the front, and `truncate` cuts
+off the back. The second sort puts the survivors back in ordinal order,
+because the rest of the pass expects them that way.
+
+What changes for an app that never sees a drain? If it's healthy, nothing.
+Every replica serves, the ordinal decides, and the highest go, as they always
+did. The difference shows when it isn't. Say `web` has three replicas, `web-0`
+is failing its health check, and you scale to two. The old rule kept `web-0`
+and `web-1` and retired `web-2`: a healthy replica gone, and one left
+serving. The new rule keeps `web-1` and `web-2`.
+
+It costs the tidy numbering. The survivors of a scale-down used to be 0 to
+N-1, and now they can be 1 and 2. That's fine, because an ordinal is a name
+and was never a count: a new placement still takes the lowest free ordinal,
+so the next scale-up fills the gap. But if replica 0 is special to you,
+don't count on a scale-down sparing it when it's unhealthy.
+
+"Serving" means what it meant for the drain: the replica's node said
+`Healthy` in a fresh report to this leader (`is_serving`). A leader that has
+just been elected has heard from nobody, so for its first seconds nothing
+counts as serving and the rule is the old one, lowest ordinals first.
 
 ### Who may drain
 
@@ -799,6 +836,10 @@ replica whose node hasn't reported to this leader is kept until its
 replacement serves; a drained node that dies loses its work like any dead
 node; a one-replica host app with a port keeps its replica until the
 replacement serves; and uncordoning mid-surge keeps the serving replicas.
+`a_scale_down_keeps_serving_replicas_before_lower_ordinals` pins the general
+rule with no drain in sight: three replicas, the lowest unhealthy, scaled to
+two, and the two that serve survive; scaled back up, the new replica takes
+ordinal 0 again.
 `drain.rs` also checks that a node isn't drained while its own report still
 lists a moved replica, while it still counts a live chunk, or while there's
 no fresh report, and the CLI tests that `relish drain` keeps following then.
