@@ -161,6 +161,8 @@ pub struct VolumeLinks<'a> {
     pub service_token: &'a Option<String>,
     /// Where every node's API is.
     pub directory: &'a tokio::sync::watch::Receiver<crate::mustard::directory::NodeDirectory>,
+    /// This node's name.
+    pub node_name: &'a str,
 }
 
 impl MoveGuard {
@@ -232,6 +234,78 @@ impl MoveGuard {
                     "moves: can't label {}'s old volume: {reason}",
                     order.replica
                 );
+            }
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or_default();
+        let expired: Vec<MoveOrder> = assignments
+            .moves
+            .outgoing
+            .iter()
+            .filter(|order| !order.volumes.is_empty())
+            .filter(|order| {
+                order.ended_at_unix_ms.is_some_and(|ended| {
+                    now.saturating_sub(ended) >= crate::moves::volume::TOMBSTONE_RETENTION_MS
+                })
+            })
+            .cloned()
+            .collect();
+        for order in expired {
+            self.remove_tombstones(links, &volumes_dir, &order).await;
+        }
+    }
+
+    /// Remove a move's tombstones once their retention has passed, through
+    /// the same path `relish volumes delete` takes (#2121): the agent
+    /// refuses while an instance of the app runs here, and a removal a crash
+    /// interrupted finishes on the next pass.
+    async fn remove_tombstones(
+        &self,
+        links: &VolumeLinks<'_>,
+        volumes_dir: &Path,
+        order: &MoveOrder,
+    ) {
+        for volume in &order.volumes {
+            let mount = crate::moves::volume::tombstone_mount_path(volume, order.id, order.epoch);
+            let Ok(path) = crate::grill::volume::managed_host_path(
+                volumes_dir,
+                &order.replica.app.namespace,
+                &order.replica.app.name,
+                Path::new(&mount),
+            ) else {
+                continue;
+            };
+            let mut record = path.clone().into_os_string();
+            record.push(".volume.json");
+            if !path.exists() && !Path::new(&record).exists() {
+                continue;
+            }
+            let (response, answer) = tokio::sync::oneshot::channel();
+            let asked = links
+                .cmd_tx
+                .send(crate::bun::agent::AgentCommand::VolumeRemove {
+                    namespace: order.replica.app.namespace.clone(),
+                    app_name: order.replica.app.name.clone(),
+                    path: mount.clone(),
+                    node: links.node_name.to_string(),
+                    response,
+                })
+                .await;
+            if asked.is_err() {
+                return;
+            }
+            match tokio::time::timeout(std::time::Duration::from_secs(60), answer).await {
+                Ok(Ok(Ok(_))) => crate::diag!(
+                    "moves: removed {}'s tombstone {mount}: its retention passed",
+                    order.replica
+                ),
+                Ok(Ok(Err(error))) => crate::diag!(
+                    "moves: can't remove {}'s tombstone {mount} yet: {error}",
+                    order.replica
+                ),
+                _ => {}
             }
         }
     }
@@ -549,6 +623,7 @@ mod tests {
                         id: MoveId(1),
                         volumes: Vec::new(),
                         peer: None,
+                        ended_at_unix_ms: None,
                         replica: web(1),
                         epoch: 0,
                         phase,

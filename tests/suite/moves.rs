@@ -611,6 +611,7 @@ async fn a_volume_travels_with_its_replica() {
         cluster_http: &http,
         service_token: &None,
         directory: &directory_rx,
+        node_name: "",
     };
     let mut node_a = MoveGuard::load(None).unwrap();
     let mut node_b = MoveGuard::load(None).unwrap();

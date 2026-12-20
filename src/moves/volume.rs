@@ -40,6 +40,18 @@ use super::types::MoveId;
 /// The manifest's format.
 pub const MANIFEST_SCHEMA: u32 = 1;
 
+/// How long a source keeps its tombstone of a moved volume after the move
+/// ended, in milliseconds: a day to notice anything wrong with the moved
+/// copy, after which the node removes it (an operator can remove it sooner
+/// with `relish volumes delete`).
+pub const TOMBSTONE_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The mount path a tombstone answers to in `relish volumes` and
+/// `relish volumes delete`: the volume's own, with the tombstone's suffix.
+pub fn tombstone_mount_path(volume: &str, id: MoveId, epoch: u64) -> String {
+    format!("{volume}.move-tombstone-{id}-e{epoch}")
+}
+
 /// How many bytes a target asks for at a time.
 pub const CHUNK_BYTES: u64 = 1 << 20;
 

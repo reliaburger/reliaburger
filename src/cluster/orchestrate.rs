@@ -3917,6 +3917,7 @@ fn spawn_placement_reconciler_with_io_timeout(
                         cluster_http: &cluster_http,
                         service_token: &service_token,
                         directory: &directory_rx,
+                        node_name: &node_name,
                     },
                     &mut assignments,
                 )
@@ -5211,6 +5212,7 @@ mod tests {
                     phase: MovePhase::Prepared,
                     volumes: Vec::new(),
                     peer: None,
+                    ended_at_unix_ms: None,
                 }],
                 incoming: vec![],
             },
