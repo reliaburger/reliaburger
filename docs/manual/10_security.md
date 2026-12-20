@@ -1171,7 +1171,11 @@ records it: one record, on the leader, under your token, with your address as
 The leader believes a node forwarded the call only when that node's TLS
 certificate proves it, so a client can't hide a call by claiming it was
 forwarded. In a plaintext development cluster nothing proves it, and both nodes
-record the call.
+record the call. Each node keeps its own log, so a forwarded call's record is
+only on the node that was leader at the time: while that node is down,
+`relish audit --cluster` can't show it. Its `SOURCE` and `forwarded_from` are
+what the forwarding node said, while the principal and token name come from the
+token the leader checked itself.
 
 When the apps span namespaces, each name keeps its own: `api@payments,
 web@team-a`. The table shows eight names and then a count (`+17 more`), and
