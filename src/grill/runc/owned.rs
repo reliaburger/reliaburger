@@ -685,6 +685,14 @@ impl RuncGrill {
         tokio::task::spawn_blocking(move || super::super::bundle::remove_spec(&bundle))
             .await
             .map_err(io::Error::other)??;
+        // A sidecar still running in this instance's namespace keeps its
+        // network until it has exited (#1315), so a log shipper's last
+        // flush still goes out after its app. The intent stays sealed and
+        // retiring, and the next state, kill or release once the sidecars
+        // are gone finishes the cleanup.
+        if !self.rootless && self.hold_network_for_sidecars(id).await? {
+            return Ok(());
+        }
         let index = if self.rootless {
             None
         } else {
@@ -742,6 +750,70 @@ impl RuncGrill {
         cleanup.finish(exit_code).await?;
         self.ownership()?.contexts.lock().await.remove(id);
         Ok(())
+    }
+
+    /// Whether `id`'s network stays for a sidecar still running in it
+    /// (#1315), recording since when in `held_networks`. Held for at most
+    /// [`SIDECAR_NETWORK_HOLD_LIMIT`]: a sidecar that outlives every stop
+    /// it could have been given is an orphan nobody will stop, and its
+    /// app's address mustn't stay reserved for it for ever.
+    async fn hold_network_for_sidecars(&self, id: &InstanceId) -> io::Result<bool> {
+        if !self.sidecars_still_running(id).await? {
+            self.held_networks.lock().await.remove(id);
+            return Ok(false);
+        }
+        let mut held = self.held_networks.lock().await;
+        let since = *held
+            .entry(id.clone())
+            .or_insert_with(tokio::time::Instant::now);
+        if since.elapsed() < SIDECAR_NETWORK_HOLD_LIMIT {
+            return Ok(true);
+        }
+        held.remove(id);
+        crate::diag!(
+            "runc: {id}: a sidecar still runs after {} min; releasing its network anyway",
+            SIDECAR_NETWORK_HOLD_LIMIT.as_secs() / 60
+        );
+        Ok(false)
+    }
+
+    /// Whether a sidecar of `id` still runs in its network namespace: runc
+    /// holds state for one whose init process is alive (#1315). `runc run`
+    /// deletes a container's state when its process exits; a launcher that
+    /// died uncleanly can leave state naming a process that's gone, which
+    /// holds nothing.
+    async fn sidecars_still_running(&self, id: &InstanceId) -> io::Result<bool> {
+        let prefix = crate::grill::oci::sidecar_instance_id(id, "").0;
+        let mut entries = match tokio::fs::read_dir(&self.state_dir).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        while let Some(entry) = entries.next_entry().await? {
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(&prefix))
+            {
+                continue;
+            }
+            let state = entry.path().join("state.json");
+            // BLOCKING-OK: runc's small state file, then one procfs read
+            let live = tokio::task::spawn_blocking(move || {
+                std::fs::read(&state).is_ok_and(|json| {
+                    runc_state_names_a_live_process(
+                        &json,
+                        crate::grill::records::process_start_time,
+                    )
+                })
+            })
+            .await
+            .map_err(io::Error::other)?;
+            if live {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Retire all admitted runtime work before releasing kernel resources.
@@ -1608,6 +1680,29 @@ fn container_processes(init: u32, launcher: u32) -> Vec<u32> {
     if own { members } else { vec![init] }
 }
 
+/// The longest a sidecar can hold its app's network after the app has
+/// exited (#1315): longer than any sidecar's own stop, a pre-stop command
+/// and a grace of at most an hour each, with time to spare.
+const SIDECAR_NETWORK_HOLD_LIMIT: Duration = Duration::from_secs(2 * 60 * 60 + 10 * 60);
+
+/// Whether runc's `state.json` names a process that's still the one runc
+/// started: its `init_process_pid` is alive with the `init_process_start`
+/// runc recorded. `start_of` reads a process's start time.
+fn runc_state_names_a_live_process(json: &[u8], start_of: impl Fn(u32) -> Option<u64>) -> bool {
+    let Ok(state) = serde_json::from_slice::<serde_json::Value>(json) else {
+        return false;
+    };
+    let pid = state["init_process_pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid > 0);
+    let start = state["init_process_start"].as_u64();
+    match (pid, start) {
+        (Some(pid), Some(start)) => start_of(pid) == Some(start),
+        _ => false,
+    }
+}
+
 /// Refuse with `conflict` when any of `paths` exists or `ip` shows link
 /// `veth` in this process's network namespace, and refuse too when `ip`
 /// can't say: an unconfirmed veth is never taken as absent.
@@ -1641,6 +1736,29 @@ async fn refuse_existing_resources(
 
 #[cfg(test)]
 mod tests {
+    /// #1315 (review): stale runc state, whose process died or whose pid
+    /// was reused, holds nothing; only the process runc started does.
+    #[test]
+    fn only_runc_state_naming_its_own_live_process_holds_a_network() {
+        let state =
+            br#"{"id":"web-0__sidecar-logs","init_process_pid":4242,"init_process_start":9001}"#;
+        let start_of = |pid: u32| (pid == 4242).then_some(9001);
+        assert!(super::runc_state_names_a_live_process(state, start_of));
+        assert!(
+            !super::runc_state_names_a_live_process(state, |_| None),
+            "it died"
+        );
+        assert!(
+            !super::runc_state_names_a_live_process(state, |_| Some(12)),
+            "its pid was reused"
+        );
+        assert!(!super::runc_state_names_a_live_process(b"{}", start_of));
+        assert!(!super::runc_state_names_a_live_process(
+            b"not json",
+            start_of
+        ));
+    }
+
     use super::{container_processes, launcher_read_patience, refuse_existing_resources};
     use crate::grill::command::{CommandOutput, RuntimeCommandExecutor};
     use std::io;

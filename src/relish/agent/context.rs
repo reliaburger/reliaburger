@@ -1472,6 +1472,7 @@ mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -1643,6 +1644,7 @@ mod tests {
                 running: 3,
                 desired: 6,
                 not_running: 0,
+                ..Default::default()
             }),
             jobs: SummarySection::complete(JobsSection::default()),
             logs: SummarySection::missing(not_read()),
@@ -2901,6 +2903,7 @@ mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),

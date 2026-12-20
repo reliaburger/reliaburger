@@ -5149,6 +5149,39 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-ebpf-a_sidecar_is_held_to_its_apps_egress_allowlist",
+          "binary": "reliaburger::ebpf",
+          "test": "a_sidecar_is_held_to_its_apps_egress_allowlist",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup",
+          "binary": "reliaburger::ebpf",
+          "test": "a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere",
+          "binary": "reliaburger::ebpf",
+          "test": "no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-ebpf-egress_allowlist_still_resolves_dns",
           "binary": "reliaburger::ebpf",
           "test": "egress_allowlist_still_resolves_dns",
@@ -6043,6 +6076,17 @@
           "id": "legacy-ci-reliaburger-grill-runc-tests-runc_sidecar_reaches_its_app_on_localhost",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_sidecar_reaches_its_app_on_localhost",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-grill-runc-tests-runc_sidecar_keeps_its_apps_network_until_it_exits",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_sidecar_keeps_its_apps_network_until_it_exits",
           "requires": [
             "linux-root-storage"
           ],

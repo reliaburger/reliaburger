@@ -462,6 +462,7 @@ means, the numbers that decide it and the line of code that does (see
 | `health-flapping` | warning | An instance was withdrawn 4 times in an hour without a restart, so its traffic comes and goes |
 | `launch-failed` | critical | The runtime refused to launch an app |
 | `sidecar-refused` | warning | An app runs without a sidecar the node refused to start again |
+| `sidecar-crash-loop` | warning | An app runs, but a sidecar beside it is in backoff or restarting after 3 or more restarts |
 | `quota-blocked` | warning | A namespace quota keeps an app unplaced |
 | `volume-home-away` | critical | An app waits for the node holding its volume |
 | `replicas-unknown` | warning | An app's replicas are on a suspect or dead node: they may still run |

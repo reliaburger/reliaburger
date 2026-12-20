@@ -163,6 +163,12 @@
   },
   {
     "source": "src/grill/runc.rs",
+    "function": "runc_sidecar_keeps_its_apps_network_until_it_exits",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_sidecar_keeps_its_apps_network_until_it_exits"
+  },
+  {
+    "source": "src/grill/runc.rs",
     "function": "runc_a_container_cannot_use_a_network_capability_or_make_device_nodes",
     "binary": "reliaburger",
     "test": "grill::runc::tests::runc_a_container_cannot_use_a_network_capability_or_make_device_nodes"
@@ -880,6 +886,24 @@
     "function": "a_sidecar_is_held_to_its_apps_namespace",
     "binary": "reliaburger::ebpf",
     "test": "a_sidecar_is_held_to_its_apps_namespace"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "a_sidecar_is_held_to_its_apps_egress_allowlist",
+    "binary": "reliaburger::ebpf",
+    "test": "a_sidecar_is_held_to_its_apps_egress_allowlist"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup",
+    "binary": "reliaburger::ebpf",
+    "test": "a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere",
+    "binary": "reliaburger::ebpf",
+    "test": "no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere"
   },
   {
     "source": "tests/ebpf.rs",

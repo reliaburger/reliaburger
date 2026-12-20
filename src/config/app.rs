@@ -470,6 +470,22 @@ pub struct SidecarSpec {
     /// [`crate::grill::oci::DEFAULT_CONTAINER_PIDS`] when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pids: Option<PidsLimit>,
+    /// The signal that asks the sidecar to stop, such as `"SIGQUIT"`
+    /// (#1315). Its image's `STOPSIGNAL`, then SIGTERM, when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_signal: Option<crate::grill::stop::StopSignal>,
+    /// How long the sidecar gets to exit after its stop signal before it's
+    /// killed, such as `"30s"`. Unset, it gets the grace its app's caller
+    /// gives: the deploy's `drain_timeout` or the node's stop grace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_grace: Option<crate::grill::stop::StopDuration>,
+    /// A command run inside the sidecar before its stop signal, once its
+    /// app has exited. Its failure never prevents the stop.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_stop: Vec<String>,
+    /// How long `pre_stop` may run. 30 s when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_stop_timeout: Option<crate::grill::stop::StopDuration>,
 }
 
 /// Ingress configuration for external traffic routing.
