@@ -363,7 +363,8 @@ pub fn version_fingerprint(spec: &crate::config::app::AppSpec) -> String {
 pub const ROLLBACK_TARGETS_PER_APP: usize = 10;
 
 /// One app's rollout record in the council (#692): the specs it can roll
-/// back to, and the spec whose rollout failed, if any.
+/// back to, the spec whose rollout failed, if any, and the cluster-wide
+/// rollout the leader is running (#1776).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AppRollouts {
     /// The last [`ROLLBACK_TARGETS_PER_APP`] distinct specs that finished
@@ -373,6 +374,301 @@ pub struct AppRollouts {
     /// The spec whose rollout failed on a node. Nodes aren't handed it until
     /// the operator applies a different spec.
     pub failed: Option<RolloutFailure>,
+    /// The rollout in flight (#1776): its plan, its budget and every step
+    /// the leader has granted. A new leader reads it here, so it carries on
+    /// with the same steps rather than granting the budget a second time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<ClusterRollout>,
+    /// The last [`ROLLOUT_HISTORY_PER_APP`] rollouts that ended, oldest
+    /// first: completed, superseded by a newer spec, or failed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<ClusterRollout>,
+    /// Moves by one with every [`RolloutAdvance`] applied, so the leader's
+    /// next advance is refused if it was planned from an older record.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub generation: u64,
+}
+
+/// How many ended rollouts the council keeps per app for `relish history`.
+pub const ROLLOUT_HISTORY_PER_APP: usize = 10;
+
+/// How many steps one rollout record keeps. A daemon app on a thousand
+/// nodes takes a thousand steps; the record keeps the newest of them, and
+/// says how many it dropped.
+pub const ROLLOUT_STEPS_KEPT: usize = 256;
+
+/// The cluster-wide budget of one rollout (#1776), from the app's
+/// `[deploy]` table as [`DeployConfig::for_app`] reads it: how many
+/// instances the whole app may run above its replica count, and how many
+/// may be down, at any moment of the rollout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolloutBudget {
+    /// Instances above the app's replica count, across every node.
+    pub max_surge: u32,
+    /// Instances below the app's replica count, across every node.
+    pub max_unavailable: u32,
+}
+
+/// Why a rollout started: a new version, or a version the app ran before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RolloutKind {
+    /// A version the app hasn't rolled out before.
+    Deploy,
+    /// A version that rolled out everywhere before: `relish rollback`, or
+    /// the old spec applied again. It spends the same budget as a deploy.
+    Rollback,
+}
+
+/// How a rollout ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RolloutOutcome {
+    /// Every node runs the version healthy.
+    Completed,
+    /// A newer spec of the app replaced it before it finished. Its steps
+    /// still in flight moved to the newer rollout.
+    Superseded,
+    /// A node's rollout of the version failed, and a newer spec replaced it.
+    Failed,
+}
+
+/// One node's step of a rollout (#1776): the leader let the node roll its
+/// share to `fingerprint`, spending `surge` and `unavailable` of the
+/// rollout's budget until the step finishes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeStep {
+    /// The node the step rolls.
+    pub node: String,
+    /// [`rollout_fingerprint`] of the version the step rolls the node to.
+    /// A step carried over from a superseded rollout keeps its own.
+    pub fingerprint: String,
+    /// Instances the step may start above the node's share.
+    pub surge: u32,
+    /// Instances the step may take down below the node's share.
+    pub unavailable: u32,
+    /// When the leader granted it, in milliseconds since the Unix epoch.
+    pub granted_at_unix_ms: u64,
+    /// When the leader saw it finish, or `None` while it's in flight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_unix_ms: Option<u64>,
+}
+
+impl NodeStep {
+    /// Whether the step still spends its budget.
+    pub fn in_flight(&self) -> bool {
+        self.finished_at_unix_ms.is_none()
+    }
+}
+
+/// One cluster-wide rollout of an app (#1776): the version it rolls to,
+/// its budget, and its steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterRollout {
+    /// Counts the app's rollouts from 1.
+    pub id: u64,
+    /// [`rollout_fingerprint`] of the version it rolls to.
+    pub fingerprint: String,
+    /// The version's image, for people reading the history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// A new version, or one the app ran before.
+    pub kind: RolloutKind,
+    /// What the whole rollout may spend at once.
+    pub budget: RolloutBudget,
+    /// When the leader started it, in milliseconds since the Unix epoch.
+    pub started_at_unix_ms: u64,
+    /// The steps, in the order the leader granted them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<NodeStep>,
+    /// Finished steps dropped to keep the record within
+    /// [`ROLLOUT_STEPS_KEPT`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub steps_dropped: u64,
+    /// How it ended, once it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<RolloutOutcome>,
+    /// When it ended, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_unix_ms: Option<u64>,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+impl ClusterRollout {
+    /// The steps still spending the budget.
+    pub fn in_flight(&self) -> impl Iterator<Item = &NodeStep> {
+        self.steps.iter().filter(|step| step.in_flight())
+    }
+
+    /// The node's step in flight, if it has one.
+    pub fn in_flight_on(&self, node: &str) -> Option<&NodeStep> {
+        self.in_flight().find(|step| step.node == node)
+    }
+
+    /// Whether a new step that spends `surge` fits the budget: the surge in
+    /// flight after it stays within `max_surge`, or it runs alone (a
+    /// blue-green node that stands up more than the whole budget).
+    pub fn surge_fits(&self, surge: u32) -> bool {
+        let in_flight: u32 = self.in_flight().map(|step| step.surge).sum();
+        in_flight.saturating_add(surge) <= self.budget.max_surge
+            || self.in_flight().next().is_none()
+    }
+
+    /// Drop the oldest finished steps beyond [`ROLLOUT_STEPS_KEPT`].
+    fn trim_steps(&mut self) {
+        while self.steps.len() > ROLLOUT_STEPS_KEPT {
+            let Some(oldest) = self.steps.iter().position(|step| !step.in_flight()) else {
+                return;
+            };
+            self.steps.remove(oldest);
+            self.steps_dropped += 1;
+        }
+    }
+}
+
+/// One app's change to its rollout record, as the leader plans it each
+/// tick and commits it (`RaftRequest::RolloutsAdvanced`, #1776).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolloutAdvance {
+    /// The app.
+    pub app_id: AppId,
+    /// The record's [`AppRollouts::generation`] the leader planned from.
+    pub generation: u64,
+    /// The leader's clock when it planned, in milliseconds since the Unix
+    /// epoch. Every time the advance writes comes from here, so every
+    /// replica writes the same.
+    pub at_unix_ms: u64,
+    /// A new rollout, superseding the one in flight. Its steps are the
+    /// superseded rollout's steps still in flight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<ClusterRollout>,
+    /// Nodes whose step in flight has finished.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finish: Vec<String>,
+    /// New steps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grant: Vec<NodeStep>,
+    /// Every node runs the version healthy: the rollout ends `Completed`.
+    #[serde(default)]
+    pub complete: bool,
+}
+
+impl RolloutAdvance {
+    /// Whether the advance changes nothing.
+    pub fn is_empty(&self) -> bool {
+        self.start.is_none() && self.finish.is_empty() && self.grant.is_empty() && !self.complete
+    }
+}
+
+/// Why the council refused a [`RolloutAdvance`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RolloutAdvanceError {
+    #[error(
+        "rollout record moved on since the leader planned (generation {expected}, now {current})"
+    )]
+    Stale { expected: u64, current: u64 },
+    #[error("the rollout is not of the app's current spec")]
+    NotCurrent,
+    #[error("no rollout is in flight")]
+    NoRollout,
+    #[error("node {node} already has a step in flight")]
+    StepInFlight { node: String },
+    #[error("the steps in flight would spend more surge than the budget allows")]
+    OverBudget,
+}
+
+impl AppRollouts {
+    /// Apply the leader's advance, all or nothing. `current` is
+    /// [`rollout_fingerprint`] of the app's current spec.
+    pub fn advance(
+        &mut self,
+        advance: &RolloutAdvance,
+        current: &str,
+    ) -> Result<(), RolloutAdvanceError> {
+        if advance.generation != self.generation {
+            return Err(RolloutAdvanceError::Stale {
+                expected: advance.generation,
+                current: self.generation,
+            });
+        }
+        let mut next = self.clone();
+        let at = advance.at_unix_ms;
+        if let Some(start) = &advance.start {
+            if let Some(mut ended) = next.active.take() {
+                ended.outcome = Some(if next.failed_for(&ended.fingerprint).is_some() {
+                    RolloutOutcome::Failed
+                } else {
+                    RolloutOutcome::Superseded
+                });
+                ended.finished_at_unix_ms = Some(at);
+                next.end(ended);
+            }
+            next.active = Some(start.clone());
+        }
+        let Some(active) = next.active.as_mut() else {
+            return Err(RolloutAdvanceError::NoRollout);
+        };
+        if active.fingerprint != current {
+            return Err(RolloutAdvanceError::NotCurrent);
+        }
+        for node in &advance.finish {
+            for step in active.steps.iter_mut() {
+                if step.node == *node && step.in_flight() {
+                    step.finished_at_unix_ms = Some(at);
+                }
+            }
+        }
+        // Only new steps are checked against the budget, one at a time, by
+        // the planner's own rule. What steps carried over from a superseded
+        // rollout spend never blocks a start, a finish or a completion
+        // (the review of #1776, finding 2).
+        for step in &advance.grant {
+            if active.in_flight_on(&step.node).is_some() {
+                return Err(RolloutAdvanceError::StepInFlight {
+                    node: step.node.clone(),
+                });
+            }
+            if !active.surge_fits(step.surge) {
+                return Err(RolloutAdvanceError::OverBudget);
+            }
+            let mut step = step.clone();
+            step.finished_at_unix_ms = None;
+            active.steps.push(step);
+        }
+        active.trim_steps();
+        if advance.complete
+            && let Some(mut ended) = next.active.take()
+        {
+            ended.outcome = Some(RolloutOutcome::Completed);
+            ended.finished_at_unix_ms = Some(at);
+            next.end(ended);
+        }
+        next.generation += 1;
+        *self = next;
+        Ok(())
+    }
+
+    /// Keep an ended rollout in the history, dropping the oldest.
+    fn end(&mut self, ended: ClusterRollout) {
+        self.history.push(ended);
+        let excess = self.history.len().saturating_sub(ROLLOUT_HISTORY_PER_APP);
+        self.history.drain(..excess);
+    }
+
+    /// The id the app's next rollout takes.
+    pub fn next_rollout_id(&self) -> u64 {
+        let last = self
+            .active
+            .iter()
+            .chain(self.history.iter())
+            .map(|rollout| rollout.id)
+            .max()
+            .unwrap_or(0);
+        last + 1
+    }
 }
 
 impl AppRollouts {

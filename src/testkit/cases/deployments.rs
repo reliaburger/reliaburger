@@ -219,6 +219,7 @@ mod tests {
                         history: reads.lock().await.clone(),
                         warnings: Vec::new(),
                         spec_redaction: Default::default(),
+                rollouts: Vec::new(),
                     })
                 }
             }));
