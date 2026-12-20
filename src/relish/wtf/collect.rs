@@ -2201,6 +2201,7 @@ mod tests {
             stopped: false,
             cpu_autoscale: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             owner: None,
         };
 

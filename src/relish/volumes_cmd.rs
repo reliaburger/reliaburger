@@ -528,6 +528,7 @@ mod tests {
             volume_homes: vec![node.to_string()],
             managed_volumes: volumes.iter().map(ToString::to_string).collect(),
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             owner: None,
             stopped: false,
             cpu_autoscale: None,

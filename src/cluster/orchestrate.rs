@@ -10050,6 +10050,7 @@ image = "web:v1"
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             volume_homes: homes.clone(),
             managed_volumes: crate::bun::volume_retirement::declared_managed_volumes(&spec),
             stopped: false,
