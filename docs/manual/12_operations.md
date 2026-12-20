@@ -537,11 +537,29 @@ hasn't heard from the node yet, just after an election, keeps the old
 replica until the replacement serves. If no other node has room, the replica
 stays and the drain waits.
 
-The drain doesn't yet share a budget with deploys (#1776). If you roll an app
-out while one of its replicas is moving off a drained node, each spends its
-own `max_unavailable`, so the app can briefly have up to twice that many
-replicas down. With the default of 0 nothing changes; if you set it, avoid
-deploying an app while it moves.
+A drain and a rolling deploy of the same app keep one ledger. The leader
+records a step in the council for every replica either may stop, and each
+counts the other's steps before it stops one, so you can deploy an app while
+it moves: whichever takes a replica first, the other waits. Each checks the
+ledger against its own ceiling. For a drain that's the app's
+`max_unavailable` as you wrote it; for a rollout it's the same number,
+except that an app with a managed volume, or a host app with a port, always
+rolls with at least 1. A few things follow:
+
+- A node the drain is emptying isn't rolled in place. Its replicas reach the
+  new version by moving: each replacement starts the new version on its new
+  node. `relish history APP` and `relish wtf` say "waits for the drain of
+  NODE" while the rollout waits for that.
+- A replica that isn't moving is rolled where it is: one with no room
+  anywhere else, or one on a node whose drain has timed out. The rollout
+  doesn't wait for a drain that's stuck.
+- Replicas the node reports not serving cost nothing to stop. When the app
+  is already down by its budget, the drain stops them one at a time.
+- The drain's surge isn't counted against `max_surge`. While an app moves
+  and rolls at once, it can run more instances over its count than
+  `max_surge` says.
+- A drain past its timeout keeps the budget it holds. Nothing is torn down,
+  or handed back, because a clock ran out.
 
 Some work can't move, and the drain names it instead of breaking it:
 

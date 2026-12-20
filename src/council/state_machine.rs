@@ -872,6 +872,65 @@ impl StateMachineInner {
                 record.started_at_unix_secs.saturating_mul(1000),
             );
         }
+        self.drop_ended_drain_steps();
+    }
+
+    /// Drop the replica steps of drains that have ended (#3098), so a step
+    /// never outlives its drain and no leader has to release it. Called
+    /// with the cordon marks, whenever the drain records change.
+    fn drop_ended_drain_steps(&mut self) {
+        use crate::meat::deploy_types::StepHolder;
+        let drains = &self.state.drains;
+        // Look before writing: the rollout records are shared with every
+        // reader's copy of the state, and a write copies them.
+        let ended: Vec<crate::meat::types::AppId> = self
+            .state
+            .rollouts
+            .iter()
+            .filter(|(_, rollouts)| {
+                rollouts.relocating.iter().any(|step| {
+                    step.holder == StepHolder::Drain && !drains.contains_key(&step.from)
+                })
+            })
+            .map(|(app_id, _)| app_id.clone())
+            .collect();
+        for app_id in ended {
+            if let Some(rollouts) = self.state.rollouts.get_mut(&app_id) {
+                rollouts.drop_ended_drains(|node| drains.contains_key(node));
+            }
+        }
+    }
+
+    /// Why `advance`'s drain steps can't be granted, if they can't: each
+    /// names a replica committed on a node that is being drained. The
+    /// leader planned from a state that may have moved on since: the drain
+    /// ended, or a pass moved the replica.
+    fn refuse_drain_steps(
+        &self,
+        advance: &crate::meat::deploy_types::RolloutAdvance,
+    ) -> Option<String> {
+        use crate::meat::deploy_types::StepHolder;
+        let placements = self.state.scheduling.get(&advance.app_id);
+        for step in &advance.relocate {
+            if step.holder != StepHolder::Drain {
+                continue;
+            }
+            if !self.state.drains.contains_key(&step.from) {
+                return Some(format!("node {} is not being drained", step.from));
+            }
+            let placed = placements.is_some_and(|placements| {
+                placements
+                    .iter()
+                    .any(|p| p.ordinal == step.ordinal && p.node_id.0 == step.from)
+            });
+            if !placed {
+                return Some(format!(
+                    "replica {} is not on node {}",
+                    step.ordinal, step.from
+                ));
+            }
+        }
+        None
     }
 
     /// Why a mark naming `node_id`, set by `set_by` at `set_at_unix_ms`,
@@ -2011,6 +2070,10 @@ impl StateMachineInner {
                         refused.push(format!("{}: no such app", advance.app_id));
                         continue;
                     };
+                    if let Some(refusal) = self.refuse_drain_steps(advance) {
+                        refused.push(format!("{}: {refusal}", advance.app_id));
+                        continue;
+                    }
                     let mut rollouts = self
                         .state
                         .rollouts
@@ -3322,8 +3385,11 @@ impl StateMachineInner {
                 // new one, and the upgrade and the OS rollout skip a retired
                 // node when they write theirs.
                 self.state.cordons.clear_node(node_id);
-                // Nor does a drain: nothing will run there again.
+                // Nor does a drain: nothing will run there again. The
+                // re-sync drops its replica steps in this entry (#3098);
+                // `clear_node` above already took its mark.
                 self.state.drains.remove(node_id);
+                self.sync_drain_cordons();
                 let released_endpoint_consumer = self.state.endpoint_consumers.remove(node_id);
                 let retirement = NodeRetirement {
                     node_id: node_id.clone(),
@@ -5254,6 +5320,8 @@ mod tests {
             finish: Vec::new(),
             grant: steps,
             complete: false,
+            relocate: Vec::new(),
+            relocated: Vec::new(),
         };
         // web's advance is within budget; api's grants two steps of one
         // surge each against a budget of one, and is refused whole.
@@ -5289,6 +5357,8 @@ mod tests {
                 finish: vec!["node-1".into()],
                 grant: Vec::new(),
                 complete: false,
+                relocate: Vec::new(),
+                relocated: Vec::new(),
             }],
         });
         assert!(matches!(response, Some(CouncilResponse::Refused { .. })));
@@ -11066,6 +11136,222 @@ mod tests {
         inner.apply_request(&drain_start("n1", "bob", 900, false));
         assert_eq!(inner.state.drains["n1"].forced_stops, stops);
         assert_eq!(inner.state.drains["n1"].timeout_secs, 900);
+    }
+
+    /// A stateless app with one replica on each of `nodes`, ordinals from 0.
+    fn web_on(inner: &mut StateMachineInner, nodes: &[&str]) -> crate::meat::types::AppId {
+        let app = crate::meat::types::AppId::new("web", "default");
+        inner.state.apps.insert(app.clone(), *web_spec("web:v1"));
+        inner.state.scheduling.insert(
+            app.clone(),
+            nodes
+                .iter()
+                .enumerate()
+                .map(|(ordinal, node)| crate::meat::types::Placement {
+                    node_id: crate::meat::types::NodeId::new(*node),
+                    resources: Default::default(),
+                    ordinal: ordinal as u32,
+                })
+                .collect(),
+        );
+        app
+    }
+
+    /// An advance of `app`'s record at `generation` that grants `steps`.
+    fn relocate(
+        app: &crate::meat::types::AppId,
+        generation: u64,
+        steps: Vec<crate::meat::deploy_types::ReplicaStep>,
+    ) -> RaftRequest {
+        RaftRequest::RolloutsAdvanced {
+            advances: vec![crate::meat::deploy_types::RolloutAdvance {
+                relocate: steps,
+                ..crate::meat::deploy_types::RolloutAdvance::new(app.clone(), generation, 5)
+            }],
+        }
+    }
+
+    fn replica_step(
+        ordinal: u32,
+        from: &str,
+        holder: crate::meat::deploy_types::StepHolder,
+    ) -> crate::meat::deploy_types::ReplicaStep {
+        crate::meat::deploy_types::ReplicaStep {
+            ordinal,
+            from: from.into(),
+            holder,
+            unavailable: 1,
+            surge: 1,
+            granted_at_unix_ms: 5,
+        }
+    }
+
+    /// #3098: a drain's step is granted with no rollout in flight, only
+    /// for a replica committed on a node that is being drained.
+    #[test]
+    fn a_drain_step_names_a_replica_on_a_draining_node() {
+        use crate::meat::deploy_types::StepHolder;
+        let mut inner = StateMachineInner::default();
+        let web = web_on(&mut inner, &["n1", "n2"]);
+        // n1 isn't draining yet.
+        assert!(is_refused(inner.apply_request(&relocate(
+            &web,
+            0,
+            vec![replica_step(0, "n1", StepHolder::Drain)]
+        ))));
+        inner.apply_request(&drain_start("n1", "bob", 600, false));
+        // Replica 1 is on n2, not n1.
+        assert!(is_refused(inner.apply_request(&relocate(
+            &web,
+            0,
+            vec![replica_step(1, "n1", StepHolder::Drain)]
+        ))));
+        assert!(!inner.state.rollouts.contains_key(&web));
+
+        assert_eq!(
+            inner.apply_request(&relocate(
+                &web,
+                0,
+                vec![replica_step(0, "n1", StepHolder::Drain)]
+            )),
+            None
+        );
+        let rollouts = &inner.state.rollouts[&web];
+        assert_eq!(rollouts.relocating.len(), 1);
+        assert_eq!(rollouts.active, None);
+        assert_eq!(rollouts.generation, 1);
+        // A move's step is its own planner's to check.
+        assert_eq!(
+            inner.apply_request(&relocate(
+                &web,
+                1,
+                vec![replica_step(1, "n2", StepHolder::Move { id: 9 })]
+            )),
+            None
+        );
+        // The steps are in a snapshot, so a new leader reads them.
+        let json = serde_json::to_vec(&inner.state).unwrap();
+        let restored: DesiredState = serde_json::from_slice(&json).unwrap();
+        assert_eq!(restored.rollouts[&web], inner.state.rollouts[&web]);
+    }
+
+    /// A drain that ends (the operator's `Uncordon`) takes its steps with
+    /// it, in the same entry, and leaves another drain's and a move's alone. An advance the leader
+    /// planned while it ran is then stale.
+    #[test]
+    fn a_drain_that_ends_takes_its_steps_with_it() {
+        use crate::meat::deploy_types::StepHolder;
+        let mut inner = StateMachineInner::default();
+        let web = web_on(&mut inner, &["n1", "n2", "n3"]);
+        inner.apply_request(&drain_start("n1", "bob", 600, false));
+        inner.apply_request(&drain_start("n2", "bob", 600, false));
+        assert_eq!(
+            inner.apply_request(&relocate(
+                &web,
+                0,
+                vec![
+                    replica_step(0, "n1", StepHolder::Drain),
+                    replica_step(1, "n2", StepHolder::Drain),
+                    replica_step(2, "n1", StepHolder::Move { id: 9 }),
+                ]
+            )),
+            None
+        );
+        assert_eq!(
+            inner.apply_request(&uncordon("n1", CordonReason::Operator)),
+            None
+        );
+        let left: Vec<(u32, StepHolder)> = inner.state.rollouts[&web]
+            .relocating
+            .iter()
+            .map(|step| (step.ordinal, step.holder))
+            .collect();
+        assert_eq!(
+            left,
+            [(1, StepHolder::Drain), (2, StepHolder::Move { id: 9 })]
+        );
+        assert_eq!(inner.state.rollouts[&web].generation, 2);
+        assert!(is_refused(inner.apply_request(&relocate(&web, 1, vec![]))));
+
+        // A drain started again keeps the other drain's step; ending the
+        // last one leaves only the move's.
+        inner.apply_request(&drain_start("n1", "bob", 600, false));
+        assert_eq!(inner.state.rollouts[&web].relocating.len(), 2);
+        assert_eq!(
+            inner.apply_request(&uncordon("n2", CordonReason::Operator)),
+            None
+        );
+        assert_eq!(inner.state.rollouts[&web].relocating.len(), 1);
+    }
+
+    /// Decommissioning a draining node ends its drain, so the drain's
+    /// steps go in that same entry; another drain's stay.
+    #[test]
+    fn a_decommissioned_node_takes_its_drains_steps_with_it() {
+        use crate::meat::deploy_types::StepHolder;
+        let mut inner = StateMachineInner::default();
+        let web = web_on(&mut inner, &["n1", "n2", "n3"]);
+        inner.apply_request(&drain_start("n1", "bob", 600, false));
+        inner.apply_request(&drain_start("n2", "bob", 600, false));
+        assert_eq!(
+            inner.apply_request(&relocate(
+                &web,
+                0,
+                vec![
+                    replica_step(0, "n1", StepHolder::Drain),
+                    replica_step(1, "n2", StepHolder::Drain),
+                ]
+            )),
+            None
+        );
+        assert!(matches!(
+            inner.apply_request(&RaftRequest::DecommissionNode {
+                node_id: "n1".into(),
+                retired_by: "operator".into(),
+                reason: "powered off".into(),
+                retired_at_unix_ms: 20,
+                membership_log_id: None,
+            }),
+            Some(CouncilResponse::NodeDecommissioned { .. })
+        ));
+        assert!(!inner.state.drains.contains_key("n1"));
+        assert!(
+            !inner.state.cordons.is_cordoned("n1"),
+            "its drain mark went too"
+        );
+        assert!(inner.state.cordons.holds("n2", CordonReason::Drain));
+        let left: Vec<u32> = inner.state.rollouts[&web]
+            .relocating
+            .iter()
+            .map(|step| step.ordinal)
+            .collect();
+        assert_eq!(left, [1]);
+        assert_eq!(inner.state.rollouts[&web].generation, 2);
+    }
+
+    /// A deleted app takes its replica steps with its rollout record.
+    #[test]
+    fn a_deleted_app_takes_its_replica_steps_with_it() {
+        use crate::meat::deploy_types::StepHolder;
+        let mut inner = StateMachineInner::default();
+        let web = web_on(&mut inner, &["n1"]);
+        inner.apply_request(&drain_start("n1", "bob", 600, false));
+        inner.apply_request(&relocate(
+            &web,
+            0,
+            vec![replica_step(0, "n1", StepHolder::Drain)],
+        ));
+        assert_eq!(inner.state.rollouts[&web].relocating.len(), 1);
+        assert_eq!(
+            inner.apply_request(&RaftRequest::AppDelete {
+                app_id: web.clone()
+            }),
+            None
+        );
+        assert!(!inner.state.rollouts.contains_key(&web));
+        // Applied again, the app starts with no step.
+        let web = web_on(&mut inner, &["n1"]);
+        assert!(!inner.state.rollouts.contains_key(&web));
     }
 
     #[test]

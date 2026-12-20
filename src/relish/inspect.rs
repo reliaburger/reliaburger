@@ -482,6 +482,7 @@ mod tests {
             unschedulable: None,
             volume_homes: Vec::new(),
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             cpu_autoscale: None,
         }
     }

@@ -617,6 +617,18 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "rollout-waiting",
+        severities: WARNING,
+        meaning: "a node out of the cluster holds a step of an app's rollout, and with it part of the rollout's budget, so the rest of the rollout waits",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "rollout-waiting-for-drain",
+        severities: WARNING,
+        meaning: "a drain is moving an app's replicas off a node, so the app's rollout gives the node no step and completes once they have moved",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "jobs-waiting-on-nodes",
         severities: WARNING,
         meaning: "a job run waits because every node that could run it is withheld from new work: not ready, egress enforcement degraded, retired, or cordoned (by an operator, a drain, a bun upgrade, an OS rollout or a node-drain fault). It names each node with its cause, and every reason a cordoned one is held for and who set it",
