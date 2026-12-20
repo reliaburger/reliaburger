@@ -381,7 +381,11 @@ pub const CHECKS: &[CheckKind] = &[
     },
     CheckKind {
         id: "rollouts",
-        findings: &["rollout-failed", "rollout-waiting"],
+        findings: &[
+            "rollout-failed",
+            "rollout-waiting",
+            "rollout-waiting-for-drain",
+        ],
         sources: &[],
         tests: "Reads whether an app's current spec failed to roll out on a node, which \
                 holds its other nodes on the previous spec, and whether a node out of the \

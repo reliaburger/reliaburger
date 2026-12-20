@@ -1027,7 +1027,7 @@ pub(crate) fn finding_step(id: &str, resource: &str) -> Option<NextStep> {
             format!("relish metrics {app} --by-load{namespace_flag}"),
             "p50 and p99 per request-rate band: the rate at which latency takes off",
         ),
-        "rollout-failed" | "rollout-waiting" | "deploy-stuck" => (
+        "rollout-failed" | "rollout-waiting" | "rollout-waiting-for-drain" | "deploy-stuck" => (
             format!("relish agent timeline --app {app}{namespace_flag}"),
             "the deploys and events that led here",
         ),

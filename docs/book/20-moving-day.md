@@ -465,16 +465,17 @@ dead-node path, which replaces them at once, because a dead node has already
 stopped them.
 
 The budget comes from the app's own `[deploy]` table, through
-`DeployConfig::from_spec`, not from `DeployConfig::for_app`, which the rest
-of the scheduler uses. `for_app` gives a host app with a port a
+`DeployConfig::from_spec` (`drain::drain_budget`), not from
+`DeployConfig::for_app`, which the rest of the scheduler uses. `for_app` gives a host app with a port a
 `max_unavailable` of at least 1: its new instance can't bind the port beside
 the old one on the same node, so its rollout must stop first. A drain's
 replacement starts on another node, where the port is free, so that reason
 doesn't apply, and borrowing the floor would let a one-replica host app go
 dark during a drain.
 
-The rule itself is a small pure function, `drain::releasable`, which the
-scheduling pass calls through `retained_leaving`:
+The rule itself is a small pure function, `drain::releasable`. The
+scheduling pass reaches it through `retained_leaving` and `drain::stoppable`,
+which the next section explains:
 
 ```rust
 pub fn releasable(
@@ -483,12 +484,24 @@ pub fn releasable(
     floor: usize,
     must_keep: usize,
 ) -> BTreeSet<u32> {
-    let mut order: Vec<Leaving> = leaving.to_vec();
+    let may_stop = leaving.len().saturating_sub(must_keep);
+    release_order(leaving, serving_staying, floor, may_stop)
+        .into_iter()
+        .map(|leaving| leaving.ordinal)
+        .collect()
+}
+
+fn release_order(
+    candidates: &[Leaving],
+    serving_other: usize,
+    floor: usize,
+    may_stop: usize,
+) -> Vec<Leaving> {
+    let mut order: Vec<Leaving> = candidates.to_vec();
     order.sort_by_key(|leaving| (leaving.serving, std::cmp::Reverse(leaving.ordinal)));
     let mut serving =
-        serving_staying + leaving.iter().filter(|leaving| leaving.serving).count();
-    let may_stop = leaving.len().saturating_sub(must_keep);
-    let mut released = BTreeSet::new();
+        serving_other + candidates.iter().filter(|leaving| leaving.serving).count();
+    let mut released = Vec::new();
     for candidate in order {
         if released.len() >= may_stop {
             break;
@@ -499,7 +512,7 @@ pub fn releasable(
             }
             serving -= 1;
         }
-        released.insert(candidate.ordinal);
+        released.push(candidate);
     }
     released
 }
@@ -522,16 +535,295 @@ no other node had room. Those stay whatever the budget says, the same way the
 scheduler already keeps a stranded replica: an app short of room is better
 off running where it is than not running.
 
-Here's how one replica moves, pass by pass, with `max_unavailable = 0`:
+Here's how one replica moves, tick by tick, with `max_unavailable = 0`:
 
 1. The drain starts. The pass keeps the replica on node-2, places its
    replacement on node-3, and commits both. The app has two placements for a
    moment, one more than it asked for.
 2. Node-3 starts the replacement. Until it reports `Healthy`, releasing the
-   old one would leave nothing serving, so the pass changes nothing and
-   commits nothing (it doesn't grow the Raft log with the same placements).
-3. The replacement serves. The next pass drops the old replica, and node-2's
+   old one would leave nothing serving, so the leader grants no step, and
+   the pass changes nothing and commits nothing (it doesn't grow the Raft
+   log with the same placements).
+3. The replacement serves. The leader's next tick commits a step for the old
+   replica, and the pass that follows in the same tick drops it. Node-2's
    agent stops it the usual way, with its stop hook.
+4. The tick after that sees the replica gone from the placements and
+   releases the step.
+
+What's a step? That's the next section.
+
+### One ledger, two spenders
+
+Our first drain kept its own books. It read `max_unavailable` from the app's
+`[deploy]` table and checked it against the serving replicas it could see. A
+rolling deploy does the same sum for the same app: Chapter 7's leader grants
+a node a step only while the replicas down stay within `max_unavailable`.
+Each was right alone. Can you see where two honest bookkeepers go wrong?
+
+Take a two-replica app with `max_unavailable = 1`, mid-drain, and apply a new
+version. In one tick the leader grants node-2 a rollout step that may take a
+replica down. Node-2 hasn't acted yet, so both replicas still serve. The pass
+in that same tick looks at the drain, counts two serving replicas against a
+floor of one, and stops the replica on the draining node. A second later
+node-2 stops its own. Nothing serves, and each side can show it stayed within
+budget. The reviews of the drain called this out, and it's #3098's first
+item.
+
+#1776 had already put the rollout's steps in the council (Chapter 7's "One
+budget for the whole cluster"), so the fix is to put the drain's there too.
+One ledger, read by both planners:
+
+```rust
+pub struct AppRollouts {
+    // ...the released specs, the rollout in flight, its history...
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relocating: Vec<ReplicaStep>,
+}
+
+pub struct ReplicaStep {
+    pub ordinal: u32,
+    pub from: String,
+    pub holder: StepHolder,
+    pub unavailable: u32,
+    pub surge: u32,
+    pub granted_at_unix_ms: u64,
+}
+
+#[serde(rename_all = "kebab-case")]
+pub enum StepHolder {
+    Drain,
+    Move { id: u64 },
+}
+```
+
+A rollout's `NodeStep` says "this node may roll its share to this version". A
+`ReplicaStep` says "this one replica may leave this node", which is what a
+drain needs: it moves replicas, not versions. `unavailable` is what the stop
+costs: 1 when the replica stops before its replacement serves, 0 when the
+replacement serves first. `surge` is recorded for whoever reads the record,
+and nothing counts it yet (more on that below).
+
+`StepHolder` is an enum whose variants carry different data, which Rust
+allows and C's enums don't: `Drain` carries nothing, and `Move` carries the
+id of the cold move that holds the step (#657, the next piece of this
+chapter's work, which will adopt the same ledger). In Go you'd reach for a
+struct with a `Kind` string and an `ID` that's only sometimes meaningful. Here
+a `Drain` step can't have a move id by mistake, and a `match` on the holder
+must handle both. serde writes it as `"drain"` or `{"move": {"id": 7}}`.
+
+The steps live beside the rollout, not inside it. A rollout exists only
+while a deploy is in flight, and most drains run with none, so
+`AppRollouts::advance` now applies a change to the replica steps with no
+rollout active, and a newer spec that supersedes the rollout leaves them
+where they are. A step isn't marked finished: it's removed. The drain's own
+record already says what the drain did.
+
+#### One sum, two ceilings
+
+Both planners read one number:
+
+```rust
+pub fn unavailable_in_flight(&self) -> u32 {
+    self.relocating
+        .iter()
+        .fold(self.roll_unavailable_in_flight(), |sum, step| {
+            sum.saturating_add(step.unavailable)
+        })
+}
+```
+
+`fold` is Rust's reduce: it starts from the first argument (what the
+rollout's steps spend) and runs the closure over every item with the running
+total. `plan_advance` in `src/cluster/rollout.rs` counts the replica steps as
+replicas down before it considers any node, so a drain that has spent the 1
+leaves the rollout waiting. The drain goes the other way: its floor is the
+app's count less what's *left* of `max_unavailable` once the rollout's steps
+and any move's steps have spent theirs.
+
+```rust
+fn floor(want: usize, max_unavailable: u32, spent: u32) -> usize {
+    let left = max_unavailable.saturating_sub(spent);
+    want.saturating_sub(usize::try_from(left).unwrap_or(usize::MAX))
+}
+```
+
+Notice what's shared and what isn't. The ledger is one: every step either
+planner grants is in it, and both read all of it. The ceiling each checks the
+sum against is its own. The rollout's is the table the node rolls with
+(`DeployConfig::for_app`), the drain's is the app's own
+(`DeployConfig::from_spec`, for the host-app reason earlier in this chapter).
+For most apps the two are the same number. For a host app with a port, the
+rollout may spend 1 where the drain may spend 0, and the rollout's step
+simply lifts the drain's floor back to the full count. So it's one ledger
+with two ceilings, not one definition of the budget.
+
+The drain's own steps aren't in `spent`. A replica that holds a drain's step
+counts as stopped from the moment the step commits, whether its node has
+stopped it or not, so the serving count the drain plans from already has it
+missing. Counting it twice would be safe, and would stall a drain of two
+replicas behind its own first step.
+
+#### Granting and releasing
+
+`drain::plan_app_steps` is the drain's planner, pure like the rollout's. For
+an app with replicas on a draining node it asks `release_order` (the rule
+above) which of them may stop now, and grants each a step. It prices the
+step as it goes: every serving replica it lets go lowers the serving count
+by one, and if that count is then below what the app wants, the step costs 1.
+
+Releasing is where we had to think. The plan said "release the step once
+enough replicas serve off the node", which works for one replica and
+overcharges for two. Take four replicas, two of them leaving, with
+`max_unavailable = 1`. The first stops early and its step costs 1. Its
+replacement serves, so the second may stop early too, for another 1. If the
+first step were still held because not all four serve off the node yet, the
+ledger would say 2 against a budget of 1, while only one replica was ever
+missing. So the rule became: the steps still spending never number more
+than the replicas the app is short of. A step that cost nothing goes as
+soon as the pass has dropped its replica. One that cost 1 is held while the
+app is still short by it, oldest released first, and the release and the
+next grant travel in one advance.
+
+The property test (it's in the Tests section) then found the mirror image,
+after sixteen thousand cases. A step keeps the price it was granted at. Say
+a replica's step costs 1, and before the pass gets to stop that replica,
+another replica that had failed comes back. By the serving count there's
+room again for a second early stop. Grant it, and the ledger holds two steps
+at 1 each against a budget of 1. So a grant has to pass two checks: the
+floor, and the ledger. A step that spends is granted only while every step
+in the ledger, with it, stays within `max_unavailable`. The second replica
+waits one tick for the pass to use the first step.
+
+One kind of step the budget can't bound at all: a replica its node reports
+not serving costs nothing to stop. That's right for one broken replica, and
+wrong for a health check that flaps on a whole node, where every replica
+would read "not serving" in the same report and get a step in the same tick.
+Chapter 7's rollout has the same hole and plugs it with "only alone", and the
+drain now does too. When the app is already down by its budget or more, a
+replica reported not serving gets its step only while no other drain step is
+held, so they go one at a time.
+
+A drain's steps also go when the drain ends, when the app is stopped or
+deleted, and when the app no longer moves (someone gave it a volume). No
+clock releases one. A drain past its timeout keeps its steps, for the same
+reason it keeps its replicas: nothing is torn down because a clock ran out.
+
+#### One write per app per tick
+
+The leader commits the drain's steps in the entry that already carries the
+rollout's, `RaftRequest::RolloutsAdvanced`. `RolloutAdvance` grew two fields:
+`relocate`, the steps to grant, and `relocated`, the ordinals to release
+(applied first, so one advance can release a replica's step and grant the
+next). Why not a request of its own? Every advance names the record
+`generation` it was planned from, and the council refuses one planned from an
+older record as stale. Two writes for one app in one tick would each be
+planned from the same generation, and the second would be refused every
+time.
+
+`rollout_advances` plans the rollout first and the drain second, and hands
+the drain what the rollout will spend *after* this tick's advance
+(`roll_unavailable_after`). That ordering is what closes the race we started
+with: the rollout's new step is counted before the drain decides anything.
+An app with a replica on a draining node is now planned even when no rollout
+gates it (`drain::apps_in_motion`); with no drain and no step held, the
+leader still reads no reports for it.
+
+Building the advance uses the struct update syntax from Chapter 1:
+
+```rust
+let mut advance = roll
+    .unwrap_or_else(|| RolloutAdvance::new(app_id.clone(), generation, now_unix_ms));
+advance.relocate = steps.relocate;
+advance.relocated = steps.relocated;
+```
+
+`unwrap_or_else` takes a closure and only runs it when the `Option` is
+`None`, so the empty advance is built only when the rollout had nothing to
+say.
+
+The state machine does little with a step, on purpose. It refuses a second
+step for an ordinal (so a move can't take a replica a drain is moving), holds
+at most 256 per app, and checks that a drain's step names a replica that is
+committed on a node that is being drained, since the leader planned from a
+state that may have moved on. When a drain ends, `sync_drain_cordons`, which
+already runs whenever the drain records change, drops that drain's steps in
+the same entry (decommissioning a draining node ends its drain too, and does
+the same):
+
+```rust
+pub fn drop_ended_drains(&mut self, still_draining: impl Fn(&str) -> bool) -> bool {
+    let before = self.relocating.len();
+    self.relocating
+        .retain(|step| step.holder != StepHolder::Drain || still_draining(&step.from));
+    let dropped = self.relocating.len() != before;
+    if dropped {
+        self.generation += 1;
+    }
+    dropped
+}
+```
+
+`impl Fn(&str) -> bool` in argument position means "any closure or function
+that takes a `&str` and returns a `bool`". The compiler generates a copy of
+`drop_ended_drains` for each closure type it's called with, so there's no
+function pointer and no allocation, where Go would take a `func(string) bool`
+value. The generation moves, so an advance the leader planned while the
+drain was still running is refused as stale.
+
+And the pass? `retained_leaving` now calls `drain::stoppable`, which stops
+only a replica that holds a committed drain step from its own node, and asks
+`release_order` again with the pass's fresher view. The step is the leader's
+leave; the rule is still checked at the moment of stopping. A stopped app
+(one that wants no replica at all) has nothing to keep serving, so its
+replicas leave a draining node with no step.
+
+A leader change needs no code. The steps are in the council, a new leader
+reads them like any other state, and the one-step-per-ordinal rule means it
+can't grant one twice.
+
+#### What the two do to each other
+
+A few behaviours fall out of sharing, and it's better you hear them from us.
+
+A node a drain is emptying gets no rollout step for an app that moves off
+it (`NodeProgress::leaving`). Rolling a replica in place on a node it's about
+to leave is wasted work. Its replacement starts the current version on its
+new node as a first placement, which has never been gated, because it costs
+no running capacity.
+
+Our first version said "draining" where it should have said "emptying", and
+a review caught the difference. A replica with nowhere to go (no other node
+has room) isn't moving, however long its node has been draining. Passing its
+node over left the rollout waiting on a move that wasn't happening: mixed
+versions until someone uncordoned the node, and nothing said why. So
+`drain::emptying` asks whether the move is under way: a replica holds a
+drain's step, or at least one replacement is placed off the draining nodes.
+And a drain past its deadline has stopped promising to finish, so nothing
+waits for it (`nodes_being_emptied`). A draining node that fails either test
+rolls its replica where it is, like any other node.
+
+While the rollout does wait, it says so. #3082 had already given an app's
+evidence a `rollout_waiting_on` list for steps held by nodes out of the
+cluster. A `RolloutWait` now carries a reason, and `rollout_waits` adds the
+nodes a drain is emptying. `relish history` prints "rollout 4 waits for the
+drain of node-3", and `relish wtf` raises it as a warning that points at
+`relish drain status`.
+
+That deadline is the one place the rollout's planner reads a wall clock. It
+compares the leader's clock with a drain's deadline, to the second. Two
+leaders whose clocks disagree differ only around that second, and the worst
+either does is grant a step a moment sooner or later.
+
+That replacement, starting the new version outside any step, counts as a
+replica down on its new node until it serves, so the rollout takes nothing
+else down past the budget while it starts. If the new version is broken, the
+replacement never serves, the drain never stops the old replica, and the
+app keeps its capacity. We left that as it is and pinned it with a test.
+
+The accounting errs on the careful side. A rollout step that has already
+taken its replica down is counted by the drain twice, once as a step and
+once as a missing replica, so a drain may wait a tick or two longer than a
+perfect ledger would make it. It never stops one early.
 
 ### What doesn't move
 
@@ -903,18 +1195,28 @@ more, and `Cordon` refuses a retired node. The upgrade and the OS rollout skip
 a retired node when they write their marks, so a run that still lists it
 doesn't put one back on its next step.
 
-**One budget for every rollout.** The plan has the drain spend the same
-cluster-wide surge and unavailable budget as deploys, so a drain and a deploy
-can't both take an app down at once (#1776). That budget isn't in yet, so the
-drain spends each app's own deploy budget. The cost is real: a rolling
-deploy of an app while one of its replicas moves off a drained node spends
-its `max_unavailable` too, so the app can have up to twice its budget down
-at once. With the default budget of 0 that's still nothing, and the manual
-says to avoid deploying an app while it moves. A `TODO(#1776)` at the drain's
-floor in `retained_leaving` marks where the shared budget goes. It also surges every leaving
-replica at once rather than `max_surge` at a time: a node rarely holds more
-than one or two of an app's replicas, and the spare room is checked by the
-scheduler like any placement.
+**A surge budget for drains.** The drain shares `max_unavailable` with
+deploys ("One ledger, two spenders" above), and not `max_surge`. It surges
+every leaving replica at once, not `max_surge` at a time, and a rollout's
+surge and a drain's can add up to more instances than `max_surge` allows.
+A node rarely holds more than one or two of an app's replicas, and the
+scheduler checks the spare room like any placement. Each step records its
+`surge`, so counting it later is a change to the planners, not to the
+format.
+
+**The drain's floor and the rollout's budget still read different tables.**
+The drain keeps `DeployConfig::from_spec`, for the host-app reason above; the
+rollout uses `for_app`. For a host app with a port the rollout may therefore
+spend 1 where the drain may spend 0. They still share the ledger: the
+rollout's step lifts the drain's floor back to the full count.
+
+**A budget for an app with nothing serving.** An app whose first version
+never ran healthy everywhere has no released spec to hold nodes on. Since
+#2951, `rollout_gate` gates its next spec anyway while some node serves
+another version, so the drain and that rollout share the budget like any
+other. When nothing serves (a first deploy, or a fix over replicas that
+never became healthy), the spec still reaches every node at once: there's
+nothing serving to protect, drain or none.
 
 **Ending a drain but keeping the cordon.** `relish uncordon` does both or
 neither, in one entry. See "Ending a drain in one entry" above.
@@ -979,6 +1281,39 @@ replica whose node hasn't reported to this leader is kept until its
 replacement serves; a drained node that dies loses its work like any dead
 node; a one-replica host app with a port keeps its replica until the
 replacement serves; and uncordoning mid-surge keeps the serving replicas.
+The shared budget has its own. `deploy_types.rs` tests the ledger: a
+replica step applies with no rollout in flight, a stale generation or a
+second step for the same ordinal is refused, a superseding rollout keeps the
+steps, a move's steps count in the sum, and an ended drain takes its steps
+and leaves a move's. `drain.rs` tests the planner (a step once the
+replacement serves, what an early stop costs, the release rule, the drain
+ending) and adds a proptest beside the first: with a rollout's steps and a
+move's in flight and any subset of replicas holding a step, the pass never
+goes below the floor and never stops a replica with no step. The state
+machine's tests check that a drain's step must name a committed replica on a
+draining node, and that uncordoning the node, decommissioning it and
+`AppDelete` clean up. In
+`orchestrate.rs`, a pass with the replacement serving but no step committed
+stops nothing; a rollout step that spends the budget holds the drain back;
+a draining node's replica rolls in place unless it's really moving, and a
+rollout that waits for a drain says so;
+and `the_leaders_tick_commits_a_drains_step_and_releases_it_after_the_pass`
+runs the leader's real planner over node reports.
+
+The proptest that earns its keep is
+`a_drain_and_a_rollout_spend_one_budget` in `rollout.rs`. It runs a model
+cluster of up to six nodes through forty rounds of rollouts (superseded now
+and then), drains and uncordons, replicas starting, rolling, failing and
+healing, and scheduling passes that are sometimes skipped. Every round the
+council must apply the leader's one advance, and the steps in flight stay
+within `max_unavailable` (save one rollout step alone on a node already
+down, Chapter 7's exception). When nothing fails, the app never has fewer
+serving replicas than its count less `max_unavailable`. Then things calm
+down: every draining node with somewhere to send its replica must end up
+empty, the rollout must close on the newest version with the drains still
+on (a replica stuck on a draining node rolls where it is), and once the
+drains end no step may be left.
+
 `a_scale_down_keeps_serving_replicas_before_lower_ordinals` pins the general
 rule with no drain in sight: three replicas, the lowest unhealthy, scaled to
 two, and the two that serve survive; scaled back up, the new replica takes
@@ -1024,3 +1359,18 @@ the new leader. The bug it guards against was a race (the new leader had to
 plan before the drained node's first report reached it), so it can pass
 against the old code; the scheduling-pass test is the one that fails every
 time.
+
+`a_drain_and_a_rolling_deploy_spend_one_availability_budget` runs the shared
+budget on four real nodes. The leader is cordoned, so it holds no replica. A
+two-replica app with `max_surge = 0` and `max_unavailable = 1` runs on two
+followers, and the test closes its health-check port so that whatever stops
+stays down. It drains one follower, waits for the surge, and applies a new
+version, so the rollout and the drain reach for the one replica in the same
+ticks. Every 100 ms it asks each node's own agent what runs, and asks the
+council what the steps spend: at least one instance always runs, and the
+steps never spend more than 1. Then the port opens, and the drain must
+finish, the rollout must complete on the new version, and no step may be
+left. `a_leader_killed_mid_drain_and_rollout_does_not_spend_the_budget_twice`
+is the same run with the leader killed once a step is in flight. Like the
+test above, it's a race on the old code, so it can pass there; the proptest
+and the scheduling-pass tests are the ones that fail every time.

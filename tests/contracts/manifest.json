@@ -9813,8 +9813,55 @@
         "A workload whose data is on the node (a managed volume or a host path) blocks the drain by name and is never stopped unless the drain is forced; the unit tests in src/cluster/orchestrate.rs and src/cluster/drain.rs pin it, since process apps can't have volumes."
       ],
       "boundaries": [
-        "The availability budget is each app's replica count less its deploy's max_unavailable; the cluster-wide rollout budget (#1776) isn't spent yet.",
+        "The availability budget is each app's replica count less its deploy's max_unavailable, shared with the app's rolling deploys (issue-3098-drain-and-rollout-share-one-budget).",
         "The API routes and the relish commands are covered by the API and CLI unit tests, not by this case."
+      ]
+    },
+    {
+      "id": "issue-3098-drain-and-rollout-share-one-budget",
+      "issue": 3098,
+      "promise": "A drain and a rolling deploy of the same app spend one max_unavailable: the leader commits a step in the council for every replica either may stop, so with a budget of one, at least all but one of the app's replicas keep running while a node is drained mid-rollout, also when the leader is killed with a step in flight; once new instances can serve, the drain finishes, the rollout completes on the new version and no step is left.",
+      "supported_paths": [
+        "In-process four-node clusters on the real cluster runtime, with process apps, a tcp check against a listener the test opens and closes, and the drain and the new spec written straight to the council"
+      ],
+      "cases": [
+        {
+          "id": "issue-3098-a_drain_and_a_rolling_deploy_spend_one_availability_budget",
+          "binary": "reliaburger::cluster_failover",
+          "test": "a_drain_and_a_rolling_deploy_spend_one_availability_budget",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/cluster/drain.rs",
+            "src/cluster/rollout.rs",
+            "src/cluster/orchestrate.rs",
+            "src/meat/deploy_types.rs"
+          ]
+        },
+        {
+          "id": "issue-3098-a_leader_killed_mid_drain_and_rollout_does_not_spend_the_budget_twice",
+          "binary": "reliaburger::cluster_failover",
+          "test": "a_leader_killed_mid_drain_and_rollout_does_not_spend_the_budget_twice",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/cluster/drain.rs",
+            "src/cluster/rollout.rs",
+            "src/cluster/orchestrate.rs",
+            "src/meat/deploy_types.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "An app that never released a version is gated by a rollout budget only while some node serves another version (#2951); with nothing serving, its next spec reaches every node at once, drain or none."
+      ],
+      "boundaries": [
+        "Which of the two takes the one replica first depends on timing; both cases accept either and check the floor and the council's steps at every sample. The planners' unit and property tests in src/cluster/rollout.rs and src/cluster/drain.rs pin each order.",
+        "A drain's steps spend max_unavailable only; its surge isn't counted against max_surge."
       ]
     },
     {
