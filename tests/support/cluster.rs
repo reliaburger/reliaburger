@@ -399,50 +399,97 @@ pub async fn start_wired_node(options: WiredNodeOptions) -> WiredNode {
         .unwrap_or_else(|error| panic!("cannot start wired node {name}: {error}"))
 }
 
-/// Stand in for an app listening on `port` on this host: accept every
-/// connection to `127.0.0.1:port`, and close it at once, for the rest of
-/// the test process.
+/// The ports this test process stands in for apps on, each with its lease,
+/// from [`listening_port`]. A `std` mutex: nothing holds it across an
+/// `.await`, and the callers are synchronous.
+static LISTENING: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+
+/// How many leased ports [`listening_port`] tries before it gives up.
+const LISTENING_ATTEMPTS: usize = 20;
+
+/// Stand in for an app listening on a port of this test's own, and return
+/// the port: lease one from the test range, bind `127.0.0.1` on it, and
+/// accept every connection and close it at once, for the rest of the test
+/// process. Put the port in the app's config.
 ///
 /// An app with a `port` and no `[health]` is routed only once that port
 /// accepts a connection (#634). The in-process cluster's nodes share one
 /// host, so every replica's check probes the same `127.0.0.1:port`, and one
-/// listener answers for all of them. Calling it again for the same port in
-/// this process changes nothing.
+/// listener answers for all of them.
 ///
-/// Every test runs in its own process, so two tests can ask for the same
-/// port at once, and only one binds it. The other keeps trying, every
-/// 100 ms, and takes the port over when the first process exits. Before, it
-/// gave up at once, and when the process holding the port ended, every
-/// check of the test still running failed for good (#1776's cluster tests
-/// rolled every node of an app together that way).
-pub fn listen_on(port: u16) {
-    static ASKED: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
-    {
-        let mut asked = ASKED
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if asked.contains(&port) {
-            return;
-        }
-        asked.push(port);
-    }
-    // The first try is on the caller's thread, so a free port answers
-    // before this returns, as it always did.
-    let first = std::net::TcpListener::bind(("127.0.0.1", port)).ok();
-    std::thread::spawn(move || {
-        let listener = match first {
-            Some(listener) => listener,
-            None => loop {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
-                    break listener;
-                }
-            },
+/// The port is leased, so no other test, in this run or in another one on
+/// the host, binds it. Tests used to share fixed ports such as 8080, and the
+/// test that bound one first took its stand-in with it when it ended (#3078).
+/// A lease's free-port check can leave its port held by a child process on
+/// macOS (#2597), so a port that won't bind is skipped for a fresh lease.
+pub fn listening_port() -> u16 {
+    for _ in 0..LISTENING_ATTEMPTS {
+        let lease = reliaburger::testkit::ports::reserve_port_block_lease(1)
+            .unwrap_or_else(|error| panic!("cannot lease a port to listen on: {error}"));
+        let port = lease.base;
+        let listener = match std::net::TcpListener::bind(("127.0.0.1", port)) {
+            Ok(listener) => listener,
+            Err(error) if is_port_taken(&error) => continue,
+            Err(error) => panic!("cannot listen on leased port {port}: {error}"),
         };
-        for stream in listener.incoming() {
-            drop(stream);
-        }
-    });
+        LISTENING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(port);
+        std::thread::spawn(move || {
+            // The lease lives as long as the listener: the process's life.
+            let _lease = lease;
+            for stream in listener.incoming() {
+                drop(stream);
+            }
+        });
+        return port;
+    }
+    panic!("no leased port would bind after {LISTENING_ATTEMPTS} tries")
+}
+
+/// Check that this test stands in for an app on `port`, which
+/// [`listening_port`] gave it. Panics otherwise: a fixed port in a test's
+/// app config is one another test may hold (#3078).
+pub fn assert_listening(port: u16) {
+    let listening = LISTENING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&port);
+    assert!(
+        listening,
+        "app port {port} isn't one this test got from listening_port(): \
+         a fixed port may be another test's (#3078)"
+    );
+}
+
+/// Ports a wired node binds from its gossip port up: gossip, Raft,
+/// reporting and the API.
+pub const PORTS_PER_WIRED_NODE: u16 = 4;
+
+/// Ports in each wired node's share of [`TEST_WORKLOAD_PORTS`].
+///
+/// [`TEST_WORKLOAD_PORTS`]: reliaburger::testkit::ports::TEST_WORKLOAD_PORTS
+const WIRED_NODE_WORKLOAD_PORTS: u16 = 300;
+
+/// The workload port allocator for the wired node whose gossip port is
+/// `gossip_port`: a 300-port share of the host ports a test Bun hands
+/// workloads, [`TEST_WORKLOAD_PORTS`], outside the lease range. Nodes on
+/// consecutive port blocks, as a test's nodes are, get shares of their own,
+/// so two of a test's nodes never hand out the same port, as they never did
+/// when each took its gossip port + 100 to + 400.
+///
+/// That old range lay inside the lease range, and the allocator probes each
+/// candidate with a bind, so it could hold another test's leased port just
+/// as that test's node bound it (#3079).
+///
+/// [`TEST_WORKLOAD_PORTS`]: reliaburger::testkit::ports::TEST_WORKLOAD_PORTS
+pub fn wired_node_port_allocator(gossip_port: u16) -> PortAllocator {
+    let range = reliaburger::testkit::ports::TEST_WORKLOAD_PORTS;
+    let shares = (range.end - range.start) / WIRED_NODE_WORKLOAD_PORTS;
+    let share = (gossip_port / PORTS_PER_WIRED_NODE) % shares;
+    let start = range.start + share * WIRED_NODE_WORKLOAD_PORTS;
+    PortAllocator::new(start, start + WIRED_NODE_WORKLOAD_PORTS)
 }
 
 /// Whether a node failed to start only because a port in its block was
@@ -570,7 +617,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
     let process_runtime = containers.process_runtime();
     let mut agent = BunAgent::with_cluster(
         containers,
-        PortAllocator::new(gossip_port + 100, gossip_port + 400),
+        wired_node_port_allocator(gossip_port),
         cmd_rx,
         agent_shutdown.clone(),
         handle,

@@ -480,8 +480,9 @@ fn daemonset_spec(command_seconds: u32) -> reliaburger::config::app::AppSpec {
 /// A single-replica app with a port, so it lands on exactly one node and
 /// becomes a resolvable service with a backend.
 fn ported_service_spec(name_port: u16) -> reliaburger::config::app::AppSpec {
-    // The app listens on its port, so its implicit TCP check passes (#634).
-    cluster_support::listen_on(name_port);
+    // The test listens on the app's port, so its implicit TCP check passes
+    // (#634).
+    cluster_support::assert_listening(name_port);
     toml::from_str(&format!(
         r#"
         script = "exec sleep 600"
@@ -535,6 +536,7 @@ async fn settled_roles(nodes: &[WiredNode]) -> (usize, [usize; 2]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn service_on_one_node_resolves_and_survives_leader_change_from_another() {
+    let port = cluster_support::listening_port();
     assert!(
         cluster_tests_enabled(),
         "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
@@ -579,7 +581,7 @@ async fn service_on_one_node_resolves_and_survives_leader_change_from_another() 
         &all,
         RaftRequest::AppSpec {
             app_id: AppId::new("redis", "default"),
-            spec: Box::new(ported_service_spec(6379)),
+            spec: Box::new(ported_service_spec(port)),
         },
     )
     .await;
@@ -617,7 +619,7 @@ async fn service_on_one_node_resolves_and_survives_leader_change_from_another() 
     .await;
     let info = other.resolve("redis").await.expect("resolves");
     assert_eq!(info.app_name, "redis");
-    assert_eq!(info.port, 6379);
+    assert_eq!(info.port, port);
     assert!(info.total_backends >= 1, "cross-node backend missing");
 
     // Kill the leader; a survivor takes over. The replicated catalogue must
@@ -651,8 +653,9 @@ async fn service_on_one_node_resolves_and_survives_leader_change_from_another() 
 /// A ported service with an ingress route on `host`, plus `extra` ingress
 /// settings.
 fn ingress_service_spec(port: u16, host: &str, extra: &str) -> reliaburger::config::app::AppSpec {
-    // The app listens on its port, so its implicit TCP check passes (#634).
-    cluster_support::listen_on(port);
+    // The test listens on the app's port, so its implicit TCP check passes
+    // (#634).
+    cluster_support::assert_listening(port);
     toml::from_str(&format!(
         r#"
         script = "exec sleep 600"
@@ -711,7 +714,7 @@ async fn invalid_ingress_on_one_app_leaves_discovery_working_cluster_wide() {
         RaftRequest::AppSpec {
             app_id: AppId::new("broken", "default"),
             spec: Box::new(ingress_service_spec(
-                6380,
+                cluster_support::listening_port(),
                 "broken.local",
                 "tls = \"letsencrypt\"",
             )),
@@ -737,7 +740,11 @@ async fn invalid_ingress_on_one_app_leaves_discovery_working_cluster_wide() {
         &all,
         RaftRequest::AppSpec {
             app_id: AppId::new("redis", "default"),
-            spec: Box::new(ingress_service_spec(6379, "redis.local", "")),
+            spec: Box::new(ingress_service_spec(
+                cluster_support::listening_port(),
+                "redis.local",
+                "",
+            )),
         },
     )
     .await;
@@ -795,8 +802,9 @@ async fn invalid_ingress_on_one_app_leaves_discovery_working_cluster_wide() {
 /// its own address, so it rolls surge-first. A host app with a port shares
 /// the node's port and rolls stop-first (#2599).
 fn versioned_service_spec(port: u16, version: &str) -> reliaburger::config::app::AppSpec {
-    // The app listens on its port, so its implicit TCP check passes (#634).
-    cluster_support::listen_on(port);
+    // The test listens on the app's port, so its implicit TCP check passes
+    // (#634).
+    cluster_support::assert_listening(port);
     toml::from_str(&format!(
         r#"
         image = "cheese:{version}"
@@ -819,6 +827,7 @@ fn versioned_service_spec(port: u16, version: &str) -> reliaburger::config::app:
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn one_replica_rollout_keeps_a_healthy_backend_on_every_node() {
+    let port = cluster_support::listening_port();
     assert!(
         cluster_tests_enabled(),
         "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
@@ -856,7 +865,7 @@ async fn one_replica_rollout_keeps_a_healthy_backend_on_every_node() {
         &all,
         RaftRequest::AppSpec {
             app_id: app_id.clone(),
-            spec: Box::new(versioned_service_spec(6391, "v1")),
+            spec: Box::new(versioned_service_spec(port, "v1")),
         },
     )
     .await;
@@ -893,7 +902,7 @@ async fn one_replica_rollout_keeps_a_healthy_backend_on_every_node() {
         &all,
         RaftRequest::AppSpec {
             app_id,
-            spec: Box::new(versioned_service_spec(6391, "v2")),
+            spec: Box::new(versioned_service_spec(port, "v2")),
         },
     )
     .await;
@@ -948,8 +957,9 @@ async fn one_replica_rollout_keeps_a_healthy_backend_on_every_node() {
 /// [`versioned_service_spec`] it ignores SIGTERM, so blue keeps serving
 /// through its whole `drain_timeout` while it retires.
 fn blue_green_service_spec(port: u16, version: &str) -> reliaburger::config::app::AppSpec {
-    // The app listens on its port, so its implicit TCP check passes (#634).
-    cluster_support::listen_on(port);
+    // The test listens on the app's port, so its implicit TCP check passes
+    // (#634).
+    cluster_support::assert_listening(port);
     toml::from_str(&format!(
         r#"
         image = "bg:{version}"
@@ -1050,7 +1060,7 @@ async fn blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node() {
 
     let mut fixture = Fixture::new();
     const N: usize = 3;
-    const PORT: u16 = 6392;
+    let port = cluster_support::listening_port();
     let all: Vec<usize> = (0..N).collect();
     let mut nodes = Vec::with_capacity(N);
     nodes.push(fixture.start_node(310, vec![], true, None).await);
@@ -1092,7 +1102,7 @@ async fn blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node() {
             &all,
             RaftRequest::AppSpec {
                 app_id: app_id.clone(),
-                spec: Box::new(blue_green_service_spec(PORT, version)),
+                spec: Box::new(blue_green_service_spec(port, version)),
             },
         )
         .await;
@@ -1251,6 +1261,7 @@ async fn restarts_of(node: &WiredNode, app: &str) -> Vec<u32> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_restart() {
+    let port = bun_process::reserve_port_block(1);
     assert!(
         cluster_tests_enabled(),
         "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
@@ -1268,7 +1279,7 @@ async fn a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_rest
         &all,
         RaftRequest::AppSpec {
             app_id: AppId::new("ready", "default"),
-            spec: Box::new(health_checked_spec(6393, check_port, "v1", "rolling")),
+            spec: Box::new(health_checked_spec(port, check_port, "v1", "rolling")),
         },
     )
     .await;
@@ -1315,6 +1326,7 @@ async fn a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_rest
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn a_blue_green_whose_green_is_never_ready_never_takes_traffic() {
+    let port = bun_process::reserve_port_block(1);
     assert!(
         cluster_tests_enabled(),
         "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
@@ -1336,7 +1348,7 @@ async fn a_blue_green_whose_green_is_never_ready_never_takes_traffic() {
         &all,
         RaftRequest::AppSpec {
             app_id: app_id.clone(),
-            spec: Box::new(health_checked_spec(6394, check_port, "v1", "blue-green")),
+            spec: Box::new(health_checked_spec(port, check_port, "v1", "blue-green")),
         },
     )
     .await;
@@ -1360,7 +1372,7 @@ async fn a_blue_green_whose_green_is_never_ready_never_takes_traffic() {
         &all,
         RaftRequest::AppSpec {
             app_id,
-            spec: Box::new(health_checked_spec(6394, closed_port, "v2", "blue-green")),
+            spec: Box::new(health_checked_spec(port, closed_port, "v2", "blue-green")),
         },
     )
     .await;
@@ -1488,6 +1500,7 @@ async fn healthy_ports(nodes: &[WiredNode], app: &str) -> Vec<BTreeSet<u16>> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_stays() {
+    let port = bun_process::reserve_port_block(1);
     assert!(
         cluster_tests_enabled(),
         "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
@@ -1508,7 +1521,7 @@ async fn a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_s
         &all,
         RaftRequest::AppSpec {
             app_id: app_id.clone(),
-            spec: Box::new(slow_start_spec(6395, old_check, "v1")),
+            spec: Box::new(slow_start_spec(port, old_check, "v1")),
         },
     )
     .await;
@@ -1526,7 +1539,7 @@ async fn a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_s
         &all,
         RaftRequest::AppSpec {
             app_id,
-            spec: Box::new(slow_start_spec(6395, late_check, "v2")),
+            spec: Box::new(slow_start_spec(port, late_check, "v2")),
         },
     )
     .await;
@@ -1913,7 +1926,7 @@ async fn lease_retirement_waits_for_paused_worker_across_leader_change() {
     )
     .unwrap();
     let app_id = AppId::new("cleanup", &lease.namespace);
-    let mut spec = ported_service_spec(8181);
+    let mut spec = ported_service_spec(cluster_support::listening_port());
     spec.namespace = Some(lease.namespace.clone());
     for request in [
         RaftRequest::TestLeaseCreate(lease.clone()),
@@ -2092,7 +2105,7 @@ async fn decommissioned_worker_releases_cleanup_and_stays_retired_after_leader_c
     )
     .unwrap();
     let app_id = AppId::new("cleanup", &lease.namespace);
-    let mut spec = ported_service_spec(8182);
+    let mut spec = ported_service_spec(cluster_support::listening_port());
     spec.namespace = Some(lease.namespace.clone());
     for request in [
         RaftRequest::TestLeaseCreate(lease.clone()),
@@ -3672,10 +3685,6 @@ mod controller;
 
 const POSTGRES_PAIR: &str = include_str!("../examples/controller/postgres-pair.toml");
 
-/// The port the stand-in for Postgres listens on, in place of the
-/// template's 5432, which a developer's own Postgres may hold.
-const STAND_IN_PORT: u16 = 6397;
-
 /// The published Postgres pair template with a stand-in for Postgres. The
 /// fixture's nodes run each container's command as a host process and pull
 /// nothing, so the image can't run, and a host process can't enforce a
@@ -3686,11 +3695,15 @@ const STAND_IN_PORT: u16 = 6397;
 /// ready only once that port accepts a connection (#634). Its image comes
 /// from a registry the platform policies trust, so the controller's writes
 /// pass them.
-fn stand_in_pair() -> String {
+///
+/// The stand-in listens on `port`, in place of the template's 5432, which a
+/// developer's own Postgres may hold: a leased port, which no other test, in
+/// this run or another on the host, binds (#3078).
+fn stand_in_pair(port: u16) -> String {
     let image = "image = \"postgres:${version}\"\n";
     let memory = "memory = \"256Mi-1Gi\"\n";
-    let port = "port = 5432\n";
-    for (line, what) in [(image, "image"), (memory, "memory"), (port, "port")] {
+    let port_line = "port = 5432\n";
+    for (line, what) in [(image, "image"), (memory, "memory"), (port_line, "port")] {
         assert!(
             POSTGRES_PAIR.contains(line),
             "the template's {what} line moved"
@@ -3698,13 +3711,13 @@ fn stand_in_pair() -> String {
     }
     POSTGRES_PAIR
         .replace(memory, "")
-        .replace(port, &format!("port = {STAND_IN_PORT}\n"))
+        .replace(port_line, &format!("port = {port}\n"))
         .replace(
             image,
             &format!(
                 "image = \"registry.example.com/postgres:${{version}}\"\n\
                  command = {}\n",
-                toml::Value::from(stand_in_command(STAND_IN_PORT))
+                toml::Value::from(stand_in_command(port))
             ),
         )
 }
@@ -3734,11 +3747,9 @@ fn stand_in_command(port: u16) -> Vec<String> {
 /// and the failover test then failed at its steady checks, far from the
 /// cause. It runs on a port of its own, before the cluster starts.
 async fn assert_stand_in_listens_promptly() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Leased: a port from a dropped `bind(0)` can be another process's by
+    // the time the stand-in binds it (#3030).
+    let port = bun_process::reserve_port_block(1);
     let command = stand_in_command(port);
     let mut child = tokio::process::Command::new(&command[0])
         .args(&command[1..])
@@ -3871,7 +3882,7 @@ async fn a_controller_fails_a_templated_database_pair_over_when_its_node_dies() 
         ca_cert: None,
         name: "db-failover".to_string(),
         namespace: "pg".to_string(),
-        manifest: stand_in_pair(),
+        manifest: stand_in_pair(bun_process::reserve_port_block(1)),
         threshold: CHECK_THRESHOLD,
     };
     let api = controller::Api::new(settings.clone()).unwrap();
