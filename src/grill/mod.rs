@@ -648,6 +648,18 @@ pub trait Grill: Send + Sync {
         }))
     }
 
+    /// Whether the runtime still holds `instance`'s network for a sidecar
+    /// running in it (#1315): the instance's own exit is confirmed, but on
+    /// rootful runc its namespace, interface and address stay until its
+    /// sidecars have exited, and asking for it again afterwards releases
+    /// them. Retirement doesn't forget an instance while this holds.
+    fn holds_network_for_sidecars(
+        &self,
+        _instance: &InstanceId,
+    ) -> impl std::future::Future<Output = bool> + Send {
+        std::future::ready(false)
+    }
+
     /// Which runtime kind this grill starts instances with. Recorded in
     /// instance records so adoption is routed to the right runtime.
     fn runtime_kind(&self) -> records::RuntimeKind {
@@ -1291,6 +1303,18 @@ impl Grill for AnyGrill {
             AnyGrill::Mixed(g) => g.pid(instance).await,
             #[cfg(target_os = "macos")]
             AnyGrill::Apple(g) => g.pid(instance).await,
+        }
+    }
+
+    async fn holds_network_for_sidecars(&self, instance: &InstanceId) -> bool {
+        match self {
+            AnyGrill::Process(g) => g.holds_network_for_sidecars(instance).await,
+            #[cfg(target_os = "linux")]
+            AnyGrill::Runc(g) => g.holds_network_for_sidecars(instance).await,
+            #[cfg(target_os = "linux")]
+            AnyGrill::Mixed(g) => g.holds_network_for_sidecars(instance).await,
+            #[cfg(target_os = "macos")]
+            AnyGrill::Apple(g) => g.holds_network_for_sidecars(instance).await,
         }
     }
 
