@@ -330,6 +330,12 @@
     "test": "runc_autoscaler_scales_up_on_real_memory_growth"
   },
   {
+    "source": "tests/runc_cron.rs",
+    "function": "runc_a_one_node_clusters_minute_cron_job_succeeds",
+    "binary": "reliaburger::runc_cron",
+    "test": "runc_a_one_node_clusters_minute_cron_job_succeeds"
+  },
+  {
     "source": "tests/build.rs",
     "function": "buildah_build_lands_in_the_catalog",
     "binary": "reliaburger::build",
@@ -1930,6 +1936,18 @@
     "function": "three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy",
     "binary": "reliaburger::placement",
     "test": "three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_rollout_finishes_once_through_a_leader_kill",
+    "binary": "reliaburger::placement",
+    "test": "a_rollout_finishes_once_through_a_leader_kill"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_superseding_deploy_mid_rollout_ends_at_the_newer_version",
+    "binary": "reliaburger::placement",
+    "test": "a_superseding_deploy_mid_rollout_ends_at_the_newer_version"
   },
   {
     "source": "tests/placement.rs",

@@ -1342,7 +1342,7 @@ impl TaskArrayNode {
             // not every chunk ever granted, and a write costs what's held
             // (#2429). Retired chunks leave with the next new grant.
             run.highest.retain(|chunk, _| held.contains_key(chunk));
-            run.pool.counters().unknown.store(false, Ordering::Relaxed);
+            run.pool.counters().clear_unknown().await;
             let path = self
                 .array_dir(assignment.batch_id)
                 .join(super::grant_fence::FILE_NAME);
@@ -1480,9 +1480,15 @@ impl TaskArrayNode {
         }
 
         if !assignment.stopping && run.pool.counters().unknown.load(Ordering::Relaxed) {
+            // The attempt's reason goes with the refusal, so the leader's log
+            // and `relish batch status` say why, not only that (#3025).
+            let reason = match run.pool.counters().unknown_reason().await {
+                Some(reason) => format!("unknown execution outcome ({reason})"),
+                None => "unknown execution outcome".to_string(),
+            };
             return refused(
                 assignment.batch_id,
-                "unknown execution outcome; acknowledged replay required".into(),
+                format!("{reason}; acknowledged replay required"),
             );
         }
         let counters = run.pool.counters();
@@ -2453,6 +2459,36 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_outcome_is_refused_with_the_attempts_reason() {
+        // #3025: a one-node cron job ended every run "unknown", and the
+        // refusal the leader logs and `relish batch status` shows said only
+        // "unknown execution outcome", never why.
+        let root = tempfile::tempdir().unwrap();
+        let node = fake_node(
+            root.path(),
+            FakeRunner::new(Duration::ZERO, |_| AttemptOutcome::Unknown {
+                reason: "runc state unavailable: permission denied".into(),
+            }),
+        );
+        let mut a = assignment(1, 1, &[(0, 1)]);
+        a.replay_unknown = false;
+        let req = request(vec![a]);
+        let start = Instant::now();
+        let reason = loop {
+            if let Some(reason) = node.sync(&req).await.unwrap().arrays.remove(0).refused {
+                break reason;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "never refused");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert_eq!(
+            reason,
+            "unknown execution outcome (runc state unavailable: permission denied); \
+             acknowledged replay required"
+        );
     }
 
     #[tokio::test]
