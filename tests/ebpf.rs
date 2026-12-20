@@ -3164,34 +3164,39 @@ async fn a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup() 
     // It crashes: runc deletes its cgroup with it.
     std::fs::remove_dir(&path).unwrap();
     grill.set_state(&sidecar, ContainerState::Stopped);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    let second = loop {
-        let now = egress::cgroup_id_of_path(&path).filter(|id| *id != first);
-        if now.is_some() || tokio::time::Instant::now() > deadline {
-            break now;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    // The restart makes the new cgroup, checkpoints it as the app's and
+    // binds the allowlist to it, and only then creates the sidecar. The new
+    // cgroup alone is no sign the restart got that far: on a loaded host
+    // the checkpoint and the bind can outlast many polls (#3135). So wait
+    // for the restart's create, which comes last.
+    let creates = || {
+        grill
+            .calls()
+            .iter()
+            .filter(|(op, id)| op == "create" && *id == sidecar)
+            .count()
     };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while creates() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     grill.set_state(&sidecar, ContainerState::Running);
-    let second = second.expect("the restart never made the sidecar a new cgroup");
+    let created_after = creates();
+    let second = egress::cgroup_id_of_path(&path).filter(|id| *id != first);
     let enforced = {
         let mut e = ebpf.lock().await;
         egress::list_enforced_cgroups(&mut e.bpf).unwrap()
     };
-    let created_after = grill
-        .calls()
-        .iter()
-        .filter(|(op, id)| op == "create" && *id == sidecar)
-        .count();
     shutdown.cancel();
     {
         let mut e = ebpf.lock().await;
-        for cgroup in [first, second] {
+        for cgroup in std::iter::once(first).chain(second) {
             egress::delete_cgroup_egress_state(&mut e.bpf, cgroup).ok();
             reliaburger::sesame::firewall::delete_cgroup_firewall_state(&mut e.bpf, cgroup).ok();
         }
     }
     assert!(created_after >= 2, "the sidecar was never restarted");
+    let second = second.expect("the restart never made the sidecar a new cgroup");
     assert!(
         enforced.contains(&second),
         "the restarted sidecar's new cgroup isn't held to the allowlist"
