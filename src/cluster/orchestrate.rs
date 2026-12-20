@@ -1277,7 +1277,7 @@ async fn record_placement_events(
 /// leadership only seeds `seen`: the previous leader already recorded how
 /// the record got there. A mark set and cleared between two ticks leaves
 /// no change behind.
-fn cordon_changes_since(
+pub(crate) fn cordon_changes_since(
     seen: &mut Option<crate::cluster::cordon::Cordons>,
     now: &crate::cluster::cordon::Cordons,
 ) -> Vec<crate::cluster::cordon::CordonChange> {
@@ -1329,7 +1329,7 @@ fn cordon_event(
 }
 
 /// Record one `cordon` event per change on this node, for `relish timeline`.
-async fn record_cordon_events(
+pub(crate) async fn record_cordon_events(
     changes: &[crate::cluster::cordon::CordonChange],
     events: Option<&Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
 ) {

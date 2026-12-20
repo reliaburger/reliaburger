@@ -59,7 +59,8 @@ pub const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 /// may take, and whether it may stop what can't move.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DrainRecord {
-    /// Who started it: the operator's principal.
+    /// Who started it: the name of the operator's token
+    /// ([`crate::cluster::cordon::operator_setter`]).
     pub set_by: String,
     /// When it started, on the clock of the node that took the request.
     pub started_at_unix_secs: u64,
