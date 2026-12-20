@@ -28,6 +28,45 @@ const MAX_FENCE_BYTES: u64 = 16 * 1024 * 1024;
 /// restore is rare, so a handful covers any real history.
 pub const LEFT_KEPT: usize = 16;
 
+/// Whether council generation `candidate` is provably older than `bound`
+/// in the same council's history (#3099 review, round 2): the same root
+/// CA and a lower recovery epoch, or the same root, epoch and recovery id
+/// but no council id where `bound` has one (the council before its first
+/// move). Only a leader whose state lags serves such an answer, and
+/// following it would undo the fence: it may place a replica back on a
+/// source at an epoch the fence gave up, while the target runs it. A
+/// generation that doesn't parse, or differs in root, or has an equal
+/// epoch with another recovery id, isn't provably older: that is #694's
+/// two recoveries, which no order settles.
+///
+/// Generations are [`crate::moves::council_generation`]'s
+/// `root:recovery_epoch:recovery_id:council_id`, with `-` for an id that
+/// isn't set.
+pub fn provably_older(candidate: &str, bound: &str) -> bool {
+    fn parts(generation: &str) -> Option<(&str, u64, &str, &str)> {
+        let mut parts = generation.split(':');
+        let root = parts.next()?;
+        let epoch = parts.next()?.parse().ok()?;
+        let recovery = parts.next()?;
+        let council = parts.next()?;
+        parts
+            .next()
+            .is_none()
+            .then_some((root, epoch, recovery, council))
+    }
+    let (Some(candidate), Some(bound)) = (parts(candidate), parts(bound)) else {
+        return false;
+    };
+    let (root, epoch, recovery, council) = candidate;
+    let (bound_root, bound_epoch, bound_recovery, bound_council) = bound;
+    root == bound_root
+        && (epoch < bound_epoch
+            || (epoch == bound_epoch
+                && recovery == bound_recovery
+                && council == "-"
+                && bound_council != "-"))
+}
+
 /// How many polls in a row may name a council the fence has left before
 /// the node follows it anyway ([`MoveFence::rebind`]). A lagging answer
 /// comes from a leader that hasn't applied the latest entry yet, which
@@ -124,6 +163,14 @@ impl MoveFence {
         }
     }
 
+    /// Whether the fence may ever follow `generation` after leaving it: not
+    /// when it's [`provably_older`] than the council the fence follows.
+    pub fn may_follow(&self, generation: &str) -> bool {
+        self.generation
+            .as_deref()
+            .is_none_or(|bound| !provably_older(generation, bound))
+    }
+
     /// Bind the fence to `generation` even though it left that council
     /// once, and empty it. For a node whose answers have named a council
     /// it left for [`STALE_REBIND_AFTER`] polls in a row: that is no
@@ -131,7 +178,11 @@ impl MoveFence {
     /// at one epoch, say, #694), and following it forever as stale would
     /// leave the node acting on nothing. Returns how many entries it
     /// dropped.
+    ///
+    /// Never call it for a generation [`provably_older`] than the bound
+    /// one: see [`MoveFence::may_follow`].
     pub fn rebind(&mut self, generation: &str) -> usize {
+        debug_assert!(self.may_follow(generation));
         self.left.retain(|left| left != generation);
         match self.bind(generation) {
             Binding::Bound { dropped } => dropped,
@@ -420,5 +471,28 @@ mod tests {
         assert_eq!(problem(node), Some((FenceProblem::Unreadable, 30)));
         record_problem(node, None, 40);
         assert_eq!(problem(node), None);
+    }
+
+    /// #3099 review round 2: a generation from earlier in the same
+    /// council's history is provably older; one from a recovery at the same
+    /// epoch, or another root, isn't.
+    #[test]
+    fn only_an_earlier_generation_of_the_same_council_is_provably_older() {
+        let bound = "root:2:id:c1";
+        assert!(provably_older("root:1:old:c1", bound), "a lower epoch");
+        assert!(provably_older("root:1:-:-", bound), "a lower epoch");
+        assert!(
+            provably_older("root:2:id:-", bound),
+            "before the first move"
+        );
+        assert!(!provably_older("root:2:other:c1", bound), "#694's split");
+        assert!(!provably_older("root:2:id:c2", bound), "another council id");
+        assert!(!provably_older("other:1:old:c1", bound), "another root");
+        assert!(!provably_older("root:3:new:c1", bound), "newer");
+        assert!(!provably_older("garbled", bound));
+        let mut fence = MoveFence::default();
+        fence.bind(bound);
+        assert!(!fence.may_follow("root:1:old:c1"));
+        assert!(fence.may_follow("root:2:other:c1"));
     }
 }

@@ -652,7 +652,9 @@ name one of them, the node skips that poll: the answer came from older
 state. `relish wtf` warns (`move-fence-blocked`) while it does. After about a
 minute of such answers in a row the node decides that council is the one the
 cluster runs (two recoveries at one epoch can do this), follows it and drops
-its fence's entries. To follow at once, stop Bun on the node, move
+its fence's entries. An answer from an earlier state of the same council (a
+lower recovery epoch, or from before the cluster's first move) is never
+followed: only a leader that has fallen behind sends one. To follow at once, stop Bun on the node, move
 `move-fence.json` aside, and start it again. A fence from another
 council (one recovered with `council recover --force` or restored from a
 backup, or a data directory from another cluster, with credentials or

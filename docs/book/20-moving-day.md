@@ -1235,7 +1235,13 @@ epoch, and the node happened to hear the loser first. The node would then
 skip every answer from the council the cluster actually runs, forever, and
 act on nothing. Now thirty stale answers in a row, about a minute, count as
 the truth: the node follows that council and drops its fence, and until
-then `relish wtf` says why the node is idle (`move-fence-blocked`). The
+then `relish wtf` says why the node is idle (`move-fence-blocked`). But
+only when no order settles it. A second look found the hole in "a minute
+means it's real": a leader of the same council whose state machine has
+fallen behind serves an older generation of it, and following that would
+let it put a replica back where the fence had retired it. So the fence now
+reads the generation's parts, and an earlier state of the same council
+stays stale for good. The
 same review caught the record-clock cap fighting the volume import step 2
 adds: a big import sits in one phase for longer than thirty minutes on
 purpose. Step 2 now writes an import's progress into the record every few

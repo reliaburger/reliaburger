@@ -288,7 +288,17 @@ left. An old one can come back, though: two survivors recovered at one epoch
 (#694), with the node polling the loser first. So a lagging answer is given
 `STALE_REBIND_AFTER` (30) polls, about a minute, to clear. After that many in
 a row the node follows the council it's told about, with `MoveFence::rebind`,
-which drops the fence's entries as any change of council does. Until then
+which drops the fence's entries as any change of council does. That's only
+for a generation no order settles: another root, or an equal epoch with
+another recovery id. A generation `fence::provably_older` than the bound one
+(the same root and a lower recovery epoch, or the same root, epoch and
+recovery id but no council id where the bound one has it) stays stale for
+good, however many arrive. It's an earlier state of the same council, which
+only a leader whose state machine lags can serve, and following it could put
+a replica back on a source at an epoch the fence gave up while the target
+runs it. The price: a data directory reused in a new credential-free cluster
+whose epoch is lower stays stuck until an operator moves `move-fence.json`
+aside, which `relish wtf` says. Until then
 the node reports `FenceProblem::StaleCouncil` in its diagnostics, and an
 unreadable fence reports `Unreadable`; `relish wtf` turns either into
 `move-fence-blocked`. Ordering the generations instead (a lower recovery

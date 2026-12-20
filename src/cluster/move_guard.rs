@@ -79,7 +79,21 @@ impl MoveGuard {
             next.bind(&assignments.move_generation)
         };
         if binding == Binding::Stale {
-            self.stale_answers += 1;
+            self.stale_answers = self.stale_answers.saturating_add(1);
+            // An earlier generation of the council the fence follows comes
+            // only from a leader whose state lags, however long it lags:
+            // following it could start a replica the fence gave up while
+            // its target runs it. That stays stale for good.
+            if !next.may_follow(&assignments.move_generation) {
+                self.record_problem(Some(fence::FenceProblem::StaleCouncil));
+                return Err(std::io::Error::other(format!(
+                    "the answer names council {}, an earlier state of the council this node's \
+                     move fence follows ({}); a leader whose state lags sent it, so the node \
+                     waits for a fresh one",
+                    assignments.move_generation,
+                    next.generation().unwrap_or("-")
+                )));
+            }
             if self.stale_answers < fence::STALE_REBIND_AFTER {
                 self.record_problem(Some(fence::FenceProblem::StaleCouncil));
                 return Err(std::io::Error::other(format!(
@@ -368,16 +382,16 @@ mod tests {
         let node = "stale-then-recovery-node";
         let mut guard = MoveGuard::load(None).unwrap().reporting_as(node);
         let mut winner = assigned(vec![0, 1], None);
-        winner.move_generation = "c1:1:w".into();
+        winner.move_generation = "r:1:w:c".into();
         guard.admit(&mut winner).await.unwrap();
         let mut loser = assigned(vec![0, 1], Some(MovePhase::Prepared));
-        loser.move_generation = "c1:1:l".into();
+        loser.move_generation = "r:1:l:c".into();
         guard.admit(&mut loser).await.unwrap();
         assert_eq!(guard.fence().retired_at(&web(1)), Some(0));
 
         for _ in 1..fence::STALE_REBIND_AFTER {
             let mut again = assigned(vec![0, 1], None);
-            again.move_generation = "c1:1:w".into();
+            again.move_generation = "r:1:w:c".into();
             assert!(guard.admit(&mut again).await.is_err());
         }
         assert_eq!(
@@ -385,26 +399,50 @@ mod tests {
             Some(fence::FenceProblem::StaleCouncil)
         );
         let mut followed = assigned(vec![0, 1], None);
-        followed.move_generation = "c1:1:w".into();
+        followed.move_generation = "r:1:w:c".into();
         guard.admit(&mut followed).await.unwrap();
         assert_eq!(
             followed.apps[0].ordinals,
             vec![0, 1],
             "the old fence is gone"
         );
-        assert_eq!(guard.fence().generation(), Some("c1:1:w"));
+        assert_eq!(guard.fence().generation(), Some("r:1:w:c"));
         assert_eq!(fence::problem(node), None);
 
         // One stale answer, then the council is recovered again: it binds
         // at once, and the count starts over.
         let mut lagging = assigned(vec![0, 1], None);
-        lagging.move_generation = "c1:1:l".into();
+        lagging.move_generation = "r:1:l:c".into();
         assert!(guard.admit(&mut lagging).await.is_err());
         let mut recovered = assigned(vec![0, 1], None);
-        recovered.move_generation = "c1:2:r".into();
+        recovered.move_generation = "r:2:r:c".into();
         guard.admit(&mut recovered).await.unwrap();
         assert_eq!(guard.stale_answers, 0);
         assert_eq!(fence::problem(node), None);
+    }
+
+    /// #3099 review round 2: answers from an earlier state of the same
+    /// council (a lower recovery epoch, or the council before its first
+    /// move) come only from a lagging leader, and stay stale however many
+    /// arrive: the node keeps its fence.
+    #[tokio::test]
+    async fn answers_from_an_earlier_state_of_the_council_stay_stale_for_good() {
+        for older in ["root:1:old:c1", "root:2:id:-"] {
+            let mut guard = MoveGuard::load(None).unwrap();
+            let mut first = assigned(vec![0, 1], None);
+            first.move_generation = older.into();
+            guard.admit(&mut first).await.unwrap();
+            let mut bound = assigned(vec![0, 1], Some(MovePhase::Prepared));
+            bound.move_generation = "root:2:id:c1".into();
+            guard.admit(&mut bound).await.unwrap();
+            for _ in 0..fence::STALE_REBIND_AFTER * 2 {
+                let mut lagging = assigned(vec![0, 1], None);
+                lagging.move_generation = older.into();
+                assert!(guard.admit(&mut lagging).await.is_err(), "{older}");
+            }
+            assert_eq!(guard.fence().generation(), Some("root:2:id:c1"));
+            assert_eq!(guard.fence().retired_at(&web(1)), Some(0), "{older}");
+        }
     }
 
     #[tokio::test]
