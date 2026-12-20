@@ -9573,6 +9573,17 @@
             "tests/placement.rs",
             "tests/support/cluster.rs"
           ]
+        },
+        {
+          "id": "issue-657-a_switched_in_copy_keeps_its_data_as_root",
+          "binary": "reliaburger",
+          "test": "grill::volume::tests::a_switched_in_copy_keeps_its_data_as_root",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume.rs"
+          ]
         }
       ],
       "refused_paths": [

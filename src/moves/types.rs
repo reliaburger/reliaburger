@@ -175,6 +175,13 @@ impl MovePhase {
         )
     }
 
+    /// Whether the move got past activation, ended or not: the target's copy
+    /// became the replica's (a move is held for recovery, or released, only
+    /// after activation).
+    pub fn past_activation(self) -> bool {
+        self.activated() || matches!(self, MovePhase::RecoveryRequired | MovePhase::Released)
+    }
+
     /// Whether the source has been asked to give the replica up.
     pub fn source_told_to_stop(self) -> bool {
         !matches!(self, MovePhase::Requested | MovePhase::Cancelled)
@@ -232,6 +239,10 @@ pub struct MoveRecord {
     /// hold their copy before activation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub carries_volumes: bool,
+    /// The mount paths of the volumes it carries, from the app's spec when
+    /// it was requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<String>,
     /// Who asked for it: a person's or token's name, or `drain`.
     pub requested_by: String,
     /// When it was requested, in milliseconds since the Unix epoch.
@@ -359,6 +370,11 @@ pub struct Admission {
     /// target. A managed volume is per app per node, so moving one replica's
     /// volume would split or overwrite another's.
     pub volume_sharers: bool,
+    /// The mount paths of the app's managed volumes.
+    pub volumes: Vec<String>,
+    /// Whether any managed volume has a `size`: a loop-ext4 or Btrfs quota
+    /// volume, which step 3 carries, not this one.
+    pub sized_volumes: bool,
     /// Whether the app's spec reads a host path.
     pub host_paths: bool,
     /// Whether the app runs one copy per node rather than a replica count.
@@ -450,6 +466,12 @@ pub enum MoveRefusal {
          a volume belongs to its app on each node, so this replica can't move its copy alone"
     )]
     SharedVolume(String),
+    /// A sized managed volume: loop-ext4 or a Btrfs quota, not carried yet.
+    #[error(
+        "app {0} has a managed volume with a size (loop-ext4 or a Btrfs quota), and moves \
+         carry only plain-directory volumes so far"
+    )]
+    SizedVolume(String),
     /// The target is cordoned: it takes no new work.
     #[error("node {0} is cordoned, so it takes no new work; uncordon it or move elsewhere")]
     TargetCordoned(String),
@@ -587,6 +609,11 @@ impl Moves {
                         spec_fingerprint: fingerprint,
                         phase: MovePhase::Requested,
                         carries_volumes: admission.managed_volumes,
+                        volumes: if admission.managed_volumes {
+                            admission.volumes.clone()
+                        } else {
+                            Vec::new()
+                        },
                         requested_by: requested_by.clone(),
                         requested_at_unix_ms: *at_unix_ms,
                         changed_at_unix_ms: *at_unix_ms,
@@ -695,6 +722,9 @@ impl Moves {
         }
         if admission.host_paths {
             return Err(MoveRefusal::HostPath(app));
+        }
+        if admission.managed_volumes && admission.sized_volumes {
+            return Err(MoveRefusal::SizedVolume(app));
         }
         if admission.managed_volumes && admission.volume_sharers {
             return Err(MoveRefusal::SharedVolume(app));
@@ -889,6 +919,8 @@ mod tests {
             spec_fingerprint: Some("v1".into()),
             managed_volumes: false,
             volume_sharers: false,
+            volumes: Vec::new(),
+            sized_volumes: false,
             host_paths: false,
             daemon_set: false,
             target_retired: false,
@@ -994,6 +1026,15 @@ mod tests {
                 },
                 "b",
                 MoveRefusal::HostPath("default/web".into()),
+            ),
+            (
+                Admission {
+                    managed_volumes: true,
+                    sized_volumes: true,
+                    ..admission()
+                },
+                "b",
+                MoveRefusal::SizedVolume("default/web".into()),
             ),
             (
                 Admission {

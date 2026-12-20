@@ -62,6 +62,8 @@ type Planned = (MoveRecord, Option<String>, Option<NodeId>);
 #[derive(Debug)]
 pub struct Watch {
     since: HashMap<(MoveId, MovePhase), Instant>,
+    /// The furthest import progress this leader has seen per move.
+    progress: HashMap<MoveId, u64>,
     down_since: HashMap<NodeId, Instant>,
     down_after: Duration,
 }
@@ -78,6 +80,7 @@ impl Watch {
     pub fn with_down_after(down_after: Duration) -> Self {
         Self {
             since: HashMap::new(),
+            progress: HashMap::new(),
             down_since: HashMap::new(),
             down_after,
         }
@@ -101,13 +104,27 @@ impl Watch {
         now.saturating_duration_since(started)
     }
 
+    /// The import of `id` has reached `bytes`: if that's further than
+    /// before, its phase's clock starts again, so the deadline measures a
+    /// stall, not the size of the volume.
+    pub fn progressed(&mut self, id: MoveId, phase: MovePhase, bytes: u64, now: Instant) {
+        let seen = self.progress.entry(id).or_insert(0);
+        if bytes > *seen {
+            *seen = bytes;
+            self.since.insert((id, phase), now);
+        }
+    }
+
     /// Forget every clock: this node stopped leading.
     pub fn clear(&mut self) {
         self.since.clear();
+        self.progress.clear();
         self.down_since.clear();
     }
 
     fn retain(&mut self, live: &[Planned]) {
+        self.progress
+            .retain(|id, _| live.iter().any(|(record, _, _)| record.id == *id));
         self.since.retain(|(id, phase), _| {
             live.iter()
                 .any(|(record, _, _)| record.id == *id && record.phase == *phase)
@@ -149,6 +166,18 @@ pub fn prune_reports(reports: &mut BTreeSet<MoveReport>, live: &[MoveRecord]) {
         live.iter()
             .any(|record| record.id == report.id() && report_fits(report, record))
     });
+    // Only the latest progress of an import matters.
+    let mut furthest: HashMap<MoveId, u64> = HashMap::new();
+    for report in reports.iter() {
+        if let MoveReport::Importing { id, bytes, .. } = report {
+            let best = furthest.entry(*id).or_insert(*bytes);
+            *best = (*best).max(*bytes);
+        }
+    }
+    reports.retain(|report| match report {
+        MoveReport::Importing { id, bytes, .. } => furthest.get(id) == Some(bytes),
+        _ => true,
+    });
     while reports.len() > MAX_REPORTS {
         reports.pop_first();
     }
@@ -162,6 +191,7 @@ pub fn report_fits(report: &MoveReport, record: &MoveRecord) -> bool {
         MoveReport::Prepared { node, .. }
         | MoveReport::Started { node, .. }
         | MoveReport::Imported { node, .. }
+        | MoveReport::Importing { node, .. }
         | MoveReport::Healthy { node, .. } => *node == record.target,
     }
 }
@@ -247,6 +277,13 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
     let changes: Vec<_> = {
         let mut reports = council.move_reports().lock().await;
         prune_reports(&mut reports, &records);
+        for report in reports.iter() {
+            if let MoveReport::Importing { id, bytes, .. } = report
+                && let Some((record, _, _)) = live.iter().find(|(record, _, _)| record.id == *id)
+            {
+                clocks.progressed(*id, record.phase, *bytes, now);
+            }
+        }
         live.iter()
             .filter_map(|(record, fingerprint, placed_on)| {
                 let waited_ms = clocks
@@ -322,6 +359,7 @@ mod tests {
             spec_fingerprint: "v1".into(),
             phase: MovePhase::Prepared,
             carries_volumes: false,
+            volumes: Vec::new(),
             requested_by: "alice".into(),
             requested_at_unix_ms: 1,
             changed_at_unix_ms: 1,
@@ -393,5 +431,40 @@ mod tests {
         // Back again: the clock starts over.
         assert!(!clocks.down(&b, std::slice::from_ref(&b), start + DOWN_AFTER));
         assert!(!clocks.down(&b, &[], start + DOWN_AFTER * 2 - Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn an_import_that_progresses_keeps_its_deadline_away() {
+        let mut clocks = Watch::default();
+        let start = Instant::now();
+        let mut moving = record(1);
+        moving.phase = MovePhase::SourceFenced;
+        clocks.waited(&moving, start);
+        let later = start + Duration::from_secs(300);
+        clocks.progressed(MoveId(1), MovePhase::SourceFenced, 1 << 30, later);
+        assert_eq!(
+            clocks.waited(&moving, later),
+            Duration::ZERO,
+            "progress restarts it"
+        );
+        let stalled = later + Duration::from_secs(60);
+        clocks.progressed(MoveId(1), MovePhase::SourceFenced, 1 << 30, stalled);
+        assert_eq!(
+            clocks.waited(&moving, stalled),
+            Duration::from_secs(60),
+            "the same progress doesn't"
+        );
+    }
+
+    #[test]
+    fn only_an_imports_latest_progress_is_kept() {
+        let report = |bytes| MoveReport::Importing {
+            id: MoveId(1),
+            node: NodeId("b".into()),
+            bytes,
+        };
+        let mut reports = BTreeSet::from([report(10), report(30), report(20)]);
+        prune_reports(&mut reports, &[record(1)]);
+        assert_eq!(reports, BTreeSet::from([report(30)]));
     }
 }

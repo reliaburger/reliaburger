@@ -10176,6 +10176,7 @@ image = "web:v1"
                 spec_fingerprint: String::new(),
                 phase: crate::moves::MovePhase::Released,
                 carries_volumes: false,
+                volumes: Vec::new(),
                 requested_by: "alice".into(),
                 requested_at_unix_ms: 1,
                 changed_at_unix_ms: 2,

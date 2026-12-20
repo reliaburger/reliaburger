@@ -622,7 +622,12 @@ certificates, checks every file against the source's digest, and only then
 lets the move activate; the source keeps its old copy as
 `<volume>.move-tombstone-<id>-e<epoch>` beside the volume, which
 `relish volumes` lists and `relish volumes delete` removes. On this train only
-plain-directory volumes move (not loop-ext4 or Btrfs yet).
+plain-directory volumes move: an app whose managed volume has a `size` is
+refused, and so is a target whose volumes directory is on Btrfs. A moved
+file never keeps its setuid or setgid bits; sockets and FIFOs stay behind
+(the app makes them again), and extended attributes, ACLs and modification
+times aren't carried yet. Without node certificates a cluster can't tell
+which node asks for a volume, so run volume moves on a cluster with TLS.
 
 The council refuses a move, and says why, for a volume app with another
 replica on the source or the target (a volume belongs to its app on each
