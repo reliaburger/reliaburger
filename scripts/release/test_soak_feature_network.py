@@ -594,25 +594,36 @@ class MtlsScript(unittest.TestCase):
                      "-CAcreateserial", "-out", f"{name}.pem", "-days", "2", "-extfile", "ca.ext")
 
     def identity(self, app, ca="workload", trusted=("workload",), trust_domain="soak-test"):
-        """Write APP's identity files, as Bun does, signed by CA."""
+        """Write APP's identity files, as Bun does, signed by CA: made aside,
+        then each file replaced whole, cert.pem, key.pem and ca.pem back to
+        back (sesame::identity's atomic writes). The script reads them while
+        a renewal runs, and its three tries 0.2 s apart cover only Bun's
+        moment between two renames. Writing in place left key.pem new and
+        cert.pem old for as long as two openssl runs took, seconds on a
+        loaded host, and the round in that gap failed (#3137)."""
         uri = f"spiffe://{trust_domain}/ns/soak-mtls/app/{app}"
         folder = self.directory / app
         folder.mkdir(exist_ok=True)
-        self.openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", f"{app}/key.pem")
-        (folder / "leaf.ext").write_text(f"subjectAltName=URI:{uri}\nextendedKeyUsage=serverAuth,clientAuth\n"
-                                         "keyUsage=critical,digitalSignature,keyEncipherment\n")
+        staging = self.directory / f"{app}.staging"
+        staging.mkdir(exist_ok=True)
+        work = staging.name
+        self.openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", f"{work}/key.pem")
+        (staging / "leaf.ext").write_text(f"subjectAltName=URI:{uri}\nextendedKeyUsage=serverAuth,clientAuth\n"
+                                          "keyUsage=critical,digitalSignature,keyEncipherment\n")
         subject = "/CN=" + uri.replace("/", "\\/")
-        self.openssl("req", "-new", "-key", f"{app}/key.pem", "-out", f"{app}/csr", "-subj", subject)
-        self.openssl("x509", "-req", "-in", f"{app}/csr", "-CA", f"{ca}.pem", "-CAkey", f"{ca}.key",
-                     "-CAcreateserial", "-out", f"{app}/cert.pem", "-days", "1", "-extfile", f"{app}/leaf.ext")
+        self.openssl("req", "-new", "-key", f"{work}/key.pem", "-out", f"{work}/csr", "-subj", subject)
+        self.openssl("x509", "-req", "-in", f"{work}/csr", "-CA", f"{ca}.pem", "-CAkey", f"{ca}.key",
+                     "-CAcreateserial", "-out", f"{work}/cert.pem", "-days", "1", "-extfile", f"{work}/leaf.ext")
         bundle = "".join((self.directory / f"{name}.pem").read_text() for name in (*trusted, "root"))
-        (folder / "ca.pem").write_text(bundle)
+        (staging / "ca.pem").write_text(bundle)
         payload = json.dumps({"sub": uri}).encode()
         import base64
         encoded = base64.urlsafe_b64encode(payload).decode().rstrip("=")
-        (folder / "token").write_text(f"eyJhbGciOiJFZERTQSJ9.{encoded}.c2lnbmF0dXJl\n")
-        result = subprocess.run(["openssl", "x509", "-in", f"{app}/cert.pem", "-noout", "-serial"], check=True,
+        (staging / "token").write_text(f"eyJhbGciOiJFZERTQSJ9.{encoded}.c2lnbmF0dXJl\n")
+        result = subprocess.run(["openssl", "x509", "-in", f"{work}/cert.pem", "-noout", "-serial"], check=True,
                                 capture_output=True, text=True, cwd=self.directory)
+        for name in ("token", "cert.pem", "key.pem", "ca.pem"):
+            os.replace(staging / name, folder / name)
         return result.stdout.strip().split("=", 1)[1]
 
     def start(self, app, peer, port, peer_port, rounds=0):
@@ -652,6 +663,24 @@ class MtlsScript(unittest.TestCase):
         self.assertTrue(parsed and all(parsed), stdout)
         return [dict(item.split("=", 1) for item in match[5].split()) for match in parsed]
 
+    def rounds(self, process):
+        """PROCESS's rounds as they come, each line's fields, read on a
+        thread so a stalled script fails the test instead of hanging it. A
+        round is three exchanges, each bounded by the script's 4 s connect
+        and socket timeouts and the server's 10 s, so a minute without a
+        line is a stalled script."""
+        lines = queue.Queue()
+        reader = threading.Thread(target=lambda: [lines.put(line) for line in process.stdout], daemon=True)
+        reader.start()
+        while True:
+            try:
+                line = lines.get(timeout=60)
+            except queue.Empty:
+                self.fail(f"no round in 60 s; exit status {process.poll()}")
+            match = network.MTLS_LINE.search(line)
+            self.assertIsNotNone(match, line)
+            yield dict(item.split("=", 1) for item in match[5].split())
+
     def pair(self, rounds=3):
         """soak-mtls-b serving in the background; soak-mtls-a's lines."""
         port_a, port_b = free_port(), free_port()
@@ -685,16 +714,28 @@ class MtlsScript(unittest.TestCase):
         self.identity("soak-mtls-b")
         port_a, port_b = free_port(), free_port()
         self.serve("soak-mtls-b", "soak-mtls-a", port_b, port_a)
-        client = self.start("soak-mtls-a", "soak-mtls-b", port_a, port_b, rounds=40)
-        first = client.stdout.readline()
-        self.assertIn(" ok=ok ", first)
+        client = self.start("soak-mtls-a", "soak-mtls-b", port_a, port_b)
+        rounds = self.rounds(client)
+        self.assertEqual(next(rounds)["ok"], "ok")
         # A Workload CA rotation: both trust the old and the new CA, and
         # soak-mtls-b's renewal comes from the new one.
         self.ca("workload2", "root")
         renewed_a = self.identity("soak-mtls-a", trusted=("workload", "workload2"))
         renewed_b = self.identity("soak-mtls-b", ca="workload2", trusted=("workload", "workload2"))
-        lines = self.lines(client)
-        self.assertEqual((lines[-1]["ok"], lines[-1]["cserial"], lines[-1]["sserial"]), ("ok", renewed_a, renewed_b))
+        # Rounds that started before the renewal finished show the old
+        # certificates; once one shows both new ones, every later round
+        # does. Every round, before, during and after, succeeds: each file
+        # is replaced whole, so a load never sees two of them mismatched
+        # for longer than the script's retries last. However long the
+        # renewal took, which a fixed number of rounds didn't allow (#3137).
+        renewed = (renewed_a, renewed_b)
+        fields = next(rounds)
+        while (fields["cserial"], fields["sserial"]) != renewed:
+            self.assertEqual(fields["ok"], "ok", fields)
+            fields = next(rounds)
+        for _ in range(3):
+            self.assertEqual((fields["ok"], fields["cserial"], fields["sserial"]), ("ok", *renewed), fields)
+            fields = next(rounds)
 
 
 class Teardown(unittest.TestCase):

@@ -184,6 +184,55 @@ fn a_bun_started_by_the_shared_helpers_uses_the_test_workload_ports() {
     drop(bun);
 }
 
+/// The environment variable that turns this test binary into the child that
+/// tries, under a `$TMPDIR` of its own, to take a port another run holds.
+const OTHER_RUN_CHILD_PORT: &str = "RELIABURGER_TEST_PORTS_OTHER_RUN_PORT";
+
+/// A lease holds against a process whose `$TMPDIR` differs, as another
+/// run's does: each gated `make` target and each leak-guarded run gives its
+/// tests a private `$TMPDIR`. The lease files used to live under `$TMPDIR`
+/// (or `$RELIABURGER_SHARED_TMPDIR`, which only the leak guard set), so two
+/// `make test-cluster` runs side by side each leased from a directory of
+/// their own, handed out the same ports, and one run's node failed to start
+/// with "Address already in use" (#3141).
+#[test]
+fn a_lease_holds_against_a_run_with_another_temporary_directory() {
+    if let Ok(port) = std::env::var(OTHER_RUN_CHILD_PORT) {
+        let port: u16 = port.parse().unwrap();
+        assert!(
+            PortBlockReservation::try_reserve(port, 1)
+                .unwrap()
+                .is_none(),
+            "a run with another $TMPDIR leased {port} while its holder was still running"
+        );
+        return;
+    }
+    let port = reserve_port_block(1);
+    let own_temporary = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "test_ports::a_lease_holds_against_a_run_with_another_temporary_directory",
+            "--nocapture",
+        ])
+        .env(OTHER_RUN_CHILD_PORT, port.to_string())
+        .env("TMPDIR", own_temporary.path())
+        .env_remove("RELIABURGER_SHARED_TMPDIR")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
 /// The first port this host hands out for `bind(0)` and outgoing
 /// connections: Linux's `ip_local_port_range`, or macOS's `portrange`
 /// sysctls (the default range and the "high" one some sockets ask for).

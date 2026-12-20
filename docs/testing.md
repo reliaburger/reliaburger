@@ -2507,12 +2507,13 @@ The usual causes, and their fixes:
   because the code they drive makes its own scratch directories too.
 
 A few things must be shared with other runs, at the same time or later, and
-so can't live in a private directory: the [port leases](#how-tests-get-ports)
-that keep two agents' runs off each other's ports, and the fixture scripts
-and installer tools that macOS assesses once per content
-(`tests/support/first_launch.rs`, `scripts/release/test_installer_path.py`).
-They go in `$RELIABURGER_SHARED_TMPDIR`, which the guard sets to your own
+so can't live in a private directory. The fixture scripts and installer
+tools that macOS assesses once per content
+(`tests/support/first_launch.rs`, `scripts/release/test_installer_path.py`)
+go in `$RELIABURGER_SHARED_TMPDIR`, which the guard sets to your own
 `$TMPDIR`; each is one directory per user that doesn't grow from run to run.
+The [port leases](#how-tests-get-ports), which keep two agents' runs off
+each other's ports, live in `/tmp` whatever any run's `$TMPDIR` says.
 
 The gated suites (`make test-cluster`, `test-slow`, `test-linux` and the
 rest) don't run under the guard. Their fixtures keep a failed run's
@@ -2540,9 +2541,12 @@ through
   `bind(0)` for a port Bun binds later: on macOS the next outgoing
   connection anywhere on the host gets it.
 - Each port is leased: a file lock under
-  `$RELIABURGER_SHARED_TMPDIR/reliaburger-test-ports-<uid>/` (your own
-  `$TMPDIR` outside the [leak guard](#temporary-files)) that every helper
-  checks before it hands the port out. `reserve_port_block_lease` returns the lease as a
+  `/tmp/reliaburger-test-ports-<uid>/` that every helper checks before it
+  hands the port out. It's `/tmp` and not `$TMPDIR` because each gated
+  `make` target and each [leak-guarded](#temporary-files) run has a
+  `$TMPDIR` of its own: two `make test-cluster` runs side by side once
+  leased from directories of their own, handed out the same ports, and a
+  node failed to start with "Address already in use" (#3141). `reserve_port_block_lease` returns the lease as a
   guard; keep it for as long as anything may bind the port, restarts and
   upgrade execs included. `reserve_address`, `reserve_ports` and
   `reserve_port_block` keep theirs until the test process exits, which under
@@ -2559,7 +2563,9 @@ through
   `cluster_failover`'s fixture leases a fresh block when a node's first
   start fails with `AddrInUse` and the test hasn't read that node's ports
   yet; `try_start_wired_node` and `is_port_taken` in
-  `tests/support/cluster.rs` let another fixture do the same.
+  `tests/support/cluster.rs` let another fixture do the same. A port a test
+  binds later, once its cluster runs, can't move to a fresh lease, so lease
+  it before the cluster starts and spawns anything (#3141).
 - Never hand a released port to anything that binds it later: another
   process, a server the test starts a moment afterwards, or the test's own
   second bind. Lease it. A port from `bind(0)` is free only until the probe
