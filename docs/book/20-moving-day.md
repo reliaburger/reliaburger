@@ -1306,3 +1306,15 @@ The size itself goes in the manifest, under its digest, and in the receipt,
 so the switch can record it. And an ext4 filesystem's root has a
 `lost+found` the target's own filesystem already has, so a loop volume's
 manifest leaves it out.
+
+Review then found that "a day after it was set aside" was the wrong day.
+The source renames its copy at activation, but a move can still fail after
+that: if the target dies, the leader releases the move, and the copy on the
+dead node is no use to anyone. The tombstone is then the last good copy, and
+deleting it a day later would be deleting the data the whole design exists
+to protect. So the day now starts when the move *completes*, and a move that
+never completes keeps its tombstone until an operator decides. The clock
+changed too: it's now monotonic time the node has kept the tombstone, saved
+in the ledger, because an appliance that set a tombstone aside before its
+first time sync could see the wall clock jump forward by years and find
+every tombstone due at once.

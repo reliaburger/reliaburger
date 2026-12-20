@@ -3,13 +3,17 @@
 //! When a move carrying volumes activates, the source renames its old copy
 //! to a tombstone, `<volume>.move-tombstone-<id>-e<epoch>`, rather than
 //! deleting it: if anything is wrong with the moved copy, the old one is
-//! still there. A day later the node removes it.
+//! still there. A day after the move completed the node removes it; a move
+//! that never completed (released after its target was lost, or waiting
+//! for an operator's recovery) keeps its tombstone until an operator
+//! removes it, since it may be the only good copy left.
 //!
-//! The day is counted from when this node set the copy aside, recorded
-//! here, not from the council's record of the move: the council keeps only
-//! the last [`crate::moves::types::FINISHED_MOVES_KEPT`] finished moves, and
-//! a busy day (a drain, say) could push a move out of that window before its
-//! tombstone was due, leaving it on disk for ever. The ledger is a small
+//! The day is counted here, in monotonic time this node has kept the
+//! tombstone since it saw the move complete, not from the council's record
+//! of the move (which keeps only the last
+//! [`crate::moves::types::FINISHED_MOVES_KEPT`] finished moves) and not from
+//! the wall clock (which an appliance may correct forwards by years at its
+//! first time sync). The ledger is a small
 //! JSON file in the node's state directory, written whole through a synced
 //! temporary file and a rename, like the move fence.
 
@@ -42,11 +46,33 @@ pub struct Tombstone {
     pub epoch: u64,
     /// The volume's mount path in the app.
     pub volume: String,
-    /// When this node renamed the copy aside.
-    pub set_aside_at_unix_ms: u64,
+    /// Whether this node has seen the move complete (the target reported
+    /// the replica healthy). Until then the tombstone may be the only good
+    /// copy left, and it is kept (#657 step 3 review, T1).
+    #[serde(default)]
+    pub completed: bool,
+    /// How long this node has kept it since the move completed, in
+    /// milliseconds of monotonic time: a wall clock that jumps forward (an
+    /// appliance before its first time sync) can't make it due early
+    /// (T2).
+    #[serde(default)]
+    pub retained_ms: u64,
 }
 
 impl Tombstone {
+    /// A tombstone just set aside for `volume` of the move `order`
+    /// describes.
+    pub fn set_aside(replica: Replica, id: MoveId, epoch: u64, volume: String) -> Self {
+        Self {
+            replica,
+            id,
+            epoch,
+            volume,
+            completed: false,
+            retained_ms: 0,
+        }
+    }
+
     /// The mount path the tombstone answers to in `relish volumes` and
     /// `relish volumes delete`: the volume's own, with the tombstone's
     /// suffix.
@@ -75,8 +101,8 @@ struct LedgerFile {
 }
 
 impl TombstoneLedger {
-    /// Note a tombstone. Noting one already there changes nothing, so its
-    /// clock isn't restarted; returns whether the ledger changed.
+    /// Note a tombstone. Noting one already there changes nothing; returns
+    /// whether the ledger changed.
     pub fn note(&mut self, tombstone: Tombstone) -> bool {
         if self.entries.iter().any(|entry| entry.same(&tombstone)) {
             return false;
@@ -85,13 +111,34 @@ impl TombstoneLedger {
         true
     }
 
-    /// The tombstones whose retention has passed at `now_unix_ms`, except
-    /// those whose move `held` says still needs them (a move still in
-    /// flight, or one waiting for an operator's recovery).
-    pub fn due(&self, now_unix_ms: u64, held: impl Fn(MoveId) -> bool) -> Vec<Tombstone> {
+    /// The move `id` completed: its tombstones start their day. Returns
+    /// whether the ledger changed.
+    pub fn complete(&mut self, id: MoveId) -> bool {
+        let mut changed = false;
+        for entry in self.entries.iter_mut().filter(|entry| entry.id == id) {
+            changed |= !entry.completed;
+            entry.completed = true;
+        }
+        changed
+    }
+
+    /// Count `elapsed_ms` of monotonic time against every tombstone whose
+    /// move has completed.
+    pub fn age(&mut self, elapsed_ms: u64) {
+        for entry in self.entries.iter_mut().filter(|entry| entry.completed) {
+            entry.retained_ms = entry.retained_ms.saturating_add(elapsed_ms);
+        }
+    }
+
+    /// The tombstones kept a day since their move completed, except those
+    /// whose move `held` says still needs them. A move that never
+    /// completed (released after its target was lost, or waiting for an
+    /// operator's recovery) keeps its tombstone until an operator removes
+    /// it.
+    pub fn due(&self, held: impl Fn(MoveId) -> bool) -> Vec<Tombstone> {
         self.entries
             .iter()
-            .filter(|entry| now_unix_ms.saturating_sub(entry.set_aside_at_unix_ms) >= RETENTION_MS)
+            .filter(|entry| entry.completed && entry.retained_ms >= RETENTION_MS)
             .filter(|entry| !held(entry.id))
             .cloned()
             .collect()
@@ -103,6 +150,11 @@ impl TombstoneLedger {
         let before = self.entries.len();
         self.entries.retain(|entry| !entry.same(tombstone));
         self.entries.len() != before
+    }
+
+    /// The tombstones held, oldest first.
+    pub fn entries(&self) -> &[Tombstone] {
+        &self.entries
     }
 
     /// Whether the ledger holds nothing.
@@ -161,72 +213,88 @@ mod tests {
     use super::*;
     use crate::meat::types::AppId;
 
-    fn tombstone(id: u64, at: u64) -> Tombstone {
-        Tombstone {
-            replica: Replica {
+    fn tombstone(id: u64) -> Tombstone {
+        Tombstone::set_aside(
+            Replica {
                 app: AppId::new("db", "default"),
                 ordinal: 0,
             },
-            id: MoveId(id),
-            epoch: 2,
-            volume: "/data".into(),
-            set_aside_at_unix_ms: at,
-        }
+            MoveId(id),
+            2,
+            "/data".into(),
+        )
     }
 
     #[test]
     fn a_tombstone_answers_to_its_volumes_path_with_the_moves_suffix() {
-        assert_eq!(tombstone(4, 0).mount_path(), "/data.move-tombstone-m4-e2");
+        assert_eq!(tombstone(4).mount_path(), "/data.move-tombstone-m4-e2");
     }
 
+    /// #657 step 3 review, T1: the day starts when the move completes; a
+    /// move that never completes keeps its tombstone however long.
     #[test]
-    fn a_tombstone_is_due_a_day_after_it_was_set_aside_and_not_before() {
+    fn a_tombstone_is_due_a_day_after_its_move_completed_and_never_before() {
         let mut ledger = TombstoneLedger::default();
-        assert!(ledger.note(tombstone(4, 1_000)));
-        let free = |_| false;
-        assert!(ledger.due(1_000 + RETENTION_MS - 1, free).is_empty());
-        assert_eq!(
-            ledger.due(1_000 + RETENTION_MS, free),
-            vec![tombstone(4, 1_000)]
+        assert!(ledger.note(tombstone(4)));
+        ledger.age(10 * RETENTION_MS);
+        assert!(ledger.due(|_| false).is_empty(), "not completed: kept");
+        assert!(ledger.complete(MoveId(4)));
+        assert!(
+            !ledger.complete(MoveId(4)),
+            "completing again changes nothing"
         );
+        ledger.age(RETENTION_MS - 1);
+        assert!(ledger.due(|_| false).is_empty());
+        ledger.age(1);
+        assert_eq!(ledger.due(|_| false).len(), 1);
     }
 
     #[test]
-    fn noting_a_tombstone_again_keeps_its_first_time() {
+    fn noting_a_tombstone_again_keeps_its_age() {
         let mut ledger = TombstoneLedger::default();
-        assert!(ledger.note(tombstone(4, 1_000)));
-        assert!(!ledger.note(tombstone(4, 9_000)), "a pass repeats the note");
-        assert_eq!(ledger.due(1_000 + RETENTION_MS, |_| false).len(), 1);
+        ledger.note(tombstone(4));
+        ledger.complete(MoveId(4));
+        ledger.age(RETENTION_MS);
+        assert!(!ledger.note(tombstone(4)), "a pass repeats the note");
+        assert_eq!(ledger.due(|_| false).len(), 1);
     }
 
     #[test]
     fn a_tombstone_whose_move_still_needs_it_is_never_due() {
         let mut ledger = TombstoneLedger::default();
-        ledger.note(tombstone(4, 0));
-        ledger.note(tombstone(5, 0));
-        let due = ledger.due(10 * RETENTION_MS, |id| id == MoveId(4));
-        assert_eq!(due, vec![tombstone(5, 0)]);
+        for id in [4, 5] {
+            ledger.note(tombstone(id));
+            ledger.complete(MoveId(id));
+        }
+        ledger.age(10 * RETENTION_MS);
+        let due = ledger.due(|id| id == MoveId(4));
+        assert_eq!(
+            due.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            vec![MoveId(5)]
+        );
     }
 
     #[test]
     fn a_removed_tombstone_is_forgotten() {
         let mut ledger = TombstoneLedger::default();
-        ledger.note(tombstone(4, 0));
-        assert!(
-            ledger.forget(&tombstone(4, 77)),
-            "matched by name, not time"
-        );
+        ledger.note(tombstone(4));
+        let mut aged = tombstone(4);
+        aged.retained_ms = 77;
+        assert!(ledger.forget(&aged), "matched by name, not age");
         assert!(ledger.is_empty());
-        assert!(!ledger.forget(&tombstone(4, 0)));
+        assert!(!ledger.forget(&tombstone(4)));
     }
 
     #[test]
-    fn the_ledger_survives_a_restart() {
+    fn the_ledger_survives_a_restart_with_its_ages() {
         let dir = tempfile::tempdir().unwrap();
         let path = path(dir.path());
         assert_eq!(load(&path).unwrap(), TombstoneLedger::default());
         let mut ledger = TombstoneLedger::default();
-        ledger.note(tombstone(4, 1_000));
+        ledger.note(tombstone(4));
+        ledger.note(tombstone(5));
+        ledger.complete(MoveId(4));
+        ledger.age(1_000);
         save(&path, &ledger).unwrap();
         assert_eq!(load(&path).unwrap(), ledger);
     }

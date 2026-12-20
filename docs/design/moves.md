@@ -246,14 +246,20 @@ aren't carried yet either.
    its copy, record and all, to `<volume>.move-tombstone-<id>-e<epoch>`.
    Nothing mounts it again. It shows in `relish volumes` as a volume no app
    declares, so `relish volumes delete` can remove it sooner; otherwise the
-   source removes it itself a day after it set it aside
-   (`moves::tombstones::RETENTION_MS`), through the same removal. The day is
-   counted from the source's own ledger (`move-tombstones.json` in its state
-   directory, written when it renames the copy), not from the council's
-   record, which keeps only the last 50 finished moves and could forget a
-   move before its tombstone is due. A tombstone whose move waits for an
-   operator's recovery stays however old it is: the source hears of such a
-   move for as long as it waits. The removal is refused, and tried again on
+   source removes it itself a day after the move **completed**
+   (`moves::tombstones::RETENTION_MS`), through the same removal. A move
+   that never completed keeps its tombstone until an operator removes it:
+   one released because its target was lost after activation leaves the
+   tombstone as perhaps the last good copy, and one waiting for recovery
+   (which the source hears of for as long as it waits) needs it. The day is
+   counted in the source's own ledger (`move-tombstones.json` in its state
+   directory, written when it renames the copy), in monotonic time since it
+   saw the move complete, saved at least every five minutes: not from the
+   council's record, which keeps only the last 50 finished moves, and not
+   from the wall clock, which an appliance may move forwards by years at
+   its first time sync. A crash between the rename and the ledger's save
+   leaves a tombstone the ledger never heard of: it is never removed on its
+   own, and `relish volumes` lists it for an operator. The removal is refused, and tried again on
    the next pass, while an instance of the app runs on the node, as
    `relish volumes delete` is.
 5. **Claims.** While a move holds its replica, `relish volumes delete` and

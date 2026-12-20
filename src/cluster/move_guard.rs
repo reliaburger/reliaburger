@@ -51,6 +51,10 @@ pub struct MoveGuard {
     /// `tombstones_path` when the node has a state directory.
     tombstones: crate::moves::tombstones::TombstoneLedger,
     tombstones_path: Option<PathBuf>,
+    /// When this node last counted time against its tombstones, and last
+    /// saved the ledger for that alone (monotonic).
+    tombstone_tick: Option<std::time::Instant>,
+    tombstones_saved: Option<std::time::Instant>,
 }
 
 impl MoveGuard {
@@ -283,6 +287,9 @@ impl MoveGuard {
 
 type ImportTask = tokio::task::JoinHandle<Result<(), String>>;
 
+/// How often the tombstone ledger is saved for its ageing alone.
+const TOMBSTONE_SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 /// How long a target waits for a source's manifests: the source hashes the
 /// whole volume the first time it's asked.
 const MANIFEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
@@ -331,12 +338,13 @@ impl MoveGuard {
             links.node_name,
             crate::moves::serving::switches_owed_by(&assignments.moves.incoming),
         );
-        if !self.tombstones.is_empty()
-            && let Some(volumes_dir) = self.volumes_dir(links).await
-        {
-            let outgoing = assignments.moves.outgoing.clone();
-            self.remove_due_tombstones(links, &volumes_dir, &outgoing, now_unix_ms())
-                .await;
+        if !self.tombstones.is_empty() {
+            self.keep_tombstone_time(&assignments.moves.outgoing).await;
+            if let Some(volumes_dir) = self.volumes_dir(links).await {
+                let outgoing = assignments.moves.outgoing.clone();
+                self.remove_due_tombstones(links, &volumes_dir, &outgoing)
+                    .await;
+            }
         }
         let carrying = assignments
             .moves
@@ -407,7 +415,6 @@ impl MoveGuard {
                 stop.store(true, Ordering::Relaxed);
             }
         }
-        let now = now_unix_ms();
         for order in assignments
             .moves
             .outgoing
@@ -415,7 +422,7 @@ impl MoveGuard {
             .filter(|order| !order.volumes.is_empty() && order.phase.past_activation())
         {
             match tombstone_source(&volumes_dir, order).await {
-                Ok(()) => self.note_tombstones(order, now).await,
+                Ok(()) => self.note_tombstones(order).await,
                 Err(reason) => crate::diag!(
                     "moves: can't label {}'s old volume: {reason}",
                     order.replica
@@ -426,20 +433,58 @@ impl MoveGuard {
 
     /// Note a move's tombstones in the ledger, durably, the first time this
     /// node sees them set aside.
-    async fn note_tombstones(&mut self, order: &MoveOrder, now_unix_ms: u64) {
+    async fn note_tombstones(&mut self, order: &MoveOrder) {
         let mut changed = false;
         for volume in &order.volumes {
-            changed |= self.tombstones.note(crate::moves::tombstones::Tombstone {
-                replica: order.replica.clone(),
-                id: order.id,
-                epoch: order.epoch,
-                volume: volume.clone(),
-                set_aside_at_unix_ms: now_unix_ms,
-            });
+            changed |= self
+                .tombstones
+                .note(crate::moves::tombstones::Tombstone::set_aside(
+                    order.replica.clone(),
+                    order.id,
+                    order.epoch,
+                    volume.clone(),
+                ));
+        }
+        if order.phase == MovePhase::Completed {
+            changed |= self.tombstones.complete(order.id);
         }
         if changed {
             self.save_tombstones().await;
         }
+    }
+
+    /// Start the day of each tombstone whose move the leader now lists as
+    /// completed, and count the monotonic time since the last pass against
+    /// those already started (#657 step 3 review, T1 and T2). Saved at most
+    /// every [`TOMBSTONE_SAVE_EVERY`] for the ageing alone, so a restart
+    /// loses at most that much of a tombstone's age (and only delays it).
+    async fn keep_tombstone_time(&mut self, outgoing: &[MoveOrder]) {
+        let now = std::time::Instant::now();
+        let elapsed = self
+            .tombstone_tick
+            .map(|then| now.saturating_duration_since(then))
+            .unwrap_or_default();
+        self.tombstone_tick = Some(now);
+        self.age_tombstones(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+        let mut changed = false;
+        for order in outgoing
+            .iter()
+            .filter(|order| order.phase == MovePhase::Completed)
+        {
+            changed |= self.tombstones.complete(order.id);
+        }
+        let stale = self
+            .tombstones_saved
+            .is_none_or(|saved| now.saturating_duration_since(saved) >= TOMBSTONE_SAVE_EVERY);
+        if changed || stale {
+            self.save_tombstones().await;
+            self.tombstones_saved = Some(now);
+        }
+    }
+
+    /// Count `elapsed_ms` against every tombstone whose move completed.
+    pub fn age_tombstones(&mut self, elapsed_ms: u64) {
+        self.tombstones.age(elapsed_ms);
     }
 
     async fn save_tombstones(&self) {
@@ -455,24 +500,23 @@ impl MoveGuard {
         }
     }
 
-    /// Remove the tombstones whose day has passed, through the same path
-    /// `relish volumes delete` takes (#2121): the agent refuses while an
-    /// instance of the app runs here, and the next pass asks again. A move
-    /// the leader still lists as in flight or needing recovery keeps its
-    /// tombstones whatever their age.
+    /// Remove the tombstones kept a day since their move completed,
+    /// through the same path `relish volumes delete` takes (#2121): the
+    /// agent refuses while an instance of the app runs here, and the next
+    /// pass asks again. A move that never completed keeps its tombstones,
+    /// and so does one the leader still lists as anything but completed.
     pub async fn remove_due_tombstones(
         &mut self,
         links: &VolumeLinks<'_>,
         volumes_dir: &Path,
         outgoing: &[MoveOrder],
-        now_unix_ms: u64,
     ) {
         let held = |id| {
-            outgoing.iter().any(|order| {
-                order.id == id && !matches!(order.phase, MovePhase::Completed | MovePhase::Released)
-            })
+            outgoing
+                .iter()
+                .any(|order| order.id == id && order.phase != MovePhase::Completed)
         };
-        let due = self.tombstones.due(now_unix_ms, held);
+        let due = self.tombstones.due(held);
         let mut changed = false;
         for tombstone in due {
             let mount = tombstone.mount_path();
@@ -854,13 +898,6 @@ fn tombstone_on_disk(volumes_dir: &Path, tombstone: &crate::moves::tombstones::T
     path.exists() || Path::new(&record).exists()
 }
 
-fn now_unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or_default()
-}
-
 /// Why this node, as a source, can't serve a move's volumes, if it can't.
 async fn source_refusal(
     volumes_dir: &Path,
@@ -1075,13 +1112,14 @@ mod tests {
     use crate::moves::node::{MoveOrder, NodeMoves, ReplicaGrant};
     use crate::moves::{MoveId, MovePhase};
 
-    /// A tombstone set aside `age_ms` ago for move `id`, on disk under
-    /// `volumes_dir` with the record a move's rename carries.
+    /// A tombstone of move `id` on disk under `volumes_dir`, with the
+    /// record a move's rename carries; `kept_ms` since its move completed,
+    /// or never completed.
     fn tombstone_aged(
         volumes_dir: &Path,
         id: u64,
-        age_ms: u64,
-        now: u64,
+        completed: bool,
+        kept_ms: u64,
     ) -> crate::moves::tombstones::Tombstone {
         let manager = crate::grill::volume::VolumeManager::new(volumes_dir.to_path_buf());
         let live = manager
@@ -1091,13 +1129,11 @@ mod tests {
         crate::moves::volume::tombstone(&live, MoveId(id), 2)
             .unwrap()
             .unwrap();
-        crate::moves::tombstones::Tombstone {
-            replica: web(0),
-            id: MoveId(id),
-            epoch: 2,
-            volume: "/data".into(),
-            set_aside_at_unix_ms: now - age_ms,
-        }
+        let mut tombstone =
+            crate::moves::tombstones::Tombstone::set_aside(web(0), MoveId(id), 2, "/data".into());
+        tombstone.completed = completed;
+        tombstone.retained_ms = kept_ms;
+        tombstone
     }
 
     /// An agent that answers `VolumeRemove` as the real one does, through
@@ -1134,27 +1170,36 @@ mod tests {
         (tx, asked)
     }
 
-    /// #657 step 3: a source's tombstone goes a day after it was set aside,
-    /// through the same removal `relish volumes delete` uses, whatever the
-    /// council's record of the move says by then; a younger one, and one
-    /// whose move still needs it (waiting for an operator's recovery), stay.
-    #[tokio::test]
-    async fn a_tombstone_goes_a_day_after_it_was_set_aside_unless_its_move_needs_it() {
-        let day = crate::moves::tombstones::RETENTION_MS;
-        let now = 10 * day;
-        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-        let due = tombstone_aged(dirs[0].path(), 4, day, now);
-        let young = tombstone_aged(dirs[1].path(), 5, day - 1, now);
-        let held = tombstone_aged(dirs[2].path(), 6, 2 * day, now);
-        let outgoing = vec![MoveOrder {
-            id: MoveId(6),
+    fn order(id: u64, phase: MovePhase) -> MoveOrder {
+        MoveOrder {
+            id: MoveId(id),
             replica: web(0),
             epoch: 2,
-            phase: MovePhase::RecoveryRequired,
+            phase,
             volumes: vec!["/data".into()],
             peer: Some(crate::meat::NodeId("b".into())),
             sized: false,
-        }];
+        }
+    }
+
+    /// #657 step 3: a source's tombstone goes a day after its move
+    /// completed, through the same removal `relish volumes delete` uses. A
+    /// younger one stays, and so does one whose move the leader lists as
+    /// waiting for recovery. Review T1: a move released after its target
+    /// was lost never completed, and its tombstone, perhaps the last good
+    /// copy, stays however long.
+    #[tokio::test]
+    async fn a_tombstone_goes_a_day_after_its_move_completed_and_never_if_it_didnt() {
+        let day = crate::moves::tombstones::RETENTION_MS;
+        let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+        let due = tombstone_aged(dirs[0].path(), 4, true, day);
+        let young = tombstone_aged(dirs[1].path(), 5, true, day - 1);
+        let held = tombstone_aged(dirs[2].path(), 6, true, 2 * day);
+        let released = tombstone_aged(dirs[3].path(), 7, false, 0);
+        let outgoing = vec![
+            order(6, MovePhase::RecoveryRequired),
+            order(7, MovePhase::Released),
+        ];
         let http = crate::cluster::ClusterHttp::plaintext();
         let (_directory_tx, directory) =
             tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory::default());
@@ -1162,6 +1207,7 @@ mod tests {
             (&dirs[0], &due, true),
             (&dirs[1], &young, false),
             (&dirs[2], &held, false),
+            (&dirs[3], &released, false),
         ] {
             let mut guard = MoveGuard::default();
             guard.tombstones.note(tombstone.clone());
@@ -1174,8 +1220,11 @@ mod tests {
                 node_name: "a",
                 policy: Default::default(),
             };
+            // A released move: whatever time passes, it never completes.
+            guard.keep_tombstone_time(&outgoing).await;
+            guard.age_tombstones(if tombstone.completed { 0 } else { 30 * day });
             guard
-                .remove_due_tombstones(&links, dir.path(), &outgoing, now)
+                .remove_due_tombstones(&links, dir.path(), &outgoing)
                 .await;
             let on_disk = dir
                 .path()
@@ -1187,18 +1236,42 @@ mod tests {
         }
     }
 
+    /// The day starts when the leader lists the move as completed, and is
+    /// counted in monotonic time, not read off the wall clock (review T2).
+    #[tokio::test]
+    async fn a_tombstones_day_starts_when_its_move_is_listed_completed() {
+        let day = crate::moves::tombstones::RETENTION_MS;
+        let mut guard = MoveGuard::default();
+        guard
+            .tombstones
+            .note(crate::moves::tombstones::Tombstone::set_aside(
+                web(0),
+                MoveId(4),
+                2,
+                "/data".into(),
+            ));
+        guard.age_tombstones(2 * day);
+        assert!(
+            guard.tombstones.due(|_| false).is_empty(),
+            "not completed yet"
+        );
+        guard
+            .keep_tombstone_time(&[order(4, MovePhase::Completed)])
+            .await;
+        guard.age_tombstones(day);
+        assert_eq!(guard.tombstones.due(|_| false).len(), 1);
+    }
+
     #[tokio::test]
     async fn a_tombstone_already_gone_is_forgotten_without_asking() {
         let day = crate::moves::tombstones::RETENTION_MS;
         let dir = tempfile::tempdir().unwrap();
         let mut guard = MoveGuard::default();
-        guard.tombstones.note(crate::moves::tombstones::Tombstone {
-            replica: web(0),
-            id: MoveId(4),
-            epoch: 2,
-            volume: "/data".into(),
-            set_aside_at_unix_ms: 0,
-        });
+        let mut gone =
+            crate::moves::tombstones::Tombstone::set_aside(web(0), MoveId(4), 2, "/data".into());
+        gone.completed = true;
+        gone.retained_ms = 2 * day;
+        guard.tombstones.note(gone);
         let (cmd_tx, asked) = remover(dir.path().to_path_buf());
         let http = crate::cluster::ClusterHttp::plaintext();
         let (_directory_tx, directory) =
@@ -1211,9 +1284,7 @@ mod tests {
             node_name: "a",
             policy: Default::default(),
         };
-        guard
-            .remove_due_tombstones(&links, dir.path(), &[], 2 * day)
-            .await;
+        guard.remove_due_tombstones(&links, dir.path(), &[]).await;
         assert!(guard.tombstones.is_empty());
         assert_eq!(asked.load(Ordering::Relaxed), 0);
     }
