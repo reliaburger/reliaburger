@@ -5149,6 +5149,39 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-ebpf-a_sidecar_is_held_to_its_apps_egress_allowlist",
+          "binary": "reliaburger::ebpf",
+          "test": "a_sidecar_is_held_to_its_apps_egress_allowlist",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup",
+          "binary": "reliaburger::ebpf",
+          "test": "a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere",
+          "binary": "reliaburger::ebpf",
+          "test": "no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-ebpf-egress_allowlist_still_resolves_dns",
           "binary": "reliaburger::ebpf",
           "test": "egress_allowlist_still_resolves_dns",
@@ -6051,6 +6084,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-grill-runc-tests-runc_sidecar_keeps_its_apps_network_until_it_exits",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_sidecar_keeps_its_apps_network_until_it_exits",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-grill-runc-tests-runc_a_container_cannot_use_a_network_capability_or_make_device_nodes",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_a_container_cannot_use_a_network_capability_or_make_device_nodes",
@@ -6466,6 +6510,17 @@
           "id": "legacy-ci-reliaburger-placement-a_scale_through_a_follower_converges_until_the_file_is_applied_again",
           "binary": "reliaburger::placement",
           "test": "a_scale_through_a_follower_converges_until_the_file_is_applied_again",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-placement-a_scale_leaves_the_running_replicas_alone",
+          "binary": "reliaburger::placement",
+          "test": "a_scale_leaves_the_running_replicas_alone",
           "requires": [
             "cluster-tests"
           ],
@@ -9695,6 +9750,38 @@
       "boundaries": [
         "The availability budget is each app's replica count less its deploy's max_unavailable; the cluster-wide rollout budget (#1776) isn't spent yet.",
         "The API routes and the relish commands are covered by the API and CLI unit tests, not by this case."
+      ]
+    },
+    {
+      "id": "issue-3098-drain-waits-for-requeued-chunks",
+      "issue": 3098,
+      "promise": "A drain takes a bulk run's chunks back from the drained node, the node stops their processes, and the drain's status reports the node drained only once it has: every process the node ran for those chunks is gone by then. Job tasks never appear in the node's state report, so the status reads the node's own count of live chunks. Uncordoning the node gives it the run's queued chunks again.",
+      "supported_paths": [
+        "In-process clusters on the real cluster runtime, with a task array of real host processes run through the agent's process runtime, drained, read and uncordoned through the API routes with an admin token"
+      ],
+      "cases": [
+        {
+          "id": "issue-3098-a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_back",
+          "binary": "reliaburger::cluster_task_arrays",
+          "test": "a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_back",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_task_arrays.rs",
+            "src/cluster/drain.rs",
+            "src/bun/api/drain.rs",
+            "src/bun/task_array_node.rs",
+            "src/bun/task_array_leader.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A single-attempt run's chunks are not taken back: the drain waits for them, which the task-array leader's unit tests pin."
+      ],
+      "boundaries": [
+        "Host processes only: tasks in runc containers and reusable executors go through the same take-back and the same count, but no case here runs them.",
+        "A leader change between the requeue and the node's answer is covered by the leader's unit test of the count, not by this case."
       ]
     },
     {

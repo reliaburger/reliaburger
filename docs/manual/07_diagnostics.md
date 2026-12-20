@@ -456,6 +456,7 @@ means, the numbers that decide it and the line of code that does (see
 | `health-flapping` | warning | An instance was withdrawn 4 times in an hour without a restart, so its traffic comes and goes |
 | `launch-failed` | critical | The runtime refused to launch an app |
 | `sidecar-refused` | warning | An app runs without a sidecar the node refused to start again |
+| `sidecar-crash-loop` | warning | An app runs, but a sidecar beside it is in backoff or restarting after 3 or more restarts |
 | `quota-blocked` | warning | A namespace quota keeps an app unplaced |
 | `volume-home-away` | critical | An app waits for the node holding its volume |
 | `replicas-unknown` | warning | An app's replicas are on a suspect or dead node: they may still run |
@@ -529,8 +530,8 @@ have no node.
 | `placement.volume_home` | An app with managed volumes went back to the nodes that hold them |
 | `placement.short` | Some replicas found no node, and why: the first constraint none met. With `unreachable`, the only ones missing sit on that node, which the leader can't reach: the app is unknown there, not short |
 | `placement.quota_blocked` | The namespace quota has no room for the app |
-| `placement.drain_moved` | A drain moved a replica off its node: its replacement was placed elsewhere first (that `placement.scored` names it under `leaving`), and the old replica stopped once the app had the serving replicas it needs without it. `stopped` names the replica and the node |
-| `placement.drain_blocked` | The app keeps its data on a draining node, so its replica stays and blocks the drain until `relish drain --force` or `relish uncordon`. `blocker` is `managed_volume` or `host_path` |
+| `placement.drain_moved` | A drain moved a replica off its node: its replacement was placed elsewhere first (that `placement.scored` names it under `leaving`), and the old replica stopped once the app could spare it: it wasn't serving, or enough others were. `stopped` names the replica and the node |
+| `placement.drain_blocked` | The app keeps its data on a draining node, so its replica stays and blocks the drain until `relish drain --force` or `relish uncordon`. `blocker` is `managed_volume` or `host_path`; the first four replicas are named and `more` counts the rest |
 | `placement.drain_forced` | A forced drain stopped a replica that couldn't move. Its data stays on the node, nothing starts it elsewhere, and it starts there again once the drain ends |
 | `restart.process_exited` | The process stopped, so the node restarted it within the restart budget, after the backoff |
 | `restart.start_failed` | The runtime couldn't start the instance, so the node cleaned up and tried again |
@@ -546,11 +547,13 @@ have no node.
 | `deploy.refused.owner` | The apply named an owner the caller can't speak for |
 | `deploy.refused.council` | The council refused the write: a lease, an owner elsewhere, a quota |
 
-A placement on a cluster with cordoned nodes says so. `placement.scored`,
+A placement that a cordon changed says so. `placement.scored`,
 `placement.jobs_yield_to_apps`, `placement.daemon` and `placement.short` carry
-`cordoned`, the nodes left out and why, as in `node-2 (drain), node-3
-(operator, upgrade)`. So "no room" on a cluster with a drained node explains
-itself. [Taking a node out of service](12_operations.md#taking-a-node-out-of-service)
+`cordoned` when a cordoned node could otherwise have run the app: the nodes
+and why, as in `node-2 (drain), node-3 (operator, upgrade)`, the first four by
+name and the rest as a count. A cordoned node the app couldn't have used
+anyway, for want of room or a label, isn't listed. So "no room" on a cluster
+with a drained node explains itself. [Taking a node out of service](12_operations.md#taking-a-node-out-of-service)
 shows a drain's whole timeline.
 
 The leader records one placement decision per app per change; a pass that

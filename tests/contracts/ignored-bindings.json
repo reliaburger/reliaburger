@@ -163,6 +163,12 @@
   },
   {
     "source": "src/grill/runc.rs",
+    "function": "runc_sidecar_keeps_its_apps_network_until_it_exits",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_sidecar_keeps_its_apps_network_until_it_exits"
+  },
+  {
+    "source": "src/grill/runc.rs",
     "function": "runc_a_container_cannot_use_a_network_capability_or_make_device_nodes",
     "binary": "reliaburger",
     "test": "grill::runc::tests::runc_a_container_cannot_use_a_network_capability_or_make_device_nodes"
@@ -868,6 +874,24 @@
     "function": "a_sidecar_is_held_to_its_apps_namespace",
     "binary": "reliaburger::ebpf",
     "test": "a_sidecar_is_held_to_its_apps_namespace"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "a_sidecar_is_held_to_its_apps_egress_allowlist",
+    "binary": "reliaburger::ebpf",
+    "test": "a_sidecar_is_held_to_its_apps_egress_allowlist"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup",
+    "binary": "reliaburger::ebpf",
+    "test": "a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere",
+    "binary": "reliaburger::ebpf",
+    "test": "no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere"
   },
   {
     "source": "tests/ebpf.rs",
@@ -1735,6 +1759,12 @@
   },
   {
     "source": "tests/placement.rs",
+    "function": "a_scale_leaves_the_running_replicas_alone",
+    "binary": "reliaburger::placement",
+    "test": "a_scale_leaves_the_running_replicas_alone"
+  },
+  {
+    "source": "tests/placement.rs",
     "function": "apply_wait_returns_once_the_apps_run_and_names_what_never_does",
     "binary": "reliaburger::placement",
     "test": "apply_wait_returns_once_the_apps_run_and_names_what_never_does"
@@ -2506,6 +2536,12 @@
     "function": "killing_attempts_mid_array_still_completes_every_task",
     "binary": "reliaburger::cluster_task_arrays",
     "test": "killing_attempts_mid_array_still_completes_every_task"
+  },
+  {
+    "source": "tests/cluster_task_arrays.rs",
+    "function": "a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_back",
+    "binary": "reliaburger::cluster_task_arrays",
+    "test": "a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_back"
   },
   {
     "source": "tests/owned_task_arrays.rs",

@@ -965,6 +965,13 @@ impl StateMachineInner {
                     return Some(CouncilResponse::Refused { reason: refusal });
                 }
                 self.state.cordons.clear(node_id, *reason);
+                // The operator's uncordon puts the node back into service,
+                // so it ends the node's drain in the same entry.
+                if *reason == crate::cluster::cordon::CordonReason::Operator
+                    && self.state.drains.remove(node_id).is_some()
+                {
+                    self.sync_drain_cordons();
+                }
             }
             RaftRequest::DrainStart {
                 node_id,
@@ -1003,10 +1010,6 @@ impl StateMachineInner {
                         forced_stops,
                     },
                 );
-                self.sync_drain_cordons();
-            }
-            RaftRequest::DrainEnd { node_id } => {
-                self.state.drains.remove(node_id);
                 self.sync_drain_cordons();
             }
             RaftRequest::AppSpec { app_id, spec } => {
@@ -10824,25 +10827,53 @@ mod tests {
             Some("bob")
         );
 
+        // #3098: one entry ends the drain and clears the operator's cordon.
         assert_eq!(
-            inner.apply_request(&RaftRequest::DrainEnd {
-                node_id: "n1".into()
-            }),
+            inner.apply_request(&uncordon("n1", CordonReason::Operator)),
             None
         );
         assert!(inner.state.drains.is_empty());
-        assert!(!inner.state.cordons.holds("n1", CordonReason::Drain));
         assert!(
-            inner.state.cordons.holds("n1", CordonReason::Operator),
-            "ending the drain leaves the operator's own cordon"
+            inner.state.cordons.is_empty(),
+            "the drain mark and the operator's went in the same entry"
         );
-        // Ending it again changes nothing: a retried uncordon lands.
+        // Uncordoning again changes nothing: a retried uncordon lands.
         assert_eq!(
-            inner.apply_request(&RaftRequest::DrainEnd {
-                node_id: "n1".into()
-            }),
+            inner.apply_request(&uncordon("n1", CordonReason::Operator)),
             None
         );
+    }
+
+    /// #3098: `relish drain` with no `relish cordon` before it leaves no
+    /// operator mark, and uncordon still ends the drain. Another
+    /// subsystem's mark is not the operator's to clear, and stays.
+    #[test]
+    fn uncordon_ends_a_drain_with_no_operator_cordon_and_leaves_other_marks() {
+        let mut inner = StateMachineInner::default();
+        inner
+            .state
+            .cordons
+            .set("n1", CordonReason::Upgrade, "upgrade up-1", 1);
+        inner.apply_request(&drain_start("n1", "bob", 600, true));
+        inner.apply_request(&drain_start("n2", "bob", 600, false));
+
+        assert_eq!(
+            inner.apply_request(&uncordon("n1", CordonReason::Operator)),
+            None
+        );
+        assert!(!inner.state.drains.contains_key("n1"));
+        assert!(!inner.state.cordons.holds("n1", CordonReason::Drain));
+        assert!(inner.state.cordons.holds("n1", CordonReason::Upgrade));
+        assert!(
+            inner.state.cordons.holds("n2", CordonReason::Drain),
+            "another node's drain is untouched"
+        );
+        // The drain's own mark still can't be cleared directly: that would
+        // leave its record behind.
+        assert!(is_refused(
+            inner.apply_request(&uncordon("n2", CordonReason::Drain))
+        ));
+        assert!(inner.state.drains.contains_key("n2"));
     }
 
     #[test]

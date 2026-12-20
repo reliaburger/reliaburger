@@ -513,8 +513,19 @@ relish drain status node-2
 relish uncordon node-2
 ```
 
+`node-2` stands for the node's name as `relish nodes` lists it. On a
+quickstart cluster that looks like `rb-b61af60035e1-2`: the `node-2` and `2`
+that `relish local stop` takes are its own shorthand for the VMs on your
+laptop, and the cluster doesn't know them. A name the cluster doesn't have
+gets a refusal that lists the ones it does:
+
+```text
+no live node named node-2: the live nodes are rb-b61af60035e1-1, rb-b61af60035e1-2, rb-b61af60035e1-3 (relish nodes lists them)
+```
+
 `relish cordon` keeps new work off the node. What it already runs stays where
-it is. `relish nodes` names the cordon and who set it.
+it is. `relish nodes` names the cordon and who set it, by the name of their
+token (the audit log has the token's id).
 
 `relish drain` cordons the node and moves what can move. For each replica on
 it, the leader starts a replacement on another node first and stops the old
@@ -539,12 +550,26 @@ Some work can't move, and the drain names it instead of breaking it:
 - A daemon set's copy **stays**: it runs on every node by design.
 - Job work isn't moved. The node takes no new grants. Chunks of a run that
   replays at least once (a task array, or a job with `replay_unknown`) go back
-  to the queue; a single-attempt run's chunks are waited for until they finish.
+  to the queue, and another node runs them from the start. The drained node
+  hears at the leader's next task sync, about a second later, and stops their
+  tasks. Whatever those chunks had done there is done again elsewhere, so a
+  drain costs a bulk run the unfinished chunks the node held. A
+  single-attempt run's chunks are waited for until they finish.
 
 `relish drain` follows the drain and prints a line whenever it changes. A
-node is drained only once its own report shows it has stopped what moved,
-after each replica's stop grace and `pre_stop` hook, so `stopping` lines can
-follow the last `moving` one. It stops when the node is drained (exit 0), when the timeout passes, or when only
+node is drained only once it says itself that it has stopped what moved. For
+a replica that's its own report, after the replica's stop grace and
+`pre_stop` hook, so `stopping` lines can follow the last `moving` one. For a
+requeued chunk it's the node's count of the job chunks it still runs
+(`job_chunks_running`), which it sends the leader about once a second: the
+queue has the chunk back at once, but the node isn't drained until that
+count is zero, and until then the status says so:
+
+```text
+  stopping 2 job chunks: back in the queue for another node, and node-2 is still stopping their tasks
+```
+
+`relish drain` stops when the node is drained (exit 0), when the timeout passes, or when only
 blocked work is left (both exit 1). Either way the node stays cordoned, and a
 timeout stops nothing: the moves carry on and `relish drain status` lists
 what's left. `--no-wait` starts the drain and returns.
@@ -560,7 +585,9 @@ only work that can't move is left: `relish drain node-2 --force` stops it and le
 `--force` stops the blocked workloads. Their data stays on the node, and they
 stay stopped (not started anywhere else on an empty volume) until you
 uncordon the node; then a volume app goes back to its data. The status lists
-each under `stopped`, never as moved.
+each under `stopped`, never as moved. Until the node has finished stopping
+one, the status lists it under `stopping` too, and the node isn't drained
+yet.
 
 `relish uncordon` ends the drain and clears your cordon. A node an upgrade, an
 OS rollout or a fault also holds stays cordoned until that clears too, and the
@@ -585,16 +612,18 @@ node back. Read it from the bottom:
 TIME (UTC)            SOURCE  KIND        RULE OR ACTION            NODE          APP                       MESSAGE
 2027-01-15 08:02:20   event   placement   placement.volume_home     node-1        db                        placed default/db: default__db-0 on node-2
 2027-01-15 08:02:10   event   drain       -                         node-2        -                         drain of node-2 ended: the node was drained; the 1 replica it stopped by --force starts there again
+2027-01-15 08:02:00   event   cordon      -                         node-2        -                         node-2 uncordoned: a drain's cordon cleared (set by alice), the last it held
 2027-01-15 08:01:50   event   operation   node.uncordoned           node-1        -                         node.uncordoned node-2 by alice
 2027-01-15 08:01:40   event   drain       -                         node-2        -                         node-2 is drained after 10m20s: 1 replica stopped by --force with its data left in place; it stays cordoned until relish uncordon node-2
 2027-01-15 08:01:30   event   placement   placement.drain_forced    node-2        db                        forced drain of node-2 stops default__db-0, not moved: its data stays in a managed volume there, and it starts there again after uncordon
 2027-01-15 08:01:20   event   drain       -                         node-2        -                         drain of node-2 started again, forced: 1 replica to stop where it is
 2027-01-15 08:01:10   event   operation   node.drain_started        node-1        -                         node.drain_started node-2 by alice (timeout 1h, forced)
 2027-01-15 08:01:00   event   drain       -                         node-2        -                         drain of node-2 timed out after 10m with 1 replica blocked: the node stays cordoned, the moves carry on and nothing blocked was stopped
-2027-01-15 08:00:50   event   placement   placement.drain_moved     node-1        web                       moved default/web off node-2, which is draining: stopped default__web-0 there, and the app has the serving replicas it needs without it
+2027-01-15 08:00:50   event   placement   placement.drain_moved     node-1        web                       moved default/web off node-2, which is draining: stopped default__web-0 there, which the app can spare
 2027-01-15 08:00:40   event   placement   placement.scored          node-1        web                       placed default/web: default__web-1 on node-1
 2027-01-15 08:00:30   event   placement   placement.drain_blocked   node-2        db                        default/db blocks the drain of node-2: default__db-0 keeps its data in a managed volume there, and stays until --force or uncordon
 2027-01-15 08:00:20   event   drain       -                         node-2        -                         drain of node-2 started: 1 replica to move, 1 replica blocked
+2027-01-15 08:00:10   event   cordon      -                         node-2        -                         node-2 cordoned by a drain (set by alice): it takes no new work
 2027-01-15 08:00:00   event   operation   node.drain_started        node-1        -                         node.drain_started node-2 by alice (timeout 10m)
 ```
 
@@ -605,9 +634,9 @@ the drain found on the node, that it timed out and with what left, that the
 node is drained, and how things stood when the drain ended. The `placement`
 lines are the scheduler's decisions about one app, each with a rule that
 `relish agent explain --placement db` reads back with its evidence
-([the rules](07_diagnostics.md#decisions-and-their-rules)). A `cordon` line
-(left out above) marks each reason a node is cordoned for as it's set and
-cleared.
+([the rules](07_diagnostics.md#decisions-and-their-rules)). The `cordon` lines
+mark each reason a node is cordoned for as it's set and cleared, with the
+name of the token that set it.
 
 `relish timeline --app web` shows the same drain from one app's side: its own
 decisions, and the drain's lines for as long as the drain touched it. A forced

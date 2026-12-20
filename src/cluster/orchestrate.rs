@@ -565,7 +565,7 @@ pub fn spawn_leader_scheduler(
             };
             let mut capacity_request = capacity_request;
             let mut plans = 0;
-            let (quota_blocked, unschedulable) = loop {
+            let (quota_blocked, unschedulable, cordoned_out) = loop {
                 plans += 1;
                 // Build the cache ONCE per pass, mark the cordoned nodes, and
                 // plan every app against a single mutable reservation view so
@@ -620,6 +620,7 @@ pub fn spawn_leader_scheduler(
                     unschedulable,
                     provenance,
                     drain_moves,
+                    cordoned_out,
                     deferred,
                 } = plan_pass(
                     &mut cache,
@@ -732,7 +733,7 @@ pub fn spawn_leader_scheduler(
                         }
                     }
                 }
-                break (quota_blocked, unschedulable);
+                break (quota_blocked, unschedulable, cordoned_out);
             };
             // Why an app isn't placed is durable council state, so any node
             // can answer `relish status`. Written only when it changes.
@@ -751,7 +752,7 @@ pub fn spawn_leader_scheduler(
             if let Some(update) = unschedulable_update(&desired.unschedulable, &unschedulable) {
                 match council.write_within(SCHEDULER_WRITE_TIMEOUT, update).await {
                     Ok(_) => {
-                        let short = shortfall_events(&changes, &desired, &alive);
+                        let short = shortfall_events(&changes, &desired, &alive, &cordoned_out);
                         record_placement_events(short, events.as_ref()).await
                     }
                     Err(e) => crate::diag!("scheduler: failed to record unschedulable apps: {e}"),
@@ -930,6 +931,10 @@ pub struct PassPlan {
     /// The replicas each decision stops because a drain moved them off
     /// their node (#659), recorded with the placements like `provenance`.
     pub drain_moves: BTreeMap<crate::meat::types::AppId, crate::bun::decisions::Decision>,
+    /// For each app the pass left short, the cordoned nodes that could
+    /// otherwise have run it, as [`cordoned_evidence`] words them; an app
+    /// no cordon held back isn't here (#659).
+    pub cordoned_out: BTreeMap<crate::meat::types::AppId, String>,
     /// Apps that needed a decision but didn't fit in this pass, because it
     /// reached [`crate::meat::types::MAX_PASS_DECISIONS`] or
     /// [`crate::meat::types::MAX_PASS_PLACEMENTS`]. The next pass plans them
@@ -1063,6 +1068,7 @@ fn shortfall_events(
     changes: &[ShortfallChange],
     desired: &crate::council::types::DesiredState,
     alive: &HashSet<NodeId>,
+    cordoned_out: &BTreeMap<crate::meat::types::AppId, String>,
 ) -> Vec<PlacementEvent> {
     use crate::bun::events::EventSeverity;
 
@@ -1079,8 +1085,7 @@ fn shortfall_events(
                     .with("reason", reason)
                     .with("placed", short.placed)
                     .with("wanted", short.wanted);
-                let cordoned = cordoned_evidence(&desired.cordons);
-                if !cordoned.is_empty() {
+                if let Some(cordoned) = cordoned_out.get(app_id) {
                     decision = decision.with("cordoned", cordoned);
                 }
                 let unreachable = kept_on_unreachable(desired, app_id, short, alive);
@@ -1394,12 +1399,41 @@ pub(crate) async fn record_cordon_events(
     }
 }
 
-/// The cordoned nodes, each with every reason it's cordoned for, as a
-/// placement decision's `cordoned` evidence: `n1 (drain), n2 (operator,
-/// upgrade)`. Empty when no node is cordoned.
-fn cordoned_evidence(cordons: &crate::cluster::cordon::Cordons) -> String {
-    cordons
+/// How many nodes a decision's `cordoned` evidence names before it counts
+/// the rest.
+const CORDONED_LISTED: usize = 4;
+
+/// The cordoned nodes that could otherwise have run a workload with
+/// `requirements`, each with every reason it's cordoned for, as a placement
+/// decision's `cordoned` evidence: `n1 (drain), n2 (operator, upgrade)`.
+/// Empty when no cordon changed what the scheduler could choose.
+fn cordoned_evidence(
+    cache: &ClusterStateCache,
+    cordons: &crate::cluster::cordon::Cordons,
+    requirements: &crate::meat::filter::WorkloadRequirements,
+) -> String {
+    let mut held_back: Vec<&str> = cache
         .nodes()
+        .filter(|node| node.cordoned && cordons.is_cordoned(&node.node_id.0))
+        .filter(|node| {
+            // The same node, were it not cordoned. A reason that moves work
+            // also made it not ready (`apply_cordons`), so that is undone
+            // too; the cache no longer says whether it was ready before, so
+            // a draining node that's also unwell is named all the same.
+            let mut open = (*node).clone();
+            open.cordoned = false;
+            if cordons.moves_work(&node.node_id.0) {
+                open.ready = true;
+            }
+            crate::meat::filter::passes_filter(requirements, &open, None)
+        })
+        .map(|node| node.node_id.0.as_str())
+        .collect();
+    held_back.sort_unstable();
+    let more = held_back.len().saturating_sub(CORDONED_LISTED);
+    let named: Vec<String> = held_back
+        .iter()
+        .take(CORDONED_LISTED)
         .map(|node| {
             let reasons: Vec<String> = cordons
                 .of_node(node)
@@ -1408,8 +1442,12 @@ fn cordoned_evidence(cordons: &crate::cluster::cordon::Cordons) -> String {
                 .collect();
             format!("{node} ({})", reasons.join(", "))
         })
-        .collect::<Vec<_>>()
-        .join(", ")
+        .collect();
+    if more == 0 {
+        named.join(", ")
+    } else {
+        format!("{} and {more} more", named.join(", "))
+    }
 }
 
 /// `placement` as a decision's evidence names it: `default__web-0 on n1`.
@@ -1495,12 +1533,11 @@ fn drain_move_events(
                 .collect();
             let nodes: Vec<&str> = evidence("draining").split(", ").collect();
             let message = format!(
-                "moved {app_id} off {}, which {} draining: stopped {} there, and the app has \
-                 the serving replicas it needs without {}",
+                "moved {app_id} off {}, which {} draining: stopped {} there, which the app \
+                 can spare",
                 nodes.join(" and "),
                 if nodes.len() == 1 { "is" } else { "are" },
                 stopped.join(", "),
-                if stopped.len() == 1 { "it" } else { "them" },
             );
             PlacementEvent {
                 app_id,
@@ -1556,7 +1593,13 @@ fn drain_statuses(
                         .collect::<Vec<_>>()
                 })
                 .or_else(|| (!live.contains(&node_id)).then(Vec::new));
-            let status = crate::cluster::drain::status(desired, node, now_unix_secs, runs)?;
+            // TODO(#659): the node's live job chunks, from the task-array
+            // leader's last sync, as the API's drain status counts them.
+            let activity = runs.map(|replicas| crate::cluster::drain::NodeActivity {
+                replicas,
+                job_chunks: 0,
+            });
+            let status = crate::cluster::drain::status(desired, node, now_unix_secs, activity)?;
             Some((node.clone(), status))
         })
         .collect()
@@ -1706,7 +1749,7 @@ pub fn plan_pass(
     let mut unschedulable = BTreeMap::new();
     let mut provenance = BTreeMap::new();
     let mut drain_moves = BTreeMap::new();
-    let cordoned = cordoned_evidence(&desired.cordons);
+    let mut cordoned_out = BTreeMap::new();
     // What this pass will commit, held under the council's admission limits
     // (#2366). The pass is one Raft entry, refused whole when it's over
     // either; since every pass plans from committed state, the same
@@ -1909,11 +1952,13 @@ pub fn plan_pass(
                     .filter(|p| liveness.keeps(app_id, p, spec, cache))
                     .cloned()
                     .collect();
-                // With more than it wants (a scale-down, or an uncordon
-                // part-way through a drain's surge), it keeps the serving
-                // replicas first, then the lowest ordinals: a surge's
-                // replacement may hold a lower ordinal than the old
-                // replica it hasn't yet taken over from (the review of #3090).
+                // The rule for every fixed-replica app with more than it
+                // wants (a scale-down, or an uncordon part-way through a
+                // drain's surge): keep the serving replicas first, then
+                // the lowest ordinals. A surge's replacement may hold a
+                // lower ordinal than the old replica it hasn't yet taken
+                // over from (the review of #3090), and a scale-down
+                // shouldn't retire a healthy replica to keep a failing one.
                 holding
                     .sort_by_key(|p| (!cache.is_serving(&p.node_id, app_id, p.ordinal), p.ordinal));
                 holding.truncate(want);
@@ -1968,6 +2013,11 @@ pub fn plan_pass(
         // it back afterwards (Rust move semantics — no shared &mut alias).
         // Every replica it placed stays reserved, even when some found no
         // node: those run, and later apps in the pass must see them (D29).
+        let cordoned = cordoned_evidence(
+            cache,
+            &desired.cordons,
+            &crate::meat::filter::WorkloadRequirements::for_app(spec, dns_required),
+        );
         let mut scheduler = Scheduler::new(std::mem::take(cache))
             .with_dns_required(dns_required)
             .with_daemon_credit(committed_footprints(desired, app_id));
@@ -2012,6 +2062,9 @@ pub fn plan_pass(
             cache,
         );
         if let Some(unplaced) = unplaced {
+            if !cordoned.is_empty() {
+                cordoned_out.insert(app_id.clone(), cordoned.clone());
+            }
             unschedulable.insert(
                 app_id.clone(),
                 crate::meat::types::Unschedulable {
@@ -2081,6 +2134,7 @@ pub fn plan_pass(
         unschedulable,
         provenance,
         drain_moves,
+        cordoned_out,
         deferred,
     }
 }
@@ -5063,9 +5117,10 @@ mod tests {
              [[sidecar]]\nname = \"logs\"\ncommand = [\"/bin/ship\"]\n",
         );
         let one_sidecar = Duration::from_secs(10) + confirmation * 4;
+        // And one ask that releases the app's network after them (#1315).
         assert_eq!(
             retirement_deadline(base, Some(&state), confirmation),
-            base + one_sidecar * 2
+            base + one_sidecar * 2 + confirmation
         );
     }
 
@@ -9620,6 +9675,8 @@ image = "web:v1"
         assert_eq!(ordinals[2], (2, "n3"));
     }
 
+    /// With nothing to choose between the replicas (here none is reported
+    /// serving; the same holds when all are), a scale-down goes by ordinal.
     #[test]
     fn a_scale_down_retires_the_highest_ordinals() {
         let app = AppId::new("frontend", "default");
@@ -9638,6 +9695,43 @@ image = "web:v1"
 
         assert_eq!(decisions.len(), 1, "{decisions:?}");
         assert_eq!(ordinals_of(&decisions[0]), [(0, "n1"), (1, "n2")]);
+    }
+
+    /// #3098: the rule for an app with more placements than it wants is
+    /// general, not the drain's own. A plain scale-down keeps the replicas
+    /// that serve before lower ordinals that don't, so it never retires a
+    /// healthy replica to keep a failing one. The survivors' ordinals then
+    /// have a gap, and the next scale-up fills it.
+    #[test]
+    fn a_scale_down_keeps_serving_replicas_before_lower_ordinals() {
+        let app = AppId::new("frontend", "default");
+        let mut desired = DesiredState::default();
+        desired.scheduling.insert(
+            app.clone(),
+            placed_as(&app_spec(100, 2), &[("n1", 0), ("n2", 1), ("n3", 2)]),
+        );
+        desired.apps.insert(app.clone(), app_spec(100, 2));
+        let (mut cache, alive) = three_node_cache();
+        // Replica 0 is failing its health check; 1 and 2 serve.
+        cache.record_serving_instance(&NodeId::new("n2"), &app, 1);
+        cache.record_serving_instance(&NodeId::new("n3"), &app, 2);
+
+        let decisions =
+            plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
+
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!(ordinals_of(&decisions[0]), [(1, "n2"), (2, "n3")]);
+
+        // Scaled back up to three, the new replica takes the free ordinal 0.
+        desired
+            .scheduling
+            .insert(app.clone(), decisions[0].placements.clone());
+        desired.apps.insert(app.clone(), app_spec(100, 3));
+        let decisions =
+            plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        let numbers: Vec<u32> = ordinals_of(&decisions[0]).iter().map(|o| o.0).collect();
+        assert_eq!(numbers, [0, 1, 2]);
     }
 
     /// A rolling deploy changes the spec, not the placements; a resize is the
@@ -9869,6 +9963,7 @@ image = "web:v1"
             ],
             &DesiredState::default(),
             &HashSet::new(),
+            &BTreeMap::new(),
         );
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].details["rule"], "placement.short");
@@ -9908,6 +10003,7 @@ image = "web:v1"
             ],
             &desired,
             &alive,
+            &BTreeMap::new(),
         );
         assert_eq!(
             events[0].message,
@@ -11694,8 +11790,8 @@ image = "web:v1"
         assert_eq!(events[0].severity, crate::bun::events::EventSeverity::Info);
         assert_eq!(
             events[0].message,
-            "moved default/web off n1, which is draining: stopped default__web-0 there, and \
-             the app has the serving replicas it needs without it"
+            "moved default/web off n1, which is draining: stopped default__web-0 there, which \
+             the app can spare"
         );
     }
 
@@ -11720,35 +11816,144 @@ image = "web:v1"
         assert!(plan.drain_moves.is_empty(), "{:?}", plan.drain_moves);
     }
 
-    /// An app that's short says which nodes were left out as cordoned, so
+    /// An app that's short says which cordoned nodes could have run it, so
     /// "no room" on a cluster with a drained node explains itself.
     #[test]
-    fn a_short_app_names_the_cordoned_nodes() {
+    fn a_short_app_names_the_cordoned_nodes_that_could_have_run_it() {
         let app = AppId::new("web", "default");
         let mut desired = DesiredState::default();
-        desired.apps.insert(app.clone(), app_spec(100, 2));
+        desired.apps.insert(app.clone(), app_spec(3000, 2));
         drain_node(&mut desired, "n1", false);
-        let short = crate::meat::types::Unschedulable {
-            placed: 1,
-            wanted: 2,
-            reason: crate::meat::types::UnplacedReason::NoRoom,
+        let alive = HashSet::from(["n1", "n2"].map(NodeId::new));
+        let fresh = |desired: &DesiredState| {
+            let mut cache = ClusterStateCache::new();
+            for name in ["n1", "n2"] {
+                cache.set_node(sched_node(name, 4000, BTreeMap::new()));
+            }
+            crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
+            cache
         };
+        // One replica fits on n2; the other would have fitted on n1.
+        let plan = provenance_of(&mut fresh(&desired), &desired, alive.clone());
+        let short = plan.unschedulable[&app];
+        assert_eq!(plan.cordoned_out[&app], "n1 (drain)");
         let events = shortfall_events(
             &[ShortfallChange::Started(app.clone(), short)],
             &desired,
-            &HashSet::from(["n1", "n2"].map(NodeId::new)),
+            &alive,
+            &plan.cordoned_out,
         );
         assert_eq!(events[0].details["rule"], "placement.short");
         assert_eq!(events[0].details["cordoned"], "n1 (drain)");
 
         // With no node cordoned, the key is absent.
         desired.cordons = Default::default();
+        desired.drains.clear();
+        desired.apps.insert(app.clone(), app_spec(3000, 3));
+        let plan = provenance_of(&mut fresh(&desired), &desired, alive.clone());
+        assert!(plan.cordoned_out.is_empty());
         let events = shortfall_events(
-            &[ShortfallChange::Started(app, short)],
+            &[ShortfallChange::Started(
+                app.clone(),
+                plan.unschedulable[&app],
+            )],
             &desired,
-            &HashSet::from(["n1", "n2"].map(NodeId::new)),
+            &alive,
+            &plan.cordoned_out,
         );
         assert!(!events[0].details.contains_key("cordoned"));
+    }
+
+    /// #3004: evidence costs room in the events ring, so a decision names
+    /// only the cordoned nodes that changed what the scheduler could
+    /// choose. A cordoned node the app couldn't have run on anyway (no
+    /// room, the wrong labels) is no part of why it went where it did.
+    #[test]
+    fn a_cordoned_node_that_could_not_run_the_app_is_not_evidence() {
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), app_spec(3000, 1));
+        desired.cordons.set(
+            "n1",
+            crate::cluster::cordon::CordonReason::Operator,
+            "alice",
+            1,
+        );
+        let mut cache = ClusterStateCache::new();
+        // n1 is cordoned and too small for the app; n2 takes it.
+        cache.set_node(sched_node("n1", 1000, BTreeMap::new()));
+        cache.set_node(sched_node("n2", 4000, BTreeMap::new()));
+        crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
+        let plan = provenance_of(
+            &mut cache,
+            &desired,
+            HashSet::from(["n1", "n2"].map(NodeId::new)),
+        );
+        let placed = plan.provenance[&app].clone().into_details();
+        assert_eq!(placed["rule"], "placement.scored");
+        assert!(!placed.contains_key("cordoned"), "{placed:?}");
+    }
+
+    /// #3004: a rollout that cordons half a big cluster mustn't put every
+    /// node's name on every placement. The list names four and counts the
+    /// rest.
+    #[test]
+    fn the_cordoned_evidence_names_four_nodes_and_counts_the_rest() {
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), app_spec(100, 1));
+        let mut cache = ClusterStateCache::new();
+        let names: Vec<String> = (1..=8).map(|index| format!("n{index}")).collect();
+        for name in &names {
+            cache.set_node(sched_node(name, 4000, BTreeMap::new()));
+        }
+        for name in &names[..7] {
+            desired.cordons.set(
+                name,
+                crate::cluster::cordon::CordonReason::Operator,
+                "alice",
+                1,
+            );
+        }
+        crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
+        let alive: HashSet<NodeId> = names.iter().map(NodeId::new).collect();
+        let plan = provenance_of(&mut cache, &desired, alive);
+        let placed = plan.provenance[&app].clone().into_details();
+        assert_eq!(
+            placed["cordoned"],
+            "n1 (operator), n2 (operator), n3 (operator), n4 (operator) and 3 more"
+        );
+    }
+
+    /// The move's sentence has to be true of a replica that wasn't serving
+    /// too: the pass stops such a replica whether or not the app has the
+    /// replicas it needs, because it adds nothing to them.
+    #[test]
+    fn a_drains_move_of_a_replica_that_was_not_serving_says_nothing_untrue() {
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), app_spec(100, 1));
+        // Surged already: the old replica on n1, its replacement on n2.
+        desired
+            .scheduling
+            .insert(app.clone(), placed_on(&["n1", "n2"]));
+        drain_node(&mut desired, "n1", false);
+        // n1 reports its replica not serving; the replacement isn't yet
+        // either, so the app has nothing serving at all.
+        let mut cache = three_nodes();
+        crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
+        let plan = provenance_of(
+            &mut cache,
+            &desired,
+            HashSet::from(["n1", "n2", "n3"].map(NodeId::new)),
+        );
+        assert_eq!(placed_pairs(&plan.decisions, &app), [("n2".to_string(), 1)]);
+        let events = drain_move_events(plan.drain_moves);
+        assert_eq!(
+            events[0].message,
+            "moved default/web off n1, which is draining: stopped default__web-0 there, which \
+             the app can spare"
+        );
     }
 
     /// The leader's tick records a drain's changes in its events ring: the

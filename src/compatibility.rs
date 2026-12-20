@@ -477,6 +477,12 @@ pub struct Compatibility {
 /// `author` (its token's kind and an agent's sponsor) in `FaultRequest`,
 /// the fault registry's `FaultRule` and every `FaultSummary` nodes exchange
 /// when they route, list or clear faults.
+/// A sidecar's own stop settings (#1315): `stop_signal`, `stop_grace`,
+/// `pre_stop` and `pre_stop_timeout` on `SidecarSpec`, in every applied
+/// config the council stores and every app spec nodes exchange, and the
+/// stop policy they make in a sidecar's runtime spec and adoption record.
+/// An older node refuses a spec with the fields; this bump already keeps
+/// it out of the cluster.
 /// A fault's type as data (#2353): `FaultSummary`, each row of `GET
 /// /v1/fault` and of a routed injection's answer, carries a required
 /// `kind`, the fault's `FaultType`, beside the `fault_type` text. The
@@ -495,9 +501,17 @@ pub struct Compatibility {
 /// and `Uncordon`, and `UnplacedReason::EveryNodeCordoned`. An older node
 /// can't read the entry or the snapshot; this bump already keeps it out.
 /// Drains (#656): `DesiredState::drains` (no serde default), the `drain`
-/// cordon reason, and `RaftRequest::DrainStart` and `DrainEnd`; and
+/// cordon reason, and `RaftRequest::DrainStart`; and
 /// `DrainStatus::stopping` and `awaiting_report`, which a follower relays
 /// from the leader's answer to `GET /v1/nodes/{node}/drain`.
+/// Uncordon in one entry (#3098): `RaftRequest::Uncordon` of the operator's
+/// reason also ends the node's drain, and `RaftRequest::DrainEnd`, which
+/// earlier 0.4.1 train builds wrote, is gone. A council log holding one
+/// doesn't load; before 1.0 that cluster starts fresh.
+/// A drain's job work (#3098): `NodeSyncResponse::live_chunks`, required in
+/// every node's answer to the leader's task sync, so a leader can't take an
+/// answer without it for "runs nothing"; and
+/// `DrainStatus::job_chunks_running`, relayed like the two above.
 /// Drains in the timeline (#659): the `drain` event kind, which nodes
 /// exchange in `GET /v1/events` and a follower can't decode before this
 /// release. Nothing durable carries it: the audit log never records one.

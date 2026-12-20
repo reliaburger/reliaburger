@@ -425,8 +425,8 @@ pub enum RaftRequest {
     /// entry, so whoever writes this checks the node is a member first.
     ///
     /// `POST /v1/nodes/{node}/cordon` (#656, `src/bun/api/drain.rs`) is
-    /// that writer: it takes `set_by` from the request's authenticated
-    /// principal, never from the request body, stamps `set_at_unix_ms` from
+    /// that writer: it takes `set_by` from the name of the request's
+    /// authenticated principal, never from the request body, stamps `set_at_unix_ms` from
     /// the leader's clock as `DecommissionNode` does, and refuses a node
     /// that isn't a gossip member.
     Cordon {
@@ -439,6 +439,11 @@ pub enum RaftRequest {
     /// uncordon clears the operator mark. The node stays cordoned while it
     /// holds any other reason. Clearing a reason it doesn't hold changes
     /// nothing.
+    ///
+    /// Clearing the operator's reason is `relish uncordon`, which puts the
+    /// node back into service, so the same entry also ends the node's drain
+    /// if it has one: it forgets the record and clears the drain mark
+    /// (#3098). One entry, so no crash leaves the node half put back.
     Uncordon {
         node_id: String,
         reason: crate::cluster::cordon::CordonReason,
@@ -447,8 +452,8 @@ pub enum RaftRequest {
     /// the council records the drain and, in the same entry, cordons the
     /// node for [`crate::cluster::cordon::CordonReason::Drain`], which moves
     /// its work. With `force`, the replicas that can't move are recorded as
-    /// stopped, and stay stopped until the drain ends. Refused for a
-    /// retired node.
+    /// stopped, and stay stopped until the drain ends, which
+    /// [`RaftRequest::Uncordon`] does. Refused for a retired node.
     DrainStart {
         node_id: String,
         set_by: String,
@@ -456,9 +461,6 @@ pub enum RaftRequest {
         timeout_secs: u64,
         force: bool,
     },
-    /// End a node's drain (`relish uncordon`): forget the record and clear
-    /// its drain mark. Ending a drain the node doesn't have changes nothing.
-    DrainEnd { node_id: String },
     /// Set how many voters the council grows to, cluster-wide. The node
     /// that bootstraps an appliance cluster commits it straight after the
     /// security state, so every later leader's reconciler reads the same

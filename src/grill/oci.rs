@@ -1482,7 +1482,9 @@ pub fn generate_sidecar_oci_spec(
             devices: Vec::new(),
         },
         port_mapping: None,
-        stop: None,
+        // Its own stop fields, never its app's (#1315): the runtime reads
+        // the stop signal from here.
+        stop: super::stop::StopPolicy::from_sidecar(sidecar),
         // A sidecar gets none of the app's runtime knobs (#1122): the gates
         // admitted them for the app's own container. It shares the app's
         // network namespace, so the app's `net.*` sysctls reach it anyway.
@@ -2916,6 +2918,24 @@ mod tests {
         let sidecar = sidecar_instance_id(&parent, "proxy");
         assert_eq!(sidecar_parent(&sidecar), Some((parent.clone(), "proxy")));
         assert_eq!(sidecar_parent(&parent), None, "an instance is no sidecar");
+    }
+
+    /// #1315: a sidecar's spec carries its own stop policy, which is where
+    /// the runtime reads its stop signal.
+    #[test]
+    fn a_sidecars_spec_carries_its_own_stop_policy() {
+        let app = app_oci(&minimal_app());
+        let parent = crate::grill::InstanceId("default__web-0".into());
+        let spec = generate_sidecar_oci_spec(
+            &sidecar("name = \"logs\"\nstop_signal = \"SIGQUIT\"\nstop_grace = \"20s\""),
+            &app,
+            &parent,
+        );
+        let stop = spec.stop.expect("the sidecar's stop policy");
+        assert_eq!(stop.signal, Some(crate::grill::stop::StopSignal::Quit));
+        assert_eq!(stop.grace, Some(std::time::Duration::from_secs(20)));
+        let plain = generate_sidecar_oci_spec(&sidecar("name = \"proxy\""), &app, &parent);
+        assert_eq!(plain.stop, None);
     }
 
     /// #2335: the spec names the host paths it mounts, so a restart can ask

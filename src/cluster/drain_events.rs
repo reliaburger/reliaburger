@@ -17,6 +17,25 @@
 //! Every sentence a person reads about a drain in the timeline is written
 //! in this file, so its wording has one place.
 //!
+//! What it can miss. The observer sees the cluster once a tick and keeps
+//! its memory in one process, so:
+//!
+//! - A drain that starts and ends between two ticks leaves no `drain`
+//!   event, only its audited requests. So does a timeout or a "drained"
+//!   that comes and goes within a tick.
+//! - A leader change loses whatever happened between the old leader's last
+//!   tick and the new leader's first look: the new leader seeds from what
+//!   it finds. If the drain started in that gap there is no `started`; if
+//!   it became drained or timed out in it, there is no `drained` or
+//!   `timed_out` (the new leader takes them as already said); if it ended
+//!   in it, there is no `ended`. Nothing is ever said twice.
+//! - The events live in the leader's ring, the newest 1,024, in memory.
+//!   The old leader's ring is still read by the timeline while that node
+//!   is up; a leader that restarts takes its events with it.
+//!
+//! The requests themselves are in the durable audit log whatever happens
+//! here, and `relish drain status` always says where a drain stands now.
+//!
 //! The details key `change` names what happened (`started`, `timed_out`,
 //! `drained`, `ended`). #657's moves will record theirs the same way, as
 //! `move` events beside these.
@@ -34,6 +53,10 @@ pub const CHANGE_KEY: &str = "change";
 /// How many apps a drain event lists under `details.workloads` before it
 /// counts the rest.
 const WORKLOADS_LISTED: usize = 12;
+
+/// How many of an app's replicas a decision names before it counts the
+/// rest: evidence costs room in the events ring (#3004).
+const REPLICAS_LISTED: usize = 4;
 
 /// One thing to record about a drain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,6 +247,15 @@ fn list_words(items: &[String]) -> String {
         [only] => only.clone(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
+}
+
+/// The first [`REPLICAS_LISTED`] of `names`, then `N more` for the rest.
+fn listed(names: &[String]) -> Vec<String> {
+    let mut listed: Vec<String> = names.iter().take(REPLICAS_LISTED).cloned().collect();
+    if names.len() > REPLICAS_LISTED {
+        listed.push(format!("{} more", names.len() - REPLICAS_LISTED));
+    }
+    listed
 }
 
 /// A duration as people write it: `45s`, `30m`, `1h30m`.
@@ -457,6 +489,18 @@ fn work_left(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> (S
             .collect();
         details.insert("jobs".to_string(), named.join(", "));
     }
+    if status.job_chunks_running > 0 {
+        let chunks = usize::try_from(status.job_chunks_running).unwrap_or(usize::MAX);
+        total = total.saturating_add(chunks);
+        left.push(format!(
+            "{} still running",
+            count(chunks, "job chunk", "job chunks")
+        ));
+        details.insert(
+            "job_chunks_running".to_string(),
+            status.job_chunks_running.to_string(),
+        );
+    }
     if status.awaiting_report {
         details.insert("awaiting_report".to_string(), "true".to_string());
         if left.is_empty() {
@@ -575,8 +619,11 @@ fn blocked_events(node: &str, blocked: &[&BlockedWorkload]) -> Vec<DrainEvent> {
             let mut decision = Decision::new("placement.drain_blocked")
                 .with("blocker", blocker_word(blocker))
                 .with("draining", node);
-            for name in &names {
+            for name in names.iter().take(REPLICAS_LISTED) {
                 decision = decision.with(name.clone(), format!("{node}: {blocker}"));
+            }
+            if names.len() > REPLICAS_LISTED {
+                decision = decision.with("more", names.len() - REPLICAS_LISTED);
             }
             Some(DrainEvent {
                 kind: EventKind::Placement,
@@ -586,7 +633,7 @@ fn blocked_events(node: &str, blocked: &[&BlockedWorkload]) -> Vec<DrainEvent> {
                 message: format!(
                     "{app} blocks the drain of {node}: {} {} data in {} there, and {} until \
                      --force or uncordon",
-                    list_words(&names),
+                    list_words(&listed(&names)),
                     if one { "keeps its" } else { "keep their" },
                     data_home(blocker),
                     if one { "stays" } else { "stay" },
@@ -629,7 +676,7 @@ fn forced_stop_events(node: &str, stops: &[&ForcedStop]) -> Vec<DrainEvent> {
                 message: format!(
                     "forced drain of {node} stops {}, not moved: {} data stays in {} there, \
                      and {} there again after uncordon",
-                    list_words(&names),
+                    list_words(&listed(&names)),
                     if one { "its" } else { "their" },
                     data_home(blocker),
                     if one { "it starts" } else { "they start" },
@@ -658,6 +705,7 @@ mod tests {
             stays: Vec::new(),
             jobs: Vec::new(),
             stopping: Vec::new(),
+            job_chunks_running: 0,
             awaiting_report: false,
         }
     }
@@ -840,6 +888,51 @@ mod tests {
 
         // Still blocked a tick later: said once.
         assert!(observer.observe(&one(draining), 1_002).is_empty());
+    }
+
+    /// #3004: an app with many replicas on the node mustn't put a key per
+    /// replica in the ring. The decision names four and counts the rest,
+    /// in its evidence and in its sentence.
+    #[test]
+    fn a_blocked_app_with_many_replicas_names_four_and_counts_the_rest() {
+        let mut observer = leading();
+        let mut draining = status("n1");
+        draining.blocked = (0..7)
+            .map(|ordinal| blocked("db", ordinal, Blocker::ManagedVolume))
+            .collect();
+        let events = observer.observe(&one(draining), 1_001);
+        let db = &events[1];
+        assert_eq!(
+            db.message,
+            "default/db blocks the drain of n1: default__db-0, default__db-1, default__db-2, \
+             default__db-3 and 3 more keep their data in a managed volume there, and stay \
+             until --force or uncordon"
+        );
+        let replicas: Vec<&String> = db
+            .details
+            .keys()
+            .filter(|key| key.starts_with("default__db-"))
+            .collect();
+        assert_eq!(replicas.len(), 4, "{:?}", db.details);
+        assert_eq!(db.details["more"], "3");
+    }
+
+    /// Job chunks the node still runs keep it from being drained, and a
+    /// timeout names them.
+    #[test]
+    fn job_chunks_still_running_are_work_left() {
+        let mut observer = leading();
+        let mut draining = status("n1");
+        draining.job_chunks_running = 2;
+        observer.observe(&one(draining.clone()), 1_001);
+        draining.phase = DrainPhase::TimedOut;
+        let events = observer.observe(&one(draining), 2_800);
+        assert_eq!(
+            events[0].message,
+            "drain of n1 timed out after 30m with 2 job chunks still running: the node stays \
+             cordoned, the moves carry on and nothing blocked was stopped"
+        );
+        assert_eq!(events[0].details["job_chunks_running"], "2");
     }
 
     /// The timeout is recorded once, when it passes, with what's left.

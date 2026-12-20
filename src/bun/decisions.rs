@@ -98,8 +98,8 @@ pub const RULES: &[DecisionRule] = &[
             ),
             (
                 "cordoned",
-                "nodes left out because they're cordoned, each with why: operator, drain, \
-                 upgrade, os_rollout or fault",
+                "cordoned nodes that could otherwise have run it, each with why (operator, \
+                 drain, upgrade, os_rollout or fault); four are named and the rest counted",
             ),
         ],
     },
@@ -129,8 +129,8 @@ pub const RULES: &[DecisionRule] = &[
             ),
             (
                 "cordoned",
-                "nodes left out because they're cordoned, each with why: operator, drain, \
-                 upgrade, os_rollout or fault",
+                "cordoned nodes that could otherwise have run it, each with why (operator, \
+                 drain, upgrade, os_rollout or fault); four are named and the rest counted",
             ),
         ],
     },
@@ -144,8 +144,8 @@ pub const RULES: &[DecisionRule] = &[
             ("eligible", "how many nodes passed the filter"),
             (
                 "cordoned",
-                "nodes left out because they're cordoned, each with why: operator, drain, \
-                 upgrade, os_rollout or fault",
+                "cordoned nodes that could otherwise have run it, each with why (operator, \
+                 drain, upgrade, os_rollout or fault); four are named and the rest counted",
             ),
         ],
     },
@@ -177,8 +177,8 @@ pub const RULES: &[DecisionRule] = &[
             ),
             (
                 "cordoned",
-                "nodes left out because they're cordoned, each with why: operator, drain, \
-                 upgrade, os_rollout or fault",
+                "cordoned nodes that could otherwise have run it, each with why (operator, \
+                 drain, upgrade, os_rollout or fault); four are named and the rest counted",
             ),
         ],
     },
@@ -187,9 +187,9 @@ pub const RULES: &[DecisionRule] = &[
         kind: DecisionKind::Placement,
         meaning: "a drain moves a replica that can restart elsewhere off its node: its \
                   replacement is placed on another node first (that placement's `leaving` \
-                  evidence), and the scheduler stops the old replica once the app has the \
-                  serving replicas it needs without it, which is its replica count less its \
-                  deploy's `max_unavailable`",
+                  evidence), and the scheduler stops the old replica once the app can spare \
+                  it: it isn't serving, or the app keeps its replica count less its deploy's \
+                  `max_unavailable` serving without it",
         evidence: &[
             ("stopped", "the replicas stopped, each as instance on node"),
             ("draining", "the draining nodes they left"),
@@ -207,7 +207,11 @@ pub const RULES: &[DecisionRule] = &[
                   path, so the drain doesn't move its replica: it stays and blocks the drain \
                   until `relish drain --force` stops it or `relish uncordon` ends the drain",
         evidence: &[
-            ("<instance>", "the node it stays on, and why it can't move"),
+            (
+                "<instance>",
+                "the node it stays on, and why it can't move; the first four replicas",
+            ),
+            ("more", "how many more of its replicas block the drain"),
             ("blocker", "managed_volume or host_path"),
             ("draining", "the draining node"),
         ],
