@@ -524,7 +524,8 @@ no live node named node-2: the live nodes are rb-b61af60035e1-1, rb-b61af60035e1
 ```
 
 `relish cordon` keeps new work off the node. What it already runs stays where
-it is. `relish nodes` names the cordon and who set it.
+it is. `relish nodes` names the cordon and who set it, by the name of their
+token (the audit log has the token's id).
 
 `relish drain` cordons the node and moves what can move. For each replica on
 it, the leader starts a replacement on another node first and stops the old
