@@ -15537,6 +15537,68 @@ as `begin` already did, and
 reads the file the moment the slot says `Failed`. It failed 10 of 10 before
 the change.
 
+Putting the guard on `make test-cluster` found a leak of the other kind, the
+harness's own. The task-array suite's shared three-node cluster left
+`common0/applied-placements.json`, `move-fence.json` and `raft.recovery-lock`
+behind in most whole-binary runs, though every test passed and none leaked
+when run alone (#3145). Each node's data directory is a `TempDir` declared
+before the nodes. Rust drops a function's locals in the reverse of the order
+they were declared, so the nodes go first and the directories right after,
+the first node's first. Anything still writing into a directory then makes
+`remove_dir_all` fail: it stops at its first error, and everything its walk
+hadn't reached stays. The three files were only the first three the guard
+prints; the whole of `common0` was still there.
+
+Two kinds of task were still writing. Dropping a wired node only cancelled
+its shutdown token and waited for some of its tasks. Its placement
+reconciler, whose handle it kept apart from the rest, could be halfway
+through a pass that rewrites the move fence and the placement checkpoint,
+and the council's stop, which shuts Raft down and then writes the log's
+committed pointer, starts only once the token is cancelled. So the fixture's
+node got a destructor that stops it the way Bun stops:
+
+```rust
+impl Drop for WiredNode {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                // wait for the reconciler, aborting it only after a bound
+                // ...
+                self._runtime.council_stop.wait(COUNCIL_STOP_PATIENCE).await;
+            })
+        });
+    }
+}
+```
+
+`Drop` is Rust's destructor trait: its one method runs when the value goes
+out of scope, before its fields are dropped in turn, so the node's other
+tasks, which its `TestTasks` field waits for, stop right after. `drop` can't
+be `async`, so it can't `.await`. `block_in_place` tells the Tokio runtime
+that this worker thread is about to block, so it hands the thread's other
+tasks to another worker, and `block_on` then drives the waits to the end on
+the spot. That needs the multi-thread runtime, which every cluster test uses
+anyway. `council_stop.wait` is the wait `src/bin/bun.rs` does before Bun
+exits (#3017), so the test stops its nodes through the product's own path,
+and because it is a destructor, every suite built on `start_wired_node` gets
+it without a change.
+
+That took the leak from two runs in two to one in twenty, and a guess
+wasn't going to find the last one. A temporary check did: drop the nodes,
+note the time, wait four seconds, then list every file under the data
+directories modified after that time. One run of the cron bulk-cap test
+showed a dozen new task-array directories appearing in `common0`'s
+`TempDir` up to 300 ms after all three nodes had dropped. A node's array
+work outlives the node by design. Its attempts carry on when Bun stops, so a
+stop doesn't spend a task's retries (#1965), and its leader loop stops only
+once the agent has, finishing the tick it is in and leaving the node syncs
+that tick started still running. That is the same writer an earlier leak
+had found in a library test (#3119), and the same remedy fits: the suite
+keeps each node's task arrays under the test process's scratch root, which
+`atexit` removes once the runtime and its tasks are gone. The suite then
+passed 10 of 10 whole-binary runs under the guard.
+
 ### Break the assertion's promise deliberately
 
 A regression test needs a way to say no. Keep a small variant that changes the

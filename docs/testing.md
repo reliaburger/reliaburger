@@ -2523,7 +2523,16 @@ The usual causes, and their fixes:
 - **A background task that outlives its directory.** A task still running
   when the test's `TempDir` drops (a task-array leader loop, a blocking
   write in flight) creates its files again after the delete. Stop the task
-  and await it before the directory goes, or, where the fixture can't, use
+  and await it before the directory goes. A wired cluster node
+  (`start_wired_node` in [`tests/support/cluster.rs`](../tests/support/cluster.rs))
+  does this when it drops: it cancels itself and waits for its placement
+  reconciler, its council's stop and its other tasks, so declare a test's
+  `TempDir` before its nodes and they stop writing before it goes
+  ([#3145](https://github.com/reliaburger/reliaburger/issues/3145)). Its
+  task arrays are the exception: attempts carry on after a node stops, as
+  Bun's do, and so do the node syncs its leader loop started, so
+  `tests/cluster_task_arrays.rs` keeps them under the process's scratch
+  root (`task_array_root`). Where the fixture can't stop its tasks, use
   `process_scratch_dir()` from
   [`tests/support/process_scratch.rs`](../tests/support/process_scratch.rs)
   (`crate::process_scratch` in the library's tests; `ScratchDir` stands in
