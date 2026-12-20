@@ -711,6 +711,137 @@ async fn a_scale_through_a_follower_converges_until_the_file_is_applied_again() 
     }
 }
 
+/// Every live `web` replica on `nodes`, as `node/instance` with its pid.
+async fn live_web_pids(nodes: &[&Node]) -> std::collections::BTreeMap<String, Option<u32>> {
+    let mut found = std::collections::BTreeMap::new();
+    for node in nodes {
+        let Ok(statuses) = node.client.status().await else {
+            continue;
+        };
+        found.extend(
+            statuses
+                .iter()
+                .filter(|s| {
+                    s.app_name == "web"
+                        && !matches!(s.state.as_str(), "stopped" | "stopping" | "failed")
+                })
+                .map(|s| (format!("{}/{}", node.name, s.id), s.pid)),
+        );
+    }
+    found
+}
+
+/// `relish scale` starts or stops only the difference: the replicas
+/// that were running keep their instance ids and their pids when the count
+/// goes up, and the ones that stay keep them when it comes down. The app's
+/// file names no namespace, which is what made a scale look like a new
+/// version: the leader ran a cluster rollout (#1776) and every node rolled
+/// the replicas it already ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_scale_leaves_the_running_replicas_alone() {
+    let shutdown = CancellationToken::new();
+
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("keep1", base, vec![], &shutdown).await;
+    let n2 = start_node("keep2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("keep3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let config = reliaburger::config::Config::parse(
+        r#"
+        [app.web]
+        script = "exec sleep 600"
+        replicas = 3
+    "#,
+    )
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let mut last_apply: Option<tokio::time::Instant> = None;
+    while tokio::time::Instant::now() < deadline && live_web_instances(&nodes).await < 3 {
+        if last_apply.is_none_or(|t| t.elapsed() >= Duration::from_secs(8)) {
+            let _ = tokio::time::timeout(Duration::from_secs(15), n1.client.apply(&config)).await;
+            last_apply = Some(tokio::time::Instant::now());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // What follows is a scale of a version that rolled out everywhere.
+    wait_for_released_web(&n1, 1).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let rollouts_before = web_rollouts(&n1).await.expect("web's rollout record");
+    assert_eq!(rollouts_before.active, None, "a rollout is still in flight");
+    let original = live_web_pids(&nodes).await;
+    assert_eq!(original.len(), 3, "app never came up: {original:?}");
+    assert!(
+        original.values().all(Option::is_some),
+        "a running replica has a pid: {original:?}"
+    );
+
+    // Long enough for a node-by-node roll to reach every node, were one
+    // to start: the leader's reconcile tick, then each node's replacement.
+    let settle = Duration::from_secs(20);
+    for (replicas, current) in [(5, 3), (2, 5)] {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            n1.client
+                .scale("web", "default", replicas, Some(current), false),
+        )
+        .await
+        .expect("scale did not hang")
+        .expect("scale succeeded");
+        let scaled_by = tokio::time::Instant::now() + Duration::from_secs(60);
+        while tokio::time::Instant::now() < scaled_by
+            && live_web_instances(&nodes).await != replicas as usize
+        {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        tokio::time::sleep(settle).await;
+        let now = live_web_pids(&nodes).await;
+        assert_eq!(
+            now.len(),
+            replicas as usize,
+            "the cluster didn't converge on {replicas}: {now:?}"
+        );
+        let kept: Vec<_> = original
+            .iter()
+            .filter(|(id, pid)| now.get(*id) == Some(*pid))
+            .collect();
+        // Going up keeps all three; coming down to two keeps two of them.
+        assert_eq!(
+            kept.len(),
+            original.len().min(replicas as usize),
+            "a scale to {replicas} restarted running replicas: before {original:?}, now {now:?}"
+        );
+        assert!(
+            now.keys().all(|id| !id.contains("-g")),
+            "a scale to {replicas} started a new generation: {now:?}"
+        );
+        // The leader starts no cluster rollout for it either (#1776): the
+        // record holds the one released version and the same history.
+        let rollouts = web_rollouts(&n1).await.expect("web's rollout record");
+        assert_eq!(
+            (&rollouts.active, &rollouts.history, rollouts.released.len()),
+            (&None, &rollouts_before.history, 1),
+            "a scale to {replicas} ran as a rollout"
+        );
+    }
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
 /// Every instance of `apps` on `nodes`, as `node/id:state`, or why a node
 /// didn't answer.
 async fn app_instances(nodes: &[&Node], apps: &[&str]) -> Result<Vec<String>, String> {
