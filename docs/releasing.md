@@ -1143,6 +1143,101 @@ Four things to check before you start the fresh cluster:
   and `--section NAME` fetches the rest
   ([#2819](https://github.com/reliaburger/reliaburger/issues/2819)).
 
+### Upgrading from 0.4.0
+
+0.4.1 can't roll onto a 0.4.0 cluster, which speaks protocol 64 and state
+format 80. The release makes one bump for all its changes: the protocol
+moves from 64 to 65 and the state format from 80 to 81. Among other things,
+council state now holds one cordon record per node
+([#2106](https://github.com/reliaburger/reliaburger/issues/2106)), each
+drain ([#656](https://github.com/reliaburger/reliaburger/issues/656)) and
+each app's rollouts under one cluster-wide budget
+([#1776](https://github.com/reliaburger/reliaburger/issues/1776)), an agent
+token can carry a fault grant
+([#2845](https://github.com/reliaburger/reliaburger/issues/2845)), and every
+fault summary nodes exchange names its type
+([#2353](https://github.com/reliaburger/reliaburger/issues/2353)); the full
+list is in `src/compatibility.rs`. Nodes refuse 64/80 peers and data
+directories, and a 0.4.0 leader refuses `relish upgrade start v0.4.1`
+before it records a run.
+
+The move is a fresh cluster, as [from 0.3.6](#upgrading-from-036): export
+from the 0.4.0 cluster with `relish cluster export DIR --seal-to KEY`, start
+the 0.4.1 one, and `relish cluster import DIR --key FILE`. The export format
+hasn't changed (`format = 1`), and 0.4.1's import reads what 0.4.0's
+`relish` writes. What the export leaves out is the same list as before:
+tokens (so an agent token's fault grant too), deploy history, volume data,
+job runs and the rest, which `manifest.toml` names. Cordons and drains
+don't cross either. They belong to the old cluster's nodes, and the new
+cluster's nodes start uncordoned.
+
+Four things to check before you start the fresh cluster:
+
+- **Appliance clusters.** Reinstall the machines on the 0.4.1 OS image with
+  `relish netboot` and `relish machines claim`. 0.4.0's `relish os upgrade`
+  refuses an image whose Bun speaks other formats than the cluster
+  ([#2566](https://github.com/reliaburger/reliaburger/issues/2566)), so
+  it refuses 0.4.1's. `relish netboot --wipe` no longer wipes a disk that
+  holds a node's data (labelled `reliaburger-node`) without asking at the
+  terminal, and refuses to with no terminal, so a reinstall over old nodes
+  needs someone to say yes
+  ([#3023](https://github.com/reliaburger/reliaburger/issues/3023)).
+- **A Bun upgrade no longer drains.** Its cordon keeps new work off the
+  node and leaves running work alone, where 0.4.0 moved replicas away
+  first. If you want the node empty before an upgrade, run `relish drain`
+  first, and `relish uncordon` after
+  ([#2106](https://github.com/reliaburger/reliaburger/issues/2106),
+  [#656](https://github.com/reliaburger/reliaburger/issues/656)).
+- **The perimeter fails closed.** If a node's firewall perimeter never
+  loads, a launch that publishes a host port inside `port_range` waits
+  30 seconds for it and then fails, where 0.4.0 ran it with a warning. The
+  perimeter now drops only the ports Reliaburger published inside the
+  range, so another service listening inside it answers outsiders again
+  ([#2537](https://github.com/reliaburger/reliaburger/issues/2537)).
+- **Servers you set up yourself.** Set `vm.compact_unevictable_allowed =
+  0` in `/etc/sysctl.d/`, as the appliance and the quickstart guest now do;
+  Bun warns at start on a host that leaves it at 1, where memory compaction
+  can unmap Bun's locked code and stall an agent-loop turn
+  ([#3012](https://github.com/reliaburger/reliaburger/issues/3012)).
+
+Scripts that read `relish history -o json` get an object,
+`{"history": [...], "rollouts": [...]}`, where 0.4.0 printed a list
+([#1776](https://github.com/reliaburger/reliaburger/issues/1776)).
+
+#### The crossing in the gate
+
+Since 0.4.0, a release that bumps a format runs this crossing in its gate:
+a three-node laptop cluster on the published previous release, carrying a
+workload that touches every kind the export writes, is exported with
+`--seal-to`, destroyed, and imported into a fresh three-node cluster on the
+candidate, and every app has to come up running and ready
+([compatibility before 1.0.0](#compatibility-before-100)). 0.4.0's run,
+from published 0.3.6, is the template: its
+[record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-18-v0.4.0-export-import-crossing.md)
+lists every command, and its `workloads/` directory holds the cluster file
+and the apps template. There's no script for it yet; it takes about
+40 minutes by hand, most of it the two quickstarts.
+
+For 0.4.0 to 0.4.1, run the same steps with `RELIABURGER_VERSION=v0.4.0`
+for the old cluster and the candidate's staging URL for the new one, each
+in an isolated `RELIABURGER_HOME` under `/tmp`, as
+[`qualify-staged-install.sh`](../scripts/release/qualify-staged-install.sh)
+does. The same workload applies unchanged to 0.4.0. 0.4.0 has no
+operator cordon or drain, so nothing new goes into the export; what's new
+is on the candidate's side, and the record should show it:
+
+- `relish nodes` lists no cordoned node after the import.
+- The import's deploys run under the leader's rollout budget:
+  `relish history` shows each imported app's rollout completed, and the
+  second import, which rolls the two apps with secrets again, completes
+  too.
+- `relish cordon`, `relish drain` and `relish uncordon` on one node of the
+  imported cluster move its restartable replicas to the other two and put
+  the node back, with every app still ready afterwards.
+
+Name the record `docs/qualification/DATE-vX.Y.Z-export-import-crossing.md`,
+with its workload files beside it, and link it from this section.
+
 ## Signing identity
 
 Configure `RELIABURGER_RELEASE_KEY` as a secret of the `release` GitHub
