@@ -1213,12 +1213,25 @@ type DrainRead = (String, Result<Option<DrainStatus>, String>);
 async fn read_cordons(client: &BunClient, collected_at: u64) -> Evidence<Vec<CordonObservation>> {
     let capacity = bounded("cluster capacity", client.cluster_capacity()).await;
     let asked = capacity.as_ref().map(drain_candidates).unwrap_or_default();
-    let drains = futures_util::future::join_all(asked.into_iter().map(|node| async move {
-        let drain = read_drain(client, &node).await;
-        (node, drain)
-    }))
-    .await;
+    let drains = read_drains(client, asked).await;
     collect_cordons(capacity, drains, collected_at)
+}
+
+/// How many drains are read at once. A leader that has just been elected
+/// has no fresh report from any node, so every node is asked.
+const DRAIN_READS_AT_ONCE: usize = 8;
+
+/// Each of `nodes`' drains.
+async fn read_drains(client: &BunClient, nodes: Vec<String>) -> Vec<DrainRead> {
+    use futures_util::StreamExt;
+    futures_util::stream::iter(nodes)
+        .map(|node| async move {
+            let drain = read_drain(client, &node).await;
+            (node, drain)
+        })
+        .buffer_unordered(DRAIN_READS_AT_ONCE)
+        .collect()
+        .await
 }
 
 /// The nodes whose drain is worth asking for: those the record holds for a
@@ -1248,8 +1261,9 @@ async fn read_drain(client: &BunClient, node: &str) -> Result<Option<DrainStatus
 }
 
 /// Cordon evidence from the capacity view and the drains read beside it.
-/// A drain that couldn't be read leaves its node's marks in the evidence and
-/// degrades it, so the row says what's missing rather than passing.
+/// A drain that couldn't be read degrades the evidence and leaves its node
+/// out: the row is UNKNOWN and says what's missing, and the node gets no
+/// note that reads as if all were known about it.
 fn collect_cordons(
     capacity: Result<ClusterCapacity, String>,
     drains: Vec<DrainRead>,
@@ -1270,18 +1284,26 @@ fn collect_cordons(
         }
     };
     let mut builder = EvidenceBuilder::default();
+    let mut unread = BTreeSet::new();
+    let mut failures = Vec::new();
     let mut drains: BTreeMap<String, Option<DrainStatus>> = drains
         .into_iter()
         .filter_map(|(node, drain)| match drain {
             Ok(drain) => Some((node, drain)),
             Err(reason) => {
-                builder.unavailable(reason);
+                failures.push(reason);
+                unread.insert(node);
                 None
             }
         })
         .collect();
+    // In node order, whatever order the reads came back in.
+    failures.sort();
+    for reason in failures {
+        builder.unavailable(reason);
+    }
     for node in capacity.nodes {
-        if node.cordoned_by.is_empty() {
+        if node.cordoned_by.is_empty() || unread.contains(&node.node) {
             continue;
         }
         builder.values.push(CordonObservation {
@@ -2724,10 +2746,16 @@ mod tests {
         );
     }
 
+    /// The review of #3120: a node whose drain couldn't be read is left
+    /// out, so `wtf` gives it no OK note beside the UNKNOWN row; the other
+    /// cordoned nodes stay.
     #[test]
-    fn a_drain_that_cannot_be_read_degrades_the_cordons_and_keeps_the_mark() {
+    fn a_drain_that_cannot_be_read_degrades_the_cordons_and_leaves_its_node_out() {
         let capacity = ClusterCapacity {
-            nodes: vec![capacity_node("c", &[(CordonReason::Drain, "alice")])],
+            nodes: vec![
+                capacity_node("b", &[(CordonReason::Operator, "bob")]),
+                capacity_node("c", &[(CordonReason::Drain, "alice")]),
+            ],
             not_reporting: Vec::new(),
         };
         let cordons = collect_cordons(
@@ -2742,8 +2770,48 @@ mod tests {
             panic!("{cordons:?}");
         };
         assert_eq!(reason, "drain status of c: no leader");
-        assert_eq!(value.len(), 1);
-        assert_eq!(value[0].drain, None);
+        assert_eq!(
+            value
+                .iter()
+                .map(|cordon| cordon.node_id.as_str())
+                .collect::<Vec<_>>(),
+            ["b"]
+        );
+    }
+
+    /// The drains are read a few at a time, however many nodes are asked.
+    #[tokio::test]
+    async fn drain_reads_are_capped_at_a_few_at_once() {
+        use axum::{Router, http::StatusCode, routing::get};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/v1/nodes/{node}/drain",
+            get(|| async {
+                let now = NOW.fetch_add(1, Ordering::SeqCst) + 1;
+                MOST.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                NOW.fetch_sub(1, Ordering::SeqCst);
+                StatusCode::NOT_FOUND
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = BunClient::new(&format!("http://{address}"));
+        let nodes: Vec<String> = (0..40).map(|index| format!("node-{index}")).collect();
+
+        let drains = read_drains(&client, nodes).await;
+
+        assert_eq!(drains.len(), 40);
+        assert!(drains.iter().all(|(_, drain)| drain == &Ok(None)));
+        let most = MOST.load(Ordering::SeqCst);
+        assert!(
+            (2..=DRAIN_READS_AT_ONCE).contains(&most),
+            "{most} reads at once"
+        );
+        server.abort();
     }
 
     #[test]

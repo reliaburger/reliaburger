@@ -641,6 +641,17 @@ check, for a mundane reason. `relish agent explain` finds where a finding is
 decided by searching `diagnose.rs` for its id, and a test insists each id
 appears in exactly one function there.
 
+Our first version of that pass was too eager, and a review caught it. It
+blamed the drain whenever the app had even one forced stop. Take an app with
+three replicas: the drain stopped one, and another is crash-looping. The
+finding said "the app isn't broken", and sent an agent off to read the
+drain's status while the crash loop went on. So the pass now asks whether the
+drain covers the whole shortfall. For `under-replicated`, the app must be
+short by no more replicas than drains stopped. For `no-backends`, drains must
+have stopped every replica it wants. If not, the finding gets one line saying
+the drain explains part of it, and keeps its own next step. A cause that's
+only half true is worse than none.
+
 `CauseRelation` grew a variant, `ForcedDrain`. Rust's `match` is exhaustive,
 so the compiler pointed at every function that describes a relation in words
 and refused to build until each had an answer for the new one. That's the
@@ -703,6 +714,11 @@ state format change for one number. And a cordon someone forgot is only a
 note, however old it is. `wtf` has no other finding that turns on by age
 alone except the 90-day admin token, and we couldn't pick an hour count for a
 cordon that wouldn't be wrong for somebody's maintenance window.
+
+**Telling an OS rollout's drain from an operator's.** A rollout that drains
+each node before its reboot (#661) owns those drains, and `relish uncordon`
+is the wrong advice for them. `DrainStatus` doesn't say who owns a drain, so
+`wtf` can't tell yet; a `TODO(#661)` marks the spot.
 
 **A move policy.** Whether an app moves, waits or blocks will come from its
 `[app.x.move]` table (#659). Until then `classify` decides from the app's
@@ -776,12 +792,13 @@ all four and who set each; a drain moving work and a drained node are notes;
 a drain with blocked workloads, and one that timed out, are warnings whose
 details and next step are compared whole, so a change of wording shows up as
 a failing test; and a forced drain is named as the cause of the apps it
-stopped, and only those, with `no-backends` still critical. Two of the
+stopped, and only those, and only when it covers the whole shortfall, with
+`no-backends` still critical. Two of the
 fixtures are the exit test's own scenarios, and `src/relish/wtf_cmd.rs`
 snapshots what `relish wtf` and `relish wtf --short` print for each. The
 collector's tests in `src/relish/wtf/collect.rs` cover the plumbing: a 404
 from the leader means "not draining", a drain that can't be read degrades the
-evidence without losing the node's marks, and a draining node that has
+evidence and leaves that node out, the reads go eight at a time, and a draining node that has
 stopped reporting still shows as cordoned by its drain.
 
 `draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again`

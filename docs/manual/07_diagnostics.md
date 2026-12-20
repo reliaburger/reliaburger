@@ -415,14 +415,24 @@ fault. What changes is that each finding says the drain did it. It ends with
 `caused by a forced drain of node node-3 (started by alice at ...)`, carries
 a `cause` with `"id": "drain-forced-stops"` and `"relation": "forced_drain"`,
 and its next step is `relish uncordon node-3`, not the app's logs. The
-drain's own finding names the apps in `strands`. `relish wtf --app db` leaves
+drain's own finding names the apps in `strands`. If forced drains of two
+nodes stopped the app's replicas, the finding names both.
+
+That holds when the drain explains the whole finding: the app is short by no
+more replicas than drains stopped, or, for `no-backends`, drains stopped
+every replica it wants. An app with one replica force-stopped and another
+crashing is short for two reasons. Its finding keeps its own next step and no
+`cause`, and gains a line: `a forced drain of node node-3 (...) holds 1 of
+its replicas stopped until relish uncordon node-3; that explains part of
+this, not all of it`. `relish wtf --app db` leaves
 the node's finding out and keeps the cause on the app's. `relish agent
 diagnose` gives all of them `relish drain status node-3` as their first
 step.
 
 With no node cordoned there's no `cordons` row. The check needs an unscoped
 token, like `relish nodes`; with a namespace-scoped one the row is UNKNOWN
-and says so. A node that has stopped reporting to the leader is asked for its
+and says so. A node whose drain couldn't be read makes the row UNKNOWN too,
+naming the node, and that node gets no OK row. A node that has stopped reporting to the leader is asked for its
 drain, but its other cordons aren't shown until it reports again.
 
 ### A runc that loses exec exits

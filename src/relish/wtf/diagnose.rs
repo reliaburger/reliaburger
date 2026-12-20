@@ -3282,6 +3282,11 @@ fn check_job_waits(inputs: &WtfInputs, report: &mut WtfReport) {
 ///
 /// Every string a reader sees is built in the functions below this one, one
 /// function per row, so a change of wording is a change in one place.
+// TODO(#661): an OS rollout's drain isn't the operator's. Once
+// `DrainStatus` says who owns a drain, a rollout's gives no `drain-blocked`
+// (its volume apps ride the reboot on purpose), no `drain-timed-out` (the
+// rollout reports its own stalled drain) and no `relish uncordon` advice:
+// its row points at `relish os status`.
 fn check_cordons(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(cordons) = inputs.cluster.cordons.value() else {
         return;
@@ -8282,6 +8287,160 @@ pub(super) mod tests {
             Some("drain-forced-stops")
         );
         assert!(outage.suggestion.contains("relish uncordon node-3"));
+    }
+
+    /// `app` wanting `desired` replicas with `running` of them up on node-1.
+    fn short(app: &str, desired: u32, running: u32) -> ReplicaObservation {
+        let mut app = down(app);
+        app.desired_replicas = desired;
+        app.placed = BTreeMap::from([("node-1".to_string(), desired.saturating_sub(1))]);
+        app.running = BTreeMap::from([("node-1".to_string(), running)]);
+        app
+    }
+
+    /// The review of #3120: a forced drain stopped one of three replicas
+    /// and another is crashing. The drain explains half the shortfall, so
+    /// the finding mentions it and keeps its own cause-less next step: the
+    /// crash loop mustn't be hidden behind the drain.
+    #[test]
+    fn a_forced_drain_that_explains_only_part_of_a_shortfall_is_not_its_cause() {
+        let mut inputs = forced_drain_inputs();
+        inputs.applications.replicas = available(vec![short("db", 3, 1)]);
+        inputs.applications.services = available(Vec::new());
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "under-replicated", "app.db/default").unwrap();
+        assert_eq!(finding.cause, None);
+        assert!(
+            finding.suggestion.contains("relish logs db"),
+            "its own next step stays: {}",
+            finding.suggestion
+        );
+        assert_eq!(
+            finding.details.last().map(String::as_str),
+            Some(
+                "a forced drain of node node-3 (started by alice at 2026-12-19T21:28:45Z) holds \
+                 1 of its replicas stopped until `relish uncordon node-3`; that explains part \
+                 of this, not all of it"
+            )
+        );
+        let drain = finding_on(&report, "drain-forced-stops", "node.node-3").unwrap();
+        assert_eq!(drain.strands, ["app.db/default", "app.files/default"]);
+    }
+
+    /// One of three replicas force-stopped and the other two running: the
+    /// drain is the whole shortfall, so it's the cause.
+    #[test]
+    fn a_forced_drain_that_covers_the_whole_shortfall_is_its_cause() {
+        let mut inputs = forced_drain_inputs();
+        inputs.applications.replicas = available(vec![short("db", 3, 2)]);
+        inputs.applications.services = available(Vec::new());
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "under-replicated", "app.db/default").unwrap();
+        assert_eq!(
+            finding.cause.as_ref().map(|cause| cause.id.as_str()),
+            Some("drain-forced-stops")
+        );
+    }
+
+    /// The review of #3120: two replicas, one force-stopped and one down on
+    /// a healthy node. The service has no backend, and the drain isn't why
+    /// the second replica is down.
+    #[test]
+    fn a_service_with_a_replica_down_elsewhere_is_not_blamed_on_the_forced_drain() {
+        let mut inputs = forced_drain_inputs();
+        inputs.applications.replicas = available(vec![short("db", 2, 0)]);
+        inputs.applications.services = available(vec![ServiceObservation {
+            app: "db".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 2,
+            healthy_backends: 0,
+            total_backends: 1,
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let outage = finding_on(&report, "no-backends", "app.db/default").unwrap();
+        assert_eq!(outage.cause, None);
+        assert!(
+            outage
+                .suggestion
+                .contains("check health-check configuration"),
+            "{}",
+            outage.suggestion
+        );
+        assert!(
+            outage
+                .details
+                .last()
+                .unwrap()
+                .contains("that explains part of this, not all of it"),
+            "{:?}",
+            outage.details
+        );
+        let short = finding_on(&report, "under-replicated", "app.db/default").unwrap();
+        assert_eq!(short.cause, None);
+    }
+
+    /// Forced stops on two drained nodes: the finding names both drains and
+    /// both uncordons, not only the first.
+    #[test]
+    fn forced_stops_on_two_drained_nodes_name_both_drains() {
+        let mut inputs = forced_drain_inputs();
+        let mut second = drain(DrainPhase::Drained);
+        second.node = "node-4".to_string();
+        second.set_by = "bob".to_string();
+        second.force = true;
+        second.stopped = vec![ForcedStop {
+            app: AppId::new("db", "default"),
+            ordinal: 1,
+            blocker: Blocker::ManagedVolume,
+        }];
+        let mut cordons = inputs.cluster.cordons.value().unwrap().clone();
+        cordons.push(CordonObservation {
+            node_id: "node-4".to_string(),
+            cordoned_by: vec![mark(CordonReason::Drain, "bob")],
+            drain: Some(second),
+        });
+        inputs.cluster.cordons = available(cordons);
+        let mut db = down("db");
+        db.desired_replicas = 2;
+        inputs.applications.replicas = available(vec![db]);
+        inputs.applications.services = available(Vec::new());
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "under-replicated", "app.db/default").unwrap();
+        assert_eq!(
+            finding.details[1..],
+            [
+                "caused by a forced drain of node node-3 (started by alice at \
+                 2026-12-19T21:28:45Z)",
+                "stopped: app db/default replica 0 (managed_volume): forced; it keeps its \
+                 data in a managed volume on this node, and stays stopped until uncordon",
+                "caused by a forced drain of node node-4 (started by bob at \
+                 2026-12-19T21:28:45Z)",
+                "stopped: app db/default replica 1 (managed_volume): forced; it keeps its \
+                 data in a managed volume on this node, and stays stopped until uncordon",
+            ]
+        );
+        assert_eq!(
+            finding.suggestion,
+            "the app isn't broken, forced drains stopped it: its data is still on node-3 and \
+             node-4, and `relish uncordon node-3` and `relish uncordon node-4` start it there \
+             again once the maintenance is done (`relish drain status node-3` and `relish \
+             drain status node-4` show the drains)"
+        );
+        assert_eq!(
+            finding
+                .cause
+                .as_ref()
+                .map(|cause| cause.affected_resource.as_str()),
+            Some("node.node-3")
+        );
     }
 
     /// An app that's short for a reason of its own isn't blamed on a drain
