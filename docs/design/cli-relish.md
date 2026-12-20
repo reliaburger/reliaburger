@@ -930,7 +930,10 @@ total. All of it reads the council's one cordon record (#2106).
 **`relish cordon <node>`, `relish drain <node>`, `relish drain status <node>`, `relish uncordon <node>`**
 
 The maintenance verbs (#656), all through the leader and all needing an
-unscoped admin. `cordon` writes the operator's cordon. `drain` cordons the
+unscoped admin. Each takes the node's name as `relish nodes` lists it; a
+name no live node has is refused with the live nodes' names (the `node-N`
+that `relish local` accepts is its own shorthand for its VMs, not a cluster
+name). `cordon` writes the operator's cordon. `drain` cordons the
 node and moves what can move, surging each replica's replacement before it
 stops the old one; `--timeout` (default `30m`) sets when its status turns
 `timed_out`, `--force` stops what can't move and leaves its data, and
@@ -938,7 +941,8 @@ stops the old one; `--timeout` (default `30m`) sets when its status turns
 status changes and stops when the node is drained (exit 0), times out, or has
 only blocked work left (both exit 1, the node still cordoned). `drain status`
 lists the replicas moving, blocked (with why), stopped by `--force`, the
-daemon copies that stay and the job runs still holding chunks there.
+daemon copies that stay, the job runs still holding chunks there, and the
+requeued chunks the node is still stopping.
 `uncordon` ends the drain and clears the operator's cordon, and says which
 other reason still holds the node, if one does.
 

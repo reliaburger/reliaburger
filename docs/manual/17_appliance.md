@@ -345,6 +345,25 @@ setting for every port (often called PortFast or edge port). A port that
 spends thirty seconds listening before it forwards makes the firmware's
 network boot time out.
 
+The lab's `image/lab/run-lab.sh` claims the Wyses with an operator key of
+its own, made on the Mac on the first claim and kept in the lab folder as
+`operator-key/`. To move the lab to another release's bun, countersign that
+release's `bun-linux-x86_64` with it, then start the upgrade with the
+envelope it writes:
+
+```sh
+image/lab/countersign-bun.sh ~/wyse-lab/lab-v0.4.1 bun-linux-x86_64
+relish upgrade start --binary bun-linux-x86_64 --sig bun-linux-x86_64.lab.sig
+```
+
+The script reads the release's signature from `bun-linux-x86_64.sig` beside
+the binary, and leaves that file as it is. The bun still has to be signed by
+a release key the lab's bun trusts: a bun built from source has no such
+signature, and the nodes refuse it. For a published version, `relish
+upgrade start v0.4.1 --external-key ~/wyse-lab/lab-v0.4.1/operator-key/release.key`
+downloads and countersigns in one go. The key never leaves the Mac, and no
+image, CI run or release trusts it.
+
 ## Prepare the machines
 
 In each machine's firmware setup:
@@ -681,6 +700,15 @@ relish machines claim ~/home-cluster --create --name home \
   refused: four voters survive no more failures than three. A cluster with
   fewer machines than its size makes every machine a voter. `relish council`
   shows the size as `Size: up to 5 voters`.
+- `--external-signing-key ed25519:…` names your operator key for bun
+  upgrades, and every node puts it in its `[upgrades] external_signing_key`.
+  A cluster bun upgrade needs your signature beside the release's
+  ([Upgrading bun](12_operations.md#upgrading-bun)), so without the key the
+  machines still take OS updates but refuse every `relish upgrade start`.
+  `relish dev keygen --out ~/home-cluster-operator` makes a key pair and
+  prints the public half; keep the private half off the cluster. Machines
+  you add later trust the same key: relish keeps it in the cluster
+  directory's `fleet.json`.
 
 For each machine, relish shows the claim key it got and asks whether the
 machine's monitor shows the same:
@@ -938,7 +966,7 @@ relish machines claim ~/home-cluster d8:9e:f3:12:34:59
 ```
 
 The new machine becomes `home-4`, with a join token the cluster mints for
-it. relish also asks every node to let the new machine's address through its
+it, and the operator key the cluster was created with, if it has one. relish also asks every node to let the new machine's address through its
 firewall for 15 minutes, so it can enrol even outside the `--network` you
 created the cluster with. Once it has joined, the cluster knows it, and
 relish's context lists it, so relish can reach the cluster through it when

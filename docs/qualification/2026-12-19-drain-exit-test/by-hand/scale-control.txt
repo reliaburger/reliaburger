@@ -1,0 +1,13 @@
+NODE                     INSTANCE             APP             NAMESPACE    STATE      PID        RESTARTS AGE
+rb-b61af60035e1-1        default__ctl-0       ctl             default      stopping   6668       0        23s
+rb-b61af60035e1-1        default__ctl-g2-0    ctl             default      starting   6843       0        13s
+rb-b61af60035e1-2        default__ctl-1       ctl             default      ready      5586       0        25s
+rb-b61af60035e1-2        default__ctl-4       ctl             default      ready      5743       0        13s
+rb-b61af60035e1-3        default__ctl-2       ctl             default      ready      5397       0        24s
+NODE                     INSTANCE             APP             NAMESPACE    STATE      PID        RESTARTS AGE
+rb-b61af60035e1-1        default__ctl-3       ctl             default      ready      7345       0        5s
+rb-b61af60035e1-1        default__ctl-g2-0    ctl             default      ready      6843       0        43s
+rb-b61af60035e1-2        default__ctl-1       ctl             default      stopping   5586       0        55s
+rb-b61af60035e1-2        default__ctl-4       ctl             default      ready      5743       0        43s
+rb-b61af60035e1-2        default__ctl-g2-1    ctl             default      starting   6105       0        1s
+rb-b61af60035e1-3        default__ctl-2       ctl             default      ready      5397       0        54s

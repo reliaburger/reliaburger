@@ -60,6 +60,12 @@ pub(super) enum DeployOp {
         spec: Box<AppSpec>,
         reply: oneshot::Sender<Option<super::scale_in_place::InPlaceChange>>,
     },
+    /// Whether every one of `existing` never became ready, so a deploy
+    /// replaces them in place instead of rolling over them (#2951).
+    NeverBecameReady {
+        existing: Vec<InstanceId>,
+        reply: oneshot::Sender<bool>,
+    },
     /// A rollout stopped partway with the new spec recorded: every
     /// instance of the app but `current` still runs an older version
     /// (#2610).
@@ -330,6 +336,7 @@ impl DeployOp {
             DeployOp::CommitDeployedSpec { .. } => "commit_deployed_spec",
             DeployOp::ListExistingOwned { .. } => "list_existing_owned",
             DeployOp::ShareChangeInPlace { .. } => "share_change_in_place",
+            DeployOp::NeverBecameReady { .. } => "never_became_ready",
             DeployOp::NoteOutdatedInstances { .. } => "note_outdated_instances",
             DeployOp::AddAppReplicas { .. } => "add_app_replicas",
             DeployOp::NextDeployGen { .. } => "next_deploy_gen",
@@ -665,6 +672,21 @@ impl DeployOps {
                 reply,
             },
             None,
+        )
+        .await
+    }
+
+    /// Whether every one of `existing` never became ready (#2951): none
+    /// has ever been `Running`, none is on its first attempt and still
+    /// waiting for its first healthy probe, and none is stopping now.
+    /// `false` for an empty list.
+    pub(super) async fn never_became_ready(&self, existing: &[InstanceId]) -> bool {
+        self.call(
+            |reply| DeployOp::NeverBecameReady {
+                existing: existing.to_vec(),
+                reply,
+            },
+            false,
         )
         .await
     }
@@ -1541,6 +1563,32 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             } => {
                 let _ = reply.send(self.share_change_in_place(&app_name, &namespace, &spec));
             }
+            DeployOp::NeverBecameReady { existing, reply } => {
+                // One gone since the list was taken answers `false`: the
+                // deploy rolls as before, which copes with it.
+                let never = !existing.is_empty()
+                    && existing.iter().all(|id| {
+                        self.supervisor.get_instance(id).is_some_and(|instance| {
+                            // A first attempt in `HealthWait` is waiting for
+                            // its first healthy probe and may yet become
+                            // ready, so it's rolled over. One that has
+                            // restarted already failed to. An earlier state
+                            // here is a start that failed partway, or a
+                            // restart under way.
+                            let still_starting = instance.state == ContainerState::HealthWait
+                                && instance.restart_count == 0;
+                            !instance.became_ready
+                                && !still_starting
+                                && !matches!(
+                                    instance.state,
+                                    ContainerState::Running
+                                        | ContainerState::Unhealthy
+                                        | ContainerState::Stopping
+                                )
+                        })
+                    });
+                let _ = reply.send(never);
+            }
             DeployOp::NoteOutdatedInstances {
                 app_name,
                 namespace,
@@ -1906,6 +1954,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                             && owner.namespace == instance.namespace =>
                     {
                         owner.state = ContainerState::Running;
+                        owner.became_ready = true;
                         owner.container_ip = container_ip;
                         owner.retry_pending = false;
                         owner.oci_spec = Some(instance.oci_spec);

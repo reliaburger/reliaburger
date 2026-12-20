@@ -35,26 +35,39 @@ fn unix_now_secs() -> u64 {
         .unwrap_or_default()
 }
 
+/// How many live nodes a refusal names before it says "and N more".
+const NAMED_IN_A_REFUSAL: usize = 8;
+
 /// Refuse a node gossip doesn't list as a live member, when this node
 /// knows the membership. A typo would otherwise cordon a node that
-/// doesn't exist and report success.
+/// doesn't exist and report success. The refusal names the live nodes: a
+/// node's name is what `relish nodes` shows, and `node-1` or `1`, which
+/// `relish local` takes for its own VMs, isn't one (#3098).
 // `Response` is large, but it is the reply the handler sends as-is.
 #[allow(clippy::result_large_err)]
 async fn require_member(state: &ApiState, node: &str) -> Result<(), Response> {
     let Some(membership) = &state.membership else {
         return Ok(());
     };
-    if membership
+    let mut names: Vec<String> = membership
         .read()
         .await
         .iter()
-        .any(|member| member.node_id.0 == node)
-    {
+        .map(|member| member.node_id.0.clone())
+        .collect();
+    if names.iter().any(|name| name == node) {
         return Ok(());
+    }
+    names.sort();
+    let more = names.len().saturating_sub(NAMED_IN_A_REFUSAL);
+    names.truncate(NAMED_IN_A_REFUSAL);
+    let mut listed = names.join(", ");
+    if more > 0 {
+        listed.push_str(&format!(" and {more} more"));
     }
     Err(refuse(
         StatusCode::NOT_FOUND,
-        format!("no live node named {node} (relish nodes lists them)"),
+        format!("no live node named {node}: the live nodes are {listed} (relish nodes lists them)"),
     ))
 }
 
@@ -157,8 +170,9 @@ pub(super) async fn node_cordon_handler(
 }
 
 /// `POST /v1/nodes/{node}/uncordon`: end the node's drain, if it has one,
-/// and clear the operator's cordon. A cordon another subsystem holds (an
-/// upgrade, an OS rollout, a fault) stays, and the answer says so.
+/// and clear the operator's cordon, in one council entry. A cordon another
+/// subsystem holds (an upgrade, an OS rollout, a fault) stays, and the
+/// answer says so.
 pub(super) async fn node_uncordon_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
@@ -185,23 +199,27 @@ pub(super) async fn node_uncordon_handler(
     {
         return forwarded;
     }
+    // A node that has gone may still hold a cordon to clear, so only a
+    // name that is neither a live node nor cordoned is refused: uncordon
+    // would otherwise answer a typo with "it takes new work again".
+    let desired = council.desired_state().await;
+    if !desired.cordons.is_cordoned(&node)
+        && !desired.drains.contains_key(&node)
+        && let Err(response) = require_member(&state, &node).await
+    {
+        return response;
+    }
     crate::bun::audit::annotate(crate::bun::audit::AuditNote {
         details: std::collections::BTreeMap::from([("target_node".to_string(), node.clone())]),
         ..crate::bun::audit::AuditNote::default()
     });
-    // Both are no-ops when there's nothing to clear, so a retry lands.
-    for request in [
-        RaftRequest::DrainEnd {
-            node_id: node.clone(),
-        },
-        RaftRequest::Uncordon {
-            node_id: node.clone(),
-            reason: CordonReason::Operator,
-        },
-    ] {
-        if let Err(response) = write(council, request).await {
-            return response;
-        }
+    // A no-op when there's nothing to clear, so a retry lands.
+    let request = RaftRequest::Uncordon {
+        node_id: node.clone(),
+        reason: CordonReason::Operator,
+    };
+    if let Err(response) = write(council, request).await {
+        return response;
     }
     cordon_response(council, &node).await
 }
@@ -312,22 +330,48 @@ pub(super) async fn node_drain_status_handler(
     drain_status_response(&state, council, &node, unix_now_secs()).await
 }
 
-/// What `node` runs, by its fresh report in this node's (the leader's)
-/// aggregated reports. `None` when there's no fresh report from a node that
-/// is still a member; empty for one that has left, which runs nothing. A
-/// node with no reporting tree (a test's API) has no reports to wait for.
-async fn node_runs(
+/// What `node` says it runs: its replicas by its fresh report in this
+/// node's (the leader's) aggregated reports, and its job chunks by its
+/// answer to the leader's last task sync (#3098). `None` when either is
+/// missing for a node that is still a member; nothing for one that has
+/// left, which runs nothing. A node with no reporting tree (a test's API)
+/// has no reports to wait for.
+async fn node_activity(
     state: &ApiState,
     node: &str,
-) -> Option<Vec<crate::cluster::drain::DrainWorkload>> {
+) -> Option<crate::cluster::drain::NodeActivity> {
+    use crate::cluster::drain::NodeActivity;
     let Some(aggregated) = &state.aggregated_rx else {
-        return Some(Vec::new());
+        return Some(NodeActivity::default());
     };
     let node_id = crate::meat::NodeId::new(node);
-    // Read in one statement: never hold a watch borrow across an await.
-    let reported = crate::cluster::drain::reported_runs(&aggregated.borrow(), node);
-    if reported.is_some() {
-        return reported;
+    // Copied out in one statement: never hold a watch borrow across an await.
+    let reported = {
+        let reports = aggregated.borrow();
+        reports
+            .reports
+            .get(&node_id)
+            .filter(|_| reports.report_is_fresh(&node_id))
+            .map(|report| {
+                report
+                    .running_apps
+                    .iter()
+                    .map(|instance| crate::cluster::drain::DrainWorkload {
+                        app: crate::meat::types::AppId::new(
+                            &instance.app_name,
+                            &instance.namespace,
+                        ),
+                        ordinal: instance.instance_id,
+                    })
+                    .collect::<Vec<_>>()
+            })
+    };
+    let job_chunks = state.task_arrays.live_chunks_on(&node_id).await;
+    if let (Some(replicas), Some(job_chunks)) = (reported, job_chunks) {
+        return Some(NodeActivity {
+            replicas,
+            job_chunks,
+        });
     }
     // The API's membership lists live members only.
     let member = match &state.membership {
@@ -338,7 +382,7 @@ async fn node_runs(
             .any(|member| member.node_id == node_id),
         None => true,
     };
-    (!member).then(Vec::new)
+    (!member).then(NodeActivity::default)
 }
 
 async fn drain_status_response(
@@ -348,12 +392,19 @@ async fn drain_status_response(
     now: u64,
 ) -> Response {
     let desired = council.desired_state().await;
-    let runs = node_runs(state, node).await;
-    match crate::cluster::drain::status(&desired, node, now, runs) {
+    let activity = node_activity(state, node).await;
+    match crate::cluster::drain::status(&desired, node, now, activity) {
         Some(status) => Json(status).into_response(),
-        None => refuse(
-            StatusCode::NOT_FOUND,
-            format!("{node} isn't being drained (relish drain {node} starts one)"),
-        ),
+        None => {
+            // A name that isn't a node's gets the list of names, not
+            // "isn't being drained", which would read as if it were one.
+            if let Err(response) = require_member(state, node).await {
+                return response;
+            }
+            refuse(
+                StatusCode::NOT_FOUND,
+                format!("{node} isn't being drained (relish drain {node} starts one)"),
+            )
+        }
     }
 }

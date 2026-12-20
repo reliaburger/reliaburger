@@ -1008,6 +1008,18 @@ impl StateMachineInner {
                     return Some(CouncilResponse::Refused { reason: refusal });
                 }
                 self.state.cordons.clear(node_id, *reason);
+                // The operator's uncordon puts the node back into service,
+                // so it ends the node's drain in the same entry. A node a
+                // running OS rollout holds gets the rollout's own drain back
+                // in this same entry, timed from the node's phase: it's
+                // about to reboot, so its work keeps moving the drain's way,
+                // surge first (#661, the review of #3106). `relish os abort`
+                // ends that one.
+                if *reason == crate::cluster::cordon::CordonReason::Operator
+                    && self.state.drains.remove(node_id).is_some()
+                {
+                    self.sync_os_rollout_drains();
+                }
             }
             RaftRequest::DrainStart {
                 node_id,
@@ -1047,14 +1059,6 @@ impl StateMachineInner {
                         forced_stops,
                     },
                 );
-                self.sync_os_rollout_drains();
-            }
-            RaftRequest::DrainEnd { node_id } => {
-                // A node a running OS rollout holds gets the rollout's own
-                // drain back in this same entry: it's about to reboot, so
-                // its work keeps moving the drain's way, surge first (#661,
-                // the review of #3106). `relish os abort` ends that one.
-                self.state.drains.remove(node_id);
                 self.sync_os_rollout_drains();
             }
             RaftRequest::AppSpec { app_id, spec } => {
@@ -10851,9 +10855,7 @@ mod tests {
         });
         inner.apply_request(&operator_drain("n1"));
         assert_eq!(inner.state.drains["n1"].owner, DrainOwner::Operator);
-        inner.apply_request(&RaftRequest::DrainEnd {
-            node_id: "n1".into(),
-        });
+        inner.apply_request(&uncordon("n1", CordonReason::Operator));
         let record = inner
             .state
             .drains
@@ -10893,8 +10895,10 @@ mod tests {
         assert_eq!(inner.state.drains["n1"].owner, DrainOwner::Operator);
     }
 
-    /// `relish uncordon` ends a drain, but not the one a running rollout
-    /// holds: the node is about to reboot. `relish os abort` ends that.
+    /// `relish uncordon` (`Uncordon` of the operator's reason, #3098) ends a
+    /// drain, but not the one a running rollout holds: the node is about to
+    /// reboot, so the rollout's drain is back in the same entry. `relish os
+    /// abort` ends that.
     #[test]
     fn uncordon_leaves_the_drain_a_running_os_rollout_holds() {
         use crate::os::rollout::OsNodePhase;
@@ -10905,17 +10909,13 @@ mod tests {
             rollout: Box::new(rollout),
             replaces: None,
         });
-        inner.apply_request(&RaftRequest::DrainEnd {
-            node_id: "n1".into(),
-        });
+        inner.apply_request(&uncordon("n1", CordonReason::Operator));
         assert_eq!(inner.state.drains["n1"].set_by, "OS rollout os-1");
         assert!(inner.state.cordons.holds("n1", CordonReason::Drain));
 
         // An operator's drain on another node still ends.
         inner.apply_request(&operator_drain("n2"));
-        inner.apply_request(&RaftRequest::DrainEnd {
-            node_id: "n2".into(),
-        });
+        inner.apply_request(&uncordon("n2", CordonReason::Operator));
         assert!(!inner.state.drains.contains_key("n2"));
     }
 
@@ -11093,25 +11093,53 @@ mod tests {
             Some("bob")
         );
 
+        // #3098: one entry ends the drain and clears the operator's cordon.
         assert_eq!(
-            inner.apply_request(&RaftRequest::DrainEnd {
-                node_id: "n1".into()
-            }),
+            inner.apply_request(&uncordon("n1", CordonReason::Operator)),
             None
         );
         assert!(inner.state.drains.is_empty());
-        assert!(!inner.state.cordons.holds("n1", CordonReason::Drain));
         assert!(
-            inner.state.cordons.holds("n1", CordonReason::Operator),
-            "ending the drain leaves the operator's own cordon"
+            inner.state.cordons.is_empty(),
+            "the drain mark and the operator's went in the same entry"
         );
-        // Ending it again changes nothing: a retried uncordon lands.
+        // Uncordoning again changes nothing: a retried uncordon lands.
         assert_eq!(
-            inner.apply_request(&RaftRequest::DrainEnd {
-                node_id: "n1".into()
-            }),
+            inner.apply_request(&uncordon("n1", CordonReason::Operator)),
             None
         );
+    }
+
+    /// #3098: `relish drain` with no `relish cordon` before it leaves no
+    /// operator mark, and uncordon still ends the drain. Another
+    /// subsystem's mark is not the operator's to clear, and stays.
+    #[test]
+    fn uncordon_ends_a_drain_with_no_operator_cordon_and_leaves_other_marks() {
+        let mut inner = StateMachineInner::default();
+        inner
+            .state
+            .cordons
+            .set("n1", CordonReason::Upgrade, "upgrade up-1", 1);
+        inner.apply_request(&drain_start("n1", "bob", 600, true));
+        inner.apply_request(&drain_start("n2", "bob", 600, false));
+
+        assert_eq!(
+            inner.apply_request(&uncordon("n1", CordonReason::Operator)),
+            None
+        );
+        assert!(!inner.state.drains.contains_key("n1"));
+        assert!(!inner.state.cordons.holds("n1", CordonReason::Drain));
+        assert!(inner.state.cordons.holds("n1", CordonReason::Upgrade));
+        assert!(
+            inner.state.cordons.holds("n2", CordonReason::Drain),
+            "another node's drain is untouched"
+        );
+        // The drain's own mark still can't be cleared directly: that would
+        // leave its record behind.
+        assert!(is_refused(
+            inner.apply_request(&uncordon("n2", CordonReason::Drain))
+        ));
+        assert!(inner.state.drains.contains_key("n2"));
     }
 
     #[test]

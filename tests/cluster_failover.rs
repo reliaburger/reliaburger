@@ -176,6 +176,7 @@ impl Fixture {
             labels: BTreeMap::from([("rack".to_string(), rack.to_string())]),
             membership: Some(MembershipSource::Gossip),
             test_operations: false,
+            task_arrays: false,
         };
         self.start_node_with(index, seeds, true, Some(operator), placement)
             .await
@@ -260,7 +261,9 @@ impl Fixture {
             fault_injection: placement.test_operations,
             labels: placement.labels.clone(),
             keep_data_dir: false,
-            task_arrays: None,
+            task_arrays: placement
+                .task_arrays
+                .then(|| task_array_service(&self.data.path().join(format!("fo{index}-tasks")))),
             task_arrays_on_agent_budget: None,
             process_only: false,
             council_size_cap: None,
@@ -277,6 +280,44 @@ struct NodePlacement {
     /// Serve the development test policy, which lets a client take test
     /// leases.
     test_operations: bool,
+    /// Run a task-array node, as every bun does, so the leader's task sync
+    /// gets an answer, and with it each node's live job-chunk count (the OS
+    /// rollout reads it, #661, #3098).
+    task_arrays: bool,
+}
+
+/// A task-array service with a node that runs fake tasks, under `data`.
+fn task_array_service(
+    data: &std::path::Path,
+) -> Arc<reliaburger::bun::task_array_leader::TaskArrayService> {
+    use reliaburger::bun::task_array_node::{NodeRunner, TaskArrayNode, TaskArrayNodeConfig};
+    let node = TaskArrayNode::new(
+        TaskArrayNodeConfig {
+            root: data.join("task-arrays"),
+            policy: reliaburger::config::process_workloads::ProcessWorkloadsConfig {
+                allowed_binaries: vec![std::path::PathBuf::from("/usr/local/bin/rb-task")],
+                mount_isolation: false,
+            },
+            default_concurrency: 4,
+            backoff: (Duration::from_millis(1), Duration::from_millis(5)),
+            group_commit: reliaburger::bun::task_ledger::GroupCommit {
+                interval: Duration::from_millis(20),
+                max_records: 4096,
+            },
+            audit_dir: None,
+        },
+        NodeRunner::Fake(reliaburger::bun::task_executor::FakeRunner::new(
+            Duration::from_micros(200),
+            |_| reliaburger::bun::task_executor::AttemptOutcome::Exited { code: 0 },
+        )),
+    );
+    Arc::new(
+        reliaburger::bun::task_array_leader::TaskArrayService::with_timings(
+            Some(Arc::new(node)),
+            Duration::from_millis(200),
+            Duration::from_secs(3),
+        ),
+    )
 }
 
 impl Drop for Fixture {
@@ -2549,13 +2590,14 @@ async fn draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work
             .contains(&drained_name)
     );
 
-    // Uncordon: the drain ends, its mark goes and the daemon set reaches
-    // the node.
+    // Uncordon, in one entry: the drain ends, its mark goes and the
+    // daemon set reaches the node.
     write_through_leader(
         &nodes,
         &all,
-        RaftRequest::DrainEnd {
+        RaftRequest::Uncordon {
             node_id: drained_name.clone(),
+            reason: CordonReason::Operator,
         },
     )
     .await;
@@ -2731,8 +2773,6 @@ async fn a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement
     fixture.root.cancel();
 }
 
-/// The drain on `node` as `leader` answers it: from its desired state and
-/// the drained node's fresh report, as the API's status route does.
 const OS_FROM: &str = "2026.41.0";
 const OS_TARGET: &str = "2026.42.0";
 
@@ -2796,10 +2836,25 @@ async fn an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after
     assert!(cluster_tests_enabled());
 
     let mut fixture = Fixture::new();
-    let mut nodes = vec![fixture.start_node(360, vec![], true, None).await];
+    // Each runs a task-array node, as bun does: the rollout waits on the
+    // leader's live job-chunk count, and a node that never answers the
+    // task sync would stall it.
+    let with_tasks = || NodePlacement {
+        task_arrays: true,
+        ..NodePlacement::default()
+    };
+    let mut nodes = vec![
+        fixture
+            .start_node_with(360, vec![], true, None, with_tasks())
+            .await,
+    ];
     for index in 361..363 {
         let seed = fixture.gossip(360);
-        nodes.push(fixture.start_node(index, vec![seed], true, None).await);
+        nodes.push(
+            fixture
+                .start_node_with(index, vec![seed], true, None, with_tasks())
+                .await,
+        );
     }
     let all = [0, 1, 2];
     let (leader, _) = settled_roles(&nodes).await;
@@ -2849,6 +2904,7 @@ async fn an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after
             node.name.clone(),
             node.membership_rx.clone(),
             node.aggregated_rx.clone(),
+            node.task_arrays.clone(),
             fixture.root.child_token(),
         ));
     }
@@ -2950,6 +3006,10 @@ async fn an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after
     fixture.root.cancel();
 }
 
+/// The drain on `node` as `leader` answers it: from its desired state and
+/// the drained node's fresh report, as the API's status route does. These
+/// nodes have no task executor, so they run no job chunks; the task-array
+/// cluster suite drains a node that does.
 fn drain_status(
     leader: &WiredNode,
     desired: &reliaburger::council::types::DesiredState,
@@ -2972,6 +3032,10 @@ fn drain_status(
                         ordinal: instance.instance_id,
                     })
                     .collect()
+            })
+            .map(|replicas| reliaburger::cluster::drain::NodeActivity {
+                replicas,
+                job_chunks: 0,
             })
     };
     reliaburger::cluster::drain::status(desired, node, now_unix_secs, runs)

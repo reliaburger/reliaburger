@@ -333,7 +333,8 @@ pub async fn step<C: OsControl>(
 /// words; empty once it may.
 ///
 /// Replicas still moving, replicas the node still reports stopping, job
-/// work it holds, and a missing fresh report all wait. What's blocked
+/// work it holds, job chunks it still runs (#3098), and a missing fresh
+/// report all wait. What's blocked
 /// doesn't: it keeps its data on the node (a managed volume, a host path)
 /// and stays there through the reboot, as it did before drains (#2120).
 /// Until cold moves (#657) that's every volume app. A daemon set's copy
@@ -365,6 +366,17 @@ fn left_on(node_id: &str, drain: Option<&DrainStatus>) -> Vec<String> {
                 .unwrap_or_default()
         )
     }));
+    if drain.job_chunks_running > 0 {
+        left.push(format!(
+            "{} job chunk{} still running on {node_id}",
+            drain.job_chunks_running,
+            if drain.job_chunks_running == 1 {
+                ""
+            } else {
+                "s"
+            }
+        ));
+    }
     if drain.awaiting_report {
         left.push(format!("no fresh report from {node_id}"));
     }
@@ -593,12 +605,15 @@ impl OsControl for HttpOsControl {
 }
 
 /// Each drained node's drain, as `relish drain status` reads it: the
-/// council's record checked against the node's own fresh report, which the
-/// leader holds. Read for every node the rollout holds.
+/// council's record checked against what the node runs, by its own fresh
+/// report and the leader's live job-chunk count (`job_chunks`, from the
+/// task-array leader's last sync with each held node; `None` for a node
+/// that hasn't answered yet). Read for every node the rollout holds.
 pub fn drains(
     desired: &crate::council::types::DesiredState,
     rollout: &OsRollout,
     aggregated: &crate::reporting::aggregator::AggregatedState,
+    job_chunks: &BTreeMap<String, Option<u64>>,
     members: &BTreeSet<String>,
     now: u64,
 ) -> BTreeMap<String, DrainStatus> {
@@ -606,12 +621,39 @@ pub fn drains(
         .cordoned_nodes()
         .into_keys()
         .filter_map(|node| {
-            let runs = crate::cluster::drain::reported_runs(aggregated, &node)
-                .or_else(|| (!members.contains(&node)).then(Vec::new));
-            let status = crate::cluster::drain::status(desired, &node, now, runs)?;
+            let activity = node_activity(
+                aggregated,
+                &node,
+                job_chunks.get(&node).copied().flatten(),
+                members.contains(&node),
+            );
+            let status = crate::cluster::drain::status(desired, &node, now, activity)?;
             Some((node, status))
         })
         .collect()
+}
+
+/// What `node` runs, as the drain API reads it: its replicas by its fresh
+/// report, its job chunks by the leader's live count. `None` while a member
+/// lacks either; nothing for a node that has left.
+// TODO(#3098): use the shared `cluster::drain` function the API moves to,
+// so the two reads can't diverge; this is the one line to swap.
+fn node_activity(
+    aggregated: &crate::reporting::aggregator::AggregatedState,
+    node: &str,
+    job_chunks: Option<u64>,
+    member: bool,
+) -> Option<crate::cluster::drain::NodeActivity> {
+    match (
+        crate::cluster::drain::reported_runs(aggregated, node),
+        job_chunks,
+    ) {
+        (Some(replicas), Some(job_chunks)) => Some(crate::cluster::drain::NodeActivity {
+            replicas,
+            job_chunks,
+        }),
+        _ => (!member).then(crate::cluster::drain::NodeActivity::default),
+    }
 }
 
 /// The leader's rollout loop: dormant unless this node leads and a rollout
@@ -626,6 +668,7 @@ pub async fn run_rollout<C: OsControl>(
         Vec<crate::mustard::membership::MembershipSnapshot>,
     >,
     aggregated_rx: tokio::sync::watch::Receiver<crate::reporting::aggregator::AggregatedState>,
+    task_arrays: std::sync::Arc<crate::bun::task_array_leader::TaskArrayService>,
     cancel: tokio_util::sync::CancellationToken,
 ) {
     use crate::council::types::RaftRequest;
@@ -681,9 +724,25 @@ pub async fn run_rollout<C: OsControl>(
             .map(|member| member.node_id.0.clone())
             .chain(std::iter::once(self_node_id.clone()))
             .collect();
+        // The leader's live job-chunk count for each node it holds (#3098):
+        // a node still stopping chunks taken back from it isn't drained.
+        let mut job_chunks = BTreeMap::new();
+        for node in rollout.cordoned_nodes().into_keys() {
+            let count = task_arrays
+                .live_chunks_on(&crate::meat::NodeId::new(&node))
+                .await;
+            job_chunks.insert(node, count);
+        }
         // Read in one statement, with no other watch borrow held and
         // nothing awaited: two borrows at once can deadlock (#1273).
-        let drains = drains(&desired, &rollout, &aggregated_rx.borrow(), &members, now);
+        let drains = drains(
+            &desired,
+            &rollout,
+            &aggregated_rx.borrow(),
+            &job_chunks,
+            &members,
+            now,
+        );
         let context = RolloutContext {
             quorum_ok: crate::upgrade::orchestrator::live_quorum_headroom_ok(configured, live),
             drains,
@@ -848,6 +907,7 @@ mod tests {
             stays: Vec::new(),
             jobs: Vec::new(),
             stopping: Vec::new(),
+            job_chunks_running: 0,
             awaiting_report: false,
         }
     }
@@ -956,13 +1016,84 @@ mod tests {
         });
         let mut unreported = drained("w1");
         unreported.awaiting_report = true;
-        for status in [moving, stopping, jobs, unreported] {
+        // #3098: chunks taken back from the node that it's still stopping.
+        let mut chunks = drained("w1");
+        chunks.job_chunks_running = 2;
+        for status in [moving, stopping, jobs, unreported, chunks] {
             let fleet = Fleet::default();
             let rollout = step(three_nodes(), &fleet, &context(0)).await;
             let rollout = step(rollout, &fleet, &draining(10, status.clone())).await;
             assert_eq!(rollout.nodes[0].phase, OsNodePhase::Draining, "{status:?}");
             assert!(fleet.directed.lock().unwrap().is_empty());
         }
+    }
+
+    /// #3098 with #661: the rollout reads each drain with the leader's live
+    /// job-chunk count, as the drain API does. A node the leader knows still
+    /// runs chunks isn't drained, so it isn't told to update; one the
+    /// leader hasn't heard from yet is awaiting its report; a node that has
+    /// left runs nothing.
+    #[tokio::test]
+    async fn the_rollout_reads_each_drain_with_the_leaders_live_chunk_count() {
+        let mut rollout = three_nodes();
+        rollout.nodes[0].phase = OsNodePhase::Draining;
+        let mut desired = crate::council::types::DesiredState::default();
+        desired.drains.insert(
+            "w1".into(),
+            crate::cluster::drain::DrainRecord {
+                set_by: crate::cluster::cordon::os_rollout_setter("r1"),
+                owner: crate::cluster::drain::DrainOwner::OsRollout {
+                    rollout_id: "r1".into(),
+                },
+                started_at_unix_secs: 0,
+                timeout_secs: DRAIN_TIMEOUT.as_secs(),
+                force: false,
+                forced_stops: Vec::new(),
+            },
+        );
+        let mut aggregated = crate::reporting::aggregator::AggregatedState::default();
+        let w1 = crate::meat::NodeId::new("w1");
+        aggregated.reports.insert(
+            w1.clone(),
+            crate::reporting::types::StateReport {
+                has_buildah: false,
+                node_id: w1.clone(),
+                timestamp: std::time::SystemTime::now(),
+                running_apps: vec![],
+                cached_specs: vec![],
+                rollouts: Vec::new(),
+                resource_usage: Default::default(),
+                event_log: vec![],
+                job_reservations: Default::default(),
+                capacity_refusals: Vec::new(),
+            },
+        );
+        aggregated.receive_deadlines.insert(
+            w1,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+        );
+        let members = BTreeSet::from(["w1".to_string()]);
+        let read = |chunks: Option<u64>, members: &BTreeSet<String>| {
+            let chunks = BTreeMap::from([("w1".to_string(), chunks)]);
+            drains(&desired, &rollout, &aggregated, &chunks, members, 0)
+                .remove("w1")
+                .unwrap()
+        };
+
+        let running = read(Some(2), &members);
+        assert_eq!(running.job_chunks_running, 2);
+        let fleet = Fleet::default();
+        let stepped = step(rollout.clone(), &fleet, &draining(10, running)).await;
+        assert_eq!(stepped.nodes[0].phase, OsNodePhase::Draining);
+        assert!(
+            fleet.directed.lock().unwrap().is_empty(),
+            "not told to update"
+        );
+
+        assert!(read(None, &members).awaiting_report, "no answer yet");
+        assert!(!read(Some(0), &members).has_work_left());
+        let gone = read(None, &BTreeSet::new());
+        assert!(!gone.awaiting_report, "a node that left runs nothing");
     }
 
     /// The council writes the drain record in the entry that starts the

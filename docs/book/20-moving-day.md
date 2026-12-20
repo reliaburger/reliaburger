@@ -356,8 +356,9 @@ pub struct DrainRecord {
 }
 ```
 
-The council holds one per draining node, in `DesiredState::drains`, and two
-Raft requests write them: `DrainStart` and `DrainEnd`. We could have written
+The council holds one per draining node, in `DesiredState::drains`.
+`DrainStart` writes it, and the operator's `Uncordon` removes it (more on
+that below). We could have written
 the drain's mark with `RaftRequest::Cordon` and kept the record somewhere
 else, and #2106 left room for that. But then the leader would make two writes
 that must agree, which is exactly what the record was built to avoid. So the
@@ -371,6 +372,49 @@ the node whose app can't move. Doing it in the state machine, from the state
 the entry applies to, means every replica records the same list. A leader
 that computed it and sent it along would be sending its own view, which might
 be a tick stale.
+
+### Ending a drain in one entry
+
+Ending a drain took us two tries. The first version had a `DrainEnd` request
+that removed the record and the drain mark and left the operator's own cordon
+alone, so `relish uncordon` wrote two entries: `DrainEnd`, then `Uncordon`.
+Both were idempotent, and a crash between them left the node cordoned, which
+is the safe side. The review let it through with a note.
+
+But look at what it was: two writes that must agree, in the chapter that
+opened by getting rid of them. A leader that died after the first left a node
+with its drain ended and the operator's cordon still on, a state no command
+asks for, until somebody ran `uncordon` again. And nothing but `uncordon`
+ever wrote `DrainEnd`. So we deleted it, and the operator's `Uncordon` ends
+the drain itself:
+
+```rust
+RaftRequest::Uncordon { node_id, reason } => {
+    if let Some(refusal) = self.refuse_cordon_write(node_id, *reason) {
+        return Some(CouncilResponse::Refused { reason: refusal });
+    }
+    self.state.cordons.clear(node_id, *reason);
+    if *reason == CordonReason::Operator && self.state.drains.remove(node_id).is_some() {
+        self.sync_drain_cordons();
+    }
+}
+```
+
+`BTreeMap::remove` hands back what it removed as an `Option`, so `is_some()`
+says whether there was a drain to end, and we only resync the marks when
+there was. `Operator` is the only reason `refuse_cordon_write` lets through
+today, so the comparison is always true. It's there for the day another
+reason can be cleared directly, which shouldn't quietly start ending drains.
+
+One thing is lost. You can't end a drain and keep your cordon in a single
+step: you'd uncordon and cordon again, and for a moment in between the node
+could take work. Nobody has asked for that, and a request nobody writes is a
+request nobody tests.
+
+Removing a variant from `RaftRequest` changes the log's format, like adding
+one. The 0.4.1 compatibility bump already covers it, and the note in
+`src/compatibility.rs` says a cluster staged from an earlier 0.4.1 nightly
+starts fresh.
 
 ### Moving without a dip
 
@@ -529,15 +573,127 @@ grace and runs its `pre_stop` hook first, and that can take a minute. So
 stopping a replica, and an operator who pulled the power then would cut that
 hook short.
 
-So `status` takes a second input, what the drained node's own fresh report
-says it runs, as an `Option<Vec<DrainWorkload>>`. A replica the node runs that
-isn't committed there any more is `stopping`. `None` means there's no fresh
-report to judge by, and the status says it's `awaiting_report`. Either one
-keeps the drain from being `Drained`. The reports live on the leader, so the
-API's `GET /v1/nodes/{node}/drain` now forwards to the leader, the way
+So `status` takes a second input, what the drained node itself last said it
+runs, as an `Option<NodeActivity>`. A replica in the node's fresh report that
+isn't committed there any more is `stopping`. `None` means the leader has
+nothing fresh to judge by, and the status says it's `awaiting_report`. Either
+one keeps the drain from being `Drained`. The reports live on the leader, so
+the API's `GET /v1/nodes/{node}/drain` now forwards to the leader, the way
 `relish batch-status` does, and the leader passes in the drained node's report
 from its aggregated state. A node that has left the cluster runs nothing, so
 it counts as an empty report rather than a missing one.
+
+### Blocked and stopped at once
+
+The exit test on the quickstart cluster caught a smaller lie in the same
+place. The first line `relish drain node --force` printed was `2 blocked, 2
+stopped`; two seconds later, `2 stopping, 0 blocked, 2 stopped`. The same two
+replicas, counted twice.
+
+Both numbers were honest about where they came from. `DrainStart` writes
+`forced_stops` in the entry that forces the drain, which is the property we
+wanted in "The drain record". But `status` built `blocked` from the
+placements, and the placements only go when the leader's next scheduling pass
+drops them. For one pass, a replica was in the record as stopped and in the
+placements as blocked.
+
+The tempting fix is to leave a forced replica out of `blocked`. Then nothing
+would hold the drain open: its placement is still there, so it isn't
+`stopping` by the report's rule either, and the status would say `Drained`
+before anything had stopped. So a blocked replica with a forced stop
+recorded against it goes into `stopping` instead, placement or no placement:
+
+```rust
+AppDrain::Blocked(_)
+    if record
+        .forced_stops
+        .iter()
+        .any(|stop| stop.app == *app && stop.ordinal == ordinal) =>
+{
+    stopping.push(workload);
+}
+AppDrain::Blocked(blocker) => blocked.push(/* ... */),
+```
+
+The `if` after the pattern is a *match guard*: the arm is taken only when
+the pattern matches and the condition holds, and otherwise the match carries
+on to the next arm. `Blocked(_)` ignores the blocker, which the forced stop
+already carries. Once the pass drops the placement, the node's own report
+keeps the replica in `stopping` until it's gone, and the two lists are
+deduplicated, so it's never there twice. The CLI names a forced stop once:
+as `stopping` while it stops, then as `stopped`.
+
+### The chunk that was still running
+
+The review of that fix asked the same question about job work, and it had two
+halves. A requeued chunk leaves the node in the council's state the moment
+`Requeue` commits. Is the node still running it? And would the status notice?
+
+We guessed the node's report might list task executors under some non-app
+name, which would have made them `stopping` by accident. It doesn't. A node
+reports its supervisor's instances, and tasks never go near the supervisor:
+they run through the task runtime and are listed in `LiveAttempts`
+(chapter 8). A test in `src/bun/agent/tests/job_faults.rs` registers an
+attempt, takes a lease from the execution budget and asks the agent for its
+report: no instances, 500 millicores of job reservations. So the answer to
+the second half was no. The status said `Drained` while the node still ran a
+chunk the queue had already handed to someone else.
+
+The first half had a better answer. The node already stops a chunk that was
+taken back: `TaskArrayNode::reconcile` cancels every chunk the leader's sync
+call no longer lists, and the call comes about once a second. What was missing
+was a way for the leader to know when the stopping was done. The reservations
+in the report can't say, because an idle reusable executor holds one too. So
+the node counts:
+
+```rust
+struct LiveChunk(Arc<std::sync::atomic::AtomicU64>);
+
+impl LiveChunk {
+    fn count(live: &Arc<std::sync::atomic::AtomicU64>) -> Self {
+        live.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(live))
+    }
+}
+
+impl Drop for LiveChunk {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+```
+
+This is a *guard*, and it's the Rust idiom for "undo this however we leave".
+`Drop` is Rust's destructor: `drop` runs when the value goes out of scope.
+`run_chunk` owns one `LiveChunk` for as long as it runs, and it has three ways
+out (two early returns and the end). In Go you'd write `defer
+live.Add(-1)`; in C you'd need a `goto cleanup` on each path, and you'd
+forget one. Here the compiler puts the decrement on all three, and on a panic
+too. The counter is chapter 2's `AtomicU64` again, with the same `Relaxed`
+ordering: it's only a count.
+
+There's one place where we drop the guard by hand, with `drop(live)`, just
+before the chunk's result is published. The leader stops calling a node once
+no run is active, so the last answer it keeps mustn't count a chunk whose
+result it has just read. Dropping first makes "finished" imply "not live".
+The results sit behind a mutex, and that's what makes `Relaxed` enough: a
+sync that reads the result took the lock after `run_chunk` released it, so it
+sees everything `run_chunk` did before, the lowered count included.
+
+The count rides in every sync answer, as `NodeSyncResponse::live_chunks`, and
+covers every run, listed in the call or not: a cancelled run's chunks count
+until they've stopped too. The leader keeps the latest in `LiveChunkCounts`,
+with one rule that took a second look to get right. A count stands only while
+it answers the *last* call sent to that node. A call may tell a node about
+chunks it hasn't started yet, so an older answer can be too low, and from the
+moment a call goes out the node's count is unknown until it answers. Unknown
+is `awaiting_report`, never zero. A leader with nothing to tell a node used
+to skip its call; now it keeps calling until the node says zero, or a chunk
+killed just as its run ended would hold a drain open for ever.
+
+`NodeActivity` carries both inputs, and `DrainStatus::job_chunks_running`
+shows the count. The CLI gives it a line only when no run holds work on the
+node any more, which is when it can only mean chunks still stopping.
 
 The phase is worked out, not stored. A drain with nothing left is `Drained`.
 One past its deadline with work left is `TimedOut`, and that's all a timeout
@@ -550,13 +706,50 @@ is drained, when it times out, or when only blocked work is left, since
 blocked work won't finish on its own. Only a drained node exits 0, so a script
 can't mistake "stopped waiting" for "done".
 
+### Too many replicas: one rule for everyone
+
 `relish uncordon` part-way through a surge leaves an app with one placement
-too many, and the pass trims it back like a scale-down. A scale-down keeps the
-lowest ordinals, but the replacement may have taken a free ordinal below the
-old replica's, and then trimming by ordinal would stop the old, serving
-replica and keep the one still starting. So when a pass has more placements
-to keep than it wants, it keeps the serving ones first, and only then the
-lowest ordinals.
+too many, and the pass trims it back like a scale-down. A scale-down kept the
+lowest ordinals (chapter 2), but the replacement may have taken a free
+ordinal below the old replica's, and then trimming by ordinal would stop the
+old, serving replica and keep the one still starting.
+
+We could have fixed that for drains alone. We changed the rule instead, for
+every app with a fixed replica count, so here it is in full. When an app has
+more placements than it wants, the pass keeps the replicas their nodes report
+serving, lowest ordinal first. If that doesn't reach the target, it fills up
+with the others, lowest ordinal first. The rest are retired. How the app came
+to have too many doesn't matter: an uncordon mid-surge, or you editing
+`replicas = 5` down to 3.
+
+```rust
+holding.sort_by_key(|p| (!cache.is_serving(&p.node_id, app_id, p.ordinal), p.ordinal));
+holding.truncate(want);
+holding.sort_by_key(|p| p.ordinal);
+```
+
+It's the tuple key from `releasable` again. `false` sorts before `true`, so
+`!is_serving` puts the serving replicas at the front, and `truncate` cuts
+off the back. The second sort puts the survivors back in ordinal order,
+because the rest of the pass expects them that way.
+
+What changes for an app that never sees a drain? If it's healthy, nothing.
+Every replica serves, the ordinal decides, and the highest go, as they always
+did. The difference shows when it isn't. Say `web` has three replicas, `web-0`
+is failing its health check, and you scale to two. The old rule kept `web-0`
+and `web-1` and retired `web-2`: a healthy replica gone, and one left
+serving. The new rule keeps `web-1` and `web-2`.
+
+It costs the tidy numbering. The survivors of a scale-down used to be 0 to
+N-1, and now they can be 1 and 2. That's fine, because an ordinal is a name
+and was never a count: a new placement still takes the lowest free ordinal,
+so the next scale-up fills the gap. But if replica 0 is special to you,
+don't count on a scale-down sparing it when it's unhealthy.
+
+"Serving" means what it meant for the drain: the replica's node said
+`Healthy` in a fresh report to this leader (`is_serving`). A leader that has
+just been elected has heard from nobody, so for its first seconds nothing
+counts as serving and the rule is the old one, lowest ordinals first.
 
 ### Who may drain
 
@@ -569,6 +762,21 @@ administrative node-state grant". The grant with that name today,
 it explicitly before anyone can inject a node fault. Draining for maintenance
 isn't a test, and tying it to a testing switch would turn it off on exactly
 the clusters that need it most.
+
+The routes also check the name. The exit test typed `relish cordon node-1`
+on the quickstart cluster, because `relish local stop node-1` works there
+and the manual's examples say `node-2`, and got a 404. The nodes were called
+`rb-b61af60035e1-1` to `-3`. We looked at teaching the verbs the short form
+and decided against it: `node-N` is `relish local`'s name for the Nth VM in
+its own state file on your laptop, and nothing in the cluster knows that
+order. Every other command that names a node (a fault's target, an address
+move, decommissioning) takes the name `relish nodes` shows, and a second
+naming scheme that only works on a laptop is a trap on the day you run the
+same command against real machines. So the name stays exact, the refusal
+now lists the live nodes, and the manual says what `node-2` stands for.
+Uncordon got the same check, with one exception: a node that has gone may
+still hold a cordon, so a name that's cordoned is always accepted. Before,
+`relish uncordon typo` answered "it takes new work again".
 
 A cordon and a drain record who set them, and the state machine refuses an
 empty `set_by`. A node whose API has no tokens yet (before the cluster's
@@ -644,15 +852,23 @@ rollout's step change nothing, so nothing is written for up to half an
 hour. An operator who drained such a node and then ran `relish uncordon`
 removed the only drain record it had, and for that half hour its replicas
 moved the old way, no surge and no floor, which is the dip this chapter is
-about. So `DrainStart`, `DrainEnd` and `DecommissionNode` now end by calling
-the same sync. A rule that holds "after every entry that changes the rollout"
+about. So `DrainStart`, the operator's `Uncordon` (which ends a drain since
+the one-entry uncordon above) and `DecommissionNode` now end by calling the
+same sync. A rule that holds "after every entry that changes the rollout"
 has to hold after every entry that changes what the rule reads, too.
 
 The leader then reads each held node's drain with `drain::status`, the same
-function `relish drain status` calls, with the node's fresh report from the
-leader's aggregated state. `left_on` turns it into a list of what's left:
+function `relish drain status` calls, with what the node runs: its fresh
+report from the leader's aggregated state, and the task-array leader's live
+count of the job chunks it still runs (#3098). The count matters: a chunk
+taken back from a drained node goes back to the queue at once, but its
+process on the node takes its stop grace to end, and rebooting then would
+cut it short. A rollout that passed 0 would do exactly that; one that
+passed "don't know" would see every node awaiting its report and stall. So
+`run_rollout` holds the same `TaskArrayService` the API does and asks it for
+each held node. `left_on` turns the status into a list of what's left:
 replicas still moving, replicas the node still reports stopping, job chunks
-it holds, and a missing report. Empty means the node may reboot. Blocked work
+it holds or is still running, and a missing report. Empty means the node may reboot. Blocked work
 isn't on the list. A volume app keeps its data on the node, and it rides
 through the reboot as it did before drains existed; until cold moves (#657)
 land, that's every volume app.
@@ -804,12 +1020,8 @@ replica at once rather than `max_surge` at a time: a node rarely holds more
 than one or two of an app's replicas, and the spare room is checked by the
 scheduler like any placement.
 
-**Uncordon in one entry.** `relish uncordon` writes two Raft entries,
-`DrainEnd` and then `Uncordon`, and a crash between them leaves the drain
-ended and the operator's cordon still set, which a retry clears. Folding them
-into one would mean changing what `DrainEnd` means (it deliberately leaves the
-operator's own cordon) or adding a request, and the review that asked for it
-also confirmed the entries as they are, so they stay.
+**Ending a drain but keeping the cordon.** `relish uncordon` does both or
+neither, in one entry. See "Ending a drain in one entry" above.
 
 **A move policy.** Whether an app moves, waits or blocks will come from its
 `[app.x.move]` table (#659). Until then `classify` decides from the app's
@@ -817,14 +1029,18 @@ volumes alone, and a `TODO(#659)` marks the spot.
 
 **Stopping a job chunk.** `--force` doesn't kill a single-attempt run's chunk.
 The plan dropped moving a running job task on 19 November, and a drain waits
-for held chunks up to their own deadlines and names what it waited for.
+for held chunks up to their own deadlines and names what it waited for. A
+requeued chunk is the opposite case: its run said it may run again, so the
+node stops it and another node starts it from the top. We don't wait for it
+to finish where it is. That would be kinder to a long task, but a drain of a
+node running a million-task array would then wait on every chunk it held.
 
 **Format.** `DesiredState::cordons` has no `#[serde(default)]`. A snapshot that
 somehow lost the field would otherwise load as "nothing is cordoned" and put
 work straight back on every cordoned node. Failing to load is the safer
 outcome. An older node can't read the new entries or the snapshot, which is
-what 0.4.1's compatibility bump (`src/compatibility.rs`) already says, and so for `DesiredState::drains`,
-`DrainStart` and `DrainEnd`. That
+what 0.4.1's compatibility bump (`src/compatibility.rs`) already says, and so for `DesiredState::drains`
+and `DrainStart`. That
 includes a cluster staged from an earlier 0.4.1 train nightly, whose snapshot
 has no `cordons` field, or marks without a time: it won't load, and you start
 it fresh. Before 1.0 that's the policy, not an accident.
@@ -867,11 +1083,25 @@ replica whose node hasn't reported to this leader is kept until its
 replacement serves; a drained node that dies loses its work like any dead
 node; a one-replica host app with a port keeps its replica until the
 replacement serves; and uncordoning mid-surge keeps the serving replicas.
-`drain.rs` also checks that a node isn't drained while its own report still
-lists a moved replica, or while there's no fresh report, and the CLI tests
-that `relish drain` keeps following then. The state
-machine's tests write `DrainStart` and `DrainEnd` and check the mark moves
-with them, the refusals, the forced stops and the snapshot. The API tests
+`a_scale_down_keeps_serving_replicas_before_lower_ordinals` pins the general
+rule with no drain in sight: three replicas, the lowest unhealthy, scaled to
+two, and the two that serve survive; scaled back up, the new replica takes
+ordinal 0 again.
+`a_forced_stop_still_placed_is_stopping_not_blocked_and_not_drained` walks a
+forced stop through its four states, and checks the JSON that `relish drain
+--force --no-wait -o json` prints for the first; an API test asks the real
+route. `drain.rs` also checks that a node isn't drained while its own report still
+lists a moved replica, while it still counts a live chunk, or while there's
+no fresh report, and the CLI tests that `relish drain` keeps following then.
+The node's tests in `src/bun/task_array_node.rs` hold tasks at a gate so only
+a cancel ends them: a chunk taken back is stopped and counted until it has, so
+is a chunk of a run the leader no longer lists, and a finished chunk waiting
+to be retired isn't. `a_nodes_live_chunk_count_is_unknown_until_it_answers_the_last_call`
+pins the leader's rule. The state
+machine's tests write `DrainStart` and `Uncordon` and check the mark moves
+with them (one `Uncordon` clears the operator's mark and the drain together,
+ends a drain that had no operator mark, and leaves an upgrade's mark and
+another node's drain alone), the refusals, the forced stops and the snapshot. The API tests
 check an admin can cordon, drain and uncordon and a deployer can't; the
 task-array leader's test checks a drained node gives back a bulk array's
 chunks.

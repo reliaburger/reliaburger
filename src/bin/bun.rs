@@ -2196,7 +2196,8 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     }
 
     // Appliance OS updates (W6): on an appliance, the slot this node stages
-    // updates into, and the leader's rollout loop beside the orchestrator.
+    // updates into. The leader's rollout loop starts with the task-array
+    // service, below.
     match reliaburger::upgrade::keys::release_keys(&config.upgrades) {
         Ok(keys) => {
             if let Some(slot) = reliaburger::os::slot::OsSlot::detect(keys) {
@@ -2212,24 +2213,6 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             }
         }
         Err(error) => reliaburger::diag!("bun: OS updates disabled: {error}"),
-    }
-    if let (Some(council), Some(membership_rx), Some(aggregated_rx)) = (
-        api_council.clone(),
-        upgrade_membership_rx.clone(),
-        api_aggregated_rx.clone(),
-    ) {
-        let control = reliaburger::os::rollout::HttpOsControl::new(
-            cluster_http.clone(),
-            service_token.clone(),
-        );
-        tokio::spawn(reliaburger::os::rollout::run_rollout(
-            council,
-            control,
-            node_name.clone(),
-            membership_rx,
-            aggregated_rx,
-            shutdown.clone(),
-        ));
     }
 
     // Rolling-upgrade orchestrator: dormant unless this node is the Raft
@@ -3533,6 +3516,28 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     );
     if let Some(node) = &task_arrays.node {
         job_capabilities_tx.send_replace(Some(node.job_capabilities()));
+    }
+    // The leader's OS rollout loop (W6), beside the orchestrator. It reads
+    // the task-array leader's live job-chunk counts, so it's spawned once
+    // that service exists (#661, #3098).
+    if let (Some(council), Some(membership_rx), Some(aggregated_rx)) = (
+        api_council.clone(),
+        upgrade_membership_rx.clone(),
+        api_aggregated_rx.clone(),
+    ) {
+        let control = reliaburger::os::rollout::HttpOsControl::new(
+            cluster_http.clone(),
+            service_token.clone(),
+        );
+        tokio::spawn(reliaburger::os::rollout::run_rollout(
+            council,
+            control,
+            node_name.clone(),
+            membership_rx,
+            aggregated_rx,
+            Arc::clone(&task_arrays),
+            shutdown.clone(),
+        ));
     }
     // A job lease's cleanup stops and forgets its jobs in these arrays.
     let local_lease_reaper = reliaburger::testkit::lease::spawn_local_lease_reaper(

@@ -1076,6 +1076,24 @@ The unit that runs the launcher, `reliaburger.service`, copies the quickstart un
 
 We later ran both directions with real releases. An image carrying bun 0.1.1, updated to a newer image carrying 0.1.0, kept running 0.1.1, exactly as the launcher promises. And `relish upgrade` from 0.1.0 to 0.1.1 was refused, as Chapter 14's compatibility rules say it must be: the state format moved from 44 to 46 between them, so the run paused on the first node and no node moved. A rolling bun upgrade that actually swaps a binary on the appliance waits for two releases that share their formats, and so far every release has changed them.
 
+#### The operator key the lab forgot
+
+There was a second reason the lab's `relish upgrade start --binary` answered 409, and it outlived the fix above. A cluster bun upgrade needs two signatures: the release key's, which comes with the binary, and the operator's, checked against each node's `[upgrades] external_signing_key` (Chapter 14). `relish machines claim --create` had a flag for that key all along, `--external-signing-key`, which puts it in every node's seed. The lab's claim just never passed it, so every Wyse refused every upgrade, correctly ([#3101](https://github.com/reliaburger/reliaburger/issues/3101)).
+
+The tempting fix was the one we'd just made for OS updates: bake a lab key into lab images and have the claim trust it. We didn't, because the two keys mean different things. The OS key says "CI built this image", and CI holds it. The external key says "the person running this cluster wants this binary", and the whole point of it is that the release pipeline *can't* produce it. A key that every pull request's workflow can read would make the second signature a copy of the first. So the lab's runner, `run-lab.sh`, makes an operator key on the Mac on the first claim (`relish dev keygen`), keeps it beside the cluster's directory in the lab folder, and passes its public half to the claim. `countersign-bun.sh` signs a release's bun with it, and `relish upgrade start --binary … --sig …` does the rest. Nothing in an image, a workflow or a release changes, so there's nothing new for a release image to trust.
+
+Writing the test for that turned up a real gap. A machine added later, with `relish machines claim` and no `--create`, got a seed with no key, because `add_with` passed `&None` where `create` passed the key. The cluster directory's `fleet.json` didn't record it, so there was nothing else to pass. A node like that refuses every cluster upgrade, and `relish upgrade start` refuses the whole run up front, naming it. Now `Fleet` keeps the key:
+
+```rust
+/// The operator key cluster bun upgrades are countersigned with, as the
+/// cluster was created with (`--external-signing-key`), so machines
+/// added later trust it too (#3101).
+#[serde(default)]
+pub external_signing_key: Option<String>,
+```
+
+and `seed_config` reads it from `self` instead of taking it as a parameter, so no caller can forget it again. serde already reads a missing `Option` field as `None`, so a `fleet.json` written before the field existed still loads; `#[serde(default)]` says so out loud, as on `council_size` beside it. That isn't a compatibility promise, which nothing makes before 1.0: `fleet.json` is the operator's own file, and a directory from last week shouldn't stop `relish machines claim` working. A unit test checks every seed `create` writes, and the `relish image seed` test in `tests/suite` now creates its cluster with a key and checks the added machine's seed carries it.
+
 ### Rolling it across the fleet
 
 Updating one node is a script. Updating a cluster is a little distributed system of its own, and Chapter 14 already built one: the rolling bun upgrade, where the leader walks the nodes and keeps the walk in Raft so a leader change is a resume, not a restart. The OS rollout copies its shape but not its code, because the two differ in what matters. A bun swap takes a second and keeps the containers running; an OS update reboots the machine, so the node's workloads have to go somewhere first. And a bun upgrade's progress is a version number, while an OS update can come back on the *old* version, on purpose, because systemd-boot fell back.

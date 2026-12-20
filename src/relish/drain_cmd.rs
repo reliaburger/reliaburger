@@ -136,8 +136,21 @@ fn waiting_is_over(status: &DrainStatus) -> bool {
         || (status.moving.is_empty()
             && status.jobs.is_empty()
             && status.stopping.is_empty()
+            && status.job_chunks_running == 0
             && !status.awaiting_report
             && !status.blocked.is_empty())
+}
+
+/// How many job chunks the node is still stopping: the ones it runs
+/// though no run holds work there any more, because the drain took them
+/// back. While a run still holds work there, its own line covers what
+/// runs.
+fn chunks_stopping(status: &DrainStatus) -> u64 {
+    if status.jobs.is_empty() {
+        status.job_chunks_running
+    } else {
+        0
+    }
 }
 
 /// Why a drain that stopped being followed isn't done, in one line.
@@ -151,6 +164,9 @@ fn unfinished_reason(status: &DrainStatus) -> String {
     }
     if !status.jobs.is_empty() {
         parts.push(count(status.jobs.len(), "job run", "holding work there"));
+    }
+    if let Ok(stopping @ 1..) = usize::try_from(chunks_stopping(status)) {
+        parts.push(count(stopping, "requeued job chunk", "still stopping"));
     }
     if status.awaiting_report {
         parts.push(format!("no fresh report from {} yet", status.node));
@@ -180,7 +196,8 @@ fn count(n: usize, noun: &str, rest: &str) -> String {
 /// One line of progress while `relish drain` waits.
 fn render_progress(status: &DrainStatus) -> String {
     format!(
-        "{}: {}, {} moving, {} stopping, {} blocked, {} job run{} holding work, {} stopped",
+        "{}: {}, {} moving, {} stopping, {} blocked, {} job run{} holding work, \
+         {} job chunk{} running, {} stopped",
         status.node,
         status.phase,
         status.moving.len(),
@@ -188,6 +205,12 @@ fn render_progress(status: &DrainStatus) -> String {
         status.blocked.len(),
         status.jobs.len(),
         if status.jobs.len() == 1 { "" } else { "s" },
+        status.job_chunks_running,
+        if status.job_chunks_running == 1 {
+            ""
+        } else {
+            "s"
+        },
         status.stopped.len(),
     )
 }
@@ -260,10 +283,22 @@ pub fn render_status(status: &DrainStatus) -> String {
             workload.app.namespace, workload.app.name, workload.ordinal
         );
     }
+    // A forced stop that hasn't finished is named once, as stopping.
+    let forced = |app: &crate::meat::types::AppId, ordinal: u32| {
+        status
+            .stopped
+            .iter()
+            .any(|stop| stop.app == *app && stop.ordinal == ordinal)
+    };
     for workload in &status.stopping {
+        let why = if forced(&workload.app, workload.ordinal) {
+            "forced, its data left in place"
+        } else {
+            "moved off"
+        };
         let _ = writeln!(
             text,
-            "  stopping {}/{} replica {}: moved off, and {} is still stopping it",
+            "  stopping {}/{} replica {}: {why}, and {} is still stopping it",
             workload.app.namespace, workload.app.name, workload.ordinal, status.node
         );
     }
@@ -281,7 +316,13 @@ pub fn render_status(status: &DrainStatus) -> String {
             workload.app.namespace, workload.app.name, workload.ordinal, workload.blocker
         );
     }
-    for stop in &status.stopped {
+    let in_progress = |stop: &&crate::cluster::drain::ForcedStop| {
+        !status
+            .stopping
+            .iter()
+            .any(|workload| workload.app == stop.app && workload.ordinal == stop.ordinal)
+    };
+    for stop in status.stopped.iter().filter(in_progress) {
         let _ = writeln!(
             text,
             "  stopped  {}/{} replica {}: forced; it {}, and stays stopped until uncordon",
@@ -301,6 +342,21 @@ pub fn render_status(status: &DrainStatus) -> String {
             job.batch_id,
             job.chunks,
             if job.chunks == 1 { "" } else { "s" },
+        );
+    }
+    let stopping = chunks_stopping(status);
+    if stopping > 0 {
+        let _ = writeln!(
+            text,
+            "  stopping {stopping} job chunk{}: back in the queue for another node, and {} is \
+             still stopping {}",
+            if stopping == 1 { "" } else { "s" },
+            status.node,
+            if stopping == 1 {
+                "its tasks"
+            } else {
+                "their tasks"
+            },
         );
     }
     for workload in &status.stays {
@@ -379,8 +435,42 @@ mod tests {
                 },
             ],
             stopping: Vec::new(),
+            job_chunks_running: 0,
             awaiting_report: false,
         }
+    }
+
+    /// #3098: a requeued chunk is off the node in the council's state
+    /// while the node still stops its tasks. `relish drain` keeps
+    /// following, and the status says what it waits for.
+    #[test]
+    fn following_waits_for_the_node_to_stop_requeued_chunks() {
+        let mut status = draining();
+        status.moving.clear();
+        status.jobs.clear();
+        status.job_chunks_running = 2;
+        assert!(!waiting_is_over(&status), "two chunks still stopping");
+        let text = render_status(&status);
+        assert!(
+            text.contains(
+                "stopping 2 job chunks: back in the queue for another node, and node-2 is \
+                 still stopping their tasks"
+            ),
+            "{text}"
+        );
+        assert!(
+            unfinished_reason(&status).contains("2 requeued job chunks still stopping"),
+            "{}",
+            unfinished_reason(&status)
+        );
+        assert!(render_progress(&status).contains("2 job chunks running"));
+        // A run that still holds work there has its own line; the count
+        // then covers its chunks, and gets no line of its own.
+        let mut held = draining();
+        held.job_chunks_running = 3;
+        assert!(!render_status(&held).contains("stopping 3 job chunks"));
+        status.job_chunks_running = 0;
+        assert!(waiting_is_over(&status), "only the volume app is left");
     }
 
     /// The review of #3090 (M2): `relish drain` doesn't stop following, or
@@ -438,6 +528,44 @@ mod tests {
         let text = render_status(&status);
         insta::assert_snapshot!(text);
         assert!(!text.contains("moved"));
+    }
+
+    /// #3098: a forced stop the node hasn't finished is named once, as
+    /// stopping, and `relish drain` keeps following.
+    #[test]
+    fn a_forced_stop_in_progress_is_named_once_as_stopping() {
+        let mut status = draining();
+        status.force = true;
+        status.moving.clear();
+        status.blocked.clear();
+        status.jobs.clear();
+        status.stopped = vec![ForcedStop {
+            app: AppId::new("db", "default"),
+            ordinal: 0,
+            blocker: Blocker::ManagedVolume,
+        }];
+        status.stopping = vec![DrainWorkload {
+            app: AppId::new("db", "default"),
+            ordinal: 0,
+        }];
+        assert!(!waiting_is_over(&status));
+        let text = render_status(&status);
+        assert!(
+            text.contains(
+                "stopping default/db replica 0: forced, its data left in place, and node-2 is \
+                 still stopping it"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("  stopped "), "{text}");
+        assert_eq!(
+            render_progress(&status),
+            "node-2: draining, 0 moving, 1 stopping, 0 blocked, 0 job runs holding work, \
+             0 job chunks running, 1 stopped"
+        );
+        // Once the node has stopped it, it's listed as stopped.
+        status.stopping.clear();
+        assert!(render_status(&status).contains("  stopped  default/db replica 0"));
     }
 
     #[test]
@@ -503,7 +631,8 @@ mod tests {
     fn progress_is_one_line() {
         assert_eq!(
             render_progress(&draining()),
-            "node-2: draining, 1 moving, 0 stopping, 1 blocked, 2 job runs holding work, 0 stopped"
+            "node-2: draining, 1 moving, 0 stopping, 1 blocked, 2 job runs holding work, \
+             0 job chunks running, 0 stopped"
         );
     }
 }

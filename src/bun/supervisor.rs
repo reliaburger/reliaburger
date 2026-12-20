@@ -80,6 +80,12 @@ pub struct WorkloadInstance {
     /// Why it's waiting to restart, set when it stops and cleared when the
     /// restart records its decision.
     pub restart_cause: Option<crate::bun::restart::RestartCause>,
+    /// The instance has been ready (`Running`) at least once. A restart
+    /// keeps it. A deploy replaces replicas that never were in place,
+    /// instead of rolling over them: they have nothing to keep serving
+    /// (#2951). An adopted instance with a health check earns it again
+    /// with a probe after the restart; one without counts as ready.
+    pub became_ready: bool,
 }
 
 impl WorkloadInstance {
@@ -910,6 +916,7 @@ impl<G: Grill> WorkloadSupervisor<G> {
                 identity_mount: None,
                 launch_failure: None,
                 restart_cause: None,
+                became_ready: false,
             });
         }
 
@@ -1123,6 +1130,10 @@ impl<G: Grill> WorkloadSupervisor<G> {
                 instance.health_counters.record_withdrawal(now);
             }
         }
+        // Ready is `Running` after a passing probe. An adopted instance is
+        // `Running` before its first probe here, so the state alone doesn't
+        // earn it (#2951).
+        instance.became_ready |= instance.state == ContainerState::Running && status.is_healthy();
         instance.health_counters.advance_clocks(instance.state, now);
 
         if let Some(new_state) = transition {
