@@ -1,0 +1,11 @@
+---
+source: src/relish/drain_cmd.rs
+expression: render_status(&draining())
+---
+node-2: draining (started by alice, times out 1970-01-01T00:46:40Z)
+  moving   default/web replica 1: its replacement starts elsewhere first
+  blocked  default/db replica 0: keeps its data in a managed volume on this node
+  job      run 7 (backup): 1 chunk held, a single-attempt run, waited for until it finishes
+  job      run 9 (task array): 3 chunks held, going back to the queue
+  stays    system/ship replica 2: a daemon set runs on every node
+follow it with `relish drain status node-2`

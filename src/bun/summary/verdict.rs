@@ -355,6 +355,7 @@ fn nodes_line(nodes: &crate::bun::summary::NodesSection) -> Line {
     for (count, what) in [
         (nodes.left, "left"),
         (nodes.cordoned_by_operator, "cordoned by an operator"),
+        (nodes.cordoned_by_drain, "cordoned by a drain"),
         (nodes.cordoned_by_upgrade, "cordoned by the bun upgrade"),
         (nodes.cordoned_by_os_rollout, "cordoned by the OS rollout"),
         (nodes.cordoned_by_fault, "cordoned by a node-drain fault"),

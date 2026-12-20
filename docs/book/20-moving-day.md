@@ -57,11 +57,14 @@ In Rust that's a map of maps. Here are the reasons:
 #[serde(rename_all = "snake_case")]
 pub enum CordonReason {
     Operator,
+    Drain,
     Upgrade,
     OsRollout,
     Fault,
 }
 ```
+
+(`Drain` arrived with the drain itself, later in this chapter.)
 
 And here's the record, in `src/cluster/cordon.rs`:
 
@@ -85,8 +88,8 @@ clearest case there is.
 
 **Why does an enum need `Ord`?** A `BTreeMap` keeps its keys sorted, so the key
 type has to say how two keys compare. `#[derive(PartialOrd, Ord)]` on an enum
-orders variants by the order you declared them: `Operator` before `Upgrade`
-before `OsRollout` before `Fault`. That's also the order `relish nodes` lists
+orders variants by the order you declared them: `Operator` before `Drain`
+before `Upgrade` before `OsRollout` before `Fault`. That's also the order `relish nodes` lists
 them in, for free. In Go you'd sort a slice by hand each time; in Python you'd
 reach for an `IntEnum`. Here the compiler writes the comparison.
 
@@ -142,7 +145,7 @@ differ:
 ```rust
 pub fn moves_work(self) -> bool {
     match self {
-        CordonReason::OsRollout | CordonReason::Fault => true,
+        CordonReason::Drain | CordonReason::OsRollout | CordonReason::Fault => true,
         CordonReason::Operator | CordonReason::Upgrade => false,
     }
 }
@@ -150,29 +153,33 @@ pub fn moves_work(self) -> bool {
 pub fn set_directly(self) -> bool {
     match self {
         CordonReason::Operator => true,
-        CordonReason::Upgrade | CordonReason::OsRollout | CordonReason::Fault => false,
+        CordonReason::Drain
+        | CordonReason::Upgrade
+        | CordonReason::OsRollout
+        | CordonReason::Fault => false,
     }
 }
 ```
 
 Notice there's no `_ =>` arm. With a wildcard, adding a variant compiles
 silently and inherits whatever the wildcard said. Without one, the compiler
-refuses to build until every `match` names the new variant. #656 will add a
-`Drain` reason (it moves work, and an operator sets it), and the build will
-stop at each of these two functions and ask. That's the seam we left for it,
-and it costs nothing but spelling the variants out.
+refuses to build until every `match` names the new variant. When #656 added
+`Drain`, the build stopped at each of these two functions, and at the job
+grants' `council_cause` in `src/bun/withheld.rs`, and asked. That was the seam
+we left for it, and it cost nothing but spelling the variants out.
 
 `moves_work` is the difference between a cordon and a drain. A cordon keeps
 new work off a node; what it already runs stays. A drain also moves that work
-away. The OS rollout drains, because it's about to reboot the node. So does
-the node-drain fault, though not through the record: the fault withdraws the
-node's own readiness, and the leader moves the replicas of a node that isn't
-ready. That's what the fault is for. Our first version said the fault's
-reason didn't move work, and the review caught it: the record said one thing
-and the scheduler did another, and a test passed only because its node
-stayed ready, which the real fault never lets it do. Now `moves_work` says
-what happens. The upgrade doesn't need to drain: a bun upgrade `exec`s the
-new binary and keeps its workloads running across the swap (Chapter 14).
+away. Three reasons move work. A drain does, since that's what it's for. The
+OS rollout does, because it's about to reboot the node. So does the node-drain
+fault, though not through the record: the fault withdraws the node's own
+readiness, and the leader moves the replicas of a node that isn't ready.
+That's what the fault is for. Our first version said the fault's reason didn't
+move work, and the review caught it: the record said one thing and the
+scheduler did another, and a test passed only because its node stayed ready,
+which the real fault never lets it do. Now `moves_work` says what happens.
+The upgrade doesn't need to drain: a bun upgrade `exec`s the new binary and
+keeps its workloads running across the swap (Chapter 14).
 
 `set_directly` says who may write the mark. The upgrade, the OS rollout and
 the fault each decide which nodes they hold from their own state. If an
@@ -226,11 +233,12 @@ while it applies an entry, since every replica must reach the same answer
 from the log alone. So the state machine does what it does for endpoint
 consumers. It checks the name's shape and refuses a new node once the record
 holds 65,536, never evicting one, so the record can't grow without bound. The
-membership check belongs to whoever writes the entry. There's no
-`relish cordon` yet: #656 builds the command and the API on top of these two
-requests, alongside `drain`, and its route will check the node is a gossip
-member, stamp the time from the leader's clock and take `set_by` from the
-caller's authenticated principal, never from the request body.
+membership check belongs to whoever writes the entry. `relish cordon` and
+`relish uncordon`, which came with the drain, sit on top of these two
+requests: the route checks the node is a gossip member, stamps the time from
+the leader's clock and takes `set_by` from the caller's authenticated
+principal, never from the request body. A drain's mark gets the same checks
+(`refuse_mark` in the state machine), with its start time as the mark's.
 
 ## The scheduler reads one bit
 
@@ -307,6 +315,269 @@ tick (a second) leaves no event. We think that's the right trade: the
 alternative is an event per Raft entry from the state machine, which every
 replica would apply, and events are a leader's job.
 
+## Draining a node
+
+With one record in place, the operator's verbs are short to say (#656):
+
+```bash
+relish cordon node-2
+relish drain node-2 --timeout 30m
+relish drain status node-2
+relish uncordon node-2
+```
+
+`cordon` writes the operator's mark. `uncordon` clears it and ends any drain.
+`drain` is the interesting one, and it's worth saying first what it must not
+do. The Wyse lab measured 0.3.5's OS rollout, the only drain the cluster had:
+six nginx replicas, two per node, and the app dropped to three of six for
+about 17 seconds per node. The rollout cleared the node's readiness, the
+scheduler saw replicas on an unready node, and it moved them the way it moves
+replicas off a node that has died: stop here, start there, at the same time.
+That's right for a dead node, which has already stopped them. It's wrong for a
+healthy one we're emptying on purpose.
+
+So a drain has three rules. Replicas that can restart elsewhere **move**, and
+the new one starts before the old one stops. Workloads that can't move are
+**named**, not broken. And a clock running out **tears nothing down**.
+
+### The drain record
+
+A drain carries more than a mark. It has a timeout, it may be forced, and a
+forced drain must remember what it stopped. That's `DrainRecord`, in
+`src/cluster/drain.rs`:
+
+```rust
+pub struct DrainRecord {
+    pub set_by: String,
+    pub started_at_unix_secs: u64,
+    pub timeout_secs: u64,
+    pub force: bool,
+    pub forced_stops: Vec<ForcedStop>,
+}
+```
+
+The council holds one per draining node, in `DesiredState::drains`, and two
+Raft requests write them: `DrainStart` and `DrainEnd`. We could have written
+the drain's mark with `RaftRequest::Cordon` and kept the record somewhere
+else, and #2106 left room for that. But then the leader would make two writes
+that must agree, which is exactly what the record was built to avoid. So the
+drain follows the subsystems' pattern instead: `Drain` isn't `set_directly`,
+and the state machine's `sync_drain_cordons` makes the record's drain marks
+match `drains` in the same entry that changes it. A direct `Cordon` with
+reason `drain` is refused, naming `relish drain status`.
+
+`DrainStart` also computes `forced_stops` when it's forced: every replica on
+the node whose app can't move. Doing it in the state machine, from the state
+the entry applies to, means every replica records the same list. A leader
+that computed it and sent it along would be sending its own view, which might
+be a tick stale.
+
+### Moving without a dip
+
+The moving happens in the leader's scheduling pass, `plan_pass` in
+`src/cluster/orchestrate.rs`. A drained node is marked not ready (that's what
+`moves_work` does), so its replicas no longer "hold", and the pass places
+replacements elsewhere. That part already worked. What changed is what
+happens to the old replicas: before, the pass dropped them from the decision
+there and then. Now a replica of a moving app on a drained node is *leaving*,
+and the pass keeps it in the decision until it's safe to stop.
+
+Safe means the app keeps its availability budget without it. The budget is
+the app's replica count less its deploy's `max_unavailable` (0 by default), so
+a three-replica app with the defaults may not drop below three serving
+replicas, even for a moment. "Serving" comes from the nodes' reports: a
+replica the agent reports `Running` is `Healthy`, and the leader's cache now
+remembers which `(node, app, ordinal)` triples are (`record_serving_instance`).
+
+Our first version read that the same way for every replica, and a review
+caught what it missed. The cache holds only nodes with a fresh report, so a
+leader elected a moment ago, or one whose report from the drained node had
+gone stale, saw the leaving replica as "not serving" and released it at once,
+while its replacement was still starting. A one-replica app went dark for
+exactly the moment the drain exists to avoid. Absence of evidence isn't
+evidence of absence, so `retained_leaving` now asks the question the other
+way round: a leaving replica serves *unless* its node's fresh report says it
+doesn't.
+
+```rust
+serving: cache.get_node(&p.node_id).is_none()
+    || cache.is_serving(&p.node_id, app_id, p.ordinal),
+```
+
+That alone would trap a replica on a drained node that dies: no report ever
+comes, so it would "serve" forever. So a node that has gone (gossip no longer
+lists it alive, or its reports lapsed past the grace; `Liveness::lost`)
+isn't drained at all as far as the pass is concerned. Its replicas take the
+dead-node path, which replaces them at once, because a dead node has already
+stopped them.
+
+The budget comes from the app's own `[deploy]` table, through
+`DeployConfig::from_spec`, not from `DeployConfig::for_app`, which the rest
+of the scheduler uses. `for_app` gives a host app with a port a
+`max_unavailable` of at least 1: its new instance can't bind the port beside
+the old one on the same node, so its rollout must stop first. A drain's
+replacement starts on another node, where the port is free, so that reason
+doesn't apply, and borrowing the floor would let a one-replica host app go
+dark during a drain.
+
+The rule itself is a small pure function, `drain::releasable`, which the
+scheduling pass calls through `retained_leaving`:
+
+```rust
+pub fn releasable(
+    leaving: &[Leaving],
+    serving_staying: usize,
+    floor: usize,
+    must_keep: usize,
+) -> BTreeSet<u32> {
+    let mut order: Vec<Leaving> = leaving.to_vec();
+    order.sort_by_key(|leaving| (leaving.serving, std::cmp::Reverse(leaving.ordinal)));
+    let mut serving =
+        serving_staying + leaving.iter().filter(|leaving| leaving.serving).count();
+    let may_stop = leaving.len().saturating_sub(must_keep);
+    let mut released = BTreeSet::new();
+    for candidate in order {
+        if released.len() >= may_stop {
+            break;
+        }
+        if candidate.serving {
+            if serving <= floor {
+                break;
+            }
+            serving -= 1;
+        }
+        released.insert(candidate.ordinal);
+    }
+    released
+}
+```
+
+Two bits of Rust are new here. `sort_by_key` sorts by whatever the closure
+returns, and a tuple compares field by field, so `(serving, Reverse(ordinal))`
+sorts the replicas that serve nothing first (`false` sorts before `true`), and
+within each group the highest ordinal first. `std::cmp::Reverse` is the
+wrapper from Chapter 1's health-check heap: it flips its contents' ordering.
+In Python you'd write `key=lambda l: (l.serving, -l.ordinal)`; Rust has no
+negative for an unsigned number, so it wraps it instead.
+
+`saturating_sub` is subtraction that stops at zero instead of wrapping round
+(or panicking, in a debug build). `must_keep` can be larger than the number
+leaving, and `0usize - 1` is the bug saturating arithmetic exists to prevent.
+
+`must_keep` is how many leaving replicas have no replacement at all, because
+no other node had room. Those stay whatever the budget says, the same way the
+scheduler already keeps a stranded replica: an app short of room is better
+off running where it is than not running.
+
+Here's how one replica moves, pass by pass, with `max_unavailable = 0`:
+
+1. The drain starts. The pass keeps the replica on node-2, places its
+   replacement on node-3, and commits both. The app has two placements for a
+   moment, one more than it asked for.
+2. Node-3 starts the replacement. Until it reports `Healthy`, releasing the
+   old one would leave nothing serving, so the pass changes nothing and
+   commits nothing (it doesn't grow the Raft log with the same placements).
+3. The replacement serves. The next pass drops the old replica, and node-2's
+   agent stops it the usual way, with its stop hook.
+
+### What doesn't move
+
+`drain::classify` sorts an app into one of three:
+
+```rust
+pub enum AppDrain {
+    Moves,
+    Stays,
+    Blocked(Blocker),
+}
+```
+
+A daemon set's copy **stays**: it runs on every node by design, and its log
+shipper should keep shipping. An app with a managed volume or a host path is
+**blocked**, with a `Blocker` saying which: its data is on the node, and
+starting it elsewhere would start it on an empty disk. Moving a volume app
+cold is the next piece of this chapter's work (#657). Everything else
+**moves**. `Liveness::keeps`, which decides whether a committed placement
+stays where it is, gained one rule: a placement on a drained node stays if
+its app doesn't move, unless the node has gone, when it's lost like any
+other dead node's.
+
+`--force` changes that for the blocked ones. A forced replica fails `keeps`,
+and the app's replica target drops by one for every forced stop recorded
+against it (`forced_stop_count`). Without that second part, the pass would
+see a volume app short of a replica and start one on another node, on an
+empty volume, which is the opposite of "leaves its data in place". When the
+drain ends, the target comes back, and a single-replica volume app goes home
+through the same `VolumeHome` path a stopped app takes.
+
+Job work doesn't move either. Grants already skip a cordoned node (#2754). A
+chunk of a run that replays at least once (a task array, or a job with
+`replay_unknown`) goes back to the queue: the task-array leader's tick treats
+a holder on a drained node like a lost one and writes `Requeue`. A chunk of a
+single-attempt run is waited for until it finishes, because running it twice
+is exactly what its owner said not to do.
+
+### Status, and the clock
+
+`drain::status` reads the drain from the council's desired state: which
+replicas are still placed on the node, sorted into moving, blocked and
+staying, what was forced, and which runs still hold chunks there. Our first
+version stopped there, so that any node could answer. But a placement leaving
+the desired state isn't the replica stopping: the node gives it its stop
+grace and runs its `pre_stop` hook first, and that can take a minute. So
+`relish drain` could print "drained" and exit 0 while the node was still
+stopping a replica, and an operator who pulled the power then would cut that
+hook short.
+
+So `status` takes a second input, what the drained node's own fresh report
+says it runs, as an `Option<Vec<DrainWorkload>>`. A replica the node runs that
+isn't committed there any more is `stopping`. `None` means there's no fresh
+report to judge by, and the status says it's `awaiting_report`. Either one
+keeps the drain from being `Drained`. The reports live on the leader, so the
+API's `GET /v1/nodes/{node}/drain` now forwards to the leader, the way
+`relish batch-status` does, and the leader passes in the drained node's report
+from its aggregated state. A node that has left the cluster runs nothing, so
+it counts as an empty report rather than a missing one.
+
+The phase is worked out, not stored. A drain with nothing left is `Drained`.
+One past its deadline with work left is `TimedOut`, and that's all a timeout
+does: it changes a word. The node stays cordoned, the moves carry on, and a
+blocked workload is never stopped because a clock ran out. Only a person
+typing `--force` stops one.
+
+`relish drain` follows the status every two seconds and stops when the node
+is drained, when it times out, or when only blocked work is left, since
+blocked work won't finish on its own. Only a drained node exits 0, so a script
+can't mistake "stopped waiting" for "done".
+
+`relish uncordon` part-way through a surge leaves an app with one placement
+too many, and the pass trims it back like a scale-down. A scale-down keeps the
+lowest ordinals, but the replacement may have taken a free ordinal below the
+old replica's, and then trimming by ordinal would stop the old, serving
+replica and keep the one still starting. So when a pass has more placements
+to keep than it wants, it keeps the serving ones first, and only then the
+lowest ordinals.
+
+### Who may drain
+
+The three routes, `POST /v1/nodes/{node}/cordon`, `/uncordon` and `/drain`,
+change where every tenant's work runs, so they need an unscoped `Admin`
+(`authorize_cluster_admin`), as decommissioning a node does, and they're in
+the authorisation matrix in `src/bun/authz.rs`. The issue asked for "the
+administrative node-state grant". The grant with that name today,
+`alter_node_state`, belongs to Smoker's testing policy: a cluster has to allow
+it explicitly before anyone can inject a node fault. Draining for maintenance
+isn't a test, and tying it to a testing switch would turn it off on exactly
+the clusters that need it most.
+
+A cordon and a drain record who set them, and the state machine refuses an
+empty `set_by`. A node whose API has no tokens yet (before the cluster's
+first one is made) lets every request through with no principal at all, and
+the council's refusal, "a cordon names who set it", read like the operator's
+mistake. The routes now refuse such a request themselves, with a 401 that
+says there are no API tokens yet. `GET /v1/nodes/{node}/drain` reads, but it
+names every app on the node, so it refuses a scoped token.
+
 ## What we didn't do
 
 **The bun upgrade no longer drains.** Before this change its cordon cleared
@@ -336,11 +607,40 @@ more, and `Cordon` refuses a retired node. The upgrade and the OS rollout skip
 a retired node when they write their marks, so a run that still lists it
 doesn't put one back on its next step.
 
+**One budget for every rollout.** The plan has the drain spend the same
+cluster-wide surge and unavailable budget as deploys, so a drain and a deploy
+can't both take an app down at once (#1776). That budget isn't in yet, so the
+drain spends each app's own deploy budget. The cost is real: a rolling
+deploy of an app while one of its replicas moves off a drained node spends
+its `max_unavailable` too, so the app can have up to twice its budget down
+at once. With the default budget of 0 that's still nothing, and the manual
+says to avoid deploying an app while it moves. A `TODO(#1776)` at the drain's
+floor in `retained_leaving` marks where the shared budget goes. It also surges every leaving
+replica at once rather than `max_surge` at a time: a node rarely holds more
+than one or two of an app's replicas, and the spare room is checked by the
+scheduler like any placement.
+
+**Uncordon in one entry.** `relish uncordon` writes two Raft entries,
+`DrainEnd` and then `Uncordon`, and a crash between them leaves the drain
+ended and the operator's cordon still set, which a retry clears. Folding them
+into one would mean changing what `DrainEnd` means (it deliberately leaves the
+operator's own cordon) or adding a request, and the review that asked for it
+also confirmed the entries as they are, so they stay.
+
+**A move policy.** Whether an app moves, waits or blocks will come from its
+`[app.x.move]` table (#659). Until then `classify` decides from the app's
+volumes alone, and a `TODO(#659)` marks the spot.
+
+**Stopping a job chunk.** `--force` doesn't kill a single-attempt run's chunk.
+The plan dropped moving a running job task on 19 November, and a drain waits
+for held chunks up to their own deadlines and names what it waited for.
+
 **Format.** `DesiredState::cordons` has no `#[serde(default)]`. A snapshot that
 somehow lost the field would otherwise load as "nothing is cordoned" and put
 work straight back on every cordoned node. Failing to load is the safer
 outcome. An older node can't read the new entries or the snapshot, which is
-what 0.4.1's compatibility bump (`src/compatibility.rs`) already says. That
+what 0.4.1's compatibility bump (`src/compatibility.rs`) already says, and so for `DesiredState::drains`,
+`DrainStart` and `DrainEnd`. That
 includes a cluster staged from an earlier 0.4.1 train nightly, whose snapshot
 has no `cordons` field, or marks without a time: it won't load, and you start
 it fresh. Before 1.0 that's the policy, not an accident.
@@ -369,3 +669,45 @@ The cluster tests in `tests/cluster_failover.rs` run against three real
 nodes: an operator cordon written through the leader survives a leader change,
 and nothing new is placed on the node by either leader; and a node with two
 reasons stays cordoned when one is cleared.
+
+The drain's tests start in `src/cluster/drain.rs`. Two proptests pin the rule
+the whole feature rests on: whatever is serving, whatever the budget and
+however few replacements found room, the stops a pass makes never leave an
+app below its budget (or, if it was already below, never lower), and a
+replica serving nothing is never held back. The scheduling-pass tests in
+`src/cluster/orchestrate.rs` drive real passes: the replacement starts
+before the replica stops; the drain waits while another replica of the app
+is down; a replica with nowhere to go stays; a volume app blocks, is
+stopped in place when forced, and goes home when the drain ends; a leaving
+replica whose node hasn't reported to this leader is kept until its
+replacement serves; a drained node that dies loses its work like any dead
+node; a one-replica host app with a port keeps its replica until the
+replacement serves; and uncordoning mid-surge keeps the serving replicas.
+`drain.rs` also checks that a node isn't drained while its own report still
+lists a moved replica, or while there's no fresh report, and the CLI tests
+that `relish drain` keeps following then. The state
+machine's tests write `DrainStart` and `DrainEnd` and check the mark moves
+with them, the refusals, the forced stops and the snapshot. The API tests
+check an admin can cordon, drain and uncordon and a deployer can't; the
+task-array leader's test checks a drained node gives back a bulk array's
+chunks.
+
+`draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again`
+in `tests/cluster_failover.rs` does the whole thing on three real nodes: a
+three-replica app, one node drained, the committed placements sampled every
+200 ms and never fewer than three, a surge seen, the node drained and still
+cordoned (a new daemon set skips it), and then uncordoned (the daemon set
+reaches it). It reads the status as the leader's API does, from the drained
+node's report too.
+
+`a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves`
+is the review's case on three real nodes. A two-replica app with no budget to
+spare has a `tcp` health check on a port the test opens, then closes: the
+running replicas have passed once and keep serving through a long run of
+failures, while a replacement never passes. The test drains a node, kills the
+leader, and watches for twenty seconds that the new leader never drops the
+drained replica. Then it opens the port again, and the drain finishes under
+the new leader. The bug it guards against was a race (the new leader had to
+plan before the drained node's first report reached it), so it can pass
+against the old code; the scheduling-pass test is the one that fails every
+time.

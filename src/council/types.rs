@@ -424,10 +424,11 @@ pub enum RaftRequest {
     /// time. The council can't see gossip membership when it applies an
     /// entry, so whoever writes this checks the node is a member first.
     ///
-    /// TODO(#656): the API route that writes this must take `set_by` from
-    /// the request's authenticated principal, never from the request body,
-    /// stamp `set_at_unix_ms` from the leader's clock as `DecommissionNode`
-    /// does, and refuse a node that isn't a gossip member.
+    /// `POST /v1/nodes/{node}/cordon` (#656, `src/bun/api/drain.rs`) is
+    /// that writer: it takes `set_by` from the request's authenticated
+    /// principal, never from the request body, stamps `set_at_unix_ms` from
+    /// the leader's clock as `DecommissionNode` does, and refuses a node
+    /// that isn't a gossip member.
     Cordon {
         node_id: String,
         reason: crate::cluster::cordon::CordonReason,
@@ -442,6 +443,22 @@ pub enum RaftRequest {
         node_id: String,
         reason: crate::cluster::cordon::CordonReason,
     },
+    /// Start draining a node, or change a drain already running (#656):
+    /// the council records the drain and, in the same entry, cordons the
+    /// node for [`crate::cluster::cordon::CordonReason::Drain`], which moves
+    /// its work. With `force`, the replicas that can't move are recorded as
+    /// stopped, and stay stopped until the drain ends. Refused for a
+    /// retired node.
+    DrainStart {
+        node_id: String,
+        set_by: String,
+        started_at_unix_secs: u64,
+        timeout_secs: u64,
+        force: bool,
+    },
+    /// End a node's drain (`relish uncordon`): forget the record and clear
+    /// its drain mark. Ending a drain the node doesn't have changes nothing.
+    DrainEnd { node_id: String },
     /// Set how many voters the council grows to, cluster-wide. The node
     /// that bootstraps an appliance cluster commits it straight after the
     /// security state, so every later leader's reconciler reads the same
@@ -748,6 +765,15 @@ pub enum RaftRequest {
         rollout: Box<crate::os::rollout::OsRollout>,
         replaces: Option<ReplacesPaused>,
     },
+    /// The leader's rollout plan for this tick (#1776): per app, a rollout
+    /// started, steps finished, steps granted within the cluster-wide
+    /// budget, or the rollout completed. Each advance applies all or
+    /// nothing, and only to the record generation it was planned from, so
+    /// one planned by a leader that has since been replaced changes nothing.
+    /// Refused advances are named in a `Refused` answer; the others apply.
+    RolloutsAdvanced {
+        advances: Vec<crate::meat::deploy_types::RolloutAdvance>,
+    },
 }
 
 /// What a start does with the paused run it replaces, named by id so a
@@ -1035,6 +1061,11 @@ pub struct DesiredState {
     /// operator's goes through [`RaftRequest::Cordon`]. No serde default: a
     /// snapshot that lost it would put work back on every cordoned node.
     pub cordons: crate::cluster::cordon::Cordons,
+    /// Every node being drained, with who started it, its timeout and
+    /// what a forced drain stopped (#656). The state machine keeps the
+    /// cordon record's drain marks equal to its keys. No serde default,
+    /// for the same reason as `cordons`.
+    pub drains: std::collections::BTreeMap<String, crate::cluster::drain::DrainRecord>,
     /// The id counter task arrays, job runs and manifests share, so a new
     /// leader never hands out an id twice.
     pub batch_ids: crate::meat::batch_ids::BatchIds,

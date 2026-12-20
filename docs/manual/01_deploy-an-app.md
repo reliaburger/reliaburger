@@ -1264,15 +1264,32 @@ Apply a changed app and Bun replaces its instances one at a time, waiting for
 each new one to pass its health check. `relish deploy app.toml` makes the
 same request and reports it as a deploy.
 
-In a cluster the change reaches one node at a time. The leader hands the new
-spec to the first node (by node id) that doesn't run it yet and keeps the other
-nodes on the previous version until that node's replicas are all running and
-healthy on the new one; then the next node goes. Each node rolls its own share
-of the replicas with the app's `[deploy]` table, so `max_surge` and
-`max_unavailable` count that node's instances, not the whole app's. An app
-with one replica per node therefore keeps every other replica serving while
-one node rolls. A brand-new app, a node getting its first replica and a change
-to `replicas` alone don't wait.
+In a cluster the leader coordinates the rollout, and `max_surge` and
+`max_unavailable` count the whole app's instances, across every node
+([#1776](https://github.com/reliaburger/reliaburger/issues/1776)). The leader
+grants nodes a step each, in node-id order, while the budget lasts: a node
+with its step rolls its share of the replicas, and the others keep the
+previous version until their turn. With the defaults (`max_surge = 1`,
+`max_unavailable = 0`) that's one extra instance at a time across the
+cluster; `max_surge = 3` lets three nodes with one replica each roll at once.
+Each node still rolls its own share with the app's `[deploy]` table, so a
+node gets its step only when that table's numbers for its share fit in
+what's left of the budget. Replicas already down count against
+`max_unavailable`, so a rollout never takes the app further below its
+budget than failures already have; a blue-green node, which stands its whole
+share up at once, rolls alone if that's more than `max_surge`. A brand-new
+app, a node getting its first replica and a change to `replicas` alone don't
+wait.
+
+The leader keeps the rollout (its steps and the budget they spend) in the
+council, so a new leader carries on with the same rollout rather than
+starting it again or spending the budget twice. Apply a newer spec while a
+rollout is still going and it supersedes it: a node in the middle of its
+step finishes what it's doing and rolls on to the newest spec in the same
+step (a node whose deploy halted gets the newest spec too), and the
+rollout's history says it was superseded. Applying the previous spec again
+(or `relish rollback`) mid-rollout is a rollout too, with the same budget,
+not a jump of every node at once.
 
 ```toml
 [app.web]
@@ -1313,6 +1330,15 @@ relish cancel-deploy <OPERATION_ID>
 `relish history` asks every node, because each records its own rollout: you
 get one row per node per deploy, with a NODE column. A node that doesn't answer
 prints `warning: history incomplete: …` on stderr.
+
+In a cluster it then lists the app's rollouts from the council: the last ten
+that ended and the one in flight, each with its kind (`deploy` or
+`rollback`), version, outcome (`completed`, `superseded`, `failed` or `in
+flight`) and budget, and under each its steps: the node, the version it rolled
+to, what it spent of the budget, and when the leader granted it and saw it
+finish. `-o json` prints both, as `history` and `rollouts`. The leader also
+records every rollout's start, each step and the end as `deploy` events, so
+`relish events --app web` shows a rollout as it happens.
 
 Each node keeps its last 50 deploys per app.
 
@@ -1377,8 +1403,8 @@ warning: app 'web' in namespace 'default' is RolloutFailed on node-2 (default__w
 
 Any change to the spec clears the mark and starts a new rollout: a fixed image,
 `relish rollback web`, or even just a different `replicas`. A scale change
-releases the same version node by node again, so if it's still broken it fails
-again and is marked again.
+rolls the same version out again, so if it's still broken it fails again and
+is marked again.
 
 The node reports the failure to the leader with the cluster's service token.
 A plaintext development cluster with no master key has no service token, and

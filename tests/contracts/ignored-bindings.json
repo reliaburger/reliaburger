@@ -336,6 +336,12 @@
     "test": "runc_autoscaler_scales_up_on_real_memory_growth"
   },
   {
+    "source": "tests/runc_cron.rs",
+    "function": "runc_a_one_node_clusters_minute_cron_job_succeeds",
+    "binary": "reliaburger::runc_cron",
+    "test": "runc_a_one_node_clusters_minute_cron_job_succeeds"
+  },
+  {
     "source": "tests/build.rs",
     "function": "buildah_build_lands_in_the_catalog",
     "binary": "reliaburger::build",
@@ -424,6 +430,18 @@
     "function": "an_operator_cordon_survives_a_leader_change_and_outlasts_one_of_two_reasons",
     "binary": "reliaburger::cluster_failover",
     "test": "an_operator_cordon_survives_a_leader_change_and_outlasts_one_of_two_reasons"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again",
+    "binary": "reliaburger::cluster_failover",
+    "test": "draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves"
   },
   {
     "source": "tests/cluster_failover.rs",
@@ -1942,6 +1960,18 @@
     "function": "three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy",
     "binary": "reliaburger::placement",
     "test": "three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_rollout_finishes_once_through_a_leader_kill",
+    "binary": "reliaburger::placement",
+    "test": "a_rollout_finishes_once_through_a_leader_kill"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_superseding_deploy_mid_rollout_ends_at_the_newer_version",
+    "binary": "reliaburger::placement",
+    "test": "a_superseding_deploy_mid_rollout_ends_at_the_newer_version"
   },
   {
     "source": "tests/placement.rs",

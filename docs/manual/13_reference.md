@@ -37,7 +37,7 @@ Reading the cluster:
 | `status` | the agent envelope (`relish.agent/v2`): `data.verdict`, `data.problems`, `data.lines`, `data.wtf` and `data.summary` (the `GET /v1/cluster/summary` answer), with `next` steps |
 | `apps` | one row per app: `namespace`, `app`, `state`, `desired`, `running`, `restarts`, `nodes`, `age_seconds`, `reason` |
 | `apps NAME`, `apps --instances` | one record per instance: `node`, `id`, `app_name`, `namespace`, `state`, `pid`, `restart_count`, `age_seconds`, `reason`, and its `sidecars` with their state and restarts |
-| `nodes` | one record per node: its gossip state and address, `version`, `cpu_percent`, `memory_percent`, `disk_percent`, `allocated`, `cordoned`, `cordoned_by` (a list of `reason` (`operator`, `upgrade`, `os_rollout` or `fault`) and `set_by`, empty when it isn't cordoned), `disk_pressure` and `unanswered`; an empty list on a standalone node |
+| `nodes` | one record per node: its gossip state and address, `version`, `cpu_percent`, `memory_percent`, `disk_percent`, `allocated`, `cordoned`, `cordoned_by` (a list of `reason` (`operator`, `drain`, `upgrade`, `os_rollout` or `fault`) and `set_by`, empty when it isn't cordoned), `disk_pressure` and `unanswered`; an empty list on a standalone node |
 | `logs` | one object per line (JSON Lines): `at`, `node`, `instance`, `stream`, and the line in `text`, an `untrusted` object |
 | `events` | `events`, each with its `message` in an `untrusted` object, and `warnings` for the members that didn't answer |
 | `inspect` | `desired` (or `desired_error`), then each node's `answer`: its `instances`, or the `reason` it's missing |
@@ -84,6 +84,8 @@ Changing it:
 | `upgrade rollback`, `resume`, `abort` | the `change`, and the version or upgrade it was about |
 | `council recover`, `council re-enrol` | what was restored or removed, and the epochs |
 | `decommission-node` | the retirement record |
+| `cordon`, `uncordon` | the `node`, whether it's still `cordoned`, and `cordoned_by`, as `nodes` prints it |
+| `drain`, `drain status` | the drain: `node`, `phase` (`draining`, `drained`, `timed_out`), `set_by`, `started_at_unix_secs`, `deadline_unix_secs`, `force`, and the replicas it's `moving`, the `blocked` ones with their `blocker` (`managed_volume`, `host_path`), the ones it `stopped`, the daemon copies that `stays`, the `jobs` still holding work there, the replicas the node is still `stopping` after they moved, and `awaiting_report` when there's no fresh report from the node yet; `drain` prints it when it stops following |
 
 On your machine:
 
@@ -646,6 +648,10 @@ See [getting started](00_getting-started.md) and [cluster basics](02_cluster-bas
   - `relish council recover --data-dir <DATA_DIR>`: Recover a cluster whose entire council was lost
   - `relish council backups --from <FROM>`: List the sealed council backups at an object-store URL
   - `relish council re-enrol --data-dir <DATA_DIR>`: Re-enrol a voter fenced out by `council recover`
+- `relish cordon <NODE>`: Keep new work off a node; what it already runs stays *(0.4.0, not in 0.3.6)*
+- `relish drain [NODE]`: Empty a node for maintenance: cordon it, move what can restart elsewhere, and name what can't *(0.4.0, not in 0.3.6)*
+  - `relish drain status <NODE>`: Where a node's drain stands: what's moving, what blocks it, what a forced drain stopped, and the job work it waits for *(0.4.0, not in 0.3.6)*
+- `relish uncordon <NODE>`: Put a node back into service: end its drain and clear your cordon *(0.4.0, not in 0.3.6)*
 - `relish decommission-node --workloads-stopped --reason <REASON> <NODE_ID>`: Permanently retire a stopped or fenced node; return requires fresh enrolment
 - `relish uninstall`: Remove the CLI, its PATH link, the managed Lima tools and the image cache
 
