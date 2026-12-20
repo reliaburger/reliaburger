@@ -183,11 +183,19 @@ pub fn prune_reports(reports: &mut BTreeSet<MoveReport>, live: &[MoveRecord]) {
     }
 }
 
+/// The longest reason a node may give for refusing a move.
+pub const MAX_REFUSAL_BYTES: usize = 512;
+
 /// Whether `report` comes from the node its kind must come from in
 /// `record`.
 pub fn report_fits(report: &MoveReport, record: &MoveRecord) -> bool {
     match report {
         MoveReport::Fenced { node, .. } => *node == record.source,
+        // Either node may refuse; its reason lands in the council's record,
+        // so it must be short.
+        MoveReport::Refused { node, reason, .. } => {
+            (*node == record.source || *node == record.target) && reason.len() <= MAX_REFUSAL_BYTES
+        }
         MoveReport::Prepared { node, .. }
         | MoveReport::Started { node, .. }
         | MoveReport::Imported { node, .. }
@@ -331,6 +339,7 @@ fn describe(change: &crate::moves::MoveChange) -> String {
             replica, target, ..
         } => format!("move {replica} to {target}"),
         MoveChange::Advance { id, to, .. } => format!("{id} is {to}"),
+        MoveChange::Progress { id, bytes, .. } => format!("{id} imported {bytes} bytes so far"),
         MoveChange::Cancel { id, reason, .. } => format!("{id} cancelled: {reason}"),
         MoveChange::RecoveryRequired { id, reason, .. } => {
             format!("{id} needs recovery: {reason}")
@@ -363,6 +372,7 @@ mod tests {
             requested_by: "alice".into(),
             requested_at_unix_ms: 1,
             changed_at_unix_ms: 1,
+            imported_bytes: 0,
             reason: None,
             stopped_in: None,
         }

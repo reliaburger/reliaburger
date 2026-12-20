@@ -136,10 +136,37 @@ it.
 
 The import deadline measures a stall, not the volume's size: the target
 reports `Importing` with the bytes it has written, and every bit of progress
-starts the leader's clock for the phase again. Before it starts, the target
+starts the leader's clock for the phase again. The leader also commits the
+progress to the record (`MoveChange::Progress`, at most every five minutes
+while the bytes grow), which moves the record's `changed_at`: a clock read
+from the record, such as a new leader's or a cap on how long a move may wait
+before activation, sees an import that keeps copying as alive.
+
+Each node checks, before the source stops anything, that it can carry the
+move (`MoveGuard::vet`, before `admit` in every pass): a source serves only
+volumes recorded as plain directories, and on a cluster without node
+certificates only with its own opt-in; a target can't import onto Btrfs. A
+node that can't says so (`MoveReport::Refused`); a refusing source never
+fences, a refusing target never reports `Prepared`, and the leader cancels
+the move in `Requested` or `Prepared`, so the replica never stops for a move
+that can't finish. Before it starts, the target
 checks it has the volumes' size free, plus a tenth. A cancelled move's
 staging and receipts are removed by the target, which hears of a cancelled
-move that carried volumes for as long as the council keeps it.
+move that carried volumes for as long as the council keeps it. The import
+runs on a blocking thread, which can't be aborted, so a cancel sets the
+import's stop flag (checked after every file and before every chunk) and
+clears the staging only once the import has stopped.
+
+The volume layer refuses to make a volume empty while a moved copy is
+staged beside it only while a move this node's latest poll lists still owes
+the switch (`moves::serving::switch_owed`). Staging no move owes any more
+(its cancelled record left the council's window of 50, the replica was
+placed elsewhere after release, or the app was deleted and made again) is
+set aside as `<volume>.move-orphan-<id>` with a plain-directory record, so
+it never blocks a deploy, `relish volumes` lists it, and `relish volumes
+delete` removes it. Nothing is deleted on its own: it may be the only copy
+left of a move that went wrong. A source's tombstone carries the volume's
+record too, so it is listed and deletable the same way.
 
 Which moves a source serves is the leader's view from its last placement
 poll (`moves::serving`), not its own copy of the council's state; the
@@ -147,7 +174,8 @@ manifests it builds are kept with the move, so a target asking again doesn't
 make it hash the volume again.
 
 Who may pull a volume: over TLS, only the move's target, by its node
-certificate, and only while the move is `SourceFenced` or `StateReady`. A
+certificate (checked against the node's own replica of the security state,
+or on a node with no Raft seat the leader's view it fetched), and only while the move is `SourceFenced` or `StateReady`. A
 cluster without TLS can't check a peer's identity, so there a volume move
 is refused at admission (`InsecureVolumeTransfer`): the leader stamps each
 request with the `VolumeTransport` it sees (node certificates, the

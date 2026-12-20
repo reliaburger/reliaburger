@@ -226,10 +226,17 @@ impl VolumeManager {
         if super::snapshot::restore_journal_path(&host_path).exists() {
             return Err(VolumeError::RestorePending(host_path.display().to_string()));
         }
-        // A cold move's verified copy is staged beside the volume and not
-        // switched in yet (#657): wait for it rather than start empty.
+        // A cold move's copy is staged beside the volume and not switched
+        // in yet (#657): while a move this node polls still owes the
+        // switch, wait for it rather than start empty. Staging no move owes
+        // any more is set aside as a listed volume instead, so it never
+        // blocks a deploy (#657 step 2 review round 2, R2S-2).
         if !host_path.exists() && move_import_pending(&host_path) {
-            return Err(VolumeError::MovePending(host_path.display().to_string()));
+            let mount = mount_path.to_string_lossy();
+            if crate::moves::serving::switch_owed(namespace, app_name, &mount) {
+                return Err(VolumeError::MovePending(host_path.display().to_string()));
+            }
+            set_aside_move_leftovers(&host_path)?;
         }
 
         let size_bytes = size_limit
@@ -780,6 +787,43 @@ pub(crate) fn record_moved_plain_volume(host_path: &Path) -> Result<(), VolumeEr
     )
 }
 
+/// Rename each `<volume>.move-staged-<id>` beside `host_path` to
+/// `<volume>.move-orphan-<id>` with a plain-directory record, so `relish
+/// volumes` lists it and `relish volumes delete` can remove it, and drop
+/// its import receipt. Nothing is deleted: the copy may be the only one
+/// left of a move that went wrong. Blocking.
+fn set_aside_move_leftovers(host_path: &Path) -> Result<(), VolumeError> {
+    let (Some(parent), Some(name)) = (host_path.parent(), host_path.file_name()) else {
+        return Ok(());
+    };
+    let name = name.to_string_lossy().into_owned();
+    let prefix = format!("{name}.move-staged-");
+    for entry in std::fs::read_dir(parent)?.flatten() {
+        let entry_name = entry.file_name().to_string_lossy().into_owned();
+        let Some(id) = entry_name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let orphan = parent.join(format!("{name}.move-orphan-{id}"));
+        if !orphan.exists() {
+            std::fs::rename(entry.path(), &orphan)?;
+        }
+        record_moved_plain_volume(&orphan)?;
+        let receipt = parent.join(format!("{name}.move-receipt-{id}.json"));
+        match std::fs::remove_file(&receipt) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.into());
+            }
+            _ => {}
+        }
+        crate::diag!(
+            "volumes: set aside a moved copy no move owes any more as {}; `relish volumes` \
+             lists it and `relish volumes delete` removes it",
+            orphan.display()
+        );
+    }
+    Ok(())
+}
+
 /// Whether a cold move's import is waiting beside the volume at
 /// `host_path` (a `<volume>.move-staged-<id>` directory): provisioning an
 /// empty volume there would start the app without the data on its way.
@@ -1301,11 +1345,51 @@ mod tests {
         let manager = VolumeManager::new(dir.path().to_path_buf());
         let staged = dir.path().join("default/db/data.move-staged-m4");
         std::fs::create_dir_all(&staged).unwrap();
+        crate::moves::serving::record_switches_owed(
+            "volume-test-owed",
+            [("default", "db", "/data")],
+        );
         let error = manager
             .create_managed_volume("default", "db", Path::new("/data"), None)
             .unwrap_err();
+        crate::moves::serving::record_switches_owed(
+            "volume-test-owed",
+            std::iter::empty::<(&str, &str, &str)>(),
+        );
         assert!(matches!(error, VolumeError::MovePending(_)), "{error}");
         assert!(!dir.path().join("default/db/data").exists());
+    }
+
+    /// #657 step 2 review round 2, R2S-2: staging no move owes any more (its
+    /// cancelled record left the council's window, the replica was placed
+    /// elsewhere, or the app was deleted and made again) never blocks a
+    /// deploy. The new volume is made, and the leftover copy is kept as an
+    /// ordinary listed volume, `relish volumes delete` can remove.
+    #[test]
+    fn leftover_staging_no_move_owes_is_kept_aside_and_the_volume_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let app = dir.path().join("default/db");
+        std::fs::create_dir_all(app.join("data.move-staged-m4")).unwrap();
+        std::fs::write(app.join("data.move-staged-m4/ledger"), b"old\n").unwrap();
+        std::fs::write(app.join("data.move-receipt-m4.json"), b"{}").unwrap();
+
+        let path = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        assert_eq!(path, app.join("data"));
+        assert!(path.is_dir());
+        assert!(!app.join("data.move-staged-m4").exists());
+        assert!(!app.join("data.move-receipt-m4.json").exists());
+        assert_eq!(
+            std::fs::read(app.join("data.move-orphan-m4/ledger")).unwrap(),
+            b"old\n",
+            "nothing is deleted"
+        );
+        assert_eq!(
+            manager.provisioned_volumes("default", "db"),
+            vec!["/data".to_string(), "/data.move-orphan-m4".to_string()]
+        );
     }
 
     /// #657 step 2 review, S2-1: a moved copy switched in and recorded as a

@@ -119,6 +119,17 @@ pub enum MoveReport {
         /// The node reporting.
         node: NodeId,
     },
+    /// The node can't take part in the move, and says why before the
+    /// source stops the replica (#657 step 2 review round 2): the leader
+    /// cancels the move.
+    Refused {
+        /// The move.
+        id: MoveId,
+        /// The node reporting.
+        node: NodeId,
+        /// Why.
+        reason: String,
+    },
     /// The replica runs healthy on the target.
     Healthy {
         /// The move.
@@ -146,6 +157,7 @@ impl MoveReport {
             | MoveReport::Started { id, .. }
             | MoveReport::Imported { id, .. }
             | MoveReport::Importing { id, .. }
+            | MoveReport::Refused { id, .. }
             | MoveReport::Healthy { id, .. } => *id,
         }
     }
@@ -158,6 +170,7 @@ impl MoveReport {
             | MoveReport::Started { node, .. }
             | MoveReport::Imported { node, .. }
             | MoveReport::Importing { node, .. }
+            | MoveReport::Refused { node, .. }
             | MoveReport::Healthy { node, .. } => node,
         }
     }

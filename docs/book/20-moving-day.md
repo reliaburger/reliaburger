@@ -1224,3 +1224,33 @@ up? The council's state machine must decide the same way on every member,
 from the log alone. A node's config isn't in the log, so the leader that
 reads its config writes what it saw into the entry, and every member then
 decides from the entry.
+
+A second round of review found that the fixes had sharp edges of their own:
+
+- **A refusal that waits for the stop costs downtime.** A source that
+  couldn't serve its volume only found out when the target asked for it,
+  after the replica had stopped, and the move then sat until its deadline.
+  Now each node vets a new move before anything stops (`MoveGuard::vet`
+  runs before the fence is written). A node that can't take part reports
+  `Refused` with a reason: a refusing source never fences, and the leader
+  cancels the move while the replica is still running.
+- **A backstop that never lets go.** Refusing to make a volume while any
+  moved copy sat staged beside it was right while a move still owed the
+  switch. It was wrong forever after, once the move's record had left the
+  council's window or the app had been deleted and made again. Now the
+  refusal holds only while the node's latest poll lists a move that owes
+  the switch. Any other staging is renamed aside as an ordinary listed
+  volume, `<volume>.move-orphan-<id>`, which the operator can remove.
+- **`abort` doesn't stop a blocking thread.** `JoinHandle::abort` cancels a
+  task at its next `.await`, and code running under `spawn_blocking` has no
+  `.await` to stop at. So a cancelled move's import kept writing while the
+  staging was deleted under it. The fix is the plainest Rust there is: an
+  `Arc<AtomicBool>` shared with the import, checked between files and
+  chunks, and the staging cleared only once the task reports it has
+  finished.
+- **A clock in memory doesn't survive a change of leader.** Resetting the
+  leader's in-memory clock on progress kept one leader patient, but a
+  rule measured from the record's own `changed_at` would still cancel a
+  long copy. So the leader now commits progress to the record every few
+  minutes (`MoveChange::Progress`), and a test drives a 45-minute import
+  through it.

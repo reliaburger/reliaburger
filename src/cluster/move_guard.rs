@@ -9,6 +9,8 @@
 //! guard tells the leader what it sees ([`MoveGuard::reports`]).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::bun::agent::InstanceStatus;
 use crate::cluster::orchestrate::NodeAssignments;
@@ -32,6 +34,13 @@ pub struct MoveGuard {
         crate::moves::MoveId,
         std::sync::Arc<std::sync::atomic::AtomicU64>,
     >,
+    /// Each import's stop flag. A blocking import can't be aborted, so a
+    /// cancelled move sets this and clears its staging only once the
+    /// import has stopped (#657 step 2 review round 2, R2S-3).
+    stops: std::collections::HashMap<crate::moves::MoveId, Arc<AtomicBool>>,
+    /// Moves this node can't carry the volumes of, and why, found before
+    /// the source stops the replica ([`MoveGuard::vet`]).
+    refusals: std::collections::BTreeMap<crate::moves::MoveId, String>,
     /// The node's managed volumes directory, once the agent has said.
     volumes_dir: Option<PathBuf>,
     /// `None` for an ephemeral test node with no state directory: its fence
@@ -81,7 +90,16 @@ impl MoveGuard {
                 assignments.move_generation
             );
         }
-        let due = node::fences_due(&assignments.moves, &next);
+        let mut due = node::fences_due(&assignments.moves, &next);
+        // A source that refused the move never stops for it (S2-1, S2-4):
+        // the leader cancels it on the refusal.
+        due.retain(|(replica, _)| {
+            !assignments
+                .moves
+                .outgoing
+                .iter()
+                .any(|order| &order.replica == replica && self.refusals.contains_key(&order.id))
+        });
         if rebound.is_some() || !due.is_empty() {
             for (replica, epoch) in &due {
                 next.retire(replica, *epoch);
@@ -99,6 +117,64 @@ impl MoveGuard {
         }
         strip_fenced(assignments, &self.fence);
         Ok(())
+    }
+
+    /// Check, before the source stops anything, that this node can carry
+    /// each new move's volumes (#657 step 2 review, S2-1 and S2-4): a
+    /// source serves only plain-directory volumes, and without node
+    /// certificates only with its own development opt-in; a target can't
+    /// import onto Btrfs. A move this node can't carry is refused: the
+    /// source doesn't fence it, the target doesn't say it's ready, and the
+    /// leader cancels it. Call it before [`MoveGuard::admit`].
+    pub async fn vet(&mut self, links: &VolumeLinks<'_>, assignments: &NodeAssignments) {
+        let moves = &assignments.moves;
+        let listed: std::collections::BTreeSet<_> = moves
+            .incoming
+            .iter()
+            .chain(&moves.outgoing)
+            .map(|order| order.id)
+            .collect();
+        self.refusals.retain(|id, _| listed.contains(id));
+        let unvetted = |order: &&MoveOrder| {
+            !order.volumes.is_empty()
+                && matches!(order.phase, MovePhase::Requested | MovePhase::Prepared)
+        };
+        let outgoing: Vec<MoveOrder> = moves.outgoing.iter().filter(unvetted).cloned().collect();
+        let incoming: Vec<MoveOrder> = moves
+            .incoming
+            .iter()
+            .filter(unvetted)
+            .filter(|order| order.phase == MovePhase::Requested)
+            .cloned()
+            .collect();
+        if outgoing.is_empty() && incoming.is_empty() {
+            return;
+        }
+        let Some(volumes_dir) = self.volumes_dir(links).await else {
+            return;
+        };
+        let https = links.cluster_http.scheme() == "https";
+        for order in outgoing {
+            let reason = source_refusal(&volumes_dir, &order, https, links.policy).await;
+            self.refuse(&order, reason);
+        }
+        for order in incoming {
+            let reason = target_refusal(&volumes_dir).await;
+            self.refuse(&order, reason);
+        }
+    }
+
+    fn refuse(&mut self, order: &MoveOrder, reason: Option<String>) {
+        match reason {
+            Some(reason) => {
+                if self.refusals.insert(order.id, reason.clone()).is_none() {
+                    crate::diag!("moves: this node can't carry {}: {reason}", order.id);
+                }
+            }
+            None => {
+                self.refusals.remove(&order.id);
+            }
+        }
     }
 
     /// What this node tells the leader about its moves, from what its
@@ -139,18 +215,40 @@ impl MoveGuard {
                     && app.ordinals.contains(&replica.ordinal)
             })
         };
-        let mut reports = node::reports(
-            &NodeId(node_name.to_string()),
-            &assignments.epochs,
-            &assignments.moves,
-            &self.fence,
-            &observed,
-            placed,
-            // The target pulls the image when it starts the replica.
-            // TODO(#657): pull it while the move is prepared, step 2.
-            |_| true,
-            |id| self.imported.contains(&id),
-        );
+        let mut reports =
+            node::reports(
+                &NodeId(node_name.to_string()),
+                &assignments.epochs,
+                &assignments.moves,
+                &self.fence,
+                &observed,
+                placed,
+                // The target pulls the image when it starts the replica.
+                // TODO(#657): pull it while the move is prepared, step 2. A
+                // target that refused the move isn't ready for it.
+                |replica| {
+                    !assignments.moves.incoming.iter().any(|order| {
+                        &order.replica == replica && self.refusals.contains_key(&order.id)
+                    })
+                },
+                |id| self.imported.contains(&id),
+            );
+        for order in assignments
+            .moves
+            .incoming
+            .iter()
+            .chain(&assignments.moves.outgoing)
+        {
+            if let Some(reason) = self.refusals.get(&order.id)
+                && matches!(order.phase, MovePhase::Requested | MovePhase::Prepared)
+            {
+                reports.push(MoveReport::Refused {
+                    id: order.id,
+                    node: NodeId(node_name.to_string()),
+                    reason: reason.clone(),
+                });
+            }
+        }
         for (id, written) in &self.progress {
             reports.push(MoveReport::Importing {
                 id: *id,
@@ -183,6 +281,8 @@ pub struct VolumeLinks<'a> {
     pub directory: &'a tokio::sync::watch::Receiver<crate::mustard::directory::NodeDirectory>,
     /// This node's name.
     pub node_name: &'a str,
+    /// This node's rule for serving volumes without node certificates.
+    pub policy: crate::moves::serving::VolumeTransferPolicy,
 }
 
 impl MoveGuard {
@@ -204,6 +304,12 @@ impl MoveGuard {
         // What this node serves its frozen volumes from: the moves the
         // leader says it's the source of (#657 step 2 review, S2-5).
         crate::moves::serving::record_outgoing(links.node_name, &assignments.moves.outgoing);
+        // Which volumes still wait for a moved copy here: the volume layer
+        // refuses to make those empty, and sets other staging aside (R2S-2).
+        crate::moves::serving::record_switches_owed(
+            links.node_name,
+            crate::moves::serving::switches_owed_by(&assignments.moves.incoming),
+        );
         let carrying = assignments
             .moves
             .incoming
@@ -233,10 +339,21 @@ impl MoveGuard {
                     self.start_import(links, &volumes_dir, order);
                 }
                 MovePhase::Cancelled => {
-                    if let Some(task) = self.imports.remove(&order.id) {
-                        task.abort();
+                    if let Some(stop) = self.stops.get(&order.id) {
+                        stop.store(true, Ordering::Relaxed);
                     }
+                    // Clear only once the import has stopped; the order
+                    // stays listed, so the next pass clears it (R2S-3).
+                    if self
+                        .imports
+                        .get(&order.id)
+                        .is_some_and(|task| !task.is_finished())
+                    {
+                        continue;
+                    }
+                    self.imports.remove(&order.id);
                     self.progress.remove(&order.id);
+                    self.stops.remove(&order.id);
                     if let Err(reason) = clear_staging(&volumes_dir, order).await {
                         crate::diag!("moves: can't clear {}'s staged volumes: {reason}", order.id);
                     }
@@ -256,6 +373,12 @@ impl MoveGuard {
         }
         let live: std::collections::BTreeSet<_> = incoming.iter().map(|order| order.id).collect();
         self.imported.retain(|id| live.contains(id));
+        // An import whose move this node no longer hears of stops too.
+        for (id, stop) in &self.stops {
+            if !live.contains(id) {
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
         for order in assignments.moves.outgoing.iter().filter(|order| {
             !order.volumes.is_empty()
                 && (order.phase.activated()
@@ -296,6 +419,7 @@ impl MoveGuard {
             .collect();
         for id in done {
             self.progress.remove(&id);
+            self.stops.remove(&id);
             let Some(task) = self.imports.remove(&id) else {
                 continue;
             };
@@ -340,11 +464,14 @@ impl MoveGuard {
         let volumes_dir = volumes_dir.to_path_buf();
         let written = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let counted = written.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
         let task = tokio::spawn(async move {
-            import_volumes(client, token, base, volumes_dir, order, counted).await
+            import_volumes(client, token, base, volumes_dir, order, counted, stopped).await
         });
         self.imports.insert(id, task);
         self.progress.insert(id, written);
+        self.stops.insert(id, stop);
     }
 }
 
@@ -357,6 +484,7 @@ async fn import_volumes(
     volumes_dir: PathBuf,
     order: MoveOrder,
     written: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let get = move |url: String| {
         let mut request = client.get(url);
@@ -444,8 +572,12 @@ async fn import_volumes(
         let handle = handle.clone();
         let (id, epoch, volume) = (order.id, order.epoch, manifest.volume.clone());
         let written = written.clone();
+        let stop = stop.clone();
         tokio::task::spawn_blocking(move || {
             let fetch = |path: &str, offset: u64, len: u64| -> std::io::Result<Vec<u8>> {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(std::io::Error::other("the move was cancelled"));
+                }
                 let request = get(chunk_url.clone()).query(&[
                     ("volume", volume.as_str()),
                     ("path", path),
@@ -466,7 +598,8 @@ async fn import_volumes(
                     Ok(bytes.to_vec())
                 })
             };
-            crate::moves::volume::import(&manifest, id, epoch, &paths, fetch, |_| false)
+            let cancelled = |_| stop.load(Ordering::Relaxed);
+            crate::moves::volume::import(&manifest, id, epoch, &paths, fetch, cancelled)
                 .map(|_| ())
                 .map_err(|error| error.to_string())
         })
@@ -561,6 +694,74 @@ async fn tombstone_source(volumes_dir: &Path, order: &MoveOrder) -> Result<(), S
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// Why this node, as a source, can't serve a move's volumes, if it can't.
+async fn source_refusal(
+    volumes_dir: &Path,
+    order: &MoveOrder,
+    https: bool,
+    policy: crate::moves::serving::VolumeTransferPolicy,
+) -> Option<String> {
+    use crate::moves::serving::VolumeTransferPolicy;
+    if !https && !VolumeTransferPolicy::serves_unidentified(Some(&policy), https) {
+        return Some(
+            "this cluster has no node certificates to check the target with, and \
+             `[security] allow_insecure_volume_transfer` isn't set on this node"
+                .to_string(),
+        );
+    }
+    let volumes_dir = volumes_dir.to_path_buf();
+    let order = order.clone();
+    tokio::task::spawn_blocking(move || {
+        for volume in &order.volumes {
+            let live = match crate::grill::volume::managed_host_path(
+                &volumes_dir,
+                &order.replica.app.namespace,
+                &order.replica.app.name,
+                Path::new(volume),
+            ) {
+                Ok(live) => live,
+                Err(error) => return Some(format!("volume {volume}: {error}")),
+            };
+            if !live.exists() {
+                // Nothing to carry yet: the replica never wrote here.
+                continue;
+            }
+            match crate::grill::volume::recorded_backend(&live) {
+                Ok(Some(crate::grill::btrfs::VolumeBackend::Plain)) => {}
+                Ok(Some(backend)) => {
+                    return Some(format!(
+                        "volume {volume} is a {backend:?} volume, and moves carry only plain \
+                         directories so far"
+                    ));
+                }
+                Ok(None) => {
+                    return Some(format!(
+                        "volume {volume} has no provisioning record, so this node can't tell \
+                         what made it"
+                    ));
+                }
+                Err(error) => return Some(format!("volume {volume}: {error}")),
+            }
+        }
+        None
+    })
+    .await
+    .unwrap_or_else(|error| Some(format!("checking the volumes failed: {error}")))
+}
+
+/// Why this node, as a target, can't import a move's volumes, if it can't.
+async fn target_refusal(volumes_dir: &Path) -> Option<String> {
+    let volumes_dir = volumes_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::grill::btrfs::is_btrfs(&volumes_dir).then(|| {
+            "its volumes directory is on Btrfs, and moves carry only plain directories so far"
+                .to_string()
+        })
+    })
+    .await
+    .unwrap_or_else(|error| Some(format!("checking the volumes directory failed: {error}")))
 }
 
 /// Leave one replica out of the assignment.

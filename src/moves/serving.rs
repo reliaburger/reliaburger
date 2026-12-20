@@ -11,7 +11,7 @@
 //! Keyed by node name as well as move, because a test process runs several
 //! nodes side by side.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use super::node::MoveOrder;
@@ -69,6 +69,67 @@ pub fn keep_manifests(node: &str, id: MoveId, manifests: Arc<Vec<VolumeManifest>
     }
 }
 
+/// Volumes as `(namespace, app, mount path)`.
+type OwedVolumes = BTreeSet<(String, String, String)>;
+
+/// The volumes, as `(namespace, app, mount path)`, each node's latest poll
+/// says a move still owes a switch-in for (#657 step 2 review round 2,
+/// R2S-2): the volume layer refuses to make one of these empty while its
+/// moved copy waits staged beside it, and treats any other staging as left
+/// over.
+static OWED: LazyLock<Mutex<BTreeMap<String, OwedVolumes>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn owed() -> std::sync::MutexGuard<'static, BTreeMap<String, OwedVolumes>> {
+    // Short synchronous critical sections only, as for `SERVED`.
+    OWED.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Record the volumes `node`'s latest poll owes a switch-in for, replacing
+/// what it recorded before.
+pub fn record_switches_owed<'a>(
+    node: &str,
+    volumes: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+) {
+    let volumes: BTreeSet<_> = volumes
+        .into_iter()
+        .map(|(namespace, app, volume)| {
+            (namespace.to_string(), app.to_string(), volume.to_string())
+        })
+        .collect();
+    let mut owed = owed();
+    if volumes.is_empty() {
+        owed.remove(node);
+    } else {
+        owed.insert(node.to_string(), volumes);
+    }
+}
+
+/// The volumes an incoming order owes a switch-in for: every volume of a
+/// move this node is the target of, unless the move was cancelled.
+pub fn switches_owed_by(incoming: &[MoveOrder]) -> Vec<(&str, &str, &str)> {
+    incoming
+        .iter()
+        .filter(|order| order.phase != super::types::MovePhase::Cancelled)
+        .flat_map(|order| {
+            order.volumes.iter().map(move |volume| {
+                (
+                    order.replica.app.namespace.as_str(),
+                    order.replica.app.name.as_str(),
+                    volume.as_str(),
+                )
+            })
+        })
+        .collect()
+}
+
+/// Whether a node's latest poll owes a switch-in for this volume.
+pub fn switch_owed(namespace: &str, app: &str, volume: &str) -> bool {
+    let key = (namespace.to_string(), app.to_string(), volume.to_string());
+    owed().values().any(|volumes| volumes.contains(&key))
+}
+
 /// This node's rule for moving volumes on a cluster without node
 /// certificates, from `[security] allow_insecure_volume_transfer`. Bun hands
 /// it to the API as an `axum::Extension`; an API without one refuses, as
@@ -98,9 +159,49 @@ impl VolumeTransferPolicy {
     }
 }
 
+static POLICIES: LazyLock<Mutex<BTreeMap<String, VolumeTransferPolicy>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Set `node`'s volume transfer policy, from its node config, for its
+/// placement reconciler (Bun does this once at start).
+pub fn set_transfer_policy(node: &str, policy: VolumeTransferPolicy) {
+    POLICIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(node.to_string(), policy);
+}
+
+/// `node`'s volume transfer policy; refusing if none was set.
+pub fn transfer_policy(node: &str) -> VolumeTransferPolicy {
+    POLICIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(node)
+        .copied()
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_switch_is_owed_only_while_a_node_lists_it() {
+        record_switches_owed("owed-a", [("default", "db", "/data")]);
+        record_switches_owed("owed-b", [("default", "web", "/cache")]);
+        assert!(switch_owed("default", "db", "/data"));
+        assert!(switch_owed("default", "web", "/cache"));
+        assert!(!switch_owed("default", "db", "/other"));
+        record_switches_owed("owed-a", std::iter::empty::<(&str, &str, &str)>());
+        assert!(
+            !switch_owed("default", "db", "/data"),
+            "the next poll forgets it"
+        );
+        assert!(
+            switch_owed("default", "web", "/cache"),
+            "another node's stays"
+        );
+    }
 
     #[test]
     fn node_certificates_decide_unless_absent_and_opted_in() {

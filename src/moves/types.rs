@@ -31,6 +31,10 @@ use serde::{Deserialize, Serialize};
 use crate::meat::NodeId;
 use crate::meat::types::AppId;
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 /// How many finished moves the council keeps for `relish move status`.
 pub const FINISHED_MOVES_KEPT: usize = 50;
 
@@ -249,6 +253,10 @@ pub struct MoveRecord {
     pub requested_at_unix_ms: u64,
     /// When it last changed phase.
     pub changed_at_unix_ms: u64,
+    /// How many bytes of the move's volumes the target had written, the
+    /// last time the leader committed its progress.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub imported_bytes: u64,
     /// Why it was cancelled or needs recovery, in words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -323,6 +331,21 @@ pub enum MoveChange {
         /// How the target could pull the replica's volumes, as the leader
         /// that took the request saw it.
         transport: VolumeTransport,
+        /// When.
+        at_unix_ms: u64,
+    },
+    /// Note that the target's import of the move's volumes has reached
+    /// `bytes` (#657 step 2 review round 2, R2S-1). Applies only while the
+    /// move at `epoch` is `SourceFenced`, and only to more bytes than the
+    /// record holds; it moves `changed_at`, so a clock read from the record
+    /// sees a copy that keeps going as alive.
+    Progress {
+        /// The move.
+        id: MoveId,
+        /// The epoch the leader saw it at.
+        epoch: u64,
+        /// Bytes the target has written.
+        bytes: u64,
         /// When.
         at_unix_ms: u64,
     },
@@ -645,6 +668,7 @@ impl Moves {
                         requested_by: requested_by.clone(),
                         requested_at_unix_ms: *at_unix_ms,
                         changed_at_unix_ms: *at_unix_ms,
+                        imported_bytes: 0,
                         reason: None,
                         stopped_in: None,
                     },
@@ -662,6 +686,23 @@ impl Moves {
                 reason,
                 at_unix_ms,
             } => self.cancel(*id, reason, *at_unix_ms),
+            MoveChange::Progress {
+                id,
+                epoch,
+                bytes,
+                at_unix_ms,
+            } => {
+                let record = self.records.get_mut(id).ok_or(MoveRefusal::NoMove(*id))?;
+                if record.epoch != *epoch
+                    || record.phase != MovePhase::SourceFenced
+                    || *bytes <= record.imported_bytes
+                {
+                    return Ok(Applied::Unchanged);
+                }
+                record.imported_bytes = *bytes;
+                record.changed_at_unix_ms = record.changed_at_unix_ms.max(*at_unix_ms);
+                Ok(Applied::Recorded(*id))
+            }
             MoveChange::Resolve {
                 id,
                 reason,
@@ -972,6 +1013,48 @@ mod tests {
             transport: VolumeTransport::NodeCertificates,
             at_unix_ms: 1,
         }
+    }
+
+    #[test]
+    fn progress_moves_the_record_only_forward_and_only_while_importing() {
+        let mut moves = Moves::default();
+        moves.apply(&request(0, "b"), &admission()).unwrap();
+        let id = MoveId(1);
+        let progress = |bytes, at| MoveChange::Progress {
+            id,
+            epoch: 0,
+            bytes,
+            at_unix_ms: at,
+        };
+        assert_eq!(
+            moves.apply(&progress(10, 50), &admission()),
+            Ok(Applied::Unchanged),
+            "not before the source has fenced"
+        );
+        advance(&mut moves, id, MovePhase::Prepared).unwrap();
+        advance(&mut moves, id, MovePhase::SourceFenced).unwrap();
+        assert_eq!(
+            moves.apply(&progress(10, 50), &admission()),
+            Ok(Applied::Recorded(id))
+        );
+        assert_eq!(moves.records[&id].imported_bytes, 10);
+        assert_eq!(moves.records[&id].changed_at_unix_ms, 50);
+        assert_eq!(
+            moves.apply(&progress(10, 90), &admission()),
+            Ok(Applied::Unchanged),
+            "no progress, no change"
+        );
+        assert_eq!(moves.records[&id].changed_at_unix_ms, 50);
+        let stale_epoch = MoveChange::Progress {
+            id,
+            epoch: 9,
+            bytes: 99,
+            at_unix_ms: 99,
+        };
+        assert_eq!(
+            moves.apply(&stale_epoch, &admission()),
+            Ok(Applied::Unchanged)
+        );
     }
 
     /// #657 step 2 review, S2-4: a volume is pulled by the target over the
