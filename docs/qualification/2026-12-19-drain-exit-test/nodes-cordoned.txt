@@ -1,0 +1,7 @@
+NODE                 ADDRESS                STATE            COUNCIL  LEADER  VERSION      CPU   MEM  DISK  ALLOCATED
+rb-b61af60035e1-1    192.168.104.1:9443     alive,cordoned   yes      yes     v0.4.0        2%   36%   42%  cpu 0% mem 0%
+rb-b61af60035e1-2    192.168.104.4:9443     alive,cordoned   yes      -       v0.4.0        1%   35%   42%  cpu 0% mem 0%
+rb-b61af60035e1-3    192.168.104.3:9443     alive            yes      -       v0.4.0        1%   35%   41%  cpu 0% mem 0%
+
+rb-b61af60035e1-1 is cordoned by an operator (set by token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923 at 2026-12-19T21:48:05Z): it takes no new work (relish nodes)
+rb-b61af60035e1-2 is cordoned by an operator (set by token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923 at 2026-12-19T21:48:05Z): it takes no new work (relish nodes)

@@ -1,0 +1,10 @@
+rb-b61af60035e1-3: draining, 0 moving, 0 stopping, 2 blocked, 1 job run holding work, 2 stopped
+rb-b61af60035e1-3: draining, 0 moving, 2 stopping, 0 blocked, 1 job run holding work, 2 stopped
+rb-b61af60035e1-3: draining, 0 moving, 0 stopping, 0 blocked, 1 job run holding work, 2 stopped
+rb-b61af60035e1-3: drained, 0 moving, 0 stopping, 0 blocked, 0 job runs holding work, 2 stopped
+rb-b61af60035e1-3: drained (started by token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923)
+  forced: what can't move is stopped, its data left in place
+  stopped  default/dq-db replica 0: forced; it keeps its data in a managed volume on this node, and stays stopped until uncordon
+  stopped  default/dq-files replica 0: forced; it keeps its data in a host path on this node, and stays stopped until uncordon
+  stays    default/dq-ship replica 2: a daemon set runs on every node
+rb-b61af60035e1-3 is drained and stays cordoned: do the maintenance, then `relish uncordon rb-b61af60035e1-3`

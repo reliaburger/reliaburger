@@ -75,6 +75,11 @@ case "$*" in
     apps) echo "default nginx running 6/6 0 -" ;;
     "council status") echo "Leader: wyse-1" ;;
 esac
+# relish dev keygen --out DIR, as relish writes it: release.key and release.pub.
+if [ "$1 $2 $3" = "dev keygen --out" ]; then
+    [ -e "$4/release.key" ] && exit 1
+    mkdir -p "$4" && echo key > "$4/release.key" && echo "ed25519:lab-operator-$RANDOM" > "$4/release.pub"
+fi
 exit 0
 """
 
@@ -318,6 +323,41 @@ class Lane(unittest.TestCase):
                 callers.append(function.split("(", 1)[0])
         self.assertEqual(callers, ["step_install"])
         self.assertEqual(text.count("netboot_script start-netboot-install.sh wipe"), 1)
+
+    # --- the claim (#3101) ---------------------------------------------------
+
+    def claim_args(self):
+        return next(c for c in self.calls("relish") if c[:2] == ["machines", "claim"])
+
+    def test_the_claim_trusts_an_operator_key_the_lab_made_for_bun_upgrades(self):
+        done = self.run_lab("claim")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(["dev", "keygen", "--out", f"{self.lab}/operator-key"], self.calls("relish"))
+        public = (self.lab / "operator-key/release.pub").read_text().strip()
+        args = self.claim_args()
+        trusted = args[args.index("--external-signing-key") + 1]
+        self.assertEqual(trusted, public)
+        # The operator's key, made on this Mac, not the lab OS key the images carry.
+        self.assertNotEqual(trusted, (self.lab / "art/x86_64/spike-signing-key.pub.pem").read_text())
+        self.assertIn(["claim", "pass", "all 3 claimed and alive"], self.verdicts())
+
+    def test_a_second_claim_keeps_the_operator_key_it_made_before(self):
+        self.run_lab("claim")
+        public = (self.lab / "operator-key/release.pub").read_text().strip()
+        (self.lab / "results/.done-claim").unlink()
+        self.log.write_text("")
+        done = self.run_lab("claim")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertFalse([c for c in self.calls("relish") if c[:2] == ["dev", "keygen"]])
+        args = self.claim_args()
+        self.assertEqual(args[args.index("--external-signing-key") + 1], public)
+
+    def test_a_claim_without_an_operator_key_stops_before_claiming(self):
+        (self.lab / "operator-key").write_text("not a directory")
+        done = self.run_lab("claim")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertFalse([c for c in self.calls("relish") if c[:2] == ["machines", "claim"]])
+        self.assertFalse((self.lab / "results/.done-claim").exists())
 
     # --- the power pull -------------------------------------------------------
 

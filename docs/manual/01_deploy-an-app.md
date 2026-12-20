@@ -456,12 +456,39 @@ The order is fixed:
 4. The app starts.
 
 A stop goes the other way. The app gets its `pre_stop`, signal and grace
-first. Only once it has exited does each sidecar get SIGTERM and the same
-grace, then SIGKILL if it's still running. A proxy keeps answering until
-the app is gone, and a log shipper sees the app's last lines. One catch: on
-runc the network interface belongs to the app's instance and goes when the
-app exits, so a sidecar spends its own grace with `localhost` but no route
-out. A shipper that must flush to a remote store should flush as it goes.
+first. Only once it has exited does each sidecar stop, in the order you list
+them, each its own way: its own `pre_stop` command, run inside it, then its
+`stop_signal` (its image's `STOPSIGNAL`, else SIGTERM) and its `stop_grace`,
+then SIGKILL if it's still running. A sidecar takes none of these from its
+app; one that sets no `stop_grace` gets the grace the stop itself gives (a
+deploy's `drain_timeout`, or the node's stop grace):
+
+```toml
+[app.api]
+image = "ghcr.io/example/api:1.4.2"
+
+[[app.api.sidecar]]
+name = "logs"
+image = "ghcr.io/example/shipper:3.0"
+stop_signal = "SIGINT"
+stop_grace = "20s"
+pre_stop = ["/bin/ship", "--flush"]
+pre_stop_timeout = "10s"                # default 30s
+```
+
+The four fields mean what they mean on an app (see
+[Stopping gracefully](#stopping-gracefully)). Before 0.4.1 every sidecar got
+SIGTERM and its app's caller's grace. A proxy keeps answering until
+the app is gone, and a log shipper sees the app's last lines. The network
+stays too: on rootful runc the namespace and its interface belong to the
+app's instance, and Bun keeps them, address and all, until every sidecar has
+exited, so a shipper's final flush to a remote store still goes out. A
+sidecar stays held to its app's namespace rules and `egress` allowlist
+throughout, until it has exited. Bun holds the network for at most two hours
+and ten minutes after the app exits, longer than any sidecar's own stop can
+take. (Rootless runc can't run sidecars at all.) Only
+then are they torn down. Before 0.4.1 the interface went with the app, and
+a sidecar spent its grace with `localhost` alone.
 
 When a sidecar exits, Bun starts it again on its own, while the app keeps
 running and keeps its address. The first restart is immediate, then they
@@ -481,13 +508,15 @@ rootful runc. The scheduler only places an app with sidecars on such nodes.
 A node on Apple Container (each container is its own VM), rootless runc or
 `--runtime process` refuses one at apply, saying why. `relish lint` and
 `apply` also refuse sidecars on an `exec` or `script` app, which runs in the
-node's own network, and on an app with an `egress` allowlist: the allowlist
-binds the app's cgroup, not its sidecars', so a sidecar could reach what the
-app can't.
+node's own network.
 
-Namespace isolation does cover sidecars: a sidecar belongs to its app's
-namespace, and its app's `allow_from` grants are its grants too. A sidecar
-reaches what its app may reach in other namespaces, and nothing else.
+Namespace isolation and egress allowlists cover sidecars. A sidecar belongs
+to its app's namespace, and its app's `allow_from` grants are its grants
+too: it reaches what its app may reach in other namespaces, and nothing
+else. An app's `egress` allowlist binds each of its sidecars as well, from
+before the sidecar starts, so a proxy or a log shipper reaches only what
+the app may (see [Who may connect](03_networking.md#who-may-connect)). Before 0.4.1 `apply`
+refused sidecars on an app with an allowlist.
 
 A Bun restart or self-upgrade adopts running sidecars along with their
 app: each sidecar has an adoption record of its own, and the new Bun checks
@@ -517,6 +546,12 @@ doing (see [Runtime knobs](10_security.md#runtime-knobs)). A new instance's
 sidecars start at 0, and a crash after ten quiet minutes counts as the first
 again. `-o json` puts the same on each instance as `sidecars`, a list of
 `name`, `id`, `state`, `restart_count` and, for a refused one, `refused`.
+
+`relish status` counts them on its `instances` line, and a sidecar that's
+down beside its running instance makes that line a note. `relish wtf` warns
+about a sidecar the node refused to start again (`sidecar-refused`) and one
+that keeps crashing, in backoff or restarting after three or more restarts
+(`sidecar-crash-loop`), naming the sidecar and its node.
 
 ## Config files
 
@@ -1345,6 +1380,23 @@ crashes or fails its health check restarts on the old version, and the next
 deploy rolls it, even when the two versions differ only in their environment,
 resources or command.
 
+Replicas that never became healthy (a first start that failed, or a version
+whose check never passed) have nothing to keep serving, so a deploy over them
+doesn't roll. Each node stops them first and starts the new ones in the room
+they leave, so it never needs room for both. Nothing is rolled back if the new
+ones fail too. When the deploy was a retry of the version those replicas ran,
+which is how the cluster retries a first deploy, the app isn't marked
+`RolloutFailed` either. A new version that fails there is marked, as any
+failed rollout is.
+
+Two kinds of replica never count as never healthy, so a deploy rolls over
+them as usual. An app with no health check is healthy as soon as it runs,
+even one that then crash-loops. And a replica on its first attempt, still
+inside its `startup_timeout`, may yet pass its check. Once it has restarted
+or been given up, it counts. A replica that was healthy once is rolled over
+too, even if it has failed since. After a `bun` restart a replica with a
+health check has to pass it again before it counts as having been healthy.
+
 In a cluster a failed rollout also marks the app `RolloutFailed`. The leader
 keeps the desired spec as you applied it but stops handing it to nodes: the
 nodes that already run it keep it, the rest stay on the previous version, and
@@ -1502,7 +1554,8 @@ can't move it off its node first, so make sure it can stop cleanly in well
 under 20 s.
 
 The longest a stop can now take is `pre_stop_timeout` plus `stop_grace` plus
-a few seconds for the runtime, and then each sidecar's own stop. When the
+a few seconds for the runtime, and then each sidecar's own stop, with its
+own `pre_stop_timeout` and `stop_grace` (see [Sidecars](#sidecars)). When the
 leader moves a replica off a node, the placement loop waits that long for the
 retirement: its deadline grows by the whole `pre_stop_timeout`, by however
 much `stop_grace` exceeds the node's 10 s, and by a stop for each sidecar.
@@ -1513,7 +1566,7 @@ the node as above, and an hour for any one step.
 included, since that's what the grace ends in, and numbers, which differ
 between Linux and macOS), a grace or bound of zero or over an hour, a
 `pre_stop_timeout` without a `pre_stop`, and a `pre_stop` whose first word is
-empty. On an `exec` or `script` app `pre_stop` runs on the host, so it must
+empty, on an app or a sidecar. On an `exec` or `script` app `pre_stop` runs on the host, so it must
 start with an absolute path that the node's `[process_workloads]
 allowed_binaries` names, like the app's own binary.
 
