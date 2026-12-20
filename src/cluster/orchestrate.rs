@@ -11973,7 +11973,7 @@ image = "web:v1"
             1,
         );
         let alive = || HashSet::from(["n1", "n2", "n3"].map(NodeId::new));
-        let fresh = |serving: &[(&str, u32)]| {
+        let fresh = |desired: &DesiredState, serving: &[(&str, u32)]| {
             let mut cache = three_nodes();
             crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
             for (node, ordinal) in serving {
@@ -11982,7 +11982,7 @@ image = "web:v1"
             cache
         };
 
-        let plan = provenance_of(&mut fresh(&[("n1", 0)]), &desired, alive());
+        let plan = provenance_of(&mut fresh(&desired, &[("n1", 0)]), &desired, alive());
         assert!(plan.drain_moves.is_empty(), "nothing has stopped yet");
         let placed = plan.provenance[&app].clone().into_details();
         assert_eq!(placed["rule"], "placement.scored");
@@ -11997,7 +11997,11 @@ image = "web:v1"
         desired
             .scheduling
             .insert(app.clone(), plan.decisions[0].placements.clone());
-        let plan = provenance_of(&mut fresh(&[("n1", 0), ("n2", 1)]), &desired, alive());
+        // The leader commits the drain's step for it first (#3098): a pass
+        // stops only a leaving replica that holds one.
+        let mut cache = fresh(&desired, &[("n1", 0), ("n2", 1)]);
+        assert_eq!(grant_drain_steps(&mut desired, &cache), 1);
+        let plan = provenance_of(&mut cache, &desired, alive());
         assert_eq!(placed_pairs(&plan.decisions, &app), [("n2".to_string(), 1)]);
         assert!(plan.provenance.is_empty(), "nothing new was placed");
         let moved = plan.drain_moves[&app].clone().into_details();
@@ -12168,6 +12172,8 @@ image = "web:v1"
         // either, so the app has nothing serving at all.
         let mut cache = three_nodes();
         crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
+        // It costs the app nothing, so the leader gives it its step (#3098).
+        assert_eq!(grant_drain_steps(&mut desired, &cache), 1);
         let plan = provenance_of(
             &mut cache,
             &desired,

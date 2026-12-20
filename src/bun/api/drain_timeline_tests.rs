@@ -91,6 +91,8 @@ impl Leader {
         )
         .await;
 
+        let desired = self.grant_drain_steps(desired).await;
+
         let mut cache = ClusterStateCache::new();
         for name in NODES {
             cache.set_node(SchedulerNodeState {
@@ -134,6 +136,96 @@ impl Leader {
             .await
             .unwrap();
         record_pass_events(plan.provenance, plan.drain_moves, Some(&self.events)).await;
+    }
+
+    /// What the loop does before its pass since #3098: commit the tick's
+    /// rollout advances, which carry each drain's replica steps. A pass
+    /// stops only a leaving replica that holds one, so without this no
+    /// replica would ever move. Every node reports every placed replica as
+    /// healthy, as the pass's cache has them. Answers the state to plan
+    /// the pass from.
+    async fn grant_drain_steps(
+        &self,
+        desired: crate::council::types::DesiredState,
+    ) -> crate::council::types::DesiredState {
+        use crate::reporting::types::{
+            AppResourceUsage, ReportHealthStatus, ResourceUsage, RunningApp, StateReport,
+        };
+        let now = tokio::time::Instant::now();
+        let mut reports = crate::reporting::aggregator::AggregatedState {
+            leadership_epoch: None,
+            receive_deadlines: Default::default(),
+            reports: Default::default(),
+            stale_nodes: Default::default(),
+            stale_since: Default::default(),
+            capabilities: Default::default(),
+            readiness: Default::default(),
+        };
+        for name in NODES {
+            let node = NodeId::new(name);
+            let running_apps = desired
+                .scheduling
+                .iter()
+                .flat_map(|(app, placements)| {
+                    placements
+                        .iter()
+                        .filter(|placement| placement.node_id == node)
+                        .map(move |placement| RunningApp {
+                            execution: None,
+                            app_name: app.name.clone(),
+                            namespace: app.namespace.clone(),
+                            instance_id: placement.ordinal,
+                            image: "x:1".to_string(),
+                            port: None,
+                            health_status: ReportHealthStatus::Healthy,
+                            uptime: std::time::Duration::from_secs(1),
+                            resource_usage: AppResourceUsage::default(),
+                        })
+                })
+                .collect();
+            reports.reports.insert(
+                node.clone(),
+                StateReport {
+                    has_buildah: false,
+                    node_id: node.clone(),
+                    timestamp: std::time::SystemTime::now(),
+                    running_apps,
+                    cached_specs: Vec::new(),
+                    rollouts: Vec::new(),
+                    resource_usage: ResourceUsage {
+                        cpu_used_millicores: 0,
+                        memory_used_mb: 0,
+                        disk_used_mb: 0,
+                        gpu_used: 0,
+                        gpu_total: 0,
+                        allocated_ports: Vec::new(),
+                        cpu_total_millicores: 4_000,
+                        memory_total_mb: 8_192,
+                    },
+                    event_log: Vec::new(),
+                    job_reservations: Default::default(),
+                    capacity_refusals: Vec::new(),
+                },
+            );
+            reports
+                .receive_deadlines
+                .insert(node, now + std::time::Duration::from_secs(60));
+        }
+        let advances = crate::cluster::rollout::rollout_advances(
+            &desired,
+            &reports,
+            now,
+            1,
+            &mut Default::default(),
+        );
+        if advances.is_empty() {
+            return desired;
+        }
+        self.council
+            .write(RaftRequest::RolloutsAdvanced { advances })
+            .await
+            .unwrap();
+        self.council.desired_state().await
     }
 }
 
