@@ -1,0 +1,92 @@
+{
+  "application_probes": 60,
+  "application_failures": 0,
+  "resource_observations": [
+    {
+      "elapsed_seconds": 0.005012415999999575,
+      "cpu_ticks": [
+        498,
+        0,
+        399,
+        26193,
+        41,
+        0,
+        123,
+        0,
+        0,
+        0
+      ],
+      "storage": {
+        "/var/lib/reliaburger/data": {
+          "allocated_bytes_observed": 23568384,
+          "files_observed": 475,
+          "raced_entries": 0,
+          "complete": true,
+          "filesystem_available_bytes": 15815122944
+        }
+      },
+      "processes": [
+        {
+          "pid": 1080,
+          "start_ticks": 292,
+          "complete": true,
+          "rss_bytes": 124715008,
+          "peak_rss_bytes": 124715008
+        },
+        {
+          "pid": 2254,
+          "start_ticks": 1289,
+          "complete": true,
+          "rss_bytes": 2088960,
+          "peak_rss_bytes": 2088960
+        }
+      ]
+    },
+    {
+      "elapsed_seconds": 30.058207556,
+      "cpu_ticks": [
+        2901,
+        0,
+        9177,
+        26963,
+        41,
+        0,
+        124,
+        0,
+        0,
+        0
+      ],
+      "storage": {
+        "/var/lib/reliaburger/data": {
+          "allocated_bytes_observed": 23568384,
+          "files_observed": 475,
+          "raced_entries": 0,
+          "complete": true,
+          "filesystem_available_bytes": 15815114752
+        }
+      },
+      "processes": [
+        {
+          "pid": 1080,
+          "start_ticks": 292,
+          "complete": true,
+          "rss_bytes": 124719104,
+          "peak_rss_bytes": 124719104
+        },
+        {
+          "pid": 2254,
+          "start_ticks": 1289,
+          "complete": true,
+          "rss_bytes": 2088960,
+          "peak_rss_bytes": 2088960
+        }
+      ]
+    }
+  ],
+  "service_latency_ms": {
+    "samples": 60,
+    "maximum": 4.850083999997423,
+    "p95": 2.3728330000096776
+  },
+  "observation_boundary": "Service and resource observations span preparation, measured work and positive drain"
+}

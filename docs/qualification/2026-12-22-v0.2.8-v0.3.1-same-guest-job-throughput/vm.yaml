@@ -1,0 +1,10 @@
+images:
+  - location: "/tmp/rb2209.gAlU/reliaburger-guest-ubuntu-26.04-20260927-aarch64.qcow2"
+    arch: "aarch64"
+    digest: "sha256:d6aae77cfb870ff1c01814b0598f5b1d502fa9057ac3ccba8c51b62eebfdd05e"
+cpus: 4
+memory: "8GiB"
+disk: "20GiB"
+mounts: []
+networks:
+  - lima: user-v2
