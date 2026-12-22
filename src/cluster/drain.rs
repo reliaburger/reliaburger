@@ -833,6 +833,32 @@ impl ColdMoveWorkload {
     }
 }
 
+/// A move off a draining node that was released after it activated (its
+/// target was lost, or an operator resolved it): it doesn't hold the drain,
+/// but its replica's last good copy may be the tombstone the move left on
+/// this node (#657 step 4 review).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleasedMove {
+    /// The app.
+    pub app: AppId,
+    /// The replica's ordinal.
+    pub ordinal: u32,
+    /// The move.
+    pub move_id: crate::moves::MoveId,
+    /// The tombstones the move left on the node, one per volume.
+    pub tombstones: Vec<TombstoneRef>,
+}
+
+/// Where a move's tombstone is: the node and the mount path `relish
+/// volumes` lists it under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TombstoneRef {
+    /// The node that holds it.
+    pub node: String,
+    /// Its path in `relish volumes` (`/data.move-tombstone-m4-e2`).
+    pub path: String,
+}
+
 /// A replica that blocks the drain, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockedWorkload {
@@ -880,6 +906,11 @@ pub struct DrainStatus {
     /// its move completes, including after it has activated, and while it
     /// waits for recovery (the drain doesn't finish then).
     pub moving_cold: Vec<ColdMoveWorkload>,
+    /// Moves off the node that were released after they activated: they
+    /// don't hold the drain, but don't wipe the node until each replica
+    /// runs healthy elsewhere, as its last good copy may be the tombstone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released: Vec<ReleasedMove>,
     /// Replicas that block the drain.
     pub blocked: Vec<BlockedWorkload>,
     /// Replicas the drain stopped because it was forced. Not moved: their
@@ -1113,6 +1144,35 @@ pub fn status(
         }
     }
     moving_cold.sort_by(|a, b| (&a.app, a.ordinal).cmp(&(&b.app, b.ordinal)));
+    // A released move off the node: still each replica's latest move, so
+    // nothing since has carried it anywhere healthy.
+    let released: Vec<ReleasedMove> = desired
+        .moves
+        .records
+        .values()
+        .filter(|record| {
+            record.source.0 == node
+                && record.phase == crate::moves::MovePhase::Released
+                && record.carries_volumes
+                && desired
+                    .moves
+                    .latest_for(&record.replica)
+                    .is_some_and(|latest| latest.id == record.id)
+        })
+        .map(|record| ReleasedMove {
+            app: record.replica.app.clone(),
+            ordinal: record.replica.ordinal,
+            move_id: record.id,
+            tombstones: record
+                .volumes
+                .iter()
+                .map(|volume| TombstoneRef {
+                    node: node.to_string(),
+                    path: format!("{volume}.move-tombstone-{}-e{}", record.id, record.epoch),
+                })
+                .collect(),
+        })
+        .collect();
     let node_id = crate::meat::NodeId::new(node);
     let jobs = desired
         .task_arrays
@@ -1151,6 +1211,7 @@ pub fn status(
         force: record.force,
         moving,
         moving_cold,
+        released,
         blocked,
         stopped: record.forced_stops.clone(),
         stays,
@@ -1331,7 +1392,7 @@ pub fn cold_move_requests(
                 let Some(target) = target else {
                     continue;
                 };
-                requests.push(crate::moves::MoveChange::Request {
+                let request = crate::moves::MoveChange::Request {
                     replica,
                     source: placement.node_id.clone(),
                     target,
@@ -1339,7 +1400,16 @@ pub fn cold_move_requests(
                     requested_by: format!("drain {node}"),
                     transport,
                     at_unix_ms: now_unix_ms,
-                });
+                };
+                // Ask the council's own question first: a request it would
+                // refuse (a rollout in flight, the app's budget spent, a
+                // replica a rollout is relocating) would cost a Raft entry
+                // every pass for as long as that lasts (#657 step 4 review).
+                let admission = crate::moves::admission(desired, &request);
+                if desired.moves.admissible(&request, &admission).is_err() {
+                    continue;
+                }
+                requests.push(request);
                 asked.insert(app.clone());
                 break;
             }
@@ -1498,6 +1568,24 @@ mod tests {
             let drain = status(&desired, "n1", 120, quiet()).unwrap();
             assert_eq!(drain.moving_cold.is_empty(), finished, "{phase:?}");
             assert_eq!(drain.phase == DrainPhase::Drained, finished, "{phase:?}");
+            // A released move doesn't hold the drain, but the drain says
+            // where the replica's last good copy is.
+            if phase == MovePhase::Released {
+                assert_eq!(
+                    drain.released,
+                    vec![ReleasedMove {
+                        app: AppId::new("db", "default"),
+                        ordinal: 0,
+                        move_id: crate::moves::MoveId(7),
+                        tombstones: vec![TombstoneRef {
+                            node: "n1".into(),
+                            path: "/data.move-tombstone-m7-e0".into(),
+                        }],
+                    }]
+                );
+            } else {
+                assert!(drain.released.is_empty(), "{phase:?}");
+            }
         }
     }
 
@@ -1678,6 +1766,25 @@ mod tests {
             panic!("{again:?}")
         };
         assert_eq!(target.0, "n3");
+
+        // The app's budget is spent by another step (a drain surging
+        // another replica, say): the council would refuse the move, so the
+        // leader asks nothing, and writes no entry.
+        let mut spent = desired.clone();
+        spent
+            .rollouts
+            .entry(AppId::new("db", "default"))
+            .or_default()
+            .relocating
+            .push(crate::meat::deploy_types::ReplicaStep {
+                ordinal: 9,
+                from: "n2".into(),
+                holder: crate::meat::deploy_types::StepHolder::Drain,
+                unavailable: 1,
+                surge: 0,
+                granted_at_unix_ms: 1,
+            });
+        assert!(ask(&spent).is_empty(), "{:?}", ask(&spent));
 
         // A replica a move holds gets no second one.
         desired.moves.records.insert(

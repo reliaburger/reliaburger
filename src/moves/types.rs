@@ -764,6 +764,29 @@ impl Moves {
         }
     }
 
+    /// Whether the council would admit `change`, without changing
+    /// anything: the leader asks before it writes a request (#657 step 4
+    /// review), so a refusal costs no Raft entry. Only a request is ever
+    /// refused for its admission.
+    pub fn admissible(
+        &self,
+        change: &MoveChange,
+        admission: &Admission,
+    ) -> Result<(), MoveRefusal> {
+        match change {
+            MoveChange::Request {
+                replica,
+                source,
+                target,
+                transport,
+                ..
+            } => self
+                .admit(replica, source, target, *transport, admission)
+                .map(|_| ()),
+            _ => Ok(()),
+        }
+    }
+
     fn admit(
         &self,
         replica: &Replica,

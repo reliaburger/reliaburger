@@ -536,84 +536,7 @@ impl StateMachineInner {
 
     /// What desired state says about a move's app, for its admission.
     fn move_admission(&self, change: &crate::moves::MoveChange) -> crate::moves::Admission {
-        let (replica, target) = match change {
-            crate::moves::MoveChange::Request {
-                replica, target, ..
-            } => (replica.clone(), Some(target.clone())),
-            crate::moves::MoveChange::Advance { id, .. }
-            | crate::moves::MoveChange::Progress { id, .. }
-            | crate::moves::MoveChange::Cancel { id, .. }
-            | crate::moves::MoveChange::Resolve { id, .. }
-            | crate::moves::MoveChange::RecoveryRequired { id, .. } => {
-                match self.state.moves.records.get(id) {
-                    Some(record) => (record.replica.clone(), Some(record.target.clone())),
-                    None => (
-                        crate::moves::Replica {
-                            app: crate::meat::types::AppId::new("", ""),
-                            ordinal: 0,
-                        },
-                        None,
-                    ),
-                }
-            }
-        };
-        let spec = self.state.apps.get(&replica.app);
-        let source = self.placed_on(&replica);
-        let volume_sharers = self
-            .state
-            .scheduling
-            .get(&replica.app)
-            .is_some_and(|placements| {
-                placements.iter().any(|placement| {
-                    placement.ordinal != replica.ordinal
-                        && (Some(&placement.node_id) == source.as_ref()
-                            || Some(&placement.node_id) == target.as_ref())
-                })
-            });
-        crate::moves::Admission {
-            volume_sharers,
-            volumes: spec
-                .map(crate::bun::volume_retirement::declared_managed_volumes)
-                .unwrap_or_default(),
-            sized_volumes: spec.is_some_and(|spec| {
-                spec.volumes
-                    .iter()
-                    .any(|volume| volume.source.is_none() && volume.size.is_some())
-            }),
-            placed_on: self.placed_on(&replica),
-            spec_fingerprint: spec.map(crate::meat::deploy_types::rollout_fingerprint),
-            managed_volumes: spec
-                .is_some_and(|spec| spec.volumes.iter().any(|volume| volume.source.is_none())),
-            host_paths: spec.is_some_and(crate::cluster::orchestrate::has_host_path_volume),
-            daemon_set: spec
-                .is_some_and(|spec| matches!(spec.replicas, crate::config::Replicas::DaemonSet)),
-            target_retired: target.as_ref().is_some_and(|target| {
-                self.state
-                    .security_state
-                    .crl
-                    .retired_nodes
-                    .contains_key(&target.0)
-            }),
-            target_cordoned: target
-                .as_ref()
-                .is_some_and(|target| self.state.cordons.is_cordoned(&target.0)),
-            rollout_in_flight: crate::moves::rollout_in_flight(&self.state, &replica.app),
-            max_unavailable: spec.map_or(1, |spec| {
-                crate::meat::deploy_types::DeployConfig::for_app(spec).max_unavailable
-            }),
-            others_unavailable: self.others_unavailable(&replica.app),
-            step_held: self
-                .state
-                .rollouts
-                .get(&replica.app)
-                .and_then(|rollouts| rollouts.replica_step(replica.ordinal))
-                .is_some_and(|step| {
-                    !matches!(
-                        step.holder,
-                        crate::meat::deploy_types::StepHolder::Move { .. }
-                    )
-                }),
-        }
+        crate::moves::admission(&self.state, change)
     }
 
     /// Cancel the live move of `stop`'s replica from `node`, if it hasn't
@@ -679,26 +602,6 @@ impl StateMachineInner {
         if held && let Some(rollouts) = self.state.rollouts.get_mut(app) {
             rollouts.release_move(id.0);
         }
-    }
-
-    /// What the app's steps other than its moves' spend of its
-    /// `max_unavailable`: a rollout's and a drain's. Moves are counted by
-    /// the moves record itself.
-    fn others_unavailable(&self, app: &crate::meat::types::AppId) -> u32 {
-        self.state.rollouts.get(app).map_or(0, |rollouts| {
-            let moves: u32 = rollouts
-                .relocating
-                .iter()
-                .filter(|step| {
-                    matches!(
-                        step.holder,
-                        crate::meat::deploy_types::StepHolder::Move { .. }
-                    )
-                })
-                .map(|step| step.unavailable)
-                .sum();
-            rollouts.unavailable_in_flight().saturating_sub(moves)
-        })
     }
 
     /// The node a replica's ordinal is placed on, if it is.

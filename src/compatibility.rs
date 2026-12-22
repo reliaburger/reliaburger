@@ -522,7 +522,7 @@ pub struct Compatibility {
 /// `DrainRecord::move_volumes` and `RaftRequest::DrainStart::move_volumes`
 /// (`relish drain --move-volumes`), `DrainStatus::moving_cold`, and a
 /// `StepHolder::Move` step in an app's `rollouts.relocating` for every cold
-/// move.
+/// move, and `DrainStatus::released`.
 ///
 /// The cordon record (#2106): `DesiredState::cordons` (no serde default),
 /// each mark with its `set_by` and `set_at_unix_ms`, `RaftRequest::Cordon`

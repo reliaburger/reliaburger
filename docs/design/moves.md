@@ -395,7 +395,12 @@ after activation. The drain knows a move off its node by the move's source,
 never by comparing the leader's clock with the drain's: every activated,
 uncompleted move from the node holds the drain, whoever asked for it. One
 waiting for recovery keeps it from finishing (the council never forgets
-such a move); a released one doesn't, as the source's copy is set aside.
+such a move); a released one doesn't, as the source's copy is set aside,
+but `DrainStatus::released` names it, with its tombstones, while it is
+still the replica's latest move: wiping the node would lose what may be
+the replica's last good copy. The leader asks the council's own admission
+(`moves::admission`, `Moves::admissible`) before it writes a drain's move,
+so a request it would refuse costs no Raft entry.
 The node a replica's last move was cancelled to sits out one request,
 unless it's the only one that can take it. A move of a replica that already
 holds a drain's or a rollout's step is refused (`Relocating`). A forced drain stops a replica in place and cancels its move
