@@ -467,7 +467,7 @@ async fn stop_instance_alone<G: Grill>(
         .checked_add(stop.grace)
         .or_else(|| now.checked_add(crate::grill::stop::MAX_STOP_DURATION))
         .unwrap_or(now);
-    let signalled = ask_until_answered(grace_ends, |_left| async {
+    let asked = ask_until_answered(grace_ends, |_left| async {
         tokio::time::timeout(confirmation_timeout, grill.stop(id))
             .await
             .map_err(|_| BunError::StopUnconfirmed {
@@ -476,7 +476,14 @@ async fn stop_instance_alone<G: Grill>(
             })?
             .map_err(BunError::from)
     })
-    .await?;
+    .await;
+    let signalled = match asked {
+        // The runtime has no such instance: it never created it (a
+        // reservation a failed deploy kept) or forgot it once it retired.
+        // Nothing of it runs, so it's stopped (#3162).
+        Err(BunError::Grill(crate::grill::GrillError::NotFound { .. })) => return Ok(()),
+        asked => asked?,
+    };
     // The grace started at the first ask, so a late answer leaves only
     // what's left of it, and a grace spent asking goes straight to the kill.
     let grace_left = grace_ends.saturating_duration_since(tokio::time::Instant::now());
@@ -572,7 +579,13 @@ async fn kill_runtime_instance<G: Grill>(
                 .map_err(BunError::from)
         },
     )
-    .await?;
+    .await;
+    let killed = match killed {
+        // Nothing of an instance the runtime doesn't know is left to kill
+        // (#3162), as `sidecars::kill_unless_forgotten` says for a sidecar.
+        Err(BunError::Grill(crate::grill::GrillError::NotFound { .. })) => return Ok(()),
+        killed => killed?,
+    };
     if !killed {
         return Err(BunError::StopUnconfirmed {
             instance_id: id.clone(),
@@ -603,7 +616,11 @@ async fn observe_runtime_exit<G: Grill>(
     let observation = async {
         loop {
             match grill.state(id).await {
-                Ok(ContainerState::Stopped) => return Ok::<(), BunError>(()),
+                // An instance the runtime no longer knows has exited
+                // (#3162): its retirement forgot it, or it never ran.
+                Ok(ContainerState::Stopped) | Err(crate::grill::GrillError::NotFound { .. }) => {
+                    return Ok::<(), BunError>(());
+                }
                 Ok(_) | Err(crate::grill::GrillError::StateUnavailable { .. }) => {}
                 Err(error) => return Err(error.into()),
             }
