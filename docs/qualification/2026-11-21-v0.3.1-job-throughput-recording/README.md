@@ -30,7 +30,10 @@ runs in. The guest changed between them: 0.3.0 moved the quickstart to
 Ubuntu 26.04 and Linux 7.0 (0.2.8's was 24.04 and 6.8). Read these as one
 run of 0.3.1, not as a comparison between releases; the release-to-release
 comparison is the profile
-([releasing step 9](../../releasing.md#staging-a-candidate)).
+([releasing step 9](../../releasing.md#staging-a-candidate)). The drop from
+0.2.8 is the guest image, not Reliaburger: on one 26.04 guest, 0.2.8 and 0.3.1
+run all four scenarios within 2.1% of each other
+([same-guest record](../2026-12-22-v0.2.8-v0.3.1-same-guest-job-throughput/README.md)).
 
 ## Binaries
 
