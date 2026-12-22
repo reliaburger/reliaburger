@@ -534,6 +534,11 @@ pub struct Compatibility {
 /// two above. Both were single numbers in the train's builds between
 /// #3125 and this change; a node from one of those can't sync with a
 /// leader from after it, or the other way round.
+/// One record for a forwarded call (#3143): a follower's forward to the
+/// leader carries `x-reliaburger-forwarded-client`, and the leader's answer
+/// `x-reliaburger-audited-by` once it has recorded the call; a follower that
+/// gets it records nothing. Neither header changes what an older node does,
+/// and this bump already keeps one out of the cluster.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
