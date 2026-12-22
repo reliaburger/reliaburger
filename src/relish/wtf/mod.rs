@@ -13,17 +13,19 @@ mod model;
 
 pub use collect::{collect, collect_with_latency};
 pub(crate) use collect::{fault_observation, node_client};
+#[cfg(test)]
+pub(crate) use diagnose::tests::{forced_drain_inputs, timed_out_drain_inputs};
 pub use diagnose::{AppLatency, app_latencies, check_environment, check_latency, diagnose};
 pub use model::{
     AlertObservation, ApplicationEvidence, BackupObservation, BuildObservation, CauseRelation,
-    CertificateObservation, ClusterEvidence, CorrelatedEvent, CouncilObservation,
-    CpuThrottleObservation, DeployObservation, DiskObservation, Evidence, ExportHoldObservation,
-    FaultObservation, GitOpsObservation, HealthObservation, ImageCollectionObservation,
-    IsolationObservation, JobWaitObservation, LatencyObservation, LaunchFailureObservation,
-    LogObservation, NodeGitOpsDifference, NodeGitOpsUnreadable, NodeIsolation, NodeObservation,
-    RegistryObservation, ReplicaObservation, RestartObservation, ServiceObservation,
-    SidecarObservation, TokenObservation, WtfCause, WtfFinding, WtfInputs, WtfOk, WtfReport,
-    WtfSummary, WtfUnknown,
+    CertificateObservation, ClusterEvidence, CordonObservation, CorrelatedEvent,
+    CouncilObservation, CpuThrottleObservation, DeployObservation, DiskObservation, Evidence,
+    ExportHoldObservation, FaultObservation, GitOpsObservation, HealthObservation,
+    ImageCollectionObservation, IsolationObservation, JobWaitObservation, LatencyObservation,
+    LaunchFailureObservation, LogObservation, NodeGitOpsDifference, NodeGitOpsUnreadable,
+    NodeIsolation, NodeObservation, RegistryObservation, ReplicaObservation, RestartObservation,
+    ServiceObservation, SidecarObservation, TokenObservation, WtfCause, WtfFinding, WtfInputs,
+    WtfOk, WtfReport, WtfSummary, WtfUnknown,
 };
 
 /// Current serialised `wtf` report contract.

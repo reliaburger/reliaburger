@@ -2650,5 +2650,11 @@
     "function": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss",
     "binary": "reliaburger::cluster_failover",
     "test": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_cold_move_carries_a_replica_to_another_node",
+    "binary": "reliaburger::placement",
+    "test": "a_cold_move_carries_a_replica_to_another_node"
   }
 ]

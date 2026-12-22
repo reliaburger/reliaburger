@@ -783,6 +783,44 @@ mod tests {
         );
     }
 
+    /// One check's findings from `--explain`, without what the check tests
+    /// and where it's documented.
+    fn explained(report: &WtfReport, heading: &str) -> String {
+        human(report, WtfView::Explain)
+            .lines()
+            .skip_while(|line| *line != heading)
+            .take_while(|line| !line.starts_with("  tests: "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// #656: what `wtf` says in the drain exit test's first scenario, where
+    /// it used to say all was well: a drain that timed out with work left.
+    #[test]
+    fn a_timed_out_drain_shows_in_every_view() {
+        let report = crate::relish::wtf::diagnose(&crate::relish::wtf::timed_out_drain_inputs());
+        insta::assert_snapshot!(format!(
+            "{}\n\n--short\n{}\n\n--explain\n{}",
+            human(&report, WtfView::Table),
+            human(&report, WtfView::Short),
+            explained(&report, "cordons: warning")
+        ));
+    }
+
+    /// #656: and in its second, where it called the app a forced drain
+    /// stopped a critical outage and didn't say why.
+    #[test]
+    fn a_forced_drain_shows_as_the_cause_of_the_apps_it_stopped() {
+        let report = crate::relish::wtf::diagnose(&crate::relish::wtf::forced_drain_inputs());
+        insta::assert_snapshot!(format!(
+            "{}\n\n--short\n{}\n\n--explain\n{}\n\n{}",
+            human(&report, WtfView::Table),
+            human(&report, WtfView::Short),
+            explained(&report, "services: critical"),
+            explained(&report, "cordons: warning")
+        ));
+    }
+
     #[test]
     fn short_is_just_the_counts_when_everything_is_ok() {
         assert_eq!(

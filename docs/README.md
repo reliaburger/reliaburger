@@ -408,6 +408,13 @@ app, held in Raft, and a spec whose rollout fails is marked `RolloutFailed`
 instead of being retried. A failed final kernel
 backend publication is a deployment error, and the running workload stays owned.
 
+On the 0.4.1 train, `relish move NAMESPACE/APP --to NODE` moves one replica
+with no managed volume to another node, cold: the source writes a fence to
+its disk and stops the replica before the target may start it, so it never
+runs twice, and it keeps its name, service and DNS. `relish move status` and
+`relish move cancel` follow and stop moves; carrying volumes comes next
+([manual](manual/12_operations.md#moving-a-replica-to-another-node), #657).
+
 Each runtime confirmation step (accepting a stop request, accepting a
 force-kill, and reporting exit after the kill) has its own deadline, separate
 from the workload's drain grace:
@@ -1174,6 +1181,8 @@ before the old one stops, so no app drops below its replica count less its
 an app whose data lives on the node blocks the drain by name (`--force` stops it and leaves its data). `relish drain status NODE`
 says what's moving, blocked or stopped, and `relish uncordon NODE` puts the
 node back. A timed-out drain leaves the node cordoned and stops nothing.
+`relish wtf` names every cordon and who set it, warns about a drain that's
+blocked or timed out, and says so on an app a forced drain stopped.
 
 `relish agent` is the family for LLM agents: every command prints one
 `relish.agent/v2` JSON envelope within a byte budget, never prompts, and exits

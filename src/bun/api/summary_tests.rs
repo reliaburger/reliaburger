@@ -361,6 +361,103 @@ async fn a_scoped_token_gets_its_own_view_and_no_cluster_wide_routes() {
     shutdown.cancel();
 }
 
+/// #656: `relish wtf` reads a cordon and a drain through the real routes,
+/// as `relish nodes` and `relish drain status` do: the marks from the
+/// capacity view, the drain from the node's drain route.
+#[tokio::test]
+async fn wtf_collects_a_cordon_and_its_drain_through_the_api() {
+    use crate::cluster::cordon::CordonReason;
+    use crate::council::RaftRequest;
+
+    let shutdown = CancellationToken::new();
+    let council = super::tests::seeded_council("summary-wtf-cordons").await;
+    for request in [
+        RaftRequest::Cordon {
+            node_id: "node-1".to_string(),
+            reason: CordonReason::Operator,
+            set_by: "alice".to_string(),
+            set_at_unix_ms: 1_797_715_725_000,
+        },
+        RaftRequest::DrainStart {
+            node_id: "node-1".to_string(),
+            set_by: "bob".to_string(),
+            started_at_unix_secs: 1_797_715_725,
+            timeout_secs: 60,
+            force: false,
+        },
+    ] {
+        let answer = council.write(request).await.unwrap();
+        assert!(
+            !matches!(answer, crate::council::CouncilResponse::Refused { .. }),
+            "{answer:?}"
+        );
+    }
+    let (app, _dirs) = router(
+        Fixture {
+            council: Some(council.clone()),
+            membership: vec![member("node-1", "127.0.0.1:9117")],
+            aggregated: Some(fresh(vec![report("node-1", 0, 0)])),
+            ..Fixture::default()
+        },
+        &shutdown,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let client = crate::relish::client::BunClient::new(&format!("http://{address}"));
+    let inputs = crate::relish::wtf::collect(&client, None).await.unwrap();
+
+    let cordons = inputs
+        .cluster
+        .cordons
+        .value()
+        .expect("the cordons were read");
+    assert_eq!(cordons.len(), 1, "{cordons:?}");
+    assert_eq!(cordons[0].node_id, "node-1");
+    assert_eq!(
+        cordons[0]
+            .cordoned_by
+            .iter()
+            .map(|mark| (mark.reason, mark.set_by.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (CordonReason::Operator, "alice"),
+            (CordonReason::Drain, "bob")
+        ]
+    );
+    let drain = cordons[0].drain.as_ref().expect("its drain was read");
+    assert_eq!(drain.set_by, "bob");
+    // node-1 reports that it runs no replica, but this leader has no answer
+    // from it to a task sync, so it can't say the node runs no job chunk
+    // (#3098): the drain isn't drained, and its minute passed long ago.
+    assert!(drain.awaiting_report);
+    assert!(drain.job_chunks_running.is_empty());
+    assert_eq!(drain.phase, crate::cluster::drain::DrainPhase::TimedOut);
+
+    let report = crate::relish::wtf::diagnose(&inputs);
+    assert!(report.ok.iter().all(|ok| ok.id != "cordons"));
+    let finding = report
+        .warnings
+        .iter()
+        .find(|finding| finding.id == "drain-timed-out")
+        .expect("a timed-out drain");
+    assert_eq!(finding.affected_resource, "node.node-1");
+    assert_eq!(
+        finding.details,
+        [
+            "started by bob at 2026-12-19T21:28:45Z, timed out 2026-12-19T21:29:45Z",
+            "left: no fresh report from node-1 yet",
+            "waiting for a fresh report from node-1, to see it stopped what moved",
+            "also cordoned by an operator (set by alice at 2026-12-19T21:28:45Z)",
+        ]
+    );
+
+    server.abort();
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn the_capacity_route_counts_the_gpus_running_instances_hold() {
     let shutdown = CancellationToken::new();

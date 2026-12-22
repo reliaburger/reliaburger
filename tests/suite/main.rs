@@ -84,6 +84,7 @@ mod loop_watchdog;
 mod managed_status;
 mod metrics_aggregation;
 mod missing_binary;
+mod moves;
 mod node_issuer_validity;
 mod node_renewal;
 mod onion;

@@ -9,6 +9,9 @@ use crate::bun::deploy_operations::{
 };
 use crate::bun::diagnostics::{DiagnosticSource, LocalDiagnosticSnapshot};
 use crate::bun::events::EventKind;
+use crate::bun::summary::ClusterCapacity;
+use crate::cluster::cordon::{CordonReason, NodeCordon};
+use crate::cluster::drain::DrainStatus;
 use crate::ketchup::types::{LogQueryResult, LogStream};
 use crate::onion::types::ResolveResponse;
 use crate::relish::RelishError;
@@ -18,11 +21,11 @@ use crate::relish::council_view::CouncilNodeObservation;
 use super::findings::CRASHLOOP_WINDOW_SECONDS;
 use super::{
     AlertObservation, ApplicationEvidence, BackupObservation, BuildObservation,
-    CertificateObservation, ClusterEvidence, CouncilObservation, CpuThrottleObservation,
-    DeployObservation, DiskObservation, Evidence, ExportHoldObservation, FaultObservation,
-    GitOpsObservation, HealthObservation, ImageCollectionObservation, IsolationObservation,
-    JobWaitObservation, LatencyObservation, LaunchFailureObservation, LogObservation,
-    NodeGitOpsDifference, NodeGitOpsUnreadable, NodeIsolation, NodeObservation,
+    CertificateObservation, ClusterEvidence, CordonObservation, CouncilObservation,
+    CpuThrottleObservation, DeployObservation, DiskObservation, Evidence, ExportHoldObservation,
+    FaultObservation, GitOpsObservation, HealthObservation, ImageCollectionObservation,
+    IsolationObservation, JobWaitObservation, LatencyObservation, LaunchFailureObservation,
+    LogObservation, NodeGitOpsDifference, NodeGitOpsUnreadable, NodeIsolation, NodeObservation,
     RegistryObservation, ReplicaObservation, RestartObservation, ServiceObservation,
     SidecarObservation, TokenObservation, WtfInputs,
 };
@@ -295,6 +298,12 @@ pub async fn collect_with_latency(
         bounded("job runs", client.job_summaries(false)).await,
         collected_at,
     );
+    let cordons = if cluster_enabled {
+        read_cordons(client, collected_at).await
+    } else {
+        // The cordon record lives in the council; a standalone node has none.
+        Evidence::available(collected_at, Vec::new())
+    };
     let recent_logs = collect_logs(client, app, &restarts, collected_at).await;
     let backups = if cluster_enabled {
         collect_backups(&endpoints, &collected, collected_at)
@@ -325,6 +334,7 @@ pub async fn collect_with_latency(
             policies,
             backups,
             job_waits,
+            cordons,
         },
         applications: ApplicationEvidence {
             restarts,
@@ -1212,6 +1222,138 @@ fn collect_job_waits(
         })
         .collect();
     Evidence::available(collected_at, waits)
+}
+
+/// One node's drain, read for the cordon evidence: its status, `None` when
+/// the leader says it isn't draining, or why it couldn't be read.
+type DrainRead = (String, Result<Option<DrainStatus>, String>);
+
+/// The cordoned nodes and their drains (#656), through the entry node: the
+/// leader's capacity view has the cordon record's marks (`GET
+/// /v1/cluster/capacity`, what `relish nodes` reads), and `GET
+/// /v1/nodes/{node}/drain` has each drain. Both forward to the leader.
+async fn read_cordons(client: &BunClient, collected_at: u64) -> Evidence<Vec<CordonObservation>> {
+    let capacity = bounded("cluster capacity", client.cluster_capacity()).await;
+    let asked = capacity.as_ref().map(drain_candidates).unwrap_or_default();
+    let drains = read_drains(client, asked).await;
+    collect_cordons(capacity, drains, collected_at)
+}
+
+/// How many drains are read at once. A leader that has just been elected
+/// has no fresh report from any node, so every node is asked.
+const DRAIN_READS_AT_ONCE: usize = 8;
+
+/// Each of `nodes`' drains.
+async fn read_drains(client: &BunClient, nodes: Vec<String>) -> Vec<DrainRead> {
+    use futures_util::StreamExt;
+    futures_util::stream::iter(nodes)
+        .map(|node| async move {
+            let drain = read_drain(client, &node).await;
+            (node, drain)
+        })
+        .buffer_unordered(DRAIN_READS_AT_ONCE)
+        .collect()
+        .await
+}
+
+/// The nodes whose drain is worth asking for: those the record holds for a
+/// drain, and those with no fresh report, whose marks the capacity view
+/// leaves out (a drained node that has since died is one).
+fn drain_candidates(capacity: &ClusterCapacity) -> Vec<String> {
+    capacity
+        .nodes
+        .iter()
+        .filter(|node| node.cordoned_for(CordonReason::Drain))
+        .map(|node| node.node.clone())
+        .chain(capacity.not_reporting.iter().cloned())
+        .collect()
+}
+
+async fn read_drain(client: &BunClient, node: &str) -> Result<Option<DrainStatus>, String> {
+    match tokio::time::timeout(REQUEST_TIMEOUT, client.drain_status(node)).await {
+        Ok(Ok(status)) => Ok(Some(status)),
+        // The leader's answer for a node with no drain.
+        Ok(Err(RelishError::ApiError { status: 404, .. })) => Ok(None),
+        Ok(Err(error)) => Err(format!("drain status of {node}: {error}")),
+        Err(_) => Err(format!(
+            "drain status of {node}: timed out after {}s",
+            REQUEST_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+/// Cordon evidence from the capacity view and the drains read beside it.
+/// A drain that couldn't be read degrades the evidence and leaves its node
+/// out: the row is UNKNOWN and says what's missing, and the node gets no
+/// note that reads as if all were known about it.
+fn collect_cordons(
+    capacity: Result<ClusterCapacity, String>,
+    drains: Vec<DrainRead>,
+    observed_at: u64,
+) -> Evidence<Vec<CordonObservation>> {
+    let capacity = match capacity {
+        Ok(capacity) => capacity,
+        Err(reason) => {
+            // A namespace-scoped token is refused: the view names every node.
+            let hint = if reason.contains("status 403") {
+                " (cordons and drains need an unscoped credential)"
+            } else {
+                ""
+            };
+            return Evidence::Unavailable {
+                reason: format!("{reason}{hint}"),
+            };
+        }
+    };
+    let mut builder = EvidenceBuilder::default();
+    let mut unread = BTreeSet::new();
+    let mut failures = Vec::new();
+    let mut drains: BTreeMap<String, Option<DrainStatus>> = drains
+        .into_iter()
+        .filter_map(|(node, drain)| match drain {
+            Ok(drain) => Some((node, drain)),
+            Err(reason) => {
+                failures.push(reason);
+                unread.insert(node);
+                None
+            }
+        })
+        .collect();
+    // In node order, whatever order the reads came back in.
+    failures.sort();
+    for reason in failures {
+        builder.unavailable(reason);
+    }
+    for node in capacity.nodes {
+        if node.cordoned_by.is_empty() || unread.contains(&node.node) {
+            continue;
+        }
+        builder.values.push(CordonObservation {
+            drain: drains.remove(&node.node).flatten(),
+            node_id: node.node,
+            cordoned_by: node.cordoned_by,
+        });
+    }
+    // A draining node with no fresh report: the capacity view leaves it
+    // out, but its drain names who started it and when, which is its mark.
+    for (node, drain) in drains {
+        let Some(drain) = drain else {
+            continue;
+        };
+        builder.values.push(CordonObservation {
+            node_id: node,
+            cordoned_by: vec![NodeCordon {
+                reason: CordonReason::Drain,
+                set_by: drain.set_by.clone(),
+                set_at_unix_ms: drain.started_at_unix_secs.saturating_mul(1000),
+            }],
+            drain: Some(drain),
+        });
+    }
+    builder
+        .values
+        .sort_by(|left, right| left.node_id.cmp(&right.node_id));
+    builder.finish(observed_at)
 }
 
 fn collect_backups(
@@ -2526,5 +2668,229 @@ mod tests {
         let council = evidence.value().unwrap();
 
         assert!(!council.enabled);
+    }
+
+    // The cordon evidence (#656).
+
+    fn capacity_node(
+        name: &str,
+        reasons: &[(CordonReason, &str)],
+    ) -> crate::bun::summary::NodeCapacity {
+        crate::bun::summary::NodeCapacity {
+            node: name.to_string(),
+            cordoned: !reasons.is_empty(),
+            cordoned_by: reasons
+                .iter()
+                .map(|(reason, set_by)| NodeCordon {
+                    reason: *reason,
+                    set_by: set_by.to_string(),
+                    set_at_unix_ms: 5_000,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn drain_of(node: &str) -> DrainStatus {
+        DrainStatus {
+            node: node.to_string(),
+            phase: crate::cluster::drain::DrainPhase::Draining,
+            set_by: "alice".to_string(),
+            started_at_unix_secs: 7,
+            deadline_unix_secs: 1807,
+            force: false,
+            moving: Vec::new(),
+            blocked: Vec::new(),
+            stopped: Vec::new(),
+            stays: Vec::new(),
+            jobs: Vec::new(),
+            stopping: Vec::new(),
+            job_chunks_running: Vec::new(),
+            awaiting_report: false,
+        }
+    }
+
+    #[test]
+    fn cordons_are_the_capacity_views_marks_with_each_drain_beside_its_node() {
+        let capacity = ClusterCapacity {
+            nodes: vec![
+                capacity_node("a", &[]),
+                capacity_node("b", &[(CordonReason::Operator, "bob")]),
+                capacity_node("c", &[(CordonReason::Drain, "alice")]),
+            ],
+            not_reporting: vec!["d".to_string()],
+        };
+        assert_eq!(drain_candidates(&capacity), ["c", "d"]);
+
+        let cordons = collect_cordons(
+            Ok(capacity),
+            vec![
+                ("c".to_string(), Ok(Some(drain_of("c")))),
+                ("d".to_string(), Ok(None)),
+            ],
+            9,
+        );
+
+        let Evidence::Available { value, .. } = cordons else {
+            panic!("{cordons:?}");
+        };
+        assert_eq!(
+            value
+                .iter()
+                .map(|cordon| (cordon.node_id.as_str(), cordon.drain.is_some()))
+                .collect::<Vec<_>>(),
+            [("b", false), ("c", true)],
+            "a is not cordoned and d is not draining"
+        );
+        assert_eq!(value[0].cordoned_by[0].set_by, "bob");
+    }
+
+    /// A drained node that has stopped reporting is left out of the
+    /// capacity view; its drain still says it's cordoned, and by whom.
+    #[test]
+    fn a_draining_node_with_no_fresh_report_is_cordoned_by_its_drain() {
+        let capacity = ClusterCapacity {
+            nodes: vec![capacity_node("a", &[])],
+            not_reporting: vec!["d".to_string()],
+        };
+        let cordons = collect_cordons(
+            Ok(capacity),
+            vec![("d".to_string(), Ok(Some(drain_of("d"))))],
+            9,
+        );
+        let value = cordons.value().unwrap();
+        assert_eq!(value.len(), 1);
+        assert_eq!(value[0].node_id, "d");
+        assert_eq!(
+            value[0].cordoned_by,
+            [NodeCordon {
+                reason: CordonReason::Drain,
+                set_by: "alice".to_string(),
+                set_at_unix_ms: 7_000,
+            }]
+        );
+    }
+
+    /// The review of #3120: a node whose drain couldn't be read is left
+    /// out, so `wtf` gives it no OK note beside the UNKNOWN row; the other
+    /// cordoned nodes stay.
+    #[test]
+    fn a_drain_that_cannot_be_read_degrades_the_cordons_and_leaves_its_node_out() {
+        let capacity = ClusterCapacity {
+            nodes: vec![
+                capacity_node("b", &[(CordonReason::Operator, "bob")]),
+                capacity_node("c", &[(CordonReason::Drain, "alice")]),
+            ],
+            not_reporting: Vec::new(),
+        };
+        let cordons = collect_cordons(
+            Ok(capacity),
+            vec![(
+                "c".to_string(),
+                Err("drain status of c: no leader".to_string()),
+            )],
+            9,
+        );
+        let Evidence::Degraded { value, reason, .. } = cordons else {
+            panic!("{cordons:?}");
+        };
+        assert_eq!(reason, "drain status of c: no leader");
+        assert_eq!(
+            value
+                .iter()
+                .map(|cordon| cordon.node_id.as_str())
+                .collect::<Vec<_>>(),
+            ["b"]
+        );
+    }
+
+    /// The drains are read a few at a time, however many nodes are asked.
+    #[tokio::test]
+    async fn drain_reads_are_capped_at_a_few_at_once() {
+        use axum::{Router, http::StatusCode, routing::get};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/v1/nodes/{node}/drain",
+            get(|| async {
+                let now = NOW.fetch_add(1, Ordering::SeqCst) + 1;
+                MOST.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                NOW.fetch_sub(1, Ordering::SeqCst);
+                StatusCode::NOT_FOUND
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = BunClient::new(&format!("http://{address}"));
+        let nodes: Vec<String> = (0..40).map(|index| format!("node-{index}")).collect();
+
+        let drains = read_drains(&client, nodes).await;
+
+        assert_eq!(drains.len(), 40);
+        assert!(drains.iter().all(|(_, drain)| drain == &Ok(None)));
+        let most = MOST.load(Ordering::SeqCst);
+        assert!(
+            (2..=DRAIN_READS_AT_ONCE).contains(&most),
+            "{most} reads at once"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn a_refused_capacity_read_is_unknown_and_says_which_credential_it_needs() {
+        let refused = collect_cordons(
+            Err("cluster capacity: API error (status 403): scoped token".to_string()),
+            Vec::new(),
+            9,
+        );
+        assert_eq!(
+            refused.unknown_reason(),
+            Some(
+                "cluster capacity: API error (status 403): scoped token (cordons and drains \
+                 need an unscoped credential)"
+            )
+        );
+        let down = collect_cordons(
+            Err("cluster capacity: no leader".to_string()),
+            Vec::new(),
+            9,
+        );
+        assert_eq!(down.unknown_reason(), Some("cluster capacity: no leader"));
+    }
+
+    /// The leader answers 404 for a node with no drain: that's "not
+    /// draining", not a failed read.
+    #[tokio::test]
+    async fn a_node_the_leader_says_is_not_draining_has_no_drain() {
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/v1/nodes/{node}/drain",
+            get(
+                |axum::extract::Path(node): axum::extract::Path<String>| async move {
+                    match node.as_str() {
+                        "c" => Json(drain_of("c")).into_response(),
+                        "broken" => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        _ => (
+                            StatusCode::NOT_FOUND,
+                            Json(serde_json::json!({"error": "isn't being drained"})),
+                        )
+                            .into_response(),
+                    }
+                },
+            ),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = BunClient::new(&format!("http://{address}"));
+
+        assert_eq!(read_drain(&client, "c").await, Ok(Some(drain_of("c"))));
+        assert_eq!(read_drain(&client, "d").await, Ok(None));
+        let failed = read_drain(&client, "broken").await.unwrap_err();
+        assert!(failed.starts_with("drain status of broken:"), "{failed}");
+        server.abort();
     }
 }

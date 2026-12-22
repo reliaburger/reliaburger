@@ -1289,6 +1289,20 @@ is how `relish agent explain` finds where an id is decided. `relish agent diagno
 finding, gives a caused finding `relish nodes --unhealthy` as its first next
 step, and starts the answer's `next` with the node that causes the most.
 
+Cordons and drains get a check of their own, `cordons` (#656). `wtf` reads
+the cordon record's marks from the leader's capacity view, as `relish nodes`
+does, and each draining node's `DrainStatus` from `GET
+/v1/nodes/{node}/drain`. A cordon, a drain moving work and a drained node are
+OK rows that say so (the check is one of `NOTE_CHECKS`). Three states that
+need a person's decision are warnings on the node: `drain-blocked` (workloads
+that can't move, each with its blocker as the API names it),
+`drain-timed-out` and `drain-forced-stops`. The same pass in `causes.rs`
+names `drain-forced-stops` as the `cause` (relation `forced_drain`) of the
+`no-backends` and `under-replicated` findings of an app a forced drain
+stopped, and replaces their suggestion with `relish uncordon`; their
+severity doesn't change. `relish agent diagnose` gives all of them `relish
+drain status NODE` as their first next step.
+
 The agent answers that carry text an app wrote (`relish agent logs`,
 `timeline`, `context` and `diagnose`) replace its IP addresses after its
 secrets (#2810). One `Redactor` per answer maps each address to the name of
