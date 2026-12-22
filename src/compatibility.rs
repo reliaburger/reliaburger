@@ -516,6 +516,10 @@ pub struct Compatibility {
 /// `x-reliaburger-audited-by` once it has recorded the call; a follower that
 /// gets it records nothing. Neither header changes what an older node does,
 /// and this bump already keeps one out of the cluster.
+/// An event's recorder (#3170): `ClusterEvent::recorder`, optional, on
+/// cluster-wide `GET /v1/events` answers and the live event stream, which
+/// order and deduplicate one node's events by it. A peer's own answer
+/// leaves it out, so an older peer's answer still merges.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

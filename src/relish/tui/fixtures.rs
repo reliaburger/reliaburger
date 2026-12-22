@@ -227,6 +227,7 @@ impl TestScenario {
                     app: Some("web".into()),
                     namespace: Some("default".into()),
                     node: None,
+                    recorder: None,
                     action: None,
                     principal: None,
                     source_address: None,
