@@ -285,6 +285,37 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "drain-move-unfinished",
+        severities: WARNING,
+        meaning: "a drain started with `--move-volumes` waits on a cold move that ended without completing: it is `recovery-required` (its target keeps the replica and keeps trying it until `relish move resolve`) or was `released`. The drain lists such a move until it ends, so it never reports drained, and the draining node may hold the only good copy of the volume",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "drain-move-stuck",
+        severities: WARNING,
+        meaning: "a cold move a drain waits on has sat in one phase for longer than the leader allows before it cancels the move (before activation) or holds it for recovery (after). The leader times a move from when it first saw it, so a change of leader starts the clock again",
+        thresholds: &[
+            Threshold {
+                constant: "PREPARE_DEADLINE_MS",
+                value: crate::moves::plan::PREPARE_DEADLINE_MS / 1000,
+                unit: Unit::Seconds,
+                meaning: "how long a move may sit requested, prepared or source-fenced with no progress before the leader cancels it",
+            },
+            Threshold {
+                constant: "START_DEADLINE_MS",
+                value: crate::moves::plan::START_DEADLINE_MS / 1000,
+                unit: Unit::Seconds,
+                meaning: "how long an activated move's target has to say it started the replica before the move needs recovery",
+            },
+            Threshold {
+                constant: "HEALTHY_DEADLINE_MS",
+                value: crate::moves::plan::HEALTHY_DEADLINE_MS / 1000,
+                unit: Unit::Seconds,
+                meaning: "how long the replica has to turn healthy on its target before the move needs recovery",
+            },
+        ],
+    },
+    FindingKind {
         id: "disk-high",
         severities: &[Severity::Warning, Severity::Critical],
         meaning: "a node's filesystem for one or more storage domains is nearly full",

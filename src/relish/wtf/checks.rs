@@ -132,7 +132,13 @@ pub const CHECKS: &[CheckKind] = &[
     },
     CheckKind {
         id: "cordons",
-        findings: &["drain-blocked", "drain-timed-out", "drain-forced-stops"],
+        findings: &[
+            "drain-blocked",
+            "drain-timed-out",
+            "drain-forced-stops",
+            "drain-move-unfinished",
+            "drain-move-stuck",
+        ],
         sources: &["cordons"],
         tests: "Asks the leader which nodes the cordon record holds, with every reason \
                 (an operator, a drain, a bun upgrade, an OS rollout, a node-drain fault) \
@@ -140,7 +146,10 @@ pub const CHECKS: &[CheckKind] = &[
                 status` does. A cordon by itself, a drain still moving work and a drained \
                 node each give an OK row that says so. A drain with workloads that can't \
                 move, a drain past its timeout with work left, and a forced drain holding \
-                replicas stopped are warnings. With no node cordoned there's no row.",
+                replicas stopped are warnings. A drain started with --move-volumes names \
+                each cold move with its target and phase; one that ended without \
+                completing, or sat in a phase past the leader's deadline, is a warning. \
+                With no node cordoned there's no row.",
         docs: "12_operations.md#taking-a-node-out-of-service",
         manual: "operations",
     },

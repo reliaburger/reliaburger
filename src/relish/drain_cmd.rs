@@ -219,11 +219,16 @@ pub(crate) fn work_left(status: &DrainStatus) -> String {
         parts.push(count(status.moving.len(), "replica", "still moving"));
     }
     if !status.moving_cold.is_empty() {
-        parts.push(count(
-            status.moving_cold.len(),
-            "volume replica",
-            "moving cold",
-        ));
+        let mut cold = count(status.moving_cold.len(), "volume replica", "moving cold");
+        // One cold move says where it's going and how far it has got; more
+        // are counted, and `drain status` lists each.
+        if let [only] = status.moving_cold.as_slice() {
+            cold.push_str(&match (&only.target, only.phase) {
+                (Some(target), Some(phase)) => format!(" to {target} ({phase})"),
+                _ => format!(" ({})", crate::cluster::drain::COLD_MOVE_WAITING),
+            });
+        }
+        parts.push(cold);
     }
     if !status.stopping.is_empty() {
         parts.push(count(status.stopping.len(), "replica", "still stopping"));
@@ -357,7 +362,7 @@ pub fn render_status(status: &DrainStatus) -> String {
             (Some(id), Some(phase), Some(target)) => {
                 format!("move {id} to {target} is {phase}")
             }
-            _ => "waiting for a node to move it to".to_string(),
+            _ => crate::cluster::drain::COLD_MOVE_WAITING.to_string(),
         };
         let _ = writeln!(
             text,

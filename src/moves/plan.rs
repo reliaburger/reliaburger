@@ -36,6 +36,29 @@ pub const START_DEADLINE_MS: u64 = 10 * 60 * 1000;
 /// in milliseconds. After it the move needs recovery.
 pub const HEALTHY_DEADLINE_MS: u64 = 15 * 60 * 1000;
 
+/// How long the leader lets a move sit in `phase` with no progress before
+/// it acts, in milliseconds: before activation it cancels the move
+/// ([`PREPARE_DEADLINE_MS`]), after it the move needs recovery
+/// ([`START_DEADLINE_MS`], [`HEALTHY_DEADLINE_MS`]). `None` for a phase the
+/// leader leaves at once, or one that has ended. The leader measures from
+/// when it first saw the move in the phase, so a reader of the record's
+/// own clock (`relish wtf`) takes this as the least it can be.
+pub fn phase_deadline_ms(phase: MovePhase) -> Option<u64> {
+    match phase {
+        MovePhase::Requested | MovePhase::Prepared | MovePhase::SourceFenced => {
+            Some(PREPARE_DEADLINE_MS)
+        }
+        MovePhase::ActivationAuthorised => Some(START_DEADLINE_MS),
+        MovePhase::SourceIndependent => Some(HEALTHY_DEADLINE_MS),
+        MovePhase::StateReady
+        | MovePhase::Active
+        | MovePhase::Completed
+        | MovePhase::Cancelled
+        | MovePhase::RecoveryRequired
+        | MovePhase::Released => None,
+    }
+}
+
 /// How the leader sees a move's source or target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeHealth {

@@ -1520,6 +1520,23 @@ only half true is worse than none.
 so the compiler pointed at every function that describes a relation in words
 and refused to build until each had an answer for the new one. That's the
 state-machine-as-enum rule paying rent again.
+
+Cold moves (`--move-volumes`, later in this chapter) gave the check two more
+findings, sorted by the same question. A replica that's moving cold needs
+nobody: it's part of the note, and with one of them the note says where it's
+going and in which phase, `1 volume replica moving cold to node-1
+(source-fenced)`. It's never counted as blocked. But a move that ended
+without completing does need someone. It's `recovery-required` or
+`released`, the drain keeps listing it, and so the drain never reports
+drained. That's `drain-move-unfinished`, and its next step is the two
+commands the manual gives for such a move, then `relish uncordon`. The
+other, `drain-move-stuck`, is a hint more than a verdict. The leader cancels
+a move that makes no progress for ten minutes before activation, and holds
+one for recovery after it. `wtf` reads the same constants through
+`plan::phase_deadline_ms` and compares them with how long the record has sat
+in its phase. If that's longer, the leader hasn't acted: it changed, and the
+new one started its clock again, or it can't write.
+
 ## What we didn't do
 
 **The bun upgrade no longer drains.** Before this change its cordon cleared

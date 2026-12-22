@@ -396,6 +396,40 @@ from finishing. A forced drain stops a replica in place and cancels its move
 in the same entry, unless the move has activated, which is never
 interrupted.
 
+## Moves in the timeline (#659)
+
+A move leaves `move` events in the leader's events ring, for `relish
+timeline`. Nothing is stored for them: `cluster::move_events::MoveObserver`
+sits in the leader's scheduling loop, beside the drain's observer, and
+compares `DesiredState::moves` with what it saw a tick before. It records
+`requested` (who asked: a name, or the drain of a node), `activated`, and
+the ending: `completed`, `cancelled`, `recovery_required` or `released`,
+the last three as warnings. The phases in between leave no event. Each
+event carries the move's id, its replica, source, target, phase (spelt as
+`relish move status` spells it), who requested it, and `workloads`, so an
+app's own timeline finds it.
+
+A move only goes forwards, so the observer catches up from the record: a
+move first seen already completed is recorded as requested, activated and
+completed, in that order. A new leader's first look records nothing. The
+council keeps the last 50 finished moves; one that ended and was forgotten
+between two ticks leaves no ending.
+
+Two decisions are placement rules. `placement.move_target` is the target
+the leader chose for a drain's move, recorded once the council has taken
+the request, with how many nodes could have taken the replica and the
+runner-up. `placement.move_no_target` is a replica a drain should move
+that no node can take, with each node's first reason
+(`drain::TurnedDown`), recorded once per wait. Both come from
+`drain::cold_move_plans`, which `cold_move_requests` now wraps.
+
+The drain's own events count the replicas to move cold at its start, name
+each one still listed with its phase when it times out or ends, and record
+`stalled`, a warning, when a move the drain asked for is `recovery-required`
+or `released`. `relish wtf` reads the same from `DrainStatus::moving_cold`:
+`drain-move-unfinished` for those two phases, and `drain-move-stuck` for a
+move whose record has sat in one phase past `plan::phase_deadline_ms`.
+
 ## Open seams
 
 - **The rollout budget** ([#1776](https://github.com/reliaburger/reliaburger/issues/1776)):

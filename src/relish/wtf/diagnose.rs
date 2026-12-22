@@ -3460,6 +3460,13 @@ fn check_cordons(inputs: &WtfInputs, report: &mut WtfReport) {
             if !drain.stopped.is_empty() {
                 findings.push(drain_forced_stops_finding(cordon, drain));
             }
+            if cold_moves_unfinished(drain).next().is_some() {
+                findings.push(drain_move_unfinished_finding(cordon, drain));
+            }
+            let stuck = cold_moves_stuck(drain, inputs.collected_at);
+            if !stuck.is_empty() {
+                findings.push(drain_move_stuck_finding(cordon, drain, &stuck));
+            }
         }
         if findings.is_empty() {
             report.ok.push(WtfOk {
@@ -3576,6 +3583,176 @@ fn drain_forced_stops_finding(cordon: &CordonObservation, drain: &DrainStatus) -
     }
 }
 
+/// The cold moves of a drain that ended without completing: one that is
+/// recovery-required, or was released. The drain lists them until it ends.
+fn cold_moves_unfinished(
+    drain: &DrainStatus,
+) -> impl Iterator<Item = &crate::cluster::drain::ColdMoveWorkload> {
+    use crate::moves::MovePhase;
+    drain.moving_cold.iter().filter(|cold| {
+        matches!(
+            cold.phase,
+            Some(MovePhase::RecoveryRequired | MovePhase::Released)
+        )
+    })
+}
+
+/// `drain-move-unfinished`: a cold move the drain waits on ended without
+/// completing, so the drain never reports drained.
+fn drain_move_unfinished_finding(cordon: &CordonObservation, drain: &DrainStatus) -> WtfFinding {
+    use crate::moves::MovePhase;
+    let node = &cordon.node_id;
+    let unfinished: Vec<_> = cold_moves_unfinished(drain).collect();
+    let ids = |phase: MovePhase| -> Vec<String> {
+        unfinished
+            .iter()
+            .filter(|cold| cold.phase == Some(phase))
+            .filter_map(|cold| cold.move_id)
+            .map(|id| id.to_string())
+            .collect()
+    };
+    let all: Vec<String> = unfinished
+        .iter()
+        .filter_map(|cold| cold.move_id)
+        .map(|id| format!("`relish move status {id}`"))
+        .collect();
+    let resolve: Vec<String> = unfinished
+        .iter()
+        .filter(|cold| cold.phase == Some(MovePhase::RecoveryRequired))
+        .filter_map(|cold| Some(format!("`relish move resolve {}`", cold.move_id?)))
+        .collect();
+    let held_on: Vec<&str> = unfinished
+        .iter()
+        .filter(|cold| cold.phase == Some(MovePhase::RecoveryRequired))
+        .filter_map(|cold| cold.target.as_deref())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let recovery = if ids(MovePhase::RecoveryRequired).is_empty() {
+        ". ".to_string()
+    } else {
+        format!(
+            "; {} keeps the replica and keeps trying it, and {} releases it to ordinary \
+             scheduling. ",
+            held_on.join(", "),
+            resolve.join(", ")
+        )
+    };
+    WtfFinding {
+        id: "drain-move-unfinished".to_string(),
+        title: format!(
+            "node {node}'s drain can't finish: {} cold move(s) didn't complete",
+            unfinished.len()
+        ),
+        details: drain_details(cordon, drain),
+        suggestion: format!(
+            "{} shows why it stopped{recovery}A move that didn't complete keeps this drain \
+             from reporting drained, and {node} may hold the only good copy of its volume \
+             (`relish volumes`): once the replica runs with its data, do the maintenance and \
+             `relish uncordon {node}`",
+            all.join(", ")
+        ),
+        correlated_events: Vec::new(),
+        affected_resource: format!("node.{node}"),
+        cause: None,
+        strands: Vec::new(),
+    }
+}
+
+/// How far past a phase's deadline a move's record must be before it reads
+/// as stuck, in milliseconds: its clock is the leader's and `wtf`'s is this
+/// machine's.
+const MOVE_CLOCK_SLACK_MS: u64 = 60_000;
+
+/// The cold moves a drain waits on that have sat in one phase for longer
+/// than the leader allows ([`crate::moves::plan::phase_deadline_ms`]), each
+/// with how long, in seconds, and that deadline in milliseconds.
+fn cold_moves_stuck(
+    drain: &DrainStatus,
+    collected_at: u64,
+) -> Vec<(&crate::cluster::drain::ColdMoveWorkload, u64, u64)> {
+    let now_ms = collected_at.saturating_mul(1000);
+    drain
+        .moving_cold
+        .iter()
+        .filter_map(|cold| {
+            let deadline = crate::moves::plan::phase_deadline_ms(cold.phase?)?;
+            let sat = now_ms.saturating_sub(cold.since_unix_ms?);
+            (sat > deadline.saturating_add(MOVE_CLOCK_SLACK_MS)).then_some((
+                cold,
+                sat / 1000,
+                deadline,
+            ))
+        })
+        .collect()
+}
+
+/// `drain-move-stuck`: a cold move sat in one phase past the deadline the
+/// leader gives it. The leader should have cancelled or held it by now.
+fn drain_move_stuck_finding(
+    cordon: &CordonObservation,
+    drain: &DrainStatus,
+    stuck: &[(&crate::cluster::drain::ColdMoveWorkload, u64, u64)],
+) -> WtfFinding {
+    let node = &cordon.node_id;
+    let mut details = vec![drain_started(drain)];
+    for (cold, sat_secs, deadline_ms) in stuck {
+        let (Some(id), Some(phase), Some(target)) = (cold.move_id, cold.phase, &cold.target) else {
+            continue;
+        };
+        let then = if phase.activated() {
+            "holds a move for recovery when it hasn't got further in"
+        } else {
+            "cancels a move that makes no progress for"
+        };
+        let when = if phase.activated() {
+            "after it activates"
+        } else {
+            "before it activates"
+        };
+        details.push(format!(
+            "move {id} of app {}/{} replica {} to {target} has been {phase} for {}: the leader \
+             {then} {} {when}",
+            cold.app.name,
+            cold.app.namespace,
+            cold.ordinal,
+            crate::cluster::drain_events::duration_words(sat_secs / 60 * 60),
+            crate::cluster::drain_events::duration_words(deadline_ms / 1000),
+        ));
+    }
+    details.extend(also_cordoned(cordon));
+    WtfFinding {
+        id: "drain-move-stuck".to_string(),
+        title: format!(
+            "node {node}'s drain waits on {} cold move(s) that sat in one phase past its deadline",
+            stuck.len()
+        ),
+        details,
+        suggestion: "the leader times a move from when it first saw it in its phase, so a new \
+                     leader starts the clock again and may still act: `relish move status` \
+                     shows each move and what it waits for; `relish move cancel ID` ends one \
+                     that hasn't activated"
+            .to_string(),
+        correlated_events: Vec::new(),
+        affected_resource: format!("node.{node}"),
+        cause: None,
+        strands: Vec::new(),
+    }
+}
+
+/// One replica a drain moves cold, as `relish drain status` says it: its
+/// move, where to and the phase, or that it waits for a node.
+fn cold_move_line(cold: &crate::cluster::drain::ColdMoveWorkload) -> String {
+    let how = match (cold.move_id, cold.phase, &cold.target) {
+        (Some(id), Some(phase), Some(target)) => format!("move {id} to {target} is {phase}"),
+        _ => crate::cluster::drain::COLD_MOVE_WAITING.to_string(),
+    };
+    format!(
+        "cold: app {}/{} replica {}: {how}",
+        cold.app.name, cold.app.namespace, cold.ordinal
+    )
+}
+
 /// A drain finding's details: who started it and when, what's left in the
 /// words `relish drain` uses, one line per workload it names, and any other
 /// reason the node is cordoned.
@@ -3612,6 +3789,7 @@ fn drain_details(cordon: &CordonObservation, drain: &DrainStatus) -> Vec<String>
             moving.app.name, moving.app.namespace, moving.ordinal
         ));
     }
+    details.extend(drain.moving_cold.iter().map(cold_move_line));
     for stopping in &drain.stopping {
         let forced = drain
             .stopped
@@ -8760,6 +8938,254 @@ pub(super) mod tests {
             finding.suggestion
         );
         assert!(!finding.suggestion.contains("--force"));
+    }
+
+    // Cold moves under a drain (`--move-volumes`, #657, #659).
+
+    /// A volume replica of `app` that a drain moves cold: on move `id` to
+    /// node-b in `phase` since `since_secs`, or still waiting for a move.
+    fn cold(
+        app: &str,
+        at: Option<(u64, crate::moves::MovePhase, u64)>,
+    ) -> crate::cluster::drain::ColdMoveWorkload {
+        crate::cluster::drain::ColdMoveWorkload {
+            app: AppId::new(app, "default"),
+            ordinal: 0,
+            move_id: at.map(|(id, _, _)| crate::moves::MoveId(id)),
+            phase: at.map(|(_, phase, _)| phase),
+            target: at.map(|_| "node-b".to_string()),
+            since_unix_ms: at.map(|(_, _, since_secs)| since_secs * 1000),
+        }
+    }
+
+    /// A drain with one cold move under way is a note, and says where the
+    /// replica is going and how far its move has got, in the phase's name
+    /// from `relish move status`.
+    #[test]
+    fn a_drain_with_a_cold_move_under_way_is_a_note_naming_target_and_phase() {
+        use crate::moves::MovePhase;
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving_cold = vec![cold("db", Some((4, MovePhase::SourceFenced, NOW - 30)))];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        assert_eq!(
+            cordon_notes(&report),
+            [
+                "node node-3 is draining (started by alice at 2026-12-19T21:28:45Z, times out \
+                 2026-12-19T21:29:30Z): 1 volume replica moving cold to node-b \
+                 (source-fenced); `relish drain status node-3` follows it"
+            ]
+        );
+        // A replica that moves cold doesn't block the drain.
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
+    #[test]
+    fn a_volume_replica_with_no_move_yet_is_waiting_for_a_node() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving_cold = vec![cold("db", None)];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        assert_eq!(
+            cordon_notes(&report),
+            [
+                "node node-3 is draining (started by alice at 2026-12-19T21:28:45Z, times out \
+                 2026-12-19T21:29:30Z): 1 volume replica moving cold (waiting for a node to \
+                 move it to); `relish drain status node-3` follows it"
+            ]
+        );
+    }
+
+    /// `drain-blocked` is for what never moves by itself. A replica that
+    /// moves cold beside one that's blocked is listed, but not counted as
+    /// blocked.
+    #[test]
+    fn a_cold_moving_replica_is_not_counted_as_blocked() {
+        use crate::moves::MovePhase;
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving_cold = vec![cold("db", Some((4, MovePhase::Prepared, NOW - 30)))];
+        status.blocked = vec![blocked("files", Blocker::HostPath)];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-blocked", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.title,
+            "node node-3 is draining, and 1 workload(s) on it can't move"
+        );
+        assert_eq!(
+            finding.details,
+            [
+                "started by alice at 2026-12-19T21:28:45Z, times out 2026-12-19T21:29:30Z",
+                "left: 1 volume replica moving cold to node-b (prepared), 1 workload that \
+                 can't move",
+                "blocked: app files/default replica 0 (host_path): keeps its data in a host \
+                 path on this node",
+                "cold: app db/default replica 0: move m4 to node-b is prepared",
+            ]
+        );
+    }
+
+    /// A timed-out drain lists its cold moves with what else is left.
+    #[test]
+    fn a_timed_out_drain_lists_its_cold_moves() {
+        use crate::moves::MovePhase;
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::TimedOut);
+        status.moving_cold = vec![
+            cold("db", Some((4, MovePhase::SourceFenced, NOW - 30))),
+            cold("queue", None),
+        ];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-timed-out", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.details,
+            [
+                "started by alice at 2026-12-19T21:28:45Z, timed out 2026-12-19T21:29:30Z",
+                "left: 2 volume replicas moving cold",
+                "cold: app db/default replica 0: move m4 to node-b is source-fenced",
+                "cold: app queue/default replica 0: waiting for a node to move it to",
+            ]
+        );
+        assert!(finding_on(&report, "drain-blocked", "node.node-3").is_none());
+    }
+
+    /// A move that is recovery-required never completes by itself, and the
+    /// drain lists it until it does: a warning that names the move and the
+    /// two commands the manual gives for it.
+    #[test]
+    fn a_drain_whose_move_needs_recovery_is_a_warning_with_the_way_on() {
+        use crate::moves::MovePhase;
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving_cold = vec![cold("db", Some((4, MovePhase::RecoveryRequired, NOW - 30)))];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding =
+            finding_on(&report, "drain-move-unfinished", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.title,
+            "node node-3's drain can't finish: 1 cold move(s) didn't complete"
+        );
+        assert_eq!(
+            finding.details,
+            [
+                "started by alice at 2026-12-19T21:28:45Z, times out 2026-12-19T21:29:30Z",
+                "left: 1 volume replica moving cold to node-b (recovery-required)",
+                "cold: app db/default replica 0: move m4 to node-b is recovery-required",
+            ]
+        );
+        assert_eq!(
+            finding.suggestion,
+            "`relish move status m4` shows why it stopped; node-b keeps the replica and keeps \
+             trying it, and `relish move resolve m4` releases it to ordinary scheduling. A \
+             move that didn't complete keeps this drain from reporting drained, and node-3 \
+             may hold the only good copy of its volume (`relish volumes`): once the replica \
+             runs with its data, do the maintenance and `relish uncordon node-3`"
+        );
+        assert!(cordon_notes(&report).is_empty(), "the warning is its row");
+        assert!(finding_on(&report, "drain-blocked", "node.node-3").is_none());
+        assert!(report.critical.is_empty());
+    }
+
+    /// A released move ended without completing too. There's nothing to
+    /// resolve, so the advice is only to check the data and uncordon.
+    #[test]
+    fn a_drain_whose_move_was_released_is_a_warning_without_resolve() {
+        use crate::moves::MovePhase;
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving_cold = vec![cold("db", Some((4, MovePhase::Released, NOW - 30)))];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding =
+            finding_on(&report, "drain-move-unfinished", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.suggestion,
+            "`relish move status m4` shows why it stopped. A move that didn't complete keeps \
+             this drain from reporting drained, and node-3 may hold the only good copy of \
+             its volume (`relish volumes`): once the replica runs with its data, do the \
+             maintenance and `relish uncordon node-3`"
+        );
+    }
+
+    /// The leader cancels a move that makes no progress for ten minutes
+    /// before activation, and holds one for recovery after it. A move that
+    /// has sat in one phase for longer is a hint that the leader isn't
+    /// getting to it.
+    #[test]
+    fn a_cold_move_past_its_phases_deadline_is_a_warning() {
+        use crate::moves::MovePhase;
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving_cold = vec![
+            cold("db", Some((4, MovePhase::SourceFenced, NOW - 14 * 60))),
+            // Within its deadline: fifteen minutes to turn healthy.
+            cold(
+                "queue",
+                Some((5, MovePhase::SourceIndependent, NOW - 14 * 60)),
+            ),
+        ];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-move-stuck", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.title,
+            "node node-3's drain waits on 1 cold move(s) that sat in one phase past its deadline"
+        );
+        assert_eq!(
+            finding.details,
+            [
+                "started by alice at 2026-12-19T21:28:45Z, times out 2026-12-19T21:29:30Z",
+                "move m4 of app db/default replica 0 to node-b has been source-fenced for \
+                 14m: the leader cancels a move that makes no progress for 10m before it \
+                 activates",
+            ]
+        );
+        assert_eq!(
+            finding.suggestion,
+            "the leader times a move from when it first saw it in its phase, so a new leader \
+             starts the clock again and may still act: `relish move status` shows each move \
+             and what it waits for; `relish move cancel ID` ends one that hasn't activated"
+        );
+        assert!(cordon_notes(&report).is_empty(), "the warning is its row");
+    }
+
+    #[test]
+    fn a_cold_move_within_its_deadline_is_not_stuck() {
+        use crate::moves::MovePhase;
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving_cold = vec![
+            cold("db", Some((4, MovePhase::SourceFenced, NOW - 9 * 60))),
+            cold(
+                "queue",
+                Some((5, MovePhase::ActivationAuthorised, NOW - 9 * 60)),
+            ),
+        ];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        assert!(finding_on(&report, "drain-move-stuck", "node.node-3").is_none());
+        assert_eq!(cordon_notes(&report).len(), 1);
     }
 
     /// The exit test's second scenario: the apps a forced drain stopped are

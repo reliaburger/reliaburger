@@ -395,6 +395,14 @@ cordons  ok  node node-3 is draining (started by alice at 2026-12-19T21:28:45Z, 
 cordons  ok  node node-3 is drained and stays cordoned (started by alice at 2026-12-19T21:28:45Z): do the maintenance, then `relish uncordon node-3`
 ```
 
+A drain started with `--move-volumes` counts the volume replicas it's moving
+cold. With one, the row says where it's going and how far its move has got,
+in the phase's name from `relish move status`:
+
+```text
+cordons  ok  node node-3 is draining (started by alice at 2026-12-19T21:28:45Z, times out 2026-12-19T21:58:45Z): 1 volume replica moving cold to node-1 (source-fenced); `relish drain status node-3` follows it
+```
+
 A drain becomes a warning when it needs you to decide something:
 
 - `drain-blocked`: workloads on the node can't move, because each keeps its
@@ -409,6 +417,26 @@ A drain becomes a warning when it needs you to decide something:
   the node is still stopping one, its line says `stopping: ... forced, its
   data left in place`; once it has stopped, `stopped: ... stays stopped
   until uncordon`.
+
+- `drain-move-unfinished`: a cold move the drain asked for ended without
+  completing. It's `recovery-required` (its target keeps the replica and
+  keeps trying it) or `released`. The drain lists such a move until the
+  drain ends, so it never reports drained, and the draining node may hold
+  the only good copy of the volume. The next step names `relish move status
+  ID`, `relish move resolve ID` for a move that needs recovery, and `relish
+  uncordon` once the replica runs with its data
+  ([moving a replica](12_operations.md#moving-a-replica-to-another-node)).
+- `drain-move-stuck`: a cold move has sat in one phase for longer than the
+  leader allows: ten minutes with no progress before activation, ten for the
+  target to start the replica, fifteen for it to turn healthy. The leader
+  cancels the move or marks it `recovery-required` at those deadlines, timed
+  from when it first saw the move in that phase, so this shows after a change
+  of leader, or when the leader can't write.
+
+A replica that's moving cold never counts as blocked. Every drain finding
+lists each one on a `cold:` line, as `relish drain status` does: `cold: app
+db/default replica 0: move m4 to node-1 is source-fenced`, or `waiting for a
+node to move it to` before the leader has requested its move.
 
 The details also name each job run whose chunks went back to the queue while
 the node is still stopping their tasks.
@@ -503,6 +531,8 @@ means, the numbers that decide it and the line of code that does (see
 | `drain-blocked` | warning | A node is draining and workloads on it can't move (a managed volume or a host path); the drain can't finish by itself ([draining](12_operations.md#taking-a-node-out-of-service)) |
 | `drain-timed-out` | warning | A drain's timeout passed with work left; nothing was stopped and the node stays cordoned |
 | `drain-forced-stops` | warning | A forced drain holds replicas stopped until the node is uncordoned; `strands` names their apps |
+| `drain-move-unfinished` | warning | A cold move a `--move-volumes` drain asked for is `recovery-required` or was `released`; the drain can't report drained, and the node may hold the only good copy of the volume |
+| `drain-move-stuck` | warning | A cold move a drain waits on sat in one phase past the leader's deadline for it (10 minutes before activation or to start, 15 to turn healthy) |
 | `disk-high` | warning, critical | A filesystem is 85% full (critical at 95%) |
 | `export-failing` | warning | A node can't export its logs or metrics, so their caps and retention are on hold |
 | `image-collection-failing` | warning | A node's image collection keeps failing or being refused, so it removes no unpacked image; the finding says how many bytes the node's unpacked images take, counted as `du` counts them |
