@@ -318,6 +318,16 @@ class ScriptTests(unittest.TestCase):
     def test_each_nodes_bun_log_is_kept(self):
         self.assertIn('cp "$work"/bun*.log "$evidence"/', self.script)
 
+    def test_each_nodes_workload_output_is_kept_before_bun_stops(self):
+        # A workload that exits as it starts leaves its reason only in its
+        # output, and the owner directory holding that goes with it (#3165).
+        # Each node's log store has it, until that node's Bun stops.
+        self.assertIn('"https://$address:9117/v1/logs/sql"', self.script)
+        self.assertIn('"$evidence/workload-logs-$index.json"', self.script)
+        finish = self.script[self.script.index("finish() {"):]
+        self.assertLess(finish.index("keep_workload_logs"), finish.index('kill "$bun_pid"'))
+        self.assertLess(finish.index("keep_workload_logs"), finish.index("remove_namespaces"))
+
     def test_the_three_node_verdict_allows_no_skips(self):
         self.assertIn('verdict "$evidence/relish-test.json" --nodes "$nodes"', self.script)
 
