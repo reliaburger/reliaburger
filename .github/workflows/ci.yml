@@ -569,6 +569,12 @@ jobs:
     # step has its own limit inside this one, so a hung step fails with its
     # log and the report and evidence at the end still run (#1943).
     timeout-minutes: 55
+    # One test profile for every step: `make test-linux` and
+    # `test-rootless-runc` build tests without debug info, and a step that
+    # built them with it in between (the OCI interruptions) made the next
+    # step rebuild every crate, which pushed this job past its limit (#3171).
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -688,7 +694,10 @@ jobs:
           retention-days: 14
       - name: Run only provisioned Linux tests
         id: linux_root_storage
-        # 9 to 13 minutes in passing runs.
+        # 9 to 13 minutes in passing runs, all of it tests: the rootless
+        # step above already built them. When the two Make goals built with
+        # different debug settings, this step compiled everything again for
+        # 16 to 17 minutes and ran out of its 20 (#3171).
         timeout-minutes: 20
         run: |
           choom -n 0 -- scripts/ci/as-root python3 scripts/ci/workflow_adapter.py produce --root . --manifest tests/contracts/manifest.json --gate linux-root-storage --host linux --directory target/contracts/linux/linux-root-storage --commit "$EXPECTED_CHECKOUT_COMMIT" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --github-output "$GITHUB_OUTPUT"

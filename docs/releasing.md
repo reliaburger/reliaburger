@@ -2247,7 +2247,10 @@ the real `curl … | sh` install against it on every host we advertise.
 
    The per-case timeout is longer than the default because a probe that
    hangs from the start takes about three minutes to give up on. Each
-   architecture's `record.md` and logs come back as an artefact. Copy them
+   architecture's `record.md` and logs come back as an artefact, with each
+   node's workload output from its log store (`workload-logs-N.json`), the
+   only place a workload that exited as it started leaves its reason
+   (#3165). Copy them
    into a `DATE-vX.Y.Z-process-runtime.md` record. A pull request that
    changes the lane runs it against the latest published release.
 

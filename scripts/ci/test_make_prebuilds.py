@@ -216,6 +216,32 @@ class MakefilePrebuilds(unittest.TestCase):
         self.assertEqual(self.settings_for("test-linux", CARGO_PROFILE_TEST_DEBUG="2"), "[2] /var/tmp")
         self.assertEqual(self.settings_for("test-linux", RUN_TMP_PARENT="/scratch"), "[0] /scratch")
 
+    def test_test_rootless_runc_builds_the_tests_test_linux_runs(self):
+        # CI's 24.04 privileged job runs test-rootless-runc, then test-linux,
+        # on one target directory. With debug info in one and not the other,
+        # test-linux compiled every crate again, about 17 minutes inside its
+        # 20-minute step (#3171). The run directory stays in /tmp: only the
+        # disk-io test, which test-linux runs, needs /var/tmp.
+        self.assertEqual(self.settings_for("test-rootless-runc"), "[0] /tmp")
+
+    def test_targets_that_prebuild_alike_export_the_same_compiler_settings(self):
+        # Two recipes with the same `cargo test --no-run` lines build the same
+        # test binaries only if Make hands them the same compiler settings
+        # too; otherwise the second rebuilds everything the first built.
+        text = (ROOT / "Makefile").read_text()
+        groups = {}
+        for target in targets(text):
+            lines = workflow_assembly.recipe(text, target)
+            prebuild = tuple(line for line in lines if line.startswith("$(CARGO) test --no-run"))
+            if prebuild:
+                groups.setdefault(prebuild, []).append(target)
+        shared = [names for names in groups.values() if len(names) > 1]
+        self.assertIn(["test-linux", "test-rootless-runc"], shared)
+        for names in shared:
+            with self.subTest(targets=names):
+                exports = {name: workflow_assembly.make_exports(ROOT, name) for name in names}
+                self.assertEqual(len({tuple(sorted(e.items())) for e in exports.values()}), 1, exports)
+
     def test_other_targets_keep_the_defaults(self):
         # Ubuntu 26.04's /tmp is a tmpfs, where the disk-io throttle test
         # finds no block device; only test-linux moves off it.

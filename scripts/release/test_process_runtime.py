@@ -17,6 +17,11 @@ HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "qualify-process-runtime.sh"
 WORKFLOW = HERE.parent.parent / ".github" / "workflows" / "process-runtime.yml"
 
+# The lane runs /usr/bin/python3, which is 3.9 on macOS and too old for it.
+LANE_PYTHON_WORKS = subprocess.run(
+    ["/usr/bin/python3", str(HERE / "require_python.py")], capture_output=True,
+).returncode == 0 if Path("/usr/bin/python3").exists() else False
+
 # The parts of `relish init`'s node config the lane rewrites, as init writes them.
 INIT_CONFIG = """\
 [node]
@@ -313,6 +318,16 @@ class ScriptTests(unittest.TestCase):
     def test_each_nodes_bun_log_is_kept(self):
         self.assertIn('cp "$work"/bun*.log "$evidence"/', self.script)
 
+    def test_each_nodes_workload_output_is_kept_before_bun_stops(self):
+        # A workload that exits as it starts leaves its reason only in its
+        # output, and the owner directory holding that goes with it (#3165).
+        # Each node's log store has it, until that node's Bun stops.
+        self.assertIn('"https://$address:9117/v1/logs/sql"', self.script)
+        self.assertIn('"$evidence/workload-logs-$index.json"', self.script)
+        finish = self.script[self.script.index("finish() {"):]
+        self.assertLess(finish.index("keep_workload_logs"), finish.index('kill "$bun_pid"'))
+        self.assertLess(finish.index("keep_workload_logs"), finish.index("remove_namespaces"))
+
     def test_the_three_node_verdict_allows_no_skips(self):
         self.assertIn('verdict "$evidence/relish-test.json" --nodes "$nodes"', self.script)
 
@@ -327,6 +342,50 @@ class ScriptTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 1)
         self.assertIn("unknown argument: --nope", result.stderr)
+
+    def test_a_namespace_sweep_tolerates_a_process_that_already_exited(self):
+        # `ip netns pids` can list a process that exits before `kill` reaches
+        # it, and xargs then fails the step with 123 (#3159). Whether the
+        # namespace emptied is what the lane checks afterwards.
+        self.assertIn('xargs -r sudo kill "-$2" 2>/dev/null || true', self.script)
+        self.assertNotIn("| xargs -r sudo kill\n", self.script)
+        self.assertIn('signal_namespace rbpr1 TERM\n'
+                      '    within 30 bash -c \'[ -z "$(sudo ip netns pids rbpr1)" ]\'', self.script)
+
+    @unittest.skipUnless(LANE_PYTHON_WORKS, "/usr/bin/python3 can't run the release scripts here")
+    def test_a_failing_step_prints_its_command_and_output_to_the_caller(self):
+        # A step's output goes to lane.log. When a command fails, the caller
+        # (the workflow's log) must still see which command it was and what
+        # it said, not just the step's heading (#3159).
+        with tempfile.TemporaryDirectory() as root:
+            tools = Path(root) / "tools"
+            tools.mkdir()
+            (tools / "uname").write_text(
+                '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; '
+                '*) echo Linux 6.0 x86_64 ;; esac\n')
+            (tools / "curl").write_text(
+                "#!/bin/sh\necho 'curl: (22) The requested URL returned error: 404' >&2\nexit 22\n")
+            for tool in ("uname", "curl"):
+                (tools / tool).chmod(0o755)
+            evidence = Path(root) / "evidence"
+            environment = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}")
+            result = subprocess.run(["bash", str(SCRIPT), "--evidence", str(evidence)],
+                                    env=environment, capture_output=True, text=True, timeout=60)
+            record = (evidence / "record.md").read_text()
+        self.assertEqual(result.returncode, 22, result.stderr)
+        self.assertIn("FAIL (at: fetch and check the candidate)", result.stdout)
+        self.assertIn('failed: line ', result.stderr)
+        self.assertIn('curl -fsSL --retry 3 -o "$work/candidate.json"', result.stderr)
+        self.assertIn("curl: (22) The requested URL returned error: 404", result.stderr)
+        self.assertIn('curl -fsSL --retry 3 -o "$work/candidate.json"', record)
+
+    def test_the_summary_leaves_the_steps_redirection_first(self):
+        # When the failing command is a pipeline, Bash runs the EXIT trap
+        # inside the step's `>> lane.log 2>&1`, so the summary went into
+        # lane.log and the workflow's log showed nothing (#3159). The trap
+        # goes back to the caller's stdout and stderr, saved at the start.
+        self.assertIn("exec 3>&1 4>&2\n", self.script)
+        self.assertIn("    trap - EXIT ERR\n    exec 1>&3 2>&4\n", self.script)
 
     def test_it_refuses_a_host_that_is_not_linux(self):
         with tempfile.TemporaryDirectory() as tools:

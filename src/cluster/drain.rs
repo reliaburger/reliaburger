@@ -852,6 +852,7 @@ impl ColdMoveWorkload {
                 },
                 transport: crate::moves::VolumeTransport::NodeCertificates,
                 at_unix_ms: 0,
+                council_id: String::new(),
             };
             match moves.admissible(&ask, &crate::moves::admission(desired, &ask)) {
                 Ok(()) => "the leader is finding a node to move it to".to_string(),
@@ -1484,6 +1485,9 @@ pub fn cold_move_plan(
                     cause: crate::moves::MoveCause::Drain { node: node.clone() },
                     transport,
                     at_unix_ms: now_unix_ms,
+                    // The council keeps the first id it admits (#3099), as
+                    // for a move the API proposes.
+                    council_id: format!("{:032x}", rand::random::<u128>()),
                 };
                 // Ask the council's own question first: a request it would
                 // refuse (a rollout in flight, the app's budget spent, a

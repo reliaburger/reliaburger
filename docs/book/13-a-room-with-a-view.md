@@ -533,6 +533,26 @@ no boxing and no runtime type check, unlike an `interface{}` field in Go. With
 still finds it there, now next to `node`. Events already had a `node` field;
 the merge fills it in where the recording node left it empty.
 
+That `node` is the node an event is *about*, and for a while the merge sorted
+by it too: `(timestamp, node, sequence)`. It read naturally and was wrong. A
+timestamp is whole seconds, and a sequence number counts one process's
+events, so within a second only the sequence says which came first, and only
+between events the same node recorded. The leader records most of the
+cluster's cross-node stories, and #3169's drain test caught it: in one second
+the leader recorded a move's `completed` (about the target, `j2`) and then the
+drain's `drained` (about the drained node, `j1`), and the timeline showed
+`drained` first, because `j1` sorts before `j2` (#3170). So each event now
+also carries a `recorder`, the node whose answer held it. A node's own store
+leaves it empty, the merge sets it, and the sort is `(timestamp, recorder,
+sequence)`. Rust compares tuples field by field, left to right, the way
+Python does, so moving one field is the whole change to the ordering.
+`one_nodes_events_in_one_second_keep_the_order_it_recorded_them` is the
+issue's reproducer. Two recorders' events in the same second still have no
+knowable order: a millisecond timestamp would narrow that, but it's a change
+to every event and audit record for a guess between two clocks that disagree
+by more than a millisecond anyway, so the merge lists them recorder by
+recorder and leaves it there.
+
 One compile error from this work is worth showing. The events handler built
 the peer's query string with `url::form_urlencoded::Serializer`, right there
 in the `async fn`, and axum refused the handler with a wall of trait errors.
@@ -565,7 +585,8 @@ each member's feed the way a cluster-wide `relish logs -f` follows each node's
 log stream: it re-reads the membership every two seconds, opens feeds to new
 members, drops those of members that left, and reopens one that ended. Its own
 feed subscribes before it reads the backlog, so an event recorded in between
-arrives twice; the live half drops it by node, sequence and timestamp. The
+arrives twice; the live half drops it by recorder, sequence and timestamp
+(the recorder, not the node the event is about, owns the sequence). The
 timestamp is there because sequences are per process: a member that restarts
 counts from one again, and without it its first new events would look like
 ones the backlog already sent. `the_live_event_stream_merges_every_members_events`
