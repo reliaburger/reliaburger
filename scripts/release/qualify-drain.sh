@@ -543,6 +543,8 @@ check "the timeline tells the admin's drain once" "\`relish timeline\`'s drain e
     changes_are "$third" "started drained ended"
 
 # --- 10. a drain that moves volumes cold -----------------------------------------
+# This pass has never been run on a cluster: it was written from the Rust
+# types (#659). Read its first run with that in mind.
 # Every node is uncordoned again. dq-vol is pinned to one node by cordoning
 # the other two while it's placed, as step 1 did; it's the third node, which
 # holds nothing that blocks a drain.
@@ -559,10 +561,10 @@ for node in "$target" "$second"; do r uncordon "$node" > /dev/null; done
 # The data the move must carry: written and synced before the drain.
 vol_sum=$(r exec dq-vol -- /bin/sh -c 'for n in $(seq 1 20); do echo "write $n" >> /data/journal; done; sync; sha256sum < /data/journal' 2>/dev/null | awk '{print $1}')
 [[ -n $vol_sum ]] || die "couldn't write dq-vol's journal"
-# moves_of_drain: the moves `relish move status` lists as requested by this
-# drain, as "id phase source target" lines.
+# moves_of_drain: the moves `relish move status` lists whose `cause` is this
+# drain (`requested_by` is for people), as "id phase source target" lines.
 moves_of_drain() {
-    r move status -o json | pyq '"\n".join("m%s %s %s %s" % (m["id"], m["phase"], m["source"], m["target"]) for m in d["moves"] if m["requested_by"] == "drain " + a[0] and m["replica"]["app"]["name"] == "dq-vol")' "$mover"
+    r move status -o json | pyq '"\n".join("m%s %s %s %s" % (m["id"], m["phase"], m["source"], m["target"]) for m in d["moves"] if m.get("cause") == {"kind": "drain", "node": a[0]} and m["replica"]["app"]["name"] == "dq-vol")' "$mover"
 }
 move_started=$(date +%s)
 # The status and where dq-vol runs, about three times a second, and `relish
@@ -576,7 +578,7 @@ vol_sampler=$!
 probe_pids+=("$vol_sampler")
 (for sample in $(seq 1 60); do
     wtf_json "$evidence/drain-6-wtf-$sample.json"
-    if [[ $(pyq 'sum(o["id"] == "cordons" and o["description"].startswith("node %s is draining (" % a[0]) and "volume replica moving cold" in o["description"] for o in d["ok"])' "$mover" < "$evidence/drain-6-wtf-$sample.json" 2>/dev/null) == 1 ]]; then
+    if [[ $(pyq 'sum(o["id"] == "cordons" and o["description"].startswith("node %s is draining (" % a[0]) and "replica moving cold" in o["description"] for o in d["ok"])' "$mover" < "$evidence/drain-6-wtf-$sample.json" 2>/dev/null) == 1 ]]; then
         cp "$evidence/drain-6-wtf-$sample.json" "$evidence/drain-6-wtf.json"
         break
     fi
@@ -597,23 +599,29 @@ wait_until 10 phase_is "$mover" drained || true
 r drain status "$mover" -o json > "$evidence/drain-6-status.json"
 r move status > "$evidence/drain-6-moves.txt" 2>&1 || true
 moves_of_drain > "$evidence/drain-6-moves-of-drain.txt"
-check "drain --move-volumes" "\`relish drain $mover --move-volumes\` exits 0; the phase is \`drained\`, with nothing moving cold or blocked" \
-    test "$code$(pyq 'd["phase"] + str(len(d["moving_cold"]) + len(d["blocked"]))' < "$evidence/drain-6-status.json")" = 0drained0
+# `released` is left out of the status when it's empty. A move that was
+# released would not hold the drain, so "drained" alone wouldn't show it.
+check "drain --move-volumes" "\`relish drain $mover --move-volumes\` exits 0; the phase is \`drained\`, with nothing moving cold, blocked or released" \
+    test "$code$(pyq 'd["phase"] + str(len(d["moving_cold"]) + len(d["blocked"]) + len(d.get("released", [])))' < "$evidence/drain-6-status.json")" = 0drained0
 # One sample per line: dq-vol was listed as moving cold, with a move and a
-# phase by the end, and never as blocked or as an ordinary move.
+# phase by the end, and never as blocked or as an ordinary move. Its move
+# is the drain's by its `cause` (a drain lists an operator's move off the
+# node too, and nobody runs one here), and no sample has a released move.
 cold_seen=$(python3 -c 'import json, sys
-listed = with_move = wrong = 0
+listed = with_move = wrong = not_the_drains = released = 0
 for line in open(sys.argv[1]):
     d = json.loads(line)
     cold = [c for c in d["moving_cold"] if c["app"]["name"] == "dq-vol"]
     listed += bool(cold)
     with_move += any(c["move_id"] is not None and c["phase"] and c["target"] for c in cold)
     wrong += any(w["app"]["name"] == "dq-vol" for w in d["blocked"] + d["moving"])
-print("%d %d %d" % (min(listed, 1), min(with_move, 1), wrong))' "$evidence/drain-6-samples.jsonl")
-check "the volume replica is listed as moving cold" "the status listed dq-vol under \`moving_cold\`, with its move, target and phase once the leader had requested it, and never under \`blocked\` or \`moving\` (\`drain-6-samples.jsonl\`)" \
-    test "$cold_seen" = "1 1 0"
+    not_the_drains += any(c["move_id"] is not None and c.get("cause") != {"kind": "drain", "node": sys.argv[2]} for c in cold)
+    released += len(d.get("released", []))
+print("%d %d %d %d %d" % (min(listed, 1), min(with_move, 1), wrong, not_the_drains, released))' "$evidence/drain-6-samples.jsonl" "$mover")
+check "the volume replica is listed as moving cold" "the status listed dq-vol under \`moving_cold\`, with its move, target and phase once the leader had requested it, the move's \`cause\` this drain, never under \`blocked\` or \`moving\`, and nothing under \`released\` (\`drain-6-samples.jsonl\`)" \
+    test "$cold_seen" = "1 1 0 0 0"
 vol_to=$(instances dq-vol | awk '$2 == "ready" {print $1}')
-check "the move is the drain's, and completed" "\`relish move status\` lists one move of dq-vol requested by \`drain $mover\`: \`$(tr '\n' ';' < "$evidence/drain-6-moves-of-drain.txt")\`; dq-vol is ready on $vol_to" \
+check "the move is the drain's, and completed" "\`relish move status\` lists one move of dq-vol whose \`cause\` is the drain of $mover: \`$(tr '\n' ';' < "$evidence/drain-6-moves-of-drain.txt")\`; dq-vol is ready on $vol_to" \
     test "$(awk '{print $2 " " $3}' "$evidence/drain-6-moves-of-drain.txt")" = "completed $mover" \
         -a -n "$vol_to" -a "$vol_to" != "$mover" -a "$vol_to" = "$(awk '{print $4}' "$evidence/drain-6-moves-of-drain.txt")"
 check "the data moved with it" "dq-vol's journal on $vol_to has the checksum it had on $mover before the drain" \
@@ -621,7 +629,7 @@ check "the data moved with it" "dq-vol's journal on $vol_to has the checksum it 
 most_copies=$(awk '{print NF - 1}' "$evidence/vol-instances.log" | sort -n | tail -1)
 check "never two copies running" "sampled about three times a second, dq-vol never had more than $most_copies instance(s) ready or running at once (\`vol-instances.log\`)" \
     test "$most_copies" -le 1
-check "\`relish wtf\` while the volume moves" "a \`cordons\` row has $mover draining with a volume replica moving cold, and no \`drain-blocked\` warning on it (\`drain-6-wtf.json\`)" \
+check "\`relish wtf\` while the volume moves" "a \`cordons\` row has $mover draining with a replica moving cold, and no \`drain-blocked\` warning on it (\`drain-6-wtf.json\`)" \
     test -f "$evidence/drain-6-wtf.json" \
         -a "$(pyq 'sum(f["id"] == "drain-blocked" and f["affected_resource"] == "node." + a[0] for f in d["warnings"])' "$mover" < "$evidence/drain-6-wtf.json" 2>/dev/null)" = 0
 # The leader records a move's phases and the node drained on its next tick.
@@ -631,7 +639,7 @@ r timeline --since "$move_started" --limit 500 -o json > "$evidence/drain-6-time
 # The move's events oldest first, then whether each is the drain's, whether
 # the leader's choice of a target is there, and whether `drained` came after
 # the move completed (entries are newest first).
-move_story=$(pyq '(lambda moves, entries: " ".join(e["details"]["change"] for e in moves) + " | " + str(all(e["details"]["requested_by"] == "drain " + a[0] for e in moves)) + " " + str(any(e.get("rule") == "placement.move_target" and e["details"].get("draining") == a[0] for e in entries)) + " " + str([e["details"].get("change") for e in entries if e["kind"] in ("move", "drain")].index("drained") < [e["details"].get("change") for e in entries if e["kind"] in ("move", "drain")].index("completed")))([e for e in reversed(d["entries"]) if e["kind"] == "move" and e.get("app") == "dq-vol"], d["entries"])' "$mover" < "$evidence/drain-6-timeline.json" 2>/dev/null || true)
+move_story=$(pyq '(lambda moves, entries: " ".join(e["details"]["change"] for e in moves) + " | " + str(all(e["details"].get("drain") == a[0] for e in moves)) + " " + str(any(e.get("rule") == "placement.move_target" and e["details"].get("draining") == a[0] for e in entries)) + " " + str([e["details"].get("change") for e in entries if e["kind"] in ("move", "drain")].index("drained") < [e["details"].get("change") for e in entries if e["kind"] in ("move", "drain")].index("completed")))([e for e in reversed(d["entries"]) if e["kind"] == "move" and e.get("app") == "dq-vol"], d["entries"])' "$mover" < "$evidence/drain-6-timeline.json" 2>/dev/null || true)
 check "the timeline tells the move" "\`relish timeline\`'s move events for dq-vol, then whether each is the drain's, whether a \`placement.move_target\` decision names the drain, and whether \`drained\` follows \`completed\`: \`$move_story\` (\`drain-6-timeline.txt\`)" \
     test "$move_story" = "requested activated completed | True True True"
 r uncordon "$mover" > "$evidence/uncordon-mover.txt" 2>&1
