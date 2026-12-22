@@ -197,6 +197,16 @@ def exports(guide):
     return "\n".join(lines) + "\n"
 
 
+def mint_block(guide):
+    """§3.4's block that mints the admin token, which must first wait for
+    Bun's API to answer."""
+    text = block(blocks(guide), "3.4", "sh", "token create")
+    health = "https://127.0.0.1:9117/v1/health"
+    if health not in text or text.index(health) > text.index("relish token create"):
+        raise GuideChanged("§3.4 no longer waits for Bun's API before it mints the token")
+    return text
+
+
 def plan(guide, addresses, version, base_url, extra_toml="", until=None):
     """Every step of the guide, in the order a reader takes them."""
     found = blocks(guide)
@@ -222,12 +232,10 @@ def plan(guide, addresses, version, base_url, extra_toml="", until=None):
                       path="/etc/systemd/system/reliaburger.service"))
     run(0, "3.3", "start Bun", block(found, "3.3", "sh", "enable --now"))
     run(0, "3.3", "check Bun", block(found, "3.3", "sh", "systemctl status"), retry=60)
-    # systemctl calls Bun active before its API listens, and a reader waits
-    # for it; the token is then minted once, as retrying could mint another.
-    run(0, "3.4", "(harness) wait for Bun's API",
-        "curl -sk --max-time 5 -o /dev/null https://127.0.0.1:9117/v1/health\n", retry=120)
-    # The token is minted once: retrying it would mint another.
-    run(0, "3.4", "the admin token", block(found, "3.4", "sh", "token create"))
+    # The token is minted once: retrying it would mint another. systemctl
+    # calls Bun active before its API listens, so the guide's own block
+    # waits for the API before the token command.
+    run(0, "3.4", "the admin token", mint_block(guide))
     run(0, "3.4", "relish status", block(found, "3.4", "sh", "relish status"), retry=60, managed=True)
     steps.append(Step("edit", 0, "3.5", "open the listener", open_listener(guide, unit_file(guide, 0)),
                       path="/etc/systemd/system/reliaburger.service"))

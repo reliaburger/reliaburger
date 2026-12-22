@@ -509,6 +509,29 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         })
     }
 
+    /// Whether `service`'s retirement has begun and not finished: the
+    /// journal records it `Withdrawn`, or removing its allocation outlasted
+    /// a turn. A release that stopped halfway leaves it so, with the entry
+    /// still in the service map (#3162).
+    pub(super) fn discovery_retirement_begun(
+        &self,
+        service: &crate::onion::service_id::ServiceId,
+    ) -> bool {
+        if self.retired_discovery_services.contains(service) {
+            return true;
+        }
+        let (DiscoveryOwnership::Ready(journal) | DiscoveryOwnership::Recovered(journal)) =
+            &self.discovery_ownership
+        else {
+            return false;
+        };
+        journal.inventory().services.iter().any(|owner| {
+            owner.entry.namespace == service.namespace
+                && owner.entry.app_name == service.name
+                && owner.phase == crate::bun::discovery_owners::ServicePhase::Withdrawn
+        })
+    }
+
     /// Retire an exact local allocation after consumer withdrawal and runtime
     /// cleanup. It takes two journal writes, `Withdrawn` and then removing
     /// the allocation. Each, and any write already in flight, holds the

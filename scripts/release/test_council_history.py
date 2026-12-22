@@ -221,8 +221,11 @@ class SoakRecord(unittest.TestCase):
         self.assertIn("- Verdict: linearizable", text)
 
     def test_a_violation_fails_the_record_and_shows_the_failing_slice(self):
-        code, text = self.render(run_fake(FakeCouncil(follower_reads=True)))
-        self.assertEqual(code, 1)
+        # One client, so the violation doesn't depend on the scheduler: with
+        # three, a run's operations could overlap so that every stale read
+        # had a linearizable order, and the record passed (#3118).
+        code, text = self.render(run_fake(FakeCouncil(follower_reads=True), clients=1))
+        self.assertEqual(code, 1, text)
         self.assertTrue(text.startswith("# Sustained soak (V02): FAIL"))
         self.assertIn("- Verdict: **not linearizable**", text)
         self.assertIn("| Id | Client | Operation | Lease | Call | Return | Outcome | Expiry | Cleaning |", text)

@@ -673,6 +673,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                             volume_home_away: None,
                             unschedulable: None,
                             rollout_failed: None,
+                            rollout_waiting_on: Vec::new(),
                             volume_homes: Vec::new(),
                             managed_volumes:
                                 crate::bun::volume_retirement::declared_managed_volumes(spec),

@@ -172,6 +172,18 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "images-and-volumes",
     },
     CheckKind {
+        id: "move-fence",
+        findings: &["move-fence-blocked"],
+        sources: &["move_fence"],
+        tests: "Asks every node whether its move fence keeps its placement reconciler from \
+                acting. A fence it can't read stops the node acting on any placement, which \
+                is critical; answers that name a council the fence has left are skipped for \
+                about a minute before the node follows that council, which is a warning. \
+                With no fence in the way there's no row.",
+        docs: "12_operations.md#moving-a-replica-to-another-node",
+        manual: "operations",
+    },
+    CheckKind {
         id: "certificates",
         findings: &["cert-expired", "cert-expiring"],
         sources: &["certificates", "certificate_rotation"],
@@ -336,6 +348,7 @@ pub const CHECKS: &[CheckKind] = &[
         findings: &[
             "launch-failed",
             "sidecar-refused",
+            "sidecar-crash-loop",
             "quota-blocked",
             "volume-home-away",
             "replicas-unknown",
@@ -348,7 +361,9 @@ pub const CHECKS: &[CheckKind] = &[
                 the launch or the volume's home node is away (critical), or the namespace \
                 quota, the scheduler or a lost node left replicas unplaced (warning). \
                 Replicas placed on a suspect or dead node that make up the shortfall \
-                are unknown, not missing: a warning naming the node. A running app whose sidecar the node refused to start again is a warning too.",
+                are unknown, not missing: a warning naming the node. A running app whose sidecar the node refused to start again is a warning too, \
+                and so is one whose sidecar keeps crashing (in backoff or restarting after \
+                three or more restarts).",
         docs: "01_deploy-an-app.md#when-some-replicas-dont-fit",
         manual: "deploy-an-app",
     },
@@ -378,11 +393,16 @@ pub const CHECKS: &[CheckKind] = &[
     },
     CheckKind {
         id: "rollouts",
-        findings: &["rollout-failed"],
+        findings: &[
+            "rollout-failed",
+            "rollout-waiting",
+            "rollout-waiting-for-drain",
+        ],
         sources: &[],
         tests: "Reads whether an app's current spec failed to roll out on a node, which \
-                holds its other nodes on the previous spec. Each one is a warning. With \
-                none there's no row.",
+                holds its other nodes on the previous spec, and whether a node out of the \
+                cluster holds a step of an app's rollout (#3082). Each one is a warning. \
+                With none there's no row.",
         docs: "01_deploy-an-app.md#rolling-deploys",
         manual: "deploy-an-app",
     },

@@ -152,12 +152,20 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(joins[-1], ("4.4", 2))
 
     def test_the_token_is_minted_once_the_api_answers(self):
-        # systemctl says active before Bun listens; minting is never retried.
+        # systemctl says active before Bun listens, so §3.4 itself waits for
+        # the API before the token command; minting is never retried, and
+        # the lane adds no wait of its own.
         steps = self.plan()
-        mint = [i for i, s in enumerate(steps) if s.label == "the admin token"][0]
-        self.assertEqual(steps[mint].retry, 0)
-        self.assertIn("127.0.0.1:9117", steps[mint - 1].text)
-        self.assertGreater(steps[mint - 1].retry, 0)
+        [mint] = [s for s in steps if s.label == "the admin token"]
+        self.assertEqual(mint.retry, 0)
+        wait = mint.text.index("https://127.0.0.1:9117/v1/health")
+        self.assertLess(wait, mint.text.index("relish token create"))
+        self.assertFalse([s for s in steps if s.label.startswith("(harness) wait")])
+
+    def test_a_guide_that_mints_before_the_api_answers_is_a_changed_guide(self):
+        text = guide().replace("https://127.0.0.1:9117/v1/health", "https://127.0.0.1:9117/")
+        with self.assertRaisesRegex(by_hand.GuideChanged, "3.4"):
+            by_hand.plan(text, ADDRESSES, "v0.4.1", "https://example.invalid")
 
     def test_until_stops_after_a_section(self):
         sections = {s.section for s in self.plan(until="4")}
@@ -259,6 +267,8 @@ class ScriptTests(unittest.TestCase):
         script = SCRIPT.read_text()
         self.assertIn("## Deviations from the guide", script)
         self.assertIn("by_hand.py", script)
+        # §3.4 waits for the API itself now: that's no deviation.
+        self.assertNotIn("waits for Bun", script)
 
     def test_shellcheck_is_clean(self):
         shellcheck = subprocess.run(["sh", "-c", "command -v shellcheck"], capture_output=True, text=True)

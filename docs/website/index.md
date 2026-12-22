@@ -93,7 +93,7 @@ Raft for leadership, capped at seven voters. SWIM gossip to spread the news. eBP
 
 - ### Small enough to hold in a context window.
 
-  Reliaburger has 9 resource kinds and 230 commands and subcommands, counted from the CLI’s own definitions, hidden ones included. A test fails when either number moves, so a new concept is a line in a pull request that someone has to agree with.
+  Reliaburger has 9 resource kinds and 238 commands and subcommands, counted from the CLI’s own definitions, hidden ones included. A test fails when either number moves, so a new concept is a line in a pull request that someone has to agree with.
 
 - ### Rules it can’t talk its way past.
 
@@ -703,7 +703,7 @@ A million in one go? 0.3.6’s 8-hour release soak ran 64 arrays of 1,048,576 no
 
 What does each kind of isolation cost? Here’s the same command, run four ways on the same VM with the same concurrency.
 
-Recorded on 0.3.6, the published binaries, in one 4-vCPU, 8 GiB VM on a Mac Studio (12 December 2026). Four real 60-second windows: 975,612 VM baseline exits, then 638 fresh containers, 421,000 shared containers and 758,000 host jobs accepted. Chapter jumps and playback speed change only your view; preparation and cleanup stay visible. 
+Recorded on 0.3.6, the published binaries, in one 4-vCPU, 8 GiB VM on a Mac Studio (12 December 2026). Four real 60-second windows: 975,612 VM baseline exits, then 638 fresh containers, 421,000 shared containers and 758,000 host jobs accepted. These rates are below 0.2.8’s recording because of the guest image, not Reliaburger: [on one guest](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-22-v0.2.8-v0.3.1-same-guest-job-throughput/README.md), 0.2.8 and 0.3.1 run within 2% of each other. Chapter jumps and playback speed change only your view; preparation and cleanup stay visible. 
 
 Show the commands run the four scenarios on your own setup
 

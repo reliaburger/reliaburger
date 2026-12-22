@@ -90,6 +90,7 @@ impl TestScenario {
                 managed_volumes: Vec::new(),
                 stopped: false,
                 rollout_failed: None,
+                rollout_waiting_on: Vec::new(),
                 owner: None,
                 cpu_autoscale: None,
             });
@@ -229,6 +230,7 @@ impl TestScenario {
                     app: Some("web".into()),
                     namespace: Some("default".into()),
                     node: None,
+                    recorder: None,
                     action: None,
                     principal: None,
                     source_address: None,
@@ -345,6 +347,7 @@ impl TestScenario {
                     running: apps * 2 - degraded,
                     desired: apps * 2,
                     not_running: degraded,
+                    ..Default::default()
                 },
                 coverage,
                 &reasons,

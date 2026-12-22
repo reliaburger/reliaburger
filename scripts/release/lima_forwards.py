@@ -19,6 +19,14 @@ The ranges that must stay in the guest are the leased fixture ports
 
 Exits 0 when the VM forwards none of them, 1 with the ports it forwards and
 the rule to add on stderr.
+
+The same collision hits any test run on the Mac, not only the loops: on
+19 December a throwaway VM made from Lima's stock template took a node's
+leased port through a `make test-upgrade` run's restarts (#3080). The Mac's
+suites that restart nodes on leased ports warn about every running VM that
+forwards them:
+
+  limactl list --json | lima_forwards.py check-running
 """
 import json
 import sys
@@ -103,10 +111,22 @@ def leaks(rules):
     return found
 
 
-def main(argv, stdin=sys.stdin):
-    if argv != ["check"]:
-        print("usage: limactl list --json VM | lima_forwards.py check", file=sys.stderr)
-        return 2
+def report(name, found, consequence):
+    """Name the VM, the ports it forwards and the rule that keeps them in."""
+    ports = ", ".join(
+        f"{protocol} {bind}:{first}-{last}" for protocol, bind, first, last in found
+    )
+    print(
+        f"{name} forwards the test suites' ports to the Mac ({ports}), so "
+        f"{consequence}. Add this to the VM's lima.yaml "
+        f"(`limactl edit {name}`, or edit ~/.lima/{name}/lima.yaml and restart it):\n"
+        f"{RULE_YAML}",
+        file=sys.stderr,
+    )
+
+
+def check(stdin):
+    """One VM's listing: the loop script's check before a parallel run."""
     try:
         listing = json.loads(stdin.readline())
         name = listing["name"]
@@ -117,17 +137,55 @@ def main(argv, stdin=sys.stdin):
     found = leaks(rules)
     if not found:
         return 0
-    ports = ", ".join(
-        f"{protocol} {bind}:{first}-{last}" for protocol, bind, first, last in found
-    )
-    print(
-        f"{name} forwards the test suites' ports to the Mac ({ports}), so its lanes "
-        "and the Mac's collide on them. Add this to the VM's lima.yaml "
-        f"(`limactl edit {name}`, or edit ~/.lima/{name}/lima.yaml and restart it):\n"
-        f"{RULE_YAML}",
-        file=sys.stderr,
-    )
+    report(name, found, "its lanes and the Mac's collide on them")
     return 1
+
+
+def check_running(stdin):
+    """Every VM `limactl list --json` lists, one per line: the running ones
+    must keep the test ports in the guest.
+
+    A Mac test run's leases mean nothing to a guest, so any running VM that
+    forwards them can hold a leased port on the Mac's loopback (#3080).
+    """
+    leaking = 0
+    for line in stdin:
+        if not line.strip():
+            continue
+        try:
+            listing = json.loads(line)
+            name = listing["name"]
+            status = listing.get("status")
+            rules = (listing.get("config") or {}).get("portForwards")
+        except (ValueError, KeyError, TypeError) as error:
+            print(f"cannot read the limactl listing: {error}", file=sys.stderr)
+            return 1
+        if status != "Running":
+            continue
+        found = leaks(rules)
+        if found:
+            leaking += 1
+            print("warning: Lima VM ", end="", file=sys.stderr)
+            report(
+                name,
+                found,
+                "a test on the Mac can lose a leased port to a guest process "
+                "and fail with \"Address already in use\" (#3080)",
+            )
+    return 1 if leaking else 0
+
+
+USAGE = """usage: limactl list --json VM | lima_forwards.py check
+       limactl list --json | lima_forwards.py check-running"""
+
+
+def main(argv, stdin=sys.stdin):
+    if argv == ["check"]:
+        return check(stdin)
+    if argv == ["check-running"]:
+        return check_running(stdin)
+    print(USAGE, file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

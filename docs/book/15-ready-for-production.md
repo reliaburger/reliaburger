@@ -2959,6 +2959,36 @@ skips them on this runtime, and the row says those features are tested only
 on containers. Ready is a statement about what the gate ran, not about
 everything the runtime might do.
 
+Two weeks later the three-node lane failed twice in a way it couldn't
+explain: the workflow's log showed the step's heading, "three-node cluster
+on the process runtime", then exit code 123 and nothing else
+([#3159](https://github.com/reliaburger/reliaburger/issues/3159)). Exit 123
+is what `xargs` returns when a command it ran failed, and the step has one
+`xargs`: the line that stops node 1 after it has minted the first admin
+token, `sudo ip netns pids rbpr1 | xargs -r sudo kill`. The kept `lane.log`
+had the rest: `kill: (2322): No such process`. `ip netns pids` had listed a
+process that exited before `kill` reached it. The log names only its pid,
+so which process it was isn't known; any short-lived process in the
+namespace would do. A sweep like that can't promise that every process it
+lists still exists when it gets to it. So the lane
+ignores `kill`'s complaint and checks what it actually needs, that the
+namespace empties within 30 seconds, as its clean-up already did.
+
+The silence was a second bug, and a Bash one. Each step runs its function
+as `"$@" >> lane.log 2>&1`, under `set -e`. When a simple command fails
+inside that function, Bash leaves the redirection before it runs the `EXIT`
+trap, so the trap's summary reaches the workflow's log. When the failing
+command is a pipeline, as here, the trap runs while the redirection is
+still in force, and the summary, the record and the last lines of
+`lane.log` all went into `lane.log`. Now the script saves its own stdout
+and stderr as file descriptors 3 and 4 when it starts (`exec 3>&1 4>&2`),
+and the trap puts them back first (`exec 1>&3 2>&4`), so it writes to the
+caller however it was reached. An `ERR` trap, which `set -E` hands down to
+functions, records the command that failed and its line, and the summary
+prints it with the end of `lane.log` and of each Bun's log. The Buns
+themselves start with 3 and 4 closed, so a node that outlives its step
+doesn't hold the workflow's output open.
+
 What we didn't do is move release builds onto the new quiet host. It's tempting, since it's
 fast and it's ours, but a release build is the one place where "who could have touched this
 machine?" must have a boring answer. Hosted runners give that.
@@ -3064,6 +3094,21 @@ that gap, because typing the next command takes longer than Bun takes to
 listen. The lane can't simply retry the mint, since a mint that did reach
 Bun would leave a second admin token behind, so it waits for the API to
 answer first and lists the wait among its deviations.
+
+That deviation didn't last. A person on a slow terminal, or one pasting the
+whole block at once, hits the same gap, so the gap belonged in the guide,
+not in the lane. §3.4 now waits for `/v1/health` itself, up to two minutes,
+before `relish token create`. The lane's own wait and its deviation line
+went, and `by_hand.py` refuses a guide whose §3.4 mints before it waits:
+the lane keeps the guide honest about the fix it once papered over.
+
+The three lanes then joined the nightly on the train's tip, on probation,
+the same safety valve 0.3.6's gate gave a new check: each runs against the
+night's staged build after the fast soaks, its record lands beside theirs,
+and its row in the night's README says `(probation)`. A failure there is
+triaged like any other, but it neither turns the night red nor skips the
+job final. Proving a fix stays out: its full Rust build would compete with
+the soaks for the quiet host.
 
 The operations lane's first full run found two problems in the lane, not in
 Reliaburger. Right after the council came back, `relish wtf` called the
@@ -4406,7 +4451,7 @@ image, the harness deploys a **process workload** — a host binary named by
 ```toml
 [app.web]
 exec = "/usr/local/bin/bun"
-command = ["testapp", "--mode", "healthy", "--port", "40817"]
+command = ["testapp", "--mode", "healthy", "--port", "3825"]
 ```
 
 (A `command` with no `exec`, `script` or `image` has nothing to run it in, and
@@ -4420,6 +4465,35 @@ discovery and jobs — all the things the suite is actually testing — without 
 container-image supply chain the harness has no business owning. `testapp_spec`
 builds that TOML, deriving a per-app port (an FNV hash of the name) so two apps
 in one case don't fight over a socket.
+
+Where that hash lands mattered more than we thought. A process app binds its
+port on the node's own host, beside everything else there, and for its first
+year the range was 40000 to 59999, with a comment saying that was "below the OS
+ephemeral range". On macOS it mostly was. On Linux the ephemeral range, the
+pool the kernel draws source ports from for outbound connections, runs from
+32768 to 60999 by default, so every test app's port was one any outgoing
+connection on the node could be holding. An app that lost that race exited as
+it started, with nothing in the report to say why
+([#3165](https://github.com/reliaburger/reliaburger/issues/3165)). Moving
+above 32767 wasn't the answer either: below it sits the node's own
+`[network] port_range`, 10000 to 32766, where Bun publishes containers' ports,
+and inside that the test harness's leases and fixed ports. So `TESTAPP_PORTS`
+is now 2000 to 4999, below all of them and clear of Bun's own ports, and a
+unit test, `testapp_ports_avoid_ephemeral_node_and_test_harness_ports`, checks
+the range against each of those, reading the node defaults from the config
+types so a changed default breaks the test rather than a run. Cases run
+concurrently, so a second test pins every case's app name to a port no other
+name gets: with a few dozen names and a few thousand ports, a collision is
+likelier than it sounds (the birthday problem), and a range of 900 already had
+one.
+
+We'd rather the node had picked the port, the way it publishes a container's.
+It can't, here: `testapp` takes its port on the command line and the health
+check names it, both written into the spec before anything is placed, so
+there's no node yet to ask. The process-runtime lane now also keeps each
+node's workload output, read from the node's log store before its Bun stops,
+because the runtime removes a dead workload's directory, capture files and
+all, and that output was the only place the reason was.
 
 ### One way to skip
 
@@ -5169,6 +5243,55 @@ ordinary reconciler converge the runtimes. The record disappears only after thos
 plane operations succeed. Every cleanup step has a ten-second limit; a failure leaves the
 resource list and attempt count on disk or in Raft. A reaper checks once per second, so a Bun
 restart or Raft leadership change resumes the same cleanup instead of inventing a fresh one.
+
+That reaper has a side effect: two cleanups of one lease can run at once. A
+client's `DELETE` cleans its lease while the reaper, seeing `Cleaning`, picks
+up the same lease. For a leased job each built its writes from its own
+snapshot of the task arrays, so both sent "stop and forget this job's
+definition", and the second found nothing to forget. The job was retired,
+but the `DELETE` answered 500 ([#3117](https://github.com/reliaburger/reliaburger/issues/3117)).
+A prune that drops a one-off definition between the snapshot and the stop
+did the same. Making the state machine accept a stop for a definition it
+doesn't know would hide real mistakes from every other caller, so the fix
+lives in the cleanup: after a failed write, read the state again and fail
+only if that write is still needed.
+
+```rust
+async fn retire_job<E, Read, ReadFuture, Write, WriteFuture>(
+    job_id: &AppId,
+    read: Read,
+    write: Write,
+) -> Result<(), E>
+where
+    Read: Fn() -> ReadFuture,
+    ReadFuture: Future<Output = Shared<TaskArrays>>,
+    Write: Fn(TaskArrayWrite) -> WriteFuture,
+    WriteFuture: Future<Output = Result<(), E>>,
+{
+    let now = epoch_now_secs();
+    let arrays = read().await;
+    for step in job_retirement_writes(&arrays, job_id, now) {
+        if let Err(error) = write(step.clone()).await {
+            let fresh = read().await;
+            if job_retirement_writes(&fresh, job_id, now).contains(&step) {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+```
+
+Where Go would take a `func() T`, this takes "a function that returns
+something to await", spelled the long way as two type parameters: `Read` is
+any closure callable with no arguments (`Fn()`), and `ReadFuture` is whatever
+that closure returns, as long as awaiting it gives the task arrays. (Rust
+1.85 added a shorter `AsyncFn()` bound; the long form works the same and
+names each piece.) The compiler makes one copy of `retire_job` for each caller:
+the cluster passes closures that read Raft's desired state and propose a
+Raft entry, the standalone node passes closures over its local store, and
+the unit tests pass closures that yield first, so two retirements interleave
+exactly as the `DELETE` and the reaper did.
 
 Followers forward create, renew, release and leased apply requests to the
 leader. They preserve the user's credential, and the leader authenticates it
@@ -15455,7 +15578,10 @@ between runs, such as the port leases that keep two agents' suites off each
 other's ports, go to `$RELIABURGER_SHARED_TMPDIR`, which the guard points at
 the real one. It is the same shape as `make check-ignored`: a property every
 test should have, checked by a script, so it stays true without anyone
-remembering it.
+remembering it. At first only the portable suites ran under it, because they
+run on every change. But the gated suites leak in the same `$TMPDIR`, and
+`make test-cluster` makes a data directory for every Bun it starts, so now
+they run under it too: a leak in `make test-linux` fails `make test-linux`.
 
 The guard's first days on the train found one leak that was the product's,
 not a test's: a `.tmp*` directory holding nothing but `os-update.json`. The
@@ -15469,6 +15595,30 @@ as `begin` already did, and
 `a_failed_update_is_saved_before_it_is_reported` polls without sleeping and
 reads the file the moment the slot says `Failed`. It failed 10 of 10 before
 the change.
+
+Under the guard, `make test-linux` found two more kinds (#3151). Its root
+suites start a real Bun, and a Bun running as root mounts a small tmpfs for
+every workload's identity beneath its volumes directory. The test stops Bun
+with `SIGKILL`, so nothing unmounts them, and `remove_dir_all` can't remove
+a mount point. `TempDir`'s `Drop` ignores the error, because a destructor
+has nowhere to return one, so the directory stayed, silently. The fixtures'
+clean-ups now end with `clear_fixture_dir` from
+`tests/support/fixture_dir.rs`, which reads `/proc/self/mountinfo`,
+unmounts everything beneath the root, deepest first, and only then removes
+it. The task-array executors' `ExecutorResidue`, which already released
+their containers, network namespaces and cgroups on drop, clears their root
+the same way, so a slow-pull test that panics leaves nothing either.
+
+The other was the product's again. Each image build works in a `ScopedDir`
+under `$TMPDIR/reliaburger-build`, and the `ScopedDir` removed its own
+directory but never the shared `reliaburger-build` above it, so every node
+that had built an image kept an empty directory there. Now the drop also
+calls `std::fs::remove_dir` on the base. That call only removes an empty
+directory, so it fails harmlessly while another build still works there,
+and the last build to finish takes the base with it. A build starting at
+that moment can find its base removed between making it and making its own
+directory beneath it, so `ScopedDir::new` makes the path again when that
+happens.
 
 ### Break the assertion's promise deliberately
 
@@ -15835,3 +15985,69 @@ would, and reopens the log. Without the wait, the reopen fails because the
 slow write still holds the file; with it, the pointer names the log's last
 entry. The wait has a bound of its own, twenty seconds, so the ten-second
 teardown is left only with work that is genuinely wedged.
+
+The first version checked only `make test`. But the leak report didn't say
+which suite the orphans came from, and the gated suites start far more
+processes than the portable one: `make test-cluster` runs whole clusters of
+Buns, and `make test-linux` runs owners for runc containers. So every gated
+target that starts processes now runs the same way. Make's recursive
+variables made that one line per target. A variable defined with `=` is
+expanded where it's used, not where it's defined, so `$@`, the name of the
+target being built, means `test-cluster` inside `make test-cluster` and
+`test` inside `make test`:
+
+```make
+RUN_STARTED = mkdir -p "$(TARGET_DIR)" && date +%s > "$(TARGET_DIR)/test-run-$@-started"
+TMP_GUARD_RUN = python3 scripts/ci/tmp_leaks.py ... --root-file "$(TARGET_DIR)/test-run-$@-tmpdir" --sticky --
+
+test-cluster:
+	$(RUN_STARTED)
+	RELIABURGER_CLUSTER_TESTS=1 $(TMP_GUARD_RUN) $(NEXTEST) ... || { $(LEFTOVER_CHECK); exit 1; }
+	$(LEFTOVER_CHECK)
+```
+
+Each target gets its own start time and its own `TMPDIR`, which the leak
+guard makes and names in the file, so a `make test` and a `make test-cluster`
+side by side in one checkout don't read each other's files. The environment
+assignment goes before the guard, not after: the guard runs the rest of the
+line as a command, and `RELIABURGER_CLUSTER_TESTS=1` isn't one.
+
+`make test-linux` changes two of these settings for itself, with a
+conditional on `MAKECMDGOALS`, the goals named on make's command line. Its
+directory goes under `/var/tmp`, because Ubuntu 26.04's `/tmp` is a tmpfs,
+with no block device for the disk-throttle test to throttle. And it exports
+`CARGO_PROFILE_TEST_DEBUG=0`: with full debug info the lib tests' rustc took
+about 15.5 GiB, more than a 16 GiB VM could give it. Passing that to nextest
+alone isn't enough, since the recipe's `cargo test --no-run` prebuild would
+still build with debug info, and nextest would then build everything again
+without it. An exported variable reaches both. It also reaches CI's
+contract gate, which compares the compiler settings nextest sees with the ones
+it planned for and refused the first run that had the export, saying only
+that the context "changed". The gate now reads the goal's block from the
+`Makefile` and plans for what it exports, and a refusal names each setting
+that differs with both values, so the next one is a one-line diagnosis.
+
+That export had a second victim, and it took a timed-out CI step to find
+it. CI's Ubuntu 24.04 privileged job runs `make test-rootless-runc` first,
+then `make test-linux`, in one checkout and one target directory. Both
+build the same tests. With the export in only one of them, the first built
+everything with debug info and the second built it all again without: 17
+minutes of compiling inside a 20-minute step, and the step died a few
+minutes into its tests (#3171). Cargo keys its build cache on the profile,
+so a different `debug` setting is a different build, and nothing warned. So
+the export now covers both goals, and a test groups the `Makefile`'s
+targets by their `cargo test --no-run` lines and fails when two that
+prebuild alike would get different settings. The same timeout showed a
+second gap: CI's nextest profile prints only failures, leaks and slow
+tests, so the killed run left four lines and no timings. The contract gate
+now runs its nextest with `--status-level=pass`, a line per finished test
+with its time, written to the evidence log as each one ends.
+
+The guard's
+`--sticky` makes the directory sticky and world-writable, as `/tmp`
+is, because `make test-linux` runs as root and its containers may run as
+another user that still needs to reach a volume under it. A rule nobody
+checks erodes, so a small Python test reads the `Makefile` and fails when a
+target runs nextest without the check, unless it's on a short list of
+targets that start no process at all: the lib-only GPU and S3 tests, the
+fuzz bodies and the cron contract crate.
