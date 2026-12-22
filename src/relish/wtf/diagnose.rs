@@ -8335,6 +8335,7 @@ pub(super) mod tests {
             deadline_unix_secs: DRAIN_STARTED + 45,
             force: false,
             moving: Vec::new(),
+            moving_cold: Vec::new(),
             blocked: Vec::new(),
             stopped: Vec::new(),
             stays: Vec::new(),

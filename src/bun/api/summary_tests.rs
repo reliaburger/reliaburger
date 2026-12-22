@@ -384,6 +384,7 @@ async fn wtf_collects_a_cordon_and_its_drain_through_the_api() {
             started_at_unix_secs: 1_797_715_725,
             timeout_secs: 60,
             force: false,
+            move_volumes: false,
         },
     ] {
         let answer = council.write(request).await.unwrap();

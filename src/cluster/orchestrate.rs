@@ -1753,6 +1753,12 @@ fn ended_drain_statuses(
                     .saturating_sub(last.started_at_unix_secs),
                 force: last.force,
                 forced_stops: last.stopped.clone(),
+                // A status doesn't say whether its drain moves volumes
+                // (#657), but what it lists does: without `--move-volumes`
+                // nothing is ever in `moving_cold`, and with it a volume
+                // replica still on the node always is, unless a forced
+                // stop holds it, which reads the same either way.
+                move_volumes: !last.moving_cold.is_empty(),
             },
         );
     }

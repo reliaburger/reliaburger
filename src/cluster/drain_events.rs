@@ -818,6 +818,7 @@ mod tests {
             deadline_unix_secs: 1_000 + 1_800,
             force: false,
             moving: Vec::new(),
+            moving_cold: Vec::new(),
             blocked: Vec::new(),
             stopped: Vec::new(),
             stays: Vec::new(),
