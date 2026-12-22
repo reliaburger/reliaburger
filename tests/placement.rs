@@ -199,6 +199,9 @@ struct NodeSetup {
     process_only: bool,
     /// Most voters the council seats; `None` keeps Bun's default.
     council_size_cap: Option<usize>,
+    /// Where the node keeps its data, when not this process's scratch
+    /// directory (a Btrfs filesystem, for #657's exit test on Btrfs).
+    data_root: Option<std::path::PathBuf>,
 }
 
 impl Default for NodeSetup {
@@ -210,6 +213,7 @@ impl Default for NodeSetup {
             stale_node_grace: None,
             process_only: false,
             council_size_cap: None,
+            data_root: None,
         }
     }
 }
@@ -240,13 +244,14 @@ async fn start_node_with(
         stale_node_grace,
         process_only,
         council_size_cap,
+        data_root: node_data_root,
     } = setup;
     let wired = start_wired_node(WiredNodeOptions {
         name: name.to_string(),
         gossip_port,
         seeds,
         shutdown: shutdown.clone(),
-        data_root: data_root().to_path_buf(),
+        data_root: node_data_root.unwrap_or_else(|| data_root().to_path_buf()),
         stale_report_timeout_secs,
         stale_node_grace,
         metrics_rollup: Some(Duration::from_millis(500)),
@@ -1601,26 +1606,29 @@ async fn a_cold_move_carries_a_volume_and_its_data_to_another_node() {
     }
 }
 
-/// #657's exit test, on plain directories (`make test-cluster`; as root
-/// under `make test-linux` the same volume is a loop image): drain a node
-/// running a volume app with `--move-volumes`, and every write the app
-/// acknowledged before the drain is on the node it moved to. The leader
-/// requests the move itself, says which drain asked, and the drain
-/// finishes once the move has completed.
+/// #657's exit test: drain a node running a journaling volume app with
+/// `--move-volumes`, and every write the app acknowledged is on the node it
+/// moved to, whole. The app appends one journal entry at a time to its
+/// volume, syncs, and only then logs the entry as acknowledged in a file
+/// outside the volume; it keeps writing through the drain until the move
+/// stops it, and on the target it carries on from the entries it finds.
+/// The drain itself, as the API reports it, finishes.
 ///
 /// #659: while the move runs, `relish wtf` has the drain as a note that
 /// counts the replica moving cold, never as blocked; afterwards the
 /// timeline holds the leader's choice of a target and the move's life, and
 /// the node is recorded drained only after the move completed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
-async fn draining_with_move_volumes_carries_every_acknowledged_write() {
+async fn drain_exit_test(size: Option<&str>, root: Option<std::path::PathBuf>) {
     let shutdown = CancellationToken::new();
     let cluster_ports = lease_cluster_ports();
     let base = cluster_ports.base;
-    let n1 = start_node("j1", base, vec![], &shutdown).await;
-    let n2 = start_node("j2", base + 4, vec![local(base)], &shutdown).await;
-    let n3 = start_node("j3", base + 8, vec![local(base)], &shutdown).await;
+    let setup = || NodeSetup {
+        data_root: root.clone(),
+        ..NodeSetup::default()
+    };
+    let n1 = start_node_with("j1", base, vec![], &shutdown, None, setup()).await;
+    let n2 = start_node_with("j2", base + 4, vec![local(base)], &shutdown, None, setup()).await;
+    let n3 = start_node_with("j3", base + 8, vec![local(base)], &shutdown, None, setup()).await;
     let nodes = [&n1, &n2, &n3];
     let ready = wait_until(Duration::from_secs(30), || {
         nodes.iter().any(|n| *n.thinks_leader.borrow())
@@ -1628,27 +1636,35 @@ async fn draining_with_move_volumes_carries_every_acknowledged_write() {
     .await;
     assert!(ready, "no leader elected");
     tokio::time::sleep(Duration::from_secs(3)).await;
+    let data_root = root.clone().unwrap_or_else(|| data_root().to_path_buf());
+    let volume_on = |node: &str| data_root.join(node).join("volumes/default/db/data");
 
-    let db = r#"
+    let outside = tempfile::tempdir().unwrap();
+    let acks = outside.path().join("acknowledged");
+    let size_line = size.map_or(String::new(), |size| format!("size = \"{size}\"\n"));
+    let db = format!(
+        r#"
         [app.db]
         image = "db:v1"
-        command = ["sleep", "600"]
+        command = ["/bin/sh", "-c", "v=$RELIABURGER_TEST_MOUNT_DATA; mkdir -p $v/journal; i=$(ls $v/journal | wc -l); while :; do i=$((i+1)); echo \"write $i\" > $v/journal/$i; sync; echo $i >> $ACKS; sleep 0.05; done"]
+        [app.db.env]
+        ACKS = "{}"
         [[app.db.volumes]]
         path = "/data"
-    "#;
-    let source = apply_until_live(&n1, &nodes, db, "db").await[0].clone();
-    let volume = volume_on(&source, "db");
-    let provisioned = wait_until(Duration::from_secs(15), || volume.is_dir()).await;
-    assert!(provisioned, "{} was never provisioned", volume.display());
-    // The app's journal: every write here is acknowledged (synced) before
-    // the drain starts.
-    std::fs::create_dir_all(volume.join("journal")).unwrap();
-    let acknowledged: Vec<(String, Vec<u8>)> = (1..=20)
-        .map(|n| (format!("{n:06}"), format!("write {n}\n").into_bytes()))
-        .collect();
-    for (name, contents) in &acknowledged {
-        acknowledged_write(&volume.join("journal").join(name), contents);
-    }
+        {size_line}
+    "#,
+        acks.display()
+    );
+    let source = apply_until_live(&n1, &nodes, &db, "db").await[0].clone();
+    let acknowledged = || -> Vec<u64> {
+        std::fs::read_to_string(&acks)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect()
+    };
+    let writing = wait_until(Duration::from_secs(20), || acknowledged().len() >= 20).await;
+    assert!(writing, "the app never acknowledged 20 writes on {source}");
 
     let leader = nodes
         .iter()
@@ -1678,9 +1694,11 @@ async fn draining_with_move_volumes_carries_every_acknowledged_write() {
         "{response:?}"
     );
 
-    // The leader requests the move; it completes on another node.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(150);
-    let mut target = None;
+    // The drain, as the API reports it, finishes, with the app on another
+    // node, moved by a move the drain asked for.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let mut drained = None;
+    let mut last = String::new();
     let mut cold_notes: Vec<String> = Vec::new();
     while tokio::time::Instant::now() < deadline {
         let live = nodes_with_live(&nodes, "db").await;
@@ -1707,45 +1725,74 @@ async fn draining_with_move_volumes_carries_every_acknowledged_write() {
                     .map(|ok| ok.description.clone()),
             );
         }
-        let listing = n1.client.moves().await.expect("move listing");
-        if let Some(done) = listing
-            .moves
-            .iter()
-            .find(|m| m.phase == reliaburger::moves::MovePhase::Completed && m.source.0 == source)
+        // The drain as the leader answers it: its desired state and the
+        // drained node's fresh report, as the API's status route reads
+        // them. These nodes run no task executor, so no job chunks: the
+        // route itself would wait for a task sync that never comes.
+        let leading = nodes.iter().find(|n| *n.thinks_leader.borrow()).unwrap();
+        let desired = leading
+            .handle
+            .council
+            .as_ref()
+            .unwrap()
+            .desired_state()
+            .await;
+        let activity = reliaburger::cluster::drain::node_activity(
+            &leading._wired.aggregated_rx.borrow(),
+            &reliaburger::meat::NodeId::new(&source),
+            Some(Default::default()),
+            reliaburger::cluster::drain::NodePresence::Present,
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let status = reliaburger::cluster::drain::status(&desired, &source, now, activity);
+        last = format!("{live:?} {status:?}");
+        if let Some(status) = status
+            && status.phase == reliaburger::cluster::drain::DrainPhase::Drained
+            && live.len() == 1
+            && live[0] != source
         {
-            assert_eq!(done.requested_by, format!("drain {source}"));
-            if live == [done.target.0.clone()] {
-                target = Some(done.target.0.clone());
-                break;
-            }
+            drained = Some(live[0].clone());
+            break;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    let target = target.expect("the drain's cold move never completed");
-    assert_ne!(target, source);
+    let target = drained.unwrap_or_else(|| panic!("the drain never finished: {last}"));
+    let listing = n1.client.moves().await.unwrap();
+    let moved = listing
+        .moves
+        .iter()
+        .find(|m| m.source.0 == source && m.phase == reliaburger::moves::MovePhase::Completed)
+        .expect("the drain's move completed");
+    assert_eq!(moved.requested_by, format!("drain {source}"));
+    assert_eq!(
+        moved.cause,
+        reliaburger::moves::MoveCause::Drain {
+            node: source.clone()
+        }
+    );
+    assert_eq!(moved.target.0, target);
 
-    let moved = volume_on(&target, "db");
-    for (name, contents) in &acknowledged {
+    // The app carries on on the target; then every write it acknowledged,
+    // before the drain, during it and after, is there, whole.
+    let before = acknowledged().len();
+    let resumed = wait_until(Duration::from_secs(30), || {
+        acknowledged().len() >= before + 5
+    })
+    .await;
+    assert!(resumed, "the app never wrote again on {target}");
+    let journal = volume_on(&target).join("journal");
+    for entry in acknowledged() {
+        let contents = std::fs::read_to_string(journal.join(entry.to_string()))
+            .unwrap_or_else(|error| panic!("acknowledged write {entry} is missing: {error}"));
         assert_eq!(
-            &std::fs::read(moved.join("journal").join(name)).unwrap(),
             contents,
-            "acknowledged write {name} reached {target}"
+            format!("write {entry}\n"),
+            "write {entry} is torn"
         );
     }
-    let desired = leader.desired_state().await;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let drain = reliaburger::cluster::drain::status(
-        &desired,
-        &source,
-        now,
-        Some(reliaburger::cluster::drain::NodeActivity::default()),
-    )
-    .unwrap();
-    assert!(drain.moving_cold.is_empty(), "{drain:?}");
-    assert!(drain.blocked.is_empty(), "{drain:?}");
 
     // #659: what `wtf` said while the replica moved.
     let note = cold_notes
@@ -1847,6 +1894,84 @@ async fn draining_with_move_volumes_carries_every_acknowledged_write() {
             c.shutdown().await.ok();
         }
     }
+    // A sized volume is a loop image mounted under the nodes' data, and
+    // loop mounts outlive their app: unmount every copy (the live ones, the
+    // tombstone), or the scratch directory can't be removed. As root a
+    // workload's identity directory is a tmpfs mount too.
+    if size.is_some() {
+        for node in ["j1", "j2", "j3"] {
+            let volumes = data_root.join(node).join("volumes");
+            let mounted = std::fs::read_dir(volumes.join("default/db"))
+                .into_iter()
+                .chain(std::fs::read_dir(volumes.join(".identity")))
+                .flatten()
+                .flatten();
+            for entry in mounted {
+                if entry.path().is_dir() {
+                    let _ = std::process::Command::new("umount")
+                        .arg(entry.path())
+                        .status();
+                }
+            }
+        }
+    }
+}
+
+/// #657's exit test on plain directories.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn draining_with_move_volumes_carries_every_acknowledged_write() {
+    drain_exit_test(None, None).await;
+}
+
+/// #657's exit test on loop-ext4 volumes: sized, as root on Linux.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires Linux root for loop volumes; run with make test-linux"]
+async fn drain_exit_on_a_loop_volume_carries_every_acknowledged_write() {
+    assert!(nix::unistd::geteuid().is_root(), "needs root");
+    drain_exit_test(Some("64Mi"), None).await;
+}
+
+/// #657's exit test on Btrfs: the nodes keep their data on a Btrfs
+/// filesystem, so the sized volume is a subvolume under a quota.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+async fn btrfs_drain_exit_carries_every_acknowledged_write() {
+    assert!(nix::unistd::geteuid().is_root(), "needs root");
+    assert!(
+        std::env::var("RELIABURGER_BTRFS_TESTS").is_ok(),
+        "set RELIABURGER_BTRFS_TESTS=1 after provisioning Btrfs tools and root access"
+    );
+    let scratch = tempfile::tempdir().unwrap();
+    let image = scratch.path().join("btrfs.img");
+    let mount = scratch.path().join("mnt");
+    std::fs::create_dir_all(&mount).unwrap();
+    for (program, args) in [
+        ("truncate", vec!["-s", "2G", image.to_str().unwrap()]),
+        ("mkfs.btrfs", vec!["-q", image.to_str().unwrap()]),
+        (
+            "mount",
+            vec![
+                "-o",
+                "loop",
+                image.to_str().unwrap(),
+                mount.to_str().unwrap(),
+            ],
+        ),
+    ] {
+        let status = std::process::Command::new(program)
+            .args(&args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{program} {args:?} failed");
+    }
+    drain_exit_test(Some("64Mi"), Some(mount.clone())).await;
+    let _ = std::process::Command::new("umount")
+        .arg("-l")
+        .arg(&mount)
+        .status();
 }
 
 /// #657 step 4 (step 2 review, S2-5): a source outside the council (a

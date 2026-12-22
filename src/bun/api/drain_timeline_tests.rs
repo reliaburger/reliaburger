@@ -169,14 +169,13 @@ impl Leader {
         desired: crate::council::types::DesiredState,
         now: u64,
     ) -> crate::council::types::DesiredState {
-        use crate::cluster::drain::ColdMovePlan;
         let mut cache = ClusterStateCache::new();
         for name in NODES {
             cache.set_node(idle_node(name));
         }
         crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
         let alive = NODES.map(NodeId::new).into_iter().collect();
-        let plans = crate::cluster::drain::cold_move_plans(
+        let plan = crate::cluster::drain::cold_move_plan(
             &desired,
             &cache,
             &alive,
@@ -184,16 +183,13 @@ impl Leader {
             false,
             now * 1000,
         );
-        let mut chosen = Vec::new();
-        let mut waiting = Vec::new();
-        for plan in plans {
-            match plan {
-                ColdMovePlan::Request { change, choice } => {
-                    self.council.write(RaftRequest::Move(change)).await.unwrap();
-                    chosen.push(choice);
-                }
-                ColdMovePlan::Waits(wait) => waiting.push(wait),
-            }
+        let waiting = plan.waiting;
+        let chosen = plan.choices;
+        for change in plan.requests {
+            self.council
+                .write(RaftRequest::Move(Box::new(change)))
+                .await
+                .unwrap();
         }
         let desired = if chosen.is_empty() {
             desired

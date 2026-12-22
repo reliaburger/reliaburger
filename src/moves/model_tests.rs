@@ -221,6 +221,7 @@ impl Simulation {
             rollout_in_flight: false,
             max_unavailable: 1,
             others_unavailable: 0,
+            step_held: false,
         }
     }
 
@@ -608,6 +609,7 @@ impl Simulation {
                             target: node_id(target),
                             mode: MoveMode::Cold,
                             requested_by: "operator".into(),
+                            cause: crate::moves::MoveCause::Operator,
                             transport: crate::moves::VolumeTransport::NodeCertificates,
                             at_unix_ms: self.now_ms,
                         },
@@ -783,6 +785,7 @@ fn start_move(simulation: &mut Simulation, target: usize) {
                 target: node_id(target),
                 mode: MoveMode::Cold,
                 requested_by: "operator".into(),
+                cause: crate::moves::MoveCause::Operator,
                 transport: crate::moves::VolumeTransport::NodeCertificates,
                 at_unix_ms: at,
             },

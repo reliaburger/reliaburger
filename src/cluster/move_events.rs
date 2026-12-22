@@ -38,8 +38,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::drain::{NoTarget, TargetChoice, TurnedDown, drain_of_request};
-use super::drain_events::{CHANGE_KEY, count, duration_words, instance, list_words};
+use super::drain::{ColdMoveWait, TargetChoice, drain_of_request};
+use super::drain_events::{CHANGE_KEY, count, duration_words, instance};
 use crate::bun::decisions::Decision;
 use crate::bun::events::{EventKind, EventSeverity};
 use crate::meat::types::AppId;
@@ -49,9 +49,6 @@ use crate::moves::{MoveId, MovePhase, MoveRecord, Moves, Replica};
 /// entry's detail may hold. A reason can come from a node's report, so it
 /// isn't trusted to be short.
 const REASON_BYTES_MAX: usize = crate::bun::decisions::EVIDENCE_VALUE_BYTES_MAX;
-
-/// How many nodes a "no target" decision names before it counts the rest.
-const NODES_LISTED: usize = 4;
 
 /// One thing to record about a move.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,7 +147,7 @@ impl MoveObserver {
     /// cold that have no node to go to, that wasn't waiting the last time
     /// this leader planned. One decision per wait: a replica that keeps
     /// waiting says so once. The first plan as leader only remembers.
-    pub fn observe_waiting(&mut self, waiting: &[NoTarget]) -> Vec<MoveEvent> {
+    pub fn observe_waiting(&mut self, waiting: &[ColdMoveWait]) -> Vec<MoveEvent> {
         let now: BTreeSet<(String, Replica)> = waiting
             .iter()
             .map(|wait| (wait.draining.clone(), wait.replica.clone()))
@@ -382,9 +379,9 @@ pub fn target_chosen_event(choice: &TargetChoice, id: Option<MoveId>) -> MoveEve
     if let Some(id) = id {
         decision = decision.with("move", id);
     }
-    if !choice.refused.is_empty() {
-        let refused: Vec<String> = choice.refused.iter().map(|node| node.0.clone()).collect();
-        decision = decision.with("refused", refused.join(", "));
+    if !choice.sat_out.is_empty() {
+        let sat_out: Vec<String> = choice.sat_out.iter().map(|node| node.0.clone()).collect();
+        decision = decision.with("sat_out", sat_out.join(", "));
     }
     let named = id.map(|id| format!(" (move {id})")).unwrap_or_default();
     MoveEvent {
@@ -400,39 +397,13 @@ pub fn target_chosen_event(choice: &TargetChoice, id: Option<MoveId>) -> MoveEve
     }
 }
 
-/// Why a node couldn't take a drain's cold move, in words.
-fn turned_down_words(why: TurnedDown) -> &'static str {
-    match why {
-        TurnedDown::NotAlive => "isn't alive",
-        TurnedDown::Draining => "is draining",
-        TurnedDown::Retired => "is retired",
-        TurnedDown::Cordoned => "is cordoned",
-        TurnedDown::CannotRun => "can't run it",
-        TurnedDown::HoldsReplica => "holds a replica of the app",
-        TurnedDown::Refused => "refused this move earlier in the drain",
-    }
-}
-
-/// A replica a drain wants to move cold that no node can take.
-fn no_target_event(wait: &NoTarget) -> MoveEvent {
+/// A replica a drain wants to move cold that no node can take, with the
+/// leader's own reason ([`ColdMoveWait::reason`]).
+fn no_target_event(wait: &ColdMoveWait) -> MoveEvent {
     let app = &wait.replica.app;
     let replica = replica_name(&wait.replica);
-    let mut nodes: Vec<String> = wait
-        .turned_down
-        .iter()
-        .take(NODES_LISTED)
-        .map(|(node, why)| format!("{node} {}", turned_down_words(*why)))
-        .collect();
-    if wait.turned_down.len() > NODES_LISTED {
-        nodes.push(format!("{} more", wait.turned_down.len() - NODES_LISTED));
-    }
-    let nodes = if nodes.is_empty() {
-        "there is no other node".to_string()
-    } else {
-        list_words(&nodes)
-    };
     let decision = Decision::new("placement.move_no_target")
-        .with(replica.clone(), format!("no node: {nodes}"))
+        .with(replica.clone(), clipped(&wait.reason))
         .with("draining", &wait.draining);
     MoveEvent {
         kind: EventKind::Placement,
@@ -440,9 +411,10 @@ fn no_target_event(wait: &NoTarget) -> MoveEvent {
         app: app.clone(),
         severity: EventSeverity::Warning,
         message: format!(
-            "{app} can't move cold off {} yet, which is draining: no node can take {replica} \
-             ({nodes}); the drain waits for one",
-            wait.draining
+            "{app} can't move cold off {} yet, which is draining: for {replica}, {}; the drain \
+             waits for one",
+            wait.draining,
+            clipped(&wait.reason)
         ),
         details: decision.into_details(),
     }
@@ -471,6 +443,7 @@ mod tests {
             volumes: vec!["/data".into()],
             sized_volumes: false,
             requested_by: "drain n1".into(),
+            cause: crate::moves::MoveCause::Drain { node: "n1".into() },
             requested_at_unix_ms: 200_000,
             changed_at_unix_ms: 242_500,
             imported_bytes: 0,
@@ -582,6 +555,7 @@ mod tests {
         let mut observer = leading();
         let mut asked = record(5, MovePhase::Requested);
         asked.requested_by = "alice".into();
+        asked.cause = crate::moves::MoveCause::Operator;
         asked.carries_volumes = false;
         asked.volumes.clear();
         let events = observer.observe(&moves(&[asked]));
@@ -734,7 +708,7 @@ mod tests {
             placements: 2,
             admissible: 2,
             runner_up: Some(NodeId::new("n2")),
-            refused: vec![NodeId::new("n4")],
+            sat_out: vec![NodeId::new("n4")],
         }
     }
 
@@ -758,33 +732,33 @@ mod tests {
         );
         assert_eq!(event.details["draining"], "n1");
         assert_eq!(event.details["move"], "m4");
-        assert_eq!(event.details["refused"], "n4");
+        assert_eq!(event.details["sat_out"], "n4");
 
         let mut only = choice();
         only.admissible = 1;
         only.runner_up = None;
-        only.refused.clear();
+        only.sat_out.clear();
         let event = target_chosen_event(&only, None);
         assert_eq!(
             event.message,
             "moving default/db cold off n1, which is draining: default__db-0 goes to n3, the \
              only node that can take it"
         );
-        assert!(!event.details.contains_key("refused"));
+        assert!(!event.details.contains_key("sat_out"));
         assert!(!event.details.contains_key("move"));
     }
 
-    fn wait() -> NoTarget {
-        NoTarget {
+    fn wait() -> ColdMoveWait {
+        ColdMoveWait {
             draining: "n1".into(),
             replica: Replica {
                 app: AppId::new("db", "default"),
                 ordinal: 0,
             },
-            turned_down: vec![
-                (NodeId::new("n2"), TurnedDown::HoldsReplica),
-                (NodeId::new("n3"), TurnedDown::Cordoned),
-            ],
+            target: None,
+            reason: "no node can take it: every other node is down, draining, cordoned, \
+                     retired, full or already holds the app"
+                .into(),
         }
     }
 
@@ -803,15 +777,16 @@ mod tests {
         assert_eq!(event.node, "n1");
         assert_eq!(
             event.message,
-            "default/db can't move cold off n1 yet, which is draining: no node can take \
-             default__db-0 (n2 holds a replica of the app and n3 is cordoned); the drain waits \
-             for one"
+            "default/db can't move cold off n1 yet, which is draining: for default__db-0, no \
+             node can take it: every other node is down, draining, cordoned, retired, full or \
+             already holds the app; the drain waits for one"
         );
         assert_eq!(event.details["rule"], "placement.move_no_target");
         assert_eq!(event.details["draining"], "n1");
         assert_eq!(
             event.details["default__db-0"],
-            "no node: n2 holds a replica of the app and n3 is cordoned"
+            "no node can take it: every other node is down, draining, cordoned, retired, full \
+             or already holds the app"
         );
         assert!(observer.observe_waiting(&[wait()]).is_empty());
         assert!(observer.observe_waiting(&[]).is_empty());

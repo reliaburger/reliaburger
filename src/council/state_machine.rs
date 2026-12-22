@@ -536,73 +536,7 @@ impl StateMachineInner {
 
     /// What desired state says about a move's app, for its admission.
     fn move_admission(&self, change: &crate::moves::MoveChange) -> crate::moves::Admission {
-        let (replica, target) = match change {
-            crate::moves::MoveChange::Request {
-                replica, target, ..
-            } => (replica.clone(), Some(target.clone())),
-            crate::moves::MoveChange::Advance { id, .. }
-            | crate::moves::MoveChange::Progress { id, .. }
-            | crate::moves::MoveChange::Cancel { id, .. }
-            | crate::moves::MoveChange::Resolve { id, .. }
-            | crate::moves::MoveChange::RecoveryRequired { id, .. } => {
-                match self.state.moves.records.get(id) {
-                    Some(record) => (record.replica.clone(), Some(record.target.clone())),
-                    None => (
-                        crate::moves::Replica {
-                            app: crate::meat::types::AppId::new("", ""),
-                            ordinal: 0,
-                        },
-                        None,
-                    ),
-                }
-            }
-        };
-        let spec = self.state.apps.get(&replica.app);
-        let source = self.placed_on(&replica);
-        let volume_sharers = self
-            .state
-            .scheduling
-            .get(&replica.app)
-            .is_some_and(|placements| {
-                placements.iter().any(|placement| {
-                    placement.ordinal != replica.ordinal
-                        && (Some(&placement.node_id) == source.as_ref()
-                            || Some(&placement.node_id) == target.as_ref())
-                })
-            });
-        crate::moves::Admission {
-            volume_sharers,
-            volumes: spec
-                .map(crate::bun::volume_retirement::declared_managed_volumes)
-                .unwrap_or_default(),
-            sized_volumes: spec.is_some_and(|spec| {
-                spec.volumes
-                    .iter()
-                    .any(|volume| volume.source.is_none() && volume.size.is_some())
-            }),
-            placed_on: self.placed_on(&replica),
-            spec_fingerprint: spec.map(crate::meat::deploy_types::rollout_fingerprint),
-            managed_volumes: spec
-                .is_some_and(|spec| spec.volumes.iter().any(|volume| volume.source.is_none())),
-            host_paths: spec.is_some_and(crate::cluster::orchestrate::has_host_path_volume),
-            daemon_set: spec
-                .is_some_and(|spec| matches!(spec.replicas, crate::config::Replicas::DaemonSet)),
-            target_retired: target.as_ref().is_some_and(|target| {
-                self.state
-                    .security_state
-                    .crl
-                    .retired_nodes
-                    .contains_key(&target.0)
-            }),
-            target_cordoned: target
-                .as_ref()
-                .is_some_and(|target| self.state.cordons.is_cordoned(&target.0)),
-            rollout_in_flight: crate::moves::rollout_in_flight(&self.state, &replica.app),
-            max_unavailable: spec.map_or(1, |spec| {
-                crate::meat::deploy_types::DeployConfig::for_app(spec).max_unavailable
-            }),
-            others_unavailable: self.others_unavailable(&replica.app),
-        }
+        crate::moves::admission(&self.state, change)
     }
 
     /// Cancel the live move of `stop`'s replica from `node`, if it hasn't
@@ -668,26 +602,6 @@ impl StateMachineInner {
         if held && let Some(rollouts) = self.state.rollouts.get_mut(app) {
             rollouts.release_move(id.0);
         }
-    }
-
-    /// What the app's steps other than its moves' spend of its
-    /// `max_unavailable`: a rollout's and a drain's. Moves are counted by
-    /// the moves record itself.
-    fn others_unavailable(&self, app: &crate::meat::types::AppId) -> u32 {
-        self.state.rollouts.get(app).map_or(0, |rollouts| {
-            let moves: u32 = rollouts
-                .relocating
-                .iter()
-                .filter(|step| {
-                    matches!(
-                        step.holder,
-                        crate::meat::deploy_types::StepHolder::Move { .. }
-                    )
-                })
-                .map(|step| step.unavailable)
-                .sum();
-            rollouts.unavailable_in_flight().saturating_sub(moves)
-        })
     }
 
     /// The node a replica's ordinal is placed on, if it is.
@@ -16139,6 +16053,7 @@ mod tests {
             target: NodeId::new(target),
             mode: crate::moves::MoveMode::Cold,
             requested_by: "alice".into(),
+            cause: crate::moves::MoveCause::Operator,
             transport: crate::moves::VolumeTransport::NodeCertificates,
             at_unix_ms: 1,
         }))
@@ -16296,6 +16211,31 @@ mod tests {
             });
         let reason = refusal(inner.apply_request(&move_request(&app_id, 1, "b", "d")));
         assert!(reason.contains("may have 1 down at once"), "{reason}");
+    }
+
+    /// #657 step 4 review, D2: a replica a drain is already surging off its
+    /// node (it holds a drain step) can't be moved too; the move would hold
+    /// no step of its own and spend the app's budget once for two.
+    #[test]
+    fn a_replica_a_drain_is_relocating_cannot_be_moved_as_well() {
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b", "c"]);
+        inner
+            .state
+            .rollouts
+            .entry(app_id.clone())
+            .or_default()
+            .relocating
+            .push(crate::meat::deploy_types::ReplicaStep {
+                ordinal: 1,
+                from: "b".into(),
+                holder: crate::meat::deploy_types::StepHolder::Drain,
+                unavailable: 0,
+                surge: 1,
+                granted_at_unix_ms: 1,
+            });
+        let reason = refusal(inner.apply_request(&move_request(&app_id, 1, "b", "d")));
+        assert!(reason.contains("already being relocated"), "{reason}");
     }
 
     /// A forced drain that moves volumes stops a volume replica in place:

@@ -571,8 +571,14 @@ Some work can't move, and the drain names it instead of breaking it:
   volume travels, and it starts there (see "Moving a replica" above). Its
   move is in `relish move status`, requested by `drain NODE`, and `relish
   drain status` lists it as moving cold, with its move and phase, until the
-  move completes. A move that needs recovery holds the drain until you
-  resolve it. `--move-volumes` is your choice to stop a stateful app for the
+  move completes. Any move off the node that has activated holds the drain
+  the same way, whoever asked for it, with or without `--move-volumes`. A
+  move that needs recovery holds the drain until you resolve it; a released
+  one doesn't, but `relish drain status` names it first: don't wipe the
+  node until that replica runs healthy elsewhere, since its last good copy
+  may be the tombstone the move left there, which the status names.
+  A replica a drain or a rollout is already relocating can't be moved as
+  well. `--move-volumes` is your choice to stop a stateful app for the
   move; a host path still blocks. With `--force` as well, a replica whose
   move hasn't activated is stopped in place instead, its move cancelled; an
   activated move is never interrupted.

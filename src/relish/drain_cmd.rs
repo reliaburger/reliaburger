@@ -344,6 +344,27 @@ pub fn render_status(status: &DrainStatus) -> String {
         "{}: {} (started by {}{when})",
         status.node, status.phase, status.set_by,
     );
+    // First: what the operator must not lose by wiping the node.
+    for released in &status.released {
+        let copies: Vec<String> = released
+            .tombstones
+            .iter()
+            .map(|tombstone| format!("{} on {}", tombstone.path, tombstone.node))
+            .collect();
+        let _ = writeln!(
+            text,
+            "  released {}/{} replica {} (move {}): don't wipe {} until {}#{} runs healthy \
+             elsewhere; its last good copy is the tombstone at {}",
+            released.app.namespace,
+            released.app.name,
+            released.ordinal,
+            released.move_id,
+            status.node,
+            released.app.name,
+            released.ordinal,
+            copies.join(", ")
+        );
+    }
     if status.force {
         let _ = writeln!(
             text,
@@ -492,11 +513,13 @@ mod tests {
             started_at_unix_secs: 1_000,
             deadline_unix_secs: 2_800,
             force: false,
+            move_volumes: false,
             moving: vec![DrainWorkload {
                 app: AppId::new("web", "default"),
                 ordinal: 1,
             }],
             moving_cold: Vec::new(),
+            released: Vec::new(),
             blocked: vec![BlockedWorkload {
                 app: AppId::new("db", "default"),
                 ordinal: 0,
@@ -750,6 +773,29 @@ mod tests {
             render_cordoned(&answer),
             "node-2 cordoned by an operator (set by alice): it takes no new work, and what it \
              runs stays (relish drain node-2 moves it)"
+        );
+    }
+
+    /// #657 step 4 review: a released move off the node comes first, with
+    /// where its replica's last good copy is.
+    #[test]
+    fn a_released_move_is_named_first_with_its_tombstone() {
+        let mut status = draining();
+        status.released = vec![crate::cluster::drain::ReleasedMove {
+            app: AppId::new("db", "default"),
+            ordinal: 0,
+            move_id: crate::moves::MoveId(4),
+            tombstones: vec![crate::cluster::drain::TombstoneRef {
+                node: "node-2".into(),
+                path: "/data.move-tombstone-m4-e1".into(),
+            }],
+        }];
+        let text = render_status(&status);
+        let second = text.lines().nth(1).unwrap();
+        assert!(
+            second.contains("don't wipe node-2 until db#0 runs healthy elsewhere")
+                && second.contains("/data.move-tombstone-m4-e1 on node-2"),
+            "{text}"
         );
     }
 

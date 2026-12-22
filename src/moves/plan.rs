@@ -353,6 +353,7 @@ mod tests {
             carries_volumes: false,
             volumes: Vec::new(),
             requested_by: "alice".into(),
+            cause: crate::moves::MoveCause::Operator,
             requested_at_unix_ms: 1_000,
             changed_at_unix_ms: 1_000,
             imported_bytes: 0,
@@ -468,6 +469,7 @@ mod tests {
                         rollout_in_flight: false,
                         max_unavailable: 1,
                         others_unavailable: 0,
+                        step_held: false,
                     };
                     moves.apply(&change, &unread).unwrap();
                 }

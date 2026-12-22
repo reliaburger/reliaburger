@@ -10652,6 +10652,32 @@
             "tests/support/cluster.rs",
             "src/cluster/drain.rs"
           ]
+        },
+        {
+          "id": "issue-657-drain_exit_on_a_loop_volume_carries_every_acknowledged_write",
+          "binary": "reliaburger::placement",
+          "test": "drain_exit_on_a_loop_volume_carries_every_acknowledged_write",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs",
+            "src/cluster/drain.rs"
+          ]
+        },
+        {
+          "id": "issue-657-btrfs_drain_exit_carries_every_acknowledged_write",
+          "binary": "reliaburger::placement",
+          "test": "btrfs_drain_exit_carries_every_acknowledged_write",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs",
+            "src/cluster/drain.rs"
+          ]
         }
       ],
       "refused_paths": [

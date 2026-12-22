@@ -981,8 +981,10 @@ mod tests {
             started_at_unix_secs: 1_000,
             deadline_unix_secs: 1_000 + 1_800,
             force: false,
+            move_volumes: false,
             moving: Vec::new(),
             moving_cold: Vec::new(),
+            released: Vec::new(),
             blocked: Vec::new(),
             stopped: Vec::new(),
             stays: Vec::new(),
@@ -1541,6 +1543,8 @@ mod tests {
             phase: at.map(|(_, phase, _)| phase),
             target: at.map(|(_, _, target)| target.to_string()),
             since_unix_ms: at.map(|_| 1_000_000),
+            requested_by: at.map(|_| "drain n1".to_string()),
+            cause: at.map(|_| crate::moves::MoveCause::Drain { node: "n1".into() }),
         }
     }
 

@@ -388,11 +388,24 @@ leader's scheduler requests a cold move for it each pass
 scheduler's own filter admits (`passes_filter`, so not cordoned) that
 gossip calls alive, isn't draining or retired, holds no replica of the app
 and hasn't refused this replica's move during the drain (a cancelled move to
-it); the one with the fewest placements. The move says `requested_by: drain
-NODE`. `DrainStatus::moving_cold` lists each such replica with its move id,
+it); the one with the fewest placements. The move's `cause` is `Drain {
+node }` (an operator's is `Operator`), and `requested_by` says `drain NODE`
+for people. The leader asks the council's own admission first and logs why
+a replica waits only when the reason changes. `DrainStatus::moving_cold` lists each such replica with its move id,
 phase, target and when the phase began, until the move completes, including
-after activation; a move waiting for recovery, or released, keeps the drain
-from finishing. A forced drain stops a replica in place and cancels its move
+after activation. The drain knows a move off its node by the move's source,
+never by comparing the leader's clock with the drain's: every activated,
+uncompleted move from the node holds the drain, whoever asked for it. One
+waiting for recovery keeps it from finishing (the council never forgets
+such a move); a released one doesn't, as the source's copy is set aside,
+but `DrainStatus::released` names it, with its tombstones, while it is
+still the replica's latest move: wiping the node would lose what may be
+the replica's last good copy. The leader asks the council's own admission
+(`moves::admission`, `Moves::admissible`) before it writes a drain's move,
+so a request it would refuse costs no Raft entry.
+The node a replica's last move was cancelled to sits out one request,
+unless it's the only one that can take it. A move of a replica that already
+holds a drain's or a rollout's step is refused (`Relocating`). A forced drain stops a replica in place and cancels its move
 in the same entry, unless the move has activated, which is never
 interrupted.
 

@@ -8512,8 +8512,10 @@ pub(super) mod tests {
             started_at_unix_secs: DRAIN_STARTED,
             deadline_unix_secs: DRAIN_STARTED + 45,
             force: false,
+            move_volumes: false,
             moving: Vec::new(),
             moving_cold: Vec::new(),
+            released: Vec::new(),
             blocked: Vec::new(),
             stopped: Vec::new(),
             stays: Vec::new(),
@@ -8955,6 +8957,10 @@ pub(super) mod tests {
             phase: at.map(|(_, phase, _)| phase),
             target: at.map(|_| "node-b".to_string()),
             since_unix_ms: at.map(|(_, _, since_secs)| since_secs * 1000),
+            requested_by: at.map(|_| "drain node-3".to_string()),
+            cause: at.map(|_| crate::moves::MoveCause::Drain {
+                node: "node-3".into(),
+            }),
         }
     }
 

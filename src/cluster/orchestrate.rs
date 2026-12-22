@@ -360,6 +360,9 @@ pub fn spawn_leader_scheduler(
         // since this leader first saw the step (#3081). Leader-local: a new
         // leader starts it empty.
         let mut carried_reports = super::rollout::CarriedReports::<tokio::time::Instant>::default();
+        // Why each replica a drain would move cold waits, as last logged.
+        let mut cold_move_waits: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
         'tick: loop {
             let capacity_request = tokio::select! {
@@ -617,7 +620,7 @@ pub fn spawn_leader_scheduler(
             let cold_moves = {
                 let mut cache = build_cluster_cache(&members, &reports);
                 crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
-                crate::cluster::drain::cold_move_plans(
+                crate::cluster::drain::cold_move_plan(
                     &desired,
                     &cache,
                     &alive,
@@ -626,21 +629,24 @@ pub fn spawn_leader_scheduler(
                     unix_now_ms(),
                 )
             };
+            // Why a replica waits is logged when it changes, not every pass.
+            let waits: std::collections::BTreeMap<String, String> = cold_moves
+                .waiting
+                .iter()
+                .map(|wait| (wait.replica.to_string(), wait.reason.clone()))
+                .collect();
+            for (replica, reason) in &waits {
+                if cold_move_waits.get(replica) != Some(reason) {
+                    crate::diag!("scheduler: a drain's cold move of {replica} waits: {reason}");
+                }
+            }
+            cold_move_waits = waits;
             // What the leader decided about them, for the timeline (#659).
             let mut targets_chosen = Vec::new();
-            let mut no_target = Vec::new();
-            for plan in cold_moves {
-                let (change, choice) = match plan {
-                    crate::cluster::drain::ColdMovePlan::Request { change, choice } => {
-                        (change, choice)
-                    }
-                    crate::cluster::drain::ColdMovePlan::Waits(waiting) => {
-                        no_target.push(waiting);
-                        continue;
-                    }
-                };
+            let no_target = cold_moves.waiting;
+            for (change, choice) in cold_moves.requests.into_iter().zip(cold_moves.choices) {
                 wrote = true;
-                let request = RaftRequest::Move(change);
+                let request = RaftRequest::Move(Box::new(change));
                 match council.write_within(SCHEDULER_WRITE_TIMEOUT, request).await {
                     Ok(CouncilResponse::Refused { reason }) => {
                         crate::diag!("scheduler: a drain's cold move was refused: {reason}");
@@ -1886,7 +1892,7 @@ pub(crate) async fn record_move_changes(
 pub(crate) async fn record_move_decisions(
     observer: &mut crate::cluster::move_events::MoveObserver,
     targets_chosen: &[crate::cluster::drain::TargetChoice],
-    no_target: &[crate::cluster::drain::NoTarget],
+    no_target: &[crate::cluster::drain::ColdMoveWait],
     moves: &crate::moves::Moves,
     now: u64,
     events: Option<&Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
@@ -10963,6 +10969,7 @@ image = "web:v1"
                 carries_volumes: false,
                 volumes: Vec::new(),
                 requested_by: "alice".into(),
+                cause: crate::moves::MoveCause::Operator,
                 requested_at_unix_ms: 1,
                 changed_at_unix_ms: 2,
                 imported_bytes: 0,
