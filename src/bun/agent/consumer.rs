@@ -296,8 +296,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
 
     /// Whether `id`'s registration on this node can stand for a fresh
     /// deploy's own (#3162): it's there, empty, at the asked port and
-    /// firewall, and, in a cluster, still the council's committed
-    /// allocation at the same port and VIP. Anything else goes through
+    /// firewall, not on its way out (a release that stopped halfway), and,
+    /// in a cluster, still the council's committed allocation at the same
+    /// port and VIP. Anything else goes through
     /// [`Self::register_local_service`]'s checks.
     pub(super) fn reusable_local_service(
         &self,
@@ -308,9 +309,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let Some(entry) = self.service_map.resolve(id) else {
             return false;
         };
+        // A service whose release stopped halfway is on its way out; the
+        // next fresh deploy's release finishes it.
         if entry.port != port
             || entry.firewall_allow_from != *firewall_allow_from
             || !entry.backends.is_empty()
+            || self.discovery_retirement_begun(id)
         {
             return false;
         }

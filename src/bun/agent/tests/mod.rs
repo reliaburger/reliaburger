@@ -16345,6 +16345,89 @@ async fn a_fresh_deploy_never_reuses_a_service_with_another_port_or_firewall() {
     assert!(register_remote(&mut agent, 8080, firewall).await.is_err());
 }
 
+/// #3162 review, round 2: a release can stop halfway. Its two journal
+/// writes can each outlast a turn, and an instance appearing between asks
+/// ends it early, with the journal at `Withdrawn` (or the allocation's
+/// removal in flight) and the entry still in the service map. Such a
+/// service is on its way out, never a fresh deploy's to reuse: the
+/// registration refuses, and the next fresh deploy's release finishes it.
+#[tokio::test]
+async fn a_fresh_deploy_never_reuses_a_service_whose_release_has_begun() {
+    let service = crate::onion::service_id::ServiceId::new("default", "remote");
+
+    let (mut agent, _root, _catalog) = clustered_allocation_fixture().await;
+    register_remote(&mut agent, 8080, None).await.unwrap();
+    agent
+        .write_discovery_inventory(
+            &service,
+            |next| {
+                for owner in &mut next.services {
+                    if owner.entry.namespace == "default" && owner.entry.app_name == "remote" {
+                        owner.phase = crate::bun::discovery_owners::ServicePhase::Withdrawn;
+                    }
+                }
+            },
+            None,
+            super::discovery_ownership::WriteOwner::ConsumerStep,
+        )
+        .await
+        .unwrap();
+    assert!(
+        register_remote(&mut agent, 8080, None).await.is_err(),
+        "reused a service the journal records as withdrawn"
+    );
+
+    let (mut agent, _root, _catalog) = clustered_allocation_fixture().await;
+    register_remote(&mut agent, 8080, None).await.unwrap();
+    agent.retired_discovery_services.insert(service.clone());
+    assert!(
+        register_remote(&mut agent, 8080, None).await.is_err(),
+        "reused a service whose allocation's removal is in flight"
+    );
+}
+
+/// #3162 review, round 2: a replica waiting on other nodes to confirm its
+/// retirement is still the app's on this node, so its service stays; once
+/// it's gone, the release runs.
+#[tokio::test]
+async fn releasing_an_empty_service_waits_for_a_deferred_retirement() {
+    let (mut agent, _, _, _grill) = test_agent_with_grill();
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = InstanceId(live_web_ids(&agent)[0].clone());
+    let service = crate::onion::service_id::ServiceId::new("default", "web");
+    // Withdrawn locally, as a deferred retirement is; only other nodes'
+    // confirmations are outstanding.
+    agent.service_map.remove_backend(&service, &id.0).unwrap();
+    agent.deferred_retirements.insert(id.clone());
+
+    let (reply, result) = oneshot::channel();
+    agent
+        .handle_deploy_op(DeployOp::ReleaseEmptyService {
+            app_name: "web".into(),
+            namespace: "default".into(),
+            reply,
+        })
+        .await;
+    result.await.unwrap().unwrap();
+    assert!(
+        agent.service_map.resolve(&service).is_some(),
+        "released the service under a deferred retirement"
+    );
+
+    agent.deferred_retirements.remove(&id);
+    agent.supervisor.retire_instance(&id).await;
+    let (reply, result) = oneshot::channel();
+    agent
+        .handle_deploy_op(DeployOp::ReleaseEmptyService {
+            app_name: "web".into(),
+            namespace: "default".into(),
+            reply,
+        })
+        .await;
+    result.await.unwrap().unwrap();
+    assert!(agent.service_map.resolve(&service).is_none());
+}
+
 /// #3162 review: a leftover service that still lists a backend isn't
 /// empty, so a fresh deploy doesn't inherit it; the registration refuses
 /// as it always did.
