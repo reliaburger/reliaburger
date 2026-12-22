@@ -283,9 +283,14 @@ pub(super) async fn node_drain_handler(
     // The record's message says what was asked, so the timeline reads
     // without opening the record (#659).
     let summary = format!(
-        "timeout {}{}",
+        "timeout {}{}{}",
         crate::cluster::drain_events::duration_words(timeout_secs),
-        if request.force { ", forced" } else { "" }
+        if request.force { ", forced" } else { "" },
+        if request.move_volumes {
+            ", moving volumes"
+        } else {
+            ""
+        }
     );
     crate::bun::audit::annotate(crate::bun::audit::AuditNote {
         details: std::collections::BTreeMap::from([

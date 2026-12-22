@@ -553,6 +553,8 @@ pub struct Compatibility {
 /// Drains in the timeline (#659): the `drain` event kind, which nodes
 /// exchange in `GET /v1/events` and a follower can't decode before this
 /// release. Nothing durable carries it: the audit log never records one.
+/// Moves in the timeline (#659): the `move` event kind, exchanged and
+/// undecodable before this release in the same way, and as little durable.
 /// One record for a forwarded call (#3143): a follower's forward to the
 /// leader carries `x-reliaburger-forwarded-client`, and the leader's answer
 /// `x-reliaburger-audited-by` once it has recorded the call; a follower that

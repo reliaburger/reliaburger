@@ -23,7 +23,8 @@ expression: "serde_json::json!({ \"kinds\": kinds, \"severities\": severities, }
     "placement",
     "autoscale",
     "cordon",
-    "drain"
+    "drain",
+    "move"
   ],
   "severities": [
     "info",

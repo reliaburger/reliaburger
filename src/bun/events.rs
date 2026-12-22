@@ -124,6 +124,8 @@ pub enum EventKind {
     Cordon,
     /// A node's drain started, timed out, finished or ended (#659).
     Drain,
+    /// A replica's move was requested, activated or ended (#659).
+    Move,
 }
 
 /// Importance of an event.

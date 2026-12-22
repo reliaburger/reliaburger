@@ -7,6 +7,11 @@
 //! cordon record and the drains, plans a pass over three nodes, commits it
 //! and records its decisions. Then it reads `/v1/events` and merges it as
 //! `relish timeline` does.
+//!
+//! The second test drains with `--move-volumes`. Its tick also records the
+//! moves and requests the drain's cold moves, as the loop does, and the test
+//! stands in for the two nodes of the move: it puts their reports where
+//! `POST /v1/moves/report` puts them and runs the leader's move round.
 
 use axum::body::Body;
 use http_body_util::BodyExt;
@@ -17,9 +22,10 @@ use super::*;
 use crate::bun::cluster_view::ClusterEvents;
 use crate::bun::events::EventStore;
 use crate::cluster::drain_events::DrainObserver;
+use crate::cluster::move_events::MoveObserver;
 use crate::cluster::orchestrate::{
     PassMembers, cordon_changes_since, plan_pass, record_cordon_events, record_drain_changes,
-    record_pass_events,
+    record_move_changes, record_move_decisions, record_pass_events,
 };
 use crate::council::RaftRequest;
 use crate::meat::cluster_state::{ClusterStateCache, NodeCapabilities, SchedulerNodeState};
@@ -51,19 +57,36 @@ async fn call(app: &Router, method: &str, uri: &str, bearer: &str, body: &str) -
 
 const NODES: [&str; 3] = ["node-1", "node-2", "node-3"];
 
+/// A node as the scheduler sees it before anything is placed on it.
+fn idle_node(name: &str) -> SchedulerNodeState {
+    SchedulerNodeState {
+        node_id: NodeId::new(name),
+        allocatable: Resources::new(4_000, 8 << 30, 0),
+        allocated: Resources::default(),
+        labels: Default::default(),
+        ready: true,
+        cordoned: false,
+        capabilities: NodeCapabilities::container_runtime(),
+        app_replicas: Default::default(),
+        uptime_secs: 86_400,
+        cached_images: Default::default(),
+    }
+}
+
 /// The leader's memory between ticks, and the ring it records into.
 struct Leader {
     council: Arc<crate::council::CouncilNode>,
     events: Arc<RwLock<EventStore>>,
     cordons: Option<crate::cluster::cordon::Cordons>,
     drains: DrainObserver,
+    moves: MoveObserver,
 }
 
 impl Leader {
     /// One tick of the leader's loop, as far as the timeline goes, at
-    /// `seconds_from_now` on its clock: the cordon record, the drains, then
-    /// a scheduling pass over three nodes that report every placed replica
-    /// as serving.
+    /// `seconds_from_now` on its clock: the cordon record, the moves, the
+    /// drains, the cold moves a drain asks for, then a scheduling pass over
+    /// three nodes that report every placed replica as serving.
     async fn tick(&mut self, seconds_from_now: u64) {
         let desired = self.council.desired_state().await;
         let changes = cordon_changes_since(&mut self.cordons, &desired.cordons);
@@ -83,6 +106,13 @@ impl Leader {
                 (node.clone(), Some(activity))
             })
             .collect();
+        record_move_changes(
+            &mut self.moves,
+            &desired.moves,
+            now + seconds_from_now,
+            Some(&self.events),
+        )
+        .await;
         record_drain_changes(
             &mut self.drains,
             &desired,
@@ -93,21 +123,13 @@ impl Leader {
         .await;
 
         let desired = self.grant_drain_steps(desired).await;
+        let desired = self
+            .request_cold_moves(desired, now + seconds_from_now)
+            .await;
 
         let mut cache = ClusterStateCache::new();
         for name in NODES {
-            cache.set_node(SchedulerNodeState {
-                node_id: NodeId::new(name),
-                allocatable: Resources::new(4_000, 8 << 30, 0),
-                allocated: Resources::default(),
-                labels: Default::default(),
-                ready: true,
-                cordoned: false,
-                capabilities: NodeCapabilities::container_runtime(),
-                app_replicas: Default::default(),
-                uptime_secs: 86_400,
-                cached_images: Default::default(),
-            });
+            cache.set_node(idle_node(name));
         }
         for (app, placements) in &desired.scheduling {
             for placement in placements {
@@ -137,6 +159,57 @@ impl Leader {
             .await
             .unwrap();
         record_pass_events(plan.provenance, plan.drain_moves, Some(&self.events)).await;
+    }
+
+    /// What the loop does before its pass for a drain that moves volumes
+    /// (#657): request each cold move the drain needs, and record what it
+    /// decided about them (#659). Answers the state to plan the pass from.
+    async fn request_cold_moves(
+        &mut self,
+        desired: crate::council::types::DesiredState,
+        now: u64,
+    ) -> crate::council::types::DesiredState {
+        use crate::cluster::drain::ColdMovePlan;
+        let mut cache = ClusterStateCache::new();
+        for name in NODES {
+            cache.set_node(idle_node(name));
+        }
+        crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
+        let alive = NODES.map(NodeId::new).into_iter().collect();
+        let plans = crate::cluster::drain::cold_move_plans(
+            &desired,
+            &cache,
+            &alive,
+            crate::moves::VolumeTransport::InsecureOptIn,
+            false,
+            now * 1000,
+        );
+        let mut chosen = Vec::new();
+        let mut waiting = Vec::new();
+        for plan in plans {
+            match plan {
+                ColdMovePlan::Request { change, choice } => {
+                    self.council.write(RaftRequest::Move(change)).await.unwrap();
+                    chosen.push(choice);
+                }
+                ColdMovePlan::Waits(wait) => waiting.push(wait),
+            }
+        }
+        let desired = if chosen.is_empty() {
+            desired
+        } else {
+            self.council.desired_state().await
+        };
+        record_move_decisions(
+            &mut self.moves,
+            &chosen,
+            &waiting,
+            &desired.moves,
+            now,
+            Some(&self.events),
+        )
+        .await;
+        desired
     }
 
     /// What the loop does before its pass since #3098: commit the tick's
@@ -254,6 +327,7 @@ async fn a_drain_through_the_api_reads_back_as_a_timeline() {
         events: Arc::clone(&events),
         cordons: None,
         drains: DrainObserver::default(),
+        moves: MoveObserver::default(),
     };
     // Only node-2 takes work while the apps are placed, so both land on it.
     for node in ["node-1", "node-3"] {
@@ -378,6 +452,294 @@ async fn a_drain_through_the_api_reads_back_as_a_timeline() {
     for rule in rules {
         assert!(crate::bun::decisions::rule(rule).is_some(), "{rule}");
     }
+
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+}
+
+/// `message` with the duration after its first ` after ` replaced by `took`:
+/// `move m1 completed after 0s: …` becomes `move m1 completed after 42s: …`.
+fn with_duration(message: &str, took: &str) -> String {
+    let Some((before, rest)) = message.split_once(" after ") else {
+        return message.to_string();
+    };
+    let Some((_, after)) = rest.split_once(':') else {
+        return message.to_string();
+    };
+    format!("{before} after {took}:{after}")
+}
+
+/// What the move's nodes would post to `POST /v1/moves/report`, put where
+/// the handler puts it, then one round of the leader's move loop.
+async fn report_and_round(
+    council: &crate::council::CouncilNode,
+    clocks: &mut crate::bun::moves::Watch,
+    reports: Vec<crate::moves::node::MoveReport>,
+) {
+    council.move_reports().lock().await.extend(reports);
+    let not_dead = NODES.map(NodeId::new);
+    crate::bun::moves::leader_round(council, &not_dead, clocks).await;
+}
+
+/// `relish drain --move-volumes` of a node with a stateless app and a
+/// volume app: the leader chooses where the volume app's replica goes and
+/// requests its move in the drain's name, the move activates and completes,
+/// and only then is the node drained. The timeline tells it in that order,
+/// and the app's own timeline finds its move.
+#[tokio::test]
+async fn a_drain_that_moves_volumes_reads_back_as_a_timeline() {
+    use crate::moves::node::MoveReport;
+    use crate::moves::{MoveId, MovePhase};
+
+    let (admin, alice) = named_user_token("alice", ApiRole::Admin);
+    let council = seeded_council("drain-move-timeline").await;
+    let events = Arc::new(RwLock::new(EventStore::new()));
+    let (app, shutdown) = setup_with_auth_leases_events_and_council(
+        vec![admin],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        crate::bun::capabilities::StaticCapabilities::default(),
+        None,
+        Some(Arc::clone(&events)),
+        Some(council.clone()),
+    )
+    .await;
+    let mut leader = Leader {
+        council: council.clone(),
+        events: Arc::clone(&events),
+        cordons: None,
+        drains: DrainObserver::default(),
+        moves: MoveObserver::default(),
+    };
+    // Only node-2 takes work while the apps are placed, so both land on it.
+    for node in ["node-1", "node-3"] {
+        call(
+            &app,
+            "POST",
+            &format!("/v1/nodes/{node}/cordon"),
+            &alice,
+            "",
+        )
+        .await;
+    }
+    for (name, spec) in [
+        ("web", "image = \"web:1\"\n"),
+        ("db", "image = \"db:1\"\n[[volumes]]\npath = \"/data\"\n"),
+    ] {
+        council
+            .write(RaftRequest::AppSpec {
+                app_id: AppId::new(name, "default"),
+                spec: Box::new(toml::from_str(spec).unwrap()),
+            })
+            .await
+            .unwrap();
+    }
+    leader.tick(0).await;
+    for node in ["node-1", "node-3"] {
+        call(
+            &app,
+            "POST",
+            &format!("/v1/nodes/{node}/uncordon"),
+            &alice,
+            "",
+        )
+        .await;
+    }
+    leader.tick(0).await;
+    // The story starts here.
+    let before = events.read().await.recent(1_000, None, None).len();
+
+    // alice drains node-2 and lets the drain move volume apps cold.
+    call(
+        &app,
+        "POST",
+        "/v1/nodes/node-2/drain",
+        &alice,
+        r#"{"timeout_secs": 600, "move_volumes": true}"#,
+    )
+    .await;
+    // The drain starts; the leader picks db's target and requests the move;
+    // web's replacement is placed.
+    leader.tick(1).await;
+    let db = crate::moves::Replica {
+        app: AppId::new("db", "default"),
+        ordinal: 0,
+    };
+    let requested = council
+        .read_desired(|desired| desired.moves.latest_for(&db).cloned())
+        .await
+        .expect("the leader requested db's move");
+    assert_eq!(requested.requested_by, "drain node-2");
+    assert_eq!(requested.source, NodeId::new("node-2"));
+    let (id, epoch, target) = (requested.id, requested.epoch, requested.target.clone());
+    assert_eq!(id, MoveId(1));
+    // The move is seen requested; web's old replica stops.
+    leader.tick(5).await;
+    leader.tick(10).await;
+
+    // The target gets ready, the source fences and stops the replica, the
+    // target holds the volume's copy: the council activates the move.
+    let mut clocks = crate::bun::moves::Watch::default();
+    let prepared = MoveReport::Prepared {
+        id,
+        node: target.clone(),
+    };
+    let fenced = MoveReport::Fenced {
+        id,
+        epoch,
+        node: NodeId::new("node-2"),
+    };
+    let imported = MoveReport::Imported {
+        id,
+        epoch,
+        node: target.clone(),
+    };
+    report_and_round(&council, &mut clocks, vec![prepared, fenced, imported]).await;
+    for _ in 0..3 {
+        report_and_round(&council, &mut clocks, Vec::new()).await;
+    }
+    let phase = council
+        .read_desired(|desired| desired.moves.records[&id].phase)
+        .await;
+    assert_eq!(phase, MovePhase::ActivationAuthorised);
+    // While it's activated and not completed, the node isn't drained.
+    leader.tick(20).await;
+    let body = call(&app, "GET", "/v1/nodes/node-2/drain", &alice, "").await;
+    let status: crate::cluster::drain::DrainStatus = serde_json::from_str(&body).unwrap();
+    assert_eq!(status.moving_cold.len(), 1, "{status:?}");
+    assert_eq!(
+        status.moving_cold[0].phase,
+        Some(MovePhase::ActivationAuthorised)
+    );
+
+    // The target starts the replica, and it turns healthy.
+    let started = MoveReport::Started {
+        id,
+        epoch: epoch + 1,
+        node: target.clone(),
+    };
+    let healthy = MoveReport::Healthy {
+        id,
+        node: target.clone(),
+    };
+    report_and_round(&council, &mut clocks, vec![started, healthy]).await;
+    for _ in 0..2 {
+        report_and_round(&council, &mut clocks, Vec::new()).await;
+    }
+    let phase = council
+        .read_desired(|desired| desired.moves.records[&id].phase)
+        .await;
+    assert_eq!(phase, MovePhase::Completed);
+    // The move completed and the node is drained, seen in one tick.
+    leader.tick(42).await;
+    // The maintenance is done.
+    call(&app, "POST", "/v1/nodes/node-2/uncordon", &alice, "").await;
+    leader.tick(900).await;
+
+    let body = call(&app, "GET", "/v1/events?limit=1000", &alice, "").await;
+    let mut view: ClusterEvents = serde_json::from_str(&body).unwrap();
+    view.events.sort_by_key(|event| event.sequence);
+    view.events.drain(..before);
+    const START: u64 = 1_800_000_000;
+    for (index, event) in view.events.iter_mut().enumerate() {
+        event.timestamp = START + 10 * index as u64;
+        // How long the move and the drain took is measured on the real
+        // clock, here a few milliseconds: the snapshot wants one answer on
+        // every run.
+        if event.details.contains_key("duration_secs") {
+            event.message = with_duration(&event.message, "42s");
+        }
+    }
+    let count = view.events.len();
+    let window = timeline::Window {
+        since: START,
+        until: START + 3_600,
+    };
+    let inputs = |view: &ClusterEvents| timeline::Inputs {
+        events: Ok(view.clone()),
+        audit: Ok(crate::bun::audit::AuditListing {
+            records: Vec::new(),
+            warnings: Vec::new(),
+        }),
+        deploys: None,
+    };
+    let scope = timeline::Scope {
+        window,
+        app: None,
+        namespace: None,
+        limit: 100,
+    };
+    let data = timeline::timeline(inputs(&view), &scope).data;
+    assert_eq!(data.entries.len(), count);
+    insta::assert_snapshot!(timeline::render_table(&data));
+
+    // The move's own life, oldest first, each keyed by the move's id.
+    let moves: Vec<&crate::bun::events::ClusterEvent> = view
+        .events
+        .iter()
+        .filter(|event| event.kind == crate::bun::events::EventKind::Move)
+        .collect();
+    let changes: Vec<&str> = moves
+        .iter()
+        .map(|event| event.details["change"].as_str())
+        .collect();
+    assert_eq!(changes, ["requested", "activated", "completed"]);
+    assert!(moves.iter().all(|event| event.details["move"] == "m1"));
+    assert!(
+        moves
+            .iter()
+            .all(|event| event.details["requested_by"] == "drain node-2")
+    );
+    // The drain is drained only after the move completed.
+    let position = |wanted: &dyn Fn(&crate::bun::events::ClusterEvent) -> bool| {
+        view.events.iter().position(wanted).expect("in the ring")
+    };
+    let completed =
+        position(&|event| event.details.get("change").map(String::as_str) == Some("completed"));
+    let drained =
+        position(&|event| event.details.get("change").map(String::as_str) == Some("drained"));
+    assert!(completed < drained, "{:#?}", view.events);
+
+    // The leader's choice of a target is a decision with a rule.
+    let rules: Vec<&str> = data
+        .entries
+        .iter()
+        .filter_map(|entry| entry.rule.as_deref())
+        .collect();
+    assert!(rules.contains(&"placement.move_target"), "{rules:?}");
+    for rule in rules {
+        assert!(crate::bun::decisions::rule(rule).is_some(), "{rule}");
+    }
+
+    // `relish timeline --app db` finds the move, the leader's choice and
+    // the drain; web's doesn't find the move.
+    let scoped = |name: &'static str| {
+        let scope = timeline::Scope {
+            window,
+            app: Some(name),
+            namespace: None,
+            limit: 100,
+        };
+        let mut scoped = view.clone();
+        scoped.events.retain(|event| {
+            crate::bun::audit::touched_app(event.app.as_deref(), &event.details, name)
+        });
+        timeline::timeline(inputs(&scoped), &scope).data
+    };
+    let of_db = timeline::render_table(&scoped("db"));
+    for wanted in [
+        "move m1 requested by the drain of node-2",
+        "move m1 activated",
+        "move m1 completed",
+        "placement.move_target",
+        "drain of node-2 started",
+        "is drained after",
+    ] {
+        assert!(of_db.contains(wanted), "{wanted}:\n{of_db}");
+    }
+    let of_web = timeline::render_table(&scoped("web"));
+    assert!(!of_web.contains("move m1"), "{of_web}");
+    assert!(of_web.contains("placement.drain_moved"), "{of_web}");
 
     shutdown.cancel();
     council.shutdown().await.unwrap();

@@ -229,6 +229,42 @@ pub const RULES: &[DecisionRule] = &[
         ],
     },
     DecisionRule {
+        id: "placement.move_target",
+        kind: DecisionKind::Placement,
+        meaning: "a drain started with `--move-volumes` moves a replica with a managed volume \
+                  cold, and the leader chose where: among the nodes that are alive, not \
+                  draining, retired or cordoned, that the scheduler's filter admits, that hold \
+                  no replica of the app and haven't refused this move during the drain, the \
+                  one holding the fewest placements, then the first by name",
+        evidence: &[
+            (
+                "<instance>",
+                "the node chosen, the placements it holds, how many nodes could have taken \
+                 the replica, and the runner-up",
+            ),
+            ("draining", "the draining node the replica leaves"),
+            ("move", "the move's id, for `relish move status`"),
+            (
+                "refused",
+                "nodes left out because they refused this move earlier in the drain",
+            ),
+        ],
+    },
+    DecisionRule {
+        id: "placement.move_no_target",
+        kind: DecisionKind::Placement,
+        meaning: "a drain started with `--move-volumes` should move a replica cold, and no \
+                  node can take it, so it stays and the drain waits; recorded once per wait",
+        evidence: &[
+            (
+                "<instance>",
+                "every other node with the first reason it can't take the replica; four \
+                 are named and the rest counted",
+            ),
+            ("draining", "the draining node the replica is on"),
+        ],
+    },
+    DecisionRule {
         id: "placement.quota_blocked",
         kind: DecisionKind::Placement,
         meaning: "the app's namespace quota has no room for it, so none of its new replicas \

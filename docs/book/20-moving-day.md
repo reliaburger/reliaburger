@@ -1133,9 +1133,10 @@ recorded as a stop, exactly one `drained`; then uncordon and exactly one
 lines: one `started` before the kill, and afterwards, from the survivors, no
 second `started` and one `drained`.
 
-What isn't there yet is a move (#657). When a volume app moves cold, it'll
-record `move` events beside these, with the same `change` detail, and
-`placement.move_*` rules next to the `placement.drain_*` ones.
+A move wasn't there when this was written. It is now: the end of this
+chapter, "Moves in the timeline", gives a cold move `move` events beside
+these, with the same `change` detail, and two `placement.move_*` rules next
+to the `placement.drain_*` ones.
 
 ### Status, and the clock
 
@@ -1519,7 +1520,6 @@ only half true is worse than none.
 so the compiler pointed at every function that describes a relation in words
 and refused to build until each had an answer for the new one. That's the
 state-machine-as-enum rule paying rent again.
-
 ## What we didn't do
 
 **The bun upgrade no longer drains.** Before this change its cordon cleared
@@ -2377,3 +2377,92 @@ cancels a move at any point before activation, not only before the stop.
 And a cancelled staging that was a Btrfs subvolume left its qgroup behind
 when its directory was removed, so it now goes with `btrfs subvolume
 delete` and `btrfs qgroup destroy`.
+
+### Moves in the timeline
+
+`relish move status` tells you where a move stands. It can't tell you, an
+hour later, that `db` was down for forty seconds at ten past eight because a
+drain moved it. For that a move has to leave something in `relish timeline`,
+and it left nothing: the moves chapter above never recorded an event.
+
+The pattern was already in the leader's loop twice, for the cordon record
+and for drains. `cluster::move_events` is the third observer: it keeps what
+it saw of `DesiredState::moves` a tick ago, compares, and records the
+differences under a new event kind, `move`. A move is `requested`, then
+`activated`, then it ends: `completed`, `cancelled`, `recovery-required` or
+`released`. The five phases in between leave nothing. They'd triple the
+lines and tell a reader little that `relish move status` doesn't show while
+they last.
+
+The drain's observer had a hard problem that this one doesn't. A drain's
+status can go backwards (a report goes missing and "drained" turns back into
+"draining"), so that observer needs flags for what it has said, and a last
+look when a record disappears. A move only goes forwards, and its record
+says how far it has got. So when the observer first sees a move that's
+already completed, because it ran through its phases inside one tick, it can
+catch up honestly: it was requested, it did activate, it completed, and each
+of those is true whenever you say it. The only memory it needs per move is
+the phase it last saw and whether it has said `activated`, since a move that
+needs recovery got past activation too and its phase no longer says so.
+
+A new leader still says nothing on its first look. The old leader recorded
+how each move got to where it is, and "say nothing twice" matters more than
+filling a gap.
+
+Two things the leader decides got rules, because someone will ask why. When
+a drain moves a replica cold, the leader picks the target:
+`placement.move_target`, with how many nodes could have taken it and the
+runner-up. When no node can take it, the drain would wait in silence, so
+that's `placement.move_no_target`, with each node's first reason, recorded
+once per wait. To have reasons to record, `drain::cold_move_requests` became
+`cold_move_plans`. The chain of `.filter()` calls that chose a target could
+only say yes or no, so it's now one closure that returns the first reason a
+node is turned down, as a `TurnedDown` enum, or `None`. An operator's `relish
+move --to` names its own target, and has no rule: there's no decision of
+ours to explain.
+
+Remembering which replicas are waiting uses `Option::replace`:
+
+```rust
+let Some(before) = self.waiting.replace(now) else {
+    return Vec::new();
+};
+```
+
+`replace` puts a new value into an `Option` and hands back what was there,
+in one step. `self.waiting` is `None` until this leader first plans, so the
+`let ... else` reads: store this tick's set, and if there was no set before,
+this is the first plan, and it only remembers. Otherwise `before` is last
+tick's set to compare with. In Go you'd write the swap and the nil check as
+three statements and hope nobody reordered them.
+
+The drain's own lines learned about cold moves too. Its start counts them
+(`1 replica to move, 1 volume replica to move cold`), and its timeout and
+its end name each one still listed with its phase. If a move the drain asked
+for ends without completing, the drain records a warning of its own, once
+per move and phase, that it can't finish by itself. And when a drain ends
+with a move under way, the end says the move carries on, because it does:
+the move belongs to the council, and uncordoning the node doesn't cancel it.
+
+The words for a phase come from one place, `MovePhase::as_str`, which
+`relish move status` already printed. The timeline, `relish drain status`
+and `relish wtf` all use it, so `source-fenced` is spelt one way everywhere,
+and "waiting for a node to move it to" is one constant in `drain.rs`.
+
+One thing came up on the way that's worth knowing about. The drain's
+observer takes a last look at a drain whose record has gone, and to do that
+the loop rebuilds the record from the last status it saw. A status doesn't say
+whether its drain moves volumes. We read it from what the status lists:
+nothing is ever in `moving_cold` without `--move-volumes`. That's sound, but
+it's an inference where a field would be a fact.
+
+`a_drain_that_moves_volumes_reads_back_as_a_timeline` runs the whole story
+through the real routes. It drains with `move_volumes`, lets the leader's
+own tick functions pick the target and request the move, then plays the two
+nodes: it puts their reports where `POST /v1/moves/report` puts them and
+runs the leader's move round until the move completes. The snapshot is the
+table in the manual. The test also checks the order that matters most:
+`drained` never comes before `completed`. The cluster test from the moves
+section, `draining_with_move_volumes_carries_every_acknowledged_write`, now
+reads the same events from three real nodes after its volume has moved, and
+checks that `wtf` never called the moving replica blocked.

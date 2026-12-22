@@ -348,6 +348,7 @@ pub fn spawn_leader_scheduler(
         let mut seen_cordons: Option<crate::cluster::cordon::Cordons> = None;
         // Each drain as this leader last saw it, for the timeline (#659).
         let mut seen_drains = crate::cluster::drain_events::DrainObserver::default();
+        let mut seen_moves = crate::cluster::move_events::MoveObserver::default();
         let mut backlog_warning: Option<String> = None;
         if let Some(readiness) = &readiness {
             readiness
@@ -384,6 +385,7 @@ pub fn spawn_leader_scheduler(
                 carried_reports = super::rollout::CarriedReports::default();
                 seen_cordons = None;
                 seen_drains.forget();
+                seen_moves.forget();
                 // Only the leader judges the replicated ledger.
                 withdrawal_ledger_gauge().clear();
                 if backlog_warning.take().is_some()
@@ -432,6 +434,15 @@ pub fn spawn_leader_scheduler(
                     .await;
                 drain_activities.insert(node.clone(), activity);
             }
+            // Moves first: a drain's last move completing and the node
+            // being drained can come in one tick, and read in that order.
+            record_move_changes(
+                &mut seen_moves,
+                &desired.moves,
+                unix_now_secs(),
+                events.as_ref(),
+            )
+            .await;
             record_drain_changes(
                 &mut seen_drains,
                 &desired,
@@ -606,7 +617,7 @@ pub fn spawn_leader_scheduler(
             let cold_moves = {
                 let mut cache = build_cluster_cache(&members, &reports);
                 crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
-                crate::cluster::drain::cold_move_requests(
+                crate::cluster::drain::cold_move_plans(
                     &desired,
                     &cache,
                     &alive,
@@ -615,14 +626,29 @@ pub fn spawn_leader_scheduler(
                     unix_now_ms(),
                 )
             };
-            for change in cold_moves {
+            // What the leader decided about them, for the timeline (#659).
+            let mut targets_chosen = Vec::new();
+            let mut no_target = Vec::new();
+            for plan in cold_moves {
+                let (change, choice) = match plan {
+                    crate::cluster::drain::ColdMovePlan::Request { change, choice } => {
+                        (change, choice)
+                    }
+                    crate::cluster::drain::ColdMovePlan::Waits(waiting) => {
+                        no_target.push(waiting);
+                        continue;
+                    }
+                };
                 wrote = true;
-                let request = RaftRequest::Move(Box::new(change));
+                let request = RaftRequest::Move(change);
                 match council.write_within(SCHEDULER_WRITE_TIMEOUT, request).await {
                     Ok(CouncilResponse::Refused { reason }) => {
                         crate::diag!("scheduler: a drain's cold move was refused: {reason}");
                     }
-                    Ok(_) => crate::diag!("scheduler: requested a drain's cold move"),
+                    Ok(_) => {
+                        crate::diag!("scheduler: requested a drain's cold move");
+                        targets_chosen.push(choice);
+                    }
                     Err(error) => {
                         crate::diag!("scheduler: could not request a drain's cold move: {error}");
                     }
@@ -639,6 +665,15 @@ pub fn spawn_leader_scheduler(
             } else {
                 desired
             };
+            record_move_decisions(
+                &mut seen_moves,
+                &targets_chosen,
+                &no_target,
+                &desired.moves,
+                unix_now_secs(),
+                events.as_ref(),
+            )
+            .await;
             let mut capacity_request = capacity_request;
             let mut plans = 0;
             let (quota_blocked, unschedulable, cordoned_out) = loop {
@@ -1801,6 +1836,73 @@ pub(crate) async fn record_drain_changes(
             change.details,
         );
     }
+}
+
+/// Put `changes` in this node's events ring at `now`.
+async fn record_move_events(
+    changes: Vec<crate::cluster::move_events::MoveEvent>,
+    now: u64,
+    events: Option<&Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
+) {
+    let Some(events) = events else {
+        return;
+    };
+    if changes.is_empty() {
+        return;
+    }
+    let mut store = events.write().await;
+    for change in changes {
+        store.record_with_details(
+            now,
+            change.kind,
+            change.severity,
+            Some(change.app.name),
+            Some(change.app.namespace),
+            Some(change.node),
+            change.message,
+            change.details,
+        );
+    }
+}
+
+/// Record on this node what changed in the cluster's moves since
+/// `observer` last looked, for `relish timeline` (#659). The leader's loop
+/// calls it every tick, before [`record_drain_changes`]; `now` is the time
+/// in Unix seconds.
+pub(crate) async fn record_move_changes(
+    observer: &mut crate::cluster::move_events::MoveObserver,
+    moves: &crate::moves::Moves,
+    now: u64,
+    events: Option<&Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
+) {
+    let changes = observer.observe(moves);
+    record_move_events(changes, now, events).await;
+}
+
+/// Record what the leader decided this tick about the cold moves of its
+/// drains (#659): each target it chose, once the council took the request
+/// (`moves` is the council's record read after it, which has the move's
+/// id), and each replica in `no_target` that newly has no node to go to.
+pub(crate) async fn record_move_decisions(
+    observer: &mut crate::cluster::move_events::MoveObserver,
+    targets_chosen: &[crate::cluster::drain::TargetChoice],
+    no_target: &[crate::cluster::drain::NoTarget],
+    moves: &crate::moves::Moves,
+    now: u64,
+    events: Option<&Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
+) {
+    let mut changes: Vec<_> = targets_chosen
+        .iter()
+        .map(|choice| {
+            let id = moves
+                .latest_for(&choice.replica)
+                .filter(|record| record.target == choice.target)
+                .map(|record| record.id);
+            crate::cluster::move_events::target_chosen_event(choice, id)
+        })
+        .collect();
+    changes.extend(observer.observe_waiting(no_target));
+    record_move_events(changes, now, events).await;
 }
 
 /// Alive members whose reports went stale more than `grace` ago (D28).
