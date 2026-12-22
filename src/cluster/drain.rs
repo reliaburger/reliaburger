@@ -798,6 +798,9 @@ pub struct ColdMoveWorkload {
     /// When the move entered its current phase, in milliseconds since the
     /// Unix epoch, so a move that's stuck shows from the drain's status.
     pub since_unix_ms: Option<u64>,
+    /// Who asked for the move: `drain <node>` for one this drain asked for,
+    /// an operator's token name for a `relish move` the drain waits on.
+    pub requested_by: Option<String>,
 }
 
 /// Whether a move from a draining node still holds the drain: anything but
@@ -829,6 +832,7 @@ impl ColdMoveWorkload {
             phase: current.map(|record| record.phase),
             target: current.map(|record| record.target.0.clone()),
             since_unix_ms: current.map(|record| record.changed_at_unix_ms),
+            requested_by: current.map(|record| record.requested_by.clone()),
         }
     }
 }
@@ -1609,6 +1613,11 @@ mod tests {
             desired.moves.records.insert(crate::moves::MoveId(7), early);
             let drain = status(&desired, "n1", 120, Some(NodeActivity::default())).unwrap();
             assert_eq!(drain.moving_cold.len(), 1, "{move_volumes}");
+            assert_eq!(
+                drain.moving_cold[0].requested_by.as_deref(),
+                Some("alice"),
+                "who asked shows"
+            );
             assert_eq!(drain.phase, DrainPhase::Draining, "{move_volumes}");
         }
     }
