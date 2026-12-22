@@ -22,9 +22,9 @@ use super::{
     DeployObservation, DiskObservation, Evidence, ExportHoldObservation, FaultObservation,
     GitOpsObservation, HealthObservation, ImageCollectionObservation, IsolationObservation,
     JobWaitObservation, LatencyObservation, LaunchFailureObservation, LogObservation,
-    NodeGitOpsDifference, NodeGitOpsUnreadable, NodeIsolation, NodeObservation,
-    RegistryObservation, ReplicaObservation, RestartObservation, ServiceObservation,
-    SidecarObservation, TokenObservation, WtfInputs,
+    MoveFenceObservation, NodeGitOpsDifference, NodeGitOpsUnreadable, NodeIsolation,
+    NodeObservation, RegistryObservation, ReplicaObservation, RestartObservation,
+    ServiceObservation, SidecarObservation, TokenObservation, WtfInputs,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -54,6 +54,7 @@ struct LocalEvidenceSet {
     disks: Evidence<Vec<DiskObservation>>,
     export_holds: Evidence<Vec<ExportHoldObservation>>,
     image_collection: Evidence<Vec<ImageCollectionObservation>>,
+    move_fence: Evidence<Vec<MoveFenceObservation>>,
     cpu_throttling: Evidence<Vec<CpuThrottleObservation>>,
     latency: Evidence<Vec<LatencyObservation>>,
     certificates: Evidence<Vec<CertificateObservation>>,
@@ -315,6 +316,7 @@ pub async fn collect_with_latency(
             disks: local.disks,
             export_holds: local.export_holds,
             image_collection: local.image_collection,
+            move_fence: local.move_fence,
             certificates: local.certificates,
             registry,
             tokens,
@@ -1007,6 +1009,7 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
     let mut disks = EvidenceBuilder::default();
     let mut export_holds = EvidenceBuilder::default();
     let mut image_collection = EvidenceBuilder::default();
+    let mut move_fence = EvidenceBuilder::default();
     let mut cpu = EvidenceBuilder::default();
     let mut latency = EvidenceBuilder::default();
     let mut certificates = EvidenceBuilder::default();
@@ -1018,6 +1021,7 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
                 disks.unavailable(reason.clone());
                 export_holds.unavailable(reason.clone());
                 image_collection.unavailable(reason.clone());
+                move_fence.unavailable(reason.clone());
                 cpu.unavailable(reason.clone());
                 latency.unavailable(reason.clone());
                 certificates.unavailable(reason);
@@ -1059,6 +1063,16 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
                         unpacked_bytes: image.unpacked_bytes,
                     }),
             );
+        move_fence.values.extend(
+            snapshot
+                .move_fence
+                .iter()
+                .map(|fence| MoveFenceObservation {
+                    node_id: node.node_id.clone(),
+                    problem: fence.problem,
+                    since: fence.since,
+                }),
+        );
         append_diagnostic_source(&snapshot.cpu_throttling, &node.node_id, &mut cpu, |item| {
             CpuThrottleObservation {
                 app: item.app.clone(),
@@ -1104,6 +1118,7 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
         disks: disks.finish(observed_at),
         export_holds: export_holds.finish(observed_at),
         image_collection: image_collection.finish(observed_at),
+        move_fence: move_fence.finish(observed_at),
         cpu_throttling: cpu.finish(observed_at),
         latency: latency.finish(observed_at),
         certificates: certificates.finish(observed_at),
@@ -1718,6 +1733,10 @@ mod tests {
                 since: 5,
                 unpacked_bytes: 1 << 30,
             }),
+            move_fence: Some(crate::bun::diagnostics::MoveFenceEvidence {
+                problem: crate::moves::fence::FenceProblem::StaleCouncil,
+                since: 6,
+            }),
         };
         let collected = vec![NodeCollection {
             node_id: "node-1".to_string(),
@@ -1750,6 +1769,15 @@ mod tests {
                 problem: crate::grill::image::CollectionProblem::Refused,
                 since: 5,
                 unpacked_bytes: 1 << 30,
+            }]
+        );
+        // #3099 review F1: a node whose move fence blocks it reaches wtf.
+        assert_eq!(
+            evidence.move_fence.value().unwrap(),
+            &[MoveFenceObservation {
+                node_id: "node-1".to_string(),
+                problem: crate::moves::fence::FenceProblem::StaleCouncil,
+                since: 6,
             }]
         );
         assert!(matches!(evidence.disks, Evidence::Degraded { .. }));
