@@ -850,7 +850,16 @@ other dead node's.
 With cold moves (#657), a volume app needn't wait. `relish drain NODE
 --move-volumes` adds a fourth answer, `AppDrain::ColdMoves`, and the leader's
 scheduler asks the council for a cold move of each such replica, one per
-app at a time, to the emptiest node its own filter admits. It's an opt-in,
+app at a time, to the emptiest node that can run it. "Can run it" is the
+same question an operator's `relish move` gets asked (the fit check from
+the review's loose ends, below): the leader builds the cluster's view once,
+reserves every committed placement and every move moving in, and asks
+`node_refusal` about each candidate in turn, reserving each move it
+requests before judging the next. A target that's full would take the
+move all the way to activation and then fail to start the replica, which
+ends `recovery-required` and needs an operator. A drain is meant to finish
+on its own, so with no node that fits, the replica waits, and the leader
+logs why, once each time the reason changes. It's an opt-in,
 not the default: a cold move stops the app while its volume travels, and
 that's a choice the operator makes, not one a drain makes for them. The
 move holds a step in the same per-app ledger a drain's and a rollout's

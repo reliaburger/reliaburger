@@ -847,12 +847,17 @@ pub fn move_fit(
     app: &crate::meat::types::AppId,
     target: &NodeId,
 ) -> Result<(), super::capacity::MoveFitError> {
-    use super::capacity::MoveFitError;
-    let spec = desired
-        .apps
-        .get(app)
-        .ok_or_else(|| MoveFitError::NoApp(app.clone()))?;
-    crate::meat::admission::reserve_commitments(&mut cache, desired);
+    reserve_for_moves(&mut cache, desired);
+    reserved_move_fit(&cache, desired, dns_required, app, target)
+}
+
+/// Reserve in `cache` what [`move_fit`] counts as taken: every committed
+/// placement, and every replica moving in before activation on its target.
+pub fn reserve_for_moves(
+    cache: &mut ClusterStateCache,
+    desired: &crate::council::types::DesiredState,
+) {
+    crate::meat::admission::reserve_commitments(cache, desired);
     // A replica moving in is committed to its source until activation, so
     // reserve it on its target too: two moves to one tight node can't both
     // fit (#3099 review, F2).
@@ -860,19 +865,46 @@ pub fn move_fit(
         if record.phase.activated() {
             continue;
         }
-        if let Some(moving) = desired.apps.get(&record.replica.app) {
-            cache.reserve_committed_instance(
-                &record.target,
-                &record.replica.app,
-                record.replica.ordinal,
-                scheduler_resources(moving),
-            );
-        }
+        reserve_move_target(cache, desired, &record.replica, &record.target);
     }
+}
+
+/// Reserve one replica of a move on its target, as [`reserve_for_moves`]
+/// does for every live move.
+pub fn reserve_move_target(
+    cache: &mut ClusterStateCache,
+    desired: &crate::council::types::DesiredState,
+    replica: &crate::moves::Replica,
+    target: &NodeId,
+) {
+    if let Some(moving) = desired.apps.get(&replica.app) {
+        cache.reserve_committed_instance(
+            target,
+            &replica.app,
+            replica.ordinal,
+            scheduler_resources(moving),
+        );
+    }
+}
+
+/// [`move_fit`] against a cache [`reserve_for_moves`] has already
+/// reserved, so a caller judging many targets builds it once.
+pub fn reserved_move_fit(
+    cache: &ClusterStateCache,
+    desired: &crate::council::types::DesiredState,
+    dns_required: bool,
+    app: &crate::meat::types::AppId,
+    target: &NodeId,
+) -> Result<(), super::capacity::MoveFitError> {
+    use super::capacity::MoveFitError;
+    let spec = desired
+        .apps
+        .get(app)
+        .ok_or_else(|| MoveFitError::NoApp(app.clone()))?;
     let requirements = crate::meat::filter::WorkloadRequirements::for_app(spec, dns_required);
     let refusal = match cache.get_node(target) {
         None => Some(crate::meat::filter::NodeRefusal::Unreported),
-        Some(node) => crate::meat::filter::node_refusal(&requirements, &cache, node),
+        Some(node) => crate::meat::filter::node_refusal(&requirements, cache, node),
     };
     match refusal {
         None => Ok(()),

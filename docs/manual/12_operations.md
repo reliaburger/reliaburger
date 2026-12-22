@@ -567,8 +567,13 @@ Some work can't move, and the drain names it instead of breaking it:
   it **blocks** the drain. With `relish drain NODE --move-volumes`, an app
   with a managed volume **moves cold** instead: the leader requests a cold
   move for each replica, one per app at a time, to a node the scheduler
-  would place it on that holds no replica of the app. The replica stops, its
-  volume travels, and it starts there (see "Moving a replica" above). Its
+  would place it on that holds no replica of the app. The leader checks the
+  node has room for it, as it does for `relish move`, so a drain never sends
+  a replica somewhere it can't start. With no such node the replica waits:
+  `relish drain status` shows it as moving cold with no move yet, and the
+  leader's Bun log says why ("no node can take it: ..."). The
+  replica stops, its volume travels, and it starts there (see "Moving a
+  replica" above). Its
   move is in `relish move status`, requested by `drain NODE`, and `relish
   drain status` lists it as moving cold, with its move and phase, until the
   move completes. Any move off the node that has activated holds the drain

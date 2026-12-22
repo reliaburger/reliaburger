@@ -487,11 +487,17 @@ of apps since deleted.
 `Blocked(ManagedVolume)`; a host path still blocks. The drain's planner
 grants such a replica no drain step: it stays placed on the node, and the
 leader's scheduler requests a cold move for it each pass
-(`drain::cold_move_requests`), one per app at a time, to a node the
-scheduler's own filter admits (`passes_filter`, so not cordoned) that
-gossip calls alive, isn't draining or retired, holds no replica of the app
-and hasn't refused this replica's move during the drain (a cancelled move to
-it); the one with the fewest placements. The move's `cause` is `Drain {
+(`drain::cold_move_requests`), one per app at a time, to a node that
+gossip calls alive, isn't draining or retired and holds no replica of the
+app, and that #3099's fit check admits (`orchestrate::reserved_move_fit`,
+the `node_refusal` an operator's move gets: readiness, cordons, labels and
+room, against one cache that reserves every committed placement, every
+move moving in, and each move this pass requests); the one with the fewest
+placements, and one that refused this replica's move during the drain (a
+cancelled move to it) only when it's the only one left. With none that
+fits, the replica waits with every candidate's refusal ("no node can take
+it: node n2 can't take a replica of ..."), so a drain never requests a move
+that would end `recovery-required` for want of room. The move's `cause` is `Drain {
 node }` (an operator's is `Operator`), and `requested_by` says `drain NODE`
 for people. The leader asks the council's own admission first and logs why
 a replica waits only when the reason changes. `DrainStatus::moving_cold` lists each such replica with its move id,

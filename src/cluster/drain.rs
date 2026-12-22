@@ -1339,12 +1339,15 @@ pub fn forced_stops(
 /// The cold moves the leader should request this pass for drains started
 /// with `--move-volumes` (#657): one per app at a time, for each replica of
 /// a volume app on a draining node that no move holds yet and the drain
-/// hasn't stopped. Each goes to a node the scheduler's own filter admits
-/// ([`crate::meat::filter::passes_filter`], which leaves out cordoned
-/// nodes), that gossip calls alive, isn't draining or retired, holds no
-/// replica of the app (a managed volume belongs to its app on each node)
-/// and hasn't refused this replica's move during this drain (a cancelled
-/// move to it); the one with the fewest placements, then by name.
+/// hasn't stopped. Each goes to a node that gossip calls alive, isn't
+/// draining or retired and holds no replica of the app (a managed volume
+/// belongs to its app on each node), and that the scheduler judges can run
+/// one more replica, as it judges an operator's move
+/// ([`crate::cluster::orchestrate::move_fit`]: labels, readiness, cordons
+/// and room, with every committed placement and move reserved); the one
+/// with the fewest placements, then by name, and one that refused this
+/// replica's move during this drain (a cancelled move to it) only when
+/// it's the only one left.
 /// `requested_by` says which drain asked, so `GET /v1/moves` tells a
 /// drain's move from an operator's.
 pub fn cold_move_requests(
@@ -1392,6 +1395,20 @@ pub fn cold_move_plan(
     let mut requests = Vec::new();
     let mut waiting = Vec::new();
     let mut asked: BTreeSet<AppId> = BTreeSet::new();
+    if !desired
+        .drains
+        .values()
+        .any(|record| DrainOptions::of(record).move_volumes)
+    {
+        return ColdMovePlan { requests, waiting };
+    }
+    // Each target is judged as the scheduler judges a move's (#3099): with
+    // every committed placement and every move moving in reserved, and each
+    // move this pass requests reserved as it goes. A target that can't run
+    // the replica would end the move `recovery-required`, which needs an
+    // operator; a drain should never make one.
+    let mut reserved = cache.clone();
+    crate::cluster::orchestrate::reserve_for_moves(&mut reserved, desired);
     let placements_on = |node: &crate::meat::NodeId| -> usize {
         desired
             .scheduling
@@ -1417,8 +1434,6 @@ pub fn cold_move_plan(
             if desired.moves.live().any(|live| &live.replica.app == app) {
                 continue;
             }
-            let requirements =
-                crate::meat::filter::WorkloadRequirements::for_app(spec, requires_dns);
             for placement in placements.iter().filter(|p| &p.node_id.0 == node) {
                 let replica = crate::moves::Replica {
                     app: app.clone(),
@@ -1441,45 +1456,63 @@ pub fn cold_move_plan(
                         &last.target == target && last.phase == crate::moves::MovePhase::Cancelled
                     })
                 };
-                let target = cache
+                let mut candidates: Vec<&crate::meat::NodeId> = cache
                     .nodes()
-                    .filter(|candidate| candidate.node_id != placement.node_id)
-                    .filter(|candidate| alive.contains(&candidate.node_id))
-                    .filter(|candidate| !desired.drains.contains_key(&candidate.node_id.0))
+                    .map(|candidate| &candidate.node_id)
+                    .filter(|candidate| **candidate != placement.node_id)
+                    .filter(|candidate| alive.contains(*candidate))
+                    .filter(|candidate| !desired.drains.contains_key(&candidate.0))
                     .filter(|candidate| {
                         !desired
                             .security_state
                             .crl
                             .retired_nodes
-                            .contains_key(&candidate.node_id.0)
+                            .contains_key(&candidate.0)
                     })
-                    .filter(|candidate| {
-                        crate::meat::filter::passes_filter(&requirements, candidate, None)
-                    })
-                    .filter(|candidate| !placements.iter().any(|p| p.node_id == candidate.node_id))
-                    // The emptiest, and the one that just refused only when
-                    // it's the only one left.
-                    .min_by(|a, b| {
-                        (refused(&a.node_id), placements_on(&a.node_id), &a.node_id.0).cmp(&(
-                            refused(&b.node_id),
-                            placements_on(&b.node_id),
-                            &b.node_id.0,
-                        ))
-                    })
-                    .map(|candidate| candidate.node_id.clone());
-                let Some(target) = target else {
+                    .filter(|candidate| !placements.iter().any(|p| &p.node_id == *candidate))
+                    .collect();
+                if candidates.is_empty() {
                     waiting.push(ColdMoveWait {
                         replica,
                         reason: "no node can take it: every other node is down, draining, \
-                                 cordoned, retired, full or already holds the app"
+                                 retired or already holds the app"
                             .to_string(),
+                    });
+                    continue;
+                }
+                // The emptiest that fits, and the one that just refused only
+                // when it's the only one left.
+                candidates.sort_by_key(|candidate| {
+                    (refused(candidate), placements_on(candidate), &candidate.0)
+                });
+                let mut unfit = Vec::new();
+                let mut target = None;
+                for candidate in candidates {
+                    match crate::cluster::orchestrate::reserved_move_fit(
+                        &reserved,
+                        desired,
+                        requires_dns,
+                        app,
+                        candidate,
+                    ) {
+                        Ok(()) => {
+                            target = Some(candidate.clone());
+                            break;
+                        }
+                        Err(refusal) => unfit.push(refusal.to_string()),
+                    }
+                }
+                let Some(target) = target else {
+                    waiting.push(ColdMoveWait {
+                        replica,
+                        reason: format!("no node can take it: {}", unfit.join("; ")),
                     });
                     continue;
                 };
                 let request = crate::moves::MoveChange::Request {
                     replica,
                     source: placement.node_id.clone(),
-                    target,
+                    target: target.clone(),
                     mode: crate::moves::MoveMode::Cold,
                     requested_by: format!("drain {node}"),
                     cause: crate::moves::MoveCause::Drain { node: node.clone() },
@@ -1503,6 +1536,15 @@ pub fn cold_move_plan(
                     }
                     continue;
                 }
+                crate::cluster::orchestrate::reserve_move_target(
+                    &mut reserved,
+                    desired,
+                    &crate::moves::Replica {
+                        app: app.clone(),
+                        ordinal: placement.ordinal,
+                    },
+                    &target,
+                );
                 requests.push(request);
                 asked.insert(app.clone());
                 break;
@@ -1940,6 +1982,79 @@ mod tests {
             move_record(8, MovePhase::Prepared, "n1", "n2"),
         );
         assert!(ask(&desired).is_empty());
+    }
+
+    /// #657 step 4 with #3099's fit check: a target that can't run the
+    /// replica would end the move `recovery-required`, which needs an
+    /// operator, so the leader judges each target as the scheduler does,
+    /// with every committed placement and every move moving in reserved.
+    /// A full node is skipped for the next; with none left the replica
+    /// waits, naming why.
+    #[test]
+    fn a_drain_skips_a_full_target_and_waits_when_no_node_fits() {
+        use crate::moves::{MoveChange, VolumeTransport};
+        let mut desired = volume_app_drained();
+        let db = AppId::new("db", "default");
+        desired.apps.get_mut(&db).unwrap().cpu = Some(crate::config::types::ResourceRange {
+            request: 3000,
+            limit: 3000,
+        });
+        // n2 is the emptiest but has only 2000m left once its committed
+        // placement is reserved; n3 has room.
+        let busy = AppId::new("busy", "default");
+        let mut busy_spec = spec(r#"image = "busy:1""#);
+        busy_spec.cpu = Some(crate::config::types::ResourceRange {
+            request: 6000,
+            limit: 6000,
+        });
+        desired.apps.insert(busy.clone(), busy_spec);
+        let mut busy_placement = placed("n2", 0);
+        busy_placement.resources = crate::meat::types::Resources::new(6000, 0, 0);
+        desired.scheduling.insert(busy, vec![busy_placement]);
+        let filler = AppId::new("filler", "default");
+        desired
+            .apps
+            .insert(filler.clone(), spec(r#"image = "filler:1""#));
+        desired
+            .scheduling
+            .insert(filler, vec![placed("n3", 0), placed("n3", 1)]);
+        let cache_of = |names: &[&str]| {
+            let mut cache = crate::meat::cluster_state::ClusterStateCache::new();
+            for name in names {
+                cache.set_node(node(name));
+            }
+            cache
+        };
+        let alive: std::collections::HashSet<NodeId> =
+            ["n1", "n2", "n3"].into_iter().map(NodeId::new).collect();
+        let plan_with = |cache: &crate::meat::cluster_state::ClusterStateCache| {
+            cold_move_plan(
+                &desired,
+                cache,
+                &alive,
+                VolumeTransport::NodeCertificates,
+                false,
+                1,
+            )
+        };
+
+        let plan = plan_with(&cache_of(&["n1", "n2", "n3"]));
+        let [MoveChange::Request { target, .. }] = plan.requests.as_slice() else {
+            panic!("{plan:?}")
+        };
+        assert_eq!(target.0, "n3", "the full n2 is skipped");
+
+        // n2 is the only other node: the replica waits, and no move is
+        // requested to end `recovery-required`.
+        let plan = plan_with(&cache_of(&["n1", "n2"]));
+        assert!(plan.requests.is_empty(), "{plan:?}");
+        assert_eq!(plan.waiting.len(), 1, "{plan:?}");
+        let reason = &plan.waiting[0].reason;
+        assert!(
+            reason.starts_with("no node can take it: node n2 can't take a replica of")
+                && reason.contains("one replica requests cpu=3000m"),
+            "{reason}"
+        );
     }
 
     /// #657 step 4: with `--move-volumes` a volume app moves cold; a host
