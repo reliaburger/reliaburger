@@ -1601,6 +1601,132 @@ async fn a_cold_move_carries_a_volume_and_its_data_to_another_node() {
     }
 }
 
+/// #657's exit test, on plain directories (`make test-cluster`; as root
+/// under `make test-linux` the same volume is a loop image): drain a node
+/// running a volume app with `--move-volumes`, and every write the app
+/// acknowledged before the drain is on the node it moved to. The leader
+/// requests the move itself, says which drain asked, and the drain
+/// finishes once the move has completed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn draining_with_move_volumes_carries_every_acknowledged_write() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("j1", base, vec![], &shutdown).await;
+    let n2 = start_node("j2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("j3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let db = r#"
+        [app.db]
+        image = "db:v1"
+        command = ["sleep", "600"]
+        [[app.db.volumes]]
+        path = "/data"
+    "#;
+    let source = apply_until_live(&n1, &nodes, db, "db").await[0].clone();
+    let volume = volume_on(&source, "db");
+    let provisioned = wait_until(Duration::from_secs(15), || volume.is_dir()).await;
+    assert!(provisioned, "{} was never provisioned", volume.display());
+    // The app's journal: every write here is acknowledged (synced) before
+    // the drain starts.
+    std::fs::create_dir_all(volume.join("journal")).unwrap();
+    let acknowledged: Vec<(String, Vec<u8>)> = (1..=20)
+        .map(|n| (format!("{n:06}"), format!("write {n}\n").into_bytes()))
+        .collect();
+    for (name, contents) in &acknowledged {
+        acknowledged_write(&volume.join("journal").join(name), contents);
+    }
+
+    let leader = nodes
+        .iter()
+        .find(|n| *n.thinks_leader.borrow())
+        .map(|n| n.handle.council.clone().unwrap())
+        .unwrap();
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let response = leader
+        .write(reliaburger::council::RaftRequest::DrainStart {
+            node_id: source.clone(),
+            set_by: "alice".into(),
+            started_at_unix_secs: started,
+            timeout_secs: 600,
+            force: false,
+            move_volumes: true,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !matches!(
+            response,
+            reliaburger::council::CouncilResponse::Refused { .. }
+        ),
+        "{response:?}"
+    );
+
+    // The leader requests the move; it completes on another node.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(150);
+    let mut target = None;
+    while tokio::time::Instant::now() < deadline {
+        let live = nodes_with_live(&nodes, "db").await;
+        assert!(live.len() <= 1, "db runs on {live:?} at once");
+        let listing = n1.client.moves().await.expect("move listing");
+        if let Some(done) = listing
+            .moves
+            .iter()
+            .find(|m| m.phase == reliaburger::moves::MovePhase::Completed && m.source.0 == source)
+        {
+            assert_eq!(done.requested_by, format!("drain {source}"));
+            if live == [done.target.0.clone()] {
+                target = Some(done.target.0.clone());
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let target = target.expect("the drain's cold move never completed");
+    assert_ne!(target, source);
+
+    let moved = volume_on(&target, "db");
+    for (name, contents) in &acknowledged {
+        assert_eq!(
+            &std::fs::read(moved.join("journal").join(name)).unwrap(),
+            contents,
+            "acknowledged write {name} reached {target}"
+        );
+    }
+    let desired = leader.desired_state().await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let drain = reliaburger::cluster::drain::status(
+        &desired,
+        &source,
+        now,
+        Some(reliaburger::cluster::drain::NodeActivity::default()),
+    )
+    .unwrap();
+    assert!(drain.moving_cold.is_empty(), "{drain:?}");
+    assert!(drain.blocked.is_empty(), "{drain:?}");
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
 /// #657 step 4 (step 2 review, S2-5): a source outside the council (a
 /// plain worker, with no Raft seat) serves its volume from the move as the
 /// leader handed it out. With one voter, two of the three nodes are

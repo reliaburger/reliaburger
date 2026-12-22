@@ -16204,6 +16204,129 @@ mod tests {
         assert_eq!(inner.state.moves.epoch(&replica), 1);
     }
 
+    fn move_steps(inner: &StateMachineInner, app_id: &AppId) -> Vec<(u32, u64)> {
+        inner
+            .state
+            .rollouts
+            .get(app_id)
+            .map(|rollouts| {
+                rollouts
+                    .relocating
+                    .iter()
+                    .filter_map(|step| match step.holder {
+                        crate::meat::deploy_types::StepHolder::Move { id } => {
+                            Some((step.ordinal, id))
+                        }
+                        crate::meat::deploy_types::StepHolder::Drain => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// #657 step 4 (#3124's shared budget): a cold move holds a step of its
+    /// app's `max_unavailable` from its request until it ends, so a second
+    /// move of the app waits for it, and a drain's step counts against it
+    /// too.
+    #[test]
+    fn a_cold_move_holds_a_step_of_its_apps_budget_until_it_ends() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b", "c"]);
+        assert!(
+            inner
+                .apply_request(&move_request(&app_id, 1, "b", "d"))
+                .is_none()
+        );
+        assert_eq!(move_steps(&inner, &app_id), vec![(1, 1)]);
+        let reason = refusal(inner.apply_request(&move_request(&app_id, 2, "c", "e")));
+        assert!(reason.contains("may have 1 down at once"), "{reason}");
+
+        // Cancelled: its step goes, and the next move may start.
+        assert!(
+            inner
+                .apply_request(&RaftRequest::Move(Box::new(
+                    crate::moves::MoveChange::Cancel {
+                        id: crate::moves::MoveId(1),
+                        reason: "test".into(),
+                        at_unix_ms: 3,
+                    }
+                )))
+                .is_none()
+        );
+        assert!(move_steps(&inner, &app_id).is_empty());
+        assert!(
+            inner
+                .apply_request(&move_request(&app_id, 2, "c", "e"))
+                .is_none()
+        );
+        // Completed: its step goes too.
+        for phase in [
+            Prepared,
+            SourceFenced,
+            StateReady,
+            ActivationAuthorised,
+            Active,
+            SourceIndependent,
+        ] {
+            assert!(inner.apply_request(&move_advance(2, 0, phase)).is_none());
+            assert_eq!(move_steps(&inner, &app_id), vec![(2, 2)], "{phase}");
+        }
+        assert!(
+            inner
+                .apply_request(&move_advance(2, 0, Completed))
+                .is_none()
+        );
+        assert!(move_steps(&inner, &app_id).is_empty());
+
+        // A drain's step spends the same budget.
+        inner
+            .state
+            .rollouts
+            .get_mut(&app_id)
+            .unwrap()
+            .relocating
+            .push(crate::meat::deploy_types::ReplicaStep {
+                ordinal: 0,
+                from: "a".into(),
+                holder: crate::meat::deploy_types::StepHolder::Drain,
+                unavailable: 1,
+                surge: 0,
+                granted_at_unix_ms: 1,
+            });
+        let reason = refusal(inner.apply_request(&move_request(&app_id, 1, "b", "d")));
+        assert!(reason.contains("may have 1 down at once"), "{reason}");
+    }
+
+    /// A forced drain that moves volumes stops a volume replica in place:
+    /// its move, not yet activated, is cancelled in the same entry, and its
+    /// step released.
+    #[test]
+    fn a_forced_drain_cancels_a_cold_move_that_has_not_activated() {
+        let mut inner = StateMachineInner::default();
+        let db = volume_app_on(&mut inner, "n1");
+        assert!(
+            inner
+                .apply_request(&move_request(&db, 0, "n1", "n2"))
+                .is_none()
+        );
+        assert_eq!(move_steps(&inner, &db).len(), 1);
+        let forced = RaftRequest::DrainStart {
+            node_id: "n1".into(),
+            set_by: "bob".into(),
+            started_at_unix_secs: 1_000,
+            timeout_secs: 600,
+            force: true,
+            move_volumes: true,
+        };
+        assert_eq!(inner.apply_request(&forced), None);
+        let record = inner.state.moves.records.values().next().unwrap();
+        assert_eq!(record.phase, crate::moves::MovePhase::Cancelled);
+        assert!(move_steps(&inner, &db).is_empty());
+        assert_eq!(inner.state.drains["n1"].forced_stops.len(), 1);
+        assert!(inner.state.drains["n1"].move_volumes);
+    }
+
     #[test]
     fn a_move_request_is_admitted_against_desired_state() {
         let mut inner = StateMachineInner::default();
