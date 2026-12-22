@@ -102,8 +102,9 @@ pub enum MoveReport {
         node: NodeId,
     },
     /// The target is importing the replica's managed volumes and has
-    /// written `bytes` so far: the leader's import deadline runs from the
-    /// last progress, so a large volume isn't cancelled while it copies.
+    /// written `bytes` so far: the leader's stall deadline runs from the
+    /// last growth, so a large volume isn't cancelled while it copies, and
+    /// it measures the import's pace from the count.
     Importing {
         /// The move.
         id: MoveId,

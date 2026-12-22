@@ -24,7 +24,7 @@ use crate::council::node::CouncilNode;
 use crate::council::types::{CouncilResponse, RaftRequest};
 use crate::meat::NodeId;
 use crate::moves::node::MoveReport;
-use crate::moves::plan::{self, NodeHealth};
+use crate::moves::plan::{self, Course, ImportPace, NodeHealth};
 use crate::moves::{MoveId, MovePhase, MoveRecord};
 use crate::mustard::membership::MembershipSnapshot;
 use crate::mustard::state::NodeState;
@@ -62,10 +62,39 @@ type Planned = (MoveRecord, Option<String>, Option<NodeId>);
 #[derive(Debug)]
 pub struct Watch {
     since: HashMap<(MoveId, MovePhase), Instant>,
-    /// The furthest import progress this leader has seen per move.
-    progress: HashMap<MoveId, u64>,
+    /// Each running import as this leader has followed it.
+    imports: HashMap<MoveId, ImportWatch>,
     down_since: HashMap<NodeId, Instant>,
     down_after: Duration,
+}
+
+/// One import as this leader has followed it: the furthest the target has
+/// reported, and the mark its pace is measured from (#3138).
+#[derive(Debug, Clone, Copy)]
+struct ImportWatch {
+    /// The most bytes the target has reported.
+    seen: u64,
+    /// When that count last grew.
+    grew_at: Instant,
+    /// The count at the mark.
+    mark_bytes: u64,
+    /// When the mark was made.
+    mark_at: Instant,
+}
+
+impl ImportWatch {
+    fn pace(&self) -> ImportPace {
+        ImportPace {
+            bytes: self.seen,
+            gained_bytes: self.seen.saturating_sub(self.mark_bytes),
+            over_ms: self
+                .grew_at
+                .saturating_duration_since(self.mark_at)
+                .as_millis()
+                .try_into()
+                .unwrap_or(u64::MAX),
+        }
+    }
 }
 
 impl Default for Watch {
@@ -80,7 +109,7 @@ impl Watch {
     pub fn with_down_after(down_after: Duration) -> Self {
         Self {
             since: HashMap::new(),
-            progress: HashMap::new(),
+            imports: HashMap::new(),
             down_since: HashMap::new(),
             down_after,
         }
@@ -105,25 +134,73 @@ impl Watch {
     }
 
     /// The import of `id` has reached `bytes`: if that's further than
-    /// before, its phase's clock starts again, so the deadline measures a
-    /// stall, not the size of the volume.
+    /// before, its phase's clock starts again, so the stall deadline
+    /// measures a stall, not the size of the volume. Its pace is measured
+    /// too: from this leader's first sight of the import, and again from
+    /// each stretch that kept to the floor ([`ImportPace::course`]).
     pub fn progressed(&mut self, id: MoveId, phase: MovePhase, bytes: u64, now: Instant) {
-        let seen = self.progress.entry(id).or_insert(0);
-        if bytes > *seen {
-            *seen = bytes;
-            self.since.insert((id, phase), now);
+        let Some(import) = self.imports.get_mut(&id) else {
+            self.imports.insert(
+                id,
+                ImportWatch {
+                    seen: bytes,
+                    grew_at: now,
+                    mark_bytes: bytes,
+                    mark_at: now,
+                },
+            );
+            if bytes > 0 {
+                self.since.insert((id, phase), now);
+            }
+            return;
+        };
+        if bytes <= import.seen {
+            return;
+        }
+        import.seen = bytes;
+        import.grew_at = now;
+        if import.pace().course() == Course::OnCourse {
+            import.mark_bytes = bytes;
+            import.mark_at = now;
+        }
+        self.since.insert((id, phase), now);
+    }
+
+    /// The pace of `id`'s import, once the target has reported one.
+    pub fn pace(&self, id: MoveId) -> Option<ImportPace> {
+        self.imports.get(&id).map(ImportWatch::pace)
+    }
+
+    /// Take in what the targets say they have imported. Only a move whose
+    /// volumes are copying listens: a target that kept saying `Importing`
+    /// in any other phase would otherwise restart that phase's deadline for
+    /// ever, the start and health deadlines after activation included.
+    pub fn observe_imports(
+        &mut self,
+        records: &[MoveRecord],
+        reports: &BTreeSet<MoveReport>,
+        now: Instant,
+    ) {
+        for report in reports {
+            if let MoveReport::Importing { id, bytes, .. } = report
+                && let Some(record) = records.iter().find(|record| record.id == *id)
+                && record.phase == MovePhase::SourceFenced
+                && record.carries_volumes
+            {
+                self.progressed(*id, record.phase, *bytes, now);
+            }
         }
     }
 
     /// Forget every clock: this node stopped leading.
     pub fn clear(&mut self) {
         self.since.clear();
-        self.progress.clear();
+        self.imports.clear();
         self.down_since.clear();
     }
 
     fn retain(&mut self, live: &[Planned]) {
-        self.progress
+        self.imports
             .retain(|id, _| live.iter().any(|(record, _, _)| record.id == *id));
         self.since.retain(|(id, phase), _| {
             live.iter()
@@ -285,13 +362,7 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
     let changes: Vec<_> = {
         let mut reports = council.move_reports().lock().await;
         prune_reports(&mut reports, &records);
-        for report in reports.iter() {
-            if let MoveReport::Importing { id, bytes, .. } = report
-                && let Some((record, _, _)) = live.iter().find(|(record, _, _)| record.id == *id)
-            {
-                clocks.progressed(*id, record.phase, *bytes, now);
-            }
-        }
+        clocks.observe_imports(&records, &reports, now);
         live.iter()
             .filter_map(|(record, fingerprint, placed_on)| {
                 let waited_ms = clocks
@@ -309,6 +380,7 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
                         target: health(&record.target),
                         waited_ms,
                         now_unix_ms: now_unix_ms(),
+                        import: clocks.pace(record.id),
                     },
                 )
             })
@@ -466,6 +538,265 @@ mod tests {
             Duration::from_secs(60),
             "the same progress doesn't"
         );
+    }
+
+    fn importing_record() -> MoveRecord {
+        let mut moving = record(1);
+        moving.phase = MovePhase::SourceFenced;
+        moving.carries_volumes = true;
+        moving.volumes = vec!["/data".into()];
+        moving
+    }
+
+    fn importing(bytes: u64) -> BTreeSet<MoveReport> {
+        BTreeSet::from([MoveReport::Importing {
+            id: MoveId(1),
+            node: NodeId("b".into()),
+            bytes,
+        }])
+    }
+
+    static A: std::sync::LazyLock<NodeId> = std::sync::LazyLock::new(|| NodeId("a".into()));
+
+    /// One leader round for `moving` with the target at `bytes`, as
+    /// `leader_round` plans it: what the planner decides at `now`.
+    fn round(
+        clocks: &mut Watch,
+        moving: &MoveRecord,
+        bytes: u64,
+        now: Instant,
+        unix_ms: u64,
+    ) -> Option<crate::moves::MoveChange> {
+        let reports = importing(bytes);
+        clocks.observe_imports(std::slice::from_ref(moving), &reports, now);
+        let waited_ms = clocks.waited(moving, now).as_millis().try_into().unwrap();
+        plan::next(
+            moving,
+            plan::Context {
+                reports: &reports,
+                spec_fingerprint: Some("v1"),
+                placed_on: Some(&*A),
+                source: NodeHealth::Up,
+                target: NodeHealth::Up,
+                waited_ms,
+                now_unix_ms: unix_ms,
+                import: clocks.pace(moving.id),
+            },
+        )
+    }
+
+    /// Drive an import that gains `gain(step)` bytes in each `step_secs`
+    /// for up to `steps`, committing progress to the record as the council
+    /// would. `Some((step, reason))` when the leader cancels it.
+    fn drive(
+        step_secs: u64,
+        steps: u64,
+        mut gain: impl FnMut(u64) -> u64,
+    ) -> (MoveRecord, Option<(u64, String)>) {
+        use crate::moves::MoveChange;
+        let mut clocks = Watch::default();
+        let start = Instant::now();
+        let mut moving = importing_record();
+        let mut bytes = 0;
+        assert_eq!(round(&mut clocks, &moving, bytes, start, 1), None);
+        for step in 1..=steps {
+            bytes += gain(step);
+            let now = start + Duration::from_secs(step * step_secs);
+            let unix_ms = 1 + step * step_secs * 1000;
+            match round(&mut clocks, &moving, bytes, now, unix_ms) {
+                None => {}
+                Some(MoveChange::Progress {
+                    bytes, at_unix_ms, ..
+                }) => {
+                    moving.imported_bytes = bytes;
+                    moving.changed_at_unix_ms = at_unix_ms;
+                }
+                Some(MoveChange::Cancel { reason, .. }) => return (moving, Some((step, reason))),
+                Some(other) => panic!("step {step}: {other:?}"),
+            }
+        }
+        (moving, None)
+    }
+
+    /// #3138, the hole itself: a few bytes every five minutes kept the
+    /// stall clock and the record's clock fresh for ever. Now the leader
+    /// cancels at the first growth after a whole window, and the record
+    /// never heard of the trickle.
+    #[test]
+    fn a_few_bytes_every_five_minutes_is_cancelled_at_the_first_whole_window() {
+        let (record, cancelled) = drive(300, 1_000, |_| 7);
+        let (step, reason) = cancelled.expect("a trickle must be cancelled");
+        assert_eq!(step, 2, "ten minutes after this leader first saw it");
+        assert_eq!(
+            reason,
+            "target b wrote only 14 B of default/web-0's volumes in 10 minutes (14 B so far), \
+             under the floor of 64 KiB a second"
+        );
+        assert_eq!(record.imported_bytes, 0);
+        assert_eq!(
+            record.changed_at_unix_ms, 1,
+            "the record's clock never moved"
+        );
+    }
+
+    /// A healthy copy on slow hardware is far above the floor, and so is one
+    /// that runs at the floor itself for a 30 GiB volume: five and a half
+    /// days, never cancelled, and committed to the record all the way.
+    #[test]
+    fn a_large_volume_at_the_floor_is_never_cancelled() {
+        let step_secs = 30;
+        let per_step = plan::IMPORT_FLOOR_BYTES_PER_SECOND * step_secs;
+        let steps = (30 << 30) / per_step + 1;
+        let (record, cancelled) = drive(step_secs, steps, |_| per_step);
+        assert_eq!(cancelled, None);
+        assert!(record.imported_bytes >= (30 << 30) - 2 * 20 * per_step);
+    }
+
+    /// A pause shorter than the stall deadline is forgiven when the
+    /// stretch as a whole kept to the floor: the pace is an average over
+    /// at least a window, not a reading.
+    #[test]
+    fn a_burst_then_a_pause_is_on_course_while_the_average_holds() {
+        let floor = plan::import_floor_bytes(plan::IMPORT_WINDOW_MS);
+        // Each ten minutes: everything in the first, then nine quiet ones.
+        let (_, cancelled) = drive(60, 120, |step| if step % 10 == 1 { floor } else { 0 });
+        assert_eq!(cancelled, None);
+    }
+
+    /// The bytes of a small volume, or the last of a large one, are in
+    /// well before a window is up, and then nothing grows while the target
+    /// syncs and writes its receipt. That is never a trickle: only the
+    /// stall deadline runs, as it did before the floor.
+    #[test]
+    fn an_import_whose_bytes_are_all_in_is_judged_by_the_stall_clock_alone() {
+        let mut clocks = Watch::default();
+        let start = Instant::now();
+        let moving = importing_record();
+        assert_eq!(round(&mut clocks, &moving, 0, start, 1), None);
+        let minute = Duration::from_secs(60);
+        assert_eq!(round(&mut clocks, &moving, 4096, start + minute, 2), None);
+        // Nine and a half minutes of syncing later it's still alive...
+        let late = start + minute + Duration::from_millis(plan::IMPORT_WINDOW_MS)
+            - Duration::from_secs(30);
+        assert_eq!(round(&mut clocks, &moving, 4096, late, 3), None);
+        // ...and a stall ends it with the stall's reason, not the floor's.
+        let stalled =
+            start + minute + Duration::from_millis(plan::IMPORT_WINDOW_MS) + Duration::from_secs(1);
+        let Some(crate::moves::MoveChange::Cancel { reason, .. }) =
+            round(&mut clocks, &moving, 4096, stalled, 4)
+        else {
+            panic!("a stall still cancels");
+        };
+        assert_eq!(reason, "it stayed source-fenced within 10 minutes");
+    }
+
+    /// A new leader measures on its own watch, like every other deadline:
+    /// it marks at its first sight of the import, wherever that stands,
+    /// and judges a whole window later.
+    #[test]
+    fn a_new_leader_measures_an_import_from_its_own_first_sight() {
+        let mut clocks = Watch::default();
+        let start = Instant::now();
+        let moving = importing_record();
+        let window = Duration::from_millis(plan::IMPORT_WINDOW_MS);
+        // The old leader saw 40 GiB arrive; this one starts at 40 GiB.
+        clocks.progressed(MoveId(1), MovePhase::SourceFenced, 40 << 30, start);
+        assert_eq!(
+            clocks.pace(MoveId(1)),
+            Some(ImportPace {
+                bytes: 40 << 30,
+                gained_bytes: 0,
+                over_ms: 0
+            }),
+            "what came before its watch isn't its gain"
+        );
+        let trickled = (40 << 30) + 100;
+        assert_eq!(
+            round(&mut clocks, &moving, trickled, start + window / 2, 5),
+            None
+        );
+        let change = round(&mut clocks, &moving, trickled + 100, start + window, 6);
+        assert!(
+            matches!(change, Some(crate::moves::MoveChange::Cancel { .. })),
+            "{change:?}"
+        );
+        // And a node that stops leading forgets, as it does every clock.
+        clocks.clear();
+        assert_eq!(clocks.pace(MoveId(1)), None);
+    }
+
+    /// Only a move whose volumes are copying listens to `Importing`. A
+    /// target that kept reporting growth after activation would otherwise
+    /// hold the start and health deadlines off for ever.
+    #[test]
+    fn importing_reports_restart_no_clock_outside_the_import() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(300);
+        for phase in [
+            MovePhase::Requested,
+            MovePhase::Prepared,
+            MovePhase::StateReady,
+            MovePhase::ActivationAuthorised,
+            MovePhase::Active,
+            MovePhase::SourceIndependent,
+            MovePhase::RecoveryRequired,
+        ] {
+            let mut clocks = Watch::default();
+            let mut moving = importing_record();
+            moving.phase = phase;
+            clocks.waited(&moving, start);
+            clocks.observe_imports(std::slice::from_ref(&moving), &importing(1 << 30), later);
+            assert_eq!(
+                clocks.waited(&moving, later),
+                Duration::from_secs(300),
+                "{phase}"
+            );
+            assert_eq!(clocks.pace(MoveId(1)), None, "{phase}");
+        }
+        // Nor a move that carries no volume.
+        let mut clocks = Watch::default();
+        let mut bare = importing_record();
+        bare.carries_volumes = false;
+        clocks.waited(&bare, start);
+        clocks.observe_imports(std::slice::from_ref(&bare), &importing(1 << 30), later);
+        assert_eq!(clocks.waited(&bare, later), Duration::from_secs(300));
+        // The import itself does.
+        let mut clocks = Watch::default();
+        let moving = importing_record();
+        clocks.waited(&moving, start);
+        clocks.observe_imports(std::slice::from_ref(&moving), &importing(1 << 30), later);
+        assert_eq!(clocks.waited(&moving, later), Duration::ZERO);
+    }
+
+    proptest::proptest! {
+        /// An import that gains at least the floor's share in every
+        /// 30-second step is never cancelled, whatever else it does.
+        #[test]
+        fn an_import_at_or_above_the_floor_is_never_cancelled(
+            extra in proptest::collection::vec(0u64..(64 << 20), 1..200),
+        ) {
+            let step_secs = 30;
+            let share = plan::IMPORT_FLOOR_BYTES_PER_SECOND * step_secs;
+            let steps = extra.len() as u64;
+            let (_, cancelled) = drive(step_secs, steps, |step| share + extra[step as usize - 1]);
+            proptest::prop_assert_eq!(cancelled, None);
+        }
+
+        /// An import that keeps growing but stays under the floor in every
+        /// step always ends, and soon: by the first growth after a whole
+        /// window, with the floor's reason. The record's clock never moves.
+        #[test]
+        fn an_import_that_stays_below_the_floor_always_ends(
+            gains in proptest::collection::vec(1u64..(64 * 1024 * 30), 40..80),
+        ) {
+            let step_secs = 30;
+            let window_steps = plan::IMPORT_WINDOW_MS / 1000 / step_secs;
+            let (record, cancelled) = drive(step_secs, gains.len() as u64, |step| gains[step as usize - 1]);
+            let (step, reason) = cancelled.expect("a trickle must be cancelled");
+            proptest::prop_assert_eq!(step, window_steps);
+            proptest::prop_assert!(reason.contains("under the floor of 64 KiB a second"), "{}", reason);
+            proptest::prop_assert_eq!(record.changed_at_unix_ms, 1);
+        }
     }
 
     #[test]

@@ -62,7 +62,7 @@ duplicated message can't take a move backwards or skip a step.
 | Active | the leader | the target reports it has tried to start the replica |
 | SourceIndependent | the leader | nothing on the source is needed (always true for a cold move) |
 | Completed | the leader | the target reports the replica healthy |
-| Cancelled | an operator, or the leader | before activation only: a cancel, a new spec, the replica stopped or scaled in, the target down, cordoned or retired, the source down before it fenced, or `PREPARE_DEADLINE_MS` without progress |
+| Cancelled | an operator, or the leader | before activation only: a cancel, a new spec, the replica stopped or scaled in, the target down, cordoned or retired, the source down before it fenced, `PREPARE_DEADLINE_MS` without progress, or a volume import under `IMPORT_FLOOR_BYTES_PER_SECOND` over `IMPORT_WINDOW_MS` or longer |
 | RecoveryRequired | the leader | after activation only: no start within `START_DEADLINE_MS`, or not healthy within `HEALTHY_DEADLINE_MS`. The target keeps the replica and keeps trying it; the move holds it there |
 | Released | an operator (`relish move resolve`), or the leader | after activation only: the move ends without completing and stops holding the replica, which ordinary scheduling then places. The leader releases a move whose target is down or retired, so a move never pins a replica to a node that can't run it |
 
@@ -157,13 +157,70 @@ volume can change backend as it moves, a loop volume onto a Btrfs node
 becoming a subvolume with the same quota, and always gets the one that node
 would have given it.
 
-The import deadline measures a stall, not the volume's size: the target
-reports `Importing` with the bytes it has written, and every bit of progress
-starts the leader's clock for the phase again. The leader also commits the
-progress to the record (`MoveChange::Progress`, at most every five minutes
-while the bytes grow), which moves the record's `changed_at`: a clock read
-from the record, such as a new leader's or a cap on how long a move may wait
-before activation, sees an import that keeps copying as alive.
+The import has two limits, and neither is the volume's size. The first is a
+stall: the target reports `Importing` with the bytes it has written, and any
+growth starts the leader's clock for the phase again, so only
+`PREPARE_DEADLINE_MS` with no growth at all cancels the move.
+
+The second is a floor on the pace (#3138). Growth alone isn't progress: a
+few bytes every few minutes would restart the stall clock for ever, with the
+replica stopped behind its fence. So the leader also measures. It marks the
+count when it first hears of an import, and at each growth it looks at the
+stretch from the mark to that growth (`ImportPace`, judged by
+`ImportPace::course`):
+
+- shorter than `IMPORT_WINDOW_MS` (ten minutes, the stall's own allowance):
+  too soon to say;
+- at or above `IMPORT_FLOOR_BYTES_PER_SECOND` (64 KiB a second) over the
+  whole stretch: on course, and the mark moves up to here;
+- below it: the leader cancels the move, with the numbers in the reason
+  (what arrived, in how long, how much is there, the floor), and the source
+  runs the replica again as after any cancel before activation.
+
+The floor is a rate, so it needs no size: an import that keeps to it for
+every stretch finishes within its bytes divided by the floor, and a volume of
+any size gets the same treatment. It also means the leader never needs the
+manifest, which only the source and the target read. A cap on the whole
+import (a base plus the size over a floor) would bound the same thing and
+react far later: at 64 KiB a second a 30 GiB volume is allowed five and a
+half days, and a trickle would hold the replica down for all of them before
+the cap fired. The floor ends a trickle at its first whole window.
+
+64 KiB a second is far below hardware that works: a 100 Mbit link carries
+about 180 times as much and a 10 Mbit one 18 times, and the slowest eMMC
+writes megabytes a second. It's low on purpose. The import syncs every file,
+so a volume of many small files moves few bytes a second on a healthy node,
+and cancelling a healthy copy is worse than waiting for a slow one. The
+stretch is an average, so a pause inside it is forgiven if the whole kept to
+the floor.
+
+The stretch ends at the last growth, not at "now". When a volume's bytes are
+all in, the target still syncs directories and writes its receipt; nothing
+grows then, so that tail is never judged slow, and only the stall clock runs,
+as before. A small volume is the same case: its bytes are in before a window
+is up.
+
+The marks are this leader's own, like every other clock here: a new leader
+marks at its first sight of the import, wherever the count stands. What
+crosses a change of leader is the record. The leader commits an import's
+progress to it (`MoveChange::Progress`), which moves the record's
+`changed_at`, at most every `PROGRESS_COMMIT_MS` (five minutes) and only
+when the bytes gained since the last commit keep to the floor over the time
+since. So a clock read from the record, such as a cap on how long a move may
+wait before activation, sees a healthy import as alive and a trickle as
+stuck.
+
+Only a move in `SourceFenced` that carries volumes listens to `Importing`.
+A target that kept reporting growth in another phase would otherwise restart
+that phase's deadline for ever, the start and health deadlines after
+activation included.
+
+Known limits. The count is bytes fetched, so a healthy volume whose files
+average under about a kibibyte could fall below the floor on a disk that
+syncs slowly, and a long run of empty files grows nothing at all (the stall
+clock's limit, older than the floor). An import that fails and starts again
+counts from zero, while the leader remembers the furthest count, so nothing
+grows until the new attempt passes the old one.
 
 Each node checks, before the source stops anything, that it can carry the
 move (`MoveGuard::vet`, before `admit` in every pass): a source serves only

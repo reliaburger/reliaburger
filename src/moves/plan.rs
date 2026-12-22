@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 use super::node::MoveReport;
 use super::types::{MoveChange, MovePhase, MoveRecord};
 use crate::meat::NodeId;
+use crate::relish::volumes_cmd::format_bytes;
 
 /// How long a move may wait for its source and target before activation,
 /// in milliseconds. After it, the leader cancels the move; the source keeps
@@ -27,6 +28,71 @@ pub const PREPARE_DEADLINE_MS: u64 = 10 * 60 * 1000;
 /// sit before activation) sees an import that keeps copying as alive, not
 /// stuck (#657 step 2 review round 2, R2S-1).
 pub const PROGRESS_COMMIT_MS: u64 = 5 * 60 * 1000;
+
+/// The slowest a volume import may run, in bytes a second, measured over
+/// [`IMPORT_WINDOW_MS`] or longer (#3138). The replica is stopped for as
+/// long as its volumes copy, so an import that only trickles must end:
+/// before this floor, a few bytes every few minutes kept a move alive for
+/// ever. 64 KiB a second is far below any link or disk that works: a
+/// 100 Mbit link carries about 180 times as much, a 10 Mbit one 18 times,
+/// and the slowest eMMC writes megabytes a second. It is low on purpose,
+/// because the copy syncs every file, and a volume of many small files
+/// moves few bytes a second on a healthy node. At the floor, a gibibyte
+/// takes about four and a half hours.
+pub const IMPORT_FLOOR_BYTES_PER_SECOND: u64 = 64 * 1024;
+
+/// The shortest stretch the leader judges an import's pace over, in
+/// milliseconds: the same ten minutes a stall gets, so a slow start (the
+/// manifests, a loop image to make) or a pause is never read as a trickle.
+pub const IMPORT_WINDOW_MS: u64 = PREPARE_DEADLINE_MS;
+
+/// What an import must have written in `over_ms` to be at the floor.
+pub fn import_floor_bytes(over_ms: u64) -> u64 {
+    let bytes = u128::from(IMPORT_FLOOR_BYTES_PER_SECOND) * u128::from(over_ms) / 1000;
+    u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
+/// An import's pace as this leader has measured it: what the target had
+/// written the last time its count grew, and how much of that came in
+/// since the leader's last mark. The leader marks when it first hears of
+/// the import and each time a stretch turns out [`Course::OnCourse`].
+///
+/// The stretch ends at the last growth, not now. An import whose bytes are
+/// all in still has files to sync and a receipt to write; nothing grows
+/// then, so it's never judged slow, and only the stall deadline runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportPace {
+    /// Bytes the target had written at its last growth.
+    pub bytes: u64,
+    /// How many of them it wrote since the mark.
+    pub gained_bytes: u64,
+    /// From the mark to the last growth, in milliseconds.
+    pub over_ms: u64,
+}
+
+/// Whether an import keeps to the floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Course {
+    /// The stretch is shorter than [`IMPORT_WINDOW_MS`]: too soon to say.
+    Measuring,
+    /// At or above the floor over the stretch: the leader marks again.
+    OnCourse,
+    /// Below the floor over the stretch: the leader cancels the move.
+    TooSlow,
+}
+
+impl ImportPace {
+    /// Judge the stretch.
+    pub fn course(self) -> Course {
+        if self.over_ms < IMPORT_WINDOW_MS {
+            Course::Measuring
+        } else if self.gained_bytes >= import_floor_bytes(self.over_ms) {
+            Course::OnCourse
+        } else {
+            Course::TooSlow
+        }
+    }
+}
 
 /// How long the target has, after activation, to say it tried to start the
 /// replica, in milliseconds. After it the move needs recovery.
@@ -79,12 +145,16 @@ pub struct Context<'a> {
     pub waited_ms: u64,
     /// Now, in milliseconds since the Unix epoch, for the change's record.
     pub now_unix_ms: u64,
+    /// The pace of the move's volume import, once this leader has heard
+    /// the target report one.
+    pub import: Option<ImportPace>,
 }
 
-/// The change that takes `record` one step further, if there is one.
 /// The progress to commit for a move whose target is importing its volumes:
-/// more bytes than the record holds, and the record unchanged for
-/// [`PROGRESS_COMMIT_MS`]. Not once the copy is in: the move advances then.
+/// the record unchanged for [`PROGRESS_COMMIT_MS`], and enough more bytes
+/// than it holds to have kept to the floor since. A trickle is never
+/// committed, so it never moves the record's clock (#3138). Not once the
+/// copy is in: the move advances then.
 fn progress_due(record: &MoveRecord, context: &Context<'_>) -> Option<MoveChange> {
     if record.phase != MovePhase::SourceFenced || !record.carries_volumes {
         return None;
@@ -106,18 +176,37 @@ fn progress_due(record: &MoveRecord, context: &Context<'_>) -> Option<MoveChange
         }
     }
     let bytes = bytes.filter(|bytes| *bytes > record.imported_bytes)?;
-    (context
+    let unchanged_ms = context
         .now_unix_ms
-        .saturating_sub(record.changed_at_unix_ms)
-        >= PROGRESS_COMMIT_MS)
-        .then_some(MoveChange::Progress {
-            id: record.id,
-            epoch: record.epoch,
-            bytes,
-            at_unix_ms: context.now_unix_ms,
-        })
+        .saturating_sub(record.changed_at_unix_ms);
+    (unchanged_ms >= PROGRESS_COMMIT_MS
+        && bytes - record.imported_bytes >= import_floor_bytes(unchanged_ms))
+    .then_some(MoveChange::Progress {
+        id: record.id,
+        epoch: record.epoch,
+        bytes,
+        at_unix_ms: context.now_unix_ms,
+    })
 }
 
+/// The pace of a running import that is under the floor: the move's
+/// volumes are copying (the source is fenced, the target's copy isn't in)
+/// and the stretch this leader measured is [`Course::TooSlow`].
+fn too_slow(record: &MoveRecord, context: &Context<'_>) -> Option<ImportPace> {
+    if record.phase != MovePhase::SourceFenced || !record.carries_volumes {
+        return None;
+    }
+    let imported = context.reports.contains(&MoveReport::Imported {
+        id: record.id,
+        epoch: record.epoch,
+        node: record.target.clone(),
+    });
+    context
+        .import
+        .filter(|pace| !imported && pace.course() == Course::TooSlow)
+}
+
+/// The change that takes `record` one step further, if there is one.
 pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
     let advance = |to: MovePhase| MoveChange::Advance {
         id: record.id,
@@ -196,6 +285,18 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
             if let Some(reason) = refusal {
                 return Some(cancel(reason));
             }
+        }
+        if let Some(pace) = too_slow(record, &context) {
+            return Some(cancel(format!(
+                "target {} wrote only {} of {}'s volumes in {} minutes ({} so far), under the \
+                 floor of {} KiB a second",
+                record.target,
+                format_bytes(pace.gained_bytes),
+                record.replica,
+                pace.over_ms / 60_000,
+                format_bytes(pace.bytes),
+                IMPORT_FLOOR_BYTES_PER_SECOND / 1024
+            )));
         }
         if let Some(progress) = progress_due(record, &context) {
             return Some(progress);
@@ -349,6 +450,7 @@ mod tests {
             target: NodeHealth::Up,
             waited_ms: now.saturating_sub(1_000),
             now_unix_ms: now,
+            import: None,
         }
     }
 
@@ -461,6 +563,209 @@ mod tests {
             );
         }
         assert!(moves.records[&MoveId(1)].imported_bytes >= 40 * (1 << 30));
+    }
+
+    fn importing(bytes: u64) -> BTreeSet<MoveReport> {
+        BTreeSet::from([MoveReport::Importing {
+            id: MoveId(1),
+            node: NodeId("b".into()),
+            bytes,
+        }])
+    }
+
+    fn carrying(phase: MovePhase) -> MoveRecord {
+        let mut moving = record(phase);
+        moving.carries_volumes = true;
+        moving.volumes = vec!["/data".into()];
+        moving
+    }
+
+    /// #3138: a few bytes every few minutes used to keep a move alive for
+    /// ever, with the replica stopped. An import under the floor over a
+    /// whole window is cancelled, and the reason says the numbers.
+    #[test]
+    fn a_trickling_import_is_cancelled_and_the_reason_says_the_numbers() {
+        let reports = importing((5 << 30) + 4096);
+        let trickle = Context {
+            // Any growth restarts the stall clock, so that one never fires.
+            waited_ms: 1_000,
+            import: Some(ImportPace {
+                bytes: (5 << 30) + 4096,
+                gained_bytes: 4096,
+                over_ms: 11 * 60_000,
+            }),
+            ..context(&reports, 2_000_000)
+        };
+        let Some(MoveChange::Cancel { reason, .. }) =
+            next(&carrying(MovePhase::SourceFenced), trickle)
+        else {
+            panic!("a trickle must cancel the move");
+        };
+        assert_eq!(
+            reason,
+            "target b wrote only 4.0 KiB of default/web-0's volumes in 11 minutes (5.0 GiB so \
+             far), under the floor of 64 KiB a second"
+        );
+    }
+
+    #[test]
+    fn an_import_is_judged_only_over_a_whole_window_and_only_below_the_floor() {
+        let pace = |gained_bytes, over_ms| ImportPace {
+            bytes: gained_bytes,
+            gained_bytes,
+            over_ms,
+        };
+        // A small volume, or a slow start: nothing is judged before the
+        // window is up, whatever arrived.
+        assert_eq!(pace(0, 0).course(), Course::Measuring);
+        assert_eq!(pace(1, IMPORT_WINDOW_MS - 1).course(), Course::Measuring);
+        // At the window: the floor exactly is on course, a byte less isn't.
+        let floor = import_floor_bytes(IMPORT_WINDOW_MS);
+        assert_eq!(floor, 64 * 1024 * 600);
+        assert_eq!(pace(floor, IMPORT_WINDOW_MS).course(), Course::OnCourse);
+        assert_eq!(pace(floor - 1, IMPORT_WINDOW_MS).course(), Course::TooSlow);
+        // A longer stretch owes more: the floor is a rate, not an amount.
+        let hour = 6 * IMPORT_WINDOW_MS;
+        assert_eq!(pace(floor, hour).course(), Course::TooSlow);
+        assert_eq!(
+            pace(import_floor_bytes(hour), hour).course(),
+            Course::OnCourse
+        );
+        // No arithmetic here can overflow: the floor saturates.
+        assert_eq!(import_floor_bytes(u64::MAX), u64::MAX);
+        assert_eq!(pace(u64::MAX - 1, u64::MAX).course(), Course::TooSlow);
+        assert_eq!(pace(u64::MAX, u64::MAX).course(), Course::OnCourse);
+    }
+
+    #[test]
+    fn an_import_at_the_floor_or_still_being_measured_is_not_cancelled() {
+        let reports = importing(1 << 30);
+        for (gained_bytes, over_ms) in [
+            (import_floor_bytes(IMPORT_WINDOW_MS), IMPORT_WINDOW_MS),
+            (0, IMPORT_WINDOW_MS - 1),
+            (1 << 30, 60_000),
+        ] {
+            let paced = Context {
+                waited_ms: 1_000,
+                import: Some(ImportPace {
+                    bytes: 1 << 30,
+                    gained_bytes,
+                    over_ms,
+                }),
+                ..context(&reports, 2_000)
+            };
+            assert_eq!(
+                next(&carrying(MovePhase::SourceFenced), paced),
+                None,
+                "{gained_bytes} bytes over {over_ms} ms"
+            );
+        }
+    }
+
+    /// The floor belongs to the import alone: a pace this leader measured
+    /// earlier never cancels a move outside `SourceFenced`, one that
+    /// carries no volume, or one whose copy is already in; and after
+    /// activation nothing is ever cancelled.
+    #[test]
+    fn a_slow_pace_cancels_only_a_running_import() {
+        let slow = Some(ImportPace {
+            bytes: 10,
+            gained_bytes: 10,
+            over_ms: 2 * IMPORT_WINDOW_MS,
+        });
+        let reports = importing(10);
+        for phase in [
+            MovePhase::Requested,
+            MovePhase::Prepared,
+            MovePhase::StateReady,
+        ] {
+            let paced = Context {
+                import: slow,
+                ..context(&reports, 2_000)
+            };
+            assert_ne!(
+                to(next(&carrying(phase), paced)),
+                Some(MovePhase::Cancelled),
+                "{phase}"
+            );
+        }
+        for phase in [
+            MovePhase::ActivationAuthorised,
+            MovePhase::Active,
+            MovePhase::SourceIndependent,
+            MovePhase::RecoveryRequired,
+        ] {
+            let paced = Context {
+                import: slow,
+                ..activated(&reports, 2_000)
+            };
+            let change = next(&carrying(phase), paced);
+            assert!(
+                !matches!(change, Some(MoveChange::Cancel { .. })),
+                "{phase}: {change:?}"
+            );
+            assert_ne!(to(change), Some(MovePhase::RecoveryRequired), "{phase}");
+        }
+        let paced = Context {
+            import: slow,
+            ..context(&reports, 2_000)
+        };
+        assert_eq!(
+            next(&record(MovePhase::SourceFenced), paced).and_then(|change| to(Some(change))),
+            Some(MovePhase::StateReady),
+            "no volume, no import"
+        );
+        let mut done = importing(10);
+        done.insert(MoveReport::Imported {
+            id: MoveId(1),
+            epoch: 4,
+            node: NodeId("b".into()),
+        });
+        let paced = Context {
+            import: slow,
+            ..context(&done, 2_000)
+        };
+        assert_eq!(
+            to(next(&carrying(MovePhase::SourceFenced), paced)),
+            Some(MovePhase::StateReady),
+            "the copy is in"
+        );
+    }
+
+    /// #3138: the record's clock is what a new leader (and any cap read
+    /// from the record) sees. A trickle must not keep it fresh: progress is
+    /// committed only when the import has kept to the floor since the last
+    /// commit.
+    #[test]
+    fn a_trickle_does_not_refresh_the_records_clock() {
+        let mut moving = carrying(MovePhase::SourceFenced);
+        moving.imported_bytes = 1 << 30;
+        let now = 1_000 + PROGRESS_COMMIT_MS;
+        let share = import_floor_bytes(PROGRESS_COMMIT_MS);
+        let trickle = importing((1 << 30) + share - 1);
+        assert_eq!(next(&moving, context(&trickle, now)), None);
+        // Nor however long the leader waits: the share grows with the time.
+        let later = 1_000 + 3 * PROGRESS_COMMIT_MS;
+        assert_eq!(
+            next(
+                &moving,
+                Context {
+                    waited_ms: 1_000,
+                    ..context(&importing((1 << 30) + 3 * share - 1), later)
+                }
+            ),
+            None
+        );
+        let on_course = importing((1 << 30) + share);
+        assert_eq!(
+            next(&moving, context(&on_course, now)),
+            Some(MoveChange::Progress {
+                id: MoveId(1),
+                epoch: 4,
+                bytes: (1 << 30) + share,
+                at_unix_ms: now,
+            })
+        );
     }
 
     #[test]

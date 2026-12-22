@@ -1930,6 +1930,93 @@ A second round of review found that the fixes had sharp edges of their own:
   minutes (`MoveChange::Progress`), and a test drives a 45-minute import
   through it.
 
+A third round found the hole those two fixes had left between them. "The
+clock starts again whenever the number grows" is true of a healthy copy, and
+just as true of a broken one that writes a few bytes every five minutes. The
+stall clock restarts, the record's clock stays fresh, and the replica sits
+stopped behind its fence for as long as the trickle lasts. Growth isn't
+progress. A deadline that only asks "did anything happen?" can be kept away
+by almost nothing happening.
+
+So the import got a floor: 64 KiB a second, averaged over ten minutes or
+more. The leader marks the byte count when it first hears of an import. At
+each growth it looks at the stretch from the mark to that growth, and one
+small function says what the stretch means:
+
+```rust
+pub enum Course {
+    Measuring,
+    OnCourse,
+    TooSlow,
+}
+
+impl ImportPace {
+    pub fn course(self) -> Course {
+        if self.over_ms < IMPORT_WINDOW_MS {
+            Course::Measuring
+        } else if self.gained_bytes >= import_floor_bytes(self.over_ms) {
+            Course::OnCourse
+        } else {
+            Course::TooSlow
+        }
+    }
+}
+```
+
+An `enum` with three variants where a C programmer would return a `bool`,
+because there are three answers. "Too soon to say" isn't "fine": the caller
+that marks must not move its mark yet, and the caller that cancels must not
+cancel yet. With a `bool`, one of them would have had to guess what `false`
+meant. The leader's watch moves its mark on `OnCourse`, the planner cancels
+on `TooSlow`, and both ask the same function, so they can't disagree
+about where the line is.
+
+`ImportPace` is `Copy` (a derive, like `Clone`): it's three integers, so
+passing it by value copies it, and `course(self)` can take it whole without
+the caller losing its own. Go and C copy small structs like this without
+being asked; Rust asks you to say that a type is cheap enough to.
+
+Four decisions are in those few lines.
+
+- **A rate, not a cap.** The obvious design was a cap on the whole import:
+  a base, plus the volume's size over a minimum speed. It needs the size,
+  which only the source and target know (the leader never reads a
+  manifest), so the report and the record would both have grown a field.
+  And it reacts late. At 64 KiB a second a 30 GiB volume is allowed five
+  and a half days, and a trickle would hold the replica down for all of
+  them before the cap fired. A floor on every stretch bounds the same
+  total (bytes over the floor) with no size at all, and ends a trickle at
+  its first whole window.
+- **A low floor.** A 100 Mbit link carries about 180 times the floor, a
+  10 Mbit one 18 times. We'd rather wait for a slow copy than cancel a
+  healthy one, and the import syncs every file, so a volume of many small
+  files moves few bytes a second on a perfectly good node.
+- **The stretch ends at the last growth.** When the bytes are all in, the
+  target still syncs directories and writes its receipt. Nothing grows
+  then. Had we measured to "now", the last megabytes of every large volume
+  would have looked like a trickle. Measured to the last growth, a
+  finished copy is never judged, and the old stall clock covers the tail.
+- **A commit means "on course".** The leader used to write progress to the
+  record whenever the bytes had grown. Now it writes only when the bytes
+  gained since the last commit keep to the floor, so a clock read from the
+  record sees a trickle as stuck, whichever leader reads it.
+
+The arithmetic is exactly the kind proptest is for. Two properties, each
+over random imports: one that gains at least the floor's share in every
+step is never cancelled, and one that keeps growing but stays under it in
+every step is always cancelled, at the first whole window, with the
+record's clock untouched.
+
+Writing the tests turned up a cousin of the bug. The leader restarted a
+phase's clock for an `Importing` report in *any* phase, so a target that
+kept reporting growth after activation would have held off the start and
+health deadlines too. Now only a move whose volumes are copying listens.
+
+What we left alone: the count is bytes, so a healthy volume of files under
+about a kibibyte each could fall below the floor on a disk that syncs
+slowly. Counting files as well as bytes would fix it, and would add a
+second number to argue about; we wrote the limit down instead.
+
 ### Letting go of the old copy
 
 The source keeps its old copy as a tombstone so that, if anything is wrong
