@@ -4,47 +4,166 @@
 //! leader last handed it out in its placement poll, not from its own copy of
 //! the council's state: a node outside the council, or a learner lagging
 //! behind, may not hold the record at all. The placement reconciler records
-//! each pass's outgoing moves here, and the API reads them. The manifests a
-//! source builds (hashing every byte of the volume) are kept with the move,
-//! so a target that asks again doesn't make it hash the volume again.
+//! each pass's outgoing moves here, and the API reads them.
+//!
+//! The manifests a source builds mean hashing every byte of the volume,
+//! which can take longer than any one request should. So the hashing is a
+//! job of its own, one per move ([`manifest_job`]): the first target to ask
+//! starts it, every later ask waits on the same job, and its manifests are
+//! kept with the move, so the volume is hashed once. The job counts what it
+//! has read ([`HashProgress`]); the source reports the counts to the leader,
+//! which is how the leader tells a large volume from a stuck one (#3138).
+//! A move that ends, or that the node no longer hears of, stops its job.
 //!
 //! Keyed by node name as well as move, because a test process runs several
 //! nodes side by side.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+
+use tokio::sync::watch;
 
 use super::node::MoveOrder;
 use super::types::{MoveId, VolumeTransport};
-use super::volume::VolumeManifest;
+use super::volume::{Hashed, VolumeManifest};
+
+/// How far a source's hashing of a move's volumes is. The hashing thread
+/// counts; the reconciler and the API read.
+#[derive(Default)]
+pub struct HashProgress {
+    bytes: AtomicU64,
+    entries: AtomicU64,
+    done: AtomicBool,
+    stop: AtomicBool,
+    gate: Option<HashGate>,
+}
+
+/// A test's hook into a node's hashing: called on the hashing thread after
+/// each count, with the bytes and entries so far.
+pub type HashGate = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
+impl HashProgress {
+    /// Count what the hashing just did. `false` once the move no longer
+    /// carries its volumes: the hashing stops.
+    pub fn count(&self, hashed: Hashed) -> bool {
+        match hashed {
+            Hashed::Entry => self.entries.fetch_add(1, Ordering::Relaxed),
+            Hashed::Bytes(read) => self.bytes.fetch_add(read, Ordering::Relaxed),
+        };
+        if let Some(gate) = &self.gate {
+            gate(
+                self.bytes.load(Ordering::Relaxed),
+                self.entries.load(Ordering::Relaxed),
+            );
+        }
+        !self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Bytes read, entries described, and whether the manifests are built.
+    pub fn counts(&self) -> (u64, u64, bool) {
+        (
+            self.bytes.load(Ordering::Relaxed),
+            self.entries.load(Ordering::Relaxed),
+            self.done.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// What a hashing job ends with: the manifests, or why it couldn't build
+/// them.
+pub type Built = Result<Arc<Vec<VolumeManifest>>, String>;
+
+/// The blocking thread that hashes a move's volumes
+/// (`tokio::task::spawn_blocking`), and what it ends with.
+pub type HashingThread = tokio::task::JoinHandle<Result<Vec<VolumeManifest>, String>>;
+
+/// A move's hashing job: its progress, and its manifests once built.
+#[derive(Clone)]
+pub struct ManifestJob {
+    progress: Arc<HashProgress>,
+    built: watch::Receiver<Option<Built>>,
+}
+
+impl ManifestJob {
+    /// How far the hashing is.
+    pub fn progress(&self) -> &HashProgress {
+        &self.progress
+    }
+
+    /// Wait for the job to end.
+    pub async fn built(mut self) -> Built {
+        match self.built.wait_for(Option::is_some).await {
+            Ok(built) => built
+                .clone()
+                .unwrap_or_else(|| Err("the hashing ended with no answer".to_string())),
+            Err(_) => Err("the hashing stopped before it finished".to_string()),
+        }
+    }
+}
 
 #[derive(Default)]
 struct Served {
     order: Option<MoveOrder>,
-    manifests: Option<Arc<Vec<VolumeManifest>>>,
+    job: Option<ManifestJob>,
 }
 
 static SERVED: LazyLock<Mutex<BTreeMap<(String, MoveId), Served>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 // A `std::sync::Mutex` held only for map lookups and inserts, never across
-// an `.await`: both callers are short synchronous critical sections.
+// an `.await`: every caller is a short synchronous critical section.
 fn served() -> std::sync::MutexGuard<'static, BTreeMap<(String, MoveId), Served>> {
     SERVED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+static GATES: LazyLock<Mutex<BTreeMap<String, HashGate>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Test hook: call `gate` on `node`'s hashing thread after every count of
+/// every hashing job the node starts from now on (`None` takes it away).
+/// A test slows or holds a hash with it; nothing else sets one.
+#[doc(hidden)]
+pub fn gate_hashing(node: &str, gate: Option<HashGate>) {
+    // A short synchronous critical section, as for `SERVED`.
+    let mut gates = GATES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match gate {
+        Some(gate) => gates.insert(node.to_string(), gate),
+        None => gates.remove(node),
+    };
+}
+
+/// Whether a move in `order`'s phase may still have its volumes fetched:
+/// before activation, and not ended.
+fn carrying(order: &MoveOrder) -> bool {
+    !order.phase.activated() && !order.phase.is_finished()
+}
+
 /// Record the moves `node` is the source of, as its latest poll gave them.
-/// Moves no longer listed are forgotten, with their manifests.
+/// Moves no longer listed are forgotten, with their manifests, and so are
+/// the manifests of a move that has activated or ended; a hashing still
+/// running for one of those stops.
 pub fn record_outgoing(node: &str, outgoing: &[MoveOrder]) {
     let mut served = served();
-    served.retain(|(owner, id), _| owner != node || outgoing.iter().any(|order| order.id == *id));
+    served.retain(|(owner, id), served| {
+        let keep = owner != node || outgoing.iter().any(|order| order.id == *id);
+        if !keep && let Some(job) = &served.job {
+            job.progress.stop.store(true, Ordering::Relaxed);
+        }
+        keep
+    });
     for order in outgoing {
-        served
-            .entry((node.to_string(), order.id))
-            .or_default()
-            .order = Some(order.clone());
+        let served = served.entry((node.to_string(), order.id)).or_default();
+        if !carrying(order)
+            && let Some(job) = served.job.take()
+        {
+            job.progress.stop.store(true, Ordering::Relaxed);
+        }
+        served.order = Some(order.clone());
     }
 }
 
@@ -55,18 +174,76 @@ pub fn outgoing(node: &str, id: MoveId) -> Option<MoveOrder> {
         .and_then(|served| served.order.clone())
 }
 
-/// The manifests already built for the move, if any.
-pub fn manifests(node: &str, id: MoveId) -> Option<Arc<Vec<VolumeManifest>>> {
-    served()
-        .get(&(node.to_string(), id))
-        .and_then(|served| served.manifests.clone())
+/// The job hashing the volumes of the move `node` is the source of: the one
+/// already running or finished, or a new one, which `start` starts on a
+/// blocking thread, counting into the progress it is handed. `None` when
+/// the node doesn't list the move. Must be called from the Tokio runtime.
+///
+/// The job belongs to the move, not to the request that started it: a
+/// target that stops waiting and asks again finds the same job. A job that
+/// fails is forgotten, so the next ask tries again.
+pub fn manifest_job(
+    node: &str,
+    id: MoveId,
+    start: impl FnOnce(Arc<HashProgress>) -> HashingThread,
+) -> Option<ManifestJob> {
+    let key = (node.to_string(), id);
+    let mut served = served();
+    let entry = served.get_mut(&key)?;
+    if let Some(job) = &entry.job {
+        return Some(job.clone());
+    }
+    let gate = GATES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(node)
+        .cloned();
+    let progress = Arc::new(HashProgress {
+        gate,
+        ..HashProgress::default()
+    });
+    let (tx, built) = watch::channel(None);
+    let job = ManifestJob {
+        progress: progress.clone(),
+        built,
+    };
+    entry.job = Some(job.clone());
+    let hashing = start(progress.clone());
+    tokio::spawn(async move {
+        let built = hashing
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|built| built)
+            .map(Arc::new);
+        match &built {
+            Ok(_) => progress.done.store(true, Ordering::Relaxed),
+            Err(_) => forget_job(&key, &progress),
+        }
+        // Nobody may be waiting any more; the manifests stay with the job.
+        let _ = tx.send(Some(built));
+    });
+    Some(job)
 }
 
-/// Keep the manifests built for the move, while the move is listed.
-pub fn keep_manifests(node: &str, id: MoveId, manifests: Arc<Vec<VolumeManifest>>) {
-    if let Some(served) = served().get_mut(&(node.to_string(), id)) {
-        served.manifests = Some(manifests);
+/// Forget the job counting into `progress`, if the move still has it.
+fn forget_job(key: &(String, MoveId), progress: &Arc<HashProgress>) {
+    if let Some(entry) = served().get_mut(key)
+        && entry
+            .job
+            .as_ref()
+            .is_some_and(|job| Arc::ptr_eq(&job.progress, progress))
+    {
+        entry.job = None;
     }
+}
+
+/// How far `node`'s hashing for the move is, once a target has asked for
+/// its manifests: bytes read, entries described, and whether they're built.
+pub fn hashing(node: &str, id: MoveId) -> Option<(u64, u64, bool)> {
+    served()
+        .get(&(node.to_string(), id))
+        .and_then(|served| served.job.as_ref())
+        .map(|job| job.progress.counts())
 }
 
 /// Volumes as `(namespace, app, mount path)`.
@@ -184,6 +361,144 @@ pub fn transfer_policy(node: &str) -> VolumeTransferPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::meat::NodeId;
+    use crate::meat::types::AppId;
+    use crate::moves::types::{MovePhase, Replica};
+    use std::time::Duration;
+
+    fn order(id: u64, phase: MovePhase) -> MoveOrder {
+        MoveOrder {
+            id: MoveId(id),
+            replica: Replica {
+                app: AppId::new("db", "default"),
+                ordinal: 0,
+            },
+            epoch: 0,
+            phase,
+            volumes: vec!["/data".into()],
+            peer: Some(NodeId("b".into())),
+            sized: false,
+        }
+    }
+
+    /// A hashing that reads a megabyte at a time until the test lets it
+    /// end, or the job is told to stop.
+    fn held(release: Arc<AtomicBool>) -> impl FnOnce(Arc<HashProgress>) -> HashingThread {
+        move |progress| {
+            tokio::task::spawn_blocking(move || {
+                while !release.load(Ordering::Relaxed) {
+                    if !progress.count(Hashed::Bytes(1 << 20)) {
+                        return Err("stopped".to_string());
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    /// A hashing that ends at once with `built`.
+    fn ending(
+        built: Result<Vec<VolumeManifest>, String>,
+    ) -> impl FnOnce(Arc<HashProgress>) -> HashingThread {
+        move |_| tokio::task::spawn_blocking(move || built)
+    }
+
+    async fn until(what: &str, mut holds: impl FnMut() -> bool) {
+        for _ in 0..2_000 {
+            if holds() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("never: {what}");
+    }
+
+    /// #3138 review, F1: the hashing belongs to the move, not to the
+    /// request that started it. However often the target asks, the volume
+    /// is hashed once, every ask gets the same manifests, and the node can
+    /// say how far the hashing is while it runs.
+    #[tokio::test]
+    async fn a_moves_volumes_are_hashed_once_however_often_the_target_asks() {
+        let node = "job-once";
+        record_outgoing(node, &[order(1, MovePhase::SourceFenced)]);
+        assert_eq!(hashing(node, MoveId(1)), None, "nobody has asked yet");
+        let release = Arc::new(AtomicBool::new(false));
+        let first = manifest_job(node, MoveId(1), held(release.clone())).unwrap();
+        let again = manifest_job(
+            node,
+            MoveId(1),
+            ending(Err("a second ask hashed the volume again".to_string())),
+        )
+        .unwrap();
+        until("the hashing counts", || {
+            hashing(node, MoveId(1)).is_some_and(|(bytes, _, done)| bytes > 0 && !done)
+        })
+        .await;
+        // The next poll lists the move again: the job goes on.
+        record_outgoing(node, &[order(1, MovePhase::SourceFenced)]);
+        release.store(true, Ordering::Relaxed);
+        let built = first.built().await.unwrap();
+        assert!(Arc::ptr_eq(&built, &again.built().await.unwrap()));
+        let (bytes, _, done) = hashing(node, MoveId(1)).unwrap();
+        assert!(done && bytes > 0);
+        let later = manifest_job(node, MoveId(1), ending(Err("hashed again".to_string()))).unwrap();
+        assert!(Arc::ptr_eq(&built, &later.built().await.unwrap()));
+        assert!(
+            manifest_job("job-other", MoveId(1), ending(Ok(Vec::new()))).is_none(),
+            "a node hashes only for a move it lists"
+        );
+        record_outgoing(node, &[]);
+    }
+
+    /// A move that is cancelled (the source no longer hears of it) or that
+    /// has activated stops its hashing: the replica may be running on the
+    /// volume again, and nobody will fetch the manifests.
+    #[tokio::test]
+    async fn a_move_that_ends_stops_its_hashing() {
+        let node = "job-ends";
+        let never = Arc::new(AtomicBool::new(false));
+        for ended in [
+            Vec::new(),
+            vec![order(2, MovePhase::ActivationAuthorised)],
+            vec![order(2, MovePhase::RecoveryRequired)],
+        ] {
+            record_outgoing(node, &[order(2, MovePhase::SourceFenced)]);
+            let job = manifest_job(node, MoveId(2), held(never.clone())).unwrap();
+            until("the hashing counts", || {
+                hashing(node, MoveId(2)).is_some_and(|(bytes, _, _)| bytes > 0)
+            })
+            .await;
+            record_outgoing(node, &ended);
+            assert_eq!(hashing(node, MoveId(2)), None, "{ended:?}");
+            let stopped = tokio::time::timeout(Duration::from_secs(10), job.built()).await;
+            assert_eq!(stopped.unwrap().unwrap_err(), "stopped", "{ended:?}");
+        }
+        record_outgoing(node, &[]);
+    }
+
+    /// A hashing that fails isn't kept: the next ask tries again.
+    #[tokio::test]
+    async fn a_hashing_that_fails_is_tried_again_at_the_next_ask() {
+        let node = "job-fails";
+        record_outgoing(node, &[order(3, MovePhase::SourceFenced)]);
+        let failed = manifest_job(node, MoveId(3), ending(Err("the disk said no".to_string())));
+        assert_eq!(
+            failed.unwrap().built().await.unwrap_err(),
+            "the disk said no"
+        );
+        assert_eq!(hashing(node, MoveId(3)), None);
+        let retried = manifest_job(node, MoveId(3), |progress| {
+            tokio::task::spawn_blocking(move || {
+                progress.count(Hashed::Entry);
+                Ok(Vec::new())
+            })
+        });
+        assert!(retried.unwrap().built().await.is_ok());
+        assert_eq!(hashing(node, MoveId(3)), Some((0, 1, true)));
+        record_outgoing(node, &[]);
+    }
 
     #[test]
     fn a_switch_is_owed_only_while_a_node_lists_it() {

@@ -282,6 +282,24 @@ impl MoveGuard {
                 bytes: written.load(std::sync::atomic::Ordering::Relaxed),
             });
         }
+        // A source says how far its hashing is, once a target has asked
+        // for the manifests: until they're built the target can't write a
+        // byte, and the leader must tell a large volume from a stuck one
+        // (#3138).
+        for order in &assignments.moves.outgoing {
+            if order.phase == MovePhase::SourceFenced
+                && let Some((bytes, entries, done)) =
+                    crate::moves::serving::hashing(node_name, order.id)
+            {
+                reports.push(MoveReport::Hashing {
+                    id: order.id,
+                    node: NodeId(node_name.to_string()),
+                    bytes,
+                    entries,
+                    done,
+                });
+            }
+        }
         reports
     }
 }
@@ -308,9 +326,19 @@ impl From<String> for ImportFailure {
 /// How often the tombstone ledger is saved for its ageing alone.
 const TOMBSTONE_SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
-/// How long a target waits for a source's manifests: the source hashes the
-/// whole volume the first time it's asked.
+/// How long a target waits for a source to answer one ask for its
+/// manifests. The source answers within seconds, with the manifests or with
+/// "still hashing" (`202 Accepted`), and the target asks again.
+const MANIFEST_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long a target waits for the manifests themselves, once the source
+/// has started sending them.
 const MANIFEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// How long a target waits before it asks again, after "still hashing". The
+/// source has already held the ask for a couple of seconds; this only keeps
+/// a source that answers at once from being asked in a tight loop.
+const MANIFEST_ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The most bytes of manifests a target reads from a source.
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024 * 1024;
@@ -682,30 +710,7 @@ async fn import_volumes(
         }
         request
     };
-    let manifests = tokio::time::timeout(MANIFEST_TIMEOUT, async {
-        let response = get(format!("{base}/v1/moves/{}/volumes", order.id))
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|error| format!("manifests from the source: {error}"))?;
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_MANIFEST_BYTES)
-        {
-            return Err("the source's manifests are too large".to_string());
-        }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| format!("manifests from the source: {error}"))?;
-        if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-            return Err("the source's manifests are too large".to_string());
-        }
-        serde_json::from_slice::<Vec<crate::moves::volume::VolumeManifest>>(&bytes)
-            .map_err(|error| format!("manifests from the source: {error}"))
-    })
-    .await
-    .map_err(|_| "the source didn't send its manifests in time".to_string())??;
+    let manifests = fetch_manifests(&get, &base, order.id, &stop).await?;
     // A sized volume reserves its whole size here (a loop image is
     // allocated in full); an unsized one needs its files.
     for manifest in &manifests {
@@ -810,6 +815,49 @@ async fn import_volumes(
         .map_err(|error| error.to_string())??;
     }
     Ok(())
+}
+
+/// Ask a move's source for its manifests until it has them. The source
+/// hashes the whole volume first, as a job of its own, and answers `202
+/// Accepted` while that runs; how long it may take is the leader's to
+/// judge, from the counts the source reports (#3138). A cancelled move
+/// stops the asking.
+async fn fetch_manifests(
+    get: &impl Fn(String) -> reqwest::RequestBuilder,
+    base: &str,
+    id: crate::moves::MoveId,
+    stop: &AtomicBool,
+) -> Result<Vec<crate::moves::volume::VolumeManifest>, String> {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err("the move was cancelled".to_string());
+        }
+        let asked = get(format!("{base}/v1/moves/{id}/volumes")).send();
+        let response = tokio::time::timeout(MANIFEST_ANSWER_TIMEOUT, asked)
+            .await
+            .map_err(|_| "the source didn't answer for its manifests in time".to_string())?
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|error| format!("manifests from the source: {error}"))?;
+        if response.status() == reqwest::StatusCode::ACCEPTED {
+            tokio::time::sleep(MANIFEST_ASK_AGAIN).await;
+            continue;
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_MANIFEST_BYTES)
+        {
+            return Err("the source's manifests are too large".to_string());
+        }
+        let bytes = tokio::time::timeout(MANIFEST_TIMEOUT, response.bytes())
+            .await
+            .map_err(|_| "the source didn't send its manifests in time".to_string())?
+            .map_err(|error| format!("manifests from the source: {error}"))?;
+        if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err("the source's manifests are too large".to_string());
+        }
+        return serde_json::from_slice(&bytes)
+            .map_err(|error| format!("manifests from the source: {error}"));
+    }
 }
 
 /// Make each of a move's imported volumes live on this node, after

@@ -62,7 +62,7 @@ duplicated message can't take a move backwards or skip a step.
 | Active | the leader | the target reports it has tried to start the replica |
 | SourceIndependent | the leader | nothing on the source is needed (always true for a cold move) |
 | Completed | the leader | the target reports the replica healthy |
-| Cancelled | an operator, or the leader | before activation only: a cancel, a new spec, the replica stopped or scaled in, the target down, cordoned or retired, the source down before it fenced, `PREPARE_DEADLINE_MS` without progress, or a volume import under `IMPORT_FLOOR_BYTES_PER_SECOND` over `IMPORT_WINDOW_MS` or longer |
+| Cancelled | an operator, or the leader | before activation only: a cancel, a new spec, the replica stopped or scaled in, the target down, cordoned or retired, the source down before it fenced, `PREPARE_DEADLINE_MS` without progress, or a volume import, or the source's hashing before it, under `IMPORT_FLOOR_BYTES_PER_SECOND` over `IMPORT_WINDOW_MS` or longer |
 | RecoveryRequired | the leader | after activation only: no start within `START_DEADLINE_MS`, or not healthy within `HEALTHY_DEADLINE_MS`. The target keeps the replica and keeps trying it; the move holds it there |
 | Released | an operator (`relish move resolve`), or the leader | after activation only: the move ends without completing and stops holding the replica, which ordinary scheduling then places. The leader releases a move whose target is down or retired, so a move never pins a replica to a node that can't run it |
 
@@ -157,15 +157,27 @@ volume can change backend as it moves, a loop volume onto a Btrfs node
 becoming a subvolume with the same quota, and always gets the one that node
 would have given it.
 
-The import has two limits, and neither is the volume's size. The first is a
-stall: the target reports `Importing` with the bytes it has written, and any
-growth starts the leader's clock for the phase again, so only
-`PREPARE_DEADLINE_MS` with no growth at all cancels the move.
+Carrying a volume has two stages, and the leader watches each. First the
+source hashes the whole volume for its manifest; until that is built the
+target has nothing to write. Then the target copies. A 150 GB volume read at
+150 MB a second takes about 17 minutes to hash, so the first stage can
+outlast any fixed deadline, as the second can.
+
+Each stage has two limits, and neither is the volume's size. The first is a
+stall. The source reports `Hashing` with the bytes it has read and the
+entries (files, directories and links) it has described; the target reports
+`Importing` with the bytes it has written. Any growth of either starts the
+leader's clock for the phase again, so only `PREPARE_DEADLINE_MS` with no
+growth at all cancels the move. `Importing` with zero bytes is no growth and
+starts no clock: it only says the target is waiting for the manifests (#3138
+review, F1; before it, the clock ran through the whole hashing, and no
+volume that took more than ten minutes to hash could move).
 
 The second is a floor on the pace (#3138). Growth alone isn't progress: a
 few bytes every few minutes would restart the stall clock for ever, with the
 replica stopped behind its fence. So the leader also measures. It marks the
-count when it first hears of an import, and at each growth it looks at the
+count at the import's first byte (or, for a leader that takes over, at its
+first sight of an import under way), and at each growth it looks at the
 stretch from the mark to that growth (`ImportPace`, judged by
 `ImportPace::course`):
 
@@ -177,9 +189,29 @@ stretch from the mark to that growth (`ImportPace`, judged by
   (what arrived, in how long, how much is there, the floor), and the source
   runs the replica again as after any cancel before activation.
 
-The floor is a rate, so it needs no size: an import that keeps to it for
-every stretch finishes within its bytes divided by the floor, and a volume of
-any size gets the same treatment. It also means the leader never needs the
+The mark is the first byte, not the leader's first sight of the import. The
+target reports `Importing` from the moment it asks for the manifests, so a
+stretch from first sight would count the hashing against the copy: a first
+megabyte after 17 minutes of hashing would read as a megabyte in 17 minutes,
+and a slow link that works would be cancelled for the minutes it couldn't
+start in.
+
+The hashing is held to the same floor (`HashingPace`), from the leader's
+first sight of a `Hashing` report. A hash that trickles is the same hole as a
+copy that does, and a source that can't read its volume at the floor can't
+feed a copy at the floor either. One thing differs: each entry counts for a
+second's worth of bytes (`HASHING_ENTRY_BYTES`), so the floor is 64 KiB or
+one entry a second, or any mix. Hashing a volume of many tiny files is all
+opens and seeks and hardly any bytes, and bytes alone would call a healthy
+disk slow. The hashing stops mattering at the copy's first byte, or when the
+source says its manifests are built (`done`): from then on a `Hashing` report
+moves no clock, so a source that kept reporting growth couldn't hold a
+stalled copy's deadline off.
+
+The leader never learns a volume's size, and doesn't need it: a rate bounds
+every stretch, and a volume of any size gets the same treatment. An import
+that keeps to the floor for every stretch finishes within its bytes divided
+by the floor. It also means the leader never needs the
 manifest, which only the source and the target read. A cap on the whole
 import (a base plus the size over a floor) would bound the same thing and
 react far later: at 64 KiB a second a 30 GiB volume is allowed five and a
@@ -198,29 +230,82 @@ The stretch ends at the last growth, not at "now". When a volume's bytes are
 all in, the target still syncs directories and writes its receipt; nothing
 grows then, so that tail is never judged slow, and only the stall clock runs,
 as before. A small volume is the same case: its bytes are in before a window
-is up.
+is up. So is the gap between the two stages, while the target checks its
+free space and makes its staging (a loop image, for a sized volume): the
+stall clock alone covers it, from the hashing's last growth.
+
+The cancel reasons say which stage it was:
+
+- a copy under the floor: `target B wrote only 4.0 KiB of default/web-0's
+  volumes in 11 minutes (5.0 GiB so far), under the floor of 64 KiB a
+  second`;
+- a hashing under the floor: `source A hashed only 4.0 KiB and 1 entry of
+  default/web-0's volumes in 11 minutes (5.0 GiB and 341 entries so far),
+  under the floor of 64 KiB or one entry a second; the copy to B hadn't
+  started`;
+- a hashing that stalled: `source A was still hashing default/web-0's
+  volumes and hashed nothing more for 10 minutes (5.0 GiB and 340 entries so
+  far); the copy to B hadn't started`;
+- any other stall in the phase (the target never asked, the manifests were
+  built and no byte followed, a copy stopped): `it stayed source-fenced
+  within 10 minutes`, as before.
 
 The marks are this leader's own, like every other clock here: a new leader
-marks at its first sight of the import, wherever the count stands. What
+marks at its first sight of the hashing or of an import under way, wherever
+the count stands, and starts a fresh window. What
 crosses a change of leader is the record. The leader commits an import's
 progress to it (`MoveChange::Progress`), which moves the record's
 `changed_at`, at most every `PROGRESS_COMMIT_MS` (five minutes) and only
 when the bytes gained since the last commit keep to the floor over the time
 since. So a clock read from the record, such as a cap on how long a move may
 wait before activation, sees a healthy import as alive and a trickle as
-stuck.
+stuck. The hashing commits nothing: no record field counts it, and nothing
+reads the record's clock for a deadline today.
 
-Only a move in `SourceFenced` that carries volumes listens to `Importing`.
-A target that kept reporting growth in another phase would otherwise restart
-that phase's deadline for ever, the start and health deadlines after
-activation included.
+Only a move in `SourceFenced` that carries volumes listens to `Importing`
+or `Hashing`. A node that kept reporting growth in another phase would
+otherwise restart that phase's deadline for ever, the start and health
+deadlines after activation included. `Hashing` counts only from the move's
+source, `Importing` only from its target.
 
-Known limits. The count is bytes fetched, so a healthy volume whose files
-average under about a kibibyte could fall below the floor on a disk that
-syncs slowly, and a long run of empty files grows nothing at all (the stall
-clock's limit, older than the floor). An import that fails and starts again
-counts from zero, while the leader remembers the furthest count, so nothing
-grows until the new attempt passes the old one.
+How the source hashes. The hashing is a job that belongs to the move, not to
+the request that asked for it (`moves::serving::manifest_job`). The target's
+first `GET /v1/moves/{id}/volumes` starts it on a blocking thread; every
+later ask finds the same job, and its manifests stay with the move, so the
+volume is hashed once. An ask the job doesn't answer within two seconds
+(`MANIFEST_WAIT`) gets `202 Accepted` with the counts so far, and the target
+asks again, so no request is held open for the minutes a hash takes, and a
+target whose move is cancelled stops asking within one answer. The job
+counts what it reads (`HashProgress`), and the source's reconciler puts the
+counts in its `Hashing` report each pass. A move the source no longer hears
+of (cancelled), or one that has activated, stops its job at the next file
+read: the replica may be running on the volume again.
+
+We chose the source's own report over a streamed manifest. Streaming the
+entries as they're hashed would let the target watch the stream grow, but it
+buys little and costs the part that matters. The target validates a whole
+manifest before it writes anything (its digest, every path, every link), so
+it couldn't import sooner without importing from a manifest it hasn't
+checked. The stream would need its own framing, a digest in a trailer, and a
+replay for a target that asks twice. And the leader would still need a new
+report to tell hashing from copying. With the source reporting, the manifest
+and its checks are byte for byte what they were.
+
+Known limits. The import's count is bytes fetched, so a healthy volume whose
+files average under about a kibibyte could fall below the floor on a disk
+that syncs slowly, and a long run of empty files grows nothing at all (the
+stall clock's limit, older than the floor)
+([#3176](https://github.com/reliaburger/reliaburger/issues/3176)); the
+hashing counts entries too, and doesn't share it. An import that fails and
+starts again counts from zero, while the leader remembers the furthest
+count, so nothing grows until the new attempt passes the old one
+([#3175](https://github.com/reliaburger/reliaburger/issues/3175)). The
+hashing has the same limit: a hashing that failed, or a source whose Bun
+restarted, hashes again from zero. And the record's commit rule still
+measures from the record's last change, which is the fence, not the first
+byte: after a long hash, a copy only just above the floor is committed to
+the record late, so `relish move status` shows no imported bytes for a
+while. Nothing is cancelled on it.
 
 Each node checks, before the source stops anything, that it can carry the
 move (`MoveGuard::vet`, before `admit` in every pass): a source serves only
@@ -252,8 +337,8 @@ record too, so it is listed and deletable the same way.
 
 Which moves a source serves is the leader's view from its last placement
 poll (`moves::serving`), not its own copy of the council's state; the
-manifests it builds are kept with the move, so a target asking again doesn't
-make it hash the volume again.
+manifests it builds are kept with the move, as the one job that hashes them
+is, so a target asking again doesn't make it hash the volume again.
 
 Who may pull a volume: over TLS, only the move's target, by its node
 certificate (checked against the node's own replica of the security state,

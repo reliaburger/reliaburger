@@ -679,15 +679,39 @@ Before activation a move ends cancelled, and the replica stays where it was:
 when you run `relish move cancel`, when the app gets a new spec, is stopped
 or is scaled in, when the target goes down or is cordoned or retired, when
 the source dies before it stopped the replica, or after ten minutes without
-progress. A volume copy that only trickles ends the same way: if the target
-writes less than 64 KiB a second, averaged over ten minutes or more, the
-leader cancels the move and the replica starts again on its source. The
-reason in `relish move status` has the numbers, for example `target node-3
-wrote only 4.0 KiB of default/web-0's volumes in 11 minutes (5.0 GiB so
-far), under the floor of 64 KiB a second`. A working link and disk are far
-above that floor (100 Mbit carries about 180 times as much), so when you see
-this reason, look at the network between the two nodes and at the target's
-disk before you move the replica again. After activation:
+progress.
+
+A replica with a managed volume has two more ways to end cancelled, because
+carrying the volume has two stages. First the source hashes every file, so
+the target can check what it receives; then the target copies. Both can take
+long on a large volume, and neither has a time limit that depends on the
+volume's size. Each has to keep making progress:
+
+- **Hashing.** The source must keep reading. If it reads nothing more for
+  ten minutes, the leader cancels the move with `source node-1 was still
+  hashing default/db-0's volumes and hashed nothing more for 10 minutes
+  (5.0 GiB and 340 entries so far); the copy to node-3 hadn't started`. If it
+  reads, but slower than 64 KiB or one entry (a file, a directory or a link)
+  a second, averaged over ten minutes or more, the reason is `source node-1
+  hashed only 4.0 KiB and 1 entry of default/db-0's volumes in 11 minutes
+  (5.0 GiB and 341 entries so far), under the floor of 64 KiB or one entry a
+  second; the copy to node-3 hadn't started`. Look at the source's disk.
+- **Copying.** From its first byte, the target must write at least 64 KiB a
+  second, averaged over ten minutes or more. Under that, the reason is
+  `target node-3 wrote only 4.0 KiB of default/db-0's volumes in 11 minutes
+  (5.0 GiB so far), under the floor of 64 KiB a second`. Look at the network
+  between the two nodes and at the target's disk. The ten minutes the copy
+  is measured over never include the hashing.
+
+A stall at any other point of the transfer (the target never asked for the
+volume, or stopped writing altogether) reads `it stayed source-fenced within
+10 minutes`. In every case the replica starts again on its source, and you
+can move it again once you've found the cause. A working link and disk are
+far above the floor (100 Mbit carries about 180 times as much), and it stays
+the same for a volume of any size: at exactly 64 KiB a second a gibibyte
+takes about four and a half hours.
+
+After activation:
 
 - if the target doesn't confirm a start within ten minutes, or the replica
   doesn't turn healthy within fifteen, the move is marked

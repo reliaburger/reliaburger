@@ -1939,8 +1939,8 @@ progress. A deadline that only asks "did anything happen?" can be kept away
 by almost nothing happening.
 
 So the import got a floor: 64 KiB a second, averaged over ten minutes or
-more. The leader marks the byte count when it first hears of an import. At
-each growth it looks at the stretch from the mark to that growth, and one
+more. The leader marks the byte count when it first hears of an import (a
+start we had to move later; see below). At each growth it looks at the stretch from the mark to that growth, and one
 small function says what the stretch means:
 
 ```rust
@@ -2016,6 +2016,172 @@ What we left alone: the count is bytes, so a healthy volume of files under
 about a kibibyte each could fall below the floor on a disk that syncs
 slowly. Counting files as well as bytes would fix it, and would add a
 second number to argue about; we wrote the limit down instead.
+
+The review of the floor found that both clocks started in the wrong place.
+Before the target can write a byte, the source has to hash the whole volume:
+the manifest carries every file's SHA-256, and the target checks all of it
+before it writes anything. That happened inside one HTTP request. A 150 GB
+volume read at 150 MB a second takes about 17 minutes to hash, and for all
+of them the target reported `Importing` with zero bytes. Zero isn't growth,
+so the stall clock ran from the fence and cancelled the move at minute ten.
+No volume that took more than ten minutes to hash could move at all. The
+floor made it worse. It marked at the leader's *first sight* of the import,
+so the first megabyte after a long hash read as "a megabyte in 17 minutes":
+a trickle.
+
+First sight was the wrong start because "the target says it's importing" and
+"bytes are moving" are different events, and we'd used the first to time the
+second. Two changes follow from that.
+
+**The copy's clocks start at its first byte.** `Importing` with zero bytes
+now starts nothing. The watch for an import doesn't exist until a byte has
+arrived:
+
+```rust
+pub fn progressed(&mut self, id: MoveId, phase: MovePhase, bytes: u64, now: Instant) {
+    if bytes == 0 {
+        return;
+    }
+    let count = Count { bytes, entries: 0 };
+    let grew = match self.imports.get_mut(&id) {
+        Some(import) => import.grew(count, now),
+        None => {
+            self.imports.insert(id, PaceWatch::starting(count, now));
+            true
+        }
+    };
+    if grew {
+        self.since.insert((id, phase), now);
+    }
+}
+```
+
+`match` is an expression here: each arm evaluates to a `bool`, and `grew`
+gets whichever arm ran. In the `Some(import)` arm, `import` is a `&mut
+PaceWatch` pointing into the map, so the watch is updated in place. In the
+`None` arm nothing is borrowed any more, so the map itself can be changed.
+The borrow checker works that out per arm: the mutable borrow `get_mut`
+took is alive only where `import` is used. A Go programmer would write the
+"comma ok" lookup and an `if`; the shape is the same, but here forgetting the
+`None` case doesn't compile.
+
+**The hashing gets a signal of its own.** The leader can't wait blind for 17
+minutes, or a source that hung would hold the replica down for as long as we
+dared to wait. So the source says how far it is: a new report, `Hashing`,
+with the bytes it has read, the entries it has described, and whether the
+manifests are built. The leader judges it by the rules it already had. Any
+growth restarts the stall clock, so only ten minutes of nothing cancels. And
+the same floor applies, because a hash that trickles is the same hole as a
+copy that trickles, and a disk that can't be read at 64 KiB a second can't
+feed a copy at 64 KiB a second either.
+
+There's no deadline that scales with the volume's size, for the reason there
+was none for the copy: the leader doesn't know the size, and a rate doesn't
+need it.
+
+One number did change. Remember the limit we wrote down, that counting bytes
+alone misjudges a volume of tiny files? Hashing such a volume is all opens
+and seeks, so we didn't repeat the mistake: each entry counts for a second's
+worth of bytes. The floor for hashing is 64 KiB or one entry a second, or
+any mix of the two.
+
+```rust
+pub const HASHING_ENTRY_BYTES: u64 = IMPORT_FLOOR_BYTES_PER_SECOND;
+
+pub fn course_over(gained_bytes: u64, gained_entries: u64, over_ms: u64) -> Course {
+    let gained = gained_bytes.saturating_add(gained_entries.saturating_mul(HASHING_ENTRY_BYTES));
+    if over_ms < IMPORT_WINDOW_MS {
+        Course::Measuring
+    } else if gained >= import_floor_bytes(over_ms) {
+        Course::OnCourse
+    } else {
+        Course::TooSlow
+    }
+}
+```
+
+`ImportPace::course`, the function shown earlier, now calls this with no
+entries, so the copy and the hashing can't disagree about the line either.
+
+`saturating_add` and `saturating_mul` stop at `u64::MAX` instead of wrapping
+round. In a debug build, Rust panics on integer overflow, and in a release
+build it wraps, like C's unsigned arithmetic; neither is what a leader should
+do with a number a node sent it. A count that large is on course anyway, so
+clamping is the right answer, and saying so in the method name means nobody
+has to work out whether the plain `+` was safe. (Our first version of the
+test helper for this used a plain `+` and panicked in the test. The compiler
+doesn't catch that one; the debug build does.)
+
+How does the source know how far it is? The walk that builds the manifest
+takes a callback, and tells it of every entry and every buffer of bytes:
+
+```rust
+pub enum Hashed {
+    Entry,
+    Bytes(u64),
+}
+
+pub fn build_manifest_watched(
+    root: &Path,
+    move_id: MoveId,
+    epoch: u64,
+    volume: &str,
+    watch: &mut dyn FnMut(Hashed) -> bool,
+) -> Result<VolumeManifest, TransferError> {
+```
+
+`&mut dyn FnMut(Hashed) -> bool` is a borrowed closure that may change what
+it captured (`FnMut`; a counter, say), called through a pointer (`dyn`)
+instead of being compiled into a copy of the walk for each caller. The walk
+is recursive and the callback is called once per 64 KiB, so the indirect call
+costs nothing we'd notice, and the recursion can pass the one reference down
+without a type parameter on every function. The `bool` it returns is "go
+on?". That is how a cancelled move stops a hash halfway through a 150 GB
+volume, the same `AtomicBool` idea the import uses, since a blocking thread
+has no `.await` to be cancelled at.
+
+The hashing also stopped living inside the request. It's now a job that
+belongs to the move: the target's first ask starts it, every later ask finds
+the same job, and an ask the job doesn't answer within two seconds gets
+`202 Accepted` and comes back. Before, a target that gave up waiting and
+asked again started a second hash of the same volume beside the first. In
+Rust terms the job is a `tokio::spawn`ed task that owns a `watch::Sender`,
+and every ask holds a clone of the `watch::Receiver`: a `watch` channel keeps
+the latest value, so an ask that arrives after the job has finished reads
+the manifests straight away, and one that arrives before waits with
+`wait_for`.
+
+We did consider the other design: stream the manifest, so the target sees
+entries arrive as the source hashes them. It sounds better, because the
+target would see progress first-hand and might even start copying early. It
+can't start early, though. The target checks the whole manifest (its digest,
+every path, every link) before it writes anything, and that check is the
+reason a hostile or broken source can't make it write outside the volume.
+Importing from a manifest it hasn't finished checking would give that up.
+What's left of streaming is a new wire framing, a digest in a trailer, a
+replay for the target that asks twice, and still a new report so the leader
+can tell hashing from copying. The source reporting its own counts needs
+only the report, and leaves the manifest and its checks exactly as they
+were.
+
+The cancel reason now says which stage failed, because the fix is different.
+`target node-3 wrote only ...` points at the network or the target's disk.
+`source node-1 was still hashing default/db-0's volumes and hashed nothing
+more for 10 minutes (5.0 GiB and 340 entries so far); the copy to node-3
+hadn't started` points at the source's disk.
+
+A change of leader is the easy part, because of a decision made much earlier:
+the marks live in the leader's memory, and nodes repeat their reports on
+every pass. A new leader hears `Hashing` at 40 GiB, marks there, and starts
+a fresh window. It can't cancel on a stretch it didn't watch.
+
+The tests drive the leader's clock by hand, as before: a hash that grows for
+17 minutes and the copy after it, a hash that stops (cancelled at ten
+minutes from its last growth, with the hashing reason), a hash that
+trickles, and a volume of tiny files that keeps to the floor on entries
+alone. One test runs a real source and target in one process and holds the
+hash with a test-only gate, to see the source report its counts, the `202`,
+and the volume hashed once however often it's asked for.
 
 ### Letting go of the old copy
 
