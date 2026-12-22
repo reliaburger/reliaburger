@@ -1,0 +1,24 @@
+Reliaburger diagnosis: laptop (3 nodes)
+collected at unix 1797715937
+
+CHECK                STATUS    SUMMARY
+services             critical  service db/default has no healthy backends (+1 more)
+replicas             warning   app db/default runs 0 of 1 replicas (+2 more)
+nodes                ok
+builds               ok
+runc                 ok        rb-b61af60035e1-3, rb-b61af60035e1-1, rb-b61af60035e1-2: runc 1.4.0 can miss a fast exec's exit (runc#5208, https://github.com/opencontainers/runc/issues/5208); Reliaburger works around it; upgrade to runc 1.3.6 or 1.4.2 (or later) when your distro ships it
+council              ok
+faults               ok
+disks                ok
+certificates         ok
+registry             ok
+tokens               ok
+environment          ok
+namespace-isolation  ok
+backups              ok
+crashloops           ok
+deploys              ok
+alerts               ok
+cpu-throttling       ok
+
+Summary: 2 critical, 3 warning, 0 unknown, 16 OK

@@ -1164,6 +1164,19 @@ TIME (UTC)            NODE          WHO               KIND      ACTION          
 2026-10-31 09:12:04   node-2        alice             human     app.applied                 backend, frontend @default  10.0.0.9:51000
 ```
 
+A change you send to a node that isn't the leader goes on to the leader, which
+records it: one record, on the leader, under your token, with your address as
+`SOURCE`. It names the node you asked as `forwarded_from` and the leader as
+`forwarded_to`, and the table prints `forwarded by node-2 to node-1` under it.
+The leader believes a node forwarded the call only when that node's TLS
+certificate proves it, so a client can't hide a call by claiming it was
+forwarded. In a plaintext development cluster nothing proves it, and both nodes
+record the call. Each node keeps its own log, so a forwarded call's record is
+only on the node that was leader at the time: while that node is down,
+`relish audit --cluster` can't show it. Its `SOURCE` and `forwarded_from` are
+what the forwarding node said, while the principal and token name come from the
+token the leader checked itself.
+
 When the apps span namespaces, each name keeps its own: `api@payments,
 web@team-a`. The table shows eight names and then a count (`+17 more`), and
 `--output json` shows up to twenty. A record never holds more than twenty, so a
@@ -1177,7 +1190,7 @@ What's recorded:
 |------|---------|
 | Workloads | `app.applied`, `app.stopped`, `app.deleted`, `app.exec`, `app.exec_session_started`, `app.exec_session_ended`, `app.port_forward` (one per tunnelled connection, with its instance and port), `deploy.rolled_back`, `deploy.cancelled`, `snapshot.created`, `snapshot.restored`, `snapshot.deleted` |
 | Jobs and builds | `job.submitted`, `job.replayed`, `job.schedule_disabled`, `batch.submitted`, `array.submitted`, `batch.cancelled`, `build.submitted` |
-| The cluster | `upgrade.started`, `upgrade.aborted` (and `applied`, `resumed`, `rolled_back`, `cluster_rolled_back`), `node.decommissioned`, `council.elect`, `os.staged`, `os.rollout_started` (and `rollout_resumed`, `rollout_aborted`), `os.boot_logs_set`, `perimeter.admitted`, `logs.exported`, `test_lease.created`, `test_lease.released`, `test_lease.retired` |
+| The cluster | `upgrade.started`, `upgrade.aborted` (and `applied`, `resumed`, `rolled_back`, `cluster_rolled_back`), `node.decommissioned`, `node.cordoned`, `node.uncordoned`, `node.drain_started`, `council.elect`, `os.staged`, `os.rollout_started` (and `rollout_resumed`, `rollout_aborted`), `os.boot_logs_set`, `perimeter.admitted`, `logs.exported`, `test_lease.created`, `test_lease.released`, `test_lease.retired` |
 | Policies | `policy.denied`, `policy.deleted`; an apply that writes a policy is `app.applied` with the policy names under `policies` |
 | Trust | `token.created`, `token.revoked`, `token.rotated`, `token.expired_swept`, `join_token.created`, `join_token.revoked`, `secret.rotated`, `secret.rotation_finalised`, `secret.namespace_key_created`, `ca.rotation_prepared`, `ca.rotation_begun`, `ca.rotation_finalised`, `identity.signed` |
 | Chaos | `fault.injected`, `fault.cleared`, `fault.cleared-by-service`, `fault.cleared-all-workload`, `fault.cleared-in-scope`, `fault.expired` |

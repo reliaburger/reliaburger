@@ -3061,18 +3061,26 @@ mod tests {
 
     #[tokio::test]
     async fn peer_trickling_below_the_throughput_floor_fails() {
-        // One byte every 20 ms never trips the 30 s idle timeout, but at
-        // 50 B/s it is far below the 2,000 B/s floor, so the pull gives up
-        // soon after the half-second grace instead of holding a fetch slot
-        // for ever. The peer would take 20 s to send everything.
+        // One byte every 200 ms never trips the 30 s idle timeout, but at
+        // 5 B/s it is far below the 2,000 B/s floor, so the pull gives up
+        // soon after the one-second grace instead of holding a fetch slot.
+        //
+        // The floor only judges the peer while the pull waits for it: a
+        // byte already waiting always wins (#3110). Under heavy host load
+        // this pull once spent about 30 ms on each byte, longer than the
+        // old 20 ms gap, so it never waited, drained the whole body and
+        // failed on the digest instead. So the gap is ten times the worst
+        // per-byte cost seen, and after 20 bytes the peer goes silent: by
+        // then the pull must wait on the peer, and the floor, far sooner
+        // than the idle timeout, ends it however slow this host is.
         let (state, directory) = test_state();
-        let chunks = vec![axum::body::Bytes::from_static(b"x"); 1_000];
+        let chunks = vec![axum::body::Bytes::from_static(b"x"); 20];
         let (peer, server) =
-            serve_paced_peer(chunks, std::time::Duration::from_millis(20), false).await;
+            serve_paced_peer(chunks, std::time::Duration::from_millis(200), true).await;
         let limits = super::super::pull::PeerTransferLimits {
             idle: std::time::Duration::from_secs(30),
             min_bytes_per_second: 2_000,
-            floor_grace: std::time::Duration::from_millis(500),
+            floor_grace: std::time::Duration::from_secs(1),
         };
         let started = std::time::Instant::now();
         let error = tokio::time::timeout(
@@ -3092,8 +3100,8 @@ mod tests {
         assert!(error.to_string().contains("throughput floor"), "{error}");
         assert!(elapsed >= limits.floor_grace, "{elapsed:?}");
         assert!(
-            elapsed < std::time::Duration::from_secs(15),
-            "the floor, not the end of the body, stopped it: {elapsed:?}"
+            elapsed < limits.idle / 2,
+            "the floor, not the idle timeout, stopped it: {elapsed:?}"
         );
         assert_eq!(
             std::fs::read_dir(directory.path().join("uploads"))

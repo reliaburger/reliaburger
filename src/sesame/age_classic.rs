@@ -32,7 +32,7 @@ mod tests {
     fn a_generated_identity_round_trips_through_its_text_forms() {
         let identity = generate_identity();
         let public = identity.to_public().to_string();
-        assert!(public.starts_with("age1") && !public.starts_with("age1pq"));
+        assert!(public.starts_with("age1") && !public.starts_with("age1pq1"));
         assert_eq!(parse_recipient(&public).unwrap().to_string(), public);
         let secret = identity.to_string();
         let parsed: age::x25519::Identity = secret.expose_secret().parse().unwrap();

@@ -1,0 +1,4 @@
+time="2026-12-22T02:38:00Z" level=info msg="Terminal is not available, proceeding without opening an editor"
+time="2026-12-22T02:38:00Z" level=info msg="Attempting to download the image" arch=aarch64 digest="sha256:d6aae77cfb870ff1c01814b0598f5b1d502fa9057ac3ccba8c51b62eebfdd05e" location=/tmp/rb2209.gAlU/reliaburger-guest-ubuntu-26.04-20260927-aarch64.qcow2
+time="2026-12-22T02:38:00Z" level=info msg="Downloaded the image from `/tmp/rb2209.gAlU/reliaburger-guest-ubuntu-26.04-20260927-aarch64.qcow2`"
+time="2026-12-22T02:38:02Z" level=info msg="Run `limactl start rb2209-v031` to start the instance."

@@ -189,11 +189,11 @@ evidence = "The gate's soak runs six apps with health checks (scripts/release/su
 name = "Rolling deploys with automatic rollback"
 status = "ready"
 since = "0.1.0"
-summary = "A new version starts beside the old, must pass its health check, and rolls back on its own if it doesn't; a cluster rolls out one node at a time. From 0.3.3 `relish apply --wait` returns once every app in the file is ready."
+summary = "A new version starts beside the old, must pass its health check, and rolls back on its own if it doesn't; a cluster rolls out within one surge and unavailable budget for the whole app. From 0.3.3 `relish apply --wait` returns once every app in the file is ready."
 restrictions = "Rolling update latency is recorded by the soak, not yet gated."
 issues = []
 docs = ["docs/manual/01_deploy-an-app.md#rolling-deploys"]
-evidence = "Gate: deploy-kill faults and the rolling update SLO in every V02 run (record only, #1405). Node-by-node rollouts since 0.2.1 (#692)."
+evidence = "Gate: deploy-kill faults and the rolling update SLO in every V02 run (record only, #1405). Node-by-node rollouts since 0.2.1 (#692); one cluster-wide budget in Raft from 0.4.1, with its property test and the leader-kill and superseding cluster tests in tests/placement.rs (#1776)."
 
 [[group.feature]]
 name = "Blue-green deploys"
@@ -239,11 +239,11 @@ evidence = "Gate from 0.3.6: scripts/release/soak_features/kitchen.py gives an a
 name = "Sidecars"
 status = "beta"
 since = "0.2.4"
-summary = "Extra containers that share an app's network, start before it and stop after it; from 0.3.3 `relish apps NAME` lists each instance's sidecars with their state and restarts, and a Bun restart adopts them instead of restarting them."
-restrictions = "Follow-ups are open: egress allowlists, network during stop and stop settings. Kubernetes sidecars are dropped on import."
+summary = "Extra containers that share an app's network, start before it and stop after it; from 0.3.3 `relish apps NAME` lists each instance's sidecars with their state and restarts (from 0.4.1 `relish status` counts them and `relish wtf` warns about one that keeps crashing), and a Bun restart adopts them instead of restarting them; from 0.4.1 an app's egress allowlist holds its sidecars too, on runc a sidecar keeps its app's network until it has exited, and each sidecar has its own stop signal, grace and pre-stop command."
+restrictions = "A sidecar has no health check of its own yet (#1315). Kubernetes sidecars are dropped on import."
 issues = [1315]
 docs = ["docs/manual/01_deploy-an-app.md#sidecars"]
-evidence = "Shipped in 0.2.4 (roadmap); adoption and visibility in 0.3.3 (#2336). Gate from 0.3.6: scripts/release/soak_features/kitchen.py reads a helper beside every instance across Bun restarts, and it passed in every 0.3.6 soak (in the 8-hour final, 401 reads across 13 Bun restarts, 0 restarts, 0 missing; qualification/2026-12-11-v0.3.6-jobs-final.md). It stays Beta from the 0.3.6 review: the rest of #1315 leaves a sidecar outside its app's egress allowlist and network rules during stop."
+evidence = "Shipped in 0.2.4 (roadmap); adoption and visibility in 0.3.3 (#2336). Gate from 0.3.6: scripts/release/soak_features/kitchen.py reads a helper beside every instance across Bun restarts, and it passed in every 0.3.6 soak (in the 8-hour final, 401 reads across 13 Bun restarts, 0 restarts, 0 missing; qualification/2026-12-11-v0.3.6-jobs-final.md). It stays Beta from the 0.3.6 review: the rest of #1315 leaves a sidecar outside its app's egress allowlist and network rules during stop. 0.4.1 holds sidecars to the allowlist (tests/ebpf.rs a_sidecar_is_held_to_its_apps_egress_allowlist) and keeps their network until they exit (src/grill/runc.rs runc_sidecar_keeps_its_apps_network_until_it_exits)."
 
 [[group.feature]]
 name = "Stop signals, grace and pre-stop commands"
@@ -333,7 +333,7 @@ summary = "Cordon, drain and uncordon, and cold moves that carry volumes."
 restrictions = "Today a managed-volume app stays with its node. Keeping memory across a move is planned for VM apps only (0.4.5); container checkpoints by CRIU are in Later (#658)."
 issues = [2106, 656, 657, 658, 659]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "Milestone 0.4.1, \"Planned maintenance\" (renumbered from 0.4.0 after 0.3.5); #658 in Later, the rest in 0.4.1."
+evidence = "Milestone 0.4.1, \"Planned maintenance\" (renumbered from 0.4.0 after 0.3.5); #658 in Later, the rest in 0.4.1. On the 0.4.1 train, `relish move` moves a replica with no volume cold (#657 step 1): a unit property test for the fencing and a three-node cluster test, no gate yet."
 
 [[group.feature]]
 name = "Apps as virtual machines"
@@ -731,7 +731,7 @@ summary = "Cold moves that carry an app's volumes to another node."
 restrictions = "Today an app with a managed volume moves only when its node is decommissioned, and then starts on an empty volume."
 issues = [657]
 docs = ["docs/manual/11_images-and-volumes.md#volumes"]
-evidence = "#657 in 0.4.1. The removal a move needs to clear its source copy, `relish volumes delete`, is built on the 0.4.1 train."
+evidence = "#657 in 0.4.1: its move records and fencing are on the train, and the council refuses to move an app with a managed volume until the transfer lands. The removal a move needs to clear its source copy, `relish volumes delete`, is built on the 0.4.1 train."
 
 # --- Registry and images -----------------------------------------------------
 

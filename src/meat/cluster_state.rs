@@ -165,6 +165,9 @@ pub struct ClusterStateCache {
     /// The committed instances already counted in `nominal_topup`, so
     /// reserving one again doesn't count it twice.
     nominal_counted: HashSet<(NodeId, AppId, u32)>,
+    /// The instances each node reports running and healthy, by app and
+    /// ordinal. A drain reads it to know when a replacement serves (#656).
+    serving: HashSet<(NodeId, AppId, u32)>,
 }
 
 impl ClusterStateCache {
@@ -179,7 +182,21 @@ impl ClusterStateCache {
             reported_ports: HashMap::new(),
             nominal_topup: HashMap::new(),
             nominal_counted: HashSet::new(),
+            serving: HashSet::new(),
         }
+    }
+
+    /// Record that `node_id` reports `app_id`'s replica `ordinal` running
+    /// and healthy.
+    pub fn record_serving_instance(&mut self, node_id: &NodeId, app_id: &AppId, ordinal: u32) {
+        self.serving
+            .insert((node_id.clone(), app_id.clone(), ordinal));
+    }
+
+    /// Whether `node_id` reports `app_id`'s replica `ordinal` serving.
+    pub fn is_serving(&self, node_id: &NodeId, app_id: &AppId, ordinal: u32) -> bool {
+        self.serving
+            .contains(&(node_id.clone(), app_id.clone(), ordinal))
     }
 
     /// What `node_id`'s request-less instances add for scoring: the

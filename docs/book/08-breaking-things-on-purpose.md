@@ -2182,6 +2182,19 @@ app's stop signal, then SIGCONT to the root and its group: a paused workload
 takes its signal at once, and one that isn't paused ignores the SIGCONT. The
 in-memory process runtime that tests use does the same, so both paths agree.
 
+The test that pins all this, in `tests/suite/paused_workloads.rs`, later
+failed about once in thirty runs on a loaded Mac, and the owner had nothing
+to do with it ([#3126](https://github.com/reliaburger/reliaburger/issues/3126)).
+Its workload runs `touch ready; exec sleep 300`, and the test paused it the
+moment the file appeared, while the shell was still inside `exec`. XNU loses
+a SIGSTOP that lands there: `kill` succeeds, and the process comes out of the
+`exec` as a running `sleep` that never stops. A Python loop that sends the
+SIGSTOP up to 3 ms after the file appears lost 47 of 400 on a loaded Studio.
+Linux keeps a pending signal across `exec`, as POSIX says it should, so a
+production node doesn't lose a pause this way; on a Mac, a pause that lands
+on a workload mid-`exec` can be lost. The test now waits until `ps` names the
+pid `sleep` before it pauses it, so it tests the runtime, not that race.
+
 Runc and Apple Container don't share the bug. Smoker's pause is SIGSTOP on
 every runtime, but runc's container process isn't watched through `waitid` on
 macOS (runc only runs on Linux, where `WEXITED` means exits), and runc

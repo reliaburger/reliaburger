@@ -262,6 +262,9 @@ pub struct ReplicaObservation {
     /// holds the other nodes on the previous spec (#692).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_failed: Option<crate::meat::deploy_types::RolloutFailure>,
+    /// Steps of the app's rollout held by nodes out of the cluster (#3082).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rollout_waiting_on: Vec<crate::cluster::rollout::RolloutWait>,
     /// Instances the runtime refused to launch, with why (#881).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub launch_failures: Vec<LaunchFailureObservation>,
@@ -269,6 +272,11 @@ pub struct ReplicaObservation {
     /// with why (#2335). `instance` names the sidecar.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_sidecars: Vec<LaunchFailureObservation>,
+    /// Sidecars beside a running instance that keep crashing (#1315): in
+    /// backoff or restarting after at least
+    /// [`super::findings::SIDECAR_CRASH_LOOP_RESTARTS`] restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crashing_sidecars: Vec<SidecarObservation>,
     /// Instances whose health is worth a look (#634): starting, not
     /// ready, or withdrawn at least once in the last hour.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -282,6 +290,19 @@ pub struct ReplicaObservation {
     /// (#2880). `None` when nothing scales the app on CPU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_autoscale: Option<crate::bun::diagnostics::CpuAutoscaleEvidence>,
+}
+
+/// One sidecar as its node reports it (#1315).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarObservation {
+    /// Node that reported it.
+    pub node: String,
+    /// The sidecar's runtime identity, `{instance}__sidecar-{name}`.
+    pub sidecar: String,
+    /// Where it is in its life.
+    pub state: crate::bun::agent::SidecarState,
+    /// How often it has restarted on its own.
+    pub restart_count: u32,
 }
 
 /// One instance's health as its node reports it (#634).
@@ -426,6 +447,18 @@ pub struct OrphanVolumeObservation {
     pub removing: bool,
 }
 
+/// A node whose move fence keeps its placement reconciler from acting
+/// (#3099 review F1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveFenceObservation {
+    /// Node identifier.
+    pub node_id: String,
+    /// What's wrong.
+    pub problem: crate::moves::fence::FenceProblem,
+    /// Unix seconds since when.
+    pub since: u64,
+}
+
 /// One instance's CPU throttling over a window of its stored history
 /// (#2847): the increase of its cgroup's `cpu.stat` counters, as the
 /// node's metrics store recorded them, so it's there after the peak.
@@ -562,6 +595,8 @@ pub struct ClusterEvidence {
     pub image_collection: Evidence<Vec<ImageCollectionObservation>>,
     /// Managed volumes no app claims any more, on every node.
     pub orphan_volumes: Evidence<Vec<OrphanVolumeObservation>>,
+    /// Nodes whose move fence keeps their placement reconciler from acting.
+    pub move_fence: Evidence<Vec<MoveFenceObservation>>,
     /// Safe public certificate metadata.
     pub certificates: Evidence<Vec<CertificateObservation>>,
     /// Per-node Pickle readiness and redundancy evidence.

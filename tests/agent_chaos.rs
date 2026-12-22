@@ -13,6 +13,8 @@
 
 #[path = "support/bun_process.rs"]
 mod bun_process;
+#[path = "support/fixture_dir.rs"]
+mod fixture_dir;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -48,6 +50,15 @@ impl Drop for Cleanup {
             remove_cgroups(&namespace, app);
         }
         let _ = std::fs::remove_dir(&namespace);
+        // Last, once nothing runs from the root: a root Bun's identity
+        // tmpfs stay mounted beneath it after the process dies, and
+        // `remove_dir_all` can't remove a mount point (#3151).
+        if let Err(error) = fixture_dir::clear_fixture_dir(&self.root) {
+            eprintln!(
+                "test cleanup: cannot remove {}: {error}",
+                self.root.display()
+            );
+        }
     }
 }
 

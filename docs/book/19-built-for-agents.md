@@ -338,8 +338,8 @@ and `--max-bytes` to change it. `relish agent guide` was the exception for a
 long time, at 80 KiB: it was the one document an agent read whole, so
 trimming it would only cost a second call for the rest. (It outgrew that, and
 became a 20 KiB core with sections on demand; "A guide in two parts", near
-the end of the chapter, tells that story.) `relish agent schema` still gets
-40 KiB. `AgentOptions` holds `--max-bytes` as an
+the end of the chapter, tells that story.) `relish agent schema` gets
+48 KiB. `AgentOptions` holds `--max-bytes` as an
 `Option<usize>` with no clap default, and `AgentOptions::max_bytes()` fills in
 the command's own default when it's `None`, because a clap default can't
 depend on which subcommand follows the flag.
@@ -1977,6 +1977,12 @@ the header requires `value` once (a `#[schemars(transform = ...)]` function
 adds it), so the fifteen sections don't each say so. And the longest
 descriptions lost the sentences that explained the code rather than the
 field. `schema status` came back to 38.6 KB, under the 40 KiB it had.
+
+In 0.4.1 it went over again, and this time the budget moved. The
+trimmed schema had grown back to 40,869 bytes, 91 under the limit, so
+any new status field would hit it, and the sidecar counts (#1315) took
+it to 41,253. Cutting descriptions again would have meant cutting
+facts, so `schema` got 48 KiB.
 
 ### `relish apps` and `relish nodes`
 
@@ -8835,7 +8841,7 @@ biggest single piece was one sentence. Every tool takes `max_bytes`, and its
 description came from the CLI flag's help:
 
 ```text
-Largest answer to print, in bytes (at least 1024; by default 24576, 81920 for `guide` and 40960 for `schema`). A bigger answer is trimmed, marked `truncated`, and says how to get the rest
+Largest answer to print, in bytes (at least 1024; by default 24576, 81920 for `guide` and 49152 for `schema`). A bigger answer is trimmed, marked `truncated`, and says how to get the rest
 ```
 
 That's about 200 bytes, fourteen times, and through MCP it's wrong: the
@@ -10183,7 +10189,12 @@ so "I can't see one" is all we know.
 the audit log and an app's deploy history into one list, newest first so the
 byte budget drops the oldest. Each source reports `known`, `partial` or
 `unknown`, and an audited action that's both in the ring and in the log is
-shown once.
+shown once. Within one second, entries one node recorded keep the order it
+recorded them in, by their sequence number as a number: the first sort used
+the node an event was about and the `reference` string, so a drain could
+show before the move that finished just ahead of it, and `#10` sorted before
+`#9` (#3170). An event's `reference` names the node that recorded it, since
+that's whose sequence it is.
 
 The first draft of `collect` had a lesson in it. It wrapped each source's
 timeout in one closure:
@@ -11993,6 +12004,25 @@ running Chaos Mesh, and was dropped as unfair: a platform with a built-in
 fault list against one without isn't a fair race. So the game day has no
 k3s port. It measures the agent, on Reliaburger, with the token this
 section built.
+
+Both model solvers give the session the fault tools. The local-model solver
+starts its own `relish mcp --chaos --namespace shop`; the Claude Code solver
+used the plugin's `.mcp.json` as it was, plain `relish mcp`, so its agent
+ran the game day through the shell. It now writes a copy into the run's
+directory with `--chaos` and `--namespace` added, and passes that with
+`--mcp-config`. The server keeps its name, so its tools are still allowed
+as `mcp__reliaburger`, and it still starts through the recording `relish`.
+
+The first runs also found the lease's two minutes too short for a game day:
+the cluster checks the lease at each injection, and an agent that took it
+without `--ttl` finds it gone by its second experiment. The refusal used to
+say only "take a lease", which an agent that had taken one reads as a
+mystery. A lapsed lease stays in the council's set until the reaper removes
+it, so `check_lease` now looks for one of the caller's own on the app or its
+namespace, and when it finds one says that it lapsed, how to take it again
+with `--ttl 15m`, and how to renew it before it lapses next time. A lapsed
+lease can't be renewed: `renew` refuses one, so a second holder can't be
+surprised by a lease coming back to life.
 
 The scorer, `scripts/gym/game_day.py`, believes nothing the agent says. The
 runner keeps its own records while the agent works: a snapshot of the

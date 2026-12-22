@@ -1049,10 +1049,10 @@ impl super::Grill for ProcessGrill {
 
     async fn stop(&self, instance: &InstanceId) -> Result<(), GrillError> {
         if let Some(control) = &self.control {
-            return control
-                .signal(instance, false)
-                .await
-                .map_err(|error| owner_signal_error(instance, error));
+            return match control.signal(instance, false).await {
+                Ok(()) => Ok(()),
+                Err(error) => Err(owned_signal_failure(control, instance, error).await),
+            };
         }
         let mut procs = self.processes.lock().await;
         let entry = procs
@@ -1100,10 +1100,10 @@ impl super::Grill for ProcessGrill {
 
     async fn kill(&self, instance: &InstanceId) -> Result<(), GrillError> {
         if let Some(control) = &self.control {
-            return control
-                .signal(instance, true)
-                .await
-                .map_err(|error| owner_signal_error(instance, error));
+            return match control.signal(instance, true).await {
+                Ok(()) => Ok(()),
+                Err(error) => Err(owned_signal_failure(control, instance, error).await),
+            };
         }
         let mut procs = self.processes.lock().await;
         let entry = procs
@@ -1673,6 +1673,27 @@ impl super::Grill for ProcessGrill {
             }
         }
     }
+}
+
+/// What a failed signal to `instance`'s process owner means. An owner
+/// that isn't there at all, because its instance was never created here or
+/// was forgotten after it retired, is `NotFound`, as runc answers for a
+/// container it doesn't know: nothing of it runs, so a stop has nothing to
+/// do. It used to be a failed stop, "No such file or directory", which a
+/// deploy's retirement retried for as long as the deploy did (#3162).
+async fn owned_signal_failure(
+    control: &ProcessControl,
+    instance: &InstanceId,
+    error: std::io::Error,
+) -> GrillError {
+    if error.kind() == std::io::ErrorKind::NotFound
+        && matches!(control.owner_absent(instance).await, Ok(true))
+    {
+        return GrillError::NotFound {
+            instance: instance.clone(),
+        };
+    }
+    owner_signal_error(instance, error)
 }
 
 /// A process owner's failure to signal `instance`, as the stop sees it.
@@ -3886,6 +3907,57 @@ mod tests {
             problem,
             super::super::LaunchProblem::BinaryNotFound(tool.clone())
         );
+    }
+
+    /// #3162: a stop or kill of an instance this runtime never created, or
+    /// has forgotten, finds no process owner. That's `NotFound`, as runc
+    /// answers for a container it doesn't know, never a failed stop: the
+    /// retirement loop retried "failed to stop: No such file or directory"
+    /// for as long as the deploy kept trying.
+    #[tokio::test]
+    async fn owned_stop_and_kill_of_an_instance_never_created_answer_not_found() {
+        let root = tempfile::tempdir().unwrap();
+        let grill = ProcessGrill::with_owner(root.path().join("owners"), "/bin/false".into());
+        let id = InstanceId("default__never-created-0".to_string());
+
+        let stopped = grill.stop(&id).await;
+        assert!(
+            matches!(stopped, Err(GrillError::NotFound { .. })),
+            "{stopped:?}"
+        );
+        let killed = grill.kill(&id).await;
+        assert!(
+            matches!(killed, Err(GrillError::NotFound { .. })),
+            "{killed:?}"
+        );
+        // A root that holds other owners answers the same.
+        std::fs::create_dir_all(root.path().join("owners")).unwrap();
+        let stopped = grill.stop(&id).await;
+        assert!(
+            matches!(stopped, Err(GrillError::NotFound { .. })),
+            "{stopped:?}"
+        );
+    }
+
+    /// #3162 review: a stop that finds no owner now counts as stopped, so a
+    /// prepare that a dropped deploy left queued can publish its `Prepared`
+    /// generation after that stop. Nothing started it, and no owner holds
+    /// its lock, so the next create replaces it instead of refusing "previous
+    /// process generation has not retired" for ever.
+    #[tokio::test]
+    async fn owned_create_replaces_a_prepared_generation_nothing_started() {
+        let root = tempfile::tempdir().unwrap();
+        let grill = ProcessGrill::with_owner(root.path().join("owners"), "/bin/false".into());
+        let id = InstanceId("default__queued-0".to_string());
+        let spec = spec_with_args(vec!["/bin/sleep".into(), "60".into()]);
+        grill.create(&id, &spec).await.unwrap();
+        let first = grill.launch_generation(&id).await.unwrap();
+
+        grill.create(&id, &spec).await.unwrap();
+
+        let second = grill.launch_generation(&id).await.unwrap();
+        assert_ne!(first, second, "the stale generation was kept");
+        assert_eq!(grill.state(&id).await.unwrap(), ContainerState::Pending);
     }
 
     #[tokio::test]

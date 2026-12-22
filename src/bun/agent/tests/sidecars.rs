@@ -124,6 +124,144 @@ async fn an_app_stop_stops_its_sidecars_after_the_app_has_exited() {
     assert!(agent.sidecars.of(&web).is_empty());
 }
 
+/// Whether `calls` asks for `instance` with `operation` after `after`.
+fn asked_after(
+    calls: &[(String, InstanceId)],
+    after: usize,
+    operation: &str,
+    instance: &InstanceId,
+) -> bool {
+    calls[after..]
+        .iter()
+        .any(|(op, id)| op == operation && id == instance)
+}
+
+/// #1315: on runc an app's network outlives its exit while a sidecar still
+/// runs in it, so a sidecar's grace isn't spent cut off. Once the stop has
+/// stopped the sidecars, it asks for the app again, which releases it.
+#[tokio::test]
+async fn an_app_stop_releases_the_apps_network_once_its_sidecars_have_stopped() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    with_finished_init(&grill, WEB);
+    expect_complete(&drain_deploy(&mut agent, web_with_sidecars("myapp:v1")).await);
+    let from = grill.calls().len();
+
+    let (web, logs) = (id(WEB), id(LOGS));
+    let stop = agent.instance_stop(&web, std::time::Duration::from_secs(1));
+    crate::bun::agent::stop_runtime_instance(
+        agent.supervisor.grill(),
+        &web,
+        &stop,
+        std::time::Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
+
+    let calls = grill.calls()[from..].to_vec();
+    let last_sidecar = position(&calls, "stop", &logs);
+    assert!(
+        asked_after(&calls, last_sidecar, "kill", &web),
+        "the app's network was never released after its sidecars: {calls:?}"
+    );
+}
+
+/// #1315: an app that crashes keeps its network for its sidecars until the
+/// restart has killed them, and only then is it released, before the app
+/// is created again.
+#[tokio::test]
+async fn a_crashed_apps_network_is_released_after_its_sidecars_and_before_its_restart() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    with_finished_init(&grill, WEB);
+    expect_complete(&drain_deploy(&mut agent, web_with_sidecars("myapp:v1")).await);
+    let (web, logs) = (id(WEB), id(LOGS));
+    let from = grill.calls().len();
+
+    grill.set_state(&web, ContainerState::Stopped);
+    agent.check_apps().await;
+    agent.drive_pending_restarts_to_completion().await;
+
+    let calls = grill.calls()[from..].to_vec();
+    let last_sidecar = position(&calls, "kill", &logs);
+    let created = position(&calls, "create", &web);
+    assert!(
+        calls[last_sidecar..created]
+            .iter()
+            .any(|(op, id)| op == "kill" && id == &web),
+        "the app's network wasn't released between its sidecars and its restart: {calls:?}"
+    );
+}
+
+/// #1315: a node shutdown stops the apps, then their sidecars, then
+/// releases each app's network.
+#[tokio::test]
+async fn a_node_shutdown_releases_each_apps_network_after_its_sidecars() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    with_finished_init(&grill, WEB);
+    expect_complete(&drain_deploy(&mut agent, web_with_sidecars("myapp:v1")).await);
+    let (web, logs) = (id(WEB), id(LOGS));
+    let from = grill.calls().len();
+
+    agent.shutdown_all().await;
+
+    let calls = grill.calls()[from..].to_vec();
+    let last_sidecar = position(&calls, "stop", &logs);
+    assert!(asked_after(&calls, last_sidecar, "kill", &web), "{calls:?}");
+}
+
+/// #1315: each sidecar stops its own way: its pre-stop command runs in it
+/// before its signal, and it gets its own grace, not its app's.
+#[tokio::test]
+async fn a_sidecar_stops_with_its_own_pre_stop_and_grace() {
+    let config = Config::parse(&listening(
+        r#"
+        [app.web]
+        image = "myapp:v1"
+        port = 8080
+        stop_grace = "1s"
+
+        [[app.web.sidecar]]
+        name = "logs"
+        stop_grace = "3s"
+        pre_stop = ["/bin/flush"]
+        "#,
+    ))
+    .unwrap();
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    expect_complete(&drain_deploy(&mut agent, config).await);
+    let (web, logs) = (id(WEB), id(LOGS));
+    // Both ignore their signals, so only each one's grace ends its stop.
+    grill.set_ignore_stop(true);
+    grill.set_state(&web, ContainerState::Running);
+    grill.set_state(&logs, ContainerState::Running);
+    let from = grill.calls().len();
+
+    let stop = agent.instance_stop(&web, std::time::Duration::from_secs(10));
+    tokio::time::pause();
+    let begun = tokio::time::Instant::now();
+    crate::bun::agent::stop_runtime_instance(
+        agent.supervisor.grill(),
+        &web,
+        &stop,
+        std::time::Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
+    let took = begun.elapsed();
+
+    let on_logs = operations(&grill.calls()[from..], &logs);
+    let exec = on_logs.iter().position(|op| op == "exec");
+    let signal = on_logs.iter().position(|op| op == "stop");
+    let kill = on_logs.iter().position(|op| op == "kill");
+    assert!(
+        matches!((exec, signal, kill), (Some(exec), Some(signal), Some(kill)) if exec < signal && signal < kill),
+        "its pre-stop, its signal, then the kill once its own grace ran out: {on_logs:?}"
+    );
+    assert!(
+        took >= std::time::Duration::from_secs(4) && took < std::time::Duration::from_secs(10),
+        "the app's 1 s, then the sidecar's own 3 s, not the caller's 10 s: {took:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_rolling_deploy_starts_new_sidecars_first_and_stops_old_ones_last() {
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
@@ -1394,4 +1532,110 @@ async fn an_adopted_sidecars_cgroup_is_read_once_after_a_bun_restart() {
         assert_eq!(agent.sidecar_cgroup(&proxy).await.unwrap(), Some(4101));
     }
     assert_eq!(grill.workload_cgroup_reads(&proxy), 1);
+}
+
+/// #1315 (review): the firewall sync keeps binding an instance's sidecars
+/// while the instance stops and after it crashes, because they still run:
+/// they stop after it, and a crash restart kills them only at its Clear
+/// step. Only a sidecar known to have exited drops out.
+#[tokio::test]
+async fn a_stopping_or_failed_instances_sidecars_stay_bound() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    with_finished_init(&grill, WEB);
+    expect_complete(&drain_deploy(&mut agent, web_with_sidecars("myapp:v1")).await);
+    let (web, proxy, logs) = (id(WEB), id(PROXY), id(LOGS));
+    let bound = |agent: &TestAgent| -> Vec<InstanceId> {
+        agent
+            .sidecars_to_bind()
+            .into_iter()
+            .map(|(_, _, sidecar)| sidecar)
+            .collect()
+    };
+    assert_eq!(bound(&agent), vec![proxy.clone(), logs.clone()]);
+
+    // Pending is where a restart of the whole instance waits, its old
+    // sidecars still running, until its Clear step kills them.
+    agent
+        .supervisor
+        .get_instance_mut(&web)
+        .unwrap()
+        .restart_count = 1;
+    for state in [
+        ContainerState::Stopping,
+        ContainerState::Failed,
+        ContainerState::Stopped,
+        ContainerState::Pending,
+    ] {
+        agent.supervisor.get_instance_mut(&web).unwrap().state = state;
+        // What a retirement or a crash does to them.
+        agent.sidecars.cancel_relaunches(&web);
+        assert_eq!(
+            bound(&agent),
+            vec![proxy.clone(), logs.clone()],
+            "{state:?}"
+        );
+    }
+    agent.sidecars.mark_exited(&logs, std::time::Instant::now());
+    assert_eq!(bound(&agent), vec![proxy]);
+}
+
+/// #1315 (review): the runtime says when it still holds an exited
+/// instance's network for a sidecar. Retirement asks for the instance
+/// again, and while the network stays held it doesn't forget the instance:
+/// it says it's still running and asks again later.
+#[tokio::test]
+async fn retirement_waits_while_the_runtime_holds_an_instances_network() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    with_finished_init(&grill, WEB);
+    expect_complete(&drain_deploy(&mut agent, web_with_sidecars("myapp:v1")).await);
+    let web = id(WEB);
+    grill.set_network_held(&web, true);
+    let from = grill.calls().len();
+
+    let held = agent.retire_instance_artifacts_up_to_disk(&web).await;
+
+    assert!(
+        matches!(held, Err(BunError::StillRunning { .. })),
+        "{held:?}"
+    );
+    assert!(
+        operations(&grill.calls()[from..], &web).contains(&"kill".to_string()),
+        "it asks for the instance again"
+    );
+    grill.set_network_held(&web, false);
+    agent
+        .retire_instance_artifacts_up_to_disk(&web)
+        .await
+        .unwrap();
+}
+
+/// #1315 (review, round 3): a sidecar's restart that its instance cancels
+/// after it started the new process kills that process again. If the kill
+/// isn't confirmed, the new process may be running, so the sidecar isn't
+/// taken for exited and stays bound.
+#[tokio::test]
+async fn a_cancelled_restart_whose_kill_fails_leaves_the_sidecar_bound() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    with_finished_init(&grill, WEB);
+    expect_complete(&drain_deploy(&mut agent, web_with_sidecars("myapp:v1")).await);
+    let (web, proxy) = (id(WEB), id(PROXY));
+    grill.set_state(&proxy, ContainerState::Stopped);
+    agent.check_apps().await;
+    grill.set_call_delay(
+        crate::grill::mock::MockCall::Create,
+        Some(std::time::Duration::from_millis(500)),
+    );
+    agent.relaunch_due_sidecars();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(agent.sidecars.relaunching(&web));
+
+    // Its instance stops meanwhile, and the runtime won't confirm a kill.
+    agent.sidecars.cancel_relaunches(&web);
+    grill.set_fail_kill(true);
+    agent.relaunch_due_sidecars_to_completion().await;
+
+    assert!(
+        agent.sidecars.running_beside(&web).contains(&proxy),
+        "a sidecar whose kill wasn't confirmed was taken for exited"
+    );
 }

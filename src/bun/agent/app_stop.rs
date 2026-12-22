@@ -545,7 +545,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .get_instance(id)
             .and_then(|instance| instance.oci_spec.as_ref())
             .and_then(|spec| spec.stop.as_ref());
-        InstanceStop::for_policy(policy, default_grace).with_sidecars(self.sidecars.of(id))
+        InstanceStop::for_policy(policy, default_grace)
+            .with_sidecars(self.sidecars.stops_of(id, default_grace))
     }
 
     /// Record a stop whose exits are confirmed and release what it owned.
@@ -601,6 +602,40 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         )
         .await;
 
+        Ok(())
+    }
+
+    /// Release `namespace/app_name`'s service on this node, as a completed
+    /// stop does, once nothing of the app is left here: no instance in any
+    /// state (a deferred retirement still counts) and no backend. A deploy
+    /// whose last replica went, a replacement that exited as it started and
+    /// was discarded say, used to leave the service registered, and every
+    /// fresh retry then failed on "already registered" (#3162). A no-op
+    /// while anything of the app remains.
+    ///
+    /// The ingress route stays: in a cluster it routes to other nodes'
+    /// replicas, and a fresh deploy stores it again anyway.
+    pub(super) async fn release_empty_service(
+        &mut self,
+        app_name: &str,
+        namespace: &str,
+    ) -> Result<(), BunError> {
+        let service_id = crate::onion::service_id::ServiceId::new(namespace, app_name);
+        let Some(entry) = self.service_map.resolve(&service_id) else {
+            return Ok(());
+        };
+        let anything_left =
+            !entry.backends.is_empty()
+                || self.supervisor.list_instances().iter().any(|instance| {
+                    instance.app_name == app_name && instance.namespace == namespace
+                });
+        if anything_left {
+            return Ok(());
+        }
+        self.retire_discovery_service(&service_id).await?;
+        let _ = self.service_map.unregister(&service_id);
+        self.sync_firewall_ebpf().await;
+        self.rebuild_routing_table().await;
         Ok(())
     }
 
