@@ -294,6 +294,10 @@ pub struct LeaderSchedulerSettings {
     /// How long an alive node whose reports went stale keeps its placements
     /// before they move (`[reporting_tree] stale_node_grace_secs`, D28).
     pub stale_node_grace: Duration,
+    /// How a cold move this leader requests for a drain could carry its
+    /// volumes (#657): node certificates, the development opt-in, or
+    /// neither, which the council refuses for a volume app.
+    pub volume_transport: crate::moves::VolumeTransport,
 }
 
 /// Spawn the leader's scheduling loop, with state reconstruction (L4).
@@ -328,6 +332,7 @@ pub fn spawn_leader_scheduler(
         dns_required,
         reconstruction: reconstruction_config,
         stale_node_grace,
+        volume_transport,
     } = settings;
     let (admission, mut capacity_requests) = super::capacity::admission_channel();
     tokio::spawn(async move {
@@ -557,6 +562,35 @@ pub fn spawn_leader_scheduler(
             }
 
             let alive: HashSet<NodeId> = alive.into_iter().collect();
+
+            // Drains started with `--move-volumes` move their volume apps
+            // cold (#657): request the moves before the pass, which keeps
+            // each replica where it is until its move hands it on.
+            let cold_moves = {
+                let mut cache = build_cluster_cache(&members, &reports);
+                crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
+                crate::cluster::drain::cold_move_requests(
+                    &desired,
+                    &cache,
+                    &alive,
+                    volume_transport,
+                    dns_required,
+                    unix_now_ms(),
+                )
+            };
+            for change in cold_moves {
+                wrote = true;
+                let request = RaftRequest::Move(Box::new(change));
+                match council.write_within(SCHEDULER_WRITE_TIMEOUT, request).await {
+                    Ok(CouncilResponse::Refused { reason }) => {
+                        crate::diag!("scheduler: a drain's cold move was refused: {reason}");
+                    }
+                    Ok(_) => crate::diag!("scheduler: requested a drain's cold move"),
+                    Err(error) => {
+                        crate::diag!("scheduler: could not request a drain's cold move: {error}");
+                    }
+                }
+            }
 
             // A pass is admitted only against the log position it was
             // planned from, and the catalogue and rollout writes above moved
@@ -1670,10 +1704,7 @@ pub fn plan_pass(
         // A drain surges a moving app's replicas off the node (#656): each
         // keeps running while its replacement starts elsewhere.
         let leaving: Vec<crate::meat::types::Placement> = match effective_spec.replicas {
-            Replicas::Fixed(_)
-                if crate::cluster::drain::classify(spec)
-                    == crate::cluster::drain::AppDrain::Moves =>
-            {
+            Replicas::Fixed(_) if crate::cluster::drain::surges(spec) => {
                 // A drained node that has died or lapsed loses its replicas
                 // the way any such node does: they're replaced, not waited for.
                 previous
@@ -2427,7 +2458,7 @@ impl Liveness<'_> {
         // loses it like any other, below.
         if self.drained.contains(&placement.node_id)
             && !self.lost(&placement.node_id)
-            && crate::cluster::drain::classify(spec) != crate::cluster::drain::AppDrain::Moves
+            && !crate::cluster::drain::surges(spec)
         {
             return true;
         }
@@ -11966,7 +11997,11 @@ image = "web:v1"
     /// and its cordon mark, with the forced stops a forced drain records.
     fn drain_node(desired: &mut DesiredState, node: &str, force: bool) {
         let forced_stops = if force {
-            crate::cluster::drain::forced_stops(desired, node)
+            crate::cluster::drain::forced_stops(
+                desired,
+                node,
+                crate::cluster::drain::DrainOptions::default(),
+            )
         } else {
             Vec::new()
         };
@@ -11978,6 +12013,7 @@ image = "web:v1"
                 timeout_secs: 600,
                 force,
                 forced_stops,
+                move_volumes: false,
             },
         );
         desired.cordons.set(
@@ -12029,8 +12065,7 @@ image = "web:v1"
             let plan = plan_app_steps(&StepInputs {
                 want: want as usize,
                 max_unavailable: crate::cluster::drain::drain_budget(&spec),
-                moves: crate::cluster::drain::classify(&spec)
-                    == crate::cluster::drain::AppDrain::Moves,
+                moves: crate::cluster::drain::surges(&spec),
                 roll_unavailable: rollouts.roll_unavailable_in_flight(),
                 rollouts: Some(&rollouts),
                 replicas: &replicas,

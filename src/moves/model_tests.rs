@@ -220,6 +220,7 @@ impl Simulation {
             target_cordoned: false,
             rollout_in_flight: false,
             max_unavailable: 1,
+            others_unavailable: 0,
         }
     }
 

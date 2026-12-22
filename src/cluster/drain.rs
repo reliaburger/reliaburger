@@ -87,6 +87,28 @@ pub struct DrainRecord {
     /// entry that forced it. Each stays stopped until the node is
     /// uncordoned.
     pub forced_stops: Vec<ForcedStop>,
+    /// Whether it moves volume apps cold (`--move-volumes`, #657): each
+    /// replica with a managed volume stops, its volume travels, and it
+    /// starts on another node. Off, they block the drain, as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub move_volumes: bool,
+}
+
+/// What an operator chose for a drain, beside each app's spec, that
+/// decides what the drain does with the app's replicas ([`classify`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DrainOptions {
+    /// Move volume apps cold (`--move-volumes`).
+    pub move_volumes: bool,
+}
+
+impl DrainOptions {
+    /// The options a drain record was started with.
+    pub fn of(record: &DrainRecord) -> Self {
+        Self {
+            move_volumes: record.move_volumes,
+        }
+    }
 }
 
 impl DrainRecord {
@@ -136,21 +158,39 @@ pub enum AppDrain {
     Stays,
     /// Its data is on the node: the drain waits for it, by name.
     Blocked(Blocker),
+    /// Its data is in a managed volume, and the drain moves it cold
+    /// (#657): the leader requests a move that stops it, carries its
+    /// volume and starts it on another node. The drain waits for the move.
+    ColdMoves,
 }
 
-/// How a drain treats `spec`'s replicas.
-// TODO(#659): an app's `[app.x.move]` policy decides this once it exists.
-pub fn classify(spec: &AppSpec) -> AppDrain {
+/// How a drain started with `options` treats `spec`'s replicas. A volume
+/// app moves cold only when the drain opted in; a host path never moves.
+// TODO(#659): an app's `[app.x.move]` policy (mode = cold) also makes a
+// volume app `ColdMoves` once it exists.
+pub fn classify(spec: &AppSpec, options: DrainOptions) -> AppDrain {
     if matches!(spec.replicas, Replicas::DaemonSet) {
         return AppDrain::Stays;
     }
-    if crate::cluster::orchestrate::has_managed_volume(spec) {
+    let managed = crate::cluster::orchestrate::has_managed_volume(spec);
+    let host_path = crate::cluster::orchestrate::has_host_path_volume(spec);
+    if managed && options.move_volumes && !host_path {
+        return AppDrain::ColdMoves;
+    }
+    if managed && !options.move_volumes {
         return AppDrain::Blocked(Blocker::ManagedVolume);
     }
-    if crate::cluster::orchestrate::has_host_path_volume(spec) {
+    if host_path {
         return AppDrain::Blocked(Blocker::HostPath);
     }
     AppDrain::Moves
+}
+
+/// Whether a drain moves `spec`'s replicas by surging a replacement first
+/// ([`AppDrain::Moves`]). A drain's options never change this: they decide
+/// only what happens to a volume app, which never surges.
+pub fn surges(spec: &AppSpec) -> bool {
+    classify(spec, DrainOptions::default()) == AppDrain::Moves
 }
 
 /// One replica of a moving app still on the draining node, and whether
@@ -579,7 +619,7 @@ pub fn nodes_being_emptied(
     let Some(want) = wanted_replicas(desired, app, spec) else {
         return Vec::new();
     };
-    if classify(spec) != AppDrain::Moves {
+    if !surges(spec) {
         return Vec::new();
     }
     let draining: BTreeSet<String> = desired.drains.keys().cloned().collect();
@@ -698,7 +738,7 @@ pub fn plan_steps(
     plan_app_steps(&StepInputs {
         want: want.unwrap_or(0),
         max_unavailable: drain_budget(spec),
-        moves: want.is_some() && classify(spec) == AppDrain::Moves,
+        moves: want.is_some() && surges(spec),
         roll_unavailable,
         rollouts: desired.rollouts.get(app),
         replicas: &replicas,
@@ -738,6 +778,55 @@ pub struct DrainWorkload {
     pub app: AppId,
     /// The replica's ordinal.
     pub ordinal: u32,
+}
+
+/// A replica a drain moves cold (`--move-volumes`, #657), and how far its
+/// move has got.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColdMoveWorkload {
+    /// The app.
+    pub app: AppId,
+    /// The replica's ordinal.
+    pub ordinal: u32,
+    /// Its move, once the leader has requested it; `None` while it waits
+    /// for one (just started, or after a move that was cancelled).
+    pub move_id: Option<crate::moves::MoveId>,
+    /// The move's phase.
+    pub phase: Option<crate::moves::MovePhase>,
+    /// Where it's going.
+    pub target: Option<String>,
+    /// When the move entered its current phase, in milliseconds since the
+    /// Unix epoch, so a move that's stuck shows from the drain's status.
+    pub since_unix_ms: Option<u64>,
+}
+
+impl ColdMoveWorkload {
+    /// `replica` on `node`, and the move that carries it off, if any: the
+    /// replica's latest move from `node`, requested since the drain began
+    /// at `since_unix_ms`, that hasn't completed or been cancelled.
+    fn of(
+        moves: &crate::moves::Moves,
+        replica: &crate::moves::Replica,
+        node: &str,
+        since_unix_ms: u64,
+    ) -> Self {
+        let current = moves.latest_for(replica).filter(|record| {
+            record.source.0 == node
+                && record.requested_at_unix_ms >= since_unix_ms
+                && !matches!(
+                    record.phase,
+                    crate::moves::MovePhase::Completed | crate::moves::MovePhase::Cancelled
+                )
+        });
+        Self {
+            app: replica.app.clone(),
+            ordinal: replica.ordinal,
+            move_id: current.map(|record| record.id),
+            phase: current.map(|record| record.phase),
+            target: current.map(|record| record.target.0.clone()),
+            since_unix_ms: current.map(|record| record.changed_at_unix_ms),
+        }
+    }
 }
 
 /// A replica that blocks the drain, and why.
@@ -783,6 +872,10 @@ pub struct DrainStatus {
     /// Replicas still on the node that will move: each has a replacement
     /// starting, or is waiting for room or for the app's budget.
     pub moving: Vec<DrainWorkload>,
+    /// Replicas the drain moves cold (`--move-volumes`): each listed until
+    /// its move completes, including after it has activated, and while it
+    /// waits for recovery (the drain doesn't finish then).
+    pub moving_cold: Vec<ColdMoveWorkload>,
     /// Replicas that block the drain.
     pub blocked: Vec<BlockedWorkload>,
     /// Replicas the drain stopped because it was forced. Not moved: their
@@ -919,6 +1012,7 @@ impl DrainStatus {
     /// Whether anything is left that the drain waits for.
     pub fn has_work_left(&self) -> bool {
         !self.moving.is_empty()
+            || !self.moving_cold.is_empty()
             || !self.blocked.is_empty()
             || !self.jobs.is_empty()
             || !self.stopping.is_empty()
@@ -942,7 +1036,15 @@ pub fn status(
     activity: Option<NodeActivity>,
 ) -> Option<DrainStatus> {
     let record = desired.drains.get(node)?;
+    let options = DrainOptions::of(record);
+    // A minute's slack: the drain's start is on the clock of the node that
+    // took the request, a move's on the leader's.
+    let drain_began_ms = record
+        .started_at_unix_secs
+        .saturating_mul(1000)
+        .saturating_sub(60_000);
     let mut moving = Vec::new();
+    let mut moving_cold = Vec::new();
     let mut blocked = Vec::new();
     let mut stays = Vec::new();
     let mut stopping = Vec::new();
@@ -963,21 +1065,28 @@ pub fn status(
                 app: app.clone(),
                 ordinal,
             };
-            match classify(spec) {
+            let forced = record
+                .forced_stops
+                .iter()
+                .any(|stop| stop.app == *app && stop.ordinal == ordinal);
+            match classify(spec, options) {
                 AppDrain::Moves => moving.push(workload),
                 AppDrain::Stays => stays.push(workload),
+                AppDrain::ColdMoves if forced => stopping.push(workload),
+                AppDrain::ColdMoves => moving_cold.push(ColdMoveWorkload::of(
+                    &desired.moves,
+                    &crate::moves::Replica {
+                        app: app.clone(),
+                        ordinal,
+                    },
+                    node,
+                    drain_began_ms,
+                )),
                 // A forced drain records its stops in the entry that forces
                 // it, a pass before the leader drops the placements. Until
                 // then the replica isn't blocked any more, and it hasn't
                 // stopped: it's stopping.
-                AppDrain::Blocked(_)
-                    if record
-                        .forced_stops
-                        .iter()
-                        .any(|stop| stop.app == *app && stop.ordinal == ordinal) =>
-                {
-                    stopping.push(workload);
-                }
+                AppDrain::Blocked(_) if forced => stopping.push(workload),
                 AppDrain::Blocked(blocker) => blocked.push(BlockedWorkload {
                     app: app.clone(),
                     ordinal,
@@ -985,6 +1094,33 @@ pub fn status(
                 }),
             }
         }
+    }
+    // A move that has activated has placed its replica on its target, but
+    // the drain waits until it completes, or for its recovery.
+    if options.move_volumes {
+        for record in desired.moves.records.values() {
+            let listed = moving_cold.iter().any(|workload: &ColdMoveWorkload| {
+                workload.app == record.replica.app && workload.ordinal == record.replica.ordinal
+            });
+            if record.source.0 == node
+                && record.requested_at_unix_ms >= drain_began_ms
+                && !listed
+                && (record.phase.past_activation()
+                    && record.phase != crate::moves::MovePhase::Completed)
+                && desired
+                    .moves
+                    .latest_for(&record.replica)
+                    .is_some_and(|latest| latest.id == record.id)
+            {
+                moving_cold.push(ColdMoveWorkload::of(
+                    &desired.moves,
+                    &record.replica,
+                    node,
+                    drain_began_ms,
+                ));
+            }
+        }
+        moving_cold.sort_by(|a, b| (&a.app, a.ordinal).cmp(&(&b.app, b.ordinal)));
     }
     let node_id = crate::meat::NodeId::new(node);
     let jobs = desired
@@ -1023,6 +1159,7 @@ pub fn status(
         deadline_unix_secs: record.deadline_unix_secs(),
         force: record.force,
         moving,
+        moving_cold,
         blocked,
         stopped: record.forced_stops.clone(),
         stays,
@@ -1057,18 +1194,36 @@ pub fn status(
 /// The replicas a forced drain of `node` stops: every replica there whose
 /// app blocks a drain. Called by the state machine when it applies the
 /// drain, so every replica records the same list.
-pub fn forced_stops(desired: &crate::council::types::DesiredState, node: &str) -> Vec<ForcedStop> {
+pub fn forced_stops(
+    desired: &crate::council::types::DesiredState,
+    node: &str,
+    options: DrainOptions,
+) -> Vec<ForcedStop> {
     let mut stops: Vec<ForcedStop> = desired
         .scheduling
         .iter()
         .filter_map(|(app, placements)| {
-            let AppDrain::Blocked(blocker) = classify(desired.apps.get(app)?) else {
-                return None;
+            // A volume app the drain moves cold is stopped in place too,
+            // its data left on the node, unless its move has activated: an
+            // activated move is never interrupted (#657).
+            let blocker = match classify(desired.apps.get(app)?, options) {
+                AppDrain::Blocked(blocker) => blocker,
+                AppDrain::ColdMoves => Blocker::ManagedVolume,
+                AppDrain::Moves | AppDrain::Stays => return None,
             };
             Some(
                 placements
                     .iter()
                     .filter(|placement| placement.node_id.0 == node)
+                    .filter(|placement| {
+                        !desired
+                            .moves
+                            .live_for(&crate::moves::Replica {
+                                app: app.clone(),
+                                ordinal: placement.ordinal,
+                            })
+                            .is_some_and(|record| record.phase.activated())
+                    })
                     .map(move |placement| ForcedStop {
                         app: app.clone(),
                         ordinal: placement.ordinal,
@@ -1081,6 +1236,120 @@ pub fn forced_stops(desired: &crate::council::types::DesiredState, node: &str) -
         .collect();
     stops.sort_by(|a, b| (&a.app, a.ordinal).cmp(&(&b.app, b.ordinal)));
     stops
+}
+
+/// The cold moves the leader should request this pass for drains started
+/// with `--move-volumes` (#657): one per app at a time, for each replica of
+/// a volume app on a draining node that no move holds yet and the drain
+/// hasn't stopped. Each goes to a node the scheduler's own filter admits
+/// ([`crate::meat::filter::passes_filter`], which leaves out cordoned
+/// nodes), that gossip calls alive, isn't draining or retired, holds no
+/// replica of the app (a managed volume belongs to its app on each node)
+/// and hasn't refused this replica's move during this drain (a cancelled
+/// move to it); the one with the fewest placements, then by name.
+/// `requested_by` says which drain asked, so `GET /v1/moves` tells a
+/// drain's move from an operator's.
+pub fn cold_move_requests(
+    desired: &crate::council::types::DesiredState,
+    cache: &crate::meat::cluster_state::ClusterStateCache,
+    alive: &std::collections::HashSet<crate::meat::NodeId>,
+    transport: crate::moves::VolumeTransport,
+    requires_dns: bool,
+    now_unix_ms: u64,
+) -> Vec<crate::moves::MoveChange> {
+    let mut requests = Vec::new();
+    let mut asked: BTreeSet<AppId> = BTreeSet::new();
+    let placements_on = |node: &crate::meat::NodeId| -> usize {
+        desired
+            .scheduling
+            .values()
+            .flatten()
+            .filter(|placement| &placement.node_id == node)
+            .count()
+    };
+    for (node, record) in &desired.drains {
+        let options = DrainOptions::of(record);
+        if !options.move_volumes {
+            continue;
+        }
+        let began_ms = record
+            .started_at_unix_secs
+            .saturating_mul(1000)
+            .saturating_sub(60_000);
+        for (app, placements) in &desired.scheduling {
+            let Some(spec) = desired.apps.get(app) else {
+                continue;
+            };
+            if classify(spec, options) != AppDrain::ColdMoves || asked.contains(app) {
+                continue;
+            }
+            // One move of an app at a time from the leader: the council
+            // admits each against the app's budget anyway (#3124).
+            if desired.moves.live().any(|live| &live.replica.app == app) {
+                continue;
+            }
+            let requirements =
+                crate::meat::filter::WorkloadRequirements::for_app(spec, requires_dns);
+            for placement in placements.iter().filter(|p| &p.node_id.0 == node) {
+                let replica = crate::moves::Replica {
+                    app: app.clone(),
+                    ordinal: placement.ordinal,
+                };
+                let stopped = record
+                    .forced_stops
+                    .iter()
+                    .any(|stop| stop.app == *app && stop.ordinal == placement.ordinal);
+                if stopped || desired.moves.holds(&replica) {
+                    continue;
+                }
+                let refused = |target: &crate::meat::NodeId| {
+                    desired.moves.records.values().any(|earlier| {
+                        earlier.replica == replica
+                            && &earlier.target == target
+                            && earlier.phase == crate::moves::MovePhase::Cancelled
+                            && earlier.requested_at_unix_ms >= began_ms
+                    })
+                };
+                let target = cache
+                    .nodes()
+                    .filter(|candidate| candidate.node_id != placement.node_id)
+                    .filter(|candidate| alive.contains(&candidate.node_id))
+                    .filter(|candidate| !desired.drains.contains_key(&candidate.node_id.0))
+                    .filter(|candidate| {
+                        !desired
+                            .security_state
+                            .crl
+                            .retired_nodes
+                            .contains_key(&candidate.node_id.0)
+                    })
+                    .filter(|candidate| {
+                        crate::meat::filter::passes_filter(&requirements, candidate, None)
+                    })
+                    .filter(|candidate| !placements.iter().any(|p| p.node_id == candidate.node_id))
+                    .filter(|candidate| !refused(&candidate.node_id))
+                    .min_by(|a, b| {
+                        (placements_on(&a.node_id), &a.node_id.0)
+                            .cmp(&(placements_on(&b.node_id), &b.node_id.0))
+                    })
+                    .map(|candidate| candidate.node_id.clone());
+                let Some(target) = target else {
+                    continue;
+                };
+                requests.push(crate::moves::MoveChange::Request {
+                    replica,
+                    source: placement.node_id.clone(),
+                    target,
+                    mode: crate::moves::MoveMode::Cold,
+                    requested_by: format!("drain {node}"),
+                    transport,
+                    at_unix_ms: now_unix_ms,
+                });
+                asked.insert(app.clone());
+                break;
+            }
+        }
+    }
+    requests
 }
 
 /// How many of `app`'s replicas forced drains hold stopped, across every
@@ -1135,23 +1404,269 @@ mod tests {
                 timeout_secs: 60,
                 force,
                 forced_stops: Vec::new(),
+                move_volumes: false,
             },
         );
     }
 
+    fn cold_drain(desired: &mut crate::council::types::DesiredState, node: &str) {
+        draining(desired, node, false);
+        desired.drains.get_mut(node).unwrap().move_volumes = true;
+    }
+
+    fn move_record(
+        id: u64,
+        phase: crate::moves::MovePhase,
+        from: &str,
+        to: &str,
+    ) -> crate::moves::MoveRecord {
+        crate::moves::MoveRecord {
+            id: crate::moves::MoveId(id),
+            replica: crate::moves::Replica {
+                app: AppId::new("db", "default"),
+                ordinal: 0,
+            },
+            source: NodeId::new(from),
+            target: NodeId::new(to),
+            mode: crate::moves::MoveMode::Cold,
+            epoch: 0,
+            spec_fingerprint: "v1".into(),
+            phase,
+            carries_volumes: true,
+            volumes: vec!["/data".into()],
+            sized_volumes: false,
+            requested_by: format!("drain {from}"),
+            requested_at_unix_ms: 200_000,
+            changed_at_unix_ms: 250_000,
+            imported_bytes: 0,
+            reason: None,
+            stopped_in: None,
+        }
+    }
+
+    /// A cluster with a volume app `db` on `n1`, which is drained with
+    /// `--move-volumes`.
+    fn volume_app_drained() -> crate::council::types::DesiredState {
+        let mut desired = crate::council::types::DesiredState::default();
+        let db = AppId::new("db", "default");
+        desired.apps.insert(db.clone(), with_volume("db:1", None));
+        desired.scheduling.insert(db, vec![placed("n1", 0)]);
+        cold_drain(&mut desired, "n1");
+        desired
+    }
+
+    /// #657 step 4: a drain with `--move-volumes` lists a volume app's
+    /// replica as moving cold, with its move once requested, until the move
+    /// completes (after activation too, when the replica is placed on the
+    /// target); one waiting for recovery keeps the drain from finishing.
+    #[test]
+    fn a_cold_moving_replica_is_listed_until_its_move_completes() {
+        use crate::moves::MovePhase;
+        let mut desired = volume_app_drained();
+        let quiet = || Some(NodeActivity::default());
+        let waiting = status(&desired, "n1", 120, quiet()).unwrap();
+        assert!(waiting.blocked.is_empty(), "{waiting:?}");
+        assert_eq!(waiting.moving_cold.len(), 1);
+        assert_eq!(waiting.moving_cold[0].move_id, None);
+        assert_eq!(waiting.phase, DrainPhase::Draining);
+
+        desired.moves.records.insert(
+            crate::moves::MoveId(7),
+            move_record(7, MovePhase::SourceFenced, "n1", "n2"),
+        );
+        let moving = status(&desired, "n1", 120, quiet()).unwrap();
+        let cold = &moving.moving_cold[0];
+        assert_eq!(cold.move_id, Some(crate::moves::MoveId(7)));
+        assert_eq!(cold.phase, Some(MovePhase::SourceFenced));
+        assert_eq!(cold.target.as_deref(), Some("n2"));
+        assert_eq!(cold.since_unix_ms, Some(250_000));
+
+        // Activated: the replica is the target's now, but the drain waits.
+        desired
+            .scheduling
+            .insert(AppId::new("db", "default"), vec![placed("n2", 0)]);
+        for (phase, finished) in [
+            (MovePhase::Active, false),
+            (MovePhase::RecoveryRequired, false),
+            (MovePhase::Completed, true),
+        ] {
+            desired
+                .moves
+                .records
+                .get_mut(&crate::moves::MoveId(7))
+                .unwrap()
+                .phase = phase;
+            let drain = status(&desired, "n1", 120, quiet()).unwrap();
+            assert_eq!(drain.moving_cold.is_empty(), finished, "{phase:?}");
+            assert_eq!(drain.phase == DrainPhase::Drained, finished, "{phase:?}");
+        }
+    }
+
+    /// Without `--move-volumes` the volume app blocks the drain, as before.
+    #[test]
+    fn without_move_volumes_a_volume_app_still_blocks() {
+        let mut desired = volume_app_drained();
+        desired.drains.get_mut("n1").unwrap().move_volumes = false;
+        let drain = status(&desired, "n1", 120, Some(NodeActivity::default())).unwrap();
+        assert!(drain.moving_cold.is_empty());
+        assert_eq!(drain.blocked.len(), 1);
+    }
+
+    /// A forced drain that moves volumes stops a volume replica in place
+    /// unless its move has activated: an activated move is never
+    /// interrupted.
+    #[test]
+    fn a_forced_drain_stops_a_cold_moving_replica_unless_its_move_activated() {
+        use crate::moves::MovePhase;
+        let mut desired = volume_app_drained();
+        let cold = DrainOptions { move_volumes: true };
+        desired.moves.records.insert(
+            crate::moves::MoveId(7),
+            move_record(7, MovePhase::SourceFenced, "n1", "n2"),
+        );
+        assert_eq!(forced_stops(&desired, "n1", cold).len(), 1);
+        desired
+            .moves
+            .records
+            .get_mut(&crate::moves::MoveId(7))
+            .unwrap()
+            .phase = MovePhase::ActivationAuthorised;
+        assert!(forced_stops(&desired, "n1", cold).is_empty());
+    }
+
+    fn node(name: &str) -> crate::meat::cluster_state::SchedulerNodeState {
+        crate::meat::cluster_state::SchedulerNodeState {
+            node_id: NodeId::new(name),
+            allocatable: crate::meat::types::Resources::new(8000, 1 << 34, 0),
+            allocated: Default::default(),
+            labels: Default::default(),
+            ready: true,
+            cordoned: false,
+            capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
+            app_replicas: Default::default(),
+            uptime_secs: 3600,
+            cached_images: Default::default(),
+        }
+    }
+
+    /// #657 step 4: the leader requests one cold move per volume app for a
+    /// drain that moves volumes, to an alive node the scheduler's filter
+    /// admits that isn't draining, cordoned or hosting the app, with the
+    /// fewest placements; never for a replica a move already holds, and
+    /// never again to a node that refused this replica during the drain.
+    #[test]
+    fn the_leader_requests_a_cold_move_to_the_emptiest_node_that_can_take_it() {
+        use crate::moves::{MoveChange, MovePhase, VolumeTransport};
+        let mut desired = volume_app_drained();
+        // n2 is busy, n3 quiet, n4 cordoned, n5 draining, n6 not alive.
+        let web = AppId::new("web", "default");
+        desired.apps.insert(web.clone(), spec(r#"image = "web:1""#));
+        desired
+            .scheduling
+            .insert(web, vec![placed("n2", 0), placed("n2", 1)]);
+        draining(&mut desired, "n5", false);
+        let mut cache = crate::meat::cluster_state::ClusterStateCache::new();
+        for name in ["n1", "n2", "n3", "n4", "n5", "n6"] {
+            let mut state = node(name);
+            state.cordoned = name == "n4";
+            cache.set_node(state);
+        }
+        let alive: std::collections::HashSet<NodeId> = ["n1", "n2", "n3", "n4", "n5"]
+            .into_iter()
+            .map(NodeId::new)
+            .collect();
+        let ask = |desired: &crate::council::types::DesiredState| {
+            cold_move_requests(
+                desired,
+                &cache,
+                &alive,
+                VolumeTransport::NodeCertificates,
+                false,
+                1,
+            )
+        };
+        let requests = ask(&desired);
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        let MoveChange::Request {
+            target,
+            source,
+            requested_by,
+            ..
+        } = &requests[0]
+        else {
+            panic!("{requests:?}")
+        };
+        assert_eq!((source.0.as_str(), target.0.as_str()), ("n1", "n3"));
+        assert_eq!(requested_by, "drain n1");
+
+        // n3 refused it (the move was cancelled): next is n2.
+        let mut refused = move_record(7, MovePhase::Cancelled, "n1", "n3");
+        refused.requested_at_unix_ms = 100_000;
+        desired
+            .moves
+            .records
+            .insert(crate::moves::MoveId(7), refused);
+        let MoveChange::Request { target, .. } = &ask(&desired)[0] else {
+            panic!()
+        };
+        assert_eq!(target.0, "n2");
+
+        // A replica a move holds gets no second one.
+        desired.moves.records.insert(
+            crate::moves::MoveId(8),
+            move_record(8, MovePhase::Prepared, "n1", "n2"),
+        );
+        assert!(ask(&desired).is_empty());
+    }
+
+    /// #657 step 4: with `--move-volumes` a volume app moves cold; a host
+    /// path still blocks, even beside a managed volume; nothing else
+    /// changes.
+    #[test]
+    fn a_drain_that_moves_volumes_moves_a_volume_app_cold_and_still_blocks_a_host_path() {
+        let cold = DrainOptions { move_volumes: true };
+        assert_eq!(
+            classify(&with_volume("db:1", None), cold),
+            AppDrain::ColdMoves
+        );
+        assert_eq!(
+            classify(&with_volume("cache:1", Some("/srv/cache")), cold),
+            AppDrain::Blocked(Blocker::HostPath)
+        );
+        let mut both = with_volume("db:1", None);
+        both.volumes.push(crate::config::types::VolumeSpec {
+            path: "/srv".into(),
+            source: Some("/srv/cache".into()),
+            size: None,
+        });
+        assert_eq!(classify(&both, cold), AppDrain::Blocked(Blocker::HostPath));
+        assert_eq!(classify(&spec(r#"image = "web:1""#), cold), AppDrain::Moves);
+        assert!(surges(&spec(r#"image = "web:1""#)));
+        assert!(!surges(&with_volume("db:1", None)));
+    }
+
     #[test]
     fn a_stateless_app_moves_a_volume_app_blocks_and_a_daemon_stays() {
-        assert_eq!(classify(&spec(r#"image = "web:1""#)), AppDrain::Moves);
         assert_eq!(
-            classify(&with_volume("db:1", None)),
+            classify(&spec(r#"image = "web:1""#), DrainOptions::default()),
+            AppDrain::Moves
+        );
+        assert_eq!(
+            classify(&with_volume("db:1", None), DrainOptions::default()),
             AppDrain::Blocked(Blocker::ManagedVolume)
         );
         assert_eq!(
-            classify(&with_volume("cache:1", Some("/srv/cache"))),
+            classify(
+                &with_volume("cache:1", Some("/srv/cache")),
+                DrainOptions::default()
+            ),
             AppDrain::Blocked(Blocker::HostPath)
         );
         assert_eq!(
-            classify(&spec("image = \"ship:1\"\nreplicas = \"*\"\n")),
+            classify(
+                &spec("image = \"ship:1\"\nreplicas = \"*\"\n"),
+                DrainOptions::default()
+            ),
             AppDrain::Stays
         );
     }
@@ -1271,7 +1786,7 @@ mod tests {
             .scheduling
             .insert(web, vec![placed("n2", 1), placed("n3", 2)]);
         let db = AppId::new("db", "default");
-        let stops = forced_stops(&desired, "n1");
+        let stops = forced_stops(&desired, "n1", DrainOptions::default());
         assert_eq!(
             stops,
             vec![ForcedStop {
@@ -1356,7 +1871,8 @@ mod tests {
         desired.apps.insert(db.clone(), with_volume("db:1", None));
         desired.scheduling.insert(db.clone(), vec![placed("n1", 0)]);
         draining(&mut desired, "n1", true);
-        desired.drains.get_mut("n1").unwrap().forced_stops = forced_stops(&desired, "n1");
+        desired.drains.get_mut("n1").unwrap().forced_stops =
+            forced_stops(&desired, "n1", DrainOptions::default());
         let replica = DrainWorkload {
             app: db.clone(),
             ordinal: 0,
@@ -1621,6 +2137,7 @@ mod tests {
                 ordinal: 0,
                 blocker: Blocker::HostPath,
             }],
+            move_volumes: false,
         };
         let json = serde_json::to_value(&record).unwrap();
         assert_eq!(json["forced_stops"][0]["blocker"], "host_path");

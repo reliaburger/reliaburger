@@ -434,6 +434,9 @@ pub struct Admission {
     /// table's `max_unavailable`, never less than one, since a cold move
     /// always takes its replica down.
     pub max_unavailable: u32,
+    /// What the app's other steps (a rollout's, a drain's) already spend
+    /// of `max_unavailable` (#3124): a cold move spends one more.
+    pub others_unavailable: u32,
 }
 
 /// What an applied change did beyond the record itself, for the state
@@ -816,10 +819,11 @@ impl Moves {
                 id: held.id,
             });
         }
-        let moving = self
+        let moving = (self
             .live()
             .filter(|record| record.replica.app == replica.app)
-            .count() as u32;
+            .count() as u32)
+            .saturating_add(admission.others_unavailable);
         let budget = admission.max_unavailable.max(1);
         if moving >= budget {
             return Err(MoveRefusal::OverBudget {
@@ -996,6 +1000,7 @@ mod tests {
             target_cordoned: false,
             rollout_in_flight: false,
             max_unavailable: 1,
+            others_unavailable: 0,
         }
     }
 

@@ -789,6 +789,32 @@ impl AppRollouts {
             })
     }
 
+    /// Hold a cold move's step (#657): the move's replica is down from its
+    /// stop until its target starts it. One step per ordinal: a step
+    /// already held for it is left as it is. The council has already
+    /// admitted the move against the budget. Answers whether it was added.
+    pub fn hold_move(&mut self, step: ReplicaStep) -> bool {
+        if self.replica_step(step.ordinal).is_some() {
+            return false;
+        }
+        self.relocating.push(step);
+        self.generation += 1;
+        true
+    }
+
+    /// Release move `id`'s step, once the move has ended. Answers whether
+    /// it held one.
+    pub fn release_move(&mut self, id: u64) -> bool {
+        let before = self.relocating.len();
+        self.relocating
+            .retain(|step| step.holder != StepHolder::Move { id });
+        let released = self.relocating.len() != before;
+        if released {
+            self.generation += 1;
+        }
+        released
+    }
+
     /// Drop the steps of drains that have ended: every drain-held step
     /// whose node `still_draining` no longer answers for. Answers whether
     /// any was dropped. The record's generation then moves, so an advance

@@ -734,6 +734,8 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
                 stale_node_grace: stale_node_grace.unwrap_or(Duration::from_secs(
                     ReportingTreeSection::default().stale_node_grace_secs,
                 )),
+                // A plaintext development cluster, opted in (#657).
+                volume_transport: reliaburger::moves::VolumeTransport::InsecureOptIn,
             },
             None,
             Some(Arc::clone(&event_store)),

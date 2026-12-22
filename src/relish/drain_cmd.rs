@@ -42,6 +42,8 @@ pub struct DrainOptions {
     pub force: bool,
     /// Start the drain and return at once, without following it.
     pub no_wait: bool,
+    /// Move volume apps cold (#657).
+    pub move_volumes: bool,
 }
 
 fn print<T: Serialize>(value: &T, output: OutputFormat) -> Result<(), RelishError> {
@@ -98,6 +100,7 @@ pub async fn drain(
     let request = crate::bun::api::DrainRequest {
         timeout_secs: Some(options.timeout.as_secs().max(1)),
         force: options.force,
+        move_volumes: options.move_volumes,
     };
     let mut status = client.drain_node(node, &request).await?;
     let mut last = String::new();
@@ -132,13 +135,29 @@ pub async fn drain(
 /// timed out, or nothing is left that will finish on its own (only
 /// blocked workloads, which wait for `--force` or `uncordon`).
 fn waiting_is_over(status: &DrainStatus) -> bool {
+    let stuck = status
+        .moving_cold
+        .iter()
+        .filter(|cold| cold_move_needs_you(cold))
+        .count();
     status.phase != DrainPhase::Draining
         || (status.moving.is_empty()
+            && status.moving_cold.len() == stuck
             && status.jobs.is_empty()
             && status.stopping.is_empty()
             && status.job_chunks_running.is_empty()
             && !status.awaiting_report
-            && !status.blocked.is_empty())
+            && (!status.blocked.is_empty() || stuck > 0))
+}
+
+/// Whether a drain's cold move won't finish on its own: it needs
+/// recovery, or it was released (`relish move status`, `relish move
+/// resolve`).
+fn cold_move_needs_you(cold: &crate::cluster::drain::ColdMoveWorkload) -> bool {
+    matches!(
+        cold.phase,
+        Some(crate::moves::MovePhase::RecoveryRequired | crate::moves::MovePhase::Released)
+    )
 }
 
 /// The runs whose chunks the node is still stopping: it runs them though
@@ -181,6 +200,13 @@ fn unfinished_reason(status: &DrainStatus) -> String {
     let mut parts = Vec::new();
     if !status.moving.is_empty() {
         parts.push(count(status.moving.len(), "replica", "still moving"));
+    }
+    if !status.moving_cold.is_empty() {
+        parts.push(count(
+            status.moving_cold.len(),
+            "volume replica",
+            "moving cold",
+        ));
     }
     if !status.stopping.is_empty() {
         parts.push(count(status.stopping.len(), "replica", "still stopping"));
@@ -231,11 +257,12 @@ fn render_progress(status: &DrainStatus) -> String {
         format!(" of {}", run_labels(&status.job_chunks_running))
     };
     format!(
-        "{}: {}, {} moving, {} stopping, {} blocked, {} job run{} holding work, \
-         {} job chunk{} running{runs}, {} stopped",
+        "{}: {}, {} moving, {} moving cold, {} stopping, {} blocked, {} job run{} holding \
+         work, {} job chunk{} running{runs}, {} stopped",
         status.node,
         status.phase,
         status.moving.len(),
+        status.moving_cold.len(),
         status.stopping.len(),
         status.blocked.len(),
         status.jobs.len(),
@@ -312,6 +339,19 @@ pub fn render_status(status: &DrainStatus) -> String {
             text,
             "  moving   {}/{} replica {}: its replacement starts elsewhere first",
             workload.app.namespace, workload.app.name, workload.ordinal
+        );
+    }
+    for cold in &status.moving_cold {
+        let how = match (cold.move_id, cold.phase, &cold.target) {
+            (Some(id), Some(phase), Some(target)) => {
+                format!("move {id} to {target} is {phase}")
+            }
+            _ => "waiting for a node to move it to".to_string(),
+        };
+        let _ = writeln!(
+            text,
+            "  cold     {}/{} replica {}: {how}",
+            cold.app.namespace, cold.app.name, cold.ordinal
         );
     }
     // A forced stop that hasn't finished is named once, as stopping.
@@ -440,6 +480,7 @@ mod tests {
                 app: AppId::new("web", "default"),
                 ordinal: 1,
             }],
+            moving_cold: Vec::new(),
             blocked: vec![BlockedWorkload {
                 app: AppId::new("db", "default"),
                 ordinal: 0,

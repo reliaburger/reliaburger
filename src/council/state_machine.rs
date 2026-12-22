@@ -601,7 +601,93 @@ impl StateMachineInner {
             max_unavailable: spec.map_or(1, |spec| {
                 crate::meat::deploy_types::DeployConfig::for_app(spec).max_unavailable
             }),
+            others_unavailable: self.others_unavailable(&replica.app),
         }
+    }
+
+    /// Cancel the live move of `stop`'s replica from `node`, if it hasn't
+    /// activated: a forced drain stops the replica in place instead.
+    fn cancel_unactivated_move(
+        &mut self,
+        stop: &crate::cluster::drain::ForcedStop,
+        node: &str,
+        at_unix_secs: u64,
+    ) {
+        let replica = crate::moves::Replica {
+            app: stop.app.clone(),
+            ordinal: stop.ordinal,
+        };
+        let Some(id) = self
+            .state
+            .moves
+            .live_for(&replica)
+            .filter(|record| record.source.0 == node && !record.phase.activated())
+            .map(|record| record.id)
+        else {
+            return;
+        };
+        let cancel = crate::moves::MoveChange::Cancel {
+            id,
+            reason: format!("the drain of {node} was forced: the replica stops in place"),
+            at_unix_ms: at_unix_secs.saturating_mul(1000),
+        };
+        let admission = self.move_admission(&cancel);
+        if self.state.moves.apply(&cancel, &admission).is_ok() {
+            self.release_move_step(&replica.app, id);
+        }
+    }
+
+    /// Hold `id`'s replica step in its app's budget (#657, #3124): a cold
+    /// move takes its replica down from the stop until the target starts
+    /// it, so it spends one of the app's `max_unavailable`, as a drain's or
+    /// a rollout's step does.
+    fn hold_move_step(&mut self, record: &crate::moves::MoveRecord) {
+        let step = crate::meat::deploy_types::ReplicaStep {
+            ordinal: record.replica.ordinal,
+            from: record.source.0.clone(),
+            holder: crate::meat::deploy_types::StepHolder::Move { id: record.id.0 },
+            unavailable: 1,
+            surge: 0,
+            granted_at_unix_ms: record.requested_at_unix_ms,
+        };
+        self.state
+            .rollouts
+            .entry(record.replica.app.clone())
+            .or_default()
+            .hold_move(step);
+    }
+
+    /// Release `id`'s replica step, once the move has ended.
+    fn release_move_step(&mut self, app: &crate::meat::types::AppId, id: crate::moves::MoveId) {
+        let held = self.state.rollouts.get(app).is_some_and(|rollouts| {
+            rollouts
+                .relocating
+                .iter()
+                .any(|step| step.holder == crate::meat::deploy_types::StepHolder::Move { id: id.0 })
+        });
+        if held && let Some(rollouts) = self.state.rollouts.get_mut(app) {
+            rollouts.release_move(id.0);
+        }
+    }
+
+    /// What the app's steps other than its moves' spend of its
+    /// `max_unavailable`: a rollout's and a drain's. Moves are counted by
+    /// the moves record itself.
+    fn others_unavailable(&self, app: &crate::meat::types::AppId) -> u32 {
+        self.state.rollouts.get(app).map_or(0, |rollouts| {
+            let moves: u32 = rollouts
+                .relocating
+                .iter()
+                .filter(|step| {
+                    matches!(
+                        step.holder,
+                        crate::meat::deploy_types::StepHolder::Move { .. }
+                    )
+                })
+                .map(|step| step.unavailable)
+                .sum();
+            rollouts.unavailable_in_flight().saturating_sub(moves)
+        })
     }
 
     /// The node a replica's ordinal is placed on, if it is.
@@ -664,6 +750,22 @@ impl StateMachineInner {
                 });
             }
         };
+        // The move's step in its app's budget: held from the request,
+        // released once the move has ended (#657, #3124). Recovery keeps it:
+        // the replica may still be down.
+        if let crate::moves::Applied::Recorded(id) = &applied
+            && let Some(record) = self.state.moves.records.get(id).cloned()
+        {
+            match record.phase {
+                crate::moves::MovePhase::Requested => self.hold_move_step(&record),
+                crate::moves::MovePhase::Completed
+                | crate::moves::MovePhase::Cancelled
+                | crate::moves::MovePhase::Released => {
+                    self.release_move_step(&record.replica.app, record.id);
+                }
+                _ => {}
+            }
+        }
         if let crate::moves::Applied::Activated { replica, target } = applied {
             let mut placements = self
                 .state
@@ -1203,6 +1305,7 @@ impl StateMachineInner {
                 started_at_unix_secs,
                 timeout_secs,
                 force,
+                move_volumes,
             } => {
                 if let Some(refusal) =
                     self.refuse_drain_start(node_id, set_by, *started_at_unix_secs, *timeout_secs)
@@ -1217,8 +1320,15 @@ impl StateMachineInner {
                     .get(node_id)
                     .map(|record| record.forced_stops.clone())
                     .unwrap_or_default();
+                let options = crate::cluster::drain::DrainOptions {
+                    move_volumes: *move_volumes,
+                };
                 if *force {
-                    for stop in crate::cluster::drain::forced_stops(&self.state, node_id) {
+                    for stop in crate::cluster::drain::forced_stops(&self.state, node_id, options) {
+                        // A cold move of a replica the drain now stops in
+                        // place, not yet activated, is cancelled in the
+                        // same entry (#657): the replica's data stays here.
+                        self.cancel_unactivated_move(&stop, node_id, *started_at_unix_secs);
                         if !forced_stops.contains(&stop) {
                             forced_stops.push(stop);
                         }
@@ -1232,6 +1342,7 @@ impl StateMachineInner {
                         timeout_secs: *timeout_secs,
                         force: *force,
                         forced_stops,
+                        move_volumes: *move_volumes,
                     },
                 );
                 self.sync_drain_cordons();
@@ -11020,6 +11131,7 @@ mod tests {
             started_at_unix_secs: 1_000,
             timeout_secs,
             force,
+            move_volumes: false,
         }
     }
 
