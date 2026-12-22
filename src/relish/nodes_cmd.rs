@@ -311,7 +311,7 @@ pub fn render_nodes(rows: &[NodeRow]) -> String {
 
 /// One line for a cordoned node: every reason, who set each and when, and
 /// the commands that say more.
-fn cordon_line(node: &str, marks: &[NodeCordon]) -> String {
+pub(crate) fn cordon_line(node: &str, marks: &[NodeCordon]) -> String {
     let reasons: Vec<String> = marks
         .iter()
         .map(|mark| {

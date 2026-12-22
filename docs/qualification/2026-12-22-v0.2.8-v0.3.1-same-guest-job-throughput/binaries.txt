@@ -1,0 +1,9 @@
+relish 0.2.8 (e423d46)
+a94e3a0ee43dd4c1c2a37bab9f82a81d0d02306fc3711f9358a55e4935b1278d  home-v0.2.8/bin/relish
+relish 0.3.1 (a0315dc)
+38188ade1704b0cddf02a1508231f2c78cb21ee5da8e8d46a9bfd98201978534  home-v0.3.1/bin/relish
+reliaburger-guest-ubuntu-26.04-20260927-aarch64.qcow2 sha256 d6aae77cfb870ff1c01814b0598f5b1d502fa9057ac3ccba8c51b62eebfdd05e (matches v0.3.1 SHA256SUMS)
+v0.2.8 guest bun sha256 8a212344a4ccfc8fdefeff608ec3e74ce4f6bcbbe51bccda0da4a99a51c5568b (published)
+v0.2.8 guest relish sha256 546d297331cc895e0d11360cb001c8a8ae3b529e6dfed854767792b2828923ae (published)
+v0.3.1 guest bun sha256 e857f9d1873c984ec4c0fa3ebece5a18837db33fd6e25ad0d7fbb9874cf8b5b2 (published)
+v0.3.1 guest relish sha256 7f9218249e5710b11ad875cb4908b016cb68240b1df2d3f149f5153845c4168c (published)

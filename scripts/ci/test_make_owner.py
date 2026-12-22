@@ -14,7 +14,11 @@ import test_contracts as base
 import workflow_assembly as w
 
 
-MAKEFILE = '''test-macos:
+MAKEFILE = '''ifneq ($(filter test-linux,$(MAKECMDGOALS)),)
+CARGO_PROFILE_TEST_DEBUG ?= 0
+export CARGO_PROFILE_TEST_DEBUG
+endif
+test-macos:
 \t$(NEXTEST)
 test-linux:
 \t$(CARGO) test --no-run --features ebpf
@@ -68,6 +72,10 @@ class MakeOwner(unittest.TestCase):
             config = c.read_json(self.directory / 'config.json')
             env = dict(kwargs['env'])
             env.update(self.entry['environment'])
+            # As Make does: `?=` keeps a value the environment already has,
+            # and `export` hands it to every recipe line.
+            if command[1] == 'test-linux':
+                env.setdefault('CARGO_PROFILE_TEST_DEBUG', '0')
             arguments = self.entry['selectors'][:]
             if self.mode == 'selector-change':
                 arguments += ['--features=ebpf']
@@ -117,6 +125,34 @@ class MakeOwner(unittest.TestCase):
         self.assertEqual(command[:2], ['make', 'test-linux'])
         self.assertIn('LINUX_EXCLUDE=' + w.LINUX_EXCLUDE, command)
         self.assertEqual(self.evidence(), {('reliaburger', 'pickle::tests::bounded')})
+
+    def test_linux_expects_the_test_profile_make_exports_to_the_child(self):
+        # CI run 50979770577: Make exported CARGO_PROFILE_TEST_DEBUG=0 to
+        # the child, the owner's plan lacked it, and the gate refused (#3039).
+        self.context['host'] = 'linux'
+        self.entry.update(gate='linux-root-storage', host='linux', owner_command=['make', 'test-linux'])
+        selectors, env = w.make_selection(self.root, 'test-linux')
+        self.entry.update(selectors=selectors, environment=env)
+        self.assertEqual(self.execute(), 0)
+        expected = c.read_json(self.directory / 'expected.json')
+        self.assertEqual(expected['compiler']['CARGO_PROFILE_TEST_DEBUG'], '0')
+        self.assertEqual(self.evidence(), {('reliaburger', 'pickle::tests::bounded')})
+
+    def test_a_changed_compiler_context_names_the_key_and_both_values(self):
+        self.mode = 'compiler-change'
+        self.assertNotEqual(self.execute(), 0)
+        errors = c.read_json(self.directory / 'owner.json')['control_errors']
+        self.assertEqual(len(errors), 1)
+        self.assertIn('Make child compiler context changed', errors[0])
+        self.assertIn("RUSTFLAGS: expected unset, child '-C opt-level=3'", errors[0])
+
+    def test_a_changed_fixture_hides_a_secret_looking_value(self):
+        self.assertEqual(
+            self.m.difference({'RELIABURGER_TOKEN': 'a', 'RELIABURGER_RUNC_TESTS': None},
+                              {'RELIABURGER_TOKEN': 'b', 'RELIABURGER_RUNC_TESTS': '1'}),
+            "RELIABURGER_RUNC_TESTS: expected unset, child '1'; "
+            'RELIABURGER_TOKEN: expected (hidden), child (hidden)')
+        self.assertEqual(self.m.difference({}, ['not', 'an', 'object']), 'the child sent no object')
 
     def test_missing_or_duplicate_interception_refuses_despite_healthy_reports(self):
         for mode in ['no-interception', 'duplicate']:

@@ -7,7 +7,7 @@ No model runs: a stdlib HTTP server in this process answers Ollama's
 and a two-tool `kubernetes-mcp-server` (fixtures/fake_kubernetes_mcp.py)
 stand in for the lab's. These run in `make test-ci-scripts`.
 """
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -27,6 +27,9 @@ import solvers
 from test_gym import FIXTURES, SCENARIOS, FakeCluster
 from test_k8s import K8S, FakeK8sCluster, executable
 
+# Its servers bind without a reverse lookup of their address (#3051).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
+import no_lookup_http  # noqa: E402
 # The module's tests share one temporary directory, removed when they
 # finish (#3039).
 from module_tmp import setUpModule, tearDownModule  # noqa: E402,F401
@@ -93,7 +96,7 @@ class FakeOllama:
                 # The last reply repeats, so a model that never stops is easy to fake.
                 self.answer(fake.replies.pop(0) if len(fake.replies) > 1 else fake.replies[0])
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = no_lookup_http.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
 
@@ -465,7 +468,7 @@ class FakeLlamaCpp:
                 else:
                     self.answer(found)
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = no_lookup_http.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
 

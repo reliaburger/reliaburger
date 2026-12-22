@@ -1374,6 +1374,91 @@ async fn a_host_apps_port_holds_one_instance_per_node() {
 /// V02 soak on 9e6a6b6: `relish stop` then `apply` brought a volume app back
 /// on another node, with an empty volume. It must go back to the node that
 /// holds its data, even when the scheduler would now rather go elsewhere.
+/// #657: a cold move takes a replica with no volume from its node to
+/// another. It stops on the source before it starts on the target, keeps
+/// its ordinal (and so its instance name), and the move ends completed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_cold_move_carries_a_replica_to_another_node() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("m1", base, vec![], &shutdown).await;
+    let n2 = start_node("m2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("m3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let web = r#"
+        [app.web]
+        image = "app:v1"
+        command = ["sleep", "600"]
+    "#;
+    let source = apply_until_live(&n1, &nodes, web, "web").await;
+    assert_eq!(source.len(), 1, "{source:?}");
+    let target = ["m1", "m2", "m3"]
+        .into_iter()
+        .find(|name| *name != source[0])
+        .unwrap()
+        .to_string();
+
+    let command = reliaburger::moves::MoveCommand {
+        app: "web".into(),
+        namespace: "default".into(),
+        replica: None,
+        to: target.clone(),
+        mode: reliaburger::moves::MoveMode::Cold,
+    };
+    let record = n1
+        .client
+        .move_request(&command)
+        .await
+        .expect("move accepted");
+    assert_eq!(record.replica.ordinal, 0);
+
+    // Never on two nodes at once, and on the target in the end.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let mut done = false;
+    while tokio::time::Instant::now() < deadline {
+        let live = nodes_with_live(&nodes, "web").await;
+        assert!(live.len() <= 1, "web runs on {live:?} at once");
+        let listing = n1.client.moves().await.expect("move listing");
+        let phase = listing
+            .moves
+            .iter()
+            .find(|m| m.id == record.id)
+            .map(|m| m.phase);
+        if phase == Some(reliaburger::moves::MovePhase::Completed) && live == [target.clone()] {
+            done = true;
+            break;
+        }
+        assert_ne!(phase, Some(reliaburger::moves::MovePhase::Cancelled));
+        assert_ne!(phase, Some(reliaburger::moves::MovePhase::RecoveryRequired));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(done, "the move never completed on {target}");
+
+    let on_target = nodes.iter().find(|n| n.name == target).unwrap();
+    let statuses = on_target.client.status().await.unwrap();
+    assert!(
+        statuses.iter().any(|s| s.id == "default__web-0"),
+        "the replica keeps its ordinal: {:?}",
+        statuses.iter().map(|s| &s.id).collect::<Vec<_>>()
+    );
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
 async fn a_stopped_volume_app_starts_again_on_the_node_that_holds_its_volume() {
@@ -4797,7 +4882,8 @@ async fn cluster_audit_query_merges_every_node() {
         .await
     );
     // One audited action through each node: each records it in its own log
-    // (and the leader again, for the ones forwarded to it).
+    // (and the leader again, for the ones forwarded to it: these nodes talk
+    // plaintext, so no certificate proves a forward came from a node, #3143).
     for node in nodes {
         let manifest = format!("[namespace.from-{}]\nmax_apps = 1\n", node.name);
         let response = reqwest::Client::new()

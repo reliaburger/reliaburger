@@ -1,0 +1,538 @@
+//! Cold moves (#657): the operator's commands, the listing, and the nodes'
+//! reports to the leader.
+//!
+//! A request is admitted by the council, against desired state, so the API
+//! only resolves which replica the operator means. Reports are the nodes'
+//! own, under their service identity, and live in the leader's memory.
+
+use super::*;
+
+use crate::moves::node::NodeReports;
+use crate::moves::{MoveChange, MoveCommand, MoveId, MoveListing, MoveRecord, Replica};
+
+fn refuse(status: StatusCode, error: impl Into<String>) -> Response {
+    (status, Json(serde_json::json!({ "error": error.into() }))).into_response()
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default()
+}
+
+/// Which replica a move command means: the one named, or the app's only one.
+fn resolve_replica(
+    desired: &crate::council::types::DesiredState,
+    command: &MoveCommand,
+) -> Result<(Replica, crate::meat::NodeId), String> {
+    let app = crate::meat::types::AppId::new(&command.app, &command.namespace);
+    let placements = desired
+        .scheduling
+        .get(&app)
+        .filter(|placements| !placements.is_empty())
+        .ok_or_else(|| format!("app {app} has no replica placed anywhere"))?;
+    let placement = match command.replica {
+        Some(ordinal) => placements
+            .iter()
+            .find(|placement| placement.ordinal == ordinal)
+            .ok_or_else(|| format!("app {app} has no replica {ordinal}"))?,
+        None if placements.len() == 1 => &placements[0],
+        None => {
+            let mut replicas: Vec<String> = placements
+                .iter()
+                .map(|placement| format!("{} on {}", placement.ordinal, placement.node_id))
+                .collect();
+            replicas.sort();
+            return Err(format!(
+                "app {app} has {} replicas ({}); name one with --replica",
+                placements.len(),
+                replicas.join(", ")
+            ));
+        }
+    };
+    Ok((
+        Replica {
+            app,
+            ordinal: placement.ordinal,
+        },
+        placement.node_id.clone(),
+    ))
+}
+
+/// Whether gossip knows `node` as a live member. A node with no membership
+/// view (a test harness) admits any name; the council still refuses a
+/// retired one.
+async fn is_member(state: &ApiState, node: &crate::meat::NodeId) -> bool {
+    let Some(membership) = &state.membership else {
+        return true;
+    };
+    membership
+        .read()
+        .await
+        .iter()
+        .any(|member| &member.node_id == node)
+}
+
+/// `POST /v1/moves` — move one replica to another node (admin only).
+pub(super) async fn move_request_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    State(state): State<ApiState>,
+    directory: Option<axum::Extension<LeaderDirectory>>,
+    capacity: Option<axum::Extension<crate::cluster::capacity::CapacityAdmission>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if let Err(response) = authorize_cluster_admin(&state, auth.as_deref()).await {
+        return response;
+    }
+    let command: MoveCommand = match serde_json::from_str(&body) {
+        Ok(command) => command,
+        Err(error) => return refuse(StatusCode::BAD_REQUEST, format!("invalid move: {error}")),
+    };
+    let Some(council) = &state.council else {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "moves need a cluster; this node is standalone",
+        );
+    };
+    if let Some(forwarded) = super::upgrade::forward_upgrade_to_leader(
+        &state,
+        council,
+        directory.as_deref(),
+        "/v1/moves",
+        &headers,
+        &body,
+    )
+    .await
+    {
+        return forwarded;
+    }
+    let resolved = council
+        .read_desired(|desired| resolve_replica(desired, &command))
+        .await;
+    let (replica, source) = match resolved {
+        Ok(resolved) => resolved,
+        Err(reason) => return refuse(StatusCode::CONFLICT, reason),
+    };
+    let target = crate::meat::NodeId(command.to.clone());
+    if !is_member(&state, &target).await {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!("node {target} isn't a member of this cluster"),
+        );
+    }
+    // Only the leader's scheduler sees the target's labels, capabilities
+    // and capacity, so it judges the fit (#3099). A node with no scheduler
+    // (a test harness) skips the check; the move's deadlines still cover a
+    // target that can't start the replica.
+    if let Some(capacity) = capacity {
+        use crate::cluster::capacity::MoveFitError;
+        match capacity.move_fit(&replica.app, &target).await {
+            Ok(()) => {}
+            Err(error @ MoveFitError::Unavailable(_)) => {
+                return refuse(StatusCode::SERVICE_UNAVAILABLE, error.to_string());
+            }
+            Err(error) => return refuse(StatusCode::CONFLICT, error.to_string()),
+        }
+    }
+    let requested_by = auth
+        .as_deref()
+        .map_or_else(|| "operator".to_string(), |auth| auth.token_name.clone());
+    let change = MoveChange::Request {
+        replica: replica.clone(),
+        source,
+        target,
+        mode: command.mode,
+        requested_by,
+        at_unix_ms: now_unix_ms(),
+        council_id: format!("{:032x}", rand::random::<u128>()),
+    };
+    match council
+        .write(crate::council::RaftRequest::Move(Box::new(change)))
+        .await
+    {
+        Ok(crate::council::CouncilResponse::Refused { reason }) => {
+            refuse(StatusCode::CONFLICT, reason)
+        }
+        Ok(_) => {
+            let record = council
+                .read_desired(|desired| desired.moves.live_for(&replica).cloned())
+                .await;
+            match record {
+                Some(record) => Json(record).into_response(),
+                None => refuse(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the move was committed but isn't in flight any more; see `relish move status`",
+                ),
+            }
+        }
+        Err(error) => refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("could not record the move: {error}"),
+        ),
+    }
+}
+
+/// `GET /v1/moves` — every move in flight and the last ones that ended,
+/// newest first.
+pub(super) async fn moves_handler(State(state): State<ApiState>) -> Response {
+    let Some(council) = &state.council else {
+        return Json(MoveListing { moves: Vec::new() }).into_response();
+    };
+    let mut moves: Vec<MoveRecord> = council
+        .read_desired(|desired| desired.moves.records.values().cloned().collect())
+        .await;
+    moves.reverse();
+    Json(MoveListing { moves }).into_response()
+}
+
+/// `POST /v1/moves/{id}/cancel` — cancel a move before activation (admin
+/// only). After activation the target's copy is the current one, and the
+/// council refuses.
+pub(super) async fn move_cancel_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    State(state): State<ApiState>,
+    directory: Option<axum::Extension<LeaderDirectory>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = authorize_cluster_admin(&state, auth.as_deref()).await {
+        return response;
+    }
+    let id: MoveId = match id.parse() {
+        Ok(id) => id,
+        Err(reason) => return refuse(StatusCode::BAD_REQUEST, reason),
+    };
+    let Some(council) = &state.council else {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "moves need a cluster; this node is standalone",
+        );
+    };
+    let path = format!("/v1/moves/{id}/cancel");
+    if let Some(forwarded) = super::upgrade::forward_upgrade_to_leader(
+        &state,
+        council,
+        directory.as_deref(),
+        &path,
+        &headers,
+        "",
+    )
+    .await
+    {
+        return forwarded;
+    }
+    let by = auth
+        .as_deref()
+        .map_or_else(|| "an operator".to_string(), |auth| auth.token_name.clone());
+    let change = MoveChange::Cancel {
+        id,
+        reason: format!("cancelled by {by}"),
+        at_unix_ms: now_unix_ms(),
+    };
+    match council
+        .write(crate::council::RaftRequest::Move(Box::new(change)))
+        .await
+    {
+        Ok(crate::council::CouncilResponse::Refused { reason }) => {
+            refuse(StatusCode::CONFLICT, reason)
+        }
+        Ok(_) => Json(serde_json::json!({ "status": "cancelled", "id": id })).into_response(),
+        Err(error) => refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("could not cancel the move: {error}"),
+        ),
+    }
+}
+
+/// `POST /v1/moves/{id}/resolve` — release a move's hold on its replica
+/// after activation (admin only): a move that needs recovery, or one stuck
+/// waiting on its target. The replica stays where it's placed, and ordinary
+/// scheduling takes it from there.
+pub(super) async fn move_resolve_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    State(state): State<ApiState>,
+    directory: Option<axum::Extension<LeaderDirectory>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = authorize_cluster_admin(&state, auth.as_deref()).await {
+        return response;
+    }
+    let id: MoveId = match id.parse() {
+        Ok(id) => id,
+        Err(reason) => return refuse(StatusCode::BAD_REQUEST, reason),
+    };
+    let Some(council) = &state.council else {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "moves need a cluster; this node is standalone",
+        );
+    };
+    let path = format!("/v1/moves/{id}/resolve");
+    if let Some(forwarded) = super::upgrade::forward_upgrade_to_leader(
+        &state,
+        council,
+        directory.as_deref(),
+        &path,
+        &headers,
+        "",
+    )
+    .await
+    {
+        return forwarded;
+    }
+    let by = auth
+        .as_deref()
+        .map_or_else(|| "an operator".to_string(), |auth| auth.token_name.clone());
+    let change = MoveChange::Resolve {
+        id,
+        reason: format!("resolved by {by}"),
+        at_unix_ms: now_unix_ms(),
+    };
+    match council
+        .write(crate::council::RaftRequest::Move(Box::new(change)))
+        .await
+    {
+        Ok(crate::council::CouncilResponse::Refused { reason }) => {
+            refuse(StatusCode::CONFLICT, reason)
+        }
+        Ok(_) => Json(serde_json::json!({ "status": "released", "id": id })).into_response(),
+        Err(error) => refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("could not resolve the move: {error}"),
+        ),
+    }
+}
+
+/// `POST /v1/moves/report` — a node tells the leader what it has done
+/// about its moves. A node speaks only for itself.
+pub(super) async fn move_report_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    peer: Option<axum::Extension<crate::sesame::renewal::TlsPeerCertificate>>,
+    State(state): State<ApiState>,
+    Json(posted): Json<NodeReports>,
+) -> Response {
+    // A credential-free development cluster has no service token to send;
+    // its nodes report unauthenticated, as rollout failures do, and the
+    // leader's plan still takes a report only from the move's own source or
+    // target.
+    let credential_free =
+        super::internal::credential_free_development_cluster(auth.as_deref(), &state).await;
+    if !credential_free && let Err(response) = crate::sesame::auth::require_system(auth.as_deref())
+    {
+        return response;
+    }
+    let Some(council) = &state.council else {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not running in cluster mode",
+        );
+    };
+    if let Err(response) =
+        super::addresses::authorise_node(&state, council, peer.as_deref(), &posted.node).await
+    {
+        return response;
+    }
+    if posted
+        .reports
+        .iter()
+        .any(|report| report.node().0 != posted.node)
+    {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            "a move report must name the node that sends it",
+        );
+    }
+    if !crate::bun::leadership::leads(council).await {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "move reports go to the current leader",
+        );
+    }
+    // Keep only what a move that holds a replica can use, from the node its
+    // kind must come from; anything else is refused, not stored.
+    let records: Vec<MoveRecord> = council
+        .read_desired(|desired| {
+            desired
+                .moves
+                .records
+                .values()
+                .filter(|record| desired.moves.holds(&record.replica))
+                .cloned()
+                .collect()
+        })
+        .await;
+    // A report about a move that has just ended, or from a node that isn't
+    // the move's source (`Fenced`) or target (the rest), is dropped on its
+    // own; the rest of the batch still counts.
+    let total = posted.reports.len();
+    let useful: Vec<_> = posted
+        .reports
+        .into_iter()
+        .filter(|report| {
+            records.iter().any(|record| {
+                record.id == report.id() && crate::bun::moves::report_fits(report, record)
+            })
+        })
+        .collect();
+    let kept = useful.len();
+    let mut reports = council.move_reports().lock().await;
+    reports.extend(useful);
+    crate::bun::moves::prune_reports(&mut reports, &records);
+    Json(serde_json::json!({
+        "status": "accepted",
+        "kept": kept,
+        "dropped": total - kept,
+    }))
+    .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use tower::ServiceExt;
+
+    use crate::cluster::capacity::{MoveFitError, SchedulerRequest, admission_channel};
+    use crate::council::CouncilNode;
+    use crate::council::types::{CouncilResponse, RaftRequest};
+    use crate::meat::types::{AppId, NodeId, Placement, Resources, SchedulingDecision};
+
+    async fn leader_council() -> Arc<CouncilNode> {
+        use crate::council::log_store::MemLogStore;
+        use crate::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
+        use crate::council::state_machine::CouncilStateMachine;
+        use crate::council::types::{CouncilConfig, CouncilNodeInfo};
+
+        let raft_router = InMemoryRaftRouter::new();
+        let network = InMemoryRaftNetworkFactory::new(1, raft_router.clone());
+        let node = CouncilNode::new(
+            1,
+            CouncilConfig::default(),
+            network,
+            MemLogStore::new(),
+            CouncilStateMachine::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        raft_router.register(1, &node).await;
+        let members = BTreeMap::from([(
+            1,
+            CouncilNodeInfo {
+                addr: "127.0.0.1:9445".parse().unwrap(),
+                name: "node-a".into(),
+            },
+        )]);
+        node.initialize(members).await.unwrap();
+        crate::council::wait_until_leading(&node).await;
+        Arc::new(node)
+    }
+
+    async fn post(router: &axum::Router, path: &str, body: &str) -> (u16, String) {
+        let request = axum::http::Request::post(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// #3099: the API asks the leader's scheduler whether the target fits,
+    /// and passes its refusal on before anything reaches the council. A
+    /// scheduler that can't judge yet refuses too, with 503.
+    #[tokio::test]
+    async fn a_move_to_a_target_the_scheduler_says_cant_fit_is_refused() {
+        let council = leader_council().await;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let (admission, mut questions) = admission_channel();
+        let router = super::super::router(
+            tx,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Arc::clone(&council)),
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            None,
+        )
+        .layer(axum::Extension(admission));
+        let (status, body) = post(
+            &router,
+            "/v1/apply",
+            "[app.web]\nimage = 'web:v1'\nreplicas = 1\n",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let web = AppId::new("web", "default");
+        let expected_log_id = council.desired_state().await.last_applied_log;
+        let placed = council
+            .write(RaftRequest::SchedulingDecisions {
+                expected_log_id,
+                decisions: vec![SchedulingDecision {
+                    app_id: web.clone(),
+                    placements: vec![Placement {
+                        node_id: NodeId::new("node-a"),
+                        resources: Resources::new(100, 0, 0),
+                        ordinal: 0,
+                    }],
+                }],
+            })
+            .await
+            .unwrap();
+        assert!(!matches!(placed, CouncilResponse::Refused { .. }));
+
+        let scheduler = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            for answer in 0..2 {
+                let Some(SchedulerRequest::MoveFit(request)) = questions.recv().await else {
+                    panic!("expected a move fit question");
+                };
+                asked.push((request.app_id.clone(), request.target.clone()));
+                let reply = if answer == 0 {
+                    Err(MoveFitError::Unfit {
+                        app: request.app_id,
+                        target: request.target,
+                        reason: Box::new(crate::meat::filter::NodeRefusal::MissingLabel(
+                            "zone=east".into(),
+                        )),
+                    })
+                } else {
+                    Err(MoveFitError::Unavailable("still learning".into()))
+                };
+                let _ = request.response.send(reply);
+            }
+            asked
+        });
+        let command = r#"{"app":"web","namespace":"default","to":"node-b"}"#;
+        let (status, body) = post(&router, "/v1/moves", command).await;
+        assert_eq!(status, 409, "{body}");
+        assert!(
+            body.contains("lacks the required label zone=east"),
+            "{body}"
+        );
+        let (status, body) = post(&router, "/v1/moves", command).await;
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(
+            scheduler.await.unwrap(),
+            vec![(web.clone(), NodeId::new("node-b")); 2]
+        );
+        assert!(
+            council.desired_state().await.moves.records.is_empty(),
+            "nothing reached the council"
+        );
+    }
+}

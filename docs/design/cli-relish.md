@@ -655,6 +655,10 @@ relish token rotate <name> [--grace-hours 24]          # New secret; old one wor
 relish token revoke <name>          # Revoke a token by name
 relish join-token create --node-id <id> [--ttl 15m]   # One single-use node-enrolment token
 
+# Managed volumes (#2121)
+relish volumes [-n <ns>] [--orphaned]
+relish volumes delete <app> <mount-path> [-n <ns>] [--node <node>] [--yes]  # Asks first; --yes with -o json or no terminal
+
 # Volume snapshots (Btrfs-backed)
 relish snapshot create <app> [--volume <path>] [--name <name>] [-n <ns>]
 relish snapshot list <app> [-n <ns>]
@@ -1164,7 +1168,10 @@ There is no `--instance` flag and no `--no-follow` (following is opt-in).
 
 Lists the newest events across the cluster, oldest first (D36): the node relish
 talks to merges its own in-memory events with every live member's, through
-`GET /v1/events`, and names any member that didn't answer on stderr. `--app`
+`GET /v1/events`, and names any member that didn't answer on stderr. Each
+event names the node it's about (`node`) and the node that recorded it
+(`recorder`); events in one second sort by recorder, then sequence, so one
+node's keep their order (#3170). `--app`
 and `--severity` (at least `info`, `warning` or `critical`) filter on each
 node, and `--limit` (default 100) counts matching events. `-o json` prints the
 API's answer. It needs an unscoped token. There's no `--follow`; the TUI's

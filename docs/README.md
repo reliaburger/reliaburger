@@ -408,6 +408,13 @@ app, held in Raft, and a spec whose rollout fails is marked `RolloutFailed`
 instead of being retried. A failed final kernel
 backend publication is a deployment error, and the running workload stays owned.
 
+On the 0.4.1 train, `relish move NAMESPACE/APP --to NODE` moves one replica
+with no managed volume to another node, cold: the source writes a fence to
+its disk and stops the replica before the target may start it, so it never
+runs twice, and it keeps its name, service and DNS. `relish move status` and
+`relish move cancel` follow and stop moves; carrying volumes comes next
+([manual](manual/12_operations.md#moving-a-replica-to-another-node), #657).
+
 Each runtime confirmation step (accepting a stop request, accepting a
 force-kill, and reporting exit after the kill) has its own deadline, separate
 from the workload's drain grace:
@@ -1170,8 +1177,8 @@ with who set it, from the council's one cordon record); both filter with
 `relish cordon NODE` keeps new work off a node, and `relish drain NODE`
 empties it for maintenance: each replica's replacement starts on another node
 before the old one stops, so no app drops below its replica count less its
-`max_unavailable`, while an app whose data lives on the node blocks the drain
-by name (`--force` stops it and leaves its data). `relish drain status NODE`
+`max_unavailable` (counted in one ledger with the app's rolling deploys), while
+an app whose data lives on the node blocks the drain by name (`--force` stops it and leaves its data). `relish drain status NODE`
 says what's moving, blocked or stopped, and `relish uncordon NODE` puts the
 node back. A timed-out drain leaves the node cordoned and stops nothing.
 An appliance's `relish os upgrade` drains each node the same way before its
@@ -1722,6 +1729,8 @@ A managed volume is `chown`ed to the container process's host uid and gid (conta
 In a cluster the scheduler places every replica that fits, spreading an app's replicas over the nodes first and, since 0.3.6, preferring the emptiest node; `[app.NAME.placement] strategy = "pack"` prefers the fullest instead. An app it can place only in part shows `is unschedulable: placed N of M replicas` and why in `relish apps`, `relish inspect` and `relish wtf`. An `exec` or `script` app only goes to nodes whose `[process_workloads]` allowlist names its binary. A live node whose reports stop keeps its replicas for `[reporting_tree] stale_node_grace_secs` (five minutes), then they move.
 
 A managed volume stays on its node, and so does its app: restarting Bun, rebooting or losing the node from gossip never moves it to a node with an empty volume. While its node is away the app waits, `relish apps` and `relish inspect` name the node, and `relish wtf` reports it as critical. `relish decommission-node <node> --workloads-stopped --reason <why>` (or new `placement.required` labels) is the explicit way to move it, onto a new, empty volume.
+
+`relish stop` and `relish delete` keep an app's managed volumes. `relish volumes` lists every managed volume on every node with its size and whether an app still claims it, and `relish wtf` warns about each one no app owns (`volume-orphaned`). `relish volumes delete <app> <mount-path> -n <ns> --node <node>` removes one, for good, after asking (`--yes` skips the question, and is needed with `-o json` or without a terminal): only a volume Bun made, named exactly, that no app is placed with, waits for room with or declares without a recorded home, and only by a Deployer in its namespace. A stopped app's volume may be removed too; the app then starts on an empty volume. Each removal is audited as `volume.removed`.
 
 An app that serves Prometheus metrics declares where, and every node scrapes its own instances of it (no Prometheus install needed):
 

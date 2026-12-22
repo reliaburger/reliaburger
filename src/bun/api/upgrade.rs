@@ -269,24 +269,22 @@ pub(super) async fn forward_upgrade_to_leader(
     let exchange = async {
         let response = request.send().await?;
         let status = response.status().as_u16();
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .cloned();
+        let headers = response.headers().clone();
         let body = response.bytes().await?;
-        Ok::<_, reqwest::Error>((status, content_type, body))
+        Ok::<_, reqwest::Error>((status, headers, body))
     };
     let response = match tokio::time::timeout(UPGRADE_FORWARD_TIMEOUT, exchange).await {
-        Ok(Ok((status, content_type, body))) => {
+        Ok(Ok((status, headers, body))) => {
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
             let mut response = (status, body).into_response();
-            if let Some(content_type) = content_type
+            if let Some(content_type) = headers.get(reqwest::header::CONTENT_TYPE)
                 && let Ok(value) = axum::http::HeaderValue::from_bytes(content_type.as_bytes())
             {
                 response
                     .headers_mut()
                     .insert(axum::http::header::CONTENT_TYPE, value);
             }
+            carry_leader_audit(&headers, &mut response);
             response
         }
         Ok(Err(error)) => (

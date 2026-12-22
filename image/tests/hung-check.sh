@@ -202,8 +202,9 @@ if [ "$mode" = restage ]; then
     keyfile=$(ls "$release"/*signing-key.pub.pem | head -n 1)
     # The server binds port 0 itself and says which port it got: a port
     # probed and released here could be another process's by the time the
-    # server bound it (#3030). -u, or the line waits in a buffer.
-    python3 -u -m http.server --bind 127.0.0.1 --directory "$release" 0 >"$work/http.log" 2>&1 &
+    # server bound it (#3030). no_lookup_http.py flushes that line itself,
+    # and binds without a reverse lookup of 127.0.0.1 (#3051).
+    python3 "$here/../../scripts/release/no_lookup_http.py" --bind 127.0.0.1 --directory "$release" 0 >"$work/http.log" 2>&1 &
     http=$!
     port=
     for _ in $(seq 1 100); do

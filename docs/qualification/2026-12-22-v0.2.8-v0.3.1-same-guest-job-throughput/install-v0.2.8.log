@@ -1,0 +1,10 @@
+Downloading the Reliaburger v0.2.8 installer...
+Downloaded 14823 bytes (14.5 KiB) in 0 s
+Downloading relish v0.2.8 for macos-aarch64 (101.6 MiB)...
+Downloaded 106554112 bytes (101.6 MiB) in 8 s
+Installed Relish v0.2.8 in /tmp/rb2209.gAlU/home-v0.2.8/bin
+
+relish is not on your PATH yet. Add this line to /Users/miko/.zshrc:
+
+  export PATH="/tmp/rb2209.gAlU/home-v0.2.8/bin:$PATH"
+

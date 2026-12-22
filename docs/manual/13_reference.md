@@ -643,6 +643,10 @@ See [getting started](00_getting-started.md) and [cluster basics](02_cluster-bas
   - `relish join-token list`: List join tokens: node id, expiry and whether each has been used
   - `relish join-token revoke <NODE_ID>`: Revoke every unused join token for a node id
 - `relish nodes`: List cluster nodes: gossip state, version, usage and what's allocated
+- `relish move [TARGET]`: Move one replica of an app, and its volumes, to another node (admin only): it stops on its node and starts fresh on the target, keeping its name, service and DNS. `move status` follows moves, `move cancel` stops one before it activates *(0.4.0, not in 0.3.6)*
+  - `relish move status [ID]`: One move, or every move the cluster keeps, newest first. Leads with the outcome: source, target, phase and what's unresolved *(0.4.0, not in 0.3.6)*
+  - `relish move cancel <ID>`: Cancel a move before it activates (admin only): the replica stays on its source. After activation the target's copy is the current one, and the council refuses *(0.4.0, not in 0.3.6)*
+  - `relish move resolve <ID>`: Release a move's hold on its replica after it activated (admin only): one that needs recovery, or one waiting on its target. The replica stays where it's placed and is scheduled as usual from then on *(0.4.0, not in 0.3.6)*
 - `relish council`: Show the council (Raft) on every node, or recover from full loss
   - `relish council status`: Show every node's view of the council (the default)
   - `relish council recover --data-dir <DATA_DIR>`: Recover a cluster whose entire council was lost
@@ -854,6 +858,8 @@ See [images and volumes](11_images-and-volumes.md).
 - `relish images`: List images in the Pickle registry, or delete a tag
   - `relish images delete <REFERENCE>`: Delete a tag (`repository:tag`). The image stays pullable by digest until it has been untagged for `[images] gc_retain_days`; then it expires, unless an app or job pins it, and GC reclaims its layers
 - `relish build <PATH>`: Build an OCI image and push to Pickle
+- `relish volumes`: List the managed volumes on every node and whether an app still claims each, or remove one that no app does *(0.4.0, not in 0.3.6)*
+  - `relish volumes delete <APP> <VOLUME>`: Remove one managed volume, and its data, for good, after asking. Refused while an app is placed with it or waits to start on it; a stopped app's volume may go, and the app then starts on an empty one *(0.4.0, not in 0.3.6)*
 - `relish snapshot`: Manage volume snapshots (Btrfs-backed volumes only)
   - `relish snapshot create <APP>`: Snapshot an app's managed volumes
   - `relish snapshot list <APP>`: List an app's snapshots, newest first

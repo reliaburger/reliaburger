@@ -151,8 +151,9 @@ def job_results(selection, needs):
                   f'selected owner job did not complete successfully: {name}')
 
 
-# The leftover-process wrapper around an owner's nextest line (#3017).
-RUN_TMPDIR = '$(RUN_TMPDIR) '
+# The leak guard and leftover-process check around an owner's nextest line
+# (#3039, #3017).
+TMP_GUARD_RUN = '$(TMP_GUARD_RUN) '
 LEFTOVER_ON_FAILURE = ' || { $(LEFTOVER_CHECK); exit 1; }'
 
 
@@ -171,6 +172,51 @@ def recipe(text, target):
     return result
 
 
+GOAL_BLOCK = re.compile(r'ifneq \(\$\(filter ([a-z0-9 -]+),\$\(MAKECMDGOALS\)\),\)')
+
+
+def make_exports(root, target):
+    """Return the variables Make exports to every recipe line of `target`.
+
+    `make test-linux` exports CARGO_PROFILE_TEST_DEBUG=0 from a block that
+    applies only when it's a goal, so nextest, and the owner's child, see it
+    in their environment (#3039). Only that shape is read: a literal
+    `NAME ?= value` and `export NAME` inside `ifneq ($(filter GOALS,
+    $(MAKECMDGOALS)),)`. Anything else in such a block, or an export this
+    can't give a value for, refuses for review rather than guessing.
+    """
+    lines = Path(root).resolve().joinpath('Makefile').read_text().splitlines()
+    result = {}
+    index = 0
+    while index < len(lines):
+        match = GOAL_BLOCK.fullmatch(lines[index].strip())
+        index += 1
+        if match is None:
+            continue
+        defaults, exported = {}, []
+        while index < len(lines) and lines[index].strip() != 'endif':
+            line = lines[index].strip()
+            index += 1
+            if not line or line.startswith('#'):
+                continue
+            default = re.fullmatch(r'([A-Z][A-Z0-9_]*) \?= ([^$]*)', line)
+            export = re.fullmatch(r'export ([A-Z][A-Z0-9_]*)', line)
+            c.require(default is not None or export is not None,
+                      'unreviewed Make line in a goal block: ' + line)
+            if default is not None:
+                defaults[default[1]] = default[2].strip()
+            else:
+                exported.append(export[1])
+        c.require(index < len(lines), 'unterminated Make goal block')
+        index += 1
+        if target not in match[1].split():
+            continue
+        for name in exported:
+            c.require(name in defaults, 'Make exports a variable without a literal default: ' + name)
+            result[name] = defaults[name]
+    return result
+
+
 def make_selection(root, target, *, archived=False, partition=None):
     """Share the existing recipe suffix for discovery and run.
 
@@ -184,13 +230,21 @@ def make_selection(root, target, *, archived=False, partition=None):
     c.require(len(nextest) == 1, 'owner must invoke NEXTEST exactly once')
     prefix, suffix = nextest[0].split('$(NEXTEST)', 1)
     c.require('$(NEXTEST)' not in suffix, 'multiple nextest invocations')
-    # The owner runs nextest with a TMPDIR of its own and, if it fails, checks
-    # for processes the run left behind before failing (#3017). Neither
-    # changes the selection; only the two together are the known shape.
-    wrapped = (prefix.startswith(RUN_TMPDIR), suffix.endswith(LEFTOVER_ON_FAILURE))
+    # The owner runs nextest under the leak guard, with a TMPDIR of its own
+    # that must be empty at the end (#3039), and, if it fails, checks for
+    # processes the run left behind before failing (#3017). Neither changes
+    # the selection; only the two together are the known shape. The guard
+    # comes once, after the environment assignments, since it runs its
+    # arguments as a command: right before nextest or the image mirror.
+    guarded = TMP_GUARD_RUN in prefix
+    wrapped = (guarded, suffix.endswith(LEFTOVER_ON_FAILURE))
     c.require(wrapped[0] == wrapped[1], 'partial leftover-process wrapper requires review')
     if all(wrapped):
-        prefix = prefix.removeprefix(RUN_TMPDIR)
+        c.require(prefix.count(TMP_GUARD_RUN) == 1
+                  and (prefix.endswith(TMP_GUARD_RUN)
+                       or prefix.endswith(TMP_GUARD_RUN + '$(WITH_TEST_IMAGES) ')),
+                  'the leak guard must come once, right before the command it runs')
+        prefix = prefix.replace(TMP_GUARD_RUN, '', 1)
         suffix = suffix.removesuffix(LEFTOVER_ON_FAILURE)
 
     # `$(TMP_GUARD)` (scripts/ci/tmp_leaks.py) runs the whole command with a
@@ -259,7 +313,7 @@ def entry_from_make(root, manifest, gate, host, *, archive_origin=None, archive_
         for name in ('Cargo.toml', 'Cargo.lock', 'tests/contracts/cron/Cargo.toml', 'tests/contracts/cron/Cargo.lock'):
             inputs[name] = c.digest(Path(root) / name)
     entry = dict(gate=gate, host=host, owner_command=owner, selectors=selectors,
-                 run_options=['--no-tests=fail', '--retries=0'], environment=environment,
+                 run_options=['--no-tests=fail', '--retries=0', '--status-level=pass'], environment=environment,
                  inputs=inputs, source_files=source_files,
                  junit_source=('tests/contracts/cron/' if gate == 'optimized-cron' else '') + 'target/nextest/ci/junit.xml',
                  selector_context=dict(profile='ci', ignored='only' if '--run-ignored=only' in selectors else 'default',

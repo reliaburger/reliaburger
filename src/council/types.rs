@@ -407,6 +407,10 @@ pub enum RaftRequest {
     OsRolloutUpdate {
         rollout: Box<crate::os::rollout::OsRollout>,
     },
+    /// Start, advance, cancel or hold a cold move of one replica (#657).
+    /// The state machine admits a request against desired state, and an
+    /// activation places the replica on its target in the same entry.
+    Move(Box<crate::moves::MoveChange>),
     /// Finish an OS rollout: archive it to history and clear the slot.
     OsRolloutClear { rollout_id: String },
     /// Cordon a node for `reason`, set by `set_by` at `set_at_unix_ms`
@@ -425,8 +429,8 @@ pub enum RaftRequest {
     /// entry, so whoever writes this checks the node is a member first.
     ///
     /// `POST /v1/nodes/{node}/cordon` (#656, `src/bun/api/drain.rs`) is
-    /// that writer: it takes `set_by` from the request's authenticated
-    /// principal, never from the request body, stamps `set_at_unix_ms` from
+    /// that writer: it takes `set_by` from the name of the request's
+    /// authenticated principal, never from the request body, stamps `set_at_unix_ms` from
     /// the leader's clock as `DecommissionNode` does, and refuses a node
     /// that isn't a gossip member.
     Cordon {
@@ -1142,6 +1146,10 @@ pub struct DesiredState {
     /// it would forget who holds the cluster's front door, and a new grant
     /// could then put the address on a second node.
     pub addresses: crate::address::FailoverAddresses,
+    /// Cold moves (#657): every move in flight, the last ones that ended,
+    /// and each moved replica's ownership epoch. No serde default: a
+    /// snapshot that lost it would forget which node may run a replica.
+    pub moves: crate::moves::Moves,
     /// Durable ownership of the single cluster-wide node-chaos slot.
     pub node_fault_reservations: crate::smoker::reservation::NodeFaultReservations,
     /// How many voters the council grows to, when the cluster was created

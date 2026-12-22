@@ -706,8 +706,12 @@ async fn lookup_build(state: &ApiState, build_id: u64) -> Option<BuildRecord> {
 /// fails, times out, or panics still leaves nothing behind. This is the
 /// RAII pattern (Resource Acquisition Is Initialisation) that C++ calls
 /// the same name; Rust makes it the default way to manage resources.
+///
+/// The last build to finish also removes the shared `base`, so a node
+/// keeps no empty directory in its `$TMPDIR` (#3151).
 struct ScopedDir {
     path: std::path::PathBuf,
+    base: std::path::PathBuf,
 }
 
 impl ScopedDir {
@@ -717,8 +721,22 @@ impl ScopedDir {
     fn new(base: &std::path::Path, build_id: u64) -> std::io::Result<Self> {
         let suffix: u64 = rand::random();
         let path = base.join(format!("{build_id}-{suffix:016x}"));
-        std::fs::create_dir_all(&path)?;
-        Ok(Self { path })
+        // Another build's drop may remove the empty base between
+        // `create_dir_all` making it and making `path` beneath it; then
+        // the directory is simply made again.
+        let mut attempts = 0;
+        loop {
+            match std::fs::create_dir_all(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound && attempts < 3 => {
+                    attempts += 1;
+                }
+                result => break result?,
+            }
+        }
+        Ok(Self {
+            path,
+            base: base.to_path_buf(),
+        })
     }
 
     fn path(&self) -> &std::path::Path {
@@ -733,15 +751,18 @@ impl Drop for ScopedDir {
     /// (#1871). Outside one there's no worker to stall.
     fn drop(&mut self) {
         let path = std::mem::take(&mut self.path);
+        let base = std::mem::take(&mut self.base);
+        let remove = move || {
+            let _ = std::fs::remove_dir_all(path);
+            // `remove_dir` only removes an empty directory, so the base
+            // stays while another build still has its directory there.
+            let _ = std::fs::remove_dir(base);
+        };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn_blocking(move || {
-                    let _ = std::fs::remove_dir_all(path);
-                });
+                runtime.spawn_blocking(remove);
             }
-            Err(_) => {
-                let _ = std::fs::remove_dir_all(&path);
-            }
+            Err(_) => remove(),
         }
     }
 }
@@ -2366,6 +2387,28 @@ mod tests {
             false
         });
         assert!(deleted, "the dropped build directory was never deleted");
+    }
+
+    /// #3151: the shared base under `$TMPDIR` goes with the last build, so
+    /// a node that has built something keeps no empty directory behind.
+    #[test]
+    fn the_last_scoped_dir_removes_its_base_on_drop() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().join("reliaburger-build-test");
+        drop(ScopedDir::new(&base, 3151).unwrap());
+        assert!(!base.exists(), "the empty base was left behind");
+    }
+
+    #[test]
+    fn a_scoped_dir_keeps_the_base_while_another_build_uses_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().join("reliaburger-build-test");
+        let first = ScopedDir::new(&base, 1).unwrap();
+        let second = ScopedDir::new(&base, 2).unwrap();
+        drop(first);
+        assert!(second.path().is_dir(), "a running build lost its directory");
+        drop(second);
+        assert!(!base.exists());
     }
 
     #[test]

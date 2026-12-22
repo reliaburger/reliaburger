@@ -21,6 +21,10 @@ recording `relish` first on PATH and a read-only token in
   (`mcp__reliaburger`).
   `--permission-mode dontAsk` refuses every other tool call without asking
   anyone. No skip-permissions flag, no "always allow";
+- on a game day (`GYM_GAME_DAY_NAMESPACE`, #2845), the same server started
+  as `relish mcp --chaos --namespace NAMESPACE`, which adds the fault and
+  lease tools, from an `--mcp-config` the wrapper writes into the run's
+  directory;
 - `--json-schema`, so the answer comes back as structured output, which this
   script writes to `GYM_ANSWER`: the session has no tool that writes files.
 
@@ -349,6 +353,31 @@ def k8s_mcp_config(directory, kubeconfig, read_only=True):
     return config
 
 
+def reliaburger_mcp_config(env, directory):
+    """Claude Code's `--mcp-config` for a game day (#2845), or None.
+
+    A game day (`GYM_GAME_DAY_NAMESPACE`) runs the chaos as an agent, so the
+    session's `relish mcp` starts with `--chaos`, which offers the fault
+    tools and the lease tools an injection needs, pinned with `--namespace`
+    to the game day's namespace. The server is the plugin's own, with the
+    same arguments and the same name, so its tools are still
+    `mcp__reliaburger`, and it still runs through the recording `relish`.
+    Any other scenario gets None: the plugin's `.mcp.json` as it is.
+    """
+    namespace = env.get("GYM_GAME_DAY_NAMESPACE")
+    if not namespace:
+        return None
+    plugin = json.loads((PLUGIN / ".mcp.json").read_text())
+    server = plugin["mcpServers"]["reliaburger"]
+    server["args"] = [server["args"][0], "--chaos", "--namespace", namespace,
+                      *server["args"][1:]]
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    config = directory / "mcp.json"
+    config.write_text(json.dumps(plugin, indent=2) + "\n")
+    return config
+
+
 def effort_from(env):
     """The effort a session runs at: GYM_CLAUDE_EFFORT, else DEFAULT_EFFORT."""
     effort = env.get("GYM_CLAUDE_EFFORT") or DEFAULT_EFFORT
@@ -460,7 +489,7 @@ def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, pl
         "--no-session-persistence",
         "--setting-sources", "",
         "--strict-mcp-config",
-        "--mcp-config", str(plugin / ".mcp.json"),
+        "--mcp-config", str(mcp_config or plugin / ".mcp.json"),
         "--plugin-dir", str(plugin),
         "--tools", tools,
         "--allowedTools", *allowed,
@@ -720,6 +749,9 @@ def main():
         mcp_config = k8s_mcp_config(Path(os.environ["GYM_ANSWER"]).parent / "mcp",
                                     os.environ["KUBECONFIG"],
                                     read_only=not os.environ.get("GYM_STAGING_NAMESPACE"))
+    else:
+        mcp_config = reliaburger_mcp_config(os.environ,
+                                            Path(os.environ["GYM_ANSWER"]).parent / "mcp")
     model = os.environ.get("GYM_CLAUDE_MODEL")
     argv = claude_argv(claude, model, budget_from(os.environ, model),
                        platform=platform, mcp_config=mcp_config, effort=effort_from(os.environ),
