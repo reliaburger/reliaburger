@@ -172,6 +172,51 @@ def recipe(text, target):
     return result
 
 
+GOAL_BLOCK = re.compile(r'ifneq \(\$\(filter ([a-z0-9 -]+),\$\(MAKECMDGOALS\)\),\)')
+
+
+def make_exports(root, target):
+    """Return the variables Make exports to every recipe line of `target`.
+
+    `make test-linux` exports CARGO_PROFILE_TEST_DEBUG=0 from a block that
+    applies only when it's a goal, so nextest, and the owner's child, see it
+    in their environment (#3039). Only that shape is read: a literal
+    `NAME ?= value` and `export NAME` inside `ifneq ($(filter GOALS,
+    $(MAKECMDGOALS)),)`. Anything else in such a block, or an export this
+    can't give a value for, refuses for review rather than guessing.
+    """
+    lines = Path(root).resolve().joinpath('Makefile').read_text().splitlines()
+    result = {}
+    index = 0
+    while index < len(lines):
+        match = GOAL_BLOCK.fullmatch(lines[index].strip())
+        index += 1
+        if match is None:
+            continue
+        defaults, exported = {}, []
+        while index < len(lines) and lines[index].strip() != 'endif':
+            line = lines[index].strip()
+            index += 1
+            if not line or line.startswith('#'):
+                continue
+            default = re.fullmatch(r'([A-Z][A-Z0-9_]*) \?= ([^$]*)', line)
+            export = re.fullmatch(r'export ([A-Z][A-Z0-9_]*)', line)
+            c.require(default is not None or export is not None,
+                      'unreviewed Make line in a goal block: ' + line)
+            if default is not None:
+                defaults[default[1]] = default[2].strip()
+            else:
+                exported.append(export[1])
+        c.require(index < len(lines), 'unterminated Make goal block')
+        index += 1
+        if target not in match[1].split():
+            continue
+        for name in exported:
+            c.require(name in defaults, 'Make exports a variable without a literal default: ' + name)
+            result[name] = defaults[name]
+    return result
+
+
 def make_selection(root, target, *, archived=False, partition=None):
     """Share the existing recipe suffix for discovery and run.
 

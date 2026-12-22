@@ -185,6 +185,34 @@ class WorkflowAssembly(unittest.TestCase):
         self.assertEqual(selectors[:3], ['--profile', 'ci', '--lib'])
         self.assertEqual(environment, {})
 
+    def test_the_real_linux_owner_exports_its_test_profile_to_cargo(self):
+        # `make test-linux` exports CARGO_PROFILE_TEST_DEBUG=0 to everything
+        # it runs, nextest included; the owner has to expect it in the
+        # child's compiler context, or it refuses the run (#3039).
+        self.assertEqual(self.w.make_exports(REPO, 'test-linux'), {'CARGO_PROFILE_TEST_DEBUG': '0'})
+        self.assertEqual(self.w.make_exports(REPO, 'test-cluster'), {})
+
+    def test_a_goal_conditional_export_applies_only_to_its_goals(self):
+        self.root.joinpath('Makefile').write_text(
+            'ifneq ($(filter test-linux test-slow,$(MAKECMDGOALS)),)\n'
+            'UNEXPORTED ?= /var/tmp\n'
+            'CARGO_PROFILE_TEST_DEBUG ?= 0\n'
+            'export CARGO_PROFILE_TEST_DEBUG\n'
+            'endif\n' + MAKEFILE)
+        for target in ('test-linux', 'test-slow'):
+            self.assertEqual(self.w.make_exports(self.root, target), {'CARGO_PROFILE_TEST_DEBUG': '0'})
+        self.assertEqual(self.w.make_exports(self.root, 'test-cluster'), {})
+
+    def test_an_export_the_owner_cannot_read_refuses(self):
+        for block in ('export CARGO_PROFILE_TEST_DEBUG\n',
+                      'export CARGO_PROFILE_TEST_DEBUG = 0\n',
+                      'CARGO_PROFILE_TEST_DEBUG ?= 0\nexport CARGO_PROFILE_TEST_DEBUG\nifdef X\nendif\n'):
+            with self.subTest(block=block):
+                self.root.joinpath('Makefile').write_text(
+                    'ifneq ($(filter test-linux,$(MAKECMDGOALS)),)\n' + block + 'endif\n' + MAKEFILE)
+                with self.assertRaises(c.Invalid):
+                    self.w.make_exports(self.root, 'test-linux')
+
     def test_linux_preserves_ebpf_exclusion_and_image_environment(self):
         selectors, environment = self.w.make_selection(self.root, 'test-linux')
         self.assertEqual(selectors[-1], '(binary(owned_runc) | binary(test_storage)) & not binary(owned_runc) & not binary(owned_network)')

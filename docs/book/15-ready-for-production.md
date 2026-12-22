@@ -15961,7 +15961,13 @@ with no block device for the disk-throttle test to throttle. And it exports
 about 15.5 GiB, more than a 16 GiB VM could give it. Passing that to nextest
 alone isn't enough, since the recipe's `cargo test --no-run` prebuild would
 still build with debug info, and nextest would then build everything again
-without it. An exported variable reaches both. The guard's
+without it. An exported variable reaches both. It also reaches CI's
+contract gate, which compares the compiler settings nextest sees with the ones
+it planned for and refused the first run that had the export, saying only
+that the context "changed". The gate now reads the goal's block from the
+`Makefile` and plans for what it exports, and a refusal names each setting
+that differs with both values, so the next one is a one-line diagnosis.
+The guard's
 `--sticky` makes the directory sticky and world-writable, as `/tmp`
 is, because `make test-linux` runs as root and its containers may run as
 another user that still needs to reach a volume under it. A rule nobody
