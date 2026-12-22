@@ -408,6 +408,15 @@ pub(crate) fn audited_route(
 /// [`AUDITED_ROUTES`] request that succeeds, synced to disk before the
 /// response leaves.
 ///
+/// A request a follower forwards to the leader is recorded once, by the
+/// leader (#3143). The leader names the forwarding node in its record when
+/// the node's TLS certificate proves who it is ([`proven_forwarder`]), and
+/// then tells the follower it recorded the request
+/// ([`LEADER_AUDITED_HEADER`]); a follower that reached it over node mTLS
+/// and whose relayed answer says so records nothing. Without that proof the leader treats the request like
+/// any other and the follower records it too, so neither a header a client
+/// sets nor a leader that couldn't write its log can lose an action.
+///
 /// A refused request isn't recorded here: a request with no valid
 /// credential never gets this far. Instead this layer marks a refusal with
 /// who the caller was ([`RefusedCaller`]), and [`refusal_layer`], outside
@@ -417,10 +426,7 @@ pub(super) async fn audit_layer(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let caller = request
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|info| info.0);
+    let origin = request_origin(&request);
     let route = request
         .extensions()
         .get::<axum::extract::MatchedPath>()
@@ -430,23 +436,112 @@ pub(super) async fn audit_layer(
         .get::<crate::sesame::auth::AuthContext>()
         .cloned();
     let Some(route) = route else {
-        let (mut response, note) =
-            crate::bun::audit::scope_request(caller, next.run(request)).await;
-        mark_refusal(&mut response, auth.as_ref(), note);
+        let (mut response, audited) =
+            crate::bun::audit::scope_request(origin.clone(), next.run(request)).await;
+        // A route the layer doesn't record: no confirmation, since a
+        // follower records nothing for it either way.
+        response.headers_mut().remove(LEADER_AUDITED_HEADER);
+        mark_refusal(&mut response, auth.as_ref(), audited.note);
         return response;
     };
     let (mut parts, body) = request.into_parts();
     let parameters = path_parameters(&mut parts).await;
     let request = axum::extract::Request::from_parts(parts, body);
-    let (mut response, note) = crate::bun::audit::scope_request(caller, next.run(request)).await;
+    let (mut response, audited) =
+        crate::bun::audit::scope_request(origin.clone(), next.run(request)).await;
     // A WebSocket route succeeds with `101 Switching Protocols`.
     if response.status().is_success() || response.status() == StatusCode::SWITCHING_PROTOCOLS {
-        let record = record_route(&state, auth.as_ref(), route, parameters, note);
-        let _ = crate::bun::audit::scope_request(caller, record).await;
+        // The leader recorded the request this node forwarded to it. Only a
+        // leader reached over node mTLS can say so: in plaintext it never
+        // learns who forwarded a call, so a confirmation can't be its own.
+        if state.cluster_http.scheme() == "https"
+            && response.extensions().get::<AuditedByLeader>().is_some()
+        {
+            return response;
+        }
+        let record = record_route(&state, auth.as_ref(), route, parameters, audited.note);
+        let (_, written) = crate::bun::audit::scope_request(origin.clone(), record).await;
+        confirm_forwarded_record(&state, &origin, written.recorded, &mut response);
     } else {
-        mark_refusal(&mut response, auth.as_ref(), note);
+        response.headers_mut().remove(LEADER_AUDITED_HEADER);
+        mark_refusal(&mut response, auth.as_ref(), audited.note);
     }
     response
+}
+
+/// Who sent `request`: the client's address, and the forwarding node when a
+/// peer node proved it forwarded the request ([`proven_forwarder`]). Then
+/// the client is the one that node passed on, if it named one.
+fn request_origin(request: &axum::extract::Request) -> crate::bun::audit::RequestOrigin {
+    let connected = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0);
+    let Some(node) = proven_forwarder(request) else {
+        return crate::bun::audit::RequestOrigin {
+            caller: connected,
+            forwarded_by: None,
+        };
+    };
+    let client = request
+        .headers()
+        .get(FORWARDED_CLIENT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok());
+    crate::bun::audit::RequestOrigin {
+        caller: client.or(connected),
+        forwarded_by: Some(node),
+    }
+}
+
+/// The node that forwarded `request` to this one, when it carries
+/// [`LEADER_FORWARDED_HEADER`] and arrived over TLS with a client
+/// certificate naming a node.
+///
+/// The TLS handshake has checked that certificate against the cluster's
+/// Node CAs, and `refuse_stale_tls_peer` has refused it if its node was
+/// retired, so only a node holding its own key gets here. A client can set
+/// the header, but without a node's certificate it changes nothing: the
+/// request is recorded as the client's own.
+fn proven_forwarder(request: &axum::extract::Request) -> Option<String> {
+    if !request.headers().contains_key(LEADER_FORWARDED_HEADER) {
+        return None;
+    }
+    let peer = request
+        .extensions()
+        .get::<crate::sesame::renewal::TlsPeerCertificate>()?;
+    crate::sesame::mtls::node_id_from_leaf(&peer.0)
+}
+
+/// Tell the node that forwarded this request that its record is written
+/// here, so it doesn't write its own. Only for a request a node proved it
+/// forwarded: anyone else gets no such answer.
+fn confirm_forwarded_record(
+    state: &ApiState,
+    origin: &crate::bun::audit::RequestOrigin,
+    recorded: bool,
+    response: &mut Response,
+) {
+    settle_forwarded_confirmation(response, origin, recorded, &local_node_name(state));
+}
+
+/// Set [`LEADER_AUDITED_HEADER`] on `response`, naming `leader`, when a
+/// node proved it forwarded the request (`origin`) and its record is
+/// written (`recorded`), and take off any copy the handler's answer already
+/// carried, so nothing but this layer can confirm a record.
+pub(super) fn settle_forwarded_confirmation(
+    response: &mut Response,
+    origin: &crate::bun::audit::RequestOrigin,
+    recorded: bool,
+    leader: &str,
+) {
+    response.headers_mut().remove(LEADER_AUDITED_HEADER);
+    if origin.forwarded_by.is_none() || !recorded {
+        return;
+    }
+    if let Ok(value) = axum::http::HeaderValue::from_str(leader) {
+        response.headers_mut().insert(LEADER_AUDITED_HEADER, value);
+    }
 }
 
 /// The request's path parameters, in order. Empty when it has none.

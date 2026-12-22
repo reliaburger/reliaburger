@@ -82,6 +82,18 @@ class TmpLeaksTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(list(self.parent.iterdir()), [])
 
+    def test_a_leftover_link_to_a_directory_outside_is_not_opened_up(self):
+        # A leaked container rootfs holds var/run -> /run; opening up every
+        # directory os.walk lists followed that link and set the host's /run
+        # to 0700 when the guard ran as root (#3150).
+        outside = self.parent / "outside"
+        outside.mkdir(mode=0o755)
+        os.chmod(outside, 0o755)
+        result = self.shell(f'mkdir -p "$TMPDIR/rootfs/var"; ln -s {outside} "$TMPDIR/rootfs/var/run"')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(oct(outside.stat().st_mode & 0o777), oct(0o755))
+        self.assertEqual(sorted(path.name for path in self.parent.iterdir()), ["outside"])
+
     def test_keep_leaves_the_leftovers_for_a_look(self):
         result = self.shell('mkdir "$TMPDIR/evidence"', extra=("--keep",))
         self.assertEqual(result.returncode, 1)

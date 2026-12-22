@@ -2959,6 +2959,36 @@ skips them on this runtime, and the row says those features are tested only
 on containers. Ready is a statement about what the gate ran, not about
 everything the runtime might do.
 
+Two weeks later the three-node lane failed twice in a way it couldn't
+explain: the workflow's log showed the step's heading, "three-node cluster
+on the process runtime", then exit code 123 and nothing else
+([#3159](https://github.com/reliaburger/reliaburger/issues/3159)). Exit 123
+is what `xargs` returns when a command it ran failed, and the step has one
+`xargs`: the line that stops node 1 after it has minted the first admin
+token, `sudo ip netns pids rbpr1 | xargs -r sudo kill`. The kept `lane.log`
+had the rest: `kill: (2322): No such process`. `ip netns pids` had listed a
+process that exited before `kill` reached it. The log names only its pid,
+so which process it was isn't known; any short-lived process in the
+namespace would do. A sweep like that can't promise that every process it
+lists still exists when it gets to it. So the lane
+ignores `kill`'s complaint and checks what it actually needs, that the
+namespace empties within 30 seconds, as its clean-up already did.
+
+The silence was a second bug, and a Bash one. Each step runs its function
+as `"$@" >> lane.log 2>&1`, under `set -e`. When a simple command fails
+inside that function, Bash leaves the redirection before it runs the `EXIT`
+trap, so the trap's summary reaches the workflow's log. When the failing
+command is a pipeline, as here, the trap runs while the redirection is
+still in force, and the summary, the record and the last lines of
+`lane.log` all went into `lane.log`. Now the script saves its own stdout
+and stderr as file descriptors 3 and 4 when it starts (`exec 3>&1 4>&2`),
+and the trap puts them back first (`exec 1>&3 2>&4`), so it writes to the
+caller however it was reached. An `ERR` trap, which `set -E` hands down to
+functions, records the command that failed and its line, and the summary
+prints it with the end of `lane.log` and of each Bun's log. The Buns
+themselves start with 3 and 4 closed, so a node that outlives its step
+doesn't hold the workflow's output open.
+
 What we didn't do is move release builds onto the new quiet host. It's tempting, since it's
 fast and it's ours, but a release build is the one place where "who could have touched this
 machine?" must have a boring answer. Hosted runners give that.
@@ -4421,7 +4451,7 @@ image, the harness deploys a **process workload** — a host binary named by
 ```toml
 [app.web]
 exec = "/usr/local/bin/bun"
-command = ["testapp", "--mode", "healthy", "--port", "40817"]
+command = ["testapp", "--mode", "healthy", "--port", "3825"]
 ```
 
 (A `command` with no `exec`, `script` or `image` has nothing to run it in, and
@@ -4435,6 +4465,35 @@ discovery and jobs — all the things the suite is actually testing — without 
 container-image supply chain the harness has no business owning. `testapp_spec`
 builds that TOML, deriving a per-app port (an FNV hash of the name) so two apps
 in one case don't fight over a socket.
+
+Where that hash lands mattered more than we thought. A process app binds its
+port on the node's own host, beside everything else there, and for its first
+year the range was 40000 to 59999, with a comment saying that was "below the OS
+ephemeral range". On macOS it mostly was. On Linux the ephemeral range, the
+pool the kernel draws source ports from for outbound connections, runs from
+32768 to 60999 by default, so every test app's port was one any outgoing
+connection on the node could be holding. An app that lost that race exited as
+it started, with nothing in the report to say why
+([#3165](https://github.com/reliaburger/reliaburger/issues/3165)). Moving
+above 32767 wasn't the answer either: below it sits the node's own
+`[network] port_range`, 10000 to 32766, where Bun publishes containers' ports,
+and inside that the test harness's leases and fixed ports. So `TESTAPP_PORTS`
+is now 2000 to 4999, below all of them and clear of Bun's own ports, and a
+unit test, `testapp_ports_avoid_ephemeral_node_and_test_harness_ports`, checks
+the range against each of those, reading the node defaults from the config
+types so a changed default breaks the test rather than a run. Cases run
+concurrently, so a second test pins every case's app name to a port no other
+name gets: with a few dozen names and a few thousand ports, a collision is
+likelier than it sounds (the birthday problem), and a range of 900 already had
+one.
+
+We'd rather the node had picked the port, the way it publishes a container's.
+It can't, here: `testapp` takes its port on the command line and the health
+check names it, both written into the spec before anything is placed, so
+there's no node yet to ask. The process-runtime lane now also keeps each
+node's workload output, read from the node's log store before its Bun stops,
+because the runtime removes a dead workload's directory, capture files and
+all, and that output was the only place the reason was.
 
 ### One way to skip
 
@@ -15599,6 +15658,30 @@ keeps each node's task arrays under the test process's scratch root, which
 `atexit` removes once the runtime and its tasks are gone. The suite then
 passed 10 of 10 whole-binary runs under the guard.
 
+Under the guard, `make test-linux` found two more kinds (#3151). Its root
+suites start a real Bun, and a Bun running as root mounts a small tmpfs for
+every workload's identity beneath its volumes directory. The test stops Bun
+with `SIGKILL`, so nothing unmounts them, and `remove_dir_all` can't remove
+a mount point. `TempDir`'s `Drop` ignores the error, because a destructor
+has nowhere to return one, so the directory stayed, silently. The fixtures'
+clean-ups now end with `clear_fixture_dir` from
+`tests/support/fixture_dir.rs`, which reads `/proc/self/mountinfo`,
+unmounts everything beneath the root, deepest first, and only then removes
+it. The task-array executors' `ExecutorResidue`, which already released
+their containers, network namespaces and cgroups on drop, clears their root
+the same way, so a slow-pull test that panics leaves nothing either.
+
+The other was the product's again. Each image build works in a `ScopedDir`
+under `$TMPDIR/reliaburger-build`, and the `ScopedDir` removed its own
+directory but never the shared `reliaburger-build` above it, so every node
+that had built an image kept an empty directory there. Now the drop also
+calls `std::fs::remove_dir` on the base. That call only removes an empty
+directory, so it fails harmlessly while another build still works there,
+and the last build to finish takes the base with it. A build starting at
+that moment can find its base removed between making it and making its own
+directory beneath it, so `ScopedDir::new` makes the path again when that
+happens.
+
 ### Break the assertion's promise deliberately
 
 A regression test needs a way to say no. Keep a small variant that changes the
@@ -15999,7 +16082,30 @@ with no block device for the disk-throttle test to throttle. And it exports
 about 15.5 GiB, more than a 16 GiB VM could give it. Passing that to nextest
 alone isn't enough, since the recipe's `cargo test --no-run` prebuild would
 still build with debug info, and nextest would then build everything again
-without it. An exported variable reaches both. The guard's
+without it. An exported variable reaches both. It also reaches CI's
+contract gate, which compares the compiler settings nextest sees with the ones
+it planned for and refused the first run that had the export, saying only
+that the context "changed". The gate now reads the goal's block from the
+`Makefile` and plans for what it exports, and a refusal names each setting
+that differs with both values, so the next one is a one-line diagnosis.
+
+That export had a second victim, and it took a timed-out CI step to find
+it. CI's Ubuntu 24.04 privileged job runs `make test-rootless-runc` first,
+then `make test-linux`, in one checkout and one target directory. Both
+build the same tests. With the export in only one of them, the first built
+everything with debug info and the second built it all again without: 17
+minutes of compiling inside a 20-minute step, and the step died a few
+minutes into its tests (#3171). Cargo keys its build cache on the profile,
+so a different `debug` setting is a different build, and nothing warned. So
+the export now covers both goals, and a test groups the `Makefile`'s
+targets by their `cargo test --no-run` lines and fails when two that
+prebuild alike would get different settings. The same timeout showed a
+second gap: CI's nextest profile prints only failures, leaks and slow
+tests, so the killed run left four lines and no timings. The contract gate
+now runs its nextest with `--status-level=pass`, a line per finished test
+with its time, written to the evidence log as each one ends.
+
+The guard's
 `--sticky` makes the directory sticky and world-writable, as `/tmp`
 is, because `make test-linux` runs as root and its containers may run as
 another user that still needs to reach a volume under it. A rule nobody

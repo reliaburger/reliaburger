@@ -97,8 +97,15 @@ Ubuntu 26.04, the disk-io fault test finds no block device to throttle.
 `RUN_TMP_PARENT=DIR` moves it. `make test-linux` also builds its tests with
 no debug info (`CARGO_PROFILE_TEST_DEBUG=0`, exported to both the `--no-run`
 prebuild and nextest, so nothing compiles twice): with full debug info the
-lib tests' rustc took about 15.5 GiB and was OOM-killed in a 16 GiB VM. Set
-`CARGO_PROFILE_TEST_DEBUG=2` for a debugger.
+lib tests' rustc took about 15.5 GiB and was OOM-killed in a 16 GiB VM. `make
+test-rootless-runc` builds the same tests and exports the same setting, since
+CI runs it first in the same target directory: with debug info in only one,
+`make test-linux` compiled everything again (#3171). Set
+`CARGO_PROFILE_TEST_DEBUG=2` for a debugger. CI's contract gate checks that
+the compiler settings nextest sees are the ones it planned for, so it reads
+what a goal's block exports (`make_exports` in
+`scripts/ci/workflow_assembly.py`) and refuses a block it can't read; a
+refusal names each setting that differs, with both values.
 
 The same rule holds for every target that builds before its tests. `make
 test-linux` needs `debug/bun` with the `ebpf` feature
@@ -2502,7 +2509,10 @@ tmp_leaks: `cargo nextest run ...` left 3 entries in its temporary directory (#3
 
 The guard removes the directory either way, so a failed run doesn't leak
 either; `python3 scripts/ci/tmp_leaks.py --keep -- COMMAND` keeps it for a
-look. To find which test leaked, run a narrower filter under the guard
+look. Its clean-up never follows a link out of the directory: a leaked
+container rootfs holds `var/run -> /run`, and opening up every directory
+through that link once set the host's `/run` to 0700 under a root run
+([#3150](https://github.com/reliaburger/reliaburger/issues/3150)). To find which test leaked, run a narrower filter under the guard
 (`python3 scripts/ci/tmp_leaks.py -- cargo nextest run -E 'test(/^bun::api::/)'`).
 
 The usual causes, and their fixes:
@@ -2543,6 +2553,14 @@ The usual causes, and their fixes:
   upload leaves Pickle's `initiate_upload` blocking task to create the
   upload file after the test. `tests/placement.rs` keeps its nodes there too, because its restart tests
   start a node again on the directory a stopped one left.
+- **A mount beneath the directory.** A Bun that runs as root mounts a tmpfs
+  for each workload's identity beneath its volumes directory, and a killed
+  Bun leaves them mounted. `remove_dir_all` can't remove a mount point, and
+  `TempDir`'s drop ignores the error. End the fixture's clean-up with
+  `clear_fixture_dir` from
+  [`tests/support/fixture_dir.rs`](../tests/support/fixture_dir.rs), which
+  unmounts everything beneath the root, deepest first, then removes it
+  ([#3151](https://github.com/reliaburger/reliaburger/issues/3151)).
 - **A detached helper that a child process leaves behind.** `git commit`
   starts `git maintenance run --auto --detach`, which repacked a fresh
   `relish agent patch init` workspace a second after `relish` exited and
@@ -2564,10 +2582,7 @@ and installer tools that macOS assesses once per content
 They go in `$RELIABURGER_SHARED_TMPDIR`, which the guard sets to your own
 `$TMPDIR`; each is one directory per user that doesn't grow from run to run.
 
-The gated suites (`make test-cluster`, `test-slow`, `test-linux` and the
-rest) don't run under the guard. Their fixtures keep a failed run's
-directory for its evidence: the Linux root suites print the fixture path and
-remove it only when the test passes. Note that macOS's `mktemp` with no
+Note that macOS's `mktemp` with no
 template ignores `$TMPDIR`, so a shell script's leak escapes the guard; give
 it a template, `mktemp -d "${TMPDIR:-/tmp}/name.XXXXXX"`.
 

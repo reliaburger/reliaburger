@@ -506,7 +506,11 @@ pub struct Compatibility {
 /// `epochs`, `moves` and `move_generation` in `NodeAssignments`, and
 /// `POST /v1/moves/report` between nodes. A node's `move-fence.json` is new
 /// durable node state at schema 1, with the council generation it belongs
-/// to.
+/// to. Its follow-ups (#3099): `MoveChange::Request::council_id` and
+/// `Moves::council_id`, which `move_generation` now includes with the
+/// recovery id; and the fence's `left` list of councils it won't bind to
+/// again (until 30 answers in a row name one). `LocalDiagnosticSnapshot`
+/// carries the node's `move_fence` problem for `relish wtf`.
 ///
 /// The cordon record (#2106): `DesiredState::cordons` (no serde default),
 /// each mark with its `set_by` and `set_at_unix_ms`, `RaftRequest::Cordon`
@@ -534,6 +538,15 @@ pub struct Compatibility {
 /// two above. Both were single numbers in the train's builds between
 /// #3125 and this change; a node from one of those can't sync with a
 /// leader from after it, or the other way round.
+/// One record for a forwarded call (#3143): a follower's forward to the
+/// leader carries `x-reliaburger-forwarded-client`, and the leader's answer
+/// `x-reliaburger-audited-by` once it has recorded the call; a follower that
+/// gets it records nothing. Neither header changes what an older node does,
+/// and this bump already keeps one out of the cluster.
+/// An event's recorder (#3170): `ClusterEvent::recorder`, optional, on
+/// cluster-wide `GET /v1/events` answers and the live event stream, which
+/// order and deduplicate one node's events by it. A peer's own answer
+/// leaves it out, so an older peer's answer still merges.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

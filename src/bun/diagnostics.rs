@@ -159,6 +159,17 @@ pub struct ImageCollectionEvidence {
     pub unpacked_bytes: u64,
 }
 
+/// A node whose move fence keeps its placement reconciler from acting on
+/// the leader's answers (#3099 review F1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveFenceEvidence {
+    /// What's wrong.
+    pub problem: crate::moves::fence::FenceProblem,
+    /// Unix seconds since when.
+    pub since: u64,
+}
+
 /// Capacity evidence for one configured storage domain.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -471,6 +482,10 @@ pub struct LocalDiagnosticSnapshot {
     /// refused (#2524).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_collection: Option<ImageCollectionEvidence>,
+    /// The node's move fence, when it keeps the placement reconciler from
+    /// acting (#3099 review F1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_fence: Option<MoveFenceEvidence>,
 }
 
 /// Desired service state used to distinguish an intentionally empty service
@@ -1023,6 +1038,7 @@ mod tests {
             },
             export_holds: Vec::new(),
             image_collection: None,
+            move_fence: None,
         };
 
         let json = serde_json::to_string(&snapshot).unwrap();

@@ -4882,7 +4882,8 @@ async fn cluster_audit_query_merges_every_node() {
         .await
     );
     // One audited action through each node: each records it in its own log
-    // (and the leader again, for the ones forwarded to it).
+    // (and the leader again, for the ones forwarded to it: these nodes talk
+    // plaintext, so no certificate proves a forward came from a node, #3143).
     for node in nodes {
         let manifest = format!("[namespace.from-{}]\nmax_apps = 1\n", node.name);
         let response = reqwest::Client::new()
