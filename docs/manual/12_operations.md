@@ -712,8 +712,8 @@ TIME (UTC)            SOURCE  KIND        RULE OR ACTION            NODE        
 2027-01-15 08:01:50   event   cordon      -                         node-2        -                         node-2 uncordoned: a drain's cordon cleared (set by alice), the last it held
 2027-01-15 08:01:40   event   operation   node.uncordoned           node-1        -                         node.uncordoned node-2 by alice
 2027-01-15 08:01:30   event   drain       -                         node-2        -                         node-2 is drained after 42s: it stays cordoned until relish uncordon node-2
-2027-01-15 08:01:20   event   move        -                         node-1        db                        move m1 completed after 42s: default__db-0 runs healthy on node-1
-2027-01-15 08:01:10   event   move        -                         node-1        db                        move m1 activated: default__db-0 is node-1's now, which starts it; node-2 stopped and fenced it, and the move can't be cancelled any more
+2027-01-15 08:01:20   event   move        -                         node-2        db                        move m1 completed after 42s: default__db-0 runs healthy on node-1
+2027-01-15 08:01:10   event   move        -                         node-2        db                        move m1 activated: default__db-0 is node-1's now, which starts it; node-2 stopped and fenced it, and the move can't be cancelled any more
 2027-01-15 08:01:00   event   placement   placement.drain_moved     node-1        web                       moved default/web off node-2, which is draining: stopped default__web-0 there, which the app can spare
 2027-01-15 08:00:50   event   move        -                         node-2        db                        move m1 requested by the drain of node-2: default__db-0 from node-2 to node-1, cold, with its volume
 2027-01-15 08:00:40   event   placement   placement.scored          node-1        web                       placed default/web: default__web-1 on node-1
@@ -730,7 +730,7 @@ target's, and the move can't be cancelled), then it ends: `completed`,
 `cancelled` with the reason, `recovery-required` or `released`. The last
 three are warnings. The phases in between (`prepared`, `source-fenced` and so
 on) leave no line; `relish move status` shows them while they last. Each line
-is listed under the node the replica belonged to at that moment, and carries
+is listed under the move's source node, beside its drain's lines, and carries
 the move's id, so `relish move status m1` and the timeline agree on which
 move it is.
 

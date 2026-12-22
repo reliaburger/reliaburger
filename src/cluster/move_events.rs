@@ -59,8 +59,8 @@ pub struct MoveEvent {
     /// `Move` for the move's own life, `Placement` for the leader's choice
     /// of a target.
     pub kind: EventKind,
-    /// Where the replica is: the source until the move activates, the
-    /// target from then on. For a decision, the draining node.
+    /// The move's source, for every event of its life, so they read in
+    /// order beside its drain's. For a decision, the draining node.
     pub node: String,
     /// The app whose replica moves.
     pub app: AppId,
@@ -227,12 +227,11 @@ fn life_event(
     severity: EventSeverity,
     message: String,
 ) -> MoveEvent {
-    // The replica is the target's from activation on.
-    let node = if record.phase.past_activation() {
-        &record.target
-    } else {
-        &record.source
-    };
+    // Always the source: the merged timeline orders one second's events by
+    // node and then by sequence, and a drain's events are under the node it
+    // drains, so its move's events sort among them in the order they
+    // happened. The target is in the message and the details.
+    let node = &record.source;
     MoveEvent {
         kind: EventKind::Move,
         node: node.0.clone(),
@@ -259,8 +258,6 @@ fn requested_event(record: &MoveRecord) -> MoveEvent {
         record.target,
     );
     let mut event = life_event("requested", record, EventSeverity::Info, message);
-    // The request is the source's, however far the move has got since.
-    event.node = record.source.0.clone();
     event.details.insert(
         "phase".to_string(),
         MovePhase::Requested.as_str().to_string(),
@@ -284,7 +281,6 @@ fn activated_event(record: &MoveRecord) -> MoveEvent {
         record.source,
     );
     let mut event = life_event("activated", record, EventSeverity::Info, message);
-    event.node = record.target.0.clone();
     event.details.insert(
         "phase".to_string(),
         MovePhase::ActivationAuthorised.as_str().to_string(),
@@ -598,7 +594,7 @@ mod tests {
     }
 
     /// The phases between the request and activation leave no event;
-    /// activation is said once, from the target, and so is completion.
+    /// activation is said once, and so is completion.
     #[test]
     fn a_move_is_recorded_activating_and_completing_once_each() {
         let mut observer = leading();
@@ -612,7 +608,7 @@ mod tests {
         }
         let events = observer.observe(&moves(&[record(4, MovePhase::ActivationAuthorised)]));
         assert_eq!(changes(&events), ["activated"]);
-        assert_eq!(events[0].node, "n3");
+        assert_eq!(events[0].node, "n1");
         assert_eq!(
             events[0].message,
             "move m4 activated: default__db-0 is n3's now, which starts it; n1 stopped and \
@@ -623,7 +619,7 @@ mod tests {
         }
         let events = observer.observe(&moves(&[record(4, MovePhase::Completed)]));
         assert_eq!(changes(&events), ["completed"]);
-        assert_eq!(events[0].node, "n3");
+        assert_eq!(events[0].node, "n1");
         assert_eq!(events[0].severity, EventSeverity::Info);
         assert_eq!(
             events[0].message,
@@ -645,9 +641,9 @@ mod tests {
         let mut observer = leading();
         let events = observer.observe(&moves(&[record(4, MovePhase::Completed)]));
         assert_eq!(changes(&events), ["requested", "activated", "completed"]);
-        // Each is said from where the replica was at that point.
+        // All under the source, so they sort in order beside its drain's.
         let nodes: Vec<&str> = events.iter().map(|event| event.node.as_str()).collect();
-        assert_eq!(nodes, ["n1", "n3", "n3"]);
+        assert_eq!(nodes, ["n1", "n1", "n1"]);
         assert_eq!(events[0].details["phase"], "requested");
         assert_eq!(events[1].details["phase"], "activation-authorised");
     }
@@ -685,7 +681,7 @@ mod tests {
         assert_eq!(changes(&events), ["activated", "recovery_required"]);
         let recovery = &events[1];
         assert_eq!(recovery.severity, EventSeverity::Warning);
-        assert_eq!(recovery.node, "n3");
+        assert_eq!(recovery.node, "n1");
         assert_eq!(
             recovery.message,
             "move m4 is recovery-required, held while activation-authorised: n3 hasn't said it \
