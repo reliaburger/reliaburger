@@ -80,6 +80,7 @@ pub(super) async fn move_request_handler(
     State(state): State<ApiState>,
     directory: Option<axum::Extension<LeaderDirectory>>,
     policy: Option<axum::Extension<crate::moves::serving::VolumeTransferPolicy>>,
+    capacity: Option<axum::Extension<crate::cluster::capacity::CapacityAdmission>>,
     headers: HeaderMap,
     body: String,
 ) -> Response {
@@ -122,6 +123,20 @@ pub(super) async fn move_request_handler(
             format!("node {target} isn't a member of this cluster"),
         );
     }
+    // Only the leader's scheduler sees the target's labels, capabilities
+    // and capacity, so it judges the fit (#3099). A node with no scheduler
+    // (a test harness) skips the check; the move's deadlines still cover a
+    // target that can't start the replica.
+    if let Some(capacity) = capacity {
+        use crate::cluster::capacity::MoveFitError;
+        match capacity.move_fit(&replica.app, &target).await {
+            Ok(()) => {}
+            Err(error @ MoveFitError::Unavailable(_)) => {
+                return refuse(StatusCode::SERVICE_UNAVAILABLE, error.to_string());
+            }
+            Err(error) => return refuse(StatusCode::CONFLICT, error.to_string()),
+        }
+    }
     let requested_by = auth
         .as_deref()
         .map_or_else(|| "operator".to_string(), |auth| auth.token_name.clone());
@@ -138,6 +153,7 @@ pub(super) async fn move_request_handler(
             state.cluster_http.scheme() == "https",
         ),
         at_unix_ms: now_unix_ms(),
+        council_id: format!("{:032x}", rand::random::<u128>()),
     };
     match council
         .write(crate::council::RaftRequest::Move(Box::new(change)))
@@ -625,5 +641,153 @@ pub(super) async fn move_volume_chunk_handler(
             .into_response(),
         Ok(Err(error)) => refuse(StatusCode::BAD_REQUEST, error.to_string()),
         Err(error) => refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use tower::ServiceExt;
+
+    use crate::cluster::capacity::{MoveFitError, SchedulerRequest, admission_channel};
+    use crate::council::CouncilNode;
+    use crate::council::types::{CouncilResponse, RaftRequest};
+    use crate::meat::types::{AppId, NodeId, Placement, Resources, SchedulingDecision};
+
+    async fn leader_council() -> Arc<CouncilNode> {
+        use crate::council::log_store::MemLogStore;
+        use crate::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
+        use crate::council::state_machine::CouncilStateMachine;
+        use crate::council::types::{CouncilConfig, CouncilNodeInfo};
+
+        let raft_router = InMemoryRaftRouter::new();
+        let network = InMemoryRaftNetworkFactory::new(1, raft_router.clone());
+        let node = CouncilNode::new(
+            1,
+            CouncilConfig::default(),
+            network,
+            MemLogStore::new(),
+            CouncilStateMachine::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        raft_router.register(1, &node).await;
+        let members = BTreeMap::from([(
+            1,
+            CouncilNodeInfo {
+                addr: "127.0.0.1:9445".parse().unwrap(),
+                name: "node-a".into(),
+            },
+        )]);
+        node.initialize(members).await.unwrap();
+        crate::council::wait_until_leading(&node).await;
+        Arc::new(node)
+    }
+
+    async fn post(router: &axum::Router, path: &str, body: &str) -> (u16, String) {
+        let request = axum::http::Request::post(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// #3099: the API asks the leader's scheduler whether the target fits,
+    /// and passes its refusal on before anything reaches the council. A
+    /// scheduler that can't judge yet refuses too, with 503.
+    #[tokio::test]
+    async fn a_move_to_a_target_the_scheduler_says_cant_fit_is_refused() {
+        let council = leader_council().await;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let (admission, mut questions) = admission_channel();
+        let router = super::super::router(
+            tx,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Arc::clone(&council)),
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            None,
+        )
+        .layer(axum::Extension(admission));
+        let (status, body) = post(
+            &router,
+            "/v1/apply",
+            "[app.web]\nimage = 'web:v1'\nreplicas = 1\n",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let web = AppId::new("web", "default");
+        let expected_log_id = council.desired_state().await.last_applied_log;
+        let placed = council
+            .write(RaftRequest::SchedulingDecisions {
+                expected_log_id,
+                decisions: vec![SchedulingDecision {
+                    app_id: web.clone(),
+                    placements: vec![Placement {
+                        node_id: NodeId::new("node-a"),
+                        resources: Resources::new(100, 0, 0),
+                        ordinal: 0,
+                    }],
+                }],
+            })
+            .await
+            .unwrap();
+        assert!(!matches!(placed, CouncilResponse::Refused { .. }));
+
+        let scheduler = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            for answer in 0..2 {
+                let Some(SchedulerRequest::MoveFit(request)) = questions.recv().await else {
+                    panic!("expected a move fit question");
+                };
+                asked.push((request.app_id.clone(), request.target.clone()));
+                let reply = if answer == 0 {
+                    Err(MoveFitError::Unfit {
+                        app: request.app_id,
+                        target: request.target,
+                        reason: Box::new(crate::meat::filter::NodeRefusal::MissingLabel(
+                            "zone=east".into(),
+                        )),
+                    })
+                } else {
+                    Err(MoveFitError::Unavailable("still learning".into()))
+                };
+                let _ = request.response.send(reply);
+            }
+            asked
+        });
+        let command = r#"{"app":"web","namespace":"default","to":"node-b"}"#;
+        let (status, body) = post(&router, "/v1/moves", command).await;
+        assert_eq!(status, 409, "{body}");
+        assert!(
+            body.contains("lacks the required label zone=east"),
+            "{body}"
+        );
+        let (status, body) = post(&router, "/v1/moves", command).await;
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(
+            scheduler.await.unwrap(),
+            vec![(web.clone(), NodeId::new("node-b")); 2]
+        );
+        assert!(
+            council.desired_state().await.moves.records.is_empty(),
+            "nothing reached the council"
+        );
     }
 }

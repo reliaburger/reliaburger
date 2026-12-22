@@ -191,7 +191,10 @@ secret=$(random_hex 20)
 # `weed mini` reads the admin credentials from these two variables and
 # creates the bucket once it's up. Telemetry is off: a test run reports
 # nothing to seaweedfs.com.
-AWS_ACCESS_KEY_ID=$key AWS_SECRET_ACCESS_KEY=$secret "$weed" mini \
+# -logdir: glog otherwise writes weed.INFO and its log files into $TMPDIR,
+# which outlive the run (#3039 guard).
+mkdir -p "$work/logs"
+AWS_ACCESS_KEY_ID=$key AWS_SECRET_ACCESS_KEY=$secret "$weed" -logdir="$work/logs" mini \
     -dir="$work/data" -ip=127.0.0.1 -ip.bind=127.0.0.1 \
     -s3.port="$s3_port" -master.port="$master_port" -volume.port="$volume_port" \
     -filer.port="$filer_port" -admin.port="$admin_port" \

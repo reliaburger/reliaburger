@@ -853,6 +853,7 @@ mod tests {
             app: Some("web".to_string()),
             namespace: Some("default".to_string()),
             node: Some("node-1".to_string()),
+            recorder: None,
             action: None,
             principal: None,
             source_address: None,

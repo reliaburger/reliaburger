@@ -75,7 +75,9 @@ def commands(entry):
     # options below cannot silently alter the selected set.
     options = entry['run_options']
     c.require(isinstance(options, list), 'run_options must be list')
-    allowed = {'--no-fail-fast', '--no-tests=fail', '--test-threads=2', '--retries=0'}
+    # --status-level=pass only prints a line per passing test, so a run
+    # killed at its step's limit still shows what finished (#3171).
+    allowed = {'--no-fail-fast', '--no-tests=fail', '--test-threads=2', '--retries=0', '--status-level=pass'}
     c.require(set(options) <= allowed and len(options) == len(set(options)), 'unapproved execution option')
     c.require(
         '--retries=0' in options and '--no-tests=fail' in options,

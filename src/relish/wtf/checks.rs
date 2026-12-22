@@ -172,6 +172,18 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "images-and-volumes",
     },
     CheckKind {
+        id: "move-fence",
+        findings: &["move-fence-blocked"],
+        sources: &["move_fence"],
+        tests: "Asks every node whether its move fence keeps its placement reconciler from \
+                acting. A fence it can't read stops the node acting on any placement, which \
+                is critical; answers that name a council the fence has left are skipped for \
+                about a minute before the node follows that council, which is a warning. \
+                With no fence in the way there's no row.",
+        docs: "12_operations.md#moving-a-replica-to-another-node",
+        manual: "operations",
+    },
+    CheckKind {
         id: "certificates",
         findings: &["cert-expired", "cert-expiring"],
         sources: &["certificates", "certificate_rotation"],

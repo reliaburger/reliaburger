@@ -16029,6 +16029,7 @@ mod tests {
             requested_by: "alice".into(),
             transport: crate::moves::VolumeTransport::NodeCertificates,
             at_unix_ms: 1,
+            council_id: "c1".into(),
         }))
     }
 

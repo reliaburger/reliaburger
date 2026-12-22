@@ -88,11 +88,17 @@ release: ## Compile all crates (optimised release)
 # (CARGO_PROFILE_TEST_DEBUG=0): with it, the lib tests' rustc took about
 # 15.5 GiB and was OOM-killed in a 16 GiB VM. It's exported, so the --no-run
 # prebuild and nextest build the same thing and nothing compiles twice.
+# `make test-rootless-runc` builds the same tests, and CI's 24.04 privileged
+# job runs it first on the same target directory, so it gets the same
+# setting: with debug info in one and not the other, test-linux compiled
+# everything again, about 17 minutes of its 20-minute step (#3171).
 # Either can be overridden from the command line or the environment.
-ifneq ($(filter test-linux,$(MAKECMDGOALS)),)
-RUN_TMP_PARENT ?= /var/tmp
+ifneq ($(filter test-linux test-rootless-runc,$(MAKECMDGOALS)),)
 CARGO_PROFILE_TEST_DEBUG ?= 0
 export CARGO_PROFILE_TEST_DEBUG
+endif
+ifneq ($(filter test-linux,$(MAKECMDGOALS)),)
+RUN_TMP_PARENT ?= /var/tmp
 endif
 RUN_TMP_PARENT ?= /tmp
 RUN_STARTED = mkdir -p "$(TARGET_DIR)" && date +%s > "$(TARGET_DIR)/test-run-$@-started"
