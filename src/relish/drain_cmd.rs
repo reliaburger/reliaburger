@@ -758,6 +758,27 @@ mod tests {
         );
     }
 
+    /// What's left names cold moves as replicas: under D1 a listed move
+    /// may carry no volume.
+    #[test]
+    fn what_is_left_counts_replicas_moving_cold() {
+        let mut status = draining();
+        status.moving_cold = vec![crate::cluster::drain::ColdMoveWorkload {
+            app: AppId::new("web", "default"),
+            ordinal: 0,
+            move_id: Some(crate::moves::MoveId(4)),
+            phase: Some(crate::moves::MovePhase::Active),
+            target: Some("node-3".into()),
+            since_unix_ms: Some(1),
+            requested_by: Some("alice".into()),
+            cause: Some(crate::moves::MoveCause::Operator),
+            waiting: None,
+        }];
+        let left = unfinished_reason(&status);
+        assert!(left.contains("1 replica moving cold"), "{left}");
+        assert!(!left.contains("volume replica"), "{left}");
+    }
+
     /// A cold move the drain didn't ask for says who did; one not requested
     /// yet says why, in the council's words.
     #[test]
