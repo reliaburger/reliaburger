@@ -569,6 +569,12 @@ jobs:
     # step has its own limit inside this one, so a hung step fails with its
     # log and the report and evidence at the end still run (#1943).
     timeout-minutes: 55
+    # One test profile for every step: `make test-linux` and
+    # `test-rootless-runc` build tests without debug info, and a step that
+    # built them with it in between (the OCI interruptions) made the next
+    # step rebuild every crate, which pushed this job past its limit (#3171).
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
