@@ -4451,7 +4451,7 @@ image, the harness deploys a **process workload** — a host binary named by
 ```toml
 [app.web]
 exec = "/usr/local/bin/bun"
-command = ["testapp", "--mode", "healthy", "--port", "40817"]
+command = ["testapp", "--mode", "healthy", "--port", "3825"]
 ```
 
 (A `command` with no `exec`, `script` or `image` has nothing to run it in, and
@@ -4465,6 +4465,35 @@ discovery and jobs — all the things the suite is actually testing — without 
 container-image supply chain the harness has no business owning. `testapp_spec`
 builds that TOML, deriving a per-app port (an FNV hash of the name) so two apps
 in one case don't fight over a socket.
+
+Where that hash lands mattered more than we thought. A process app binds its
+port on the node's own host, beside everything else there, and for its first
+year the range was 40000 to 59999, with a comment saying that was "below the OS
+ephemeral range". On macOS it mostly was. On Linux the ephemeral range, the
+pool the kernel draws source ports from for outbound connections, runs from
+32768 to 60999 by default, so every test app's port was one any outgoing
+connection on the node could be holding. An app that lost that race exited as
+it started, with nothing in the report to say why
+([#3165](https://github.com/reliaburger/reliaburger/issues/3165)). Moving
+above 32767 wasn't the answer either: below it sits the node's own
+`[network] port_range`, 10000 to 32766, where Bun publishes containers' ports,
+and inside that the test harness's leases and fixed ports. So `TESTAPP_PORTS`
+is now 2000 to 4999, below all of them and clear of Bun's own ports, and a
+unit test, `testapp_ports_avoid_ephemeral_node_and_test_harness_ports`, checks
+the range against each of those, reading the node defaults from the config
+types so a changed default breaks the test rather than a run. Cases run
+concurrently, so a second test pins every case's app name to a port no other
+name gets: with a few dozen names and a few thousand ports, a collision is
+likelier than it sounds (the birthday problem), and a range of 900 already had
+one.
+
+We'd rather the node had picked the port, the way it publishes a container's.
+It can't, here: `testapp` takes its port on the command line and the health
+check names it, both written into the spec before anything is placed, so
+there's no node yet to ask. The process-runtime lane now also keeps each
+node's workload output, read from the node's log store before its Bun stops,
+because the runtime removes a dead workload's directory, capture files and
+all, and that output was the only place the reason was.
 
 ### One way to skip
 

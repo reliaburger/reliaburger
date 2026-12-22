@@ -292,6 +292,10 @@ pub enum MoveChange {
         requested_by: String,
         /// When.
         at_unix_ms: u64,
+        /// A fresh random id the proposer drew. The council keeps the first
+        /// one it admits as [`Moves::council_id`] and ignores the rest.
+        #[serde(default)]
+        council_id: String,
     },
     /// Take a move one phase further, on evidence the leader holds. Applies
     /// only to the move at `epoch`, and only from the phase before `to`;
@@ -499,6 +503,13 @@ pub struct Moves {
     /// A replica that never moved is at epoch 0.
     #[serde(with = "epoch_entries")]
     pub epochs: BTreeMap<Replica, u64>,
+    /// A random id this council took with its first move, part of its
+    /// [`crate::moves::council_generation`]. A cluster with no CA has
+    /// nothing else that tells it apart from another, so without it a data
+    /// directory reused across two such clusters would keep the first
+    /// one's fence (#3099).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub council_id: Option<String>,
 }
 
 impl Moves {
@@ -559,8 +570,12 @@ impl Moves {
                 mode,
                 requested_by,
                 at_unix_ms,
+                council_id,
             } => {
                 let fingerprint = self.admit(replica, source, target, admission)?;
+                if self.council_id.is_none() && !council_id.is_empty() {
+                    self.council_id = Some(council_id.clone());
+                }
                 self.last_id += 1;
                 let id = MoveId(self.last_id);
                 self.records.insert(
@@ -892,6 +907,7 @@ mod tests {
             mode: MoveMode::Cold,
             requested_by: "alice".into(),
             at_unix_ms: 1,
+            council_id: "c1".into(),
         }
     }
 
@@ -1131,6 +1147,36 @@ mod tests {
         assert_eq!(moves.epoch(&web(0)), 1);
     }
 
+    /// #3099: the council keeps the id its first admitted move drew, and
+    /// no later one changes it.
+    #[test]
+    fn the_council_keeps_the_id_of_its_first_admitted_move() {
+        let mut moves = Moves::default();
+        let refused = Admission {
+            spec_fingerprint: None,
+            ..admission()
+        };
+        assert!(moves.apply(&request(0, "b"), &refused).is_err());
+        assert_eq!(moves.council_id, None, "a refused request changes nothing");
+        moves.apply(&request(0, "b"), &admission()).unwrap();
+        assert_eq!(moves.council_id.as_deref(), Some("c1"));
+        let later = MoveChange::Request {
+            replica: web(1),
+            source: node("a"),
+            target: node("b"),
+            mode: MoveMode::Cold,
+            requested_by: "alice".into(),
+            at_unix_ms: 2,
+            council_id: "c9".into(),
+        };
+        let room = Admission {
+            max_unavailable: 2,
+            ..admission()
+        };
+        moves.apply(&later, &room).unwrap();
+        assert_eq!(moves.council_id.as_deref(), Some("c1"));
+    }
+
     #[test]
     fn a_move_that_needs_recovery_holds_its_replica() {
         let mut moves = Moves::default();
@@ -1154,6 +1200,7 @@ mod tests {
             mode: MoveMode::Cold,
             requested_by: "alice".into(),
             at_unix_ms: 5,
+            council_id: "c2".into(),
         };
         let on_b = Admission {
             placed_on: Some(node("b")),
@@ -1204,6 +1251,7 @@ mod tests {
             mode: MoveMode::Cold,
             requested_by: "alice".into(),
             at_unix_ms: 6,
+            council_id: "c2".into(),
         };
         moves.apply(&again, &on_b).unwrap();
     }

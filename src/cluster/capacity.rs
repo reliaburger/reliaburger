@@ -70,12 +70,44 @@ pub(crate) struct ForecastRequest {
     pub response: oneshot::Sender<Result<Vec<(AppId, AppForecast)>, CapacityAdmissionError>>,
 }
 
+/// Whether a move's target can take one more replica of an app (#3099),
+/// asked of the leader's scheduler, which alone sees every node's labels,
+/// capabilities and capacity.
+pub(crate) struct MoveFitRequest {
+    pub app_id: AppId,
+    pub target: crate::meat::NodeId,
+    pub response: oneshot::Sender<Result<(), MoveFitError>>,
+}
+
+/// Why the leader's scheduler didn't say a move's target fits.
+#[derive(Debug, thiserror::Error)]
+pub enum MoveFitError {
+    /// The scheduler couldn't judge it now.
+    #[error("the leader can't check that the target fits the replica yet: {0}")]
+    Unavailable(String),
+    /// The app isn't in desired state.
+    #[error("app {0} doesn't exist")]
+    NoApp(AppId),
+    /// The target can't take the replica.
+    #[error("node {target} can't take a replica of {app}: {reason}")]
+    Unfit {
+        /// The app.
+        app: AppId,
+        /// The target.
+        target: crate::meat::NodeId,
+        /// Why not.
+        reason: Box<crate::meat::filter::NodeRefusal>,
+    },
+}
+
 /// What the API asks the leader's scheduling loop.
 pub(crate) enum SchedulerRequest {
     /// Admit one new app.
     Admit(Box<CapacityRequest>),
     /// Forecast a proposal's placements.
     Forecast(ForecastRequest),
+    /// Check a move's target fits the replica.
+    MoveFit(MoveFitRequest),
 }
 
 /// Build a bounded API-to-scheduler channel.
@@ -163,6 +195,38 @@ impl CapacityAdmission {
     }
 }
 
+impl CapacityAdmission {
+    /// Ask the live scheduling loop whether `target` can take one more
+    /// replica of `app_id`, within five seconds (#3099). A check against
+    /// what the nodes last reported, not a reservation: the move's own
+    /// deadlines still cover a target that fills up after it.
+    pub async fn move_fit(
+        &self,
+        app_id: &AppId,
+        target: &crate::meat::NodeId,
+    ) -> Result<(), MoveFitError> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (response, receiver) = oneshot::channel();
+            self.sender
+                .send(SchedulerRequest::MoveFit(MoveFitRequest {
+                    app_id: app_id.clone(),
+                    target: target.clone(),
+                    response,
+                }))
+                .await
+                .map_err(|_| MoveFitError::Unavailable("the scheduler stopped".into()))?;
+            receiver.await.map_err(|_| {
+                MoveFitError::Unavailable(
+                    "it is still learning what runs where, or no node has reported its capacity"
+                        .into(),
+                )
+            })?
+        })
+        .await
+        .map_err(|_| MoveFitError::Unavailable("the scheduler didn't answer in 5s".into()))?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +293,28 @@ mod tests {
         for task in waiting {
             task.abort();
         }
+    }
+
+    /// #3099: a scheduler that stops or drops the question never reads as
+    /// "the target fits".
+    #[tokio::test]
+    async fn a_move_fit_the_scheduler_never_answered_is_unavailable() {
+        let app = AppId::new("web", "default");
+        let target = crate::meat::NodeId::new("b");
+        let (admission, receiver) = admission_channel();
+        drop(receiver);
+        assert!(matches!(
+            admission.move_fit(&app, &target).await,
+            Err(MoveFitError::Unavailable(_))
+        ));
+        let (admission, mut receiver) = admission_channel();
+        let server = tokio::spawn(async move {
+            drop(receiver.recv().await.unwrap());
+        });
+        assert!(matches!(
+            admission.move_fit(&app, &target).await,
+            Err(MoveFitError::Unavailable(_))
+        ));
+        server.await.unwrap();
     }
 }

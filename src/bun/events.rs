@@ -28,8 +28,14 @@ pub struct ClusterEvent {
     pub app: Option<String>,
     /// Related namespace, when applicable.
     pub namespace: Option<String>,
-    /// Related node, when applicable.
+    /// Related node, when applicable: the node the event is about, which
+    /// needn't be the node that recorded it.
     pub node: Option<String>,
+    /// The node that recorded the event, whose `sequence` this is. A node's
+    /// own store leaves it empty; a cluster-wide answer fills it in, and
+    /// orders one node's events in a second by it and `sequence` (#3170).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorder: Option<String>,
     /// Stable audit action, for example `fault.injected`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
@@ -222,6 +228,7 @@ impl EventStore {
             app,
             namespace,
             node,
+            recorder: None,
             action: None,
             principal: None,
             source_address: None,
@@ -257,6 +264,7 @@ impl EventStore {
             app: audit.app,
             namespace: audit.namespace,
             node: audit.node,
+            recorder: None,
             action: Some(audit.action),
             principal: Some(audit.principal),
             source_address: audit.source_address.map(|address| address.to_string()),

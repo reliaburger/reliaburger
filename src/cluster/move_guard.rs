@@ -14,7 +14,7 @@ use crate::bun::agent::InstanceStatus;
 use crate::cluster::orchestrate::NodeAssignments;
 use crate::grill::InstanceIdentity;
 use crate::meat::NodeId;
-use crate::moves::fence::{self, MoveFence};
+use crate::moves::fence::{self, Binding, MoveFence};
 use crate::moves::node::{self, MoveReport, NodeMoves, Observed};
 use crate::moves::types::Replica;
 
@@ -25,6 +25,10 @@ pub struct MoveGuard {
     /// lives in memory only.
     path: Option<PathBuf>,
     fence: MoveFence,
+    /// The node whose fence problems `relish wtf` hears of, once set.
+    node: Option<String>,
+    /// Answers in a row that named a council the fence has left.
+    stale_answers: u32,
 }
 
 impl MoveGuard {
@@ -37,7 +41,25 @@ impl MoveGuard {
             Some(path) => fence::load(path)?,
             None => MoveFence::default(),
         };
-        Ok(Self { path, fence })
+        Ok(Self {
+            path,
+            fence,
+            node: None,
+            stale_answers: 0,
+        })
+    }
+
+    /// Record this guard's fence problems under `node`, for the
+    /// diagnostics `relish wtf` reads.
+    pub fn reporting_as(mut self, node: &str) -> Self {
+        self.node = Some(node.to_string());
+        self
+    }
+
+    fn record_problem(&self, problem: Option<fence::FenceProblem>) {
+        if let Some(node) = &self.node {
+            fence::record_problem(node, problem, unix_now());
+        }
     }
 
     /// The fence as it stands.
@@ -51,21 +73,65 @@ impl MoveGuard {
     /// couldn't fence.
     pub async fn admit(&mut self, assignments: &mut NodeAssignments) -> std::io::Result<()> {
         let mut next = self.fence.clone();
-        let rebound = if assignments.move_generation.is_empty() {
-            None
+        let mut binding = if assignments.move_generation.is_empty() {
+            Binding::Same
         } else {
             next.bind(&assignments.move_generation)
         };
-        if let Some(dropped) = rebound.filter(|dropped| *dropped > 0) {
+        if binding == Binding::Stale {
+            self.stale_answers = self.stale_answers.saturating_add(1);
+            // An earlier generation of the council the fence follows comes
+            // only from a leader whose state lags, however long it lags:
+            // following it could start a replica the fence gave up while
+            // its target runs it. That stays stale for good.
+            if !next.may_follow(&assignments.move_generation) {
+                self.record_problem(Some(fence::FenceProblem::StaleCouncil));
+                return Err(std::io::Error::other(format!(
+                    "the answer names council {}, an earlier state of the council this node's \
+                     move fence follows ({}); a leader whose state lags sent it, so the node \
+                     waits for a fresh one",
+                    assignments.move_generation,
+                    next.generation().unwrap_or("-")
+                )));
+            }
+            if self.stale_answers < fence::STALE_REBIND_AFTER {
+                self.record_problem(Some(fence::FenceProblem::StaleCouncil));
+                return Err(std::io::Error::other(format!(
+                    "the answer names council {}, which this node's move fence has already left; \
+                     it came from older state, so the node waits for a fresh one ({} of {} in a \
+                     row before it follows that council anyway)",
+                    assignments.move_generation,
+                    self.stale_answers,
+                    fence::STALE_REBIND_AFTER
+                )));
+            }
+            // No lagging answer lasts this long: the cluster runs that
+            // council now (#694's two recoveries at one epoch, say).
             crate::diag!(
+                "moves: {} answers in a row named council {}, which this node's move fence had \
+                 left; following it, and dropping the fence's entries",
+                self.stale_answers,
+                assignments.move_generation
+            );
+            binding = Binding::Bound {
+                dropped: next.rebind(&assignments.move_generation),
+            };
+        }
+        self.stale_answers = 0;
+        self.record_problem(None);
+        match binding {
+            Binding::Stale => {}
+            Binding::Bound { dropped } if dropped > 0 => crate::diag!(
                 "moves: this node's move fence belongs to another council (it was recovered or \
                  restored, or this data directory came from another cluster); dropping its \
                  {dropped} entries and following council {}",
                 assignments.move_generation
-            );
+            ),
+            Binding::Same | Binding::Bound { .. } => {}
         }
+        let rebound = binding != Binding::Same;
         let due = node::fences_due(&assignments.moves, &next);
-        if rebound.is_some() || !due.is_empty() {
+        if rebound || !due.is_empty() {
             for (replica, epoch) in &due {
                 next.retire(replica, *epoch);
             }
@@ -134,6 +200,13 @@ impl MoveGuard {
             |_| true,
         )
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
 }
 
 /// Remove from each app's ordinals every replica the fence doesn't let this
@@ -276,6 +349,100 @@ mod tests {
         restored.move_generation = "c1:1".into();
         guard.admit(&mut restored).await.unwrap();
         assert_eq!(restored.apps[0].ordinals, vec![0, 1]);
+    }
+
+    /// #3099 (R2-2): a poll answered from state older than one the node
+    /// has acted on names a council its fence has left. The node doesn't
+    /// act on it, and the fence keeps its entries.
+    #[tokio::test]
+    async fn an_answer_from_a_council_the_fence_left_is_not_acted_on() {
+        let mut guard = MoveGuard::load(None).unwrap();
+        let mut old = assigned(vec![0, 1], None);
+        old.move_generation = "c1:0".into();
+        guard.admit(&mut old).await.unwrap();
+        let mut new = assigned(vec![0, 1], Some(MovePhase::Prepared));
+        new.move_generation = "c1:1".into();
+        guard.admit(&mut new).await.unwrap();
+        assert_eq!(new.apps[0].ordinals, vec![0]);
+
+        let mut lagging = assigned(vec![0, 1], None);
+        lagging.move_generation = "c1:0".into();
+        assert!(guard.admit(&mut lagging).await.is_err());
+        assert_eq!(guard.fence().retired_at(&web(1)), Some(0), "kept");
+        assert_eq!(guard.fence().generation(), Some("c1:1"));
+    }
+
+    /// #3099 review F1: answers that keep naming a council the fence left
+    /// aren't lagging state. Two recoveries landed on one epoch and the
+    /// node polled the loser first, say. After `STALE_REBIND_AFTER` in a
+    /// row the node follows that council, and `relish wtf` saw the problem
+    /// meanwhile. A later recovery binds at once.
+    #[tokio::test]
+    async fn answers_that_keep_naming_a_council_the_fence_left_are_followed_in_the_end() {
+        let node = "stale-then-recovery-node";
+        let mut guard = MoveGuard::load(None).unwrap().reporting_as(node);
+        let mut winner = assigned(vec![0, 1], None);
+        winner.move_generation = "r:1:w:c".into();
+        guard.admit(&mut winner).await.unwrap();
+        let mut loser = assigned(vec![0, 1], Some(MovePhase::Prepared));
+        loser.move_generation = "r:1:l:c".into();
+        guard.admit(&mut loser).await.unwrap();
+        assert_eq!(guard.fence().retired_at(&web(1)), Some(0));
+
+        for _ in 1..fence::STALE_REBIND_AFTER {
+            let mut again = assigned(vec![0, 1], None);
+            again.move_generation = "r:1:w:c".into();
+            assert!(guard.admit(&mut again).await.is_err());
+        }
+        assert_eq!(
+            fence::problem(node).map(|(problem, _)| problem),
+            Some(fence::FenceProblem::StaleCouncil)
+        );
+        let mut followed = assigned(vec![0, 1], None);
+        followed.move_generation = "r:1:w:c".into();
+        guard.admit(&mut followed).await.unwrap();
+        assert_eq!(
+            followed.apps[0].ordinals,
+            vec![0, 1],
+            "the old fence is gone"
+        );
+        assert_eq!(guard.fence().generation(), Some("r:1:w:c"));
+        assert_eq!(fence::problem(node), None);
+
+        // One stale answer, then the council is recovered again: it binds
+        // at once, and the count starts over.
+        let mut lagging = assigned(vec![0, 1], None);
+        lagging.move_generation = "r:1:l:c".into();
+        assert!(guard.admit(&mut lagging).await.is_err());
+        let mut recovered = assigned(vec![0, 1], None);
+        recovered.move_generation = "r:2:r:c".into();
+        guard.admit(&mut recovered).await.unwrap();
+        assert_eq!(guard.stale_answers, 0);
+        assert_eq!(fence::problem(node), None);
+    }
+
+    /// #3099 review round 2: answers from an earlier state of the same
+    /// council (a lower recovery epoch, or the council before its first
+    /// move) come only from a lagging leader, and stay stale however many
+    /// arrive: the node keeps its fence.
+    #[tokio::test]
+    async fn answers_from_an_earlier_state_of_the_council_stay_stale_for_good() {
+        for older in ["root:1:old:c1", "root:2:id:-"] {
+            let mut guard = MoveGuard::load(None).unwrap();
+            let mut first = assigned(vec![0, 1], None);
+            first.move_generation = older.into();
+            guard.admit(&mut first).await.unwrap();
+            let mut bound = assigned(vec![0, 1], Some(MovePhase::Prepared));
+            bound.move_generation = "root:2:id:c1".into();
+            guard.admit(&mut bound).await.unwrap();
+            for _ in 0..fence::STALE_REBIND_AFTER * 2 {
+                let mut lagging = assigned(vec![0, 1], None);
+                lagging.move_generation = older.into();
+                assert!(guard.admit(&mut lagging).await.is_err(), "{older}");
+            }
+            assert_eq!(guard.fence().generation(), Some("root:2:id:c1"));
+            assert_eq!(guard.fence().retired_at(&web(1)), Some(0), "{older}");
+        }
     }
 
     #[tokio::test]
