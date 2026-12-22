@@ -264,6 +264,12 @@
     "test": "grill::volume::tests::btrfs_quota_blocks_writes_beyond_limit"
   },
   {
+    "source": "src/grill/volume/retire.rs",
+    "function": "removing_a_loop_volume_unmounts_it_and_deletes_its_image",
+    "binary": "reliaburger",
+    "test": "grill::volume::retire::tests::removing_a_loop_volume_unmounts_it_and_deletes_its_image"
+  },
+  {
     "source": "src/bun/resident_code.rs",
     "function": "every_page_of_the_code_is_locked_from_the_start",
     "binary": "reliaburger",
@@ -442,6 +448,18 @@
     "function": "a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves",
     "binary": "reliaburger::cluster_failover",
     "test": "a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "a_drain_and_a_rolling_deploy_spend_one_availability_budget",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_drain_and_a_rolling_deploy_spend_one_availability_budget"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "a_leader_killed_mid_drain_and_rollout_does_not_spend_the_budget_twice",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_leader_killed_mid_drain_and_rollout_does_not_spend_the_budget_twice"
   },
   {
     "source": "tests/cluster_failover.rs",
@@ -2632,5 +2650,17 @@
     "function": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss",
     "binary": "reliaburger::cluster_failover",
     "test": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss"
+  },
+  {
+    "source": "tests/process_recovery.rs",
+    "function": "cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts",
+    "binary": "reliaburger::process_recovery",
+    "test": "cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_cold_move_carries_a_replica_to_another_node",
+    "binary": "reliaburger::placement",
+    "test": "a_cold_move_carries_a_replica_to_another_node"
   }
 ]

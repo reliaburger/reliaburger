@@ -71,20 +71,23 @@ async fn require_member(state: &ApiState, node: &str) -> Result<(), Response> {
     ))
 }
 
-/// Who is setting a cordon or a drain, which the council records. A node
+/// Who is setting a cordon or a drain, which the council records: the
+/// caller's name as the audit trail prints it, not its principal id, which
+/// stays in the audit record of this request. A node
 /// whose API has no tokens yet lets every request through with no
 /// principal, and the council would refuse the empty name in words that
 /// read like the operator's mistake, so this says what's wrong instead.
 // `Response` is large, but it is the reply the handler sends as-is.
 #[allow(clippy::result_large_err)]
 fn setter(auth: Option<&crate::sesame::auth::AuthContext>) -> Result<String, Response> {
-    auth.map(|auth| auth.principal_id.clone()).ok_or_else(|| {
-        refuse(
-            StatusCode::UNAUTHORIZED,
-            "a cordon or drain records who set it, and this node's API has no API tokens yet, \
+    auth.map(|auth| crate::cluster::cordon::operator_setter(&auth.token_name))
+        .ok_or_else(|| {
+            refuse(
+                StatusCode::UNAUTHORIZED,
+                "a cordon or drain records who set it, and this node's API has no API tokens yet, \
              so there's no one to name: create the cluster's first token and use it",
-        )
-    })
+            )
+        })
 }
 
 /// Write one request to the council, mapping its answer to a response.

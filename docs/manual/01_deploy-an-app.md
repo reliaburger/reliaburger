@@ -52,6 +52,23 @@ image app gets a host port of its own from the
 node's range, mapped onto the container's `port`. Before 0.3.5 a host app's
 service pointed at a port from that range, where nothing listened (#2601).
 
+A host app runs under a small owner process that outlives Bun, so restarting
+Bun leaves the app running. If the owner dies too (an OOM kill, or `systemctl
+kill -s KILL reliaburger`, which signals every process in Bun's unit), nothing
+is left to stop the app, so the next Bun stops it through its cgroup, logs
+`process owner died while its workload still runs; stopping the workload
+through ...`, and starts that instance again. The app gets its stop signal
+first and up to its `stop_grace`, at most 3 s, before the kill; its
+`pre_stop` command doesn't run, since the owner that would run it is gone.
+Startup adopts instances one at a time, so each such instance can add up to
+about 5 s to Bun's start.
+That needs the app's own cgroup, which a node running as root on cgroup v2
+gives it. Elsewhere (macOS, a rootless node) Bun can't tell the app's
+processes from others that reused their IDs, so it doesn't start, and its
+error names the process group to stop by hand (`kill -TERM -PGID`). The same
+happens on a cgroup v2 node in rare cases: the app moved processes out of its
+cgroup, or the dead owner ran a runtime command rather than an app.
+
 Try it from a source checkout, with Bun started from the repository root:
 
 ```sh
@@ -1341,6 +1358,19 @@ to, what it spent of the budget, and when the leader granted it and saw it
 finish. `-o json` prints both, as `history` and `rollouts`. The leader also
 records every rollout's start, each step and the end as `deploy` events, so
 `relish events --app web` shows a rollout as it happens.
+
+A node that has left the cluster in the middle of its step keeps it, and
+with it its part of the budget: it may have been half-way through, and
+the rest of the rollout waits. If the app's replicas can move, they move once
+the node has been gone for the lapse grace, and the step ends. If they
+can't (a managed volume on that node, or no room elsewhere), `relish
+history`, `relish wtf` and `relish agent context` name the node: bring it
+back, or retire it with `relish decommission-node NODE --workloads-stopped
+--reason WHY` so its replicas move
+([#3082](https://github.com/reliaburger/reliaburger/issues/3082)). And a
+rollout of an app that has no node placed (scaled to zero, or nowhere to go)
+stays in flight until the app has nodes again, which then start the version
+as a first placement.
 
 Each node keeps its last 50 deploys per app.
 

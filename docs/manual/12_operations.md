@@ -524,7 +524,8 @@ no live node named node-2: the live nodes are rb-b61af60035e1-1, rb-b61af60035e1
 ```
 
 `relish cordon` keeps new work off the node. What it already runs stays where
-it is. `relish nodes` names the cordon and who set it.
+it is. `relish nodes` names the cordon and who set it, by the name of their
+token (the audit log has the token's id).
 
 `relish drain` cordons the node and moves what can move. For each replica on
 it, the leader starts a replacement on another node first and stops the old
@@ -536,11 +537,29 @@ hasn't heard from the node yet, just after an election, keeps the old
 replica until the replacement serves. If no other node has room, the replica
 stays and the drain waits.
 
-The drain doesn't yet share a budget with deploys (#1776). If you roll an app
-out while one of its replicas is moving off a drained node, each spends its
-own `max_unavailable`, so the app can briefly have up to twice that many
-replicas down. With the default of 0 nothing changes; if you set it, avoid
-deploying an app while it moves.
+A drain and a rolling deploy of the same app keep one ledger. The leader
+records a step in the council for every replica either may stop, and each
+counts the other's steps before it stops one, so you can deploy an app while
+it moves: whichever takes a replica first, the other waits. Each checks the
+ledger against its own ceiling. For a drain that's the app's
+`max_unavailable` as you wrote it; for a rollout it's the same number,
+except that an app with a managed volume, or a host app with a port, always
+rolls with at least 1. A few things follow:
+
+- A node the drain is emptying isn't rolled in place. Its replicas reach the
+  new version by moving: each replacement starts the new version on its new
+  node. `relish history APP` and `relish wtf` say "waits for the drain of
+  NODE" while the rollout waits for that.
+- A replica that isn't moving is rolled where it is: one with no room
+  anywhere else, or one on a node whose drain has timed out. The rollout
+  doesn't wait for a drain that's stuck.
+- Replicas the node reports not serving cost nothing to stop. When the app
+  is already down by its budget, the drain stops them one at a time.
+- The drain's surge isn't counted against `max_surge`. While an app moves
+  and rolls at once, it can run more instances over its count than
+  `max_surge` says.
+- A drain past its timeout keeps the budget it holds. Nothing is torn down,
+  or handed back, because a clock ran out.
 
 Some work can't move, and the drain names it instead of breaking it:
 
@@ -617,6 +636,95 @@ that makes the node look unready for a while, to see how the cluster copes.
 The leader treats it like a failing node and replaces its work there and
 then, with no surge, no budget and no names. Use `relish drain` for
 maintenance, and the fault to rehearse an outage.
+
+## Moving a replica to another node
+
+`relish move` takes one replica of an app off its node and starts it on
+another, cold: it stops on the source, then starts fresh on the target. It
+keeps its ordinal, so its instance name (`web-0`), its service name and its
+DNS don't change; its processes, PIDs and cgroups are new. Moving takes an
+admin token.
+
+```sh
+relish move default/web --to node-3
+relish move status
+relish move status m4
+relish move cancel m4
+relish move resolve m4
+```
+
+An app with more than one replica needs `--replica N` to say which. The
+command prints the move as the council recorded it, and `relish move status`
+follows it through its phases, leading with the outcome: where it goes from
+and to, the phase, and what it's waiting for.
+
+A move never lets two copies run at once. The source writes a fence to its
+own disk before it stops the replica, and tells the leader only once its
+runtime no longer lists any instance of it, stopping ones included. The target
+starts the replica only after the council has committed the move's
+*activation*. From activation on, the target's copy is the current one.
+
+Before activation a move ends cancelled, and the replica stays where it was:
+when you run `relish move cancel`, when the app gets a new spec, is stopped
+or is scaled in, when the target goes down or is cordoned or retired, when
+the source dies before it stopped the replica, or after ten minutes without
+progress (or after thirty minutes by the time the council recorded, when the
+leader keeps changing). After activation:
+
+- if the target doesn't confirm a start within ten minutes, or the replica
+  doesn't turn healthy within fifteen, the move is marked
+  `recovery-required`. The target keeps the replica and keeps trying it, and
+  no other node gets it. `relish move resolve ID` (admin) ends the move and
+  hands the replica back to ordinary scheduling;
+- if the target is retired, or gossip has called it dead for thirty seconds,
+  the leader resolves the move itself, and the replica is re-placed as it
+  would be without a move (a volume app waits for the node that holds its
+  data, as it always does).
+
+The council refuses a move, and says why, for an app with a managed volume
+(carrying volumes comes in a later 0.4.1 step), one that reads a host path,
+a daemon set, an app whose rollout is in flight, a replica already moving,
+and a target that's retired or cordoned. `relish move` also asks the leader's
+scheduler whether the target can run the replica, and refuses it with the
+reason when it can't: the target isn't ready, lacks a label the app
+requires, has no container runtime for its image, can't provide something
+the app needs, already has the app's host port taken, or hasn't the CPU,
+memory or GPUs its request asks for. A target the leader has no fresh report
+from, or that gossip doesn't see alive, is refused too. If the leader can't
+judge yet (it has just been elected), the command fails with "try again". The
+check counts the replicas already moving to the target against its room. It's
+stricter than placement in one way: room that only batch work holds counts as
+taken, though placement would make the batch work yield. It isn't a
+reservation: a target that fills up after it fails to start the replica, and
+the move ends `recovery-required`. An app may have as many replicas moving at
+once as its `[deploy] max_unavailable` allows, and at least one.
+
+On a cluster with no credentials at all (a development cluster with no
+tokens and plain HTTP), nodes report their moves without proving who they
+are, so anything that can reach the API could claim a source has stopped.
+Run moves on a cluster with node certificates.
+
+Each node keeps its move fence in `move-fence.json` in its state directory.
+If Bun can't read it, the node's placement reconciler stops acting and logs
+`cannot load the move fence` every few seconds: treating it as empty could
+start a replica the node gave up. `relish wtf` names the node
+(`move-fence-blocked`, critical). Fix or restore the file; delete it only if
+the node runs no replica a move took away from it.
+
+The fence also remembers which councils it has left. If the leader's answers
+name one of them, the node skips that poll: the answer came from older
+state. `relish wtf` warns (`move-fence-blocked`) while it does. After about a
+minute of such answers in a row the node decides that council is the one the
+cluster runs (two recoveries at one epoch can do this), follows it and drops
+its fence's entries. An answer from an earlier state of the same council (a
+lower recovery epoch, or from before the cluster's first move) is never
+followed: only a leader that has fallen behind sends one. To follow at once, stop Bun on the node, move
+`move-fence.json` aside, and start it again. A fence from another
+council (one recovered with `council recover --force` or restored from a
+backup, or a data directory from another cluster, with credentials or
+without) is dropped automatically. Restoring a council from a backup taken
+before a move puts the replica back on its source, and for about one poll
+interval plus the old target's stop time, both run it.
 
 ## Sizing a node's disk
 

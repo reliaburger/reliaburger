@@ -309,6 +309,14 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(Post, "/v1/addresses/{name}/delete", Admin, Cluster(ADMIN)),
     route(Post, "/v1/addresses/renew", System),
     route(Post, "/v1/addresses/release", System),
+    // Cold moves (#657): anyone may see them; asking for or cancelling one
+    // moves a workload between nodes, an operator's call. Reports are a
+    // node's own, under its service identity.
+    route(Get, "/v1/moves", AnyToken),
+    gated(Post, "/v1/moves", Admin, Cluster(ADMIN)),
+    gated(Post, "/v1/moves/{id}/cancel", Admin, Cluster(ADMIN)),
+    gated(Post, "/v1/moves/{id}/resolve", Admin, Cluster(ADMIN)),
+    route(Post, "/v1/moves/report", System),
     route(Get, "/v1/gitops", AnyToken),
     gated(Post, "/v1/gitops/config", Admin, Cluster(ADMIN)),
     // Policies (#1117): anyone may read them; deleting one is an Admin
@@ -360,6 +368,16 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(
         Delete,
         "/v1/snapshots/{namespace}/{app}/{name}",
+        Deployer,
+        App(DEPLOY),
+    ),
+    // Managed volumes (#2121). The list is scope-filtered in the handler;
+    // removing one of an app's volumes destroys its data the way a delete
+    // or a restore does, so it needs what they need.
+    route(Get, "/v1/volumes", AnyToken),
+    gated(
+        Delete,
+        "/v1/volumes/{namespace}/{app}",
         Deployer,
         App(DEPLOY),
     ),
@@ -854,6 +872,7 @@ mod tests {
         include_str!("api/faults.rs"),
         include_str!("api/acme.rs"),
         include_str!("api/addresses.rs"),
+        include_str!("api/moves.rs"),
         include_str!("api/drain.rs"),
         include_str!("api/gitops.rs"),
         include_str!("api/identity.rs"),
@@ -876,6 +895,7 @@ mod tests {
         include_str!("api/ui.rs"),
         include_str!("api/ui_proposals.rs"),
         include_str!("api/upgrade.rs"),
+        include_str!("api/volumes.rs"),
     ];
 
     /// A mounted handler's body, from the file that mounts it or from one

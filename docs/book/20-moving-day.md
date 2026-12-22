@@ -111,8 +111,17 @@ pub struct CordonMark {
 }
 ```
 
-For an operator, `set_by` is their principal. For the subsystems it's the run
-that holds the node (`upgrade up-1`, `OS rollout os-3`, `node-drain fault 7`),
+For an operator, `set_by` is the name of their token, the one the audit trail
+prints as "by alice". Our first version stored the principal id instead,
+`token:` and the SHA-256 of the token. That's the right thing for an audit
+record and the wrong thing for a line people read: `relish nodes` printed 64
+hex digits, and the timeline, which passes every message through the secret
+redactor, saw `token:` followed by something random and printed `set by
+token:[redacted]`. The redactor was doing its job. So the record holds the
+name (`cordon::operator_setter`, which also drops control characters and cuts
+a very long name, since a token's name is whatever its creator typed), and
+the audit record of the request keeps the id beside the same name. For the
+subsystems it's the run that holds the node (`upgrade up-1`, `OS rollout os-3`, `node-drain fault 7`),
 so `relish nodes` can say not just "the OS rollout" but which one.
 
 The time needs more care than it looks. The obvious code reads the clock when
@@ -236,8 +245,8 @@ holds 65,536, never evicting one, so the record can't grow without bound. The
 membership check belongs to whoever writes the entry. `relish cordon` and
 `relish uncordon`, which came with the drain, sit on top of these two
 requests: the route checks the node is a gossip member, stamps the time from
-the leader's clock and takes `set_by` from the caller's authenticated
-principal, never from the request body. A drain's mark gets the same checks
+the leader's clock and takes `set_by` from the name of the caller's
+authenticated principal, never from the request body. A drain's mark gets the same checks
 (`refuse_mark` in the state machine), with its start time as the mark's.
 
 ## The scheduler reads one bit
@@ -456,16 +465,17 @@ dead-node path, which replaces them at once, because a dead node has already
 stopped them.
 
 The budget comes from the app's own `[deploy]` table, through
-`DeployConfig::from_spec`, not from `DeployConfig::for_app`, which the rest
-of the scheduler uses. `for_app` gives a host app with a port a
+`DeployConfig::from_spec` (`drain::drain_budget`), not from
+`DeployConfig::for_app`, which the rest of the scheduler uses. `for_app` gives a host app with a port a
 `max_unavailable` of at least 1: its new instance can't bind the port beside
 the old one on the same node, so its rollout must stop first. A drain's
 replacement starts on another node, where the port is free, so that reason
 doesn't apply, and borrowing the floor would let a one-replica host app go
 dark during a drain.
 
-The rule itself is a small pure function, `drain::releasable`, which the
-scheduling pass calls through `retained_leaving`:
+The rule itself is a small pure function, `drain::releasable`. The
+scheduling pass reaches it through `retained_leaving` and `drain::stoppable`,
+which the next section explains:
 
 ```rust
 pub fn releasable(
@@ -474,12 +484,24 @@ pub fn releasable(
     floor: usize,
     must_keep: usize,
 ) -> BTreeSet<u32> {
-    let mut order: Vec<Leaving> = leaving.to_vec();
+    let may_stop = leaving.len().saturating_sub(must_keep);
+    release_order(leaving, serving_staying, floor, may_stop)
+        .into_iter()
+        .map(|leaving| leaving.ordinal)
+        .collect()
+}
+
+fn release_order(
+    candidates: &[Leaving],
+    serving_other: usize,
+    floor: usize,
+    may_stop: usize,
+) -> Vec<Leaving> {
+    let mut order: Vec<Leaving> = candidates.to_vec();
     order.sort_by_key(|leaving| (leaving.serving, std::cmp::Reverse(leaving.ordinal)));
     let mut serving =
-        serving_staying + leaving.iter().filter(|leaving| leaving.serving).count();
-    let may_stop = leaving.len().saturating_sub(must_keep);
-    let mut released = BTreeSet::new();
+        serving_other + candidates.iter().filter(|leaving| leaving.serving).count();
+    let mut released = Vec::new();
     for candidate in order {
         if released.len() >= may_stop {
             break;
@@ -490,7 +512,7 @@ pub fn releasable(
             }
             serving -= 1;
         }
-        released.insert(candidate.ordinal);
+        released.push(candidate);
     }
     released
 }
@@ -513,16 +535,295 @@ no other node had room. Those stay whatever the budget says, the same way the
 scheduler already keeps a stranded replica: an app short of room is better
 off running where it is than not running.
 
-Here's how one replica moves, pass by pass, with `max_unavailable = 0`:
+Here's how one replica moves, tick by tick, with `max_unavailable = 0`:
 
 1. The drain starts. The pass keeps the replica on node-2, places its
    replacement on node-3, and commits both. The app has two placements for a
    moment, one more than it asked for.
 2. Node-3 starts the replacement. Until it reports `Healthy`, releasing the
-   old one would leave nothing serving, so the pass changes nothing and
-   commits nothing (it doesn't grow the Raft log with the same placements).
-3. The replacement serves. The next pass drops the old replica, and node-2's
+   old one would leave nothing serving, so the leader grants no step, and
+   the pass changes nothing and commits nothing (it doesn't grow the Raft
+   log with the same placements).
+3. The replacement serves. The leader's next tick commits a step for the old
+   replica, and the pass that follows in the same tick drops it. Node-2's
    agent stops it the usual way, with its stop hook.
+4. The tick after that sees the replica gone from the placements and
+   releases the step.
+
+What's a step? That's the next section.
+
+### One ledger, two spenders
+
+Our first drain kept its own books. It read `max_unavailable` from the app's
+`[deploy]` table and checked it against the serving replicas it could see. A
+rolling deploy does the same sum for the same app: Chapter 7's leader grants
+a node a step only while the replicas down stay within `max_unavailable`.
+Each was right alone. Can you see where two honest bookkeepers go wrong?
+
+Take a two-replica app with `max_unavailable = 1`, mid-drain, and apply a new
+version. In one tick the leader grants node-2 a rollout step that may take a
+replica down. Node-2 hasn't acted yet, so both replicas still serve. The pass
+in that same tick looks at the drain, counts two serving replicas against a
+floor of one, and stops the replica on the draining node. A second later
+node-2 stops its own. Nothing serves, and each side can show it stayed within
+budget. The reviews of the drain called this out, and it's #3098's first
+item.
+
+#1776 had already put the rollout's steps in the council (Chapter 7's "One
+budget for the whole cluster"), so the fix is to put the drain's there too.
+One ledger, read by both planners:
+
+```rust
+pub struct AppRollouts {
+    // ...the released specs, the rollout in flight, its history...
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relocating: Vec<ReplicaStep>,
+}
+
+pub struct ReplicaStep {
+    pub ordinal: u32,
+    pub from: String,
+    pub holder: StepHolder,
+    pub unavailable: u32,
+    pub surge: u32,
+    pub granted_at_unix_ms: u64,
+}
+
+#[serde(rename_all = "kebab-case")]
+pub enum StepHolder {
+    Drain,
+    Move { id: u64 },
+}
+```
+
+A rollout's `NodeStep` says "this node may roll its share to this version". A
+`ReplicaStep` says "this one replica may leave this node", which is what a
+drain needs: it moves replicas, not versions. `unavailable` is what the stop
+costs: 1 when the replica stops before its replacement serves, 0 when the
+replacement serves first. `surge` is recorded for whoever reads the record,
+and nothing counts it yet (more on that below).
+
+`StepHolder` is an enum whose variants carry different data, which Rust
+allows and C's enums don't: `Drain` carries nothing, and `Move` carries the
+id of the cold move that holds the step (#657, the next piece of this
+chapter's work, which will adopt the same ledger). In Go you'd reach for a
+struct with a `Kind` string and an `ID` that's only sometimes meaningful. Here
+a `Drain` step can't have a move id by mistake, and a `match` on the holder
+must handle both. serde writes it as `"drain"` or `{"move": {"id": 7}}`.
+
+The steps live beside the rollout, not inside it. A rollout exists only
+while a deploy is in flight, and most drains run with none, so
+`AppRollouts::advance` now applies a change to the replica steps with no
+rollout active, and a newer spec that supersedes the rollout leaves them
+where they are. A step isn't marked finished: it's removed. The drain's own
+record already says what the drain did.
+
+#### One sum, two ceilings
+
+Both planners read one number:
+
+```rust
+pub fn unavailable_in_flight(&self) -> u32 {
+    self.relocating
+        .iter()
+        .fold(self.roll_unavailable_in_flight(), |sum, step| {
+            sum.saturating_add(step.unavailable)
+        })
+}
+```
+
+`fold` is Rust's reduce: it starts from the first argument (what the
+rollout's steps spend) and runs the closure over every item with the running
+total. `plan_advance` in `src/cluster/rollout.rs` counts the replica steps as
+replicas down before it considers any node, so a drain that has spent the 1
+leaves the rollout waiting. The drain goes the other way: its floor is the
+app's count less what's *left* of `max_unavailable` once the rollout's steps
+and any move's steps have spent theirs.
+
+```rust
+fn floor(want: usize, max_unavailable: u32, spent: u32) -> usize {
+    let left = max_unavailable.saturating_sub(spent);
+    want.saturating_sub(usize::try_from(left).unwrap_or(usize::MAX))
+}
+```
+
+Notice what's shared and what isn't. The ledger is one: every step either
+planner grants is in it, and both read all of it. The ceiling each checks the
+sum against is its own. The rollout's is the table the node rolls with
+(`DeployConfig::for_app`), the drain's is the app's own
+(`DeployConfig::from_spec`, for the host-app reason earlier in this chapter).
+For most apps the two are the same number. For a host app with a port, the
+rollout may spend 1 where the drain may spend 0, and the rollout's step
+simply lifts the drain's floor back to the full count. So it's one ledger
+with two ceilings, not one definition of the budget.
+
+The drain's own steps aren't in `spent`. A replica that holds a drain's step
+counts as stopped from the moment the step commits, whether its node has
+stopped it or not, so the serving count the drain plans from already has it
+missing. Counting it twice would be safe, and would stall a drain of two
+replicas behind its own first step.
+
+#### Granting and releasing
+
+`drain::plan_app_steps` is the drain's planner, pure like the rollout's. For
+an app with replicas on a draining node it asks `release_order` (the rule
+above) which of them may stop now, and grants each a step. It prices the
+step as it goes: every serving replica it lets go lowers the serving count
+by one, and if that count is then below what the app wants, the step costs 1.
+
+Releasing is where we had to think. The plan said "release the step once
+enough replicas serve off the node", which works for one replica and
+overcharges for two. Take four replicas, two of them leaving, with
+`max_unavailable = 1`. The first stops early and its step costs 1. Its
+replacement serves, so the second may stop early too, for another 1. If the
+first step were still held because not all four serve off the node yet, the
+ledger would say 2 against a budget of 1, while only one replica was ever
+missing. So the rule became: the steps still spending never number more
+than the replicas the app is short of. A step that cost nothing goes as
+soon as the pass has dropped its replica. One that cost 1 is held while the
+app is still short by it, oldest released first, and the release and the
+next grant travel in one advance.
+
+The property test (it's in the Tests section) then found the mirror image,
+after sixteen thousand cases. A step keeps the price it was granted at. Say
+a replica's step costs 1, and before the pass gets to stop that replica,
+another replica that had failed comes back. By the serving count there's
+room again for a second early stop. Grant it, and the ledger holds two steps
+at 1 each against a budget of 1. So a grant has to pass two checks: the
+floor, and the ledger. A step that spends is granted only while every step
+in the ledger, with it, stays within `max_unavailable`. The second replica
+waits one tick for the pass to use the first step.
+
+One kind of step the budget can't bound at all: a replica its node reports
+not serving costs nothing to stop. That's right for one broken replica, and
+wrong for a health check that flaps on a whole node, where every replica
+would read "not serving" in the same report and get a step in the same tick.
+Chapter 7's rollout has the same hole and plugs it with "only alone", and the
+drain now does too. When the app is already down by its budget or more, a
+replica reported not serving gets its step only while no other drain step is
+held, so they go one at a time.
+
+A drain's steps also go when the drain ends, when the app is stopped or
+deleted, and when the app no longer moves (someone gave it a volume). No
+clock releases one. A drain past its timeout keeps its steps, for the same
+reason it keeps its replicas: nothing is torn down because a clock ran out.
+
+#### One write per app per tick
+
+The leader commits the drain's steps in the entry that already carries the
+rollout's, `RaftRequest::RolloutsAdvanced`. `RolloutAdvance` grew two fields:
+`relocate`, the steps to grant, and `relocated`, the ordinals to release
+(applied first, so one advance can release a replica's step and grant the
+next). Why not a request of its own? Every advance names the record
+`generation` it was planned from, and the council refuses one planned from an
+older record as stale. Two writes for one app in one tick would each be
+planned from the same generation, and the second would be refused every
+time.
+
+`rollout_advances` plans the rollout first and the drain second, and hands
+the drain what the rollout will spend *after* this tick's advance
+(`roll_unavailable_after`). That ordering is what closes the race we started
+with: the rollout's new step is counted before the drain decides anything.
+An app with a replica on a draining node is now planned even when no rollout
+gates it (`drain::apps_in_motion`); with no drain and no step held, the
+leader still reads no reports for it.
+
+Building the advance uses the struct update syntax from Chapter 1:
+
+```rust
+let mut advance = roll
+    .unwrap_or_else(|| RolloutAdvance::new(app_id.clone(), generation, now_unix_ms));
+advance.relocate = steps.relocate;
+advance.relocated = steps.relocated;
+```
+
+`unwrap_or_else` takes a closure and only runs it when the `Option` is
+`None`, so the empty advance is built only when the rollout had nothing to
+say.
+
+The state machine does little with a step, on purpose. It refuses a second
+step for an ordinal (so a move can't take a replica a drain is moving), holds
+at most 256 per app, and checks that a drain's step names a replica that is
+committed on a node that is being drained, since the leader planned from a
+state that may have moved on. When a drain ends, `sync_drain_cordons`, which
+already runs whenever the drain records change, drops that drain's steps in
+the same entry (decommissioning a draining node ends its drain too, and does
+the same):
+
+```rust
+pub fn drop_ended_drains(&mut self, still_draining: impl Fn(&str) -> bool) -> bool {
+    let before = self.relocating.len();
+    self.relocating
+        .retain(|step| step.holder != StepHolder::Drain || still_draining(&step.from));
+    let dropped = self.relocating.len() != before;
+    if dropped {
+        self.generation += 1;
+    }
+    dropped
+}
+```
+
+`impl Fn(&str) -> bool` in argument position means "any closure or function
+that takes a `&str` and returns a `bool`". The compiler generates a copy of
+`drop_ended_drains` for each closure type it's called with, so there's no
+function pointer and no allocation, where Go would take a `func(string) bool`
+value. The generation moves, so an advance the leader planned while the
+drain was still running is refused as stale.
+
+And the pass? `retained_leaving` now calls `drain::stoppable`, which stops
+only a replica that holds a committed drain step from its own node, and asks
+`release_order` again with the pass's fresher view. The step is the leader's
+leave; the rule is still checked at the moment of stopping. A stopped app
+(one that wants no replica at all) has nothing to keep serving, so its
+replicas leave a draining node with no step.
+
+A leader change needs no code. The steps are in the council, a new leader
+reads them like any other state, and the one-step-per-ordinal rule means it
+can't grant one twice.
+
+#### What the two do to each other
+
+A few behaviours fall out of sharing, and it's better you hear them from us.
+
+A node a drain is emptying gets no rollout step for an app that moves off
+it (`NodeProgress::leaving`). Rolling a replica in place on a node it's about
+to leave is wasted work. Its replacement starts the current version on its
+new node as a first placement, which has never been gated, because it costs
+no running capacity.
+
+Our first version said "draining" where it should have said "emptying", and
+a review caught the difference. A replica with nowhere to go (no other node
+has room) isn't moving, however long its node has been draining. Passing its
+node over left the rollout waiting on a move that wasn't happening: mixed
+versions until someone uncordoned the node, and nothing said why. So
+`drain::emptying` asks whether the move is under way: a replica holds a
+drain's step, or at least one replacement is placed off the draining nodes.
+And a drain past its deadline has stopped promising to finish, so nothing
+waits for it (`nodes_being_emptied`). A draining node that fails either test
+rolls its replica where it is, like any other node.
+
+While the rollout does wait, it says so. #3082 had already given an app's
+evidence a `rollout_waiting_on` list for steps held by nodes out of the
+cluster. A `RolloutWait` now carries a reason, and `rollout_waits` adds the
+nodes a drain is emptying. `relish history` prints "rollout 4 waits for the
+drain of node-3", and `relish wtf` raises it as a warning that points at
+`relish drain status`.
+
+That deadline is the one place the rollout's planner reads a wall clock. It
+compares the leader's clock with a drain's deadline, to the second. Two
+leaders whose clocks disagree differ only around that second, and the worst
+either does is grant a step a moment sooner or later.
+
+That replacement, starting the new version outside any step, counts as a
+replica down on its new node until it serves, so the rollout takes nothing
+else down past the budget while it starts. If the new version is broken, the
+replacement never serves, the drain never stops the old replica, and the
+app keeps its capacity. We left that as it is and pinned it with a test.
+
+The accounting errs on the careful side. A rollout step that has already
+taken its replica down is counted by the drain twice, once as a step and
+once as a missing replica, so a drain may wait a tick or two longer than a
+perfect ledger would make it. It never stops one early.
 
 ### What doesn't move
 
@@ -968,18 +1269,28 @@ more, and `Cordon` refuses a retired node. The upgrade and the OS rollout skip
 a retired node when they write their marks, so a run that still lists it
 doesn't put one back on its next step.
 
-**One budget for every rollout.** The plan has the drain spend the same
-cluster-wide surge and unavailable budget as deploys, so a drain and a deploy
-can't both take an app down at once (#1776). That budget isn't in yet, so the
-drain spends each app's own deploy budget. The cost is real: a rolling
-deploy of an app while one of its replicas moves off a drained node spends
-its `max_unavailable` too, so the app can have up to twice its budget down
-at once. With the default budget of 0 that's still nothing, and the manual
-says to avoid deploying an app while it moves. A `TODO(#1776)` at the drain's
-floor in `retained_leaving` marks where the shared budget goes. It also surges every leaving
-replica at once rather than `max_surge` at a time: a node rarely holds more
-than one or two of an app's replicas, and the spare room is checked by the
-scheduler like any placement.
+**A surge budget for drains.** The drain shares `max_unavailable` with
+deploys ("One ledger, two spenders" above), and not `max_surge`. It surges
+every leaving replica at once, not `max_surge` at a time, and a rollout's
+surge and a drain's can add up to more instances than `max_surge` allows.
+A node rarely holds more than one or two of an app's replicas, and the
+scheduler checks the spare room like any placement. Each step records its
+`surge`, so counting it later is a change to the planners, not to the
+format.
+
+**The drain's floor and the rollout's budget still read different tables.**
+The drain keeps `DeployConfig::from_spec`, for the host-app reason above; the
+rollout uses `for_app`. For a host app with a port the rollout may therefore
+spend 1 where the drain may spend 0. They still share the ledger: the
+rollout's step lifts the drain's floor back to the full count.
+
+**A budget for an app with nothing serving.** An app whose first version
+never ran healthy everywhere has no released spec to hold nodes on. Since
+#2951, `rollout_gate` gates its next spec anyway while some node serves
+another version, so the drain and that rollout share the budget like any
+other. When nothing serves (a first deploy, or a fix over replicas that
+never became healthy), the spec still reaches every node at once: there's
+nothing serving to protect, drain or none.
 
 **Ending a drain but keeping the cordon.** `relish uncordon` does both or
 neither, in one entry. See "Ending a drain in one entry" above.
@@ -1044,6 +1355,39 @@ replica whose node hasn't reported to this leader is kept until its
 replacement serves; a drained node that dies loses its work like any dead
 node; a one-replica host app with a port keeps its replica until the
 replacement serves; and uncordoning mid-surge keeps the serving replicas.
+The shared budget has its own. `deploy_types.rs` tests the ledger: a
+replica step applies with no rollout in flight, a stale generation or a
+second step for the same ordinal is refused, a superseding rollout keeps the
+steps, a move's steps count in the sum, and an ended drain takes its steps
+and leaves a move's. `drain.rs` tests the planner (a step once the
+replacement serves, what an early stop costs, the release rule, the drain
+ending) and adds a proptest beside the first: with a rollout's steps and a
+move's in flight and any subset of replicas holding a step, the pass never
+goes below the floor and never stops a replica with no step. The state
+machine's tests check that a drain's step must name a committed replica on a
+draining node, and that uncordoning the node, decommissioning it and
+`AppDelete` clean up. In
+`orchestrate.rs`, a pass with the replacement serving but no step committed
+stops nothing; a rollout step that spends the budget holds the drain back;
+a draining node's replica rolls in place unless it's really moving, and a
+rollout that waits for a drain says so;
+and `the_leaders_tick_commits_a_drains_step_and_releases_it_after_the_pass`
+runs the leader's real planner over node reports.
+
+The proptest that earns its keep is
+`a_drain_and_a_rollout_spend_one_budget` in `rollout.rs`. It runs a model
+cluster of up to six nodes through forty rounds of rollouts (superseded now
+and then), drains and uncordons, replicas starting, rolling, failing and
+healing, and scheduling passes that are sometimes skipped. Every round the
+council must apply the leader's one advance, and the steps in flight stay
+within `max_unavailable` (save one rollout step alone on a node already
+down, Chapter 7's exception). When nothing fails, the app never has fewer
+serving replicas than its count less `max_unavailable`. Then things calm
+down: every draining node with somewhere to send its replica must end up
+empty, the rollout must close on the newest version with the drains still
+on (a replica stuck on a draining node rolls where it is), and once the
+drains end no step may be left.
+
 `a_scale_down_keeps_serving_replicas_before_lower_ordinals` pins the general
 rule with no drain in sight: three replicas, the lowest unhealthy, scaled to
 two, and the two that serve survive; scaled back up, the new replica takes
@@ -1094,3 +1438,556 @@ the new leader. The bug it guards against was a race (the new leader had to
 plan before the drained node's first report reached it), so it can pass
 against the old code; the scheduling-pass test is the one that fails every
 time.
+
+`a_drain_and_a_rolling_deploy_spend_one_availability_budget` runs the shared
+budget on four real nodes. The leader is cordoned, so it holds no replica. A
+two-replica app with `max_surge = 0` and `max_unavailable = 1` runs on two
+followers, and the test closes its health-check port so that whatever stops
+stays down. It drains one follower, waits for the surge, and applies a new
+version, so the rollout and the drain reach for the one replica in the same
+ticks. Every 100 ms it asks each node's own agent what runs, and asks the
+council what the steps spend: at least one instance always runs, and the
+steps never spend more than 1. Then the port opens, and the drain must
+finish, the rollout must complete on the new version, and no step may be
+left. `a_leader_killed_mid_drain_and_rollout_does_not_spend_the_budget_twice`
+is the same run with the leader killed once a step is in flight. Like the
+test above, it's a race on the old code, so it can pass there; the proptest
+and the scheduling-pass tests are the ones that fail every time.
+
+## Moving a replica
+
+Every appliance node reboots once a week, and a PostgreSQL with a managed
+volume goes down with its node, because its data lives on that node's disk
+and the scheduler pins it there ([chapter 2](02-finding-friends.md)). So
+beside the cordon, 0.4.1 teaches the cluster to **move** a replica: stop it on one node,
+carry its data to another, and start it there. It sounds like a copy and a
+restart. It isn't, and the rest of this chapter is about why. The hard part isn't
+carrying the bytes. It's making sure that, whatever goes wrong halfway, the
+cluster never ends up with two copies of the database running at once, each
+taking writes, or with none of them knowing which copy is the real one.
+
+We built moves in steps, and this part of the chapter grows with them. The
+first step carries no data at all: it moves
+replicas that have no volumes, and builds the machinery every later step
+leans on. It's also the step that could have killed the feature. The plan
+called it a go or no-go: if we couldn't show that at most one copy ever runs,
+0.4.1 would ship drain alone.
+
+### Two copies is the failure
+
+Let's start with the failure we're designing against. Here's a naïve move:
+
+1. Tell the source to stop the database.
+2. Wait a bit.
+3. Tell the target to start it.
+
+What happens if the source is slow to stop? Or the "stop" message is lost?
+Or the source's Bun crashes, restarts, finds the database in its list of
+things to run, and starts it again? Every one of those ends with two
+databases, and the research behind this feature
+([section 5.6](../plans/2026-09-28-research-container-migration.md#56-activation-fencing-and-recovery))
+has a nastier version still: the source's copy is at write 100, the target
+takes write 101 and then drops off the network. If we "fail back" to the
+source, write 101 is gone, and the client was told it was safe.
+
+The rule that falls out of that is simple to say. **Once the target may have
+run, nothing may ever bring the source's older copy back.** Not a timeout,
+not an error, not an operator pressing cancel. We call the moment the target
+may first run *activation*, and we treat it as a one-way door.
+
+### A move is a record in the council
+
+Everything durable in Reliaburger lives in the council, the Raft log every
+node agrees on ([chapter 2](02-finding-friends.md)). A move is no
+different. `src/moves/types.rs` holds a `MoveRecord`, and its life is an
+`enum`:
+
+```rust
+pub enum MovePhase {
+    Requested,
+    Prepared,
+    SourceFenced,
+    StateReady,
+    ActivationAuthorised,
+    Active,
+    SourceIndependent,
+    Completed,
+    Cancelled,
+    RecoveryRequired,
+}
+```
+
+If you're coming from Go, this is the bit to slow down on. A Rust `enum`
+isn't a set of named integers. It's a closed type: a `MovePhase` is one of
+those ten values and nothing else, and a `match` on it has to say what
+happens for every one of them or the code doesn't compile. Here's how a phase
+knows its successor:
+
+```rust
+pub fn next(self) -> Option<MovePhase> {
+    use MovePhase::*;
+    match self {
+        Requested => Some(Prepared),
+        Prepared => Some(SourceFenced),
+        // ...
+        SourceIndependent => Some(Completed),
+        Completed | Cancelled | RecoveryRequired => None,
+    }
+}
+```
+
+`use MovePhase::*;` inside the function brings the variants into scope, so we
+can write `Requested` rather than `MovePhase::Requested`. The return type is
+`Option<MovePhase>`: Rust has no null, so "there may be no next phase" is
+spelled out in the type, and the caller can't forget to handle it. Add an
+eleventh phase next year and every `match` like this one stops compiling until
+someone decides what it means there. For a state machine whose whole point is
+that no transition happens by accident, that's exactly what we want.
+
+### Changes that can't go backwards
+
+Every change to a move is a Raft entry, `RaftRequest::Move`, carrying a
+`MoveChange`. The interesting one is `Advance`:
+
+```rust
+MoveChange::Advance { id, epoch, to, at_unix_ms }
+```
+
+It names the move, the epoch the leader saw it at (more on epochs in a
+moment) and the phase it wants. `Moves::apply` takes it only from the phase
+just before `to`. A repeat of a change already applied returns
+`Applied::Unchanged`, and anything else is refused with a reason. That one
+rule is what makes duplicated and late messages harmless. A leader that
+crashed after proposing "go to `SourceFenced`" and a new leader proposing the
+same thing produce one transition, not two; a report that arrives a minute
+late asks for a phase the move has already left, and is refused.
+
+The refusals are a `thiserror` enum, as everywhere else in the code base, and
+the council turns each into the text an operator sees:
+
+```rust
+#[error("move {id} is {phase}; it can't go to {to}")]
+NotNext { id: MoveId, phase: MovePhase, to: MovePhase },
+```
+
+One thing bit us writing these. We first called a field of `NotOnSource`
+`source`, and the compiler produced a page of trait errors about `String` not
+being an error. `thiserror` treats a field named `source` as the error's
+*cause*, the thing `std::error::Error::source()` returns, so it wanted that
+field to be an error too. Renaming it to `named` fixed it. If a `thiserror`
+derive ever complains about a field that's plainly just text, check its name.
+
+### Epochs and fences
+
+The council can decide who owns the replica. It can't stop a process on a
+node it can't reach. So the decision needs a second half that lives on the
+nodes, and survives them crashing.
+
+The council half is an **ownership epoch** per replica, a number in
+`Moves::epochs`. A replica that never moved is at 0. Activation commits, in
+the same Raft entry, two things: the replica's placement moves to the target,
+and its epoch goes up by one. Every node is told the epoch of each replica it
+runs.
+
+The node half is a **fence**, `src/moves/fence.rs`: a small file,
+`move-fence.json`, holding for each replica the node gave up the highest
+epoch it gave it up at. The rule a node lives by is one line:
+
+```rust
+pub fn allows(&self, replica: &Replica, epoch: u64) -> bool {
+    self.retired_at(replica).is_none_or(|retired| epoch > retired)
+}
+```
+
+`retired_at` returns an `Option<u64>`: `None` if the node never gave the
+replica up. `is_none_or` is true for `None`, and for `Some(retired)` it runs
+the closure, the `|retired| epoch > retired` part, which is Rust's lambda
+syntax. So: a node with no fence for this replica may run it; a node that
+gave it up at epoch 3 may run it only at epoch 4 or above.
+
+The order a source does things in is the whole trick:
+
+1. Write the fence at the move's epoch, and sync it to disk.
+2. Stop the replica.
+3. Tell the leader.
+
+Now walk the failures through it. Bun crashes after step 1: the container
+keeps running (a Bun crash doesn't take its workloads down), but when Bun
+comes back it reads its fence, sees it's running a replica at an epoch the
+fence covers, and stops it. An assignment from before the move arrives late
+and says "run this at epoch 3": the fence says no. And the leader, which only
+authorises activation on the report in step 3, can't authorise it before the
+source has stopped. The fence write is the same synced-temporary-file and
+rename dance as the placement checkpoint
+([`applied-placements.json`](02-finding-friends.md)), and a fence file that
+can't be read refuses rather than reading as empty: an empty fence would let
+the node start what it gave up.
+
+A cancel before activation bumps the epoch too, but hands it to the source.
+That looks odd until you remember the report in step 3 can be lost. The
+source may have fenced the replica and stopped it, and the leader never heard.
+Giving it the next epoch lets it start the replica again. A source whose
+replica never stopped (the cancel beat the fence) is handed the new epoch for
+the execution it's already running, and simply adopts it.
+
+### Deciding things purely
+
+Both decisions, the leader's and the node's, are pure functions. The leader's
+is `moves::plan::next(record, context)`: given the record and the reports it
+has heard, it returns the next `MoveChange`, if any. The node's is
+`moves::node::decide`, which returns a list of `NodeAction`s (fence, stop,
+adopt, start, report) for the node to carry out in order, stopping at the
+first that fails.
+
+Neither keeps anything a crash would lose. The leader's reports live in
+memory, but nodes send every report again on each pass while it holds, so a
+new leader learns them within a pass. That's the pattern the failover
+address used in 0.4.0 too, and it's what makes a property test of the whole
+thing possible.
+
+### Proving it, as far as tests prove things
+
+Spike S12 was the go or no-go, and it's a property test,
+`src/moves/model_tests.rs`. It builds a small simulated cluster, three nodes
+and one replica, and runs the *real* pieces over it: the record's `apply`,
+the leader's `plan::next`, each node's `decide` and its fence. Around them it
+throws everything the research listed:
+
+- operators asking for moves to any node and cancelling them;
+- a new spec of the app, which must cancel a move before activation;
+- leaders crashing, forgetting every report they held, and slow elections;
+- nodes cut off from the council, healing later;
+- assignments and reports delayed, duplicated, reordered and lost;
+- Buns crashing just before and just after the fence write, while their
+  containers keep running;
+- starts that fail, sometimes after the process has already begun to run;
+- the clock jumping past every deadline.
+
+After every single event it checks three things: at most one node runs the
+replica; no node starts it at an epoch that someone else has owned since (no
+stale replay); and activation commits only once the source's fence is on disk
+and the replica has stopped. Then the faults stop, and every move has to
+*end*, as completed, cancelled or recovery-required. That last outcome is
+allowed on purpose. "Every move succeeds by a deadline" isn't an invariant a
+partition-tolerant system can promise, and pretending it is would push the
+code towards the very timeout-driven fallbacks that lose data.
+
+The randomness comes from proptest, which hands the test a seed, and a tiny
+xorshift generator the test owns. If a run fails, proptest shrinks the seed
+and the number of steps and prints the smallest failing case, and since the
+generator is deterministic the same seed replays the same disaster every
+time.
+
+How do we know the test isn't passing because it can't fail? Two ways. A
+plain test runs a quiet cluster and checks that a move completes, and another
+checks that across 400 seeds the model reaches all three outcomes. And while
+writing it we broke the code on purpose. A leader that advanced to
+`SourceFenced` without waiting for the source's report failed within a few
+steps ("activation of m1 committed before the source fenced epoch 0"), and so
+did a fence that allowed every epoch. A model that can't catch a broken
+fence isn't evidence of anything.
+
+S12 said yes. That's the go.
+
+### Keeping the scheduler out of the way
+
+A move holds its replica: from the moment it's requested until it ends, the
+replica's placement belongs to the move. Two guards make that stick. The
+leader's placement pass keeps a held replica where it is, whatever its node's
+state (`orchestrate.rs`, next to the rule that keeps a replica on a node that's
+merely slow to report). And the state machine refuses a pass that tries to put
+it anywhere else, in case a leader planned from an older view. A pass may
+still *drop* a held replica, which is what a stop or a scale-in does, and
+activation is then refused, because there's nothing left on the source to
+hand on. Since the guard runs inside every placement pass, we made it look
+only at the app's held replicas (`Moves::held_of`), not at every placement in
+the pass, which can hold over a hundred thousand.
+
+`held_of` is a nice small example of a Rust signature that reads worse than
+it is:
+
+```rust
+pub fn held_of<'a>(&'a self, app: &'a AppId) -> impl Iterator<Item = &'a Replica> + 'a
+```
+
+It returns an iterator, lazily filtering the move records, rather than
+building a `Vec`. `impl Iterator<Item = &'a Replica>` says "some iterator
+type yielding references to replicas; you don't need to know which". The
+`'a` is a lifetime: it ties the references the iterator hands out, and the
+iterator itself, to `self` and `app`, so the compiler can check the iterator
+never outlives the moves it borrows from. In Go you'd return a slice and pay
+for the allocation; in Python you'd write a generator and trust nobody
+mutates the list underneath it. Here the borrow checker enforces that
+nobody does.
+
+### Wiring it into a running node
+
+The pure functions are the easy half. A real Bun doesn't run `decide`; it
+runs a placement reconciler (chapter 2) that polls the leader for its
+assignment and deploys whatever it's handed. So the move had to fit into
+that loop rather than beside it.
+
+Two fields joined the assignment the leader serves at
+`/v1/placements/{node}`: `epochs`, the ownership epoch of each replica placed
+on the node that a move has touched, and `moves`, the moves the node takes
+part in, as source or target. Every poll then passes through one small type
+before the reconciler touches it, `MoveGuard` in
+`src/cluster/move_guard.rs`:
+
+```rust
+pub async fn admit(&mut self, assignments: &mut NodeAssignments) -> std::io::Result<()>
+```
+
+It writes the fences the moves ask for, and syncs them, and only then strips
+from the assignment every replica the fence no longer allows. After that the
+reconciler does what it always did. A replica missing from its app's ordinal
+list is scaled in, and an app left with no ordinals on the node drops out of
+the assignment and is retired, with the confirmed stop that path already had.
+If the fence can't be written, `admit` returns the error and the reconciler
+skips the whole poll: a node that couldn't fence must not act on a move.
+
+Notice the `&mut NodeAssignments`. In Go you'd pass a pointer and hope nobody
+else holds one; in Rust a `&mut` borrow is *exclusive*, so while `admit`
+runs, the compiler guarantees nothing else can read the assignment half
+edited. The `async` and the `.await` inside it are there because the fence
+write is blocking file I/O, which runs on `tokio::task::spawn_blocking` so
+the reconciler's runtime thread isn't stalled by a slow disk.
+
+At the end of each pass the guard asks the runtime what it runs
+(`AgentCommand::Status`) and turns that into reports with
+`moves::node::reports`, the same function the model's `decide` calls. They
+go to the leader's `POST /v1/moves/report`, which checks that every report
+names the node whose certificate sent it, and keeps them in memory. The
+leader's loop, `bun::moves::run_move_leader`, runs on every node and acts
+only on the leader, once a second: for each move in flight it calls
+`plan::next` and writes the change it returns.
+
+One thing we changed in `decide` on the way. The first version stopped a
+replica when the fence covered the *epoch it was started at*. A real node
+doesn't know that epoch: the runtime knows an instance is running, not which
+council decision started it. So the rule became the one the reconciler can
+actually apply: a replica runs only if the council places it here at an
+epoch the fence allows. The model checks that rule now, and its assignments
+carry a revision so a node never steps back to an older one, which is what
+the real poll's request-then-response order gives us almost always. The
+exception is a deposed leader's late answer, which could make a node stop a
+replica it rightly owns and start it again on the next poll: a hiccup, not a
+second copy, since the other node's fence still holds. We re-ran the
+property test against the new rule before wiring anything.
+
+The operator's side is three commands, `relish move NAMESPACE/APP --to NODE`,
+`relish move status [ID]` and `relish move cancel ID`, over `POST
+/v1/moves`, `GET /v1/moves` and `POST /v1/moves/{id}/cancel`. The API's only
+job is to work out which replica the operator means (the app's only one, or
+the one `--replica` names); admission stays in the council.
+
+### What the council refuses
+
+A move is admitted in the state machine, against desired state, so every
+node reaches the same verdict. It's refused, with a reason, when the app
+doesn't exist, when the ordinal isn't on the named source, when source and
+target are the same node, when the target is retired or cordoned, for daemon sets, for
+apps that read a host path (their data stays on its node), for a replica
+already moving or whose last move needs recovery, and when the app already
+has as many replicas moving as its `max_unavailable` allows (at least one,
+since a cold move always takes its replica down). Until volumes can travel,
+apps with a managed volume are refused too, by name.
+
+A move also stays out of a rollout's way. The cluster-wide rollout record
+from [chapter 7](07-ship-it.md) says whether an app is rolling out
+(`AppRollouts::active`), and `moves::rollout_in_flight` refuses a move while
+it is. A rollout that starts after the move is the leader's to catch: it
+cancels any move whose app gets a new spec before activation, because the
+target would start a version the source never ran. And a cordoned target is
+refused too: the cordon record from the start of this chapter is the one
+bit every placement decision reads, and a move is a placement decision.
+
+The design doc, [`docs/design/moves.md`](../design/moves.md), keeps the full
+table of phases and who moves each one.
+
+### What review found
+
+An independent review of the first version found one hole in safety and two
+in liveness, and every one of them lived in the gap between the model and
+the real node.
+
+The safety hole was a list. The real node decided whether its replica had
+stopped by asking the runtime for its instances and counting the ones in a
+*running* state: `pending`, `starting`, `ready` and so on. `stopping` wasn't
+on the list. A stop takes as long as the app's grace period and its pre-stop
+hook, and longer if the kill fails, and the reconciler's retirement can give
+up waiting. So a source could report `Fenced` while its process was still
+alive, the leader would activate three seconds later, and two copies would
+run. The model never saw it, because its `Stop` took effect at once.
+
+The fix turned the list inside out. `moves::node::may_still_run` says an
+instance may still run unless the runtime says it has *stopped*: stopping
+counts, a failed instance counts unless its exit is confirmed, a state word
+this code has never heard of counts, and so does an instance whose id
+doesn't name an ordinal. An allow-list of "what's alive" fails open the day
+someone adds a state; a deny-list of "what's definitely dead" fails closed.
+For a fence, closed is the only acceptable way to fail.
+
+The model changed too. A stop now takes several ticks, the runtime lists the
+replica as `stopping` meanwhile, and `decide` reports from the inventory as
+it stands, not as it will be once this pass's stops land. With the old rule
+put back, the model fails within a few hundred steps
+("activation of m3 committed while the source still runs").
+
+The liveness holes were about nodes that die. After activation the move held
+its replica on the target until it saw the replica healthy, with no deadline,
+and a move marked `recovery-required` held it there for good, with no command
+to let it go. A target that died after activation pinned its replica to a
+dead node, where ordinary failover would have moved it in seconds. Moving
+made a node failure worse than not moving.
+
+So a move now has a way to end without completing: `Released`. The leader
+releases a move whose target is down or retired, and `relish move resolve`
+releases one an operator has looked at. Either way the move stops holding the
+replica, and the scheduler places it as it would any other. Every phase after
+activation has a deadline that ends in `recovery-required` rather than
+waiting forever. Before activation, the leader now cancels as soon as it can
+tell the move can't finish: a target that's down, cordoned or retired, or a
+source that died before it fenced. And the state machine refuses to activate
+onto a retired or cordoned target, because writing a placement onto a
+retired node would have made the scheduler's next all-or-nothing pass for
+that app fail, again and again.
+
+The model now kills nodes with their containers, brings some of them back
+later and some never, and lets ordinary scheduling re-place a replica that no
+move holds. Its last check became a liveness check: once the faults stop, the
+replica must end up running on exactly one live node. With the release taken
+out, it fails ("placed on n0 (dead: true) but running on []").
+
+A second round of review asked what "at most one" now rests on, and the
+honest answer is the same thing ordinary failover rests on: gossip only
+calling a node dead when it is. A released replica goes back to the
+scheduler at the epoch it has, and the old target, which never gave it up,
+has no fence to stop it. So the leader is slow to believe in death: a Suspect
+node counts as up, and a Dead verdict has to hold for thirty seconds in the
+leader's own view before it cancels or releases anything, which rides out a
+blip and a new leader whose picture of the members hasn't settled. And a
+volume app never runs into the question: the scheduler keeps it on the node
+that holds its data while that node is away, released move or not, and a
+test pins that.
+
+Two smaller fixes are worth a sentence each. The deadlines used to compare
+the leader's clock with a timestamp another leader had written into the
+record, so a new leader whose clock ran ahead could cancel a healthy move the
+moment it took over. Now each leader times a phase from when it first saw it,
+with an `Instant` it keeps in memory and forgets when it stops leading. And
+the node's fence now records which council its epochs belong to, the root
+CA and the recovery epoch, so a council recovered from an old backup, whose
+epochs start again from zero, doesn't find every replica a node once gave up
+stripped from it forever.
+
+### Loose ends from the review
+
+The review left four smaller holes open, and they went into one issue
+([#3099](https://github.com/reliaburger/reliaburger/issues/3099)).
+
+The first was a move to a node that couldn't run the replica at all. Ask to
+move a replica that needs 2 GiB onto a node with 512 MiB free, or one that
+lacks the `zone=east` label the app requires, and the council admitted it.
+The target then failed to start it, the move ended `recovery-required`, and
+an operator had to run `relish move resolve`. Why didn't admission catch it?
+Because admission runs in the state machine, against desired state, and
+desired state doesn't know a node's labels or capacity. Gossip knows the
+labels, the nodes' reports know the capacity, and only one piece of the
+cluster puts the two together: the leader's scheduler. So the API asks it.
+The scheduling loop already took two kinds of question over a channel
+(capacity admission and a proposal's forecast), and a move adds a third,
+`SchedulerRequest::MoveFit`. The loop builds its view of the cluster as a
+pass would, reserves every committed placement, and judges the target with
+`filter::node_refusal`. That function walks the same constraints, in the
+same order, as the filter that picks nodes for any app, so a move and a
+placement can't disagree about what fits. What comes back names the reason:
+
+```text
+node b can't take a replica of shop/web: it has cpu=500m mem=7680Mi gpus=0 free, and one replica requests cpu=1000m mem=0Mi gpus=0
+```
+
+The API matches the answer with `error @ MoveFitError::Unavailable(_)`, the
+binding pattern from chapter 14, and answers 503 for a scheduler that can't
+judge yet (a new leader still learning what runs where) and 409 for a real
+refusal. Refusing when unsure is the cheap mistake here. It's a snapshot,
+not a reservation: a target that fills up afterwards still fails the start,
+and the old path (`recovery-required`, then `resolve`) catches it.
+
+The second hole was the deadlines. Each leader times a phase from when it
+first saw it, which protects a move from a leader whose clock runs ahead.
+But a leader that changes every few minutes restarts every clock, so a move
+stuck before activation never reached its ten minutes. Now the record's own
+timestamp caps the wait, with room to spare: once the record has sat in its
+phase three times the deadline by the time written into it, the leader
+cancels. That leaves twenty minutes for two clocks to disagree. We use it
+only before activation, where a cancel is always safe. After activation it
+would hold a healthy move for recovery because of a wrong clock, and that's
+not a trade worth making for a move that's merely slow to say it finished.
+
+The third was the fence's idea of which council it belongs to. It was the
+root CA plus the recovery epoch, and a cluster with no credentials has no CA,
+so every such cluster looked like every other: a data directory reused from
+one dev cluster kept its fence in the next. The council now takes a random
+id with its first move request. The API draws it and puts it in the entry,
+because a state machine must decide the same way on every node and so can't
+roll dice itself; the council keeps the first one it admits. The recovery id
+joined the generation too, so two recoveries that land on the same epoch
+don't look alike. And binding became one-way. `MoveFence::bind` now answers
+with an enum:
+
+```rust
+pub enum Binding {
+    Same,
+    Bound { dropped: usize },
+    Stale,
+}
+```
+
+`Bound { dropped }` is an enum variant with a named field, like a small
+struct inside the enum; C would need a tag and a union, Go an interface and a
+type switch. `Stale` means the poll named a council the fence has already
+left, so it came from older state, such as a deposed leader's last answer.
+The node doesn't act on that poll and keeps its fence, rather than emptying
+it twice.
+
+The last was the model. It now has gossip calling live nodes Suspect on and
+off, and the leader judging them with the real `Watch` from
+`src/bun/moves.rs` rather than a stand-in. It has nodes that fill up, so
+starts there fail; a move to one is refused, and one that fills up later
+leaves the move held until an operator resolves it. And it has leaders that
+change faster than the deadlines. Take the record's clock out of the plan
+and `a_stuck_move_cancels_though_leaders_change_faster_than_its_deadline`
+fails at once.
+
+Adding the full nodes taught us something less comfortable. When the
+scheduler re-places a replica from a live node that said it couldn't start
+it, nothing stops that node starting it from the assignment it last polled,
+if room frees up before its next poll. The model caught it within a few
+hundred steps. It isn't new and it isn't the move's doing: any app the
+scheduler re-places that way has the same window, about one poll. Epochs
+can't close it, because a fence only binds a node that gave the replica up.
+So the model now states it as its second assumption, beside the one about
+gossip, and the design doc says so too.
+
+The review of these fixes found the one-way binding was too one-way. A
+council the fence had left could never be followed again, and #694's
+double recovery can bring one back: two survivors recovered at the same
+epoch, and the node happened to hear the loser first. The node would then
+skip every answer from the council the cluster actually runs, forever, and
+act on nothing. Now thirty stale answers in a row, about a minute, count as
+the truth: the node follows that council and drops its fence, and until
+then `relish wtf` says why the node is idle (`move-fence-blocked`). But
+only when no order settles it. A second look found the hole in "a minute
+means it's real": a leader of the same council whose state machine has
+fallen behind serves an older generation of it, and following that would
+let it put a replica back where the fence had retired it. So the fence now
+reads the generation's parts, and an earlier state of the same council
+stays stale for good. The
+same review caught the record-clock cap fighting the volume import step 2
+adds: a big import sits in one phase for longer than thirty minutes on
+purpose. Step 2 now writes an import's progress into the record every few
+minutes while the bytes grow, which moves the record's clock on, so only
+an import that has really stopped is cancelled. The fit check also
+reserves the replicas already moving to a target, so two moves can't both
+claim the same last gigabyte.

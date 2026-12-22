@@ -401,6 +401,46 @@ class CommandLine(unittest.TestCase):
                 claude_code.budget_from({"GYM_CLAUDE_BUDGET_USD": wrong}, "claude-opus-5-5")
 
 
+class GameDay(unittest.TestCase):
+    """A game day (#2845) offers the fault tools: the session's `relish mcp`
+    starts with `--chaos`, pinned to the game day's namespace."""
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp())
+
+    def server(self, config):
+        return json.loads(Path(config).read_text())["mcpServers"]["reliaburger"]
+
+    def test_a_game_day_starts_relish_mcp_with_the_chaos_tools(self):
+        config = claude_code.reliaburger_mcp_config(
+            {"GYM_GAME_DAY_NAMESPACE": "gameday"}, self.directory / "mcp")
+        server = self.server(config)
+        self.assertEqual(server["command"], "relish")
+        args = server["args"]
+        self.assertEqual(args[0], "mcp")
+        self.assertIn("--chaos", args)
+        self.assertEqual(args[args.index("--namespace") + 1], "gameday")
+        # Everything else the plugin passes stays.
+        plugin = self.server(claude_code.PLUGIN / ".mcp.json")
+        self.assertEqual([arg for arg in args if arg not in ("--chaos", "--namespace", "gameday")],
+                         plugin["args"])
+
+    def test_any_other_scenario_uses_the_plugins_own_server(self):
+        self.assertIsNone(claude_code.reliaburger_mcp_config({}, self.directory / "mcp"))
+        self.assertFalse((self.directory / "mcp").exists())
+        argv = claude_code.claude_argv("claude")
+        self.assertEqual(argv[argv.index("--mcp-config") + 1],
+                         str(claude_code.PLUGIN / ".mcp.json"))
+
+    def test_the_session_gets_the_game_days_config_and_keeps_the_plugins_skill(self):
+        config = claude_code.reliaburger_mcp_config(
+            {"GYM_GAME_DAY_NAMESPACE": "gameday"}, self.directory / "mcp")
+        argv = claude_code.claude_argv("claude", mcp_config=config)
+        self.assertEqual(argv[argv.index("--mcp-config") + 1], str(config))
+        self.assertEqual(argv[argv.index("--plugin-dir") + 1], str(claude_code.PLUGIN))
+        self.assertIn("mcp__reliaburger", argv)
+
+
 class ListPrice(unittest.TestCase):
     """The cost worked out from the tokens at list price, beside Claude Code's own figure."""
 
