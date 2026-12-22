@@ -729,12 +729,7 @@ async fn import_volumes(
             files.max(manifest.size_bytes.unwrap_or(0))
         })
         .sum();
-    // The statvfs field types differ between platforms, so the casts are
-    // needed on some and not on others.
-    #[allow(clippy::unnecessary_cast)]
-    let available = nix::sys::statvfs::statvfs(&volumes_dir)
-        .map(|stats| (stats.blocks_available() as u64).saturating_mul(stats.fragment_size() as u64))
-        .map_err(|error| format!("free space on {}: {error}", volumes_dir.display()))?;
+    let available = free_bytes(&volumes_dir)?;
     // Keep a tenth of what's needed spare, for the logs and Raft beside it.
     if available < needed.saturating_add(needed / 10) {
         return Err(format!(
@@ -1015,6 +1010,20 @@ async fn target_refusal(volumes_dir: &Path, sized: bool) -> Option<String> {
     .unwrap_or_else(|error| Some(format!("checking the volumes directory failed: {error}")))
 }
 
+/// The bytes free on the filesystem of `volumes_dir`, which a node that
+/// has never held a volume hasn't made yet: it's made here, as the import
+/// would (#657 step 4: a fresh target's import otherwise never started).
+fn free_bytes(volumes_dir: &Path) -> Result<u64, String> {
+    std::fs::create_dir_all(volumes_dir)
+        .map_err(|error| format!("create {}: {error}", volumes_dir.display()))?;
+    // The statvfs field types differ between platforms, so the casts are
+    // needed on some and not on others.
+    #[allow(clippy::unnecessary_cast)]
+    nix::sys::statvfs::statvfs(volumes_dir)
+        .map(|stats| (stats.blocks_available() as u64).saturating_mul(stats.fragment_size() as u64))
+        .map_err(|error| format!("free space on {}: {error}", volumes_dir.display()))
+}
+
 /// Whether a volume's files can fit the size it moves with: a compressed or
 /// reflinked Btrfs volume can hold more bytes than its quota, and then no
 /// target could take it (#657 step 3 review, T5).
@@ -1189,6 +1198,17 @@ mod tests {
             unenforceable_size(true, true, false).is_some(),
             "Btrfs without root"
         );
+    }
+
+    /// #657 step 4: a target that has never held a volume has no volumes
+    /// directory yet; its free space is read after making it, so its first
+    /// import starts (the cluster tests found it stuck on ENOENT).
+    #[test]
+    fn the_free_space_of_a_volumes_directory_not_made_yet_is_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let volumes = dir.path().join("node/volumes");
+        assert!(free_bytes(&volumes).unwrap() > 0);
+        assert!(volumes.is_dir());
     }
 
     #[test]
