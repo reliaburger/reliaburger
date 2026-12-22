@@ -264,6 +264,12 @@
     "test": "grill::volume::tests::btrfs_quota_blocks_writes_beyond_limit"
   },
   {
+    "source": "src/grill/volume/retire.rs",
+    "function": "removing_a_loop_volume_unmounts_it_and_deletes_its_image",
+    "binary": "reliaburger",
+    "test": "grill::volume::retire::tests::removing_a_loop_volume_unmounts_it_and_deletes_its_image"
+  },
+  {
     "source": "src/bun/resident_code.rs",
     "function": "every_page_of_the_code_is_locked_from_the_start",
     "binary": "reliaburger",
@@ -2652,9 +2658,69 @@
     "test": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss"
   },
   {
+    "source": "tests/process_recovery.rs",
+    "function": "cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts",
+    "binary": "reliaburger::process_recovery",
+    "test": "cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts"
+  },
+  {
     "source": "tests/placement.rs",
     "function": "a_cold_move_carries_a_replica_to_another_node",
     "binary": "reliaburger::placement",
     "test": "a_cold_move_carries_a_replica_to_another_node"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "a_switched_in_copy_keeps_its_data_as_root",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::a_switched_in_copy_keeps_its_data_as_root"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "a_moved_loop_volume_is_mounted_by_the_next_deploy_with_its_data",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::a_moved_loop_volume_is_mounted_by_the_next_deploy_with_its_data"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "a_switch_moves_aside_an_old_copy_still_mounted_at_the_live_path",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::a_switch_moves_aside_an_old_copy_still_mounted_at_the_live_path"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "a_same_size_same_mtime_change_is_caught_on_a_loop_volume",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::a_same_size_same_mtime_change_is_caught_on_a_loop_volume"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "btrfs_a_same_size_same_mtime_change_is_caught_on_a_subvolume",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::btrfs_a_same_size_same_mtime_change_is_caught_on_a_subvolume"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_cold_move_carries_a_volume_and_its_data_to_another_node",
+    "binary": "reliaburger::placement",
+    "test": "a_cold_move_carries_a_volume_and_its_data_to_another_node"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_seatless_source_carries_a_volume_to_another_node",
+    "binary": "reliaburger::placement",
+    "test": "a_seatless_source_carries_a_volume_to_another_node"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "draining_with_move_volumes_carries_every_acknowledged_write",
+    "binary": "reliaburger::placement",
+    "test": "draining_with_move_volumes_carries_every_acknowledged_write"
   }
 ]

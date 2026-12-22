@@ -2055,6 +2055,7 @@ mod tests {
 
     fn desired(app: &str, replicas: u32) -> crate::bun::diagnostics::DesiredAppEvidence {
         crate::bun::diagnostics::DesiredAppEvidence {
+            moving_copies: Vec::new(),
             app: app.to_string(),
             namespace: "default".to_string(),
             desired_replicas: replicas,
@@ -2065,6 +2066,8 @@ mod tests {
             volume_home_away: None,
             unschedulable: None,
             volume_homes: Vec::new(),
+            managed_volumes: Vec::new(),
+            stopped: false,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             owner: None,

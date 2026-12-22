@@ -541,6 +541,7 @@ impl StateMachineInner {
                 replica, target, ..
             } => (replica.clone(), Some(target.clone())),
             crate::moves::MoveChange::Advance { id, .. }
+            | crate::moves::MoveChange::Progress { id, .. }
             | crate::moves::MoveChange::Cancel { id, .. }
             | crate::moves::MoveChange::Resolve { id, .. }
             | crate::moves::MoveChange::RecoveryRequired { id, .. } => {
@@ -557,7 +558,28 @@ impl StateMachineInner {
             }
         };
         let spec = self.state.apps.get(&replica.app);
+        let source = self.placed_on(&replica);
+        let volume_sharers = self
+            .state
+            .scheduling
+            .get(&replica.app)
+            .is_some_and(|placements| {
+                placements.iter().any(|placement| {
+                    placement.ordinal != replica.ordinal
+                        && (Some(&placement.node_id) == source.as_ref()
+                            || Some(&placement.node_id) == target.as_ref())
+                })
+            });
         crate::moves::Admission {
+            volume_sharers,
+            volumes: spec
+                .map(crate::bun::volume_retirement::declared_managed_volumes)
+                .unwrap_or_default(),
+            sized_volumes: spec.is_some_and(|spec| {
+                spec.volumes
+                    .iter()
+                    .any(|volume| volume.source.is_none() && volume.size.is_some())
+            }),
             placed_on: self.placed_on(&replica),
             spec_fingerprint: spec.map(crate::meat::deploy_types::rollout_fingerprint),
             managed_volumes: spec
@@ -579,7 +601,93 @@ impl StateMachineInner {
             max_unavailable: spec.map_or(1, |spec| {
                 crate::meat::deploy_types::DeployConfig::for_app(spec).max_unavailable
             }),
+            others_unavailable: self.others_unavailable(&replica.app),
         }
+    }
+
+    /// Cancel the live move of `stop`'s replica from `node`, if it hasn't
+    /// activated: a forced drain stops the replica in place instead.
+    fn cancel_unactivated_move(
+        &mut self,
+        stop: &crate::cluster::drain::ForcedStop,
+        node: &str,
+        at_unix_secs: u64,
+    ) {
+        let replica = crate::moves::Replica {
+            app: stop.app.clone(),
+            ordinal: stop.ordinal,
+        };
+        let Some(id) = self
+            .state
+            .moves
+            .live_for(&replica)
+            .filter(|record| record.source.0 == node && !record.phase.activated())
+            .map(|record| record.id)
+        else {
+            return;
+        };
+        let cancel = crate::moves::MoveChange::Cancel {
+            id,
+            reason: format!("the drain of {node} was forced: the replica stops in place"),
+            at_unix_ms: at_unix_secs.saturating_mul(1000),
+        };
+        let admission = self.move_admission(&cancel);
+        if self.state.moves.apply(&cancel, &admission).is_ok() {
+            self.release_move_step(&replica.app, id);
+        }
+    }
+
+    /// Hold `id`'s replica step in its app's budget (#657, #3124): a cold
+    /// move takes its replica down from the stop until the target starts
+    /// it, so it spends one of the app's `max_unavailable`, as a drain's or
+    /// a rollout's step does.
+    fn hold_move_step(&mut self, record: &crate::moves::MoveRecord) {
+        let step = crate::meat::deploy_types::ReplicaStep {
+            ordinal: record.replica.ordinal,
+            from: record.source.0.clone(),
+            holder: crate::meat::deploy_types::StepHolder::Move { id: record.id.0 },
+            unavailable: 1,
+            surge: 0,
+            granted_at_unix_ms: record.requested_at_unix_ms,
+        };
+        self.state
+            .rollouts
+            .entry(record.replica.app.clone())
+            .or_default()
+            .hold_move(step);
+    }
+
+    /// Release `id`'s replica step, once the move has ended.
+    fn release_move_step(&mut self, app: &crate::meat::types::AppId, id: crate::moves::MoveId) {
+        let held = self.state.rollouts.get(app).is_some_and(|rollouts| {
+            rollouts
+                .relocating
+                .iter()
+                .any(|step| step.holder == crate::meat::deploy_types::StepHolder::Move { id: id.0 })
+        });
+        if held && let Some(rollouts) = self.state.rollouts.get_mut(app) {
+            rollouts.release_move(id.0);
+        }
+    }
+
+    /// What the app's steps other than its moves' spend of its
+    /// `max_unavailable`: a rollout's and a drain's. Moves are counted by
+    /// the moves record itself.
+    fn others_unavailable(&self, app: &crate::meat::types::AppId) -> u32 {
+        self.state.rollouts.get(app).map_or(0, |rollouts| {
+            let moves: u32 = rollouts
+                .relocating
+                .iter()
+                .filter(|step| {
+                    matches!(
+                        step.holder,
+                        crate::meat::deploy_types::StepHolder::Move { .. }
+                    )
+                })
+                .map(|step| step.unavailable)
+                .sum();
+            rollouts.unavailable_in_flight().saturating_sub(moves)
+        })
     }
 
     /// The node a replica's ordinal is placed on, if it is.
@@ -642,6 +750,22 @@ impl StateMachineInner {
                 });
             }
         };
+        // The move's step in its app's budget: held from the request,
+        // released once the move has ended (#657, #3124). Recovery keeps it:
+        // the replica may still be down.
+        if let crate::moves::Applied::Recorded(id) = &applied
+            && let Some(record) = self.state.moves.records.get(id).cloned()
+        {
+            match record.phase {
+                crate::moves::MovePhase::Requested => self.hold_move_step(&record),
+                crate::moves::MovePhase::Completed
+                | crate::moves::MovePhase::Cancelled
+                | crate::moves::MovePhase::Released => {
+                    self.release_move_step(&record.replica.app, record.id);
+                }
+                _ => {}
+            }
+        }
         if let crate::moves::Applied::Activated { replica, target } = applied {
             let mut placements = self
                 .state
@@ -1181,6 +1305,7 @@ impl StateMachineInner {
                 started_at_unix_secs,
                 timeout_secs,
                 force,
+                move_volumes,
             } => {
                 if let Some(refusal) =
                     self.refuse_drain_start(node_id, set_by, *started_at_unix_secs, *timeout_secs)
@@ -1195,8 +1320,15 @@ impl StateMachineInner {
                     .get(node_id)
                     .map(|record| record.forced_stops.clone())
                     .unwrap_or_default();
+                let options = crate::cluster::drain::DrainOptions {
+                    move_volumes: *move_volumes,
+                };
                 if *force {
-                    for stop in crate::cluster::drain::forced_stops(&self.state, node_id) {
+                    for stop in crate::cluster::drain::forced_stops(&self.state, node_id, options) {
+                        // A cold move of a replica the drain now stops in
+                        // place, not yet activated, is cancelled in the
+                        // same entry (#657): the replica's data stays here.
+                        self.cancel_unactivated_move(&stop, node_id, *started_at_unix_secs);
                         if !forced_stops.contains(&stop) {
                             forced_stops.push(stop);
                         }
@@ -1210,6 +1342,7 @@ impl StateMachineInner {
                         timeout_secs: *timeout_secs,
                         force: *force,
                         forced_stops,
+                        move_volumes: *move_volumes,
                     },
                 );
                 self.sync_drain_cordons();
@@ -10998,6 +11131,7 @@ mod tests {
             started_at_unix_secs: 1_000,
             timeout_secs,
             force,
+            move_volumes: false,
         }
     }
 
@@ -16005,6 +16139,7 @@ mod tests {
             target: NodeId::new(target),
             mode: crate::moves::MoveMode::Cold,
             requested_by: "alice".into(),
+            transport: crate::moves::VolumeTransport::NodeCertificates,
             at_unix_ms: 1,
         }))
     }
@@ -16069,6 +16204,129 @@ mod tests {
         assert_eq!(inner.state.moves.epoch(&replica), 1);
     }
 
+    fn move_steps(inner: &StateMachineInner, app_id: &AppId) -> Vec<(u32, u64)> {
+        inner
+            .state
+            .rollouts
+            .get(app_id)
+            .map(|rollouts| {
+                rollouts
+                    .relocating
+                    .iter()
+                    .filter_map(|step| match step.holder {
+                        crate::meat::deploy_types::StepHolder::Move { id } => {
+                            Some((step.ordinal, id))
+                        }
+                        crate::meat::deploy_types::StepHolder::Drain => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// #657 step 4 (#3124's shared budget): a cold move holds a step of its
+    /// app's `max_unavailable` from its request until it ends, so a second
+    /// move of the app waits for it, and a drain's step counts against it
+    /// too.
+    #[test]
+    fn a_cold_move_holds_a_step_of_its_apps_budget_until_it_ends() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b", "c"]);
+        assert!(
+            inner
+                .apply_request(&move_request(&app_id, 1, "b", "d"))
+                .is_none()
+        );
+        assert_eq!(move_steps(&inner, &app_id), vec![(1, 1)]);
+        let reason = refusal(inner.apply_request(&move_request(&app_id, 2, "c", "e")));
+        assert!(reason.contains("may have 1 down at once"), "{reason}");
+
+        // Cancelled: its step goes, and the next move may start.
+        assert!(
+            inner
+                .apply_request(&RaftRequest::Move(Box::new(
+                    crate::moves::MoveChange::Cancel {
+                        id: crate::moves::MoveId(1),
+                        reason: "test".into(),
+                        at_unix_ms: 3,
+                    }
+                )))
+                .is_none()
+        );
+        assert!(move_steps(&inner, &app_id).is_empty());
+        assert!(
+            inner
+                .apply_request(&move_request(&app_id, 2, "c", "e"))
+                .is_none()
+        );
+        // Completed: its step goes too.
+        for phase in [
+            Prepared,
+            SourceFenced,
+            StateReady,
+            ActivationAuthorised,
+            Active,
+            SourceIndependent,
+        ] {
+            assert!(inner.apply_request(&move_advance(2, 0, phase)).is_none());
+            assert_eq!(move_steps(&inner, &app_id), vec![(2, 2)], "{phase}");
+        }
+        assert!(
+            inner
+                .apply_request(&move_advance(2, 0, Completed))
+                .is_none()
+        );
+        assert!(move_steps(&inner, &app_id).is_empty());
+
+        // A drain's step spends the same budget.
+        inner
+            .state
+            .rollouts
+            .get_mut(&app_id)
+            .unwrap()
+            .relocating
+            .push(crate::meat::deploy_types::ReplicaStep {
+                ordinal: 0,
+                from: "a".into(),
+                holder: crate::meat::deploy_types::StepHolder::Drain,
+                unavailable: 1,
+                surge: 0,
+                granted_at_unix_ms: 1,
+            });
+        let reason = refusal(inner.apply_request(&move_request(&app_id, 1, "b", "d")));
+        assert!(reason.contains("may have 1 down at once"), "{reason}");
+    }
+
+    /// A forced drain that moves volumes stops a volume replica in place:
+    /// its move, not yet activated, is cancelled in the same entry, and its
+    /// step released.
+    #[test]
+    fn a_forced_drain_cancels_a_cold_move_that_has_not_activated() {
+        let mut inner = StateMachineInner::default();
+        let db = volume_app_on(&mut inner, "n1");
+        assert!(
+            inner
+                .apply_request(&move_request(&db, 0, "n1", "n2"))
+                .is_none()
+        );
+        assert_eq!(move_steps(&inner, &db).len(), 1);
+        let forced = RaftRequest::DrainStart {
+            node_id: "n1".into(),
+            set_by: "bob".into(),
+            started_at_unix_secs: 1_000,
+            timeout_secs: 600,
+            force: true,
+            move_volumes: true,
+        };
+        assert_eq!(inner.apply_request(&forced), None);
+        let record = inner.state.moves.records.values().next().unwrap();
+        assert_eq!(record.phase, crate::moves::MovePhase::Cancelled);
+        assert!(move_steps(&inner, &db).is_empty());
+        assert_eq!(inner.state.drains["n1"].forced_stops.len(), 1);
+        assert!(inner.state.drains["n1"].move_volumes);
+    }
+
     #[test]
     fn a_move_request_is_admitted_against_desired_state() {
         let mut inner = StateMachineInner::default();
@@ -16083,12 +16341,22 @@ mod tests {
 
         let mut volumes = StateMachineInner::default();
         let spec: Box<AppSpec> = Box::new(
-            toml::from_str("image = \"db:v1\"\nreplicas = 1\n[[volumes]]\npath = \"/data\"\n")
+            toml::from_str("image = \"db:v1\"\nreplicas = 2\n[[volumes]]\npath = \"/data\"\n")
                 .unwrap(),
         );
-        let db = placed_web(&mut volumes, spec, &["a"]);
+        // A volume is per app per node: ordinal 0 can't take its copy to b,
+        // where ordinal 1 already uses the app's volume.
+        let db = placed_web(&mut volumes, spec, &["a", "b"]);
         let reason = refusal(volumes.apply_request(&move_request(&db, 0, "a", "b")));
         assert!(reason.contains("managed volume"), "{reason}");
+        // To a node with no replica of the app, it may, and carries it.
+        assert!(
+            volumes
+                .apply_request(&move_request(&db, 0, "a", "c"))
+                .is_none()
+        );
+        let record = volumes.state.moves.records.values().next().unwrap();
+        assert!(record.carries_volumes);
     }
 
     #[test]

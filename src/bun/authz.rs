@@ -317,6 +317,9 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(Post, "/v1/moves/{id}/cancel", Admin, Cluster(ADMIN)),
     gated(Post, "/v1/moves/{id}/resolve", Admin, Cluster(ADMIN)),
     route(Post, "/v1/moves/report", System),
+    // A source serves its frozen volume copy to the move's target only.
+    route(Get, "/v1/moves/{id}/volumes", System),
+    route(Get, "/v1/moves/{id}/volumes/chunk", System),
     route(Get, "/v1/gitops", AnyToken),
     gated(Post, "/v1/gitops/config", Admin, Cluster(ADMIN)),
     // Policies (#1117): anyone may read them; deleting one is an Admin
@@ -368,6 +371,16 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(
         Delete,
         "/v1/snapshots/{namespace}/{app}/{name}",
+        Deployer,
+        App(DEPLOY),
+    ),
+    // Managed volumes (#2121). The list is scope-filtered in the handler;
+    // removing one of an app's volumes destroys its data the way a delete
+    // or a restore does, so it needs what they need.
+    route(Get, "/v1/volumes", AnyToken),
+    gated(
+        Delete,
+        "/v1/volumes/{namespace}/{app}",
         Deployer,
         App(DEPLOY),
     ),
@@ -885,6 +898,7 @@ mod tests {
         include_str!("api/ui.rs"),
         include_str!("api/ui_proposals.rs"),
         include_str!("api/upgrade.rs"),
+        include_str!("api/volumes.rs"),
     ];
 
     /// A mounted handler's body, from the file that mounts it or from one

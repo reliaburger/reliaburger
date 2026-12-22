@@ -1706,6 +1706,7 @@ async fn the_relay_refuses_a_followed_event_stream() {
 /// `default/db`, a managed-volume app whose volumes live on `homes`.
 fn volume_app(homes: &[&str]) -> crate::bun::diagnostics::DesiredAppEvidence {
     crate::bun::diagnostics::DesiredAppEvidence {
+        moving_copies: Vec::new(),
         owner: None,
         app: "db".to_string(),
         namespace: "default".to_string(),
@@ -1719,6 +1720,8 @@ fn volume_app(homes: &[&str]) -> crate::bun::diagnostics::DesiredAppEvidence {
         rollout_failed: None,
         rollout_waiting_on: Vec::new(),
         volume_homes: homes.iter().map(ToString::to_string).collect(),
+        managed_volumes: Vec::new(),
+        stopped: false,
         cpu_autoscale: None,
     }
 }

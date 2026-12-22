@@ -21,6 +21,13 @@ use crate::meat::NodeId;
 /// (or gets back) the replica, which is always safe before activation.
 pub const PREPARE_DEADLINE_MS: u64 = 10 * 60 * 1000;
 
+/// How often, at most, the leader commits a running import's progress to
+/// the move's record. A commit moves the record's `changed_at`, so a clock
+/// read from the record (a new leader's, or a cap on how long a move may
+/// sit before activation) sees an import that keeps copying as alive, not
+/// stuck (#657 step 2 review round 2, R2S-1).
+pub const PROGRESS_COMMIT_MS: u64 = 5 * 60 * 1000;
+
 /// How long the target has, after activation, to say it tried to start the
 /// replica, in milliseconds. After it the move needs recovery.
 pub const START_DEADLINE_MS: u64 = 10 * 60 * 1000;
@@ -75,6 +82,42 @@ pub struct Context<'a> {
 }
 
 /// The change that takes `record` one step further, if there is one.
+/// The progress to commit for a move whose target is importing its volumes:
+/// more bytes than the record holds, and the record unchanged for
+/// [`PROGRESS_COMMIT_MS`]. Not once the copy is in: the move advances then.
+fn progress_due(record: &MoveRecord, context: &Context<'_>) -> Option<MoveChange> {
+    if record.phase != MovePhase::SourceFenced || !record.carries_volumes {
+        return None;
+    }
+    let mut bytes = None;
+    for report in context.reports {
+        match report {
+            MoveReport::Imported { id, node, .. } if *id == record.id && *node == record.target => {
+                return None;
+            }
+            MoveReport::Importing {
+                id,
+                node,
+                bytes: written,
+            } if *id == record.id && *node == record.target => {
+                bytes = bytes.max(Some(*written));
+            }
+            _ => {}
+        }
+    }
+    let bytes = bytes.filter(|bytes| *bytes > record.imported_bytes)?;
+    (context
+        .now_unix_ms
+        .saturating_sub(record.changed_at_unix_ms)
+        >= PROGRESS_COMMIT_MS)
+        .then_some(MoveChange::Progress {
+            id: record.id,
+            epoch: record.epoch,
+            bytes,
+            at_unix_ms: context.now_unix_ms,
+        })
+}
+
 pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
     let advance = |to: MovePhase| MoveChange::Advance {
         id: record.id,
@@ -141,6 +184,22 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
                 context.source.describe()
             )));
         }
+        {
+            let refusal = context.reports.iter().find_map(|report| match report {
+                MoveReport::Refused { id, node, reason }
+                    if *id == record.id && (node == &record.source || node == &record.target) =>
+                {
+                    Some(format!("{node} can't take part: {reason}"))
+                }
+                _ => None,
+            });
+            if let Some(reason) = refusal {
+                return Some(cancel(reason));
+            }
+        }
+        if let Some(progress) = progress_due(record, &context) {
+            return Some(progress);
+        }
         if waited > PREPARE_DEADLINE_MS {
             let why = match record.phase {
                 MovePhase::Requested => format!("target {} never said it was ready", record.target),
@@ -193,8 +252,15 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
             node: record.source.clone(),
         })
         .then(|| advance(MovePhase::SourceFenced)),
-        // A replica with no managed volume has no state to carry.
-        MovePhase::SourceFenced => Some(advance(MovePhase::StateReady)),
+        // A replica with no managed volume has no state to carry; one with
+        // volumes waits for the target's durable, verified copy.
+        MovePhase::SourceFenced => (!record.carries_volumes
+            || seen(MoveReport::Imported {
+                id: record.id,
+                epoch: record.epoch,
+                node: record.target.clone(),
+            }))
+        .then(|| advance(MovePhase::StateReady)),
         MovePhase::StateReady => Some(advance(MovePhase::ActivationAuthorised)),
         MovePhase::ActivationAuthorised => {
             if seen(MoveReport::Started {
@@ -261,9 +327,13 @@ mod tests {
             epoch: 4,
             spec_fingerprint: "v1".into(),
             phase,
+            carries_volumes: false,
+            volumes: Vec::new(),
             requested_by: "alice".into(),
             requested_at_unix_ms: 1_000,
             changed_at_unix_ms: 1_000,
+            imported_bytes: 0,
+            sized_volumes: false,
             reason: None,
             stopped_in: None,
         }
@@ -298,7 +368,7 @@ mod tests {
             MoveChange::Cancel { .. } => Some(MovePhase::Cancelled),
             MoveChange::RecoveryRequired { .. } => Some(MovePhase::RecoveryRequired),
             MoveChange::Resolve { .. } => Some(MovePhase::Released),
-            MoveChange::Request { .. } => None,
+            MoveChange::Request { .. } | MoveChange::Progress { .. } => None,
         }
     }
 
@@ -326,6 +396,146 @@ mod tests {
                 context(&prepared, 2_000)
             )),
             None
+        );
+    }
+
+    /// #657 step 2 review round 2, R2S-1: an import that keeps copying for
+    /// 45 minutes is committed to the record every few minutes, so a clock
+    /// read from the record's `changed_at` (a new leader's, or a cap on how
+    /// long a move may wait before activation) never sees it stall; and it
+    /// is never cancelled while it copies.
+    #[test]
+    fn an_import_that_keeps_copying_for_45_minutes_stays_alive_in_the_record() {
+        let mut moves = crate::moves::Moves::default();
+        let mut moving = record(MovePhase::SourceFenced);
+        moving.carries_volumes = true;
+        moving.volumes = vec!["/data".into()];
+        moves.records.insert(moving.id, moving);
+        let minute = 60_000;
+        let start = 1_000;
+        for elapsed in 1..=45 {
+            let now = start + elapsed * minute;
+            let reports = BTreeSet::from([MoveReport::Importing {
+                id: MoveId(1),
+                node: NodeId("b".into()),
+                bytes: elapsed * (1 << 30),
+            }]);
+            // The leader's own clock restarts on every bit of progress, so
+            // the phase has waited at most a minute.
+            let context = Context {
+                waited_ms: minute,
+                ..context(&reports, now)
+            };
+            let current = moves.records[&MoveId(1)].clone();
+            match next(&current, context) {
+                None => {}
+                Some(change @ MoveChange::Progress { .. }) => {
+                    // Only a request reads its admission.
+                    let unread = crate::moves::Admission {
+                        placed_on: None,
+                        spec_fingerprint: None,
+                        managed_volumes: false,
+                        volume_sharers: false,
+                        volumes: Vec::new(),
+                        sized_volumes: false,
+                        host_paths: false,
+                        daemon_set: false,
+                        target_retired: false,
+                        target_cordoned: false,
+                        rollout_in_flight: false,
+                        max_unavailable: 1,
+                        others_unavailable: 0,
+                    };
+                    moves.apply(&change, &unread).unwrap();
+                }
+                Some(other) => panic!("minute {elapsed}: {other:?}"),
+            }
+            let record = &moves.records[&MoveId(1)];
+            assert_eq!(record.phase, MovePhase::SourceFenced);
+            assert!(
+                now - record.changed_at_unix_ms <= PROGRESS_COMMIT_MS + minute,
+                "minute {elapsed}: the record last changed {} ms ago",
+                now - record.changed_at_unix_ms
+            );
+        }
+        assert!(moves.records[&MoveId(1)].imported_bytes >= 40 * (1 << 30));
+    }
+
+    #[test]
+    fn progress_is_not_committed_once_the_copy_is_in_or_when_it_stalls() {
+        let mut moving = record(MovePhase::SourceFenced);
+        moving.carries_volumes = true;
+        moving.imported_bytes = 100;
+        let now = 1_000 + PROGRESS_COMMIT_MS;
+        let stalled = BTreeSet::from([MoveReport::Importing {
+            id: MoveId(1),
+            node: NodeId("b".into()),
+            bytes: 100,
+        }]);
+        assert_eq!(next(&moving, context(&stalled, now)), None);
+        let done = BTreeSet::from([
+            MoveReport::Importing {
+                id: MoveId(1),
+                node: NodeId("b".into()),
+                bytes: 200,
+            },
+            MoveReport::Imported {
+                id: MoveId(1),
+                epoch: 4,
+                node: NodeId("b".into()),
+            },
+        ]);
+        assert_eq!(
+            to(next(&moving, context(&done, now))),
+            Some(MovePhase::StateReady)
+        );
+    }
+
+    /// #657 step 2 review round 2 (S2-1, S2-4): a node that can't carry
+    /// the move's volumes (a source whose volume isn't a plain directory, or
+    /// that won't serve without node certificates; a target on Btrfs) says
+    /// so before the source stops, and the move is cancelled at once, not
+    /// after a stop and a deadline.
+    #[test]
+    fn a_node_that_refuses_before_the_stop_cancels_the_move() {
+        let refused = |node: &str| {
+            BTreeSet::from([MoveReport::Refused {
+                id: MoveId(1),
+                node: NodeId(node.into()),
+                reason: "its volume /data isn't a plain directory".into(),
+            }])
+        };
+        // A target can also find out only once the source has stopped (a
+        // volume whose files can't fit its size, review T5): the move is
+        // still cancelled before activation, and the source runs it again.
+        for phase in [
+            MovePhase::Requested,
+            MovePhase::Prepared,
+            MovePhase::SourceFenced,
+            MovePhase::StateReady,
+        ] {
+            for node in ["a", "b"] {
+                let reports = refused(node);
+                let change = next(&record(phase), context(&reports, 2_000));
+                assert_eq!(
+                    to(change.clone()),
+                    Some(MovePhase::Cancelled),
+                    "{phase} {node}"
+                );
+                let Some(MoveChange::Cancel { reason, .. }) = change else {
+                    unreachable!()
+                };
+                assert!(reason.contains("plain directory"), "{reason}");
+            }
+        }
+        let other_node = refused("c");
+        assert_eq!(
+            to(next(
+                &record(MovePhase::Requested),
+                context(&other_node, 2_000)
+            )),
+            None,
+            "only the move's own nodes can refuse it"
         );
     }
 
@@ -558,5 +768,28 @@ mod tests {
             ..context(&none, 10 * PREPARE_DEADLINE_MS)
         };
         assert_eq!(to(next(&old, fresh)), None);
+    }
+
+    #[test]
+    fn a_move_carrying_volumes_activates_only_once_the_target_has_its_copy() {
+        let mut moving = record(MovePhase::SourceFenced);
+        moving.carries_volumes = true;
+        let none = BTreeSet::new();
+        assert_eq!(to(next(&moving, context(&none, 2_000))), None);
+        let wrong_epoch = BTreeSet::from([MoveReport::Imported {
+            id: MoveId(1),
+            epoch: 3,
+            node: NodeId("b".into()),
+        }]);
+        assert_eq!(to(next(&moving, context(&wrong_epoch, 2_000))), None);
+        let imported = BTreeSet::from([MoveReport::Imported {
+            id: MoveId(1),
+            epoch: 4,
+            node: NodeId("b".into()),
+        }]);
+        assert_eq!(
+            to(next(&moving, context(&imported, 2_000))),
+            Some(MovePhase::StateReady)
+        );
     }
 }

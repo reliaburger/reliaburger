@@ -477,6 +477,12 @@ pub struct Compatibility {
 /// `author` (its token's kind and an agent's sponsor) in `FaultRequest`,
 /// the fault registry's `FaultRule` and every `FaultSummary` nodes exchange
 /// when they route, list or clear faults.
+/// Managed-volume removal (#2121): `managed_volumes` and `stopped` in the
+/// desired-apps answer (`DesiredAppEvidence`), which a node reads before it
+/// removes a volume, and `retiring` in a volume's provisioning record. An
+/// older leader leaves `managed_volumes` out, which would read as no app
+/// declaring any volume, so its answer must never reach a newer node.
+///
 /// A sidecar's own stop settings (#1315): `stop_signal`, `stop_grace`,
 /// `pre_stop` and `pre_stop_timeout` on `SidecarSpec`, in every applied
 /// config the council stores and every app spec nodes exchange, and the
@@ -501,7 +507,22 @@ pub struct Compatibility {
 /// `epochs`, `moves` and `move_generation` in `NodeAssignments`, and
 /// `POST /v1/moves/report` between nodes. A node's `move-fence.json` is new
 /// durable node state at schema 1, with the council generation it belongs
-/// to.
+/// to. Step 2 adds `MoveRecord::carries_volumes` and `volumes`, the
+/// `Imported`, `Importing` and `Refused` reports, the request's `transport`,
+/// `MoveChange::Progress` and `MoveRecord::imported_bytes`,
+/// each order's `volumes` and `peer`, and the node-to-node
+/// `GET /v1/moves/{id}/volumes[/chunk]` a target fetches a source's frozen
+/// copy over.
+/// Step 3 adds the source's tombstone ledger, `move-tombstones.json` in a
+/// node's state directory (schema 1).
+/// It also adds each file entry's `allocated` bytes and `size_bytes` to a
+/// volume manifest (under its digest), `size_bytes` to the import receipt,
+/// `MoveRecord::sized_volumes` and `MoveOrder::sized`, and drops the
+/// `SizedVolume` refusal: every backend moves. Step 4 adds
+/// `DrainRecord::move_volumes` and `RaftRequest::DrainStart::move_volumes`
+/// (`relish drain --move-volumes`), `DrainStatus::moving_cold`, and a
+/// `StepHolder::Move` step in an app's `rollouts.relocating` for every cold
+/// move.
 ///
 /// The cordon record (#2106): `DesiredState::cordons` (no serde default),
 /// each mark with its `set_by` and `set_at_unix_ms`, `RaftRequest::Cordon`
@@ -532,6 +553,11 @@ pub struct Compatibility {
 /// Drains in the timeline (#659): the `drain` event kind, which nodes
 /// exchange in `GET /v1/events` and a follower can't decode before this
 /// release. Nothing durable carries it: the audit log never records one.
+/// One record for a forwarded call (#3143): a follower's forward to the
+/// leader carries `x-reliaburger-forwarded-client`, and the leader's answer
+/// `x-reliaburger-audited-by` once it has recorded the call; a follower that
+/// gets it records nothing. Neither header changes what an older node does,
+/// and this bump already keeps one out of the cluster.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

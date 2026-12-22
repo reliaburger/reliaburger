@@ -27,14 +27,17 @@
 pub mod fence;
 pub mod node;
 pub mod plan;
+pub mod serving;
+pub mod tombstones;
 pub mod types;
+pub mod volume;
 
 #[cfg(test)]
 mod model_tests;
 
 pub use types::{
     Admission, Applied, MoveChange, MoveCommand, MoveId, MoveListing, MoveMode, MovePhase,
-    MoveRecord, MoveRefusal, Moves, Replica,
+    MoveRecord, MoveRefusal, Moves, Replica, VolumeTransport,
 };
 
 /// What the council tells `node` about moves with its placements: the
@@ -64,21 +67,65 @@ pub fn node_view(
         })
         .collect();
     let mut moves = node::NodeMoves::default();
-    for record in state.moves.live() {
-        let order = || node::MoveOrder {
+    for record in state.moves.records.values() {
+        let volumes = || record.volumes.clone();
+        let order = |peer: &crate::meat::NodeId| node::MoveOrder {
             id: record.id,
             replica: record.replica.clone(),
             epoch: record.epoch,
             phase: record.phase,
+            volumes: volumes(),
+            peer: Some(peer.clone()),
+            sized: record.sized_volumes,
         };
-        if &record.source == node {
-            moves.outgoing.push(order());
+        let live = !record.phase.is_finished();
+        // A source also hears of a move that has just ended, so it labels
+        // its old copy as a tombstone even when the move finished between
+        // two of its polls.
+        // ... and of one waiting for an operator's recovery, whose old copy
+        // it must keep however old its tombstone is.
+        let handed_on = record.carries_volumes
+            && matches!(
+                record.phase,
+                MovePhase::Completed | MovePhase::Released | MovePhase::RecoveryRequired
+            );
+        if &record.source == node && (live || handed_on) {
+            moves.outgoing.push(order(&record.target));
         }
-        if &record.target == node {
-            moves.incoming.push(order());
+        // A target hears of a move that carried volumes for as long as the
+        // replica is placed on it after activation, whatever became of the
+        // move (released, or needing recovery), so it always switches the
+        // copy in before the replica starts; and of a cancelled one, so it
+        // clears what it staged.
+        let placed_here = state
+            .scheduling
+            .get(&record.replica.app)
+            .is_some_and(|placements| {
+                placements.iter().any(|placement| {
+                    placement.ordinal == record.replica.ordinal && &placement.node_id == node
+                })
+            });
+        let switch_owed = record.carries_volumes && record.phase.past_activation() && placed_here;
+        let staging_to_clear = record.carries_volumes && record.phase == MovePhase::Cancelled;
+        if &record.target == node && (live || switch_owed || staging_to_clear) {
+            moves.incoming.push(order(&record.source));
         }
     }
     (grants, moves)
+}
+
+/// The nodes whose copy of `app`'s volumes a move holds: the source and
+/// target of each move of the app that holds its replica (in flight, or
+/// needing recovery). Sorted, without repeats.
+pub fn moving_copies(moves: &Moves, app: &crate::meat::types::AppId) -> Vec<String> {
+    let mut nodes: Vec<String> = moves
+        .held_of(app)
+        .filter_map(|replica| moves.latest_for(replica))
+        .flat_map(|record| [record.source.0.clone(), record.target.0.clone()])
+        .collect();
+    nodes.sort();
+    nodes.dedup();
+    nodes
 }
 
 /// Which council a node's move fence belongs to: its root CA and its
@@ -110,4 +157,56 @@ pub fn rollout_in_flight(
         .rollouts
         .get(app)
         .is_some_and(|rollouts| rollouts.active.is_some())
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+    use crate::meat::NodeId;
+    use crate::meat::types::AppId;
+
+    fn with_move(phase: MovePhase) -> crate::council::types::DesiredState {
+        let mut state = crate::council::types::DesiredState::default();
+        let record = MoveRecord {
+            id: MoveId(4),
+            replica: Replica {
+                app: AppId::new("db", "default"),
+                ordinal: 0,
+            },
+            source: NodeId("a".into()),
+            target: NodeId("b".into()),
+            mode: MoveMode::Cold,
+            epoch: 2,
+            spec_fingerprint: "v1".into(),
+            phase,
+            carries_volumes: true,
+            volumes: vec!["/data".into()],
+            requested_by: "alice".into(),
+            requested_at_unix_ms: 1,
+            changed_at_unix_ms: 1,
+            imported_bytes: 0,
+            sized_volumes: false,
+            reason: None,
+            stopped_in: None,
+        };
+        state.moves.records.insert(record.id, record);
+        state
+    }
+
+    /// #657 step 3: a source keeps its tombstone while the move waits for an
+    /// operator's recovery, so it must hear of that move, and of one that has
+    /// just ended (to label its old copy), but not of one long cancelled.
+    #[test]
+    fn a_source_hears_of_a_volume_move_that_needs_recovery_or_has_just_ended() {
+        let source = NodeId("a".into());
+        for (phase, heard) in [
+            (MovePhase::RecoveryRequired, true),
+            (MovePhase::Completed, true),
+            (MovePhase::Released, true),
+            (MovePhase::Cancelled, false),
+        ] {
+            let (_, moves) = node_view(&with_move(phase), &source);
+            assert_eq!(!moves.outgoing.is_empty(), heard, "{phase}");
+        }
+    }
 }

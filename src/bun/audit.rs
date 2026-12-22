@@ -311,10 +311,32 @@ pub struct AuditNote {
     pub details: BTreeMap<String, String>,
 }
 
+/// Where the request being handled came from, for its audit record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestOrigin {
+    /// The client's address. For a request a peer node forwarded, the
+    /// client that asked that node, as the node passed it on.
+    pub caller: Option<SocketAddr>,
+    /// The peer node that forwarded the request here, when its TLS client
+    /// certificate proved which node it is (#3143). `None` for a request a
+    /// client sent straight here, whatever headers it set.
+    pub forwarded_by: Option<String>,
+}
+
+/// What handling one request left for its audit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestAudited {
+    /// What the handler added through [`annotate`].
+    pub note: AuditNote,
+    /// Whether a record of the request reached the durable audit log.
+    pub recorded: bool,
+}
+
 /// What the API knows about the request being handled, for audit.
 struct RequestAudit {
-    caller: Option<SocketAddr>,
+    origin: RequestOrigin,
     note: std::cell::RefCell<AuditNote>,
+    recorded: std::cell::Cell<bool>,
 }
 
 tokio::task_local! {
@@ -325,23 +347,28 @@ tokio::task_local! {
     static REQUEST: RequestAudit;
 }
 
-/// Run `future`, the handling of one request from `caller`, and return its
-/// output with whatever the handler added through [`annotate`].
+/// Run `future`, the handling of one request from `origin`, and return its
+/// output with whatever the handler added through [`annotate`] and whether
+/// it recorded the request ([`mark_recorded`]).
 pub async fn scope_request<F: std::future::Future>(
-    caller: Option<SocketAddr>,
+    origin: RequestOrigin,
     future: F,
-) -> (F::Output, AuditNote) {
+) -> (F::Output, RequestAudited) {
     let request = RequestAudit {
-        caller,
+        origin,
         note: std::cell::RefCell::new(AuditNote::default()),
+        recorded: std::cell::Cell::new(false),
     };
     REQUEST
         .scope(request, async move {
             let output = future.await;
-            let note = REQUEST
-                .try_with(|request| request.note.take())
+            let audited = REQUEST
+                .try_with(|request| RequestAudited {
+                    note: request.note.take(),
+                    recorded: request.recorded.get(),
+                })
                 .unwrap_or_default();
-            (output, note)
+            (output, audited)
         })
         .await
 }
@@ -358,7 +385,25 @@ pub fn annotate_workload(app: &str, namespace: &str) {
 
 /// The address of the client whose request is being handled, when known.
 pub fn caller_address() -> Option<SocketAddr> {
-    REQUEST.try_with(|request| request.caller).ok().flatten()
+    REQUEST
+        .try_with(|request| request.origin.caller)
+        .ok()
+        .flatten()
+}
+
+/// The peer node that forwarded the request being handled, when its TLS
+/// certificate proved it ([`RequestOrigin::forwarded_by`]).
+pub fn forwarded_by() -> Option<String> {
+    REQUEST
+        .try_with(|request| request.origin.forwarded_by.clone())
+        .ok()
+        .flatten()
+}
+
+/// Note that a record of the request being handled reached the durable
+/// audit log. Outside a request it does nothing.
+pub fn mark_recorded() {
+    let _ = REQUEST.try_with(|request| request.recorded.set(true));
 }
 
 /// Add `note` to the audit record of the request being handled. Fields it
@@ -1163,7 +1208,11 @@ mod tests {
     #[tokio::test]
     async fn a_request_scope_carries_the_caller_and_collects_notes() {
         let caller: SocketAddr = "198.51.100.4:4000".parse().unwrap();
-        let (seen, note) = scope_request(Some(caller), async {
+        let origin = RequestOrigin {
+            caller: Some(caller),
+            forwarded_by: None,
+        };
+        let (seen, audited) = scope_request(origin, async {
             annotate(AuditNote {
                 namespace: Some("team-a".to_string()),
                 ..AuditNote::default()
@@ -1176,11 +1225,31 @@ mod tests {
         })
         .await;
         assert_eq!(seen, Some(caller));
+        let note = audited.note;
         assert_eq!(note.namespace.as_deref(), Some("team-a"));
         assert_eq!(note.details.get("node").map(String::as_str), Some("node-2"));
+        assert!(!audited.recorded);
         // Outside a request there is no caller, and notes go nowhere.
         assert_eq!(caller_address(), None);
         annotate(AuditNote::default());
+    }
+
+    /// #3143: code inside a request a peer node proved it forwarded can name
+    /// that node, and the scope reports whether a record reached the log.
+    #[tokio::test]
+    async fn a_request_scope_names_the_forwarding_node_and_whether_it_recorded() {
+        let origin = RequestOrigin {
+            caller: None,
+            forwarded_by: Some("node-2".to_string()),
+        };
+        let (seen, audited) = scope_request(origin, async {
+            mark_recorded();
+            forwarded_by()
+        })
+        .await;
+        assert_eq!(seen.as_deref(), Some("node-2"));
+        assert!(audited.recorded);
+        assert_eq!(forwarded_by(), None);
     }
 
     #[test]

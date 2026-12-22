@@ -69,9 +69,9 @@ Summary: 1 critical, 2 warning, 1 unknown, 2 OK
 
 A check that had nothing to look at gives no row: `gitops` without a GitOps
 configuration, `policies` without a policy, `os` on nodes that aren't
-appliances. `exports`, `images`, `rollouts` and `jobs` show up only when
-something is wrong. `runc` shows up only with a note, and the table prints it
-([a runc that loses exec exits](#a-runc-that-loses-exec-exits)).
+appliances. `exports`, `images`, `volumes`, `rollouts` and `jobs` show up
+only when something is wrong. `runc` shows up only with a note, and the table
+prints it ([a runc that loses exec exits](#a-runc-that-loses-exec-exits)).
 
 `--short` prints the counts and then only what isn't OK, each finding with its
 `next:` step. When everything is OK, it's the counts line alone, which suits a
@@ -506,6 +506,7 @@ means, the numbers that decide it and the line of code that does (see
 | `disk-high` | warning, critical | A filesystem is 85% full (critical at 95%) |
 | `export-failing` | warning | A node can't export its logs or metrics, so their caps and retention are on hold |
 | `image-collection-failing` | warning | A node's image collection keeps failing or being refused, so it removes no unpacked image; the finding says how many bytes the node's unpacked images take, counted as `du` counts them |
+| `volume-orphaned` | warning | A managed volume no app claims any more (its app was deleted, dropped it from its spec, or keeps its volume on another node) holds disk on its node; the finding names the node, the size and the `relish volumes delete` command that removes it |
 | `cert-expired` | critical | A certificate has expired |
 | `cert-expiring` | warning | A certificate expires within 14 days without healthy rotation |
 | `registry-lost-images` | critical | No live node holds every layer of an image |

@@ -43,9 +43,16 @@ Daemonising, detached sessions/groups and hand-off to external service managers
 are unsupported. Use Linux containers for those workloads. This is a cooperative
 lifecycle contract, not containment. Production process mode uses a durable
 foreground owner: intent precedes execution, and startup reconciles every launch
-before adopting workloads or allowing replacements. Missing owners retain
-uncertainty; completed jobs preserve their exit code even without an agent PID
-record. C34 still tracks remaining runtime/discovery recovery and qualification.
+before adopting workloads or allowing replacements. A missing owner whose
+workload still runs is resolved through the workload's cgroup, only when it is
+exactly the instance's own leaf: Bun sends the stop signal once the freezer
+reports the cgroup frozen (grace capped at 3 s, none on a forced kill), kills what is left, waits until the process group is gone
+(or its leader is a live process in another cgroup, a recycled ID), and retires
+the launch with an unknown exit code, so the instance starts again (#3070,
+#3086). Without a workload cgroup (macOS, rootless, cgroup v1), for runtime
+commands, and for processes that left the cgroup, a missing owner still
+retains uncertainty and refuses startup. Completed jobs preserve their exit code even without an
+agent PID record. C34 still tracks remaining runtime/discovery recovery and qualification.
 The broader process-isolation design below remains future work.
 
 **Key design decisions:**
@@ -197,6 +204,33 @@ maps it into the node range and prepares every read-write volume:
   detaches any staging point a crashed launch left, before removing it.
   Rootless Bun can't mount, so it only re-opens each path the same way just
   before `runc run`, and runc mounts it by name.
+- **Removing a managed volume** (#2121). Stop and delete keep volumes, so
+  `DELETE /v1/volumes/{namespace}/{app}?path=…&node=…` is the only way one
+  goes. The receiving node forwards it, with the caller's credential, to the
+  node named. That node refuses (409) while the desired state says an app
+  still claims its copy (`bun::volume_retirement::volume_ownership`: placed
+  there, waiting for room and returning there, or declared with no recorded
+  home). A stopped app's copy (`VolumeOwnership::Stopped`, from the
+  `stopped` flag in the desired-apps answer) may be removed, and the answer
+  says the app starts on an empty volume next time. Its agent refuses
+  while an instance of the app is on the node or another
+  operation holds the app's volumes; it reserves them with a `Remove`
+  `VolumeOperation`, which blocks starts like a restore. The removal itself
+  (`VolumeManager::retire_managed_volume`) takes the mount path exactly as
+  listed, walks to it with the provisioning walk in check mode, refuses
+  anything without a record, inside another volume, behind a symlink or with
+  a foreign mount inside it, sets `retiring` in the sidecar, deletes the
+  storage by backend, then the record and any empty parents. A sidecar with
+  `retiring` set is never provisioned over; running the removal again
+  finishes it. `GET /v1/volumes` lists a node's volumes (scope-filtered);
+  `relish volumes` and `relish wtf` (`volume-orphaned`) ask every node through
+  the relay and classify each copy with the same function. A scale-down
+  leaves the copies on the nodes it drops behind, and they're reported. A
+  cold move (#657) clears its source copy through the same removal once its
+  retention passes; until then, and while the target is filling, the move's
+  record has to make `volume_ownership` count both copies as claimed. A
+  drain (#656) changes no answer by itself: an app it waits for stays
+  placed, and one a forced drain stops reads as stopped.
 - **Runtime knobs** (#1122) are a second host-reaching field with the same
   double gate: `host-exec` at apply, and the node's `[runtime]` allowlist at
   admission (`WorkloadSupervisor::admit_runtime_knobs`, also run before each

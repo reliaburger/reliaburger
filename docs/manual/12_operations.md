@@ -564,7 +564,18 @@ rolls with at least 1. A few things follow:
 Some work can't move, and the drain names it instead of breaking it:
 
 - An app with a managed volume or a host path keeps its data on the node, so
-  it **blocks** the drain. Moving a volume app is #657's cold move.
+  it **blocks** the drain. With `relish drain NODE --move-volumes`, an app
+  with a managed volume **moves cold** instead: the leader requests a cold
+  move for each replica, one per app at a time, to a node the scheduler
+  would place it on that holds no replica of the app. The replica stops, its
+  volume travels, and it starts there (see "Moving a replica" above). Its
+  move is in `relish move status`, requested by `drain NODE`, and `relish
+  drain status` lists it as moving cold, with its move and phase, until the
+  move completes. A move that needs recovery holds the drain until you
+  resolve it. `--move-volumes` is your choice to stop a stateful app for the
+  move; a host path still blocks. With `--force` as well, a replica whose
+  move hasn't activated is stopped in place instead, its move cancelled; an
+  activated move is never interrupted.
 - A daemon set's copy **stays**: it runs on every node by design.
 - Job work isn't moved. The node takes no new grants. Chunks of a run that
   replays at least once (a task array, or a job with `replay_unknown`) go back
@@ -734,8 +745,43 @@ progress. After activation:
   would be without a move (a volume app waits for the node that holds its
   data, as it always does).
 
-The council refuses a move, and says why, for an app with a managed volume
-(carrying volumes comes in a later 0.4.1 step), one that reads a host path,
+A replica with a managed volume carries it: once the source has stopped,
+the target copies the volume from the source over the cluster's node
+certificates, checks every file against the source's digest, and only then
+lets the move activate; the source keeps its old copy as
+`<volume>.move-tombstone-<id>-e<epoch>` beside the volume until a day after
+the move completed, then removes it (sooner with `relish volumes delete`,
+and not while an instance of the app runs on that node). A move that didn't
+complete (released because its target was lost, or waiting for you to
+resolve it) keeps its tombstone until you remove it: it may be the only good
+copy. A tombstone the node never recorded (it crashed straight after the
+rename) also stays until you remove it, and so does one whose move the node
+never saw complete (it was down while 50 later moves finished, so the
+council no longer lists it), or a released move's tombstone after a later
+move of the replica completed. `relish volumes` lists them all. Every kind of
+managed volume moves: a plain directory, a loop-ext4 volume or a Btrfs
+subvolume with a quota. The target gives the copy the kind a new volume of
+that size would get on it (so a loop volume moved onto a Btrfs node becomes
+a subvolume with the same quota), and refuses a sized volume it can't
+enforce (a node without root), before anything stops. A moved
+file never keeps its setuid or setgid bits; sockets and FIFOs stay behind
+(the app makes them again), and extended attributes, ACLs and modification
+times aren't carried yet. Without node certificates a cluster can't tell
+which node asks for a volume, so there the council refuses to start a volume
+move, and a source refuses to serve one. On a development cluster you can
+opt in with `[security] allow_insecure_volume_transfer = true` on every node
+(the leader checks it to admit the move, the source to serve the volume);
+never set it in production. Each node checks before anything stops: a
+source whose volume it can't serve, or a target that can't take it, refuses
+the move and the council cancels it with the reason, while the replica keeps
+running where it was. A copy left half-moved by a move that ended oddly is
+kept as `<volume>.move-orphan-<id>`. It may be incomplete (an import can stop
+part-way), so check it before you rely on it: `relish volumes` lists it and `relish
+volumes delete` removes it once you're sure you don't need it.
+
+The council refuses a move, and says why, for a volume app with another
+replica on the source or the target (a volume belongs to its app on each
+node), one that reads a host path,
 a daemon set, an app whose rollout is in flight, a replica already moving,
 and a target that's retired or cordoned; `relish move` also refuses a target
 gossip doesn't see alive. An app may have as many replicas moving at once as

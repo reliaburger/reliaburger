@@ -1141,6 +1141,7 @@ mod tests {
     /// What the scheduler holds for `app` in `default`.
     fn held(app: &str, wanted: u32, placed: u32) -> DesiredAppEvidence {
         DesiredAppEvidence {
+            moving_copies: Vec::new(),
             owner: None,
             app: app.to_string(),
             namespace: "default".to_string(),
@@ -1161,6 +1162,8 @@ mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             volume_homes: Vec::new(),
+            managed_volumes: Vec::new(),
+            stopped: false,
             cpu_autoscale: None,
         }
     }

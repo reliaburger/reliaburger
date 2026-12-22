@@ -23,7 +23,7 @@ pub use model::{
     ExportHoldObservation, FaultObservation, GitOpsObservation, HealthObservation,
     ImageCollectionObservation, IsolationObservation, JobWaitObservation, LatencyObservation,
     LaunchFailureObservation, LogObservation, NodeGitOpsDifference, NodeGitOpsUnreadable,
-    NodeIsolation, NodeObservation, RegistryObservation, ReplicaObservation, RestartObservation,
+    NodeIsolation, NodeObservation, OrphanVolumeObservation, RegistryObservation, ReplicaObservation, RestartObservation,
     ServiceObservation, SidecarObservation, TokenObservation, WtfCause, WtfFinding, WtfInputs,
     WtfOk, WtfReport, WtfSummary, WtfUnknown,
 };

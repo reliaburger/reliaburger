@@ -3,7 +3,9 @@
 
 A nightly runs the long tiers on the current tip of a train, one after
 another on the quiet host: the power-cut and reboot runs, the V02 and jobs
-fast soaks and, for a release that needs the full gate, the 8-hour job final.
+fast soaks, 0.4.1's new gate lanes on probation (operations, by hand, SSH
+setup: recorded, never deciding the verdict) and, for a release that needs
+the full gate, the 8-hour job final.
 It runs only when a release is close: the evening before a planned freeze,
 `arm` loads a launchd job for that one night, which disarms itself after it
 runs, whatever the result (maintainer decision, 20 November 2026, #1721).
@@ -98,6 +100,19 @@ GATE_TIERS = {
     "full": (POWER_CUT, V02_FAST, JOBS_FAST, JOBS_FINAL),
 }
 SOAKS = (V02_FAST, JOBS_FAST, JOBS_FINAL)
+# 0.4.1's new gate lanes (#3072), on probation: each runs against the
+# night's staged build on Lima VMs of its own, after the fast soaks and
+# before the job final, and its result is recorded but never decides the
+# night's verdict, nor stops the final. Proving a fix
+# (qualify-agent-patch.sh) isn't one: its full Rust build needs a quiet host.
+OPERATIONS = "operations"
+BY_HAND = "by-hand"
+SSH_SETUP = "ssh-setup"
+PROBATION = {
+    OPERATIONS: ("qualify-operations.sh",),
+    BY_HAND: ("qualify-by-hand.sh",),
+    SSH_SETUP: ("qualify-ssh-setup.sh", "--agent-cloud-init"),
+}
 PASS, FAIL, NOT_RUN = "pass", "fail", "not run"
 
 
@@ -112,12 +127,20 @@ def plan_steps(gate, commit, run_dir, checkout, iterations, staged, soak_bun):
     run_dir = Path(run_dir)
     steps = [(POWER_CUT, [str(scripts / "qualify-power-cut-reboot.sh"), "--commit", commit,
                           "--iterations", str(iterations), "--record-dir", str(run_dir / POWER_CUT)], "")]
-    for name in GATE_TIERS[gate][1:]:
+    names = [name for name in GATE_TIERS[gate][1:] if name != JOBS_FINAL]
+    names += list(PROBATION) + [name for name in GATE_TIERS[gate] if name == JOBS_FINAL]
+    for name in names:
         if staged is None:
             steps.append((name, None, f"no staged build of {commit[:12]} (--base-url, --qualified-digest)"))
             continue
         if name == JOBS_FINAL and not soak_bun:
             steps.append((name, None, "the job final needs --soak-bun"))
+            continue
+        if name in PROBATION:
+            script, *flags = PROBATION[name]
+            steps.append((name, [str(scripts / script), "--base-url", staged[0],
+                                 "--qualified-digest", staged[1], *flags,
+                                 "--record", str(run_dir / f"{name}.md")], "probation"))
             continue
         script = "qualify-sustained.sh" if name == V02_FAST else "qualify-jobs-sustained.sh"
         tier = "final" if name == JOBS_FINAL else "fast"
@@ -141,7 +164,8 @@ def run_tiers(steps, runner, clock=time.monotonic, load=os.getloadavg):
         if argv is None:
             results.append(dict(name=name, status=NOT_RUN, seconds=0, note=note))
             continue
-        if name == JOBS_FINAL and any(result["status"] != PASS for result in results):
+        if name == JOBS_FINAL and any(result["status"] != PASS for result in results
+                                      if result["name"] not in PROBATION):
             results.append(dict(name=name, status=NOT_RUN, seconds=0,
                                 note="skipped: an earlier tier didn't pass"))
             continue
@@ -186,7 +210,8 @@ def render_readme(record):
     for tier in record["tiers"]:
         minutes = f"{tier['seconds'] // 60} min" if tier["seconds"] else ""
         loads = f"{tier['load_before']} / {tier['load_after']}" if "load_before" in tier else ""
-        lines.append(f"| `{tier['name']}` | {tier['status']} | {minutes} | {loads} | {tier.get('note', '')} |")
+        status = f"{tier['status']} (probation)" if tier["name"] in PROBATION else tier["status"]
+        lines.append(f"| `{tier['name']}` | {status} | {minutes} | {loads} | {tier.get('note', '')} |")
     lines += ["", "Each tier's own record is beside this file. A failure is triaged the day it's",
               "seen: a product bug gets an issue and a fix on the train; anything that passes",
               "on a re-run goes in docs/flakes.md.", ""]

@@ -847,6 +847,18 @@ stays where it is, gained one rule: a placement on a drained node stays if
 its app doesn't move, unless the node has gone, when it's lost like any
 other dead node's.
 
+With cold moves (#657), a volume app needn't wait. `relish drain NODE
+--move-volumes` adds a fourth answer, `AppDrain::ColdMoves`, and the leader's
+scheduler asks the council for a cold move of each such replica, one per
+app at a time, to the emptiest node its own filter admits. It's an opt-in,
+not the default: a cold move stops the app while its volume travels, and
+that's a choice the operator makes, not one a drain makes for them. The
+move holds a step in the same per-app ledger a drain's and a rollout's
+steps spend, so a drain never moves more of an app at once than its
+`max_unavailable`. And the drain isn't done until each move has completed,
+because a move that activated and then failed leaves the replica somewhere
+the operator needs to look.
+
 `--force` changes that for the blocked ones. A forced replica fails `keeps`,
 and the app's replica target drops by one for every forced stop recorded
 against it (`forced_stop_count`). Without that second part, the pass would
@@ -2173,3 +2185,195 @@ the node's fence now records which council its epochs belong to, the root
 CA and the recovery epoch, so a council recovered from an old backup, whose
 epochs start again from zero, doesn't find every replica a node once gave up
 stripped from it forever.
+
+### Carrying the data
+
+Step 2 is the bytes, and it reuses every idea from step 1: nothing counts
+until it's durable, and every step can be repeated after a crash.
+
+The source's copy is frozen the moment the replica stops, so the source can
+describe it exactly: `moves::volume::build_manifest` walks the volume and
+writes down every directory, file and symlink, with its mode, owner, size and
+SHA-256, and which files are hard links of each other. The manifest names the
+move and its epoch and carries a digest over all of it, so a target can't be
+handed a manifest for another move, or one altered on the way.
+
+The target treats that manifest as hostile until proven otherwise.
+`VolumeManifest::validate` refuses, before a single byte is written, any path
+that's absolute, has a `..` in it, goes through a symlink, or names a symlink
+pointing outside the volume. Then `import` writes into a staging directory
+next to the volume, never the volume itself, checks each file's digest as it
+arrives (a file changed in place to the same size and the same mtime is
+caught, which is why the issue says "never size-and-mtime alone"), syncs every
+file and every directory, and only then writes a receipt. The receipt is the
+whole point. A crash anywhere before it leaves staging that means nothing;
+the next attempt deletes it and starts again. A crash after it leaves a
+complete copy that the next pass picks up as done.
+
+The source's side of the conversation has its own trap. A target asks for
+"bytes 0 to 1 MiB of `pg/base/1`", and a naive server would open
+`volume/pg/base/1`. If `pg` were a symlink to `/etc`, that's a read outside
+the volume. So `read_chunk` opens every path component relative to the one
+before with `O_NOFOLLOW`, using `nix::fcntl::openat`: the kernel, not a
+string check, guarantees the path never leaves the directory it started in.
+
+At activation, `switch` makes the copy live with two renames: whatever was at
+the live name moves aside, labelled with the move, and the staging takes its
+place. A rename is atomic, so at every instant the live name points at one
+complete copy or another, and `switch` is written so running it again
+finishes whatever a crash interrupted. The source never deletes its copy:
+it renames it to a tombstone labelled with the move and its epoch, and its
+`.volume.json` record goes with it, so no record is left claiming a volume
+that isn't there.
+
+There's a small Rust lesson in how the target fetches chunks. The import is
+blocking file I/O, so it runs on `spawn_blocking`, but each chunk comes over
+HTTP, which is async. The blocking thread calls back into the runtime with
+`Handle::block_on`, which is allowed on a thread `spawn_blocking` started and
+would deadlock on one of the runtime's own worker threads. The import never
+holds the reconciler up: it runs in the background, and the reconciler
+reports `Imported` on the pass after it finishes.
+
+Review found the gaps a first version of this always has, and each one was
+a way to lose or leak the very data the move exists to keep:
+
+- **A plain directory can be mistaken for a missing volume.** The target
+  makes a volume the first time a replica starts. A copy switched in
+  without a record looked like nothing at all to the volume code, and on a
+  node that would make a loop-ext4 or Btrfs volume, it would have made a
+  new, empty one over the data. Now the switch writes a plain-directory
+  record, an app whose volume has a size is refused until step 3, and
+  `create_managed_volume` refuses (`MovePending`) to make a volume while a
+  moved copy waits beside it.
+- **A move can end before the target hears of it.** If the leader released
+  the move between activation and the target's next poll, the target never
+  saw an order to switch and started the replica on an empty volume. Now a
+  target hears of an activated volume move for as long as the replica is
+  placed on it, whatever phase the move has reached.
+- **A deadline measured in seconds punishes a large volume.** The import
+  now reports the bytes it has written (`Importing`), and the leader's
+  clock for the phase starts again whenever that number grows. Only a
+  stall times out, not a large volume.
+- **Who is asking?** The source serves a volume to the node whose
+  certificate says it's the target. A cluster without node certificates
+  can't tell, so there the council refuses a volume move before it starts.
+  The leader stamps each request with what it sees (a small enum,
+  `VolumeTransport`, which every request has to carry, so the compiler
+  catches any new way to ask for a move that forgets to say), and the
+  source checks again. Development clusters opt in with
+  `[security] allow_insecure_volume_transfer`.
+- **A file can carry more than its bytes.** A setuid binary copied from a
+  peer would run as its owner on this node, so the import clears the
+  setuid and setgid bits.
+
+Why put the transport in the request instead of having the council look it
+up? The council's state machine must decide the same way on every member,
+from the log alone. A node's config isn't in the log, so the leader that
+reads its config writes what it saw into the entry, and every member then
+decides from the entry.
+
+A second round of review found that the fixes had sharp edges of their own:
+
+- **A refusal that waits for the stop costs downtime.** A source that
+  couldn't serve its volume only found out when the target asked for it,
+  after the replica had stopped, and the move then sat until its deadline.
+  Now each node vets a new move before anything stops (`MoveGuard::vet`
+  runs before the fence is written). A node that can't take part reports
+  `Refused` with a reason: a refusing source never fences, and the leader
+  cancels the move while the replica is still running.
+- **A backstop that never lets go.** Refusing to make a volume while any
+  moved copy sat staged beside it was right while a move still owed the
+  switch. It was wrong forever after, once the move's record had left the
+  council's window or the app had been deleted and made again. Now the
+  refusal holds only while the node's latest poll lists a move that owes
+  the switch. Any other staging is renamed aside as an ordinary listed
+  volume, `<volume>.move-orphan-<id>`, which the operator can remove.
+- **`abort` doesn't stop a blocking thread.** `JoinHandle::abort` cancels a
+  task at its next `.await`, and code running under `spawn_blocking` has no
+  `.await` to stop at. So a cancelled move's import kept writing while the
+  staging was deleted under it. The fix is the plainest Rust there is: an
+  `Arc<AtomicBool>` shared with the import, checked between files and
+  chunks, and the staging cleared only once the task reports it has
+  finished.
+- **A clock in memory doesn't survive a change of leader.** Resetting the
+  leader's in-memory clock on progress kept one leader patient, but a
+  rule measured from the record's own `changed_at` would still cancel a
+  long copy. So the leader now commits progress to the record every few
+  minutes (`MoveChange::Progress`), and a test drives a 45-minute import
+  through it.
+
+### Letting go of the old copy
+
+The source keeps its old copy as a tombstone so that, if anything is wrong
+with the moved one, the data is still there. Keeping it for ever would leak
+a volume's worth of disk on every move, so a day later the node removes it.
+
+The first draft counted that day from the council's record of the move.
+That's the obvious clock, and it's wrong: the council keeps only the last
+50 finished moves, and a drain can finish 50 moves in an afternoon. Once a
+move's record is gone, nothing would ever remove its tombstone. So the
+source writes its own ledger, `move-tombstones.json`, beside its move fence,
+when it renames the copy aside. Each entry is the replica, the move, the
+volume and the time. The removal reads only the ledger and the node's
+latest poll: a move the poll still lists as waiting for recovery keeps its
+tombstone however old it is, and anything else goes once its day is up.
+
+It goes through the agent's `VolumeRemove`, the command behind `relish
+volumes delete`, rather than a `remove_dir_all` of its own. That command
+already knows to refuse while an instance of the app runs on the node, to
+hold the app's volumes against a deploy while it works, and to finish a
+removal a crash interrupted. A second way to delete a volume would have to
+learn all of that again.
+
+### Every kind of volume
+
+Step 2 moved only plain directories. A volume with a `size` is a loop-ext4
+image mounted at the volume's path, or a Btrfs subvolume under a quota, and
+it seemed to need a transfer of its own: copy the image, send the
+subvolume. We didn't do that. The data still travels as the same verified
+file tree; only the two ends change.
+
+At the target, the staging is made the way a deploy on that node would make
+a new volume of that size. `select_backend` picks a plain directory, a
+subvolume or a loop image, and the import fills that root instead of making
+its own. That one decision buys a lot: a volume can change backend as it
+moves, and it always ends up as the kind that node would have given it, so
+the next deploy, which reads the record, sees nothing unusual.
+
+At the source, the work is about mounts. A loop volume is only its data
+while its image is mounted, and after a reboot nothing has mounted it yet.
+Walking it then would read the empty mountpoint and send an empty volume,
+with every digest checking out, because the digests describe what was
+walked. So the source mounts the image before it builds the manifest. It
+also has to unmount before it can rename the volume to its tombstone: Linux
+won't rename a mountpoint. The image, `<volume>.img`, travels beside the
+directory in every rename, at the switch and into the tombstone.
+
+The size itself goes in the manifest, under its digest, and in the receipt,
+so the switch can record it. And an ext4 filesystem's root has a
+`lost+found` the target's own filesystem already has, so a loop volume's
+manifest leaves it out.
+
+Review then found that "a day after it was set aside" was the wrong day.
+The source renames its copy at activation, but a move can still fail after
+that: if the target dies, the leader releases the move, and the copy on the
+dead node is no use to anyone. The tombstone is then the last good copy, and
+deleting it a day later would be deleting the data the whole design exists
+to protect. So the day now starts when the move *completes*, and a move that
+never completes keeps its tombstone until an operator decides. The clock
+changed too: it's now monotonic time the node has kept the tombstone, saved
+in the ledger, because an appliance that set a tombstone aside before its
+first time sync could see the wall clock jump forward by years and find
+every tombstone due at once.
+
+The same review found three ways a backend could trip the move. An old copy
+of the app's volume, still loop-mounted at the target's live path from an
+earlier placement, made the switch's rename fail every time, so the switch
+now unmounts it first, and only while the switch is still to do: after it,
+that path is the moved copy a replica may be using. A Btrfs volume that is
+compressed holds more bytes than its quota, so no target could take it; the
+target now says so as soon as it reads the manifest, and a target's refusal
+cancels a move at any point before activation, not only before the stop.
+And a cancelled staging that was a Btrfs subvolume left its qgroup behind
+when its directory was removed, so it now goes with `btrfs subvolume
+delete` and `btrfs qgroup destroy`.

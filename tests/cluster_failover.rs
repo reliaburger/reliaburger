@@ -2490,6 +2490,7 @@ async fn draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work
             started_at_unix_secs: started,
             timeout_secs: 600,
             force: false,
+            move_volumes: false,
         },
     )
     .await;
@@ -3053,6 +3054,7 @@ async fn a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement
             started_at_unix_secs: started,
             timeout_secs: 600,
             force: false,
+            move_volumes: false,
         },
     )
     .await;
@@ -3304,6 +3306,7 @@ async fn drain_beside_a_slow_rollout(first: usize, kill_leader: bool) {
             started_at_unix_secs: started,
             timeout_secs: 600,
             force: false,
+            move_volumes: false,
         },
     )
     .await;

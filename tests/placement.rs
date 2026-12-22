@@ -197,6 +197,8 @@ struct NodeSetup {
     stale_node_grace: Option<Duration>,
     /// Run the process runtime, which runs no containers (#914).
     process_only: bool,
+    /// Most voters the council seats; `None` keeps Bun's default.
+    council_size_cap: Option<usize>,
 }
 
 impl Default for NodeSetup {
@@ -207,6 +209,7 @@ impl Default for NodeSetup {
             stale_report_timeout_secs: 30,
             stale_node_grace: None,
             process_only: false,
+            council_size_cap: None,
         }
     }
 }
@@ -236,6 +239,7 @@ async fn start_node_with(
         stale_report_timeout_secs,
         stale_node_grace,
         process_only,
+        council_size_cap,
     } = setup;
     let wired = start_wired_node(WiredNodeOptions {
         name: name.to_string(),
@@ -265,7 +269,7 @@ async fn start_node_with(
         task_arrays: None,
         task_arrays_on_agent_budget: None,
         process_only,
-        council_size_cap: None,
+        council_size_cap,
     })
     .await;
 
@@ -1450,6 +1454,354 @@ async fn a_cold_move_carries_a_replica_to_another_node() {
         "the replica keeps its ordinal: {:?}",
         statuses.iter().map(|s| &s.id).collect::<Vec<_>>()
     );
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
+/// Where `node` keeps `app`'s managed volume at `/data`.
+fn volume_on(node: &str, app: &str) -> std::path::PathBuf {
+    data_root()
+        .join(node)
+        .join("volumes/default")
+        .join(app)
+        .join("data")
+}
+
+/// Write `contents` to `path` and make it durable, as an app acknowledging
+/// a write would: the file and its directory are synced.
+fn acknowledged_write(path: &std::path::Path, contents: &[u8]) {
+    use std::io::Write;
+    let mut file = std::fs::File::create(path).unwrap();
+    file.write_all(contents).unwrap();
+    file.sync_all().unwrap();
+    std::fs::File::open(path.parent().unwrap())
+        .unwrap()
+        .sync_all()
+        .unwrap();
+}
+
+/// Move `app`'s replica to `target` through `via` and wait until the move
+/// completed with the replica live on `target` alone; it never runs on two
+/// nodes at once on the way.
+async fn move_until_completed(via: &Node, nodes: &[&Node], app: &str, target: &str) {
+    let command = reliaburger::moves::MoveCommand {
+        app: app.into(),
+        namespace: "default".into(),
+        replica: None,
+        to: target.to_string(),
+        mode: reliaburger::moves::MoveMode::Cold,
+    };
+    let record = via
+        .client
+        .move_request(&command)
+        .await
+        .expect("move accepted");
+    assert!(record.carries_volumes, "{record:?}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    while tokio::time::Instant::now() < deadline {
+        let live = nodes_with_live(nodes, app).await;
+        assert!(live.len() <= 1, "{app} runs on {live:?} at once");
+        let listing = via.client.moves().await.expect("move listing");
+        let moved = listing.moves.iter().find(|m| m.id == record.id);
+        let phase = moved.map(|m| m.phase);
+        if phase == Some(reliaburger::moves::MovePhase::Completed) && live == [target.to_string()] {
+            return;
+        }
+        assert!(
+            !matches!(
+                phase,
+                Some(
+                    reliaburger::moves::MovePhase::Cancelled
+                        | reliaburger::moves::MovePhase::RecoveryRequired
+                        | reliaburger::moves::MovePhase::Released
+                )
+            ),
+            "the move failed: {moved:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("the move of {app} to {target} never completed");
+}
+
+/// #657 step 4: a cold move of a volume app carries every acknowledged
+/// write to the target, through the real reconcilers, leader loop and the
+/// source's API: the target's volume holds the data, and the source keeps
+/// its old copy as a tombstone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_cold_move_carries_a_volume_and_its_data_to_another_node() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("d1", base, vec![], &shutdown).await;
+    let n2 = start_node("d2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("d3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let db = r#"
+        [app.db]
+        image = "db:v1"
+        command = ["sleep", "600"]
+        [[app.db.volumes]]
+        path = "/data"
+    "#;
+    let source = apply_until_live(&n1, &nodes, db, "db").await;
+    assert_eq!(source.len(), 1, "{source:?}");
+    let source = source[0].clone();
+    let volume = volume_on(&source, "db");
+    let provisioned = wait_until(Duration::from_secs(15), || volume.is_dir()).await;
+    assert!(provisioned, "{} was never provisioned", volume.display());
+    std::fs::create_dir_all(volume.join("journal")).unwrap();
+    acknowledged_write(&volume.join("journal/000001"), b"write 1\n");
+    acknowledged_write(&volume.join("journal/000002"), b"write 2\n");
+
+    let target = ["d1", "d2", "d3"]
+        .into_iter()
+        .find(|name| *name != source)
+        .unwrap();
+    move_until_completed(&n1, &nodes, "db", target).await;
+
+    let moved = volume_on(target, "db");
+    assert_eq!(
+        std::fs::read(moved.join("journal/000001")).unwrap(),
+        b"write 1\n"
+    );
+    assert_eq!(
+        std::fs::read(moved.join("journal/000002")).unwrap(),
+        b"write 2\n"
+    );
+    let tombstones: Vec<_> = std::fs::read_dir(volume.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("data.move-tombstone-") && !name.ends_with(".json"))
+        .collect();
+    assert_eq!(
+        tombstones.len(),
+        1,
+        "the source keeps its old copy: {tombstones:?}"
+    );
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
+/// #657's exit test, on plain directories (`make test-cluster`; as root
+/// under `make test-linux` the same volume is a loop image): drain a node
+/// running a volume app with `--move-volumes`, and every write the app
+/// acknowledged before the drain is on the node it moved to. The leader
+/// requests the move itself, says which drain asked, and the drain
+/// finishes once the move has completed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn draining_with_move_volumes_carries_every_acknowledged_write() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("j1", base, vec![], &shutdown).await;
+    let n2 = start_node("j2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("j3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let db = r#"
+        [app.db]
+        image = "db:v1"
+        command = ["sleep", "600"]
+        [[app.db.volumes]]
+        path = "/data"
+    "#;
+    let source = apply_until_live(&n1, &nodes, db, "db").await[0].clone();
+    let volume = volume_on(&source, "db");
+    let provisioned = wait_until(Duration::from_secs(15), || volume.is_dir()).await;
+    assert!(provisioned, "{} was never provisioned", volume.display());
+    // The app's journal: every write here is acknowledged (synced) before
+    // the drain starts.
+    std::fs::create_dir_all(volume.join("journal")).unwrap();
+    let acknowledged: Vec<(String, Vec<u8>)> = (1..=20)
+        .map(|n| (format!("{n:06}"), format!("write {n}\n").into_bytes()))
+        .collect();
+    for (name, contents) in &acknowledged {
+        acknowledged_write(&volume.join("journal").join(name), contents);
+    }
+
+    let leader = nodes
+        .iter()
+        .find(|n| *n.thinks_leader.borrow())
+        .map(|n| n.handle.council.clone().unwrap())
+        .unwrap();
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let response = leader
+        .write(reliaburger::council::RaftRequest::DrainStart {
+            node_id: source.clone(),
+            set_by: "alice".into(),
+            started_at_unix_secs: started,
+            timeout_secs: 600,
+            force: false,
+            move_volumes: true,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !matches!(
+            response,
+            reliaburger::council::CouncilResponse::Refused { .. }
+        ),
+        "{response:?}"
+    );
+
+    // The leader requests the move; it completes on another node.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(150);
+    let mut target = None;
+    while tokio::time::Instant::now() < deadline {
+        let live = nodes_with_live(&nodes, "db").await;
+        assert!(live.len() <= 1, "db runs on {live:?} at once");
+        let listing = n1.client.moves().await.expect("move listing");
+        if let Some(done) = listing
+            .moves
+            .iter()
+            .find(|m| m.phase == reliaburger::moves::MovePhase::Completed && m.source.0 == source)
+        {
+            assert_eq!(done.requested_by, format!("drain {source}"));
+            if live == [done.target.0.clone()] {
+                target = Some(done.target.0.clone());
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let target = target.expect("the drain's cold move never completed");
+    assert_ne!(target, source);
+
+    let moved = volume_on(&target, "db");
+    for (name, contents) in &acknowledged {
+        assert_eq!(
+            &std::fs::read(moved.join("journal").join(name)).unwrap(),
+            contents,
+            "acknowledged write {name} reached {target}"
+        );
+    }
+    let desired = leader.desired_state().await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let drain = reliaburger::cluster::drain::status(
+        &desired,
+        &source,
+        now,
+        Some(reliaburger::cluster::drain::NodeActivity::default()),
+    )
+    .unwrap();
+    assert!(drain.moving_cold.is_empty(), "{drain:?}");
+    assert!(drain.blocked.is_empty(), "{drain:?}");
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
+/// #657 step 4 (step 2 review, S2-5): a source outside the council (a
+/// plain worker, with no Raft seat) serves its volume from the move as the
+/// leader handed it out. With one voter, two of the three nodes are
+/// seatless, so of two moves in a row at least one leaves a seatless
+/// source, and the data survives both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_seatless_source_carries_a_volume_to_another_node() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let setup = || NodeSetup {
+        council_size_cap: Some(1),
+        ..NodeSetup::default()
+    };
+    let n1 = start_node_with("w1", base, vec![], &shutdown, None, setup()).await;
+    let n2 = start_node_with("w2", base + 4, vec![local(base)], &shutdown, None, setup()).await;
+    let n3 = start_node_with("w3", base + 8, vec![local(base)], &shutdown, None, setup()).await;
+    let nodes = [&n1, &n2, &n3];
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let leader = nodes
+        .iter()
+        .find(|n| *n.thinks_leader.borrow())
+        .map(|n| n.name.clone())
+        .unwrap();
+
+    let db = r#"
+        [app.db]
+        image = "db:v1"
+        command = ["sleep", "600"]
+        [[app.db.volumes]]
+        path = "/data"
+    "#;
+    let first = apply_until_live(&n1, &nodes, db, "db").await[0].clone();
+    let volume = volume_on(&first, "db");
+    let provisioned = wait_until(Duration::from_secs(15), || volume.is_dir()).await;
+    assert!(provisioned, "{} was never provisioned", volume.display());
+    acknowledged_write(&volume.join("ledger"), b"write 1\n");
+
+    // One voter: the other two nodes have no Raft seat.
+    let voters = n1
+        ._wired
+        .metrics_rx
+        .borrow()
+        .membership_config
+        .membership()
+        .voter_ids()
+        .count();
+    assert_eq!(voters, 1, "the council cap seats one voter");
+
+    // Two moves in a row through all three nodes: two distinct sources,
+    // and with one voter at least one of them is seatless.
+    let mut at = first;
+    let mut visited = vec![at.clone()];
+    for _ in 0..2 {
+        let next = ["w1", "w2", "w3"]
+            .into_iter()
+            .find(|name| !visited.iter().any(|seen| seen == name))
+            .unwrap();
+        move_until_completed(&n1, &nodes, "db", next).await;
+        assert_eq!(
+            std::fs::read(volume_on(next, "db").join("ledger")).unwrap(),
+            b"write 1\n",
+            "the data reached {next} from {at}"
+        );
+        at = next.to_string();
+        visited.push(at.clone());
+    }
+    let seatless_source = visited[..2].iter().find(|source| **source != leader);
+    assert!(seatless_source.is_some(), "{visited:?}, voter {leader}");
 
     shutdown.cancel();
     for n in nodes {
@@ -4882,7 +5234,8 @@ async fn cluster_audit_query_merges_every_node() {
         .await
     );
     // One audited action through each node: each records it in its own log
-    // (and the leader again, for the ones forwarded to it).
+    // (and the leader again, for the ones forwarded to it: these nodes talk
+    // plaintext, so no certificate proves a forward came from a node, #3143).
     for node in nodes {
         let manifest = format!("[namespace.from-{}]\nmax_apps = 1\n", node.name);
         let response = reqwest::Client::new()

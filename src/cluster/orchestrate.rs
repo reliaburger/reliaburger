@@ -298,6 +298,10 @@ pub struct LeaderSchedulerSettings {
     /// passes a handle it fills once its API exists; a default one is never
     /// filled.
     pub drain_view: DrainView,
+    /// How a cold move this leader requests for a drain could carry its
+    /// volumes (#657): node certificates, the development opt-in, or
+    /// neither, which the council refuses for a volume app.
+    pub volume_transport: crate::moves::VolumeTransport,
 }
 
 /// Spawn the leader's scheduling loop, with state reconstruction (L4).
@@ -333,6 +337,7 @@ pub fn spawn_leader_scheduler(
         reconstruction: reconstruction_config,
         stale_node_grace,
         drain_view,
+        volume_transport,
     } = settings;
     let (admission, mut capacity_requests) = super::capacity::admission_channel();
     tokio::spawn(async move {
@@ -594,6 +599,35 @@ pub fn spawn_leader_scheduler(
             }
 
             let alive: HashSet<NodeId> = alive.into_iter().collect();
+
+            // Drains started with `--move-volumes` move their volume apps
+            // cold (#657): request the moves before the pass, which keeps
+            // each replica where it is until its move hands it on.
+            let cold_moves = {
+                let mut cache = build_cluster_cache(&members, &reports);
+                crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
+                crate::cluster::drain::cold_move_requests(
+                    &desired,
+                    &cache,
+                    &alive,
+                    volume_transport,
+                    dns_required,
+                    unix_now_ms(),
+                )
+            };
+            for change in cold_moves {
+                wrote = true;
+                let request = RaftRequest::Move(Box::new(change));
+                match council.write_within(SCHEDULER_WRITE_TIMEOUT, request).await {
+                    Ok(CouncilResponse::Refused { reason }) => {
+                        crate::diag!("scheduler: a drain's cold move was refused: {reason}");
+                    }
+                    Ok(_) => crate::diag!("scheduler: requested a drain's cold move"),
+                    Err(error) => {
+                        crate::diag!("scheduler: could not request a drain's cold move: {error}");
+                    }
+                }
+            }
 
             // A pass is admitted only against the log position it was
             // planned from, and the catalogue and rollout writes above moved
@@ -2054,10 +2088,7 @@ pub fn plan_pass(
         // A drain surges a moving app's replicas off the node (#656): each
         // keeps running while its replacement starts elsewhere.
         let leaving: Vec<crate::meat::types::Placement> = match effective_spec.replicas {
-            Replicas::Fixed(_)
-                if crate::cluster::drain::classify(spec)
-                    == crate::cluster::drain::AppDrain::Moves =>
-            {
+            Replicas::Fixed(_) if crate::cluster::drain::surges(spec) => {
                 // A drained node that has died or lapsed loses its replicas
                 // the way any such node does: they're replaced, not waited for.
                 previous
@@ -2845,7 +2876,7 @@ impl Liveness<'_> {
         // loses it like any other, below.
         if self.drained.contains(&placement.node_id)
             && !self.lost(&placement.node_id)
-            && crate::cluster::drain::classify(spec) != crate::cluster::drain::AppDrain::Moves
+            && !crate::cluster::drain::surges(spec)
         {
             return true;
         }
@@ -4326,6 +4357,17 @@ fn spawn_placement_reconciler_with_io_timeout(
                 continue;
             };
 
+            let links = crate::cluster::move_guard::VolumeLinks {
+                cmd_tx: &cmd_tx,
+                cluster_http: &cluster_http,
+                service_token: &service_token,
+                directory: &directory_rx,
+                node_name: &node_name,
+                policy: crate::moves::serving::transfer_policy(&node_name),
+            };
+            // Refuse, before anything stops, a move whose volumes this node
+            // can't carry (#657).
+            move_guard.vet(&links, &assignments).await;
             // Fence what a move asks this node to give up, durably, before
             // acting on anything, and leave out what the fence covers (#657).
             if let Err(error) = move_guard.admit(&mut assignments).await {
@@ -4334,6 +4376,10 @@ fn spawn_placement_reconciler_with_io_timeout(
                 );
                 continue;
             }
+            // Carry the moves' volumes: import as a target, switch the copy
+            // in at activation (or leave the replica out), label the old copy
+            // as a source (#657, step 2).
+            move_guard.carry_volumes(&links, &mut assignments).await;
 
             // Placements already gone from this node retire before anything
             // deploys: that costs no availability, and a deploy may take
@@ -4490,6 +4536,14 @@ fn spawn_placement_reconciler_with_io_timeout(
                             ).await else {
                                 continue;
                             };
+                            move_guard.vet(&crate::cluster::move_guard::VolumeLinks {
+                                cmd_tx: &cmd_tx,
+                                cluster_http: &cluster_http,
+                                service_token: &service_token,
+                                directory: &directory_rx,
+                                node_name: &node_name,
+                                policy: crate::moves::serving::transfer_policy(&node_name),
+                            }, &fresh).await;
                             if move_guard.admit(&mut fresh).await.is_err() {
                                 continue;
                             }
@@ -4613,6 +4667,19 @@ fn spawn_placement_reconciler_with_io_timeout(
     })
 }
 
+/// The spec this node runs for `assignment`: its share, under the ordinals
+/// the leader gave it. Who manages an app is the council's business, not
+/// the node's: a controller claiming it mustn't redeploy it (#1125). Nor
+/// does the node need to know which template made it (#1124).
+fn node_share_spec(assignment: &NodeAssignment) -> AppSpec {
+    let mut spec = assignment.spec.clone();
+    spec.replicas = Replicas::Fixed(assignment.ordinals.len() as u32);
+    spec.ordinals = Some(assignment.ordinals.clone());
+    spec.owner = None;
+    spec.provenance = None;
+    spec
+}
+
 /// Tell the leader what this node has done about its moves (#657), from
 /// what its runtime runs once the pass has acted. A lost report is sent
 /// again on the next pass.
@@ -4661,19 +4728,6 @@ async fn report_moves(
         ),
         _ => crate::diag!("orchestrator: could not send this node's move reports to the leader"),
     }
-}
-
-/// The spec this node runs for `assignment`: its share, under the ordinals
-/// the leader gave it. Who manages an app is the council's business, not
-/// the node's: a controller claiming it mustn't redeploy it (#1125). Nor
-/// does the node need to know which template made it (#1124).
-fn node_share_spec(assignment: &NodeAssignment) -> AppSpec {
-    let mut spec = assignment.spec.clone();
-    spec.replicas = Replicas::Fixed(assignment.ordinals.len() as u32);
-    spec.ordinals = Some(assignment.ordinals.clone());
-    spec.owner = None;
-    spec.provenance = None;
-    spec
 }
 
 /// Whether a held assignment (#692) may deploy here: when this node runs
@@ -5651,6 +5705,9 @@ mod tests {
                     replica: replica.clone(),
                     epoch: 0,
                     phase: MovePhase::Prepared,
+                    volumes: Vec::new(),
+                    peer: None,
+                    sized: false,
                 }],
                 incoming: vec![],
             },
@@ -10418,6 +10475,91 @@ image = "web:v1"
         assert_eq!(details["default__db-0"], "home: holds its volumes");
     }
 
+    /// #2121 (maintainer decision, 9 December 2026): copies a scale-down
+    /// leaves behind are flagged. The pass that scales a volume app from
+    /// three replicas to one keeps one node as its volume home, so the
+    /// other two copies read as left behind, which `relish volumes
+    /// --orphaned` and `relish wtf` report and `relish volumes delete` may
+    /// remove. The node it keeps still claims its copy.
+    #[test]
+    fn a_scale_down_leaves_the_dropped_replicas_volumes_behind() {
+        use crate::bun::volume_retirement::{
+            Unclaimed, VolumeClaim, VolumeOwnership, volume_ownership,
+        };
+        let app = AppId::new("db", "default");
+        let mut spec = app_with_volume(100);
+        spec.replicas = Replicas::Fixed(3);
+        let mut desired = DesiredState::default();
+        desired.scheduling.insert(
+            app.clone(),
+            placed_as(&spec, &[("n1", 0), ("n2", 1), ("n3", 2)]),
+        );
+        spec.replicas = Replicas::Fixed(1);
+        desired.apps.insert(app.clone(), spec.clone());
+        let (mut cache, alive) = three_node_cache();
+
+        let decisions =
+            plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
+        let decision = decisions
+            .iter()
+            .find(|decision| decision.app_id == app)
+            .expect("the scale-down is a decision");
+        desired
+            .scheduling
+            .insert(app.clone(), decision.placements.clone());
+
+        let homes: Vec<String> = volume_homes(&desired, &app, &spec)
+            .into_iter()
+            .map(|node| node.0)
+            .collect();
+        assert_eq!(homes.len(), 1, "{homes:?}");
+        let kept = homes[0].clone();
+        let evidence = crate::bun::diagnostics::DesiredAppEvidence {
+            moving_copies: Vec::new(),
+            app: "db".into(),
+            namespace: "default".into(),
+            desired_replicas: 1,
+            scheduled_replicas: 1,
+            placements: BTreeMap::from([(kept.clone(), 1)]),
+            service_port: None,
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
+            volume_homes: homes.clone(),
+            managed_volumes: crate::bun::volume_retirement::declared_managed_volumes(&spec),
+            stopped: false,
+            owner: None,
+            cpu_autoscale: None,
+        };
+        for node in ["n1", "n2", "n3"] {
+            let ownership = volume_ownership(
+                std::slice::from_ref(&evidence),
+                node,
+                "default",
+                "db",
+                "/data",
+            );
+            if node == kept {
+                assert_eq!(
+                    ownership,
+                    VolumeOwnership::Claimed(VolumeClaim::Placed {
+                        node: node.to_string()
+                    })
+                );
+            } else {
+                assert_eq!(
+                    ownership,
+                    VolumeOwnership::Unclaimed(Unclaimed::LeftBehind {
+                        homes: homes.clone()
+                    }),
+                    "{node}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_converged_app_records_no_decision() {
         let app = AppId::new("frontend", "default");
@@ -10710,9 +10852,13 @@ image = "web:v1"
                 epoch: 0,
                 spec_fingerprint: String::new(),
                 phase: crate::moves::MovePhase::Released,
+                carries_volumes: false,
+                volumes: Vec::new(),
                 requested_by: "alice".into(),
                 requested_at_unix_ms: 1,
                 changed_at_unix_ms: 2,
+                imported_bytes: 0,
+                sized_volumes: false,
                 reason: Some("target home is down".into()),
                 stopped_in: Some(crate::moves::MovePhase::ActivationAuthorised),
             },
@@ -12766,7 +12912,11 @@ image = "web:v1"
     /// and its cordon mark, with the forced stops a forced drain records.
     fn drain_node(desired: &mut DesiredState, node: &str, force: bool) {
         let forced_stops = if force {
-            crate::cluster::drain::forced_stops(desired, node)
+            crate::cluster::drain::forced_stops(
+                desired,
+                node,
+                crate::cluster::drain::DrainOptions::default(),
+            )
         } else {
             Vec::new()
         };
@@ -12778,6 +12928,7 @@ image = "web:v1"
                 timeout_secs: 600,
                 force,
                 forced_stops,
+                move_volumes: false,
             },
         );
         desired.cordons.set(
@@ -12829,8 +12980,7 @@ image = "web:v1"
             let plan = plan_app_steps(&StepInputs {
                 want: want as usize,
                 max_unavailable: crate::cluster::drain::drain_budget(&spec),
-                moves: crate::cluster::drain::classify(&spec)
-                    == crate::cluster::drain::AppDrain::Moves,
+                moves: crate::cluster::drain::surges(&spec),
                 roll_unavailable: rollouts.roll_unavailable_in_flight(),
                 rollouts: Some(&rollouts),
                 replicas: &replicas,

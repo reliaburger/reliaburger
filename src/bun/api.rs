@@ -81,6 +81,7 @@ mod test_leases;
 mod ui;
 mod ui_proposals;
 mod upgrade;
+mod volumes;
 
 use acme::{acme_settings_handler, acme_status_handler};
 use addresses::{
@@ -88,7 +89,8 @@ use addresses::{
     addresses_handler,
 };
 pub(crate) use apply::{
-    LEADER_FORWARDED_HEADER, NoLeaderRoute, bind_images, leader_api_url, leader_to_forward_to,
+    AuditedByLeader, FORWARDED_CLIENT_HEADER, LEADER_AUDITED_HEADER, LEADER_FORWARDED_HEADER,
+    NoLeaderRoute, bind_images, carry_leader_audit, leader_api_url, leader_to_forward_to,
     mark_leader_forwarded,
 };
 use apply::{apply_handler, cluster_apply};
@@ -148,7 +150,7 @@ use metrics::{
 };
 use moves::{
     move_cancel_handler, move_report_handler, move_request_handler, move_resolve_handler,
-    moves_handler,
+    move_volume_chunk_handler, move_volumes_handler, moves_handler,
 };
 use node_info::{
     DesiredAppsSource, app_spec_handler, capabilities_handler, cluster_capabilities_handler,
@@ -206,6 +208,7 @@ use upgrade::{
     upgrade_cluster_rollback_handler, upgrade_resume_handler, upgrade_rollback_handler,
     upgrade_start_handler, upgrade_status_handler,
 };
+use volumes::{volume_delete_handler, volumes_handler};
 
 /// Lightweight node membership info for cross-node queries.
 ///
@@ -984,6 +987,11 @@ pub fn router_with_upgrade(
             "/v1/snapshots/{namespace}/{app}/{name}",
             axum::routing::delete(snapshot_delete_handler),
         )
+        .route("/v1/volumes", get(volumes_handler))
+        .route(
+            "/v1/volumes/{namespace}/{app}",
+            axum::routing::delete(volume_delete_handler),
+        )
         .route("/v1/fault", post(fault_inject_handler))
         .route("/v1/fault", axum::routing::delete(fault_clear_all_handler))
         .route("/v1/fault", get(fault_list_handler))
@@ -1035,6 +1043,11 @@ pub fn router_with_upgrade(
         .route("/v1/moves/report", post(move_report_handler))
         .route("/v1/moves/{id}/cancel", post(move_cancel_handler))
         .route("/v1/moves/{id}/resolve", post(move_resolve_handler))
+        .route("/v1/moves/{id}/volumes", get(move_volumes_handler))
+        .route(
+            "/v1/moves/{id}/volumes/chunk",
+            get(move_volume_chunk_handler),
+        )
         .route("/v1/acme", get(acme_status_handler))
         .route("/v1/acme/settings", post(acme_settings_handler))
         .route("/v1/gitops", get(gitops_status_handler))
@@ -1479,6 +1492,14 @@ pub(super) async fn record_caller_action(
     let (principal, token_name) = audit_principal(auth);
     let mut details = action.details;
     details.insert("token_name".to_string(), token_name);
+    let mut message = action.message;
+    // A request a peer node proved it forwarded: one record, here, naming
+    // both nodes (#3143).
+    if let Some(follower) = crate::bun::audit::forwarded_by() {
+        message = format!("{message}, forwarded by {follower}");
+        details.insert("forwarded_from".to_string(), follower);
+        details.insert("forwarded_to".to_string(), local_node_name(state));
+    }
     write_audit(
         state,
         crate::bun::events::AuditEvent {
@@ -1493,7 +1514,7 @@ pub(super) async fn record_caller_action(
             node: Some(action.node.unwrap_or_else(|| local_node_name(state))),
             source_address: crate::bun::audit::caller_address(),
             details,
-            message: action.message,
+            message,
         },
     )
     .await;
@@ -1511,7 +1532,12 @@ pub(super) async fn write_audit(state: &ApiState, event: crate::bun::events::Aud
         let has_log = store.audit_log().is_some();
         (has_log, store.record_audit(event))
     };
-    if has_log && !receipt.written().await {
+    if !has_log {
+        return;
+    }
+    if receipt.written().await {
+        crate::bun::audit::mark_recorded();
+    } else {
         crate::diag!("bun: audit record {action} is not on disk; the action went ahead");
     }
 }

@@ -286,6 +286,33 @@ pub enum AgentCommand {
         volume: Option<String>,
         response: oneshot::Sender<Result<(), BunError>>,
     },
+    /// This node's managed volumes (#2121).
+    VolumeInventory {
+        response: oneshot::Sender<Vec<crate::grill::volume::ManagedVolumeRecord>>,
+    },
+    /// The node's managed volumes directory, for a cold move carrying a
+    /// volume (#657): the source serves its frozen copy from it, the target
+    /// imports beside it.
+    VolumesDir {
+        response: oneshot::Sender<std::path::PathBuf>,
+    },
+    /// Remove one managed volume no app claims (#2121). The API has already
+    /// asked the desired state; the agent refuses while an instance of the
+    /// app is on this node or another operation holds its volumes.
+    VolumeRemove {
+        namespace: String,
+        app_name: String,
+        /// Container mount path, exactly as listed.
+        path: String,
+        /// This node's name, for the refusal.
+        node: String,
+        response: oneshot::Sender<
+            Result<
+                crate::grill::volume::RetiredVolume,
+                crate::bun::volume_retirement::VolumeRemovalError,
+            >,
+        >,
+    },
     /// Resolve a service name to its VIP and backends.
     Resolve {
         app_name: String,
@@ -462,6 +489,9 @@ impl AgentCommand {
             AgentCommand::SnapshotList { .. } => "snapshot_list",
             AgentCommand::SnapshotRestore { .. } => "snapshot_restore",
             AgentCommand::SnapshotDelete { .. } => "snapshot_delete",
+            AgentCommand::VolumeInventory { .. } => "volume_inventory",
+            AgentCommand::VolumeRemove { .. } => "volume_remove",
+            AgentCommand::VolumesDir { .. } => "volumes_dir",
             AgentCommand::Resolve { .. } => "resolve",
             AgentCommand::ResolveAll { .. } => "resolve_all",
             AgentCommand::SyncClusterCatalog { .. } => "sync_cluster_catalog",
@@ -628,6 +658,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     .iter()
                     .map(
                         |((app, namespace), spec)| crate::bun::diagnostics::DesiredAppEvidence {
+                            moving_copies: Vec::new(),
                             app: app.clone(),
                             namespace: namespace.clone(),
                             desired_replicas: crate::bun::diagnostics::desired_replica_count(
@@ -652,6 +683,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                             rollout_failed: None,
                             rollout_waiting_on: Vec::new(),
                             volume_homes: Vec::new(),
+                            managed_volumes:
+                                crate::bun::volume_retirement::declared_managed_volumes(spec),
+                            // `relish stop` keeps the stopped instances
+                            // owned; an app with only those is stopped.
+                            stopped: self.app_is_stopped(app, namespace),
                             owner: spec.owner.clone(),
                             // Only a council leader runs the autoscaler.
                             cpu_autoscale: None,
@@ -973,6 +1009,23 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     Self::hold_after_answer(hold.as_deref());
                 });
             }
+            AgentCommand::VolumeInventory { response } => {
+                let volumes_dir = self.volumes_dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    let manager = crate::grill::volume::VolumeManager::new(volumes_dir);
+                    let _ = response.send(manager.inventory());
+                });
+            }
+            AgentCommand::VolumesDir { response } => {
+                let _ = response.send(self.volumes_dir.clone());
+            }
+            AgentCommand::VolumeRemove {
+                namespace,
+                app_name,
+                path,
+                node,
+                response,
+            } => self.remove_volume(namespace, app_name, path, node, response),
             AgentCommand::PrepareNodeFault {
                 mut request,
                 response,

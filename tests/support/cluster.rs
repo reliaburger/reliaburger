@@ -742,6 +742,8 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
                     view.set(known_members.clone(), task_arrays.clone());
                     view
                 },
+                // A plaintext development cluster, opted in (#657).
+                volume_transport: reliaburger::moves::VolumeTransport::InsecureOptIn,
             },
             None,
             Some(Arc::clone(&event_store)),
@@ -759,6 +761,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         );
     }
 
+    reliaburger::moves::serving::set_transfer_policy(&name, insecure_volume_transfer());
     // Placement reconciler: resolves the leader through Raft metrics OR the
     // gossip directory; on worker nodes only the latter exists.
     let reconciler = spawn_placement_reconciler(
@@ -886,7 +889,9 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             // The leader reads rollout progress from these (#692).
             Some(aggregated_rx.clone()),
             "default".to_string(),
-            None,
+            // A source serves its moved volumes under its own name (#657),
+            // as Bun's API knows it.
+            Some(name.clone()),
             reliaburger::bun::build_runner::BuildSettings::with_timeout(900),
             reliaburger::cluster::ClusterHttp::plaintext(),
             5050,
@@ -906,6 +911,10 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         None => app,
     };
     let app = app.layer(axum::Extension(known_members));
+    // These clusters are plaintext development clusters: they opt in to
+    // moving volumes without node certificates, as `[security]
+    // allow_insecure_volume_transfer` does (#657).
+    let app = app.layer(axum::Extension(insecure_volume_transfer()));
     // Gossip's own counters, read by `/v1/cluster/summary`, as `bun` wires them.
     let app = app.layer(axum::Extension(cluster_runtime.gossip_stats.clone()));
     // The council backup loop's state, read by `/v1/diagnostics` (#2016).
@@ -962,6 +971,13 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         _runtime: cluster_runtime,
         _tasks: TestTasks::new(shutdown, tasks),
     })
+}
+
+/// The development opt-in to moving volumes without node certificates.
+fn insecure_volume_transfer() -> reliaburger::moves::serving::VolumeTransferPolicy {
+    reliaburger::moves::serving::VolumeTransferPolicy {
+        allow_insecure: true,
+    }
 }
 
 /// The chunks of task array `batch_id` whose accepted report came from

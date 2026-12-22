@@ -524,6 +524,7 @@ pub(super) fn council_app_evidence(
                 .find(|(app, _)| *app == app_id.to_string())
                 .map(|(_, replicas)| *replicas);
             crate::bun::diagnostics::DesiredAppEvidence {
+                moving_copies: crate::moves::moving_copies(&desired.moves, app_id),
                 app: app_id.name.clone(),
                 namespace: app_id.namespace.clone(),
                 desired_replicas: override_replicas
@@ -555,6 +556,8 @@ pub(super) fn council_app_evidence(
                     .into_iter()
                     .map(|node| node.0)
                     .collect(),
+                managed_volumes: crate::bun::volume_retirement::declared_managed_volumes(spec),
+                stopped: desired.stopped_apps.contains(app_id),
                 rollout_failed: desired.rollouts.get(app_id).and_then(|rollouts| {
                     rollouts
                         .failed_for(&crate::meat::deploy_types::rollout_fingerprint(spec))

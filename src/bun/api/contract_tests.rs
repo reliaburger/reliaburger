@@ -82,6 +82,7 @@ fn owner_refusal_body() {
 #[test]
 fn desired_apps() {
     let rows = vec![DesiredAppEvidence {
+        moving_copies: Vec::new(),
         app: "db-a".into(),
         namespace: "pg".into(),
         desired_replicas: 1,
@@ -92,6 +93,8 @@ fn desired_apps() {
         volume_home_away: None,
         unschedulable: None,
         volume_homes: Vec::new(),
+        managed_volumes: Vec::new(),
+        stopped: false,
         rollout_failed: None,
         rollout_waiting_on: Vec::new(),
         owner: Some("db-failover".into()),

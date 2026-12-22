@@ -512,6 +512,21 @@ pub struct DesiredAppEvidence {
     /// (#482). Empty for an app without a managed volume.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volume_homes: Vec<String>,
+    /// The container mount paths of the managed volumes the app's spec
+    /// declares. A volume on a node that no app declares any more is one
+    /// `relish volumes delete` may remove (#2121).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_volumes: Vec<String>,
+    /// `relish stop` holds the app at no replicas until it's applied again.
+    /// It keeps its volumes to start on, but removing one is allowed: the
+    /// app then starts on an empty volume (#2121).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+    /// The nodes whose copy of the app's managed volumes a cold move holds
+    /// (#657): the source and the target of every move in flight, and of
+    /// one that needs recovery. Neither copy may be removed while it does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moving_copies: Vec<String>,
     /// The app's current spec failed to roll out on a node (#692): the
     /// leader holds every other node on the previous spec until a different
     /// spec is applied. `None` otherwise.

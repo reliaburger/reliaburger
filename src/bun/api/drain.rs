@@ -21,6 +21,10 @@ pub struct DrainRequest {
     /// Stop the workloads that can't move, leaving their data in place.
     #[serde(default)]
     pub force: bool,
+    /// Move volume apps cold (#657): each stops, its volume travels, and it
+    /// starts on another node. Without it they block the drain.
+    #[serde(default)]
+    pub move_volumes: bool,
 }
 
 fn refuse(status: StatusCode, message: impl Into<String>) -> Response {
@@ -289,6 +293,7 @@ pub(super) async fn node_drain_handler(
             ("force".to_string(), request.force.to_string()),
             ("timeout_secs".to_string(), timeout_secs.to_string()),
             (crate::bun::audit::SUMMARY_KEY.to_string(), summary),
+            ("move_volumes".to_string(), request.move_volumes.to_string()),
         ]),
         ..crate::bun::audit::AuditNote::default()
     });
@@ -299,6 +304,7 @@ pub(super) async fn node_drain_handler(
         started_at_unix_secs: now,
         timeout_secs,
         force: request.force,
+        move_volumes: request.move_volumes,
     };
     if let Err(response) = write(council, start).await {
         return response;
