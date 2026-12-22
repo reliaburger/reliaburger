@@ -15537,6 +15537,30 @@ as `begin` already did, and
 reads the file the moment the slot says `Failed`. It failed 10 of 10 before
 the change.
 
+Under the guard, `make test-linux` found two more kinds (#3151). Its root
+suites start a real Bun, and a Bun running as root mounts a small tmpfs for
+every workload's identity beneath its volumes directory. The test stops Bun
+with `SIGKILL`, so nothing unmounts them, and `remove_dir_all` can't remove
+a mount point. `TempDir`'s `Drop` ignores the error, because a destructor
+has nowhere to return one, so the directory stayed, silently. The fixtures'
+clean-ups now end with `clear_fixture_dir` from
+`tests/support/fixture_dir.rs`, which reads `/proc/self/mountinfo`,
+unmounts everything beneath the root, deepest first, and only then removes
+it. The task-array executors' `ExecutorResidue`, which already released
+their containers, network namespaces and cgroups on drop, clears their root
+the same way, so a slow-pull test that panics leaves nothing either.
+
+The other was the product's again. Each image build works in a `ScopedDir`
+under `$TMPDIR/reliaburger-build`, and the `ScopedDir` removed its own
+directory but never the shared `reliaburger-build` above it, so every node
+that had built an image kept an empty directory there. Now the drop also
+calls `std::fs::remove_dir` on the base. That call only removes an empty
+directory, so it fails harmlessly while another build still works there,
+and the last build to finish takes the base with it. A build starting at
+that moment can find its base removed between making it and making its own
+directory beneath it, so `ScopedDir::new` makes the path again when that
+happens.
+
 ### Break the assertion's promise deliberately
 
 A regression test needs a way to say no. Keep a small variant that changes the

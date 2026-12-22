@@ -12,6 +12,8 @@
 
 #[path = "support/bun_process.rs"]
 mod bun_process;
+#[path = "support/fixture_dir.rs"]
+mod fixture_dir;
 // `bun_process` includes `root_processes.rs` itself (#3017).
 use bun_process::root_processes;
 
@@ -45,6 +47,15 @@ impl Drop for Cleanup {
         delete_runc_containers(&self.root.join("data/instances/runc/state"));
         remove_network(&format!("default__{APP}"));
         remove_cgroups(Path::new("/sys/fs/cgroup/reliaburger/default"), APP);
+        // Last, once nothing runs from the root: a root Bun's identity
+        // tmpfs stay mounted beneath it after the process dies, and
+        // `remove_dir_all` can't remove a mount point (#3151).
+        if let Err(error) = fixture_dir::clear_fixture_dir(&self.root) {
+            eprintln!(
+                "test cleanup: cannot remove {}: {error}",
+                self.root.display()
+            );
+        }
     }
 }
 

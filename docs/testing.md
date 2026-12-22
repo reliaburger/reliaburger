@@ -2537,6 +2537,14 @@ The usual causes, and their fixes:
   upload leaves Pickle's `initiate_upload` blocking task to create the
   upload file after the test. `tests/placement.rs` keeps its nodes there too, because its restart tests
   start a node again on the directory a stopped one left.
+- **A mount beneath the directory.** A Bun that runs as root mounts a tmpfs
+  for each workload's identity beneath its volumes directory, and a killed
+  Bun leaves them mounted. `remove_dir_all` can't remove a mount point, and
+  `TempDir`'s drop ignores the error. End the fixture's clean-up with
+  `clear_fixture_dir` from
+  [`tests/support/fixture_dir.rs`](../tests/support/fixture_dir.rs), which
+  unmounts everything beneath the root, deepest first, then removes it
+  ([#3151](https://github.com/reliaburger/reliaburger/issues/3151)).
 - **A detached helper that a child process leaves behind.** `git commit`
   starts `git maintenance run --auto --detach`, which repacked a fresh
   `relish agent patch init` workspace a second after `relish` exited and
@@ -2558,10 +2566,7 @@ and installer tools that macOS assesses once per content
 They go in `$RELIABURGER_SHARED_TMPDIR`, which the guard sets to your own
 `$TMPDIR`; each is one directory per user that doesn't grow from run to run.
 
-The gated suites (`make test-cluster`, `test-slow`, `test-linux` and the
-rest) don't run under the guard. Their fixtures keep a failed run's
-directory for its evidence: the Linux root suites print the fixture path and
-remove it only when the test passes. Note that macOS's `mktemp` with no
+Note that macOS's `mktemp` with no
 template ignores `$TMPDIR`, so a shell script's leak escapes the guard; give
 it a template, `mktemp -d "${TMPDIR:-/tmp}/name.XXXXXX"`.
 
