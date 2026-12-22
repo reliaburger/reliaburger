@@ -789,7 +789,10 @@ pub async fn run_rollout<C: OsControl>(
             // spans an await.
             let node_id = crate::meat::NodeId::new(&node);
             let presence = known_members.presence(&desired, &node_id).await;
-            let job_chunks = task_arrays.live_chunks_on(&node_id).await;
+            // Read live, right before the call: an answer heard in another
+            // term isn't this leader's to vouch for (#3153).
+            let term = council.current_term();
+            let job_chunks = task_arrays.live_chunks_on(&node_id, term).await;
             held.insert(
                 node,
                 HeldNode {
