@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use super::node::MoveReport;
 use super::types::{MoveChange, MovePhase, MoveRecord};
 use crate::meat::NodeId;
-use crate::relish::volumes_cmd::format_bytes;
+use crate::units::format_bytes;
 
 /// How long a move may wait for its source and target before activation,
 /// in milliseconds. After it, the leader cancels the move; the source keeps
