@@ -81,6 +81,7 @@ mod tests {
                 warnings: vec!["node node-3 timed out".into()],
                 spec_redaction: Default::default(),
                 rollouts: Vec::new(),
+                rollout_in_flight: None,
                 rollout_waiting_on: Vec::new(),
             },
         );

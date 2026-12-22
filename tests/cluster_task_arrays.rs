@@ -16,9 +16,10 @@
 //! `RELIABURGER_CLUSTER_TESTS=1 cargo test --test cluster_task_arrays -- --ignored`.
 //!
 //! Every node leases its four-port block with `reserve_port_block_lease` and
-//! keeps its data under the test's own temporary directory, so the tests
-//! here can run beside each other, beside the other cluster suites and
-//! beside another worktree's run of this binary (#744).
+//! keeps its data under the test's own temporary directory (its task
+//! arrays under the test process's scratch root, [`task_array_root`]), so
+//! the tests here can run beside each other, beside the other cluster
+//! suites and beside another worktree's run of this binary (#744).
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -37,6 +38,8 @@ use tokio_util::sync::CancellationToken;
 mod bun_process;
 #[path = "support/cluster.rs"]
 mod cluster_support;
+#[path = "support/process_scratch.rs"]
+mod process_scratch;
 use bun_process::{PortBlockReservation, reserve_port_block_lease};
 use cluster_support::{
     MembershipSource, WiredNode, WiredNodeOptions, applied_own_term, chunks_accepted_from,
@@ -52,7 +55,7 @@ const TASKS: u32 = 100_000;
 fn service(data: &std::path::Path) -> Arc<TaskArrayService> {
     let node = TaskArrayNode::new(
         TaskArrayNodeConfig {
-            root: data.join("task-arrays"),
+            root: task_array_root(data),
             policy: ProcessWorkloadsConfig {
                 allowed_binaries: vec![PathBuf::from(BINARY)],
                 mount_isolation: false,
@@ -78,6 +81,27 @@ fn service(data: &std::path::Path) -> Arc<TaskArrayService> {
         Duration::from_millis(200),
         Duration::from_secs(3),
     ))
+}
+
+/// Where the node whose data directory is `data` keeps its task arrays:
+/// under this process's scratch root, which goes when the process exits,
+/// not in the test's `TempDir` (#3145).
+///
+/// A node's array work outlives the node. Its attempts carry on after it
+/// stops, as Bun's do (#1965), and its leader loop, which stops only once
+/// the agent has, finishes the tick it is in and leaves the node syncs that
+/// tick started running. One sync to a node of the cron bulk-cap test
+/// created a dozen new array directories after the node had dropped, so
+/// the `TempDir`'s removal failed and left the node's directory behind for
+/// the leak guard (#3039). The process exits after the async runtime and
+/// its tasks are gone, so nothing is writing here when the scratch root goes.
+fn task_array_root(data: &std::path::Path) -> PathBuf {
+    let name = data
+        .file_name()
+        .expect("a node's data directory has a name");
+    process_scratch::process_root()
+        .join(name)
+        .join("task-arrays")
 }
 
 /// One leased port block per node, held until the test ends so no other
@@ -589,7 +613,7 @@ async fn start_common_node(
     let delay = jobs.delay;
     let executor = TaskArrayNode::new(
         TaskArrayNodeConfig {
-            root: data.join("task-arrays"),
+            root: task_array_root(data),
             policy: ProcessWorkloadsConfig {
                 allowed_binaries: vec![BINARY.into()],
                 mount_isolation: false,
@@ -1361,7 +1385,7 @@ async fn start_hung_node(
 ) -> WiredNode {
     let executor = TaskArrayNode::new(
         TaskArrayNodeConfig {
-            root: data.join("task-arrays"),
+            root: task_array_root(data),
             policy: ProcessWorkloadsConfig {
                 allowed_binaries: vec![PathBuf::from(BINARY)],
                 mount_isolation: false,
@@ -1589,7 +1613,7 @@ async fn hung_worker_api_does_not_stall_other_nodes_arrays() {
         "{entries} Raft entries in {ticks} ticks for {HUNG_ARRAYS} arrays"
     );
 
-    let control = data[victim].path().join("task-arrays/control.fence");
+    let control = task_array_root(data[victim].path()).join("control.fence");
     hang_sync(&control).await;
 
     // While the victim's API hangs, the leader still hears from the healthy
@@ -1664,7 +1688,7 @@ async fn shared_budget_node(
     data: &std::path::Path,
     executor: bool,
 ) -> WiredNode {
-    let directory = data.join("task-arrays");
+    let directory = task_array_root(data);
     let build: Option<cluster_support::TaskArraysOnBudget> = executor.then(|| {
         Box::new(move |shared: cluster_support::AgentExecution| {
             let node = TaskArrayNode::new(
@@ -1952,7 +1976,7 @@ async fn chaos_node(
     data: &std::path::Path,
     operator: &reliaburger::sesame::types::ApiToken,
 ) -> WiredNode {
-    let directory = data.join("task-arrays");
+    let directory = task_array_root(data);
     let build: cluster_support::TaskArraysOnBudget =
         Box::new(move |shared: cluster_support::AgentExecution| {
             let runner = reliaburger::bun::task_runtime::OwnedRunner::new(

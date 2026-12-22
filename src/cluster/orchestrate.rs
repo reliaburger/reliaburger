@@ -347,6 +347,9 @@ pub fn spawn_leader_scheduler(
         // since this leader first saw the step (#3081). Leader-local: a new
         // leader starts it empty.
         let mut carried_reports = super::rollout::CarriedReports::<tokio::time::Instant>::default();
+        // The rollout records this leader has seen committed, which it turns
+        // into events (#3076). A new leader's first read is its baseline.
+        let mut rollout_observer = super::rollout::RolloutObserver::default();
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
         'tick: loop {
             let capacity_request = tokio::select! {
@@ -370,6 +373,7 @@ pub fn spawn_leader_scheduler(
             was_leader = is_leader;
             if !is_leader {
                 carried_reports = super::rollout::CarriedReports::default();
+                rollout_observer = super::rollout::RolloutObserver::default();
                 seen_cordons = None;
                 // Only the leader judges the replicated ledger.
                 withdrawal_ledger_gauge().clear();
@@ -382,6 +386,7 @@ pub fn spawn_leader_scheduler(
             }
 
             let desired = council.desired_state().await;
+            record_rollout_events(&mut rollout_observer, &desired, events.as_ref()).await;
             let cordon_changes = cordon_changes_since(&mut seen_cordons, &desired.cordons);
             record_cordon_events(&cordon_changes, events.as_ref()).await;
             let mut members = membership_rx.borrow().clone();
@@ -535,25 +540,19 @@ pub fn spawn_leader_scheduler(
                 for advance in &advances {
                     crate::diag!("scheduler: {}", super::rollout::describe_advance(advance));
                 }
-                let request = RaftRequest::RolloutsAdvanced {
-                    advances: advances.clone(),
-                };
-                let committed = match council.write_within(SCHEDULER_WRITE_TIMEOUT, request).await {
+                let request = RaftRequest::RolloutsAdvanced { advances };
+                match council.write_within(SCHEDULER_WRITE_TIMEOUT, request).await {
                     // Some apps' advances may still have applied.
                     Ok(CouncilResponse::Refused { reason }) => {
                         crate::diag!("scheduler: {reason}");
-                        true
                     }
-                    Ok(_) => true,
-                    Err(e) => {
-                        crate::diag!("scheduler: failed to advance rollouts: {e}");
-                        false
-                    }
-                };
-                if committed {
-                    let after = council.desired_state().await;
-                    record_rollout_events(&advances, &desired, &after, events.as_ref()).await;
+                    Ok(_) => {}
+                    // It may still commit: the events come from the record
+                    // whenever it does (#3076).
+                    Err(e) => crate::diag!("scheduler: failed to advance rollouts: {e}"),
                 }
+                let after = council.desired_state().await;
+                record_rollout_events(&mut rollout_observer, &after, events.as_ref()).await;
             }
 
             let alive: HashSet<NodeId> = alive.into_iter().collect();
@@ -1290,45 +1289,38 @@ fn provenance_events(
         .collect()
 }
 
-/// Record, on this node, the events of every advance in `advances` the
-/// council applied (#1776): those whose app's rollout record moved from
-/// the generation the advance was planned from (in `before`) to the next
-/// (in `after`).
+/// Record, on this node, the rollout events between the last committed
+/// record the leader read and `desired` (#3076): read from the record, so
+/// an advance whose write timed out and committed later still has its
+/// events.
 async fn record_rollout_events(
-    advances: &[crate::meat::deploy_types::RolloutAdvance],
-    before: &crate::council::types::DesiredState,
-    after: &crate::council::types::DesiredState,
+    observer: &mut super::rollout::RolloutObserver,
+    desired: &crate::council::types::DesiredState,
     events: Option<&Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
 ) {
+    let found = observer.observe(desired);
     let Some(events) = events else {
         return;
     };
+    if found.is_empty() {
+        return;
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or_default();
     let mut store = events.write().await;
-    for advance in advances {
-        let applied = after
-            .rollouts
-            .get(&advance.app_id)
-            .is_some_and(|rollouts| rollouts.generation == advance.generation + 1);
-        if !applied {
-            continue;
-        }
-        let planned_from = before.rollouts.get(&advance.app_id);
-        for event in super::rollout::rollout_events(advance, planned_from) {
-            store.record_with_details(
-                now,
-                crate::bun::events::EventKind::Deploy,
-                crate::bun::events::EventSeverity::Info,
-                Some(advance.app_id.name.clone()),
-                Some(advance.app_id.namespace.clone()),
-                event.node,
-                event.message,
-                event.details,
-            );
-        }
+    for (app_id, event) in found {
+        store.record_with_details(
+            now,
+            crate::bun::events::EventKind::Deploy,
+            crate::bun::events::EventSeverity::Info,
+            Some(app_id.name.clone()),
+            Some(app_id.namespace.clone()),
+            event.node,
+            event.message,
+            event.details,
+        );
     }
 }
 
