@@ -158,6 +158,11 @@ fuzzing = []
 # embed it; other builds read the checkout at run time, so a book or test
 # edit doesn't rebuild the crate. CI's `source bundle builds` job uses it.
 embed-source = []
+# Hooks the crate's own tests reach into a running node with, such as
+# holding a move's hashing (#3138). The self dev-dependency below turns it
+# on for every test target; `cargo build` and release builds leave it out,
+# so no shipped binary carries them.
+test-hooks = []
 
 # build.rs packs the source bundle with the same tar, zstd and SHA-256
 # crates the library reads it with (src/relish/source_bundle/pack.rs).
@@ -167,6 +172,8 @@ tar = "0.4"
 zstd = { version = "0.14", default-features = false }
 
 [dev-dependencies]
+# This crate again, only to turn `test-hooks` on for its tests.
+reliaburger = { path = ".", default-features = false, features = ["test-hooks"] }
 criterion = { version = "0.8", features = ["async_tokio"] }
 # An HTTP/2 client, for the connection drain's GOAWAY test (#2109).
 hyper = { version = "1", features = ["client", "http1", "http2"] }

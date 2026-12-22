@@ -2183,6 +2183,19 @@ alone. One test runs a real source and target in one process and holds the
 hash with a test-only gate, to see the source report its counts, the `202`,
 and the volume hashed once however often it's asked for.
 
+That gate must not ship. The usual Rust answer is `#[cfg(test)]`, which
+compiles code only into the crate's own unit tests, but this test lives in
+`tests/suite/`, a separate crate that links the library as any other user
+would, so it never sees `cfg(test)` items. The gate sits behind a cargo
+feature instead, `test-hooks`: `#[cfg(feature = "test-hooks")]` on the type,
+the field, the call and `serving::gate_hashing`. `Cargo.toml` lists the crate
+as its own dev-dependency with that feature on (and `default-features =
+false`, so it doesn't switch the default features back on in a build that
+asked for none). Cargo applies dev-dependencies only when it builds tests,
+examples and benches, so `cargo test` gets the gate, and `cargo build`,
+which is what a release runs, compiles a `HashProgress` with no gate field
+at all.
+
 ### Letting go of the old copy
 
 The source keeps its old copy as a tombstone so that, if anything is wrong
