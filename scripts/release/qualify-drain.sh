@@ -606,9 +606,10 @@ check "drain --move-volumes" "\`relish drain $mover --move-volumes\` exits 0; th
 # One sample per line: dq-vol was listed as moving cold, with a move and a
 # phase by the end, and never as blocked or as an ordinary move. Its move
 # is the drain's by its `cause` (a drain lists an operator's move off the
-# node too, and nobody runs one here), and no sample has a released move.
+# node too, and nobody runs one here), no sample has a released move, and
+# while it had no move yet each sample said why (`waiting`).
 cold_seen=$(python3 -c 'import json, sys
-listed = with_move = wrong = not_the_drains = released = 0
+listed = with_move = wrong = not_the_drains = released = no_reason = 0
 for line in open(sys.argv[1]):
     d = json.loads(line)
     cold = [c for c in d["moving_cold"] if c["app"]["name"] == "dq-vol"]
@@ -617,9 +618,10 @@ for line in open(sys.argv[1]):
     wrong += any(w["app"]["name"] == "dq-vol" for w in d["blocked"] + d["moving"])
     not_the_drains += any(c["move_id"] is not None and c.get("cause") != {"kind": "drain", "node": sys.argv[2]} for c in cold)
     released += len(d.get("released", []))
-print("%d %d %d %d %d" % (min(listed, 1), min(with_move, 1), wrong, not_the_drains, released))' "$evidence/drain-6-samples.jsonl" "$mover")
-check "the volume replica is listed as moving cold" "the status listed dq-vol under \`moving_cold\`, with its move, target and phase once the leader had requested it, the move's \`cause\` this drain, never under \`blocked\` or \`moving\`, and nothing under \`released\` (\`drain-6-samples.jsonl\`)" \
-    test "$cold_seen" = "1 1 0 0 0"
+    no_reason += any(c["move_id"] is None and not c.get("waiting") for c in cold)
+print("%d %d %d %d %d %d" % (min(listed, 1), min(with_move, 1), wrong, not_the_drains, released, no_reason))' "$evidence/drain-6-samples.jsonl" "$mover")
+check "the volume replica is listed as moving cold" "the status listed dq-vol under \`moving_cold\`, with its move, target and phase once the leader had requested it, the move's \`cause\` this drain, never under \`blocked\` or \`moving\`, nothing under \`released\`, and a reason under \`waiting\` while it had no move (\`drain-6-samples.jsonl\`)" \
+    test "$cold_seen" = "1 1 0 0 0 0"
 vol_to=$(instances dq-vol | awk '$2 == "ready" {print $1}')
 check "the move is the drain's, and completed" "\`relish move status\` lists one move of dq-vol whose \`cause\` is the drain of $mover: \`$(tr '\n' ';' < "$evidence/drain-6-moves-of-drain.txt")\`; dq-vol is ready on $vol_to" \
     test "$(awk '{print $2 " " $3}' "$evidence/drain-6-moves-of-drain.txt")" = "completed $mover" \
