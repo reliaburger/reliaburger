@@ -165,6 +165,7 @@ fn events() {
             app: Some("db-a".into()),
             namespace: Some("pg".into()),
             node: Some("node-2".into()),
+            recorder: None,
             action: None,
             principal: None,
             source_address: None,

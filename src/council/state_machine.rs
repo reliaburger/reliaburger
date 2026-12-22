@@ -15689,6 +15689,7 @@ mod tests {
             mode: crate::moves::MoveMode::Cold,
             requested_by: "alice".into(),
             at_unix_ms: 1,
+            council_id: "c1".into(),
         }))
     }
 
