@@ -136,19 +136,26 @@ certificates and agents (leases held, proposals waiting for approval). It's the 
 needs attention ends in the command that shows the detail, such as
 `relish nodes --unhealthy` or `relish apps --unhealthy`. With
 `-n`/`--namespace` the `apps` line (and the instances behind it) counts only
-that namespace, as `relish apps -n` lists it.
+that namespace, as `relish apps -n` lists it. The `instances` line counts the
+[sidecars](01_deploy-an-app.md#sidecars) beside the instances that run too
+(`12 of 12 running; 12 sidecars running`), and a sidecar that's down beside
+its instance, in backoff, restarting or refused, makes it a note that points
+at `relish apps --instances`, which lists each sidecar under its instance.
 
 `relish nodes` shows every member's gossip state: `alive`, `suspect` (missed
 its probes, not yet declared dead), `dead`, or `left` (it shut down cleanly,
 which is often a reboot), with `cordoned` or `disk` (85%
 full or more) added to an alive node's state. A cordoned node takes no new
 work. The cluster keeps one cordon record, and a node can be cordoned for
-several reasons at once: by an operator, by a bun upgrade or an OS rollout
-restarting it, or by a `relish fault node-drain`. An operator's cordon and a
-bun upgrade's leave what the node runs where it is. An OS rollout's and a
-node-drain fault's also move it: the rollout is about to reboot the node, and
-the fault withdraws the node's readiness, so the scheduler moves its replicas
-to other nodes. A line under the table names every reason, who set it and
+several reasons at once: by an operator (`relish cordon`), by a drain
+(`relish drain`), by a bun upgrade or an OS rollout restarting it, or by a
+`relish fault node-drain`. An operator's cordon and a bun upgrade's leave what
+the node runs where it is. A drain, an OS rollout and a node-drain fault also
+move it: a drain starts each replica elsewhere before stopping it, the rollout
+is about to reboot the node, and the fault withdraws the node's readiness, so
+the scheduler moves its replicas to other nodes.
+[Taking a node out of service](12_operations.md#taking-a-node-out-of-service)
+covers the operator's verbs. A line under the table names every reason, who set it and
 when (`node-2 is cordoned by the OS rollout (set by OS rollout os-1 at
 2026-12-19T10:00:00Z)`), and the node stays cordoned until the last reason is
 cleared. A node holds one operator cordon, whoever set it: a second operator's

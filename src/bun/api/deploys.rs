@@ -379,12 +379,13 @@ pub(super) async fn cluster_deploy_history(
                 live.insert(state.static_capabilities.node_id.clone());
             }
             let app_id = crate::meat::AppId::new(app, namespace);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or_default();
             council
                 .read_desired(|desired| {
-                    crate::cluster::rollout::steps_waiting_on_absent_nodes(
-                        desired.rollouts.get(&app_id),
-                        &live,
-                    )
+                    crate::cluster::rollout::rollout_waits(desired, &app_id, &live, now)
                 })
                 .await
         }
@@ -772,9 +773,12 @@ pub(super) async fn forward_streamed_to_leader(
             if let Some(content_type) = response.headers().get(axum::http::header::CONTENT_TYPE) {
                 builder = builder.header(axum::http::header::CONTENT_TYPE, content_type);
             }
-            builder
+            let headers = response.headers().clone();
+            let mut relayed = builder
                 .body(axum::body::Body::from_stream(response.bytes_stream()))
-                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+            carry_leader_audit(&headers, &mut relayed);
+            relayed
         }
         Ok(Err(error)) => (
             StatusCode::BAD_GATEWAY,

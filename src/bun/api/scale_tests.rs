@@ -153,6 +153,38 @@ async fn a_scale_changes_the_stored_spec_until_the_file_is_applied_again() {
     assert_eq!(cluster.web().await.replicas, Replicas::Fixed(1));
 }
 
+/// A scale is the same version at another count, for an app whose file
+/// names no namespace too: the stored spec keeps every field but the count,
+/// so its rollout fingerprint doesn't move and no node rolls the replicas
+/// it already runs. Writing `namespace = "default"` into a spec that had
+/// none made the scale a new version.
+#[tokio::test]
+async fn a_scale_of_an_app_with_no_namespace_in_its_file_keeps_its_version() {
+    let cluster = cluster("scale-version").await;
+    cluster
+        .apply("[app.ctl]\nimage = \"ctl:1\"\nreplicas = 3\n")
+        .await;
+    let ctl = AppId::new("ctl", "default");
+    let before = cluster.council.desired_state().await.apps[&ctl].clone();
+
+    for replicas in [5, 2] {
+        let (status, body) = cluster
+            .scale(&cluster.deployer, "/v1/scale/ctl/default", replicas)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let after = cluster.council.desired_state().await.apps[&ctl].clone();
+        assert_eq!(after.replicas, Replicas::Fixed(replicas));
+        assert_eq!(
+            crate::meat::deploy_types::rollout_fingerprint(&after),
+            crate::meat::deploy_types::rollout_fingerprint(&before),
+            "a scale to {replicas} changed the version"
+        );
+        let mut same_count = after;
+        same_count.replicas = before.replicas;
+        assert_eq!(same_count, before, "a scale changes only the count");
+    }
+}
+
 /// The scale is in the audit log under its own action, naming the caller.
 #[tokio::test]
 async fn a_scale_is_audited() {

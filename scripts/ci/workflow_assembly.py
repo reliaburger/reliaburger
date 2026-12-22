@@ -151,8 +151,9 @@ def job_results(selection, needs):
                   f'selected owner job did not complete successfully: {name}')
 
 
-# The leftover-process wrapper around an owner's nextest line (#3017).
-RUN_TMPDIR = '$(RUN_TMPDIR) '
+# The leak guard and leftover-process check around an owner's nextest line
+# (#3039, #3017).
+TMP_GUARD_RUN = '$(TMP_GUARD_RUN) '
 LEFTOVER_ON_FAILURE = ' || { $(LEFTOVER_CHECK); exit 1; }'
 
 
@@ -184,13 +185,21 @@ def make_selection(root, target, *, archived=False, partition=None):
     c.require(len(nextest) == 1, 'owner must invoke NEXTEST exactly once')
     prefix, suffix = nextest[0].split('$(NEXTEST)', 1)
     c.require('$(NEXTEST)' not in suffix, 'multiple nextest invocations')
-    # The owner runs nextest with a TMPDIR of its own and, if it fails, checks
-    # for processes the run left behind before failing (#3017). Neither
-    # changes the selection; only the two together are the known shape.
-    wrapped = (prefix.startswith(RUN_TMPDIR), suffix.endswith(LEFTOVER_ON_FAILURE))
+    # The owner runs nextest under the leak guard, with a TMPDIR of its own
+    # that must be empty at the end (#3039), and, if it fails, checks for
+    # processes the run left behind before failing (#3017). Neither changes
+    # the selection; only the two together are the known shape. The guard
+    # comes once, after the environment assignments, since it runs its
+    # arguments as a command: right before nextest or the image mirror.
+    guarded = TMP_GUARD_RUN in prefix
+    wrapped = (guarded, suffix.endswith(LEFTOVER_ON_FAILURE))
     c.require(wrapped[0] == wrapped[1], 'partial leftover-process wrapper requires review')
     if all(wrapped):
-        prefix = prefix.removeprefix(RUN_TMPDIR)
+        c.require(prefix.count(TMP_GUARD_RUN) == 1
+                  and (prefix.endswith(TMP_GUARD_RUN)
+                       or prefix.endswith(TMP_GUARD_RUN + '$(WITH_TEST_IMAGES) ')),
+                  'the leak guard must come once, right before the command it runs')
+        prefix = prefix.replace(TMP_GUARD_RUN, '', 1)
         suffix = suffix.removesuffix(LEFTOVER_ON_FAILURE)
 
     # `$(TMP_GUARD)` (scripts/ci/tmp_leaks.py) runs the whole command with a

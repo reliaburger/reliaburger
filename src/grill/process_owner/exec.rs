@@ -833,9 +833,16 @@ mod tests {
     #[test]
     fn a_report_follows_the_helpers_process_tree() {
         let parent = tempfile::tempdir().unwrap();
+        // The `sleep` is the shell's child, not the test's, so nothing here
+        // waits for it to die. With the test's stdout and stderr it held
+        // nextest's pipes past the end of a passing run, and a loaded
+        // coverage runner reported the leak (#3128).
         let mut shell = Command::new("sh")
             .args(["-c", "sleep 30 & wait"])
             .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .unwrap();
         helper(

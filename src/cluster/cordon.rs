@@ -13,8 +13,8 @@
 //! while any mark remains, so clearing one reason never uncordons a node
 //! another reason still holds. The bun upgrade, the OS rollout and the
 //! node-drain fault write their marks in the same Raft entry that moves
-//! their own state; an operator's mark (and, from #656, a drain's) is
-//! written directly with `RaftRequest::Cordon`. The scheduler, job grants,
+//! their own state, and so does a drain (#656, `RaftRequest::DrainStart`);
+//! an operator's mark is written directly with `RaftRequest::Cordon`. The scheduler, job grants,
 //! `relish status`, `relish nodes`, `wtf`, the dashboard and the timeline
 //! read only this record.
 
@@ -44,6 +44,9 @@ pub const MAX_CORDONED_NODES: usize = crate::onion::catalog::MAX_ENDPOINT_CONSUM
 pub enum CordonReason {
     /// A person or an agent cordoned it (`relish cordon`, #656).
     Operator,
+    /// An operator is draining it (`relish drain`, #656): what it runs
+    /// moves elsewhere, or is named if it can't.
+    Drain,
     /// A rolling bun upgrade is swapping its binary (`relish upgrade`).
     Upgrade,
     /// An OS rollout is draining or updating it (`relish os upgrade`).
@@ -54,24 +57,25 @@ pub enum CordonReason {
 
 impl CordonReason {
     /// Every reason, in the order readers list them.
-    pub const ALL: [CordonReason; 4] = [
+    pub const ALL: [CordonReason; 5] = [
         CordonReason::Operator,
+        CordonReason::Drain,
         CordonReason::Upgrade,
         CordonReason::OsRollout,
         CordonReason::Fault,
     ];
 
     /// Whether this reason also moves the work the node already runs, not
-    /// just keeps new work off it. The OS rollout does: the node is about to
-    /// reboot, and the rollout waits for the scheduler to move what it can.
-    /// So does the node-drain fault, which withdraws the node's readiness,
-    /// and the leader moves the replicas of a node that isn't ready; that's
-    /// the experiment. An operator's cordon and a bun upgrade's don't: a bun
-    /// upgrade keeps its workloads running across the `exec` (chapter 14).
-    /// #656's drain reason will.
+    /// just keeps new work off it. A drain does: that's its point. The OS
+    /// rollout does too: the node is about to reboot, and the rollout waits
+    /// for the scheduler to move what it can. So does the node-drain fault,
+    /// which withdraws the node's readiness, and the leader moves the
+    /// replicas of a node that isn't ready; that's the experiment. An
+    /// operator's cordon and a bun upgrade's don't: a bun upgrade keeps its
+    /// workloads running across the `exec` (chapter 14).
     pub fn moves_work(self) -> bool {
         match self {
-            CordonReason::OsRollout | CordonReason::Fault => true,
+            CordonReason::Drain | CordonReason::OsRollout | CordonReason::Fault => true,
             CordonReason::Operator | CordonReason::Upgrade => false,
         }
     }
@@ -79,11 +83,17 @@ impl CordonReason {
     /// Whether `RaftRequest::Cordon` and `Uncordon` may set or clear this
     /// reason. The others follow their subsystem's own state, which writes
     /// them in the same entry: an operator clearing an upgrade's mark would
-    /// see it come back on the upgrade's next step.
+    /// see it come back on the upgrade's next step. A drain's mark follows
+    /// its drain record, which carries its timeout and what it forced:
+    /// `RaftRequest::DrainStart` sets both, and an `Uncordon` of the
+    /// operator's reason clears both.
     pub fn set_directly(self) -> bool {
         match self {
             CordonReason::Operator => true,
-            CordonReason::Upgrade | CordonReason::OsRollout | CordonReason::Fault => false,
+            CordonReason::Drain
+            | CordonReason::Upgrade
+            | CordonReason::OsRollout
+            | CordonReason::Fault => false,
         }
     }
 
@@ -91,6 +101,7 @@ impl CordonReason {
     pub fn describe(self) -> (&'static str, &'static str) {
         match self {
             CordonReason::Operator => ("an operator", "relish nodes"),
+            CordonReason::Drain => ("a drain", "relish drain status"),
             CordonReason::Upgrade => ("the bun upgrade", "relish upgrade status"),
             CordonReason::OsRollout => ("the OS rollout", "relish os status"),
             CordonReason::Fault => ("a node-drain fault", "relish fault list"),
@@ -102,6 +113,7 @@ impl fmt::Display for CordonReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             CordonReason::Operator => "operator",
+            CordonReason::Drain => "drain",
             CordonReason::Upgrade => "upgrade",
             CordonReason::OsRollout => "os_rollout",
             CordonReason::Fault => "fault",
@@ -118,7 +130,8 @@ impl fmt::Display for CordonReason {
 /// new work", not "until I say so".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CordonMark {
-    /// Who set it: the operator's principal, or the run that holds the node
+    /// Who set it: the name of the operator's token, as the audit trail
+    /// prints it ([`operator_setter`]), or the run that holds the node
     /// (`upgrade up-1`, `OS rollout os-3`, `node-drain fault 7`).
     pub set_by: String,
     /// When, in Unix milliseconds. It comes from the Raft entry that set the
@@ -343,11 +356,60 @@ pub fn fault_setter(sequence: u64) -> String {
     format!("node-drain fault {sequence}")
 }
 
+/// Who an operator's cordon or drain is set by: the name the audit trail
+/// prints for the caller, which is `token_name` in the request's
+/// authentication (a token's name, `workload:<namespace>/<app>` for a
+/// workload identity, the service or console principal's name).
+///
+/// It's a name people read, in `relish nodes`, `relish drain status` and
+/// the timeline, so it isn't the principal id: `token:<sha256>` is no use
+/// to a reader, and the timeline's secret redactor takes it for a
+/// credential and prints `token:[redacted]`. The audit record of the
+/// request holds the id beside the same name.
+///
+/// A token's name is whatever its creator typed, and the council refuses a
+/// `set_by` with a control character or over [`MAX_SET_BY_BYTES`]. So this
+/// drops control characters and cuts a long name at a character boundary,
+/// rather than have a cordon refused for how a token was named. A name
+/// with nothing left is `unnamed`.
+pub fn operator_setter(token_name: &str) -> String {
+    let mut name: String = token_name
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    let mut end = name.len().min(MAX_SET_BY_BYTES);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name.truncate(end);
+    if name.trim().is_empty() {
+        return "unnamed".to_string();
+    }
+    name
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn an_operators_setter_is_the_token_name_made_safe_to_print() {
+        assert_eq!(operator_setter("alice"), "alice");
+        assert_eq!(
+            operator_setter("workload:ci/deployer"),
+            "workload:ci/deployer"
+        );
+        // A control character could rewrite the reader's terminal.
+        assert_eq!(operator_setter("al\u{1b}[2Jice\n"), "al[2Jice");
+        assert_eq!(operator_setter("\n\t"), "unnamed");
+        assert_eq!(operator_setter(""), "unnamed");
+        // Cut at a character boundary, within what the council accepts.
+        let long = operator_setter(&"é".repeat(MAX_SET_BY_BYTES));
+        assert_eq!(long.len(), MAX_SET_BY_BYTES);
+        assert!(long.chars().all(|character| character == 'é'));
+    }
 
     #[test]
     fn a_node_with_no_mark_is_not_cordoned() {
@@ -436,12 +498,19 @@ mod tests {
     }
 
     #[test]
-    fn the_os_rollout_and_the_node_drain_fault_move_work() {
+    fn a_drain_the_os_rollout_and_the_node_drain_fault_move_work() {
         let moving: Vec<CordonReason> = CordonReason::ALL
             .into_iter()
             .filter(|reason| reason.moves_work())
             .collect();
-        assert_eq!(moving, vec![CordonReason::OsRollout, CordonReason::Fault]);
+        assert_eq!(
+            moving,
+            vec![
+                CordonReason::Drain,
+                CordonReason::OsRollout,
+                CordonReason::Fault
+            ]
+        );
         let mut cordons = Cordons::default();
         cordons.set("n1", CordonReason::Upgrade, "upgrade up-1", 1);
         assert!(!cordons.moves_work("n1"), "a bun upgrade doesn't drain");
@@ -583,9 +652,9 @@ mod tests {
         /// cordoned while a reason remains, and only then is it free.
         #[test]
         fn a_node_stays_cordoned_while_any_reason_remains(
-            reasons in prop::collection::btree_set(reason(), 1..=4),
+            reasons in prop::collection::btree_set(reason(), 1..=5),
             pick in any::<prop::sample::Index>(),
-            others in prop::collection::btree_set(reason(), 0..=4),
+            others in prop::collection::btree_set(reason(), 0..=5),
         ) {
             let mut cordons = Cordons::default();
             for reason in &reasons {

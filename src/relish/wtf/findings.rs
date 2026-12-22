@@ -14,6 +14,11 @@ use crate::sesame::token::{ADMIN_TOKEN_AGE_WARNING, TOKEN_EXPIRY_WARNING};
 
 /// `crashloop`: this many restarts inside [`CRASHLOOP_WINDOW_SECONDS`].
 pub const CRASHLOOP_RESTARTS: usize = 3;
+/// `sidecar-crash-loop`: a sidecar beside a running instance in backoff or
+/// restarting after this many restarts (#1315). Its first restarts are
+/// immediate or a second apart, so a few are a blip; this many mean it
+/// keeps dying.
+pub const SIDECAR_CRASH_LOOP_RESTARTS: u32 = 3;
 /// `crashloop`: the window restarts are counted in.
 pub const CRASHLOOP_WINDOW_SECONDS: u64 = 15 * 60;
 /// `crashloop`: a deploy this recent is named as the likely cause.
@@ -293,6 +298,12 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "volume-orphaned",
+        severities: WARNING,
+        meaning: "a managed volume no app claims any more (its app was deleted, dropped it from its spec, or keeps its volume on another node) holds disk on its node until `relish volumes delete` removes it",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "cert-expired",
         severities: CRITICAL,
         meaning: "a node or workload certificate is past its not-after time",
@@ -547,6 +558,17 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "sidecar-crash-loop",
+        severities: WARNING,
+        meaning: "an app runs, but a sidecar beside one of its instances keeps crashing and restarting",
+        thresholds: &[Threshold {
+            constant: "SIDECAR_CRASH_LOOP_RESTARTS",
+            value: SIDECAR_CRASH_LOOP_RESTARTS as u64,
+            unit: Unit::Count,
+            meaning: "restarts of a sidecar, in backoff or restarting, that make a crash loop",
+        }],
+    },
+    FindingKind {
         id: "quota-blocked",
         severities: WARNING,
         meaning: "an app isn't placed because its namespace quota has no room",
@@ -586,6 +608,12 @@ pub const FINDINGS: &[FindingKind] = &[
         id: "rollout-waiting",
         severities: WARNING,
         meaning: "a node out of the cluster holds a step of an app's rollout, and with it part of the rollout's budget, so the rest of the rollout waits",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "rollout-waiting-for-drain",
+        severities: WARNING,
+        meaning: "a drain is moving an app's replicas off a node, so the app's rollout gives the node no step and completes once they have moved",
         thresholds: &[],
     },
     FindingKind {

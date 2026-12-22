@@ -183,6 +183,15 @@ pub(super) enum DeployOp {
         egress: Box<launch_evidence::EgressResolution>,
         reply: oneshot::Sender<Result<(), BunError>>,
     },
+    /// Make a sidecar's cgroup and bind it to its instance's namespace and
+    /// egress allowlist before the sidecar is created (#1315), as
+    /// `ApplyNetworkPreStart` does the instance's. `StillRunning` while the
+    /// binding's checkpoint write is in flight: ask again.
+    PrepareSidecarNetwork {
+        sidecar: InstanceId,
+        cgroup_path: PathBuf,
+        reply: oneshot::Sender<Result<(), BunError>>,
+    },
     /// Transition an instance to a new lifecycle state through the supervisor.
     TransitionState {
         instance_id: InstanceId,
@@ -352,6 +361,7 @@ impl DeployOp {
             DeployOp::ForgetInitialiser { .. } => "forget_initialiser",
             DeployOp::RegisterSidecars { .. } => "register_sidecars",
             DeployOp::ApplyNetworkPreStart { .. } => "apply_network_pre_start",
+            DeployOp::PrepareSidecarNetwork { .. } => "prepare_sidecar_network",
             DeployOp::TransitionState { .. } => "transition_state",
             DeployOp::RecordLaunchFailure { .. } => "record_launch_failure",
             DeployOp::FinishFreshInstance { .. } => "finish_fresh_instance",
@@ -998,6 +1008,24 @@ impl DeployOps {
             },
             Err(BunError::InstanceNotFound {
                 instance_id: instance_id.clone(),
+            }),
+        )
+        .await
+    }
+
+    pub(super) async fn prepare_sidecar_network(
+        &self,
+        sidecar: &InstanceId,
+        cgroup_path: &std::path::Path,
+    ) -> Result<(), BunError> {
+        self.call(
+            |reply| DeployOp::PrepareSidecarNetwork {
+                sidecar: sidecar.clone(),
+                cgroup_path: cgroup_path.to_path_buf(),
+                reply,
+            },
+            Err(BunError::InstanceNotFound {
+                instance_id: sidecar.clone(),
             }),
         )
         .await
@@ -1861,6 +1889,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     instance.state = state;
                 }
                 let _ = reply.send(result);
+            }
+            DeployOp::PrepareSidecarNetwork {
+                sidecar,
+                cgroup_path,
+                reply,
+            } => {
+                let _ = reply.send(self.prepare_sidecar_network(&sidecar, &cgroup_path).await);
             }
             DeployOp::TransitionState {
                 instance_id,

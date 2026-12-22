@@ -92,6 +92,8 @@ fn desired_apps() {
         volume_home_away: None,
         unschedulable: None,
         volume_homes: Vec::new(),
+        managed_volumes: Vec::new(),
+        stopped: false,
         rollout_failed: None,
         rollout_waiting_on: Vec::new(),
         owner: Some("db-failover".into()),

@@ -504,6 +504,10 @@ pub(super) fn council_app_evidence(
     live: Option<&HashSet<String>>,
 ) -> Vec<crate::bun::diagnostics::DesiredAppEvidence> {
     let live_nodes = live.map_or(1, |live| live.len().max(1));
+    let now_unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
     let mut apps = desired
         .apps
         .iter()
@@ -551,16 +555,15 @@ pub(super) fn council_app_evidence(
                     .into_iter()
                     .map(|node| node.0)
                     .collect(),
+                managed_volumes: crate::bun::volume_retirement::declared_managed_volumes(spec),
+                stopped: desired.stopped_apps.contains(app_id),
                 rollout_failed: desired.rollouts.get(app_id).and_then(|rollouts| {
                     rollouts
                         .failed_for(&crate::meat::deploy_types::rollout_fingerprint(spec))
                         .cloned()
                 }),
                 rollout_waiting_on: live.map_or_else(Vec::new, |live| {
-                    crate::cluster::rollout::steps_waiting_on_absent_nodes(
-                        desired.rollouts.get(app_id),
-                        live,
-                    )
+                    crate::cluster::rollout::rollout_waits(desired, app_id, live, now_unix_secs)
                 }),
                 owner: spec.owner.clone(),
                 cpu_autoscale: crate::bun::diagnostics::CpuAutoscaleEvidence::for_spec(

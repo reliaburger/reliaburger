@@ -407,6 +407,10 @@ pub enum RaftRequest {
     OsRolloutUpdate {
         rollout: Box<crate::os::rollout::OsRollout>,
     },
+    /// Start, advance, cancel or hold a cold move of one replica (#657).
+    /// The state machine admits a request against desired state, and an
+    /// activation places the replica on its target in the same entry.
+    Move(Box<crate::moves::MoveChange>),
     /// Finish an OS rollout: archive it to history and clear the slot.
     OsRolloutClear { rollout_id: String },
     /// Cordon a node for `reason`, set by `set_by` at `set_at_unix_ms`
@@ -424,10 +428,11 @@ pub enum RaftRequest {
     /// time. The council can't see gossip membership when it applies an
     /// entry, so whoever writes this checks the node is a member first.
     ///
-    /// TODO(#656): the API route that writes this must take `set_by` from
-    /// the request's authenticated principal, never from the request body,
-    /// stamp `set_at_unix_ms` from the leader's clock as `DecommissionNode`
-    /// does, and refuse a node that isn't a gossip member.
+    /// `POST /v1/nodes/{node}/cordon` (#656, `src/bun/api/drain.rs`) is
+    /// that writer: it takes `set_by` from the name of the request's
+    /// authenticated principal, never from the request body, stamps `set_at_unix_ms` from
+    /// the leader's clock as `DecommissionNode` does, and refuses a node
+    /// that isn't a gossip member.
     Cordon {
         node_id: String,
         reason: crate::cluster::cordon::CordonReason,
@@ -438,9 +443,27 @@ pub enum RaftRequest {
     /// uncordon clears the operator mark. The node stays cordoned while it
     /// holds any other reason. Clearing a reason it doesn't hold changes
     /// nothing.
+    ///
+    /// Clearing the operator's reason is `relish uncordon`, which puts the
+    /// node back into service, so the same entry also ends the node's drain
+    /// if it has one: it forgets the record and clears the drain mark
+    /// (#3098). One entry, so no crash leaves the node half put back.
     Uncordon {
         node_id: String,
         reason: crate::cluster::cordon::CordonReason,
+    },
+    /// Start draining a node, or change a drain already running (#656):
+    /// the council records the drain and, in the same entry, cordons the
+    /// node for [`crate::cluster::cordon::CordonReason::Drain`], which moves
+    /// its work. With `force`, the replicas that can't move are recorded as
+    /// stopped, and stay stopped until the drain ends, which
+    /// [`RaftRequest::Uncordon`] does. Refused for a retired node.
+    DrainStart {
+        node_id: String,
+        set_by: String,
+        started_at_unix_secs: u64,
+        timeout_secs: u64,
+        force: bool,
     },
     /// Set how many voters the council grows to, cluster-wide. The node
     /// that bootstraps an appliance cluster commits it straight after the
@@ -1044,6 +1067,11 @@ pub struct DesiredState {
     /// operator's goes through [`RaftRequest::Cordon`]. No serde default: a
     /// snapshot that lost it would put work back on every cordoned node.
     pub cordons: crate::cluster::cordon::Cordons,
+    /// Every node being drained, with who started it, its timeout and
+    /// what a forced drain stopped (#656). The state machine keeps the
+    /// cordon record's drain marks equal to its keys. No serde default,
+    /// for the same reason as `cordons`.
+    pub drains: std::collections::BTreeMap<String, crate::cluster::drain::DrainRecord>,
     /// The id counter task arrays, job runs and manifests share, so a new
     /// leader never hands out an id twice.
     pub batch_ids: crate::meat::batch_ids::BatchIds,
@@ -1118,6 +1146,10 @@ pub struct DesiredState {
     /// it would forget who holds the cluster's front door, and a new grant
     /// could then put the address on a second node.
     pub addresses: crate::address::FailoverAddresses,
+    /// Cold moves (#657): every move in flight, the last ones that ended,
+    /// and each moved replica's ownership epoch. No serde default: a
+    /// snapshot that lost it would forget which node may run a replica.
+    pub moves: crate::moves::Moves,
     /// Durable ownership of the single cluster-wide node-chaos slot.
     pub node_fault_reservations: crate::smoker::reservation::NodeFaultReservations,
     /// How many voters the council grows to, when the cluster was created

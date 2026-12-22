@@ -215,6 +215,9 @@ pub(super) fn relay_peer_path(method: &axum::http::Method, path: &str) -> Option
         // `relish apply --wait` waits until every node routes to a
         // service it applied (#2570).
         "v1/resolve",
+        // `relish volumes` and `relish wtf` list each node's managed
+        // volumes (#2121).
+        "v1/volumes",
     ];
     let allowed = match *method {
         // `relish test` compares each node's own deploy history.

@@ -50,6 +50,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
         check_disks(inputs, &mut report);
         check_export_holds(inputs, &mut report);
         check_image_collection(inputs, &mut report);
+        check_orphan_volumes(inputs, &mut report);
         check_certificates(inputs, &mut report);
         check_registry(inputs, &mut report);
         check_api_listen(inputs, &mut report);
@@ -186,6 +187,12 @@ fn record_cluster_unknowns(evidence: &ClusterEvidence, report: &mut WtfReport) {
     record_unknown(
         "image_collection",
         &evidence.image_collection,
+        "cluster",
+        report,
+    );
+    record_unknown(
+        "orphan_volumes",
+        &evidence.orphan_volumes,
         "cluster",
         report,
     );
@@ -1082,6 +1089,42 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
                 strands: Vec::new(),
             });
         }
+        // #1315: the app runs, but a sidecar beside it keeps dying, so
+        // whatever it does for the app (a proxy, a log shipper) keeps
+        // stopping.
+        if let Some(worst) = app
+            .crashing_sidecars
+            .iter()
+            .max_by_key(|sidecar| sidecar.restart_count)
+        {
+            found = true;
+            report.warnings.push(WtfFinding {
+                id: "sidecar-crash-loop".to_string(),
+                title: format!(
+                    "app {}/{} runs with a sidecar that keeps crashing: {} restarted {} times",
+                    app.app, app.namespace, worst.sidecar, worst.restart_count
+                ),
+                details: app
+                    .crashing_sidecars
+                    .iter()
+                    .map(|sidecar| {
+                        format!(
+                            "{} on {}: {} after {} restarts",
+                            sidecar.sidecar, sidecar.node, sidecar.state, sidecar.restart_count
+                        )
+                    })
+                    .collect(),
+                suggestion: format!(
+                    "check the sidecar's image, command and env with `relish apps {} --spec`, \
+                     fix what makes it exit, and apply the app again",
+                    app.app
+                ),
+                correlated_events: Vec::new(),
+                affected_resource: app_resource(&app.app, &app.namespace),
+                cause: None,
+                strands: Vec::new(),
+            });
+        }
         // #2862: a dead node cut off from the cluster may still answer
         // `wtf` directly and report the replica its own Bun restarted. The
         // cluster has given up on that node, so the replica isn't one the
@@ -1406,6 +1449,33 @@ fn rollout_waiting_finding(
     wait: &crate::cluster::rollout::RolloutWait,
 ) -> WtfFinding {
     let node = &wait.node;
+    if wait.reason == crate::cluster::rollout::RolloutWaitReason::Drain {
+        // #3098: a node a drain is emptying of the app gets no rollout
+        // step, so the rollout completes once its replicas have moved.
+        return WtfFinding {
+            id: "rollout-waiting-for-drain".to_string(),
+            title: format!(
+                "app {}/{}'s rollout {} waits for the drain of {node}",
+                app.app, app.namespace, wait.rollout
+            ),
+            details: vec![format!(
+                "{node} is being drained (since {}), so the rollout doesn't roll its \
+                 replicas in place: each reaches the new version when its replacement \
+                 starts on another node, and the rollout completes once they've moved",
+                crate::relish::commands::rfc3339(wait.granted_at_unix_ms / 1000)
+                    .unwrap_or_else(|| "earlier".to_string())
+            )],
+            suggestion: format!(
+                "`relish drain status {node}` says what the drain still waits for; \
+                 `relish uncordon {node}` ends it, and the rollout then rolls the replicas \
+                 where they are"
+            ),
+            correlated_events: Vec::new(),
+            affected_resource: app_resource(&app.app, &app.namespace),
+            cause: None,
+            strands: Vec::new(),
+        };
+    }
     WtfFinding {
         id: "rollout-waiting".to_string(),
         title: format!(
@@ -1900,6 +1970,58 @@ fn check_image_collection(inputs: &WtfInputs, report: &mut WtfReport) {
             ),
             correlated_events: Vec::new(),
             affected_resource: format!("node.{}", node.node_id),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+}
+
+/// A managed volume no app claims holds disk on its node until someone
+/// removes it, and nothing else ever will (#2121). It may be data someone
+/// meant to keep, so it's a warning with the command, not a removal.
+fn check_orphan_volumes(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(volumes) = inputs.cluster.orphan_volumes.value() else {
+        return;
+    };
+    for volume in volumes {
+        let size = crate::relish::volumes_cmd::format_bytes(volume.disk_bytes);
+        let remove = format!(
+            "relish volumes delete {} {} -n {} --node {}",
+            volume.app, volume.path, volume.namespace, volume.node_id
+        );
+        let (title, suggestion) = if volume.removing {
+            (
+                format!(
+                    "volume {} of {}/{} on node {} is part-way through removal ({size})",
+                    volume.path, volume.namespace, volume.app, volume.node_id
+                ),
+                format!("run `{remove}` again to finish removing it"),
+            )
+        } else {
+            (
+                format!(
+                    "volume {} of {}/{} on node {} belongs to no app ({size})",
+                    volume.path, volume.namespace, volume.app, volume.node_id
+                ),
+                format!(
+                    "if nothing needs its data, remove it with `{remove}`; that can't be \
+                     undone, so copy or snapshot anything you want first"
+                ),
+            )
+        };
+        report.warnings.push(WtfFinding {
+            id: "volume-orphaned".to_string(),
+            title,
+            details: vec![
+                volume.reason.clone(),
+                format!(
+                    "it holds {} bytes on {}, which nothing frees until it's removed",
+                    volume.disk_bytes, volume.node_id
+                ),
+            ],
+            suggestion,
+            correlated_events: Vec::new(),
+            affected_resource: format!("node.{}", volume.node_id),
             cause: None,
             strands: Vec::new(),
         });
@@ -3446,8 +3568,9 @@ pub(super) mod tests {
         CouncilObservation, CpuThrottleObservation, DeployObservation, DiskObservation,
         ExportHoldObservation, FaultObservation, GitOpsObservation, HealthObservation,
         ImageCollectionObservation, IsolationObservation, LaunchFailureObservation, LogObservation,
-        NodeGitOpsDifference, NodeIsolation, NodeObservation, RegistryObservation,
-        ReplicaObservation, RestartObservation, ServiceObservation, TokenObservation, WtfCause,
+        NodeGitOpsDifference, NodeIsolation, NodeObservation, OrphanVolumeObservation,
+        RegistryObservation, ReplicaObservation, RestartObservation, ServiceObservation,
+        TokenObservation, WtfCause,
     };
 
     pub(in crate::relish::wtf) const NOW: u64 = 2_000_000;
@@ -3490,6 +3613,7 @@ pub(super) mod tests {
                 }]),
                 export_holds: available(Vec::new()),
                 image_collection: available(Vec::new()),
+                orphan_volumes: available(Vec::new()),
                 certificates: available(vec![CertificateObservation {
                     certificate_kind: "node".to_string(),
                     identity: "node-1".to_string(),
@@ -3562,6 +3686,7 @@ pub(super) mod tests {
                     rollout_failed: None,
                     rollout_waiting_on: Vec::new(),
                     refused_sidecars: Vec::new(),
+                    crashing_sidecars: Vec::new(),
                     health: Vec::new(),
                     never_ready: Vec::new(),
                     launch_failures: Vec::new(),
@@ -3593,6 +3718,7 @@ pub(super) mod tests {
                 disks: gone(),
                 export_holds: gone(),
                 image_collection: gone(),
+                orphan_volumes: gone(),
                 certificates: gone(),
                 registry: gone(),
                 tokens: gone(),
@@ -3708,6 +3834,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -4820,6 +4947,50 @@ pub(super) mod tests {
             finding.details[1].contains(&(3u64 << 30).to_string()),
             "{:?}",
             finding.details
+        );
+    }
+
+    /// #2121: a volume no app claims holds its disk until someone removes
+    /// it; wtf names it, its size and its node, and the exact command.
+    #[test]
+    fn a_volume_no_app_claims_is_a_warning_with_its_size_node_and_command() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.orphan_volumes = available(vec![OrphanVolumeObservation {
+            node_id: "node-2".to_string(),
+            namespace: "prod".to_string(),
+            app: "db".to_string(),
+            path: "/data".to_string(),
+            disk_bytes: 3 << 30,
+            reason: "prod/db was deleted".to_string(),
+            removing: false,
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "volume-orphaned")
+            .expect("a volume-orphaned warning");
+        assert_eq!(finding.affected_resource, "node.node-2");
+        assert!(
+            finding.title.contains("/data of prod/db on node node-2")
+                && finding.title.contains("3.0 GiB"),
+            "{}",
+            finding.title
+        );
+        assert_eq!(finding.details[0], "prod/db was deleted");
+        assert!(
+            finding.details[1].contains(&(3u64 << 30).to_string()),
+            "{:?}",
+            finding.details
+        );
+        assert!(
+            finding
+                .suggestion
+                .contains("relish volumes delete db /data -n prod --node node-2"),
+            "{}",
+            finding.suggestion
         );
     }
 
@@ -6239,6 +6410,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             launch_failures: Vec::new(),
             health,
             never_ready,
@@ -6364,6 +6536,7 @@ pub(super) mod tests {
                 instance: "default__web-0__sidecar-proxy".to_string(),
                 reason: "restart of sidecar default__web-0__sidecar-proxy refused".to_string(),
             }],
+            crashing_sidecars: Vec::new(),
             launch_failures: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -6398,6 +6571,54 @@ pub(super) mod tests {
         );
     }
 
+    /// #1315: a sidecar that keeps crashing beside a running instance is a
+    /// warning naming it, its node and how often it restarted.
+    #[test]
+    fn a_running_app_with_a_crash_looping_sidecar_is_a_warning() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![ReplicaObservation {
+            app: "web".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 1,
+            placed: BTreeMap::from([("node-1".to_string(), 1)]),
+            running: BTreeMap::from([("node-1".to_string(), 1)]),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
+            refused_sidecars: Vec::new(),
+            crashing_sidecars: vec![crate::relish::wtf::SidecarObservation {
+                node: "node-1".to_string(),
+                sidecar: "default__web-0__sidecar-logs".to_string(),
+                state: crate::bun::agent::SidecarState::Backoff,
+                restart_count: 6,
+            }],
+            launch_failures: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
+            cpu_autoscale: None,
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "sidecar-crash-loop")
+            .expect("a crash-looping sidecar is a warning");
+        assert_eq!(
+            finding.title,
+            "app web/default runs with a sidecar that keeps crashing: \
+             default__web-0__sidecar-logs restarted 6 times"
+        );
+        assert_eq!(
+            finding.details,
+            ["default__web-0__sidecar-logs on node-1: backoff after 6 restarts"]
+        );
+    }
+
     #[test]
     fn a_refused_launch_is_critical_and_names_the_binary() {
         let mut inputs = healthy_inputs();
@@ -6414,6 +6635,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: vec![LaunchFailureObservation {
@@ -6472,6 +6694,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -6508,6 +6731,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -6542,6 +6766,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -6597,6 +6822,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -6700,6 +6926,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -6766,6 +6993,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -6911,6 +7139,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -6977,6 +7206,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -7030,6 +7260,7 @@ pub(super) mod tests {
             }),
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -7072,8 +7303,10 @@ pub(super) mod tests {
                 node: "node-2".to_string(),
                 rollout: 3,
                 granted_at_unix_ms: 1_000,
+                reason: Default::default(),
             }],
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -7098,6 +7331,50 @@ pub(super) mod tests {
         );
     }
 
+    /// #3098: a rollout that passes over a node a drain is emptying is a
+    /// warning that names the node and where to look.
+    #[test]
+    fn a_rollout_waiting_for_a_drain_is_a_warning() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![ReplicaObservation {
+            app: "api".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 1,
+            placed: BTreeMap::from([("node-1".to_string(), 1)]),
+            running: BTreeMap::from([("node-1".to_string(), 1)]),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            rollout_waiting_on: vec![crate::cluster::rollout::RolloutWait {
+                node: "node-2".to_string(),
+                rollout: 3,
+                granted_at_unix_ms: 1_000,
+                reason: crate::cluster::rollout::RolloutWaitReason::Drain,
+            }],
+            refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
+            launch_failures: Vec::new(),
+            cpu_autoscale: None,
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "rollout-waiting-for-drain")
+            .expect("a rollout waiting for a drain is a warning");
+        assert_eq!(
+            finding.title,
+            "app api/default's rollout 3 waits for the drain of node-2"
+        );
+        assert!(finding.suggestion.contains("relish drain status node-2"));
+    }
+
     /// #423: a volume app waiting for its home node is an outage, so it is
     /// critical, and it names the node and both ways out.
     #[test]
@@ -7116,6 +7393,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -7165,6 +7443,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -7191,6 +7470,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),

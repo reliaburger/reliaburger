@@ -251,6 +251,11 @@ pub struct ReplicaObservation {
     /// with why (#2335). `instance` names the sidecar.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_sidecars: Vec<LaunchFailureObservation>,
+    /// Sidecars beside a running instance that keep crashing (#1315): in
+    /// backoff or restarting after at least
+    /// [`super::findings::SIDECAR_CRASH_LOOP_RESTARTS`] restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crashing_sidecars: Vec<SidecarObservation>,
     /// Instances whose health is worth a look (#634): starting, not
     /// ready, or withdrawn at least once in the last hour.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -264,6 +269,19 @@ pub struct ReplicaObservation {
     /// (#2880). `None` when nothing scales the app on CPU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_autoscale: Option<crate::bun::diagnostics::CpuAutoscaleEvidence>,
+}
+
+/// One sidecar as its node reports it (#1315).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarObservation {
+    /// Node that reported it.
+    pub node: String,
+    /// The sidecar's runtime identity, `{instance}__sidecar-{name}`.
+    pub sidecar: String,
+    /// Where it is in its life.
+    pub state: crate::bun::agent::SidecarState,
+    /// How often it has restarted on its own.
+    pub restart_count: u32,
 }
 
 /// One instance's health as its node reports it (#634).
@@ -386,6 +404,26 @@ pub struct ImageCollectionObservation {
     pub since: u64,
     /// Bytes the node's unpacked images take.
     pub unpacked_bytes: u64,
+}
+
+/// A managed volume that no app claims any more (#2121): its app was
+/// deleted, no longer declares it, or keeps its volume on another node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrphanVolumeObservation {
+    /// The node that holds it.
+    pub node_id: String,
+    /// The namespace of the app it was made for.
+    pub namespace: String,
+    /// The app it was made for.
+    pub app: String,
+    /// Its container mount path.
+    pub path: String,
+    /// Bytes it holds on the node's disk.
+    pub disk_bytes: u64,
+    /// Why no app claims it.
+    pub reason: String,
+    /// A removal started and didn't finish.
+    pub removing: bool,
 }
 
 /// One instance's CPU throttling over a window of its stored history
@@ -522,6 +560,8 @@ pub struct ClusterEvidence {
     pub export_holds: Evidence<Vec<ExportHoldObservation>>,
     /// Nodes whose image collection keeps failing or being refused.
     pub image_collection: Evidence<Vec<ImageCollectionObservation>>,
+    /// Managed volumes no app claims any more, on every node.
+    pub orphan_volumes: Evidence<Vec<OrphanVolumeObservation>>,
     /// Safe public certificate metadata.
     pub certificates: Evidence<Vec<CertificateObservation>>,
     /// Per-node Pickle readiness and redundancy evidence.

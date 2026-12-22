@@ -161,6 +161,17 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "images-and-volumes",
     },
     CheckKind {
+        id: "volumes",
+        findings: &["volume-orphaned"],
+        sources: &["orphan_volumes"],
+        tests: "Lists every node's managed volumes and asks the desired state which app \
+                still claims each. A volume whose app was deleted, no longer declares it, or \
+                keeps its volume on another node now holds disk until someone removes it, so \
+                each is a warning naming its node, size and the command that removes it.",
+        docs: "11_images-and-volumes.md#removing-a-volume",
+        manual: "images-and-volumes",
+    },
+    CheckKind {
         id: "certificates",
         findings: &["cert-expired", "cert-expiring"],
         sources: &["certificates", "certificate_rotation"],
@@ -325,6 +336,7 @@ pub const CHECKS: &[CheckKind] = &[
         findings: &[
             "launch-failed",
             "sidecar-refused",
+            "sidecar-crash-loop",
             "quota-blocked",
             "volume-home-away",
             "replicas-unknown",
@@ -337,7 +349,9 @@ pub const CHECKS: &[CheckKind] = &[
                 the launch or the volume's home node is away (critical), or the namespace \
                 quota, the scheduler or a lost node left replicas unplaced (warning). \
                 Replicas placed on a suspect or dead node that make up the shortfall \
-                are unknown, not missing: a warning naming the node. A running app whose sidecar the node refused to start again is a warning too.",
+                are unknown, not missing: a warning naming the node. A running app whose sidecar the node refused to start again is a warning too, \
+                and so is one whose sidecar keeps crashing (in backoff or restarting after \
+                three or more restarts).",
         docs: "01_deploy-an-app.md#when-some-replicas-dont-fit",
         manual: "deploy-an-app",
     },
@@ -367,7 +381,11 @@ pub const CHECKS: &[CheckKind] = &[
     },
     CheckKind {
         id: "rollouts",
-        findings: &["rollout-failed", "rollout-waiting"],
+        findings: &[
+            "rollout-failed",
+            "rollout-waiting",
+            "rollout-waiting-for-drain",
+        ],
         sources: &[],
         tests: "Reads whether an app's current spec failed to roll out on a node, which \
                 holds its other nodes on the previous spec, and whether a node out of the \

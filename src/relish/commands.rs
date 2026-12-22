@@ -2590,13 +2590,25 @@ struct HistoryOutput<'a> {
     waiting_on: &'a [crate::cluster::rollout::RolloutWait],
 }
 
-/// One line per rollout step held by a node out of the cluster (#3082),
-/// naming the remedy. Empty when there's none.
+/// One line per node a rollout waits on, naming the remedy: a step held
+/// by a node out of the cluster (#3082), or a node a drain is emptying
+/// (#3098). Empty when there's none.
 fn render_rollout_waits(waits: &[crate::cluster::rollout::RolloutWait]) -> String {
+    use crate::cluster::rollout::RolloutWaitReason;
     waits
         .iter()
         .map(|wait| {
             let node = &wait.node;
+            if wait.reason == RolloutWaitReason::Drain {
+                return format!(
+                    "rollout {} waits for the drain of {node} (started {}): its replicas \
+                     reach the new version by moving off it; `relish drain status {node}` \
+                     says what's left, and `relish uncordon {node}` rolls them where they \
+                     are\n",
+                    wait.rollout,
+                    rfc3339(wait.granted_at_unix_ms / 1000).unwrap_or_else(|| "-".to_string())
+                );
+            }
             format!(
                 "rollout {} waits on {node}, which is out of the cluster (step granted {}): \
                  bring it back, or `relish decommission-node {node} --workloads-stopped \
@@ -6153,10 +6165,23 @@ mod tests {
             node: "node-2".into(),
             rollout: 4,
             granted_at_unix_ms: 0,
+            reason: Default::default(),
         }]);
         assert!(text.starts_with("rollout 4 waits on node-2, which is out of the cluster"));
         assert!(text.contains("relish decommission-node node-2"));
         assert_eq!(super::render_rollout_waits(&[]), "");
+        // #3098: a node a drain is emptying gets no step; history says so.
+        let text = super::render_rollout_waits(&[crate::cluster::rollout::RolloutWait {
+            node: "node-3".into(),
+            rollout: 4,
+            granted_at_unix_ms: 0,
+            reason: crate::cluster::rollout::RolloutWaitReason::Drain,
+        }]);
+        assert!(
+            text.starts_with("rollout 4 waits for the drain of node-3"),
+            "{text}"
+        );
+        assert!(text.contains("relish drain status node-3"));
     }
 
     #[test]
