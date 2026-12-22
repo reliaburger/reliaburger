@@ -502,6 +502,7 @@ mod tests {
             started_at_unix_secs: 1_000,
             deadline_unix_secs: 2_800,
             force: false,
+            move_volumes: false,
             moving: vec![DrainWorkload {
                 app: AppId::new("web", "default"),
                 ordinal: 1,

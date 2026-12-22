@@ -388,8 +388,10 @@ leader's scheduler requests a cold move for it each pass
 scheduler's own filter admits (`passes_filter`, so not cordoned) that
 gossip calls alive, isn't draining or retired, holds no replica of the app
 and hasn't refused this replica's move during the drain (a cancelled move to
-it); the one with the fewest placements. The move says `requested_by: drain
-NODE`. `DrainStatus::moving_cold` lists each such replica with its move id,
+it); the one with the fewest placements. The move's `cause` is `Drain {
+node }` (an operator's is `Operator`), and `requested_by` says `drain NODE`
+for people. The leader asks the council's own admission first and logs why
+a replica waits only when the reason changes. `DrainStatus::moving_cold` lists each such replica with its move id,
 phase, target and when the phase began, until the move completes, including
 after activation. The drain knows a move off its node by the move's source,
 never by comparing the leader's clock with the drain's: every activated,

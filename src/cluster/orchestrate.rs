@@ -352,6 +352,9 @@ pub fn spawn_leader_scheduler(
         // since this leader first saw the step (#3081). Leader-local: a new
         // leader starts it empty.
         let mut carried_reports = super::rollout::CarriedReports::<tokio::time::Instant>::default();
+        // Why each replica a drain would move cold waits, as last logged.
+        let mut cold_move_waits: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
         'tick: loop {
             let capacity_request = tokio::select! {
@@ -569,7 +572,7 @@ pub fn spawn_leader_scheduler(
             let cold_moves = {
                 let mut cache = build_cluster_cache(&members, &reports);
                 crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
-                crate::cluster::drain::cold_move_requests(
+                crate::cluster::drain::cold_move_plan(
                     &desired,
                     &cache,
                     &alive,
@@ -578,7 +581,19 @@ pub fn spawn_leader_scheduler(
                     unix_now_ms(),
                 )
             };
-            for change in cold_moves {
+            // Why a replica waits is logged when it changes, not every pass.
+            let waits: std::collections::BTreeMap<String, String> = cold_moves
+                .waiting
+                .iter()
+                .map(|wait| (wait.replica.to_string(), wait.reason.clone()))
+                .collect();
+            for (replica, reason) in &waits {
+                if cold_move_waits.get(replica) != Some(reason) {
+                    crate::diag!("scheduler: a drain's cold move of {replica} waits: {reason}");
+                }
+            }
+            cold_move_waits = waits;
+            for change in cold_moves.requests {
                 wrote = true;
                 let request = RaftRequest::Move(Box::new(change));
                 match council.write_within(SCHEDULER_WRITE_TIMEOUT, request).await {
@@ -10435,6 +10450,7 @@ image = "web:v1"
                 carries_volumes: false,
                 volumes: Vec::new(),
                 requested_by: "alice".into(),
+                cause: crate::moves::MoveCause::Operator,
                 requested_at_unix_ms: 1,
                 changed_at_unix_ms: 2,
                 imported_bytes: 0,

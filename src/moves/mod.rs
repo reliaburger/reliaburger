@@ -36,8 +36,8 @@ pub mod volume;
 mod model_tests;
 
 pub use types::{
-    Admission, Applied, MoveChange, MoveCommand, MoveId, MoveListing, MoveMode, MovePhase,
-    MoveRecord, MoveRefusal, Moves, Replica, VolumeTransport,
+    Admission, Applied, MoveCause, MoveChange, MoveCommand, MoveId, MoveListing, MoveMode,
+    MovePhase, MoveRecord, MoveRefusal, Moves, Replica, VolumeTransport,
 };
 
 /// What the council tells `node` about moves with its placements: the
@@ -303,6 +303,7 @@ mod view_tests {
             carries_volumes: true,
             volumes: vec!["/data".into()],
             requested_by: "alice".into(),
+            cause: crate::moves::MoveCause::Operator,
             requested_at_unix_ms: 1,
             changed_at_unix_ms: 1,
             imported_bytes: 0,

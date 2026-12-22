@@ -801,6 +801,8 @@ pub struct ColdMoveWorkload {
     /// Who asked for the move: `drain <node>` for one this drain asked for,
     /// an operator's token name for a `relish move` the drain waits on.
     pub requested_by: Option<String>,
+    /// Why the move was asked for: by this drain, or by an operator.
+    pub cause: Option<crate::moves::MoveCause>,
 }
 
 /// Whether a move from a draining node still holds the drain: anything but
@@ -833,6 +835,7 @@ impl ColdMoveWorkload {
             target: current.map(|record| record.target.0.clone()),
             since_unix_ms: current.map(|record| record.changed_at_unix_ms),
             requested_by: current.map(|record| record.requested_by.clone()),
+            cause: current.map(|record| record.cause.clone()),
         }
     }
 }
@@ -903,6 +906,9 @@ pub struct DrainStatus {
     pub deadline_unix_secs: u64,
     /// Whether it stops what blocks it.
     pub force: bool,
+    /// Whether it moves volume apps cold (`--move-volumes`).
+    #[serde(default)]
+    pub move_volumes: bool,
     /// Replicas still on the node that will move: each has a replacement
     /// starting, or is waiting for room or for the app's budget.
     pub moving: Vec<DrainWorkload>,
@@ -1213,6 +1219,7 @@ pub fn status(
         started_at_unix_secs: record.started_at_unix_secs,
         deadline_unix_secs: record.deadline_unix_secs(),
         force: record.force,
+        move_volumes: record.move_volumes,
         moving,
         moving_cold,
         released,
@@ -1316,7 +1323,42 @@ pub fn cold_move_requests(
     requires_dns: bool,
     now_unix_ms: u64,
 ) -> Vec<crate::moves::MoveChange> {
+    cold_move_plan(desired, cache, alive, transport, requires_dns, now_unix_ms).requests
+}
+
+/// What the leader does this pass for drains that move volumes: the moves
+/// it requests ([`cold_move_requests`]), and the replicas that wait, each
+/// with why, for the leader to log once and for readers to show.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ColdMovePlan {
+    /// The moves to request.
+    pub requests: Vec<crate::moves::MoveChange>,
+    /// The replicas that wait, and why.
+    pub waiting: Vec<ColdMoveWait>,
+}
+
+/// A replica a drain would move cold, and why it waits this pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColdMoveWait {
+    /// The replica.
+    pub replica: crate::moves::Replica,
+    /// Why: no node can take it, or the council's own refusal (a rollout
+    /// in flight, the app's budget spent, a drain or rollout relocating
+    /// it).
+    pub reason: String,
+}
+
+/// [`cold_move_requests`], with the replicas that wait and why.
+pub fn cold_move_plan(
+    desired: &crate::council::types::DesiredState,
+    cache: &crate::meat::cluster_state::ClusterStateCache,
+    alive: &std::collections::HashSet<crate::meat::NodeId>,
+    transport: crate::moves::VolumeTransport,
+    requires_dns: bool,
+    now_unix_ms: u64,
+) -> ColdMovePlan {
     let mut requests = Vec::new();
+    let mut waiting = Vec::new();
     let mut asked: BTreeSet<AppId> = BTreeSet::new();
     let placements_on = |node: &crate::meat::NodeId| -> usize {
         desired
@@ -1394,6 +1436,12 @@ pub fn cold_move_requests(
                     })
                     .map(|candidate| candidate.node_id.clone());
                 let Some(target) = target else {
+                    waiting.push(ColdMoveWait {
+                        replica,
+                        reason: "no node can take it: every other node is down, draining, \
+                                 cordoned, retired, full or already holds the app"
+                            .to_string(),
+                    });
                     continue;
                 };
                 let request = crate::moves::MoveChange::Request {
@@ -1402,6 +1450,7 @@ pub fn cold_move_requests(
                     target,
                     mode: crate::moves::MoveMode::Cold,
                     requested_by: format!("drain {node}"),
+                    cause: crate::moves::MoveCause::Drain { node: node.clone() },
                     transport,
                     at_unix_ms: now_unix_ms,
                 };
@@ -1410,7 +1459,13 @@ pub fn cold_move_requests(
                 // replica a rollout is relocating) would cost a Raft entry
                 // every pass for as long as that lasts (#657 step 4 review).
                 let admission = crate::moves::admission(desired, &request);
-                if desired.moves.admissible(&request, &admission).is_err() {
+                if let Err(refusal) = desired.moves.admissible(&request, &admission) {
+                    if let crate::moves::MoveChange::Request { replica, .. } = request {
+                        waiting.push(ColdMoveWait {
+                            replica,
+                            reason: refusal.to_string(),
+                        });
+                    }
                     continue;
                 }
                 requests.push(request);
@@ -1419,7 +1474,7 @@ pub fn cold_move_requests(
             }
         }
     }
-    requests
+    ColdMovePlan { requests, waiting }
 }
 
 /// How many of `app`'s replicas forced drains hold stopped, across every
@@ -1506,6 +1561,7 @@ mod tests {
             volumes: vec!["/data".into()],
             sized_volumes: false,
             requested_by: format!("drain {from}"),
+            cause: crate::moves::MoveCause::Drain { node: from.into() },
             requested_at_unix_ms: 200_000,
             changed_at_unix_ms: 250_000,
             imported_bytes: 0,
@@ -1609,6 +1665,7 @@ mod tests {
                 .insert(AppId::new("db", "default"), vec![placed("n2", 0)]);
             let mut early = move_record(7, MovePhase::Active, "n1", "n2");
             early.requested_by = "alice".into();
+            early.cause = crate::moves::MoveCause::Operator;
             early.requested_at_unix_ms = 0;
             desired.moves.records.insert(crate::moves::MoveId(7), early);
             let drain = status(&desired, "n1", 120, Some(NodeActivity::default())).unwrap();
@@ -1618,6 +1675,12 @@ mod tests {
                 Some("alice"),
                 "who asked shows"
             );
+            assert_eq!(
+                drain.moving_cold[0].cause,
+                Some(crate::moves::MoveCause::Operator),
+                "an operator's move, not the drain's"
+            );
+            assert_eq!(drain.move_volumes, move_volumes);
             assert_eq!(drain.phase, DrainPhase::Draining, "{move_volumes}");
         }
     }
@@ -1794,6 +1857,19 @@ mod tests {
                 granted_at_unix_ms: 1,
             });
         assert!(ask(&spent).is_empty(), "{:?}", ask(&spent));
+        let plan = cold_move_plan(
+            &spent,
+            &cache,
+            &alive,
+            VolumeTransport::NodeCertificates,
+            false,
+            1,
+        );
+        assert_eq!(plan.waiting.len(), 1, "{plan:?}");
+        assert!(
+            plan.waiting[0].reason.contains("may have 1 down at once"),
+            "{plan:?}"
+        );
 
         // A replica a move holds gets no second one.
         desired.moves.records.insert(

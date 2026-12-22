@@ -253,6 +253,11 @@ pub struct MoveRecord {
     pub sized_volumes: bool,
     /// Who asked for it: a person's or token's name, or `drain`.
     pub requested_by: String,
+    /// Why it was asked for: an operator's `relish move`, or a drain of
+    /// its source (`relish drain --move-volumes`). `requested_by` is for
+    /// people; this is for readers that must tell the two apart.
+    #[serde(default)]
+    pub cause: MoveCause,
     /// When it was requested, in milliseconds since the Unix epoch.
     pub requested_at_unix_ms: u64,
     /// When it last changed phase.
@@ -301,6 +306,21 @@ pub struct MoveListing {
     pub moves: Vec<MoveRecord>,
 }
 
+/// Why a move was asked for (#657 step 4 review): an operator's `relish
+/// move`, or a drain of the source node with `--move-volumes`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "kind")]
+pub enum MoveCause {
+    /// `relish move`, by whoever `requested_by` names.
+    #[default]
+    Operator,
+    /// A drain of `node` that moves volumes.
+    Drain {
+        /// The node being drained.
+        node: String,
+    },
+}
+
 /// How a target pulls a moved replica's volumes from the source's API, as
 /// the leader that admits the move sees its cluster. A volume is app data,
 /// so it may only go to a peer the source can prove is the target.
@@ -332,6 +352,8 @@ pub enum MoveChange {
         mode: MoveMode,
         /// Who asked.
         requested_by: String,
+        /// Why: an operator, or a drain.
+        cause: MoveCause,
         /// How the target could pull the replica's volumes, as the leader
         /// that took the request saw it.
         transport: VolumeTransport,
@@ -653,6 +675,7 @@ impl Moves {
                 target,
                 mode,
                 requested_by,
+                cause,
                 transport,
                 at_unix_ms,
             } => {
@@ -678,6 +701,7 @@ impl Moves {
                         },
                         sized_volumes: admission.managed_volumes && admission.sized_volumes,
                         requested_by: requested_by.clone(),
+                        cause: cause.clone(),
                         requested_at_unix_ms: *at_unix_ms,
                         changed_at_unix_ms: *at_unix_ms,
                         imported_bytes: 0,
@@ -1048,6 +1072,7 @@ mod tests {
             target: node(target),
             mode: MoveMode::Cold,
             requested_by: "alice".into(),
+            cause: MoveCause::Operator,
             transport: VolumeTransport::NodeCertificates,
             at_unix_ms: 1,
         }
@@ -1127,6 +1152,7 @@ mod tests {
             target: node("b"),
             mode: MoveMode::Cold,
             requested_by: "alice".into(),
+            cause: MoveCause::Operator,
             transport,
             at_unix_ms: 1,
         };
@@ -1420,6 +1446,7 @@ mod tests {
             target: node("c"),
             mode: MoveMode::Cold,
             requested_by: "alice".into(),
+            cause: MoveCause::Operator,
             transport: VolumeTransport::NodeCertificates,
             at_unix_ms: 5,
         };
@@ -1471,6 +1498,7 @@ mod tests {
             target: node("c"),
             mode: MoveMode::Cold,
             requested_by: "alice".into(),
+            cause: MoveCause::Operator,
             transport: VolumeTransport::NodeCertificates,
             at_unix_ms: 6,
         };
