@@ -256,13 +256,18 @@ fn render_progress(status: &DrainStatus) -> String {
     } else {
         format!(" of {}", run_labels(&status.job_chunks_running))
     };
+    // Named only when a drain moves volumes, so other drains read as before.
+    let cold = if status.moving_cold.is_empty() {
+        String::new()
+    } else {
+        format!(", {} moving cold", status.moving_cold.len())
+    };
     format!(
-        "{}: {}, {} moving, {} moving cold, {} stopping, {} blocked, {} job run{} holding \
-         work, {} job chunk{} running{runs}, {} stopped",
+        "{}: {}, {} moving{cold}, {} stopping, {} blocked, {} job run{} holding work, \
+         {} job chunk{} running{runs}, {} stopped",
         status.node,
         status.phase,
         status.moving.len(),
-        status.moving_cold.len(),
         status.stopping.len(),
         status.blocked.len(),
         status.jobs.len(),

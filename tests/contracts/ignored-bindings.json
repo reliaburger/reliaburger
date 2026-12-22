@@ -2698,5 +2698,23 @@
     "function": "btrfs_a_same_size_same_mtime_change_is_caught_on_a_subvolume",
     "binary": "reliaburger",
     "test": "grill::volume::tests::btrfs_a_same_size_same_mtime_change_is_caught_on_a_subvolume"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_cold_move_carries_a_volume_and_its_data_to_another_node",
+    "binary": "reliaburger::placement",
+    "test": "a_cold_move_carries_a_volume_and_its_data_to_another_node"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_seatless_source_carries_a_volume_to_another_node",
+    "binary": "reliaburger::placement",
+    "test": "a_seatless_source_carries_a_volume_to_another_node"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "draining_with_move_volumes_carries_every_acknowledged_write",
+    "binary": "reliaburger::placement",
+    "test": "draining_with_move_volumes_carries_every_acknowledged_write"
   }
 ]

@@ -10584,6 +10584,43 @@
           "sources": [
             "src/grill/volume.rs"
           ]
+        },
+        {
+          "id": "issue-657-a_cold_move_carries_a_volume_and_its_data_to_another_node",
+          "binary": "reliaburger::placement",
+          "test": "a_cold_move_carries_a_volume_and_its_data_to_another_node",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        },
+        {
+          "id": "issue-657-a_seatless_source_carries_a_volume_to_another_node",
+          "binary": "reliaburger::placement",
+          "test": "a_seatless_source_carries_a_volume_to_another_node",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        },
+        {
+          "id": "issue-657-draining_with_move_volumes_carries_every_acknowledged_write",
+          "binary": "reliaburger::placement",
+          "test": "draining_with_move_volumes_carries_every_acknowledged_write",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs",
+            "src/cluster/drain.rs"
+          ]
         }
       ],
       "refused_paths": [
@@ -10591,7 +10628,7 @@
       ],
       "boundaries": [
         "At most one generation running, no stale replay and activation only after the source's fence are a unit property test (spike S12) over the real record, plans, node decisions and fence; the cluster test covers one move with nothing going wrong.",
-        "A volume move is tested end to end over HTTP on one host (the suite) and as root for a loop volume (make test-linux); no cluster test moves a volume app, because ProcessGrill refuses volume apps."
+        "Volume moves and a drain with --move-volumes are cluster-tested on the wired harness (plain directories, the test as the app writing to its volume); a real journaling app in runc across several Buns is a later harness."
       ]
     }
   ]
