@@ -576,7 +576,10 @@ Some work can't move, and the drain names it instead of breaking it:
   move that needs recovery holds the drain until you resolve it; a released
   one doesn't, but `relish drain status` names it first: don't wipe the
   node until that replica runs healthy elsewhere, since its last good copy
-  may be the tombstone the move left there, which the status names.
+  may be the one the move set aside there. The status says where it was set
+  aside; `relish volumes` lists it if it's still there. A replica with no
+  move yet says why: `no move yet:` and the reason, such as the app's budget,
+  a rollout in flight, or that the leader is finding a node for it.
   A replica a drain or a rollout is already relocating can't be moved as
   well. `--move-volumes` is your choice to stop a stateful app for the
   move; a host path still blocks. With `--force` as well, a replica whose
@@ -744,8 +747,10 @@ move it is.
 with what it chose from. When no node can take the replica, it records
 `placement.move_no_target` once, with why, and the drain waits. A replica
 that has a node to go to and waits for something else (its app's budget, a
-rollout in flight, another relocation) records nothing: the leader's log
-says why. The node is drained only after the last move it waits on
+rollout in flight, another relocation) records nothing: `relish drain
+status` says why it has no move yet, and so do the drain's timeout and end
+(`default__db-0, no move yet: app default/db already has 1 replica(s)
+moving, and may have 1 down at once`). The node is drained only after the last move it waits on
 completed: `drained` never comes before `completed`. If one of those moves
 becomes `recovery-required`, the drain says so in a warning of its own
 (`drain of node-2 can't finish by itself: move m1 of default__db-0 to node-1
@@ -760,7 +765,7 @@ one. The `drained` line is then a warning, and so is the drain's end, and
 both repeat what `relish drain status` says first:
 
 ```text
-node-2 is drained after 42s: it stays cordoned until relish uncordon node-2; released default/db replica 0 (move m1): don't wipe node-2 until db#0 runs healthy elsewhere; its last good copy is the tombstone at /data.move-tombstone-m1-e1 on node-2
+node-2 is drained after 42s: it stays cordoned until relish uncordon node-2; released default/db replica 0 (move m1): don't wipe node-2 until db#0 runs healthy elsewhere; its last good copy was set aside as /data.move-tombstone-m1-e1 on node-2; `relish volumes` lists it if it's still there
 ```
 
 `relish timeline --app db` finds all of it: the move, the leader's choice and

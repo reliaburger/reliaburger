@@ -148,7 +148,7 @@ pub const CHECKS: &[CheckKind] = &[
                 node each give an OK row that says so. A drain with workloads that can't \
                 move, a drain past its timeout with work left, and a forced drain holding \
                 replicas stopped are warnings. A drain names each cold move it waits on \
-                with its target and phase; one that needs recovery, or sat in a phase \
+                with its target and phase, or why it has no move yet; one that needs recovery, or sat in a phase \
                 past the leader's deadline, is a warning, and so is a released move that \
                 left what may be a replica's last good copy on the node. With no node \
                 cordoned there's no row.",

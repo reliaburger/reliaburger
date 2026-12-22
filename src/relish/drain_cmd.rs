@@ -227,7 +227,7 @@ pub(crate) fn work_left(status: &DrainStatus) -> String {
         if let [only] = status.moving_cold.as_slice() {
             cold.push_str(&match (&only.target, only.phase) {
                 (Some(target), Some(phase)) => format!(" to {target} ({phase})"),
-                _ => format!(" ({})", crate::cluster::drain::COLD_MOVE_WAITING),
+                _ => format!(" ({})", only.no_move_yet()),
             });
         }
         parts.push(cold);
@@ -348,25 +348,7 @@ pub fn render_status(status: &DrainStatus) -> String {
     );
     // First: what the operator must not lose by wiping the node.
     for released in &status.released {
-        let copies: Vec<String> = released
-            .tombstones
-            .iter()
-            .map(|tombstone| format!("{} on {}", tombstone.path, tombstone.node))
-            .collect();
-        let _ = writeln!(
-            text,
-            "  released {}/{} replica {} (move {}): don't wipe {} until {}#{} runs healthy \
-             elsewhere; its last good copy was set aside as {}; `relish volumes` lists it if \
-             it's still there",
-            released.app.namespace,
-            released.app.name,
-            released.ordinal,
-            released.move_id,
-            status.node,
-            released.app.name,
-            released.ordinal,
-            copies.join(", ")
-        );
+        let _ = writeln!(text, "  {}", released.warning(&status.node));
     }
     if status.force {
         let _ = writeln!(
@@ -382,28 +364,13 @@ pub fn render_status(status: &DrainStatus) -> String {
         );
     }
     for cold in &status.moving_cold {
-        let how = match (cold.move_id, cold.phase, &cold.target) {
-            (Some(id), Some(phase), Some(target)) => {
-                // A move the drain didn't ask for says who did.
-                let asked = match (&cold.cause, &cold.requested_by) {
-                    (Some(crate::moves::MoveCause::Operator), Some(who)) => {
-                        format!(", requested by {who}")
-                    }
-                    _ => String::new(),
-                };
-                format!("move {id} to {target} is {phase}{asked}")
-            }
-            _ => format!(
-                "no move yet: {}",
-                cold.waiting
-                    .as_deref()
-                    .unwrap_or("the leader is finding a node to move it to")
-            ),
-        };
         let _ = writeln!(
             text,
-            "  cold     {}/{} replica {}: {how}",
-            cold.app.namespace, cold.app.name, cold.ordinal
+            "  cold     {}/{} replica {}: {}",
+            cold.app.namespace,
+            cold.app.name,
+            cold.ordinal,
+            cold.progress()
         );
     }
     // A forced stop that hasn't finished is named once, as stopping.

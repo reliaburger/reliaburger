@@ -3631,8 +3631,8 @@ fn drain_move_unfinished_finding(cordon: &CordonObservation, drain: &DrainStatus
             "{} shows why it stopped; {} keeps the replica and keeps trying it, and {} \
              releases it to ordinary scheduling. A move that needs recovery keeps this drain \
              from reporting drained. Once it's resolved the drain can finish, and `relish \
-             drain status {node}` then names the copy {node} still holds, which may be the \
-             replica's last good one",
+             drain status {node}` then names where {node} set the replica's copy aside, which \
+             may be its last good one",
             all.join(", "),
             held_on.join(", "),
             resolve.join(", ")
@@ -3655,9 +3655,22 @@ fn drain_move_released_finding(cordon: &CordonObservation, drain: &DrainStatus) 
         .iter()
         .map(|released| format!("`relish move status {}`", released.move_id))
         .collect();
-    let (shows, was, does) = match drain.released.len() {
-        1 => ("shows", "it was", "it does"),
-        _ => ("show", "each was", "each does"),
+    // The status names where each copy was set aside from the move's
+    // record; nothing has looked for it on the node, so neither sentence
+    // says it's there.
+    let (shows, was, replica, copy) = match drain.released.len() {
+        1 => (
+            "shows",
+            "it was",
+            "the replica",
+            "the copy the move set aside is",
+        ),
+        _ => (
+            "show",
+            "each was",
+            "each replica",
+            "the copies the moves set aside are",
+        ),
     };
     WtfFinding {
         id: "drain-move-released".to_string(),
@@ -3669,9 +3682,9 @@ fn drain_move_released_finding(cordon: &CordonObservation, drain: &DrainStatus) 
         details: drain_details(cordon, drain),
         suggestion: format!(
             "a released move doesn't hold the drain, and its replica is scheduled like any \
-             other again: {} {shows} why {was} released, `relish status` whether the replica \
-             runs healthy, and `relish volumes` lists the tombstone. Until {does}, keep \
-             {node}'s disk as it is",
+             other again: {} {shows} why {was} released, `relish status` whether {replica} \
+             runs healthy, and `relish volumes` whether {copy} still on {node}. Until \
+             {replica} runs healthy elsewhere, keep {node}'s disk as it is",
             moves.join(", ")
         ),
         correlated_events: Vec::new(),
@@ -3762,23 +3775,17 @@ fn drain_move_stuck_finding(
     }
 }
 
-/// One replica a drain moves cold, as `relish drain status` says it: its
-/// move, where to and the phase, or that it waits for a node; and who asked
-/// for the move, when it wasn't the drain.
+/// One replica a drain moves cold, as `relish drain status` says it
+/// ([`ColdMoveWorkload::progress`](crate::cluster::drain::ColdMoveWorkload::progress)):
+/// its move, where to, the phase and who asked for it when that wasn't the
+/// drain, or why it has no move yet.
 fn cold_move_line(cold: &crate::cluster::drain::ColdMoveWorkload) -> String {
-    let how = match (cold.move_id, cold.phase, &cold.target) {
-        (Some(id), Some(phase), Some(target)) => format!("move {id} to {target} is {phase}"),
-        _ => crate::cluster::drain::COLD_MOVE_WAITING.to_string(),
-    };
-    // A drain waits on every activated move off its node: one it didn't
-    // ask for says who did.
-    let by = cold
-        .asked_by_someone_else()
-        .map(|by| format!(", requested by {by}"))
-        .unwrap_or_default();
     format!(
-        "cold: app {}/{} replica {}: {how}{by}",
-        cold.app.name, cold.app.namespace, cold.ordinal
+        "cold: app {}/{} replica {}: {}",
+        cold.app.name,
+        cold.app.namespace,
+        cold.ordinal,
+        cold.progress()
     )
 }
 
@@ -8994,7 +9001,9 @@ pub(super) mod tests {
             cause: at.map(|_| crate::moves::MoveCause::Drain {
                 node: "node-3".into(),
             }),
-            waiting: None,
+            waiting: at
+                .is_none()
+                .then(|| crate::cluster::drain::COLD_MOVE_FINDING_A_NODE.to_string()),
         }
     }
 
@@ -9023,6 +9032,8 @@ pub(super) mod tests {
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     }
 
+    /// A replica with no move yet says so in the words `relish drain
+    /// status` uses: here, that the leader is finding it a node.
     #[test]
     fn a_volume_replica_with_no_move_yet_is_waiting_for_a_node() {
         let mut inputs = healthy_inputs();
@@ -9036,10 +9047,55 @@ pub(super) mod tests {
             cordon_notes(&report),
             [
                 "node node-3 is draining (started by alice at 2026-12-19T21:28:45Z, times out \
-                 2026-12-19T21:29:30Z): 1 replica moving cold (waiting for a node to move it \
-                 to); `relish drain status node-3` follows it"
+                 2026-12-19T21:29:30Z): 1 replica moving cold (no move yet: the leader is \
+                 finding a node to move it to); `relish drain status node-3` follows it"
             ]
         );
+    }
+
+    /// A replica the council would refuse to move has a node to go to: the
+    /// note, the "left" line and its `cold:` line give the council's
+    /// reason, the one `relish drain status` prints, not "waiting for a
+    /// node".
+    #[test]
+    fn a_replica_the_council_would_refuse_to_move_says_why_it_waits() {
+        const WHY: &str =
+            "app default/db already has 1 replica(s) moving, and may have 1 down at once";
+        let held = crate::cluster::drain::ColdMoveWorkload {
+            waiting: Some(WHY.to_string()),
+            ..cold("db", None)
+        };
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving_cold = vec![held.clone()];
+        inputs.cluster.cordons = available(vec![draining_node(status.clone())]);
+
+        let report = diagnose(&inputs);
+
+        assert_eq!(
+            cordon_notes(&report),
+            [format!(
+                "node node-3 is draining (started by alice at 2026-12-19T21:28:45Z, times out \
+                 2026-12-19T21:29:30Z): 1 replica moving cold (no move yet: {WHY}); `relish \
+                 drain status node-3` follows it"
+            )]
+        );
+
+        // Timed out, it's a finding with detail lines.
+        status.phase = DrainPhase::TimedOut;
+        inputs.cluster.cordons = available(vec![draining_node(status.clone())]);
+        let report = diagnose(&inputs);
+        let finding = finding_on(&report, "drain-timed-out", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.details[1..],
+            [
+                format!("left: 1 replica moving cold (no move yet: {WHY})"),
+                format!("cold: app db/default replica 0: no move yet: {WHY}"),
+            ]
+        );
+        // One sentence, shared with `relish drain status`.
+        let text = crate::relish::drain_cmd::render_status(&status);
+        assert!(text.contains(&format!("no move yet: {WHY}")), "{text}");
     }
 
     /// `drain-blocked` is for what never moves by itself. A replica that
@@ -9094,7 +9150,8 @@ pub(super) mod tests {
                 "started by alice at 2026-12-19T21:28:45Z, timed out 2026-12-19T21:29:30Z",
                 "left: 2 replicas moving cold",
                 "cold: app db/default replica 0: move m4 to node-b is source-fenced",
-                "cold: app queue/default replica 0: waiting for a node to move it to",
+                "cold: app queue/default replica 0: no move yet: the leader is finding a node \
+                 to move it to",
             ]
         );
         assert!(finding_on(&report, "drain-blocked", "node.node-3").is_none());
@@ -9132,8 +9189,8 @@ pub(super) mod tests {
             "`relish move status m4` shows why it stopped; node-b keeps the replica and keeps \
              trying it, and `relish move resolve m4` releases it to ordinary scheduling. A \
              move that needs recovery keeps this drain from reporting drained. Once it's \
-             resolved the drain can finish, and `relish drain status node-3` then names the \
-             copy node-3 still holds, which may be the replica's last good one"
+             resolved the drain can finish, and `relish drain status node-3` then names where \
+             node-3 set the replica's copy aside, which may be its last good one"
         );
         assert!(cordon_notes(&report).is_empty(), "the warning is its row");
         assert!(finding_on(&report, "drain-blocked", "node.node-3").is_none());
@@ -9178,8 +9235,9 @@ pub(super) mod tests {
             [
                 "started by alice at 2026-12-19T21:28:45Z",
                 "released default/db replica 0 (move m4): don't wipe node-3 until db#0 runs \
-                 healthy elsewhere; its last good copy is the tombstone at \
-                 /data.move-tombstone-m4-e1 on node-3",
+                 healthy elsewhere; its last good copy was set aside as \
+                 /data.move-tombstone-m4-e1 on node-3; `relish volumes` lists it if it's \
+                 still there",
             ]
         );
         // One sentence, shared with `relish drain status`.
@@ -9192,8 +9250,9 @@ pub(super) mod tests {
             finding.suggestion,
             "a released move doesn't hold the drain, and its replica is scheduled like any \
              other again: `relish move status m4` shows why it was released, `relish status` \
-             whether the replica runs healthy, and `relish volumes` lists the tombstone. \
-             Until it does, keep node-3's disk as it is"
+             whether the replica runs healthy, and `relish volumes` whether the copy the \
+             move set aside is still on node-3. Until the replica runs healthy elsewhere, \
+             keep node-3's disk as it is"
         );
         assert!(!finding.suggestion.contains("reporting drained"));
         assert!(cordon_notes(&report).is_empty(), "the warning is its row");

@@ -293,7 +293,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "drain-move-released",
         severities: WARNING,
-        meaning: "a move off a draining or drained node was `released` after it activated (its target was lost, or `relish move resolve`) and nothing has moved the replica since. It doesn't hold the drain, which can report drained, but the tombstone the move left on the node may be the replica's last good copy: the finding names it, as `relish drain status` does, and the node's disk should be kept until the replica runs healthy elsewhere",
+        meaning: "a move off a draining or drained node was `released` after it activated (its target was lost, or `relish move resolve`) and nothing has moved the replica since. It doesn't hold the drain, which can report drained, but the copy the move set aside on the node may be the replica's last good one: the finding says where it was set aside, as `relish drain status` does, without having looked for it (`relish volumes` lists it if it's still there), and the node's disk should be kept until the replica runs healthy elsewhere",
         thresholds: &[],
     },
     FindingKind {

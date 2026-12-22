@@ -1805,7 +1805,7 @@ async fn drain_exit_test(size: Option<&str>, root: Option<std::path::PathBuf>) {
     );
     assert!(
         note.contains(&format!("moving cold to {target} ("))
-            || note.contains("moving cold (waiting for a node to move it to)"),
+            || note.contains("moving cold (no move yet: "),
         "{note}"
     );
 

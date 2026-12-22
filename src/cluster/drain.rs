@@ -824,10 +824,10 @@ fn still_on(record: &crate::moves::MoveRecord) -> bool {
     )
 }
 
-/// A replica a drain moves cold, before the leader has requested its move
-/// (or after one was cancelled): `relish drain status`, `relish
-/// wtf` and the timeline all say it in these words.
-pub const COLD_MOVE_WAITING: &str = "waiting for a node to move it to";
+/// Why a replica a drain moves cold has no move yet, when the council
+/// would take one: the leader hasn't found it a node, or is about to
+/// ask. The other reasons are the council's refusals, in its own words.
+pub const COLD_MOVE_FINDING_A_NODE: &str = "the leader is finding a node to move it to";
 
 impl ColdMoveWorkload {
     /// Who asked for the replica's move, when it wasn't the drain: a drain
@@ -838,6 +838,38 @@ impl ColdMoveWorkload {
         match (&self.cause, &self.requested_by) {
             (Some(crate::moves::MoveCause::Operator), Some(by)) => Some(by),
             _ => None,
+        }
+    }
+
+    /// `, requested by alice` for a move the drain didn't ask for, and
+    /// nothing otherwise: what follows a move's phase wherever a drain
+    /// names it.
+    pub fn asked(&self) -> String {
+        self.asked_by_someone_else()
+            .map(|by| format!(", requested by {by}"))
+            .unwrap_or_default()
+    }
+
+    /// `no move yet: <why>` for a replica whose move hasn't been requested:
+    /// [`waiting`](Self::waiting), the council's refusal or
+    /// [`COLD_MOVE_FINDING_A_NODE`].
+    pub fn no_move_yet(&self) -> String {
+        format!(
+            "no move yet: {}",
+            self.waiting.as_deref().unwrap_or(COLD_MOVE_FINDING_A_NODE)
+        )
+    }
+
+    /// How far the replica has got: `move m4 to node-3 is source-fenced`
+    /// (with [`asked`](Self::asked)), or [`no_move_yet`](Self::no_move_yet).
+    /// `relish drain status` and `relish wtf` print it after the replica's
+    /// name.
+    pub fn progress(&self) -> String {
+        match (self.move_id, self.phase, &self.target) {
+            (Some(id), Some(phase), Some(target)) => {
+                format!("move {id} to {target} is {phase}{}", self.asked())
+            }
+            _ => self.no_move_yet(),
         }
     }
 
@@ -870,7 +902,7 @@ impl ColdMoveWorkload {
                 at_unix_ms: 0,
             };
             match moves.admissible(&ask, &crate::moves::admission(desired, &ask)) {
-                Ok(()) => "the leader is finding a node to move it to".to_string(),
+                Ok(()) => COLD_MOVE_FINDING_A_NODE.to_string(),
                 Err(refusal) => refusal.to_string(),
             }
         });
@@ -907,9 +939,12 @@ pub struct ReleasedMove {
 impl ReleasedMove {
     /// What to tell whoever is about to do maintenance on `node`, the
     /// drained node: `released default/db replica 0 (move m4): don't wipe
-    /// node-2 until db#0 runs healthy elsewhere; its last good copy is the
-    /// tombstone at /data.move-tombstone-m4-e1 on node-2`. `relish drain
-    /// status`, `relish wtf` and the timeline all say it in these words.
+    /// node-2 until db#0 runs healthy elsewhere; its last good copy was set
+    /// aside as /data.move-tombstone-m4-e1 on node-2; `relish volumes`
+    /// lists it if it's still there`. The path comes from the move's
+    /// record, and nothing has looked for it on the node, so the sentence
+    /// doesn't say it's there. `relish drain status`, `relish wtf` and the
+    /// timeline all say it in these words.
     pub fn warning(&self, node: &str) -> String {
         let copies: Vec<String> = self
             .tombstones
@@ -918,7 +953,8 @@ impl ReleasedMove {
             .collect();
         format!(
             "released {}/{} replica {} (move {}): don't wipe {node} until {}#{} runs healthy \
-             elsewhere; its last good copy is the tombstone at {}",
+             elsewhere; its last good copy was set aside as {}; `relish volumes` lists it if \
+             it's still there",
             self.app.namespace,
             self.app.name,
             self.ordinal,

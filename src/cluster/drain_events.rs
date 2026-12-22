@@ -56,8 +56,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::drain::{
-    BlockedWorkload, Blocker, COLD_MOVE_WAITING, ColdMoveWorkload, DrainPhase, DrainStatus,
-    DrainWorkload, ForcedStop,
+    BlockedWorkload, Blocker, ColdMoveWorkload, DrainPhase, DrainStatus, DrainWorkload, ForcedStop,
 };
 use crate::bun::decisions::Decision;
 use crate::bun::events::{EventKind, EventSeverity};
@@ -302,15 +301,6 @@ fn needing_someone(status: &DrainStatus) -> impl Iterator<Item = &ColdMoveWorklo
         .filter(|cold| cold.phase == Some(MovePhase::RecoveryRequired))
 }
 
-/// Who asked for a cold move, when it wasn't the drain: `, requested by
-/// alice`. A drain waits on every activated move off its node, an
-/// operator's included.
-fn asked_by(cold: &ColdMoveWorkload) -> String {
-    cold.asked_by_someone_else()
-        .map(|by| format!(", requested by {by}"))
-        .unwrap_or_default()
-}
-
 /// What a drained or ended drain says about the released moves off its
 /// node, in the words `relish drain status` uses
 /// ([`ReleasedMove::warning`](super::drain::ReleasedMove::warning)): the
@@ -346,16 +336,18 @@ fn released_words(status: &DrainStatus, details: &mut BTreeMap<String, String>) 
 }
 
 /// A cold move as a drain's sentences name it: `default__db-0 to node-3,
-/// source-fenced`, or `default__db-0 waiting for a node to move it to`
-/// before the leader has requested its move. The phase is [`MovePhase::as_str`], the name
-/// `relish move status` prints.
+/// source-fenced` (and `, requested by alice` when the drain didn't ask
+/// for it), or `default__db-0, no move yet: <why>` before its move is
+/// requested, with the reason `relish drain status` gives
+/// ([`ColdMoveWorkload::no_move_yet`]). The phase is
+/// [`MovePhase::as_str`], the name `relish move status` prints.
 fn cold_move_words(cold: &ColdMoveWorkload) -> String {
     let name = instance(&cold.app, cold.ordinal);
     match (&cold.target, cold.phase) {
         (Some(target), Some(phase)) => {
-            format!("{name} to {target}, {phase}{}", asked_by(cold))
+            format!("{name} to {target}, {phase}{}", cold.asked())
         }
-        _ => format!("{name} {COLD_MOVE_WAITING}"),
+        _ => format!("{name}, {}", cold.no_move_yet()),
     }
 }
 
@@ -365,9 +357,9 @@ fn cold_move_detail(cold: &ColdMoveWorkload) -> String {
     let name = instance(&cold.app, cold.ordinal);
     match (cold.move_id, &cold.target, cold.phase) {
         (Some(id), Some(target), Some(phase)) => {
-            format!("{name} ({id} to {target}, {phase}{})", asked_by(cold))
+            format!("{name} ({id} to {target}, {phase}{})", cold.asked())
         }
-        _ => format!("{name} ({COLD_MOVE_WAITING})"),
+        _ => format!("{name} ({})", cold.no_move_yet()),
     }
 }
 
@@ -1604,7 +1596,18 @@ mod tests {
             since_unix_ms: at.map(|_| 1_000_000),
             requested_by: at.map(|_| "drain n1".to_string()),
             cause: at.map(|_| crate::moves::MoveCause::Drain { node: "n1".into() }),
-            waiting: None,
+            waiting: at
+                .is_none()
+                .then(|| crate::cluster::drain::COLD_MOVE_FINDING_A_NODE.to_string()),
+        }
+    }
+
+    /// A replica with no move yet because the council would refuse one,
+    /// with the council's reason.
+    fn held(app: &str, ordinal: u32, why: &str) -> ColdMoveWorkload {
+        ColdMoveWorkload {
+            waiting: Some(why.to_string()),
+            ..cold(app, ordinal, None)
         }
     }
 
@@ -1642,8 +1645,9 @@ mod tests {
     }
 
     /// What's left when a drain times out names each cold move with its
-    /// phase, in the words `relish move status` uses, and a replica still
-    /// waiting for a node.
+    /// phase, in the words `relish move status` uses, and says why a
+    /// replica has no move yet, in the words `relish drain status` uses:
+    /// the council's refusal, or that the leader is finding a node.
     #[test]
     fn a_timeout_names_each_cold_move_left_with_its_phase() {
         use crate::moves::MovePhase;
@@ -1652,6 +1656,11 @@ mod tests {
         draining.moving_cold = vec![
             cold("db", 0, Some((4, MovePhase::SourceFenced, "n3"))),
             cold("queue", 0, None),
+            held(
+                "web",
+                1,
+                "app default/web already has 1 replica(s) moving, and may have 1 down at once",
+            ),
         ];
         observer.observe(&one(draining.clone()), 1_001);
         draining.phase = DrainPhase::TimedOut;
@@ -1659,15 +1668,17 @@ mod tests {
         assert_eq!(changes(&events), ["timed_out"]);
         assert_eq!(
             events[0].message,
-            "drain of n1 timed out after 30m with 2 replicas still moving cold \
-             (default__db-0 to n3, source-fenced; default__queue-0 waiting for a node to move \
-             it to): the node stays cordoned, the moves carry on and nothing blocked was \
-             stopped"
+            "drain of n1 timed out after 30m with 3 replicas still moving cold \
+             (default__db-0 to n3, source-fenced; default__queue-0, no move yet: the leader is \
+             finding a node to move it to; default__web-1, no move yet: app default/web \
+             already has 1 replica(s) moving, and may have 1 down at once): the node stays \
+             cordoned, the moves carry on and nothing blocked was stopped"
         );
         assert_eq!(
             events[0].details["moving_cold"],
-            "default__db-0 (m4 to n3, source-fenced), default__queue-0 (waiting for a node to \
-             move it to)"
+            "default__db-0 (m4 to n3, source-fenced), default__queue-0 (no move yet: the \
+             leader is finding a node to move it to), default__web-1 (no move yet: app \
+             default/web already has 1 replica(s) moving, and may have 1 down at once)"
         );
     }
 
@@ -1755,7 +1766,8 @@ mod tests {
             events[0].message,
             "n1 is drained after 42s: it stays cordoned until relish uncordon n1; released \
              default/db replica 0 (move m4): don't wipe n1 until db#0 runs healthy elsewhere; \
-             its last good copy is the tombstone at /data.move-tombstone-m4-e1 on n1"
+             its last good copy was set aside as /data.move-tombstone-m4-e1 on n1; `relish \
+             volumes` lists it if it's still there"
         );
         assert_eq!(
             events[0].details["released"],
@@ -1771,8 +1783,9 @@ mod tests {
         assert_eq!(
             events[0].message,
             "drain of n1 ended: the node was drained; released default/db replica 0 (move m4): \
-             don't wipe n1 until db#0 runs healthy elsewhere; its last good copy is the \
-             tombstone at /data.move-tombstone-m4-e1 on n1"
+             don't wipe n1 until db#0 runs healthy elsewhere; its last good copy was set \
+             aside as /data.move-tombstone-m4-e1 on n1; `relish volumes` lists it if it's \
+             still there"
         );
         assert_eq!(
             events[0].details["released"],
@@ -1884,8 +1897,30 @@ mod tests {
         let events = observer.observe_with_ends(&BTreeMap::new(), &one(waiting), 1_003);
         assert_eq!(
             events[0].message,
-            "drain of n1 ended with 1 replica still moving cold (default__db-0 waiting for a \
-             node to move it to): what hadn't moved stays where it is"
+            "drain of n1 ended with 1 replica still moving cold (default__db-0, no move yet: \
+             the leader is finding a node to move it to): what hadn't moved stays where it is"
+        );
+
+        // One the council would refuse to move says why, at the end too.
+        let mut observer = leading();
+        let mut refused = status("n1");
+        refused.moving_cold = vec![held(
+            "db",
+            0,
+            "app default/db is rolling out a new version; move it when the rollout ends",
+        )];
+        observer.observe(&one(refused.clone()), 1_001);
+        let events = observer.observe_with_ends(&BTreeMap::new(), &one(refused), 1_003);
+        assert_eq!(
+            events[0].message,
+            "drain of n1 ended with 1 replica still moving cold (default__db-0, no move yet: \
+             app default/db is rolling out a new version; move it when the rollout ends): \
+             what hadn't moved stays where it is"
+        );
+        assert_eq!(
+            events[0].details["moving_cold"],
+            "default__db-0 (no move yet: app default/db is rolling out a new version; move it \
+             when the rollout ends)"
         );
     }
 }

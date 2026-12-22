@@ -442,7 +442,11 @@ has one `TargetChoice` per request, and a `ColdMoveWait` whose `target` is
 `None` is a replica with no node to go to. A replica that has a node and
 waits because the council would refuse its move (`target` is a node)
 records no decision: `move_no_target` would be the wrong name for it, and
-the leader's log says why it waits.
+`relish drain status` says why it has no move yet. Each `moving_cold` entry
+without a move carries `waiting`: the council's own refusal for a move of
+that replica, or `drain::COLD_MOVE_FINDING_A_NODE`. `relish drain status`,
+`relish wtf` and the timeline print it through
+`ColdMoveWorkload::no_move_yet`.
 
 The drain's own events count the replicas to move cold at its start, name
 each one still listed with its phase when it times out or ends (and who
@@ -450,7 +454,10 @@ asked for it, when it wasn't the drain), and record `stalled`, a warning,
 when a move the drain waits on is `recovery-required`. A released move
 doesn't hold the drain, so it never stalls it; `drained` and `ended` are
 warnings when `DrainStatus::released` has an entry, and repeat the sentence
-`relish drain status` prints for it (`ReleasedMove::warning`). The last look
+`relish drain status` prints for it (`ReleasedMove::warning`). It says
+where the copy was set aside, from the move's record, and that `relish
+volumes` lists it if it's still there: the status hasn't looked on the
+node. The last look
 at a drain whose record has gone rebuilds the record with the status's own
 `move_volumes` and asks `drain::status` again, so it lists the released
 moves as they stand then. `relish wtf` reads the same status:

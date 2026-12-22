@@ -259,7 +259,8 @@ pub const RULES: &[DecisionRule] = &[
                   node can take it, so it stays and the drain waits; recorded once per wait. \
                   A replica whose move the council would refuse (its app's budget is spent, \
                   a rollout is in flight, a drain or rollout is relocating it) has a node to \
-                  go to and isn't recorded here: the leader's log says why it waits",
+                  go to and isn't recorded here: `relish drain status` says why it has no \
+                  move yet",
         evidence: &[
             (
                 "<instance>",

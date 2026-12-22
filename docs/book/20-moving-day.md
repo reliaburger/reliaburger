@@ -2462,9 +2462,12 @@ carries the distinction that matters. `None` means no node can take the
 replica, which is what `move_no_target` says. `Some(node)` means a node
 could, and the council would refuse the move for another reason: the app's
 budget is spent, a rollout is in flight. We record nothing for that one.
-Calling it "no target" would be a lie, and inventing a third rule for it is
-a decision we left to whoever next reads a drain that waits that way; until
-then the leader's log has the reason.
+Calling it "no target" would be a lie, and it doesn't need a third rule:
+the drain's status says why. Each replica in `moving_cold` with no move yet
+has a `waiting` field, an `Option<String>` holding the council's own
+refusal, or "the leader is finding a node to move it to" when the council
+would take the move. `relish drain status` prints it as `no move yet:
+<why>`, and so do the timeline and `relish wtf`.
 
 Remembering which replicas are waiting uses `Option::replace`:
 
@@ -2495,8 +2498,12 @@ belongs to the council, and uncordoning the node doesn't cancel it.
 A released move is the odd one. It doesn't hold the drain, so a node can
 read `drained` while the only good copy of a replica's data sits on it as a
 tombstone. `relish drain status` says so first, in one sentence
-(`ReleasedMove::warning`), and we reuse that sentence instead of writing a
-second one: the timeline's `drained` and `ended` lines end with it and
+(`ReleasedMove::warning`). The sentence is careful about what it knows: the
+copy "was set aside as" a path, and "`relish volumes` lists it if it's
+still there". The path comes from the move's record, and nobody has looked
+on the node's disk, so a sentence that said the tombstone is there would
+keep saying it after someone deleted it. We reuse that sentence instead of
+writing a second one: the timeline's `drained` and `ended` lines end with it and
 become warnings, and `relish wtf` raises `drain-move-released` with it in
 place of the "do the maintenance" row. Three readers, one sentence, one
 function. If someone tells you over the phone what the timeline said, you
@@ -2522,7 +2529,11 @@ pattern binds it to `node` in that arm.
 The words for a phase come from one place, `MovePhase::as_str`, which
 `relish move status` already printed. The timeline, `relish drain status`
 and `relish wtf` all use it, so `source-fenced` is spelt one way everywhere,
-and "waiting for a node to move it to" is one constant in `drain.rs`.
+and the lines about a cold move are methods on the status's own
+`ColdMoveWorkload`: `progress` for `move m4 to node-1 is source-fenced`,
+`asked` for `, requested by alice`, `no_move_yet` for a replica that waits.
+A method on the type that holds the data is the simplest way to keep three
+readers to one spelling: there's nowhere else to look for the words.
 
 One thing came up on the way that's worth knowing about. The drain's
 observer takes a last look at a drain whose record has gone, and to do that
@@ -2532,7 +2543,7 @@ listed: nothing was ever in `moving_cold` without `--move-volumes`. It was
 an inference where a field would be a fact, and it stopped being sound the
 day a drain began to list an operator's move too. The last look then took a
 plain drain for one that moves volumes, and reported its blocked volume app
-as "waiting for a node to move it to". `DrainStatus` has a `move_volumes`
+as a replica waiting for its move. `DrainStatus` has a `move_volumes`
 field now, and the rebuild copies it.
 
 `a_drain_that_moves_volumes_reads_back_as_a_timeline` runs the whole story
