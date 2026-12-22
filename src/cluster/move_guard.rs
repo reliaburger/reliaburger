@@ -729,7 +729,12 @@ async fn import_volumes(
             files.max(manifest.size_bytes.unwrap_or(0))
         })
         .sum();
-    let available = free_bytes(&volumes_dir)?;
+    let available = {
+        let volumes_dir = volumes_dir.clone();
+        tokio::task::spawn_blocking(move || free_bytes(&volumes_dir))
+            .await
+            .map_err(|error| error.to_string())??
+    };
     // Keep a tenth of what's needed spare, for the logs and Raft beside it.
     if available < needed.saturating_add(needed / 10) {
         return Err(format!(
@@ -1013,6 +1018,7 @@ async fn target_refusal(volumes_dir: &Path, sized: bool) -> Option<String> {
 /// The bytes free on the filesystem of `volumes_dir`, which a node that
 /// has never held a volume hasn't made yet: it's made here, as the import
 /// would (#657 step 4: a fresh target's import otherwise never started).
+/// Blocking.
 fn free_bytes(volumes_dir: &Path) -> Result<u64, String> {
     std::fs::create_dir_all(volumes_dir)
         .map_err(|error| format!("create {}: {error}", volumes_dir.display()))?;
