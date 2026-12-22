@@ -2959,6 +2959,36 @@ skips them on this runtime, and the row says those features are tested only
 on containers. Ready is a statement about what the gate ran, not about
 everything the runtime might do.
 
+Two weeks later the three-node lane failed twice in a way it couldn't
+explain: the workflow's log showed the step's heading, "three-node cluster
+on the process runtime", then exit code 123 and nothing else
+([#3159](https://github.com/reliaburger/reliaburger/issues/3159)). Exit 123
+is what `xargs` returns when a command it ran failed, and the step has one
+`xargs`: the line that stops node 1 after it has minted the first admin
+token, `sudo ip netns pids rbpr1 | xargs -r sudo kill`. The kept `lane.log`
+had the rest: `kill: (2322): No such process`. `ip netns pids` had listed a
+process that exited before `kill` reached it. The log names only its pid,
+so which process it was isn't known; any short-lived process in the
+namespace would do. A sweep like that can't promise that every process it
+lists still exists when it gets to it. So the lane
+ignores `kill`'s complaint and checks what it actually needs, that the
+namespace empties within 30 seconds, as its clean-up already did.
+
+The silence was a second bug, and a Bash one. Each step runs its function
+as `"$@" >> lane.log 2>&1`, under `set -e`. When a simple command fails
+inside that function, Bash leaves the redirection before it runs the `EXIT`
+trap, so the trap's summary reaches the workflow's log. When the failing
+command is a pipeline, as here, the trap runs while the redirection is
+still in force, and the summary, the record and the last lines of
+`lane.log` all went into `lane.log`. Now the script saves its own stdout
+and stderr as file descriptors 3 and 4 when it starts (`exec 3>&1 4>&2`),
+and the trap puts them back first (`exec 1>&3 2>&4`), so it writes to the
+caller however it was reached. An `ERR` trap, which `set -E` hands down to
+functions, records the command that failed and its line, and the summary
+prints it with the end of `lane.log` and of each Bun's log. The Buns
+themselves start with 3 and 4 closed, so a node that outlives its step
+doesn't hold the workflow's output open.
+
 What we didn't do is move release builds onto the new quiet host. It's tempting, since it's
 fast and it's ours, but a release build is the one place where "who could have touched this
 machine?" must have a boring answer. Hosted runners give that.
