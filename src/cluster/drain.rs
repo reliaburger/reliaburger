@@ -1063,6 +1063,11 @@ mod tests {
         live.asked(&node, &held);
         live.answered(&node, BTreeMap::from([(7, 1)]));
         assert_eq!(phase(&live), DrainPhase::Draining);
+        // A call that names a chunk leaves the count unknown while it is
+        // out, even one naming the same chunk again (the review of #3153).
+        live.asked(&node, &held);
+        assert_eq!(phase(&live), DrainPhase::Draining);
+        live.answered(&node, BTreeMap::from([(7, 1)]));
         live.asked(&node, &nothing);
         assert_eq!(phase(&live), DrainPhase::Draining, "told, not answered");
         live.answered(&node, BTreeMap::new());
