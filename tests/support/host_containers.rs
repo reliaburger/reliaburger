@@ -58,6 +58,32 @@ fn on_the_host(spec: &OciSpec) -> OciSpec {
         host.host_process = true;
         host.root.path = HOST_ROOT.to_string();
     }
+    // Nothing is mounted, so a workload finds each bind mount's host
+    // directory in `RELIABURGER_TEST_MOUNT_<DESTINATION>` instead
+    // (`/data` is `RELIABURGER_TEST_MOUNT_DATA`): a test app can write to
+    // its managed volume as it would at the mount (#657's exit test).
+    for mount in &spec.mounts {
+        let Some(source) = &mount.source else {
+            continue;
+        };
+        let name: String = mount
+            .destination
+            .to_string_lossy()
+            .trim_start_matches('/')
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        host.process.env.push(format!(
+            "RELIABURGER_TEST_MOUNT_{name}={}",
+            source.display()
+        ));
+    }
     host
 }
 

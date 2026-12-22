@@ -602,6 +602,17 @@ impl StateMachineInner {
                 crate::meat::deploy_types::DeployConfig::for_app(spec).max_unavailable
             }),
             others_unavailable: self.others_unavailable(&replica.app),
+            step_held: self
+                .state
+                .rollouts
+                .get(&replica.app)
+                .and_then(|rollouts| rollouts.replica_step(replica.ordinal))
+                .is_some_and(|step| {
+                    !matches!(
+                        step.holder,
+                        crate::meat::deploy_types::StepHolder::Move { .. }
+                    )
+                }),
         }
     }
 
@@ -16296,6 +16307,31 @@ mod tests {
             });
         let reason = refusal(inner.apply_request(&move_request(&app_id, 1, "b", "d")));
         assert!(reason.contains("may have 1 down at once"), "{reason}");
+    }
+
+    /// #657 step 4 review, D2: a replica a drain is already surging off its
+    /// node (it holds a drain step) can't be moved too; the move would hold
+    /// no step of its own and spend the app's budget once for two.
+    #[test]
+    fn a_replica_a_drain_is_relocating_cannot_be_moved_as_well() {
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b", "c"]);
+        inner
+            .state
+            .rollouts
+            .entry(app_id.clone())
+            .or_default()
+            .relocating
+            .push(crate::meat::deploy_types::ReplicaStep {
+                ordinal: 1,
+                from: "b".into(),
+                holder: crate::meat::deploy_types::StepHolder::Drain,
+                unavailable: 0,
+                surge: 1,
+                granted_at_unix_ms: 1,
+            });
+        let reason = refusal(inner.apply_request(&move_request(&app_id, 1, "b", "d")));
+        assert!(reason.contains("already being relocated"), "{reason}");
     }
 
     /// A forced drain that moves volumes stops a volume replica in place:

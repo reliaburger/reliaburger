@@ -437,6 +437,9 @@ pub struct Admission {
     /// What the app's other steps (a rollout's, a drain's) already spend
     /// of `max_unavailable` (#3124): a cold move spends one more.
     pub others_unavailable: u32,
+    /// Whether the replica already holds a step of its app's ledger for
+    /// something else: a drain surging it off its node, or a rollout.
+    pub step_held: bool,
 }
 
 /// What an applied change did beyond the record itself, for the state
@@ -514,6 +517,13 @@ pub enum MoveRefusal {
          a volume belongs to its app on each node, so this replica can't move its copy alone"
     )]
     SharedVolume(String),
+    /// A drain or a rollout is already relocating the replica (#657 step 4
+    /// review, D2): two mechanisms acting on one replica at once would
+    /// spend its app's budget once for two.
+    #[error(
+        "{0} is already being relocated by a drain or a rollout; move it once that has finished"
+    )]
+    Relocating(String),
     /// The cluster has no node certificates, so nothing proves which node
     /// pulls the volume, and the leader hasn't opted in.
     #[error(
@@ -795,6 +805,9 @@ impl Moves {
         if admission.host_paths {
             return Err(MoveRefusal::HostPath(app));
         }
+        if admission.step_held {
+            return Err(MoveRefusal::Relocating(replica.to_string()));
+        }
         if admission.managed_volumes && transport == VolumeTransport::Unauthenticated {
             return Err(MoveRefusal::InsecureVolumeTransfer(app));
         }
@@ -1001,6 +1014,7 @@ mod tests {
             rollout_in_flight: false,
             max_unavailable: 1,
             others_unavailable: 0,
+            step_held: false,
         }
     }
 

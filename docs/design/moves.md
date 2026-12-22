@@ -391,8 +391,14 @@ and hasn't refused this replica's move during the drain (a cancelled move to
 it); the one with the fewest placements. The move says `requested_by: drain
 NODE`. `DrainStatus::moving_cold` lists each such replica with its move id,
 phase, target and when the phase began, until the move completes, including
-after activation; a move waiting for recovery, or released, keeps the drain
-from finishing. A forced drain stops a replica in place and cancels its move
+after activation. The drain knows a move off its node by the move's source,
+never by comparing the leader's clock with the drain's: every activated,
+uncompleted move from the node holds the drain, whoever asked for it. One
+waiting for recovery keeps it from finishing (the council never forgets
+such a move); a released one doesn't, as the source's copy is set aside.
+The node a replica's last move was cancelled to sits out one request,
+unless it's the only one that can take it. A move of a replica that already
+holds a drain's or a rollout's step is refused (`Relocating`). A forced drain stops a replica in place and cancels its move
 in the same entry, unless the move has activated, which is never
 interrupted.
 

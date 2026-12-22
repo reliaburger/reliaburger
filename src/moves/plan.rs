@@ -445,6 +445,7 @@ mod tests {
                         rollout_in_flight: false,
                         max_unavailable: 1,
                         others_unavailable: 0,
+                        step_held: false,
                     };
                     moves.apply(&change, &unread).unwrap();
                 }
