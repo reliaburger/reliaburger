@@ -352,7 +352,10 @@ async fn node_activity(
         return Some(NodeActivity::default());
     };
     let node_id = crate::meat::NodeId::new(node);
-    let job_chunks = state.task_arrays.live_chunks_on(&node_id).await;
+    let job_chunks = state
+        .task_arrays
+        .live_chunks_on(&node_id, crate::bun::task_array_leader::leader_term(state))
+        .await;
     let presence = match known {
         Some(known) => known.presence(desired, &node_id).await,
         // An API with no roster (a test's) can't tell a dead node from a

@@ -592,6 +592,12 @@ The line `relish drain` prints while it follows names them too (`3 job
 chunks running of run 9 (task array), run 12 (backup)`). If one run stays in
 that list, `relish batch-status 9` is where to look next.
 
+Once the status says `drained` it stays `drained` while the node holds
+nothing, keeps reporting and the leader doesn't change: a script can read it
+again after `relish drain` exits 0 and get the same answer. After a leader
+change the status says `waiting for a fresh report` for a second or two,
+until the new leader has heard from the node itself.
+
 A node that stops answering part-way through isn't taken for empty. While
 gossip only suspects it (it missed a probe), the drain waits for its next
 report and the status says `waiting for a fresh report`. Once gossip
