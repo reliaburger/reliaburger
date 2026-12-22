@@ -343,7 +343,8 @@ pub fn render_status(status: &DrainStatus) -> String {
         let _ = writeln!(
             text,
             "  released {}/{} replica {} (move {}): don't wipe {} until {}#{} runs healthy \
-             elsewhere; its last good copy is the tombstone at {}",
+             elsewhere; its last good copy was set aside as {}; `relish volumes` lists it if \
+             it's still there",
             released.app.namespace,
             released.app.name,
             released.ordinal,
@@ -370,9 +371,21 @@ pub fn render_status(status: &DrainStatus) -> String {
     for cold in &status.moving_cold {
         let how = match (cold.move_id, cold.phase, &cold.target) {
             (Some(id), Some(phase), Some(target)) => {
-                format!("move {id} to {target} is {phase}")
+                // A move the drain didn't ask for says who did.
+                let asked = match (&cold.cause, &cold.requested_by) {
+                    (Some(crate::moves::MoveCause::Operator), Some(who)) => {
+                        format!(", requested by {who}")
+                    }
+                    _ => String::new(),
+                };
+                format!("move {id} to {target} is {phase}{asked}")
             }
-            _ => "waiting for a node to move it to".to_string(),
+            _ => format!(
+                "no move yet: {}",
+                cold.waiting
+                    .as_deref()
+                    .unwrap_or("the leader is finding a node to move it to")
+            ),
         };
         let _ = writeln!(
             text,
@@ -765,6 +778,43 @@ mod tests {
         );
     }
 
+    /// A cold move the drain didn't ask for says who did; one not requested
+    /// yet says why, in the council's words.
+    #[test]
+    fn a_cold_move_says_who_asked_and_why_one_waits() {
+        let mut status = draining();
+        let cold = |move_id: Option<u64>, cause, waiting: Option<&str>| {
+            crate::cluster::drain::ColdMoveWorkload {
+                app: AppId::new("db", "default"),
+                ordinal: 0,
+                move_id: move_id.map(crate::moves::MoveId),
+                phase: move_id.map(|_| crate::moves::MovePhase::SourceFenced),
+                target: move_id.map(|_| "node-3".to_string()),
+                since_unix_ms: move_id.map(|_| 1),
+                requested_by: move_id.map(|_| "alice".to_string()),
+                cause,
+                waiting: waiting.map(str::to_string),
+            }
+        };
+        status.moving_cold = vec![
+            cold(Some(4), Some(crate::moves::MoveCause::Operator), None),
+            cold(
+                None,
+                None,
+                Some("app default/db already has 1 replica(s) moving"),
+            ),
+        ];
+        let text = render_status(&status);
+        assert!(
+            text.contains("move m4 to node-3 is source-fenced, requested by alice"),
+            "{text}"
+        );
+        assert!(
+            text.contains("no move yet: app default/db already has 1"),
+            "{text}"
+        );
+    }
+
     /// #657 step 4 review: a released move off the node comes first, with
     /// where its replica's last good copy is.
     #[test]
@@ -783,7 +833,8 @@ mod tests {
         let second = text.lines().nth(1).unwrap();
         assert!(
             second.contains("don't wipe node-2 until db#0 runs healthy elsewhere")
-                && second.contains("/data.move-tombstone-m4-e1 on node-2"),
+                && second.contains("set aside as /data.move-tombstone-m4-e1 on node-2")
+                && second.contains("if it's still there"),
             "{text}"
         );
     }
