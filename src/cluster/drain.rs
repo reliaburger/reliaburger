@@ -803,6 +803,11 @@ pub struct ColdMoveWorkload {
     pub requested_by: Option<String>,
     /// Why the move was asked for: by this drain, or by an operator.
     pub cause: Option<crate::moves::MoveCause>,
+    /// Why no move has been requested yet, while `move_id` is `None`: the
+    /// council's own refusal (a rollout in flight, the app's budget spent,
+    /// a drain or rollout relocating it), or that the leader is still to
+    /// find a node for it.
+    pub waiting: Option<String>,
 }
 
 /// Whether a move from a draining node still holds the drain: anything but
@@ -823,10 +828,36 @@ impl ColdMoveWorkload {
     /// `replica` on `node`, and the move that carries it off, if any: the
     /// replica's latest move from `node`, whoever asked for it, that still
     /// matters to the node ([`still_on`]).
-    fn of(moves: &crate::moves::Moves, replica: &crate::moves::Replica, node: &str) -> Self {
+    fn of(
+        desired: &crate::council::types::DesiredState,
+        replica: &crate::moves::Replica,
+        node: &str,
+    ) -> Self {
+        let moves = &desired.moves;
         let current = moves
             .latest_for(replica)
             .filter(|record| record.source.0 == node && still_on(record));
+        // With no move yet, the council's own answer to one, for any target
+        // (the leader's pick needs its view of the nodes, which a status
+        // computed from desired state alone doesn't have).
+        let waiting = current.is_none().then(|| {
+            let ask = crate::moves::MoveChange::Request {
+                replica: replica.clone(),
+                source: crate::meat::NodeId::new(node),
+                target: crate::meat::NodeId::new(""),
+                mode: crate::moves::MoveMode::Cold,
+                requested_by: String::new(),
+                cause: crate::moves::MoveCause::Drain {
+                    node: node.to_string(),
+                },
+                transport: crate::moves::VolumeTransport::NodeCertificates,
+                at_unix_ms: 0,
+            };
+            match moves.admissible(&ask, &crate::moves::admission(desired, &ask)) {
+                Ok(()) => "the leader is finding a node to move it to".to_string(),
+                Err(refusal) => refusal.to_string(),
+            }
+        });
         Self {
             app: replica.app.clone(),
             ordinal: replica.ordinal,
@@ -836,6 +867,7 @@ impl ColdMoveWorkload {
             since_unix_ms: current.map(|record| record.changed_at_unix_ms),
             requested_by: current.map(|record| record.requested_by.clone()),
             cause: current.map(|record| record.cause.clone()),
+            waiting,
         }
     }
 }
@@ -907,7 +939,6 @@ pub struct DrainStatus {
     /// Whether it stops what blocks it.
     pub force: bool,
     /// Whether it moves volume apps cold (`--move-volumes`).
-    #[serde(default)]
     pub move_volumes: bool,
     /// Replicas still on the node that will move: each has a replacement
     /// starting, or is waiting for room or for the app's budget.
@@ -1113,7 +1144,7 @@ pub fn status(
                 AppDrain::Stays => stays.push(workload),
                 AppDrain::ColdMoves if forced => stopping.push(workload),
                 AppDrain::ColdMoves => moving_cold.push(ColdMoveWorkload::of(
-                    &desired.moves,
+                    desired,
                     &crate::moves::Replica {
                         app: app.clone(),
                         ordinal,
@@ -1150,7 +1181,7 @@ pub fn status(
                 .latest_for(&record.replica)
                 .is_some_and(|latest| latest.id == record.id)
         {
-            moving_cold.push(ColdMoveWorkload::of(&desired.moves, &record.replica, node));
+            moving_cold.push(ColdMoveWorkload::of(desired, &record.replica, node));
         }
     }
     moving_cold.sort_by(|a, b| (&a.app, a.ordinal).cmp(&(&b.app, b.ordinal)));
@@ -1594,6 +1625,34 @@ mod tests {
         assert!(waiting.blocked.is_empty(), "{waiting:?}");
         assert_eq!(waiting.moving_cold.len(), 1);
         assert_eq!(waiting.moving_cold[0].move_id, None);
+        assert_eq!(
+            waiting.moving_cold[0].waiting.as_deref(),
+            Some("the leader is finding a node to move it to")
+        );
+        // A refusal the council would give says so (review: not "waiting
+        // for a node" when the budget is what holds it).
+        let mut spent = desired.clone();
+        spent
+            .rollouts
+            .entry(AppId::new("db", "default"))
+            .or_default()
+            .relocating
+            .push(crate::meat::deploy_types::ReplicaStep {
+                ordinal: 9,
+                from: "n2".into(),
+                holder: crate::meat::deploy_types::StepHolder::Drain,
+                unavailable: 1,
+                surge: 0,
+                granted_at_unix_ms: 1,
+            });
+        let held = status(&spent, "n1", 120, quiet()).unwrap();
+        assert!(
+            held.moving_cold[0]
+                .waiting
+                .as_deref()
+                .is_some_and(|why| why.contains("may have 1 down at once")),
+            "{held:?}"
+        );
         assert_eq!(waiting.phase, DrainPhase::Draining);
 
         desired.moves.records.insert(
