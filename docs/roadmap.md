@@ -740,8 +740,7 @@ promises more, each with its issue.
   Alertmanager-compatible webhooks ([#1089](https://github.com/reliaburger/reliaburger/issues/1089)), custom alert rules
   ([#1773](https://github.com/reliaburger/reliaburger/issues/1773)), a Prometheus endpoint and remote-write ([#2113](https://github.com/reliaburger/reliaburger/issues/2113)), log
   patterns in Ketchup ([#1087](https://github.com/reliaburger/reliaburger/issues/1087)), the timeline's second half ([#1084](https://github.com/reliaburger/reliaburger/issues/1084)), a
-  remote MCP endpoint ([#1092](https://github.com/reliaburger/reliaburger/issues/1092)), agent token limits ([#1082](https://github.com/reliaburger/reliaburger/issues/1082)), a larger
-  local-model eval ([#1837](https://github.com/reliaburger/reliaburger/issues/1837)), and OIDC login for people ([#2112](https://github.com/reliaburger/reliaburger/issues/2112)). No LLM
+  remote MCP endpoint ([#1092](https://github.com/reliaburger/reliaburger/issues/1092)), agent token limits ([#1082](https://github.com/reliaburger/reliaburger/issues/1082)), and OIDC login for people ([#2112](https://github.com/reliaburger/reliaburger/issues/2112)). No LLM
   inside `bun`.
 - [ ] **0.4.4 and 0.4.5: "Stronger walls"**
   ([0.4.4](https://github.com/reliaburger/reliaburger/milestone/20),

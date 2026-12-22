@@ -220,6 +220,12 @@ fn agent_fault_duration(
 /// Refuse unless the caller holds a live lease on `app` in `namespace`, or
 /// on the whole namespace. Read from this node's replica of the council's
 /// leases, so a person's `--break-lease` stops the next injection.
+///
+/// A lease lasts two minutes unless taken with `--ttl`, so the likeliest
+/// refusal mid game day is the agent's own lease lapsing between two
+/// experiments. A lapsed lease stays in the council's set until the reaper
+/// removes it; while it's there, the refusal names it and says how to take
+/// it again and keep it.
 #[allow(clippy::result_large_err)]
 async fn check_lease(
     state: &ApiState,
@@ -227,28 +233,57 @@ async fn check_lease(
     app: &str,
     namespace: &str,
 ) -> Result<(), Response> {
-    let refusal = || {
+    let refusal = |lapsed: Option<crate::proposal::lease::LeaseTarget>| {
+        let advice = match lapsed {
+            Some(target) => {
+                let (kind, name, flag) = match &target {
+                    crate::proposal::lease::LeaseTarget::Namespace { namespace } => {
+                        ("namespace", namespace.clone(), String::new())
+                    }
+                    crate::proposal::lease::LeaseTarget::App { namespace, app } => {
+                        ("app", app.clone(), format!(" --namespace {namespace}"))
+                    }
+                };
+                format!(
+                    "your lease on {target} lapsed: take it again for the whole game day with \
+                     `relish agent lease take {kind} {name}{flag} --ttl 15m --purpose \"game day\"`, \
+                     and before it lapses renew it with \
+                     `relish agent lease renew {kind} {name}{flag} --ttl 15m`"
+                )
+            }
+            None => format!(
+                "`relish agent lease take namespace {namespace} --purpose \"game day\"`, or \
+                 `relish agent lease take app {app} --namespace {namespace}`"
+            ),
+        };
         forbidden(format!(
             "an agent injects faults only while it holds a lease on the app or its namespace: \
-             `relish agent lease take namespace {namespace} --purpose \"game day\"`, or \
-             `relish agent lease take app {app} --namespace {namespace}`"
+             {advice}"
         ))
     };
     let Some(council) = &state.council else {
-        return Err(refusal());
+        return Err(refusal(None));
     };
     let now = crate::testkit::lease::now_unix_millis();
     let target = crate::meat::AppId::new(app, namespace);
     let principal = context.principal_id.clone();
-    let held = council
+    let (held, lapsed) = council
         .read_desired(|desired| {
-            desired
-                .agent_leases
-                .live(now)
-                .any(|lease| lease.holder.principal_id == principal && lease.target.covers(&target))
+            let leases = &desired.agent_leases;
+            let mine = |lease: &&crate::proposal::lease::AgentLease| {
+                lease.holder.principal_id == principal && lease.target.covers(&target)
+            };
+            let held = leases.live(now).any(|lease| mine(&lease));
+            let lapsed = leases
+                .leases
+                .values()
+                .filter(mine)
+                .find(|lease| !lease.is_live_at(now))
+                .map(|lease| lease.target.clone());
+            (held, lapsed)
         })
         .await;
-    if held { Ok(()) } else { Err(refusal()) }
+    if held { Ok(()) } else { Err(refusal(lapsed)) }
 }
 
 /// Who a fault's credential belongs to, for its record: the kind of token,

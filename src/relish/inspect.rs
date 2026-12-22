@@ -485,6 +485,7 @@ mod tests {
             managed_volumes: Vec::new(),
             stopped: false,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             cpu_autoscale: None,
         }
     }
