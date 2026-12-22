@@ -256,7 +256,6 @@ pub struct MoveRecord {
     /// Why it was asked for: an operator's `relish move`, or a drain of
     /// its source (`relish drain --move-volumes`). `requested_by` is for
     /// people; this is for readers that must tell the two apart.
-    #[serde(default)]
     pub cause: MoveCause,
     /// When it was requested, in milliseconds since the Unix epoch.
     pub requested_at_unix_ms: u64,

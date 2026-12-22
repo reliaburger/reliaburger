@@ -8994,6 +8994,7 @@ pub(super) mod tests {
             cause: at.map(|_| crate::moves::MoveCause::Drain {
                 node: "node-3".into(),
             }),
+            waiting: None,
         }
     }
 

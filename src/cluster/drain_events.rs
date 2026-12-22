@@ -1604,6 +1604,7 @@ mod tests {
             since_unix_ms: at.map(|_| 1_000_000),
             requested_by: at.map(|_| "drain n1".to_string()),
             cause: at.map(|_| crate::moves::MoveCause::Drain { node: "n1".into() }),
+            waiting: None,
         }
     }
 
