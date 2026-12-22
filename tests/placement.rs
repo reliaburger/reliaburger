@@ -1766,6 +1766,27 @@ async fn drain_exit_test(size: Option<&str>, root: Option<std::path::PathBuf>) {
             c.shutdown().await.ok();
         }
     }
+    // A sized volume is a loop image mounted under the nodes' data, and
+    // loop mounts outlive their app: unmount every copy (the live ones, the
+    // tombstone), or the scratch directory can't be removed. As root a
+    // workload's identity directory is a tmpfs mount too.
+    if size.is_some() {
+        for node in ["j1", "j2", "j3"] {
+            let volumes = data_root.join(node).join("volumes");
+            let mounted = std::fs::read_dir(volumes.join("default/db"))
+                .into_iter()
+                .chain(std::fs::read_dir(volumes.join(".identity")))
+                .flatten()
+                .flatten();
+            for entry in mounted {
+                if entry.path().is_dir() {
+                    let _ = std::process::Command::new("umount")
+                        .arg(entry.path())
+                        .status();
+                }
+            }
+        }
+    }
 }
 
 /// #657's exit test on plain directories.
