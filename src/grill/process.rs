@@ -3930,6 +3930,27 @@ mod tests {
         );
     }
 
+    /// #3162 review: a stop that finds no owner now counts as stopped, so a
+    /// prepare that a dropped deploy left queued can publish its `Prepared`
+    /// generation after that stop. Nothing started it, and no owner holds
+    /// its lock, so the next create replaces it instead of refusing "previous
+    /// process generation has not retired" for ever.
+    #[tokio::test]
+    async fn owned_create_replaces_a_prepared_generation_nothing_started() {
+        let root = tempfile::tempdir().unwrap();
+        let grill = ProcessGrill::with_owner(root.path().join("owners"), "/bin/false".into());
+        let id = InstanceId("default__queued-0".to_string());
+        let spec = spec_with_args(vec!["/bin/sleep".into(), "60".into()]);
+        grill.create(&id, &spec).await.unwrap();
+        let first = grill.launch_generation(&id).await.unwrap();
+
+        grill.create(&id, &spec).await.unwrap();
+
+        let second = grill.launch_generation(&id).await.unwrap();
+        assert_ne!(first, second, "the stale generation was kept");
+        assert_eq!(grill.state(&id).await.unwrap(), ContainerState::Pending);
+    }
+
     #[tokio::test]
     async fn owned_create_refuses_a_missing_binary_before_preparing_a_generation() {
         let root = tempfile::tempdir().unwrap();

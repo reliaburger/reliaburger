@@ -294,6 +294,36 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         .await
     }
 
+    /// Whether `id`'s registration on this node can stand for a fresh
+    /// deploy's own (#3162): it's there, empty, at the asked port and
+    /// firewall, and, in a cluster, still the council's committed
+    /// allocation at the same port and VIP. Anything else goes through
+    /// [`Self::register_local_service`]'s checks.
+    pub(super) fn reusable_local_service(
+        &self,
+        id: &ServiceId,
+        port: u16,
+        firewall_allow_from: &Option<Vec<String>>,
+    ) -> bool {
+        let Some(entry) = self.service_map.resolve(id) else {
+            return false;
+        };
+        if entry.port != port
+            || entry.firewall_allow_from != *firewall_allow_from
+            || !entry.backends.is_empty()
+        {
+            return false;
+        }
+        match self.consumer_owner() {
+            None => !self.consumer_controls_views(),
+            Some(owner) => owner
+                .publications
+                .last()
+                .and_then(|publication| publication.catalog.resolve(id))
+                .is_some_and(|allocation| allocation.port == port && allocation.vip == entry.vip),
+        }
+    }
+
     /// Reserve the council's exact allocation before a local clustered launch.
     pub(super) fn register_local_service(
         &mut self,

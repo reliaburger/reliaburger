@@ -1286,6 +1286,57 @@ async fn a_retry_after_replacements_that_exited_as_they_started_reuses_the_servi
     assert_eq!(entry.backends.len(), 1, "{entry:?}");
 }
 
+/// #3162 review: the root cause. A deploy whose last replica on the node
+/// went (here a replacement that exited as it started, discarded) releases
+/// the app's service there too, so the next fresh deploy registers it as
+/// it now asks. With another port, the leftover used to fail every retry
+/// with "already registered", for ever. (A firewall change is the same
+/// path; `allow_from` needs eBPF, which the mock runtime lacks, so
+/// `a_fresh_deploy_never_reuses_a_service_with_another_port_or_firewall`
+/// covers it at the registration.)
+#[tokio::test]
+async fn a_deploy_that_leaves_no_replica_releases_the_service_for_a_changed_port() {
+    // Only the retry's port is one something listens on (`listening`
+    // rewrites 8080); the failures never reach a probe.
+    {
+        let (failed, retried) = ("port = 8079", "port = 8080");
+        let root = tempfile::tempdir().unwrap();
+        let (mut agent, _, _, grill) = test_agent_with_grill();
+        agent.set_records_dir(root.path().join("records"));
+        let web = |port: &str| {
+            Config::parse(&listening(&format!(
+                "[app.web]\nimage = \"web:v1\"\nreplicas = 1\n{port}\n"
+            )))
+            .unwrap()
+        };
+        // No pid: each start exited before the node could record it.
+        drain_deploy(&mut agent, web(failed)).await;
+        let second = drain_deploy(&mut agent, web(failed)).await;
+        assert!(replaced_in_place(&second), "{second:?}");
+        assert!(web_instances(&agent).is_empty(), "{second:?}");
+        let service = crate::onion::service_id::ServiceId::new("default", "web");
+        assert!(
+            agent.service_map.resolve(&service).is_none(),
+            "no replica is left, but the service is still registered"
+        );
+
+        grill.set_pid(std::process::id());
+        let config = web(retried);
+        let spec = config.app["web"].clone();
+        let retry = drain_deploy(&mut agent, config).await;
+
+        expect_complete(&retry);
+        let entry = agent.service_map.resolve(&service).unwrap();
+        assert_eq!(Some(entry.port), spec.port, "{retried}");
+        assert_eq!(
+            entry.firewall_allow_from,
+            spec.firewall.map(|firewall| firewall.allow_from),
+            "{retried}"
+        );
+        assert_eq!(entry.backends.len(), 1, "{retried}: {entry:?}");
+    }
+}
+
 /// #2951 review: a new version replacing never-healthy replicas in place
 /// that fails too is a rollout failure, not a retried first deploy. It's
 /// reported, with nothing rolled back, so the leader marks the version and
@@ -16215,6 +16266,98 @@ async fn failed_rollout_finalisation_keeps_the_reservation_retirement_needs() {
         .remove_backend(&service, &replacement.0)
         .unwrap();
     agent.retire_discovery_service(&service).await.unwrap();
+}
+
+/// Ask the loop to register `default/remote` on `port`, as a fresh deploy
+/// does.
+async fn register_remote(
+    agent: &mut BunAgent<MockGrill>,
+    port: u16,
+    firewall: Option<Vec<String>>,
+) -> Result<(), BunError> {
+    let (reply, result) = oneshot::channel();
+    agent
+        .handle_deploy_op(DeployOp::RegisterServiceApp {
+            app_name: "remote".into(),
+            namespace: "default".into(),
+            port,
+            firewall,
+            reply,
+        })
+        .await;
+    result.await.unwrap()
+}
+
+/// #3162 review: a fresh deploy may take a service this node still has
+/// registered as its own, but in a cluster only while the council's
+/// committed allocation still names it, at the same port and VIP. One the
+/// council withdrew, or allocated again under another VIP, isn't this
+/// deploy's: it goes through the checks a registration makes.
+#[tokio::test]
+async fn a_clustered_fresh_deploy_reuses_a_leftover_service_only_under_its_committed_vip() {
+    let service = crate::onion::service_id::ServiceId::new("default", "remote");
+
+    // Same allocation: the leftover is reused.
+    let (mut agent, _root, _catalog) = clustered_allocation_fixture().await;
+    register_remote(&mut agent, 8080, None).await.unwrap();
+    register_remote(&mut agent, 8080, None).await.unwrap();
+
+    // The council withdrew the allocation: no reuse, and no launch.
+    let (mut agent, _root, _catalog) = clustered_allocation_fixture().await;
+    register_remote(&mut agent, 8080, None).await.unwrap();
+    agent
+        .synchronise_consumer(2, Default::default(), vec![], vec![])
+        .await
+        .unwrap();
+    assert!(
+        register_remote(&mut agent, 8080, None).await.is_err(),
+        "reused a service the council no longer allocates"
+    );
+
+    // Allocated again under another VIP: never served under the old one.
+    let (mut agent, _root, catalog) = clustered_allocation_fixture().await;
+    register_remote(&mut agent, 8080, None).await.unwrap();
+    let stale = agent.service_map.resolve(&service).unwrap().vip;
+    let (mut moved, ingress) = (catalog.clone(), cluster_publication_fixture().1);
+    let new_vip = crate::onion::vip::VirtualIP("127.128.43.43".parse().unwrap());
+    assert_ne!(new_vip, stale);
+    moved.services.get_mut("default__remote").unwrap().vip = new_vip;
+    agent
+        .synchronise_consumer(2, moved, ingress, vec![])
+        .await
+        .unwrap();
+    let registered = register_remote(&mut agent, 8080, None).await;
+    assert!(
+        registered.is_err() || agent.service_map.resolve(&service).unwrap().vip == new_vip,
+        "reused the service under its stale VIP: {registered:?}"
+    );
+}
+
+/// #3162 review: a leftover service at another port or firewall isn't
+/// this deploy's, so the registration refuses it as it always did; the
+/// fresh deploy releases an empty one before it gets here.
+#[tokio::test]
+async fn a_fresh_deploy_never_reuses_a_service_with_another_port_or_firewall() {
+    let (mut agent, _, _) = test_agent();
+    register_remote(&mut agent, 8080, None).await.unwrap();
+    assert!(register_remote(&mut agent, 8081, None).await.is_err());
+    let firewall = Some(vec!["default".to_string()]);
+    assert!(register_remote(&mut agent, 8080, firewall).await.is_err());
+}
+
+/// #3162 review: a leftover service that still lists a backend isn't
+/// empty, so a fresh deploy doesn't inherit it; the registration refuses
+/// as it always did.
+#[tokio::test]
+async fn a_fresh_deploy_never_reuses_a_service_that_still_lists_a_backend() {
+    let (mut agent, _, _) = test_agent();
+    register_remote(&mut agent, 8080, None).await.unwrap();
+    let service = crate::onion::service_id::ServiceId::new("default", "remote");
+    let gone = InstanceId("default__remote-0".into());
+    let backend = agent.local_backend(&gone, &service, None, 30002, true);
+    agent.service_map.add_backend(&service, backend).unwrap();
+
+    assert!(register_remote(&mut agent, 8080, None).await.is_err());
 }
 
 /// Run `config` through the loop's own deploy admission, as the reconciler

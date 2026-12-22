@@ -322,9 +322,16 @@ impl ProcessControl {
                             "process generation changed before preparation",
                         ));
                     }
+                    // A generation nothing started holds no process: the
+                    // owner lock held here proves no owner runs it, and a
+                    // helper still waiting to start it finds a new nonce and
+                    // refuses. A prepare a dropped deploy left queued can
+                    // publish one after the stop that found no owner and
+                    // counted the instance stopped (#3162), so it's replaced,
+                    // not refused for ever.
                     if !matches!(
                         previous.phase,
-                        OwnerPhase::Retired { .. } | OwnerPhase::Cancelled
+                        OwnerPhase::Retired { .. } | OwnerPhase::Cancelled | OwnerPhase::Prepared
                     ) {
                         return Err(io::Error::other(
                             "previous process generation has not retired",
