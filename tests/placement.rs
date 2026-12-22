@@ -1607,6 +1607,11 @@ async fn a_cold_move_carries_a_volume_and_its_data_to_another_node() {
 /// acknowledged before the drain is on the node it moved to. The leader
 /// requests the move itself, says which drain asked, and the drain
 /// finishes once the move has completed.
+///
+/// #659: while the move runs, `relish wtf` has the drain as a note that
+/// counts the replica moving cold, never as blocked; afterwards the
+/// timeline holds the leader's choice of a target and the move's life, and
+/// the node is recorded drained only after the move completed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
 async fn draining_with_move_volumes_carries_every_acknowledged_write() {
@@ -1676,9 +1681,32 @@ async fn draining_with_move_volumes_carries_every_acknowledged_write() {
     // The leader requests the move; it completes on another node.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(150);
     let mut target = None;
+    let mut cold_notes: Vec<String> = Vec::new();
     while tokio::time::Instant::now() < deadline {
         let live = nodes_with_live(&nodes, "db").await;
         assert!(live.len() <= 1, "db runs on {live:?} at once");
+        // One look at `wtf` while the replica moves is enough; after it,
+        // the loop keeps its pace for the two-copies check.
+        if cold_notes.is_empty()
+            && let Ok(inputs) = reliaburger::relish::wtf::collect(&n1.client, None).await
+        {
+            let report = reliaburger::relish::wtf::diagnose(&inputs);
+            assert!(
+                !report
+                    .warnings
+                    .iter()
+                    .any(|finding| finding.id == "drain-blocked"),
+                "a replica that moves cold doesn't block its drain: {:#?}",
+                report.warnings
+            );
+            cold_notes.extend(
+                report
+                    .ok
+                    .iter()
+                    .filter(|ok| ok.id == "cordons" && ok.description.contains("moving cold"))
+                    .map(|ok| ok.description.clone()),
+            );
+        }
         let listing = n1.client.moves().await.expect("move listing");
         if let Some(done) = listing
             .moves
@@ -1718,6 +1746,100 @@ async fn draining_with_move_volumes_carries_every_acknowledged_write() {
     .unwrap();
     assert!(drain.moving_cold.is_empty(), "{drain:?}");
     assert!(drain.blocked.is_empty(), "{drain:?}");
+
+    // #659: what `wtf` said while the replica moved.
+    let note = cold_notes
+        .first()
+        .expect("wtf never showed the drain with its replica moving cold");
+    assert!(
+        note.starts_with(&format!("node {source} is draining (started by alice at "))
+            && note.contains("1 volume replica moving cold"),
+        "{note}"
+    );
+    assert!(
+        note.contains(&format!("moving cold to {target} ("))
+            || note.contains("moving cold (waiting for a node to move it to)"),
+        "{note}"
+    );
+
+    // #659: the timeline. The leader's loop is a tick behind the council,
+    // so wait for it to record the node drained.
+    use reliaburger::bun::events::{ClusterEvent, EventKind};
+    let change = |event: &ClusterEvent| event.details.get("change").cloned().unwrap_or_default();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let recorded = loop {
+        let view = n1.client.events(1_000).await.expect("events");
+        let drained = view.events.iter().any(|event| {
+            event.kind == EventKind::Drain
+                && event.node.as_deref() == Some(source.as_str())
+                && change(event) == "drained"
+        });
+        if drained {
+            break view.events;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the timeline never recorded {source} drained: {:#?}",
+            view.events
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    let of_move: Vec<&ClusterEvent> = recorded
+        .iter()
+        .filter(|event| event.kind == EventKind::Move)
+        .collect();
+    let changes: Vec<String> = of_move.iter().map(|event| change(event)).collect();
+    assert_eq!(
+        changes,
+        ["requested", "activated", "completed"],
+        "{of_move:#?}"
+    );
+    for event in &of_move {
+        assert_eq!(event.app.as_deref(), Some("db"), "{event:?}");
+        assert_eq!(event.details["requested_by"], format!("drain {source}"));
+        assert_eq!(event.details["source"], source);
+        assert_eq!(event.details["target"], target);
+        assert_eq!(event.details["workloads"], "db@default");
+    }
+    assert!(
+        of_move[0]
+            .message
+            .contains(&format!("requested by the drain of {source}: default__db-0 from {source} to {target}, cold, with its volume")),
+        "{}",
+        of_move[0].message
+    );
+    let id = &of_move[0].details["move"];
+    let chosen = recorded
+        .iter()
+        .find(|event| {
+            event.details.get("rule").map(String::as_str) == Some("placement.move_target")
+        })
+        .expect("the leader's choice of a target is in the timeline");
+    assert_eq!(chosen.details["draining"], source);
+    assert_eq!(&chosen.details["move"], id);
+    assert!(
+        chosen.details["default__db-0"].starts_with(&format!("{target}: ")),
+        "{chosen:?}"
+    );
+    let of_drain: Vec<&ClusterEvent> = recorded
+        .iter()
+        .filter(|event| event.kind == EventKind::Drain)
+        .collect();
+    assert_eq!(
+        of_drain[0].message,
+        format!("drain of {source} started: 1 volume replica to move cold"),
+    );
+    // Drained is said after the move completed, never before.
+    let position = |wanted: &str, kind: EventKind| {
+        recorded
+            .iter()
+            .position(|event| event.kind == kind && change(event) == wanted)
+            .unwrap()
+    };
+    assert!(
+        position("completed", EventKind::Move) < position("drained", EventKind::Drain),
+        "{recorded:#?}"
+    );
 
     shutdown.cancel();
     for n in nodes {
