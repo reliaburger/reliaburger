@@ -22,8 +22,11 @@
 //!   `state-ready`, `active`, `source-independent`) leave no event. `relish
 //!   move status` shows them while they last.
 //! - The council keeps the last [`FINISHED_MOVES_KEPT`](crate::moves::types::FINISHED_MOVES_KEPT)
-//!   finished moves. One that ended and was forgotten between two ticks
-//!   leaves no ending here; that takes fifty moves ending in one second.
+//!   moves that completed, were cancelled or were released (never one
+//!   that waits for recovery). One that ended and was forgotten between
+//!   two ticks leaves no ending here; that takes fifty moves ending in one
+//!   second. A record that has gone is dropped from the observer's memory
+//!   without a word.
 //! - The events live in the leader's ring, in memory, like a drain's.
 //!
 //! Two decisions are recorded beside the phases, because the leader makes
@@ -38,12 +41,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::drain::{ColdMoveWait, TargetChoice, drain_of_request};
-use super::drain_events::{CHANGE_KEY, count, duration_words, instance};
+use super::drain::{ColdMoveWait, TargetChoice};
+use super::drain_events::{CHANGE_KEY, count, duration_words, instance, list_words};
 use crate::bun::decisions::Decision;
 use crate::bun::events::{EventKind, EventSeverity};
 use crate::meat::types::AppId;
-use crate::moves::{MoveId, MovePhase, MoveRecord, Moves, Replica};
+use crate::moves::{MoveCause, MoveId, MovePhase, MoveRecord, Moves, Replica};
 
 /// The longest reason a move event quotes, in bytes: what a timeline
 /// entry's detail may hold. A reason can come from a node's report, so it
@@ -144,19 +147,24 @@ impl MoveObserver {
     }
 
     /// Record each replica in `waiting`, the replicas a drain should move
-    /// cold that have no node to go to, that wasn't waiting the last time
-    /// this leader planned. One decision per wait: a replica that keeps
-    /// waiting says so once. The first plan as leader only remembers.
+    /// cold that wait this pass, that has no node to go to and hadn't the
+    /// last time this leader planned. One decision per wait: a replica
+    /// that keeps waiting says so once. The first plan as leader only
+    /// remembers.
+    ///
+    /// A replica that has a node to go to and waits because the council
+    /// would refuse its move ([`ColdMoveWait::target`] is a node) isn't a
+    /// "no target" decision, and nothing is recorded for it: the leader's
+    /// log has the reason.
     pub fn observe_waiting(&mut self, waiting: &[ColdMoveWait]) -> Vec<MoveEvent> {
-        let now: BTreeSet<(String, Replica)> = waiting
-            .iter()
+        let no_target = || waiting.iter().filter(|wait| wait.target.is_none());
+        let now: BTreeSet<(String, Replica)> = no_target()
             .map(|wait| (wait.draining.clone(), wait.replica.clone()))
             .collect();
         let Some(before) = self.waiting.replace(now) else {
             return Vec::new();
         };
-        waiting
-            .iter()
+        no_target()
             .filter(|wait| !before.contains(&(wait.draining.clone(), wait.replica.clone())))
             .map(no_target_event)
             .collect()
@@ -179,9 +187,9 @@ fn clipped(reason: &str) -> String {
 /// Who asked for a move, in words: the name it was requested under, or
 /// `the drain of node-2` for one the leader requested for a drain.
 fn asked_by(record: &MoveRecord) -> String {
-    match drain_of_request(&record.requested_by) {
-        Some(node) => format!("the drain of {node}"),
-        None => record.requested_by.clone(),
+    match &record.cause {
+        MoveCause::Drain { node } => format!("the drain of {node}"),
+        MoveCause::Operator => record.requested_by.clone(),
     }
 }
 
@@ -206,8 +214,8 @@ fn life_details(change: &str, record: &MoveRecord) -> BTreeMap<String, String> {
             crate::bun::decisions::workload(&app.name, &app.namespace),
         ),
     ]);
-    if let Some(node) = drain_of_request(&record.requested_by) {
-        details.insert("drain".to_string(), node.to_string());
+    if let MoveCause::Drain { node } = &record.cause {
+        details.insert("drain".to_string(), node.clone());
     }
     if let Some(reason) = &record.reason {
         details.insert("reason".to_string(), clipped(reason));
@@ -383,6 +391,17 @@ pub fn target_chosen_event(choice: &TargetChoice, id: Option<MoveId>) -> MoveEve
         let sat_out: Vec<String> = choice.sat_out.iter().map(|node| node.0.clone()).collect();
         decision = decision.with("sat_out", sat_out.join(", "));
     }
+    // The node the replica's last move was cancelled to could take it too,
+    // and wasn't asked again while another could.
+    let sat_out: Vec<String> = choice.sat_out.iter().map(|node| node.0.clone()).collect();
+    let sat_out = if sat_out.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ", {} sitting out after the last move to it was cancelled",
+            list_words(&sat_out)
+        )
+    };
     let named = id.map(|id| format!(" (move {id})")).unwrap_or_default();
     MoveEvent {
         kind: EventKind::Placement,
@@ -390,7 +409,8 @@ pub fn target_chosen_event(choice: &TargetChoice, id: Option<MoveId>) -> MoveEve
         app: app.clone(),
         severity: EventSeverity::Info,
         message: format!(
-            "moving {app} cold off {}, which is draining: {replica} goes to {}, {why}{named}",
+            "moving {app} cold off {}, which is draining: {replica} goes to {}, \
+             {why}{sat_out}{named}",
             choice.draining, choice.target
         ),
         details: decision.into_details(),
@@ -567,6 +587,33 @@ mod tests {
         assert!(!events[0].details.contains_key("volumes"));
     }
 
+    /// Whether a move is a drain's is read from its `cause`, never from
+    /// the text of `requested_by`, which is for people: a token may be
+    /// named anything.
+    #[test]
+    fn a_drains_move_is_told_by_its_cause_not_by_who_asked() {
+        let mut observer = leading();
+        let mut operators = record(5, MovePhase::Requested);
+        operators.requested_by = "drain n9".into();
+        operators.cause = crate::moves::MoveCause::Operator;
+        let mut drains = record(6, MovePhase::Requested);
+        drains.requested_by = "the leader".into();
+        drains.cause = crate::moves::MoveCause::Drain { node: "n1".into() };
+        let events = observer.observe(&moves(&[operators, drains]));
+        assert_eq!(
+            events[0].message,
+            "move m5 requested by drain n9: default__db-0 from n1 to n3, cold, with its volume"
+        );
+        assert!(!events[0].details.contains_key("drain"));
+        assert_eq!(events[0].details["requested_by"], "drain n9");
+        assert_eq!(
+            events[1].message,
+            "move m6 requested by the drain of n1: default__db-0 from n1 to n3, cold, with its \
+             volume"
+        );
+        assert_eq!(events[1].details["drain"], "n1");
+    }
+
     /// The phases between the request and activation leave no event;
     /// activation is said once, and so is completion.
     #[test]
@@ -689,12 +736,26 @@ mod tests {
     }
 
     /// A move the council has forgotten (it keeps the last fifty that
-    /// ended) is forgotten here without a word.
+    /// completed, were cancelled or were released, and never forgets one
+    /// that waits for recovery) is forgotten here without a word, while
+    /// the ones it keeps are still followed.
     #[test]
     fn a_move_the_council_forgot_leaves_no_event() {
         let mut observer = leading();
-        observer.observe(&moves(&[record(4, MovePhase::Completed)]));
+        observer.observe(&moves(&[
+            record(3, MovePhase::Released),
+            record(4, MovePhase::Completed),
+            record(5, MovePhase::RecoveryRequired),
+            record(6, MovePhase::Cancelled),
+        ]));
+        let kept = moves(&[record(5, MovePhase::RecoveryRequired)]);
+        assert!(observer.observe(&kept).is_empty());
+        assert_eq!(observer.seen.as_ref().map(BTreeMap::len), Some(1));
+        // The one it kept is released later, and that is said once.
+        let events = observer.observe(&moves(&[record(5, MovePhase::Released)]));
+        assert_eq!(changes(&events), ["released"]);
         assert!(observer.observe(&Moves::default()).is_empty());
+        assert_eq!(observer.seen.as_ref().map(BTreeMap::len), Some(0));
     }
 
     fn choice() -> TargetChoice {
@@ -723,7 +784,8 @@ mod tests {
         assert_eq!(
             event.message,
             "moving default/db cold off n1, which is draining: default__db-0 goes to n3, which \
-             holds the fewest placements of the 2 nodes that can take it (move m4)"
+             holds the fewest placements of the 2 nodes that can take it, n4 sitting out after \
+             the last move to it was cancelled (move m4)"
         );
         assert_eq!(event.details["rule"], "placement.move_target");
         assert_eq!(
@@ -790,6 +852,23 @@ mod tests {
         );
         assert!(observer.observe_waiting(&[wait()]).is_empty());
         assert!(observer.observe_waiting(&[]).is_empty());
+        assert_eq!(observer.observe_waiting(&[wait()]).len(), 1);
+    }
+
+    /// A replica the council would refuse to move (its app's budget is
+    /// spent, a rollout is in flight, something else relocates it) has a
+    /// node to go to: that isn't "no target", and no decision is recorded
+    /// under that rule. When the refusal passes and no node is left, the
+    /// wait is said.
+    #[test]
+    fn a_replica_the_council_would_refuse_to_move_is_not_a_no_target_decision() {
+        let mut observer = MoveObserver::default();
+        assert!(observer.observe_waiting(&[]).is_empty());
+        let mut refused = wait();
+        refused.target = Some(NodeId::new("n3"));
+        refused.reason = "default/db may have 1 down at once, and 1 is".into();
+        assert!(observer.observe_waiting(&[refused.clone()]).is_empty());
+        assert!(observer.observe_waiting(&[refused]).is_empty());
         assert_eq!(observer.observe_waiting(&[wait()]).len(), 1);
     }
 

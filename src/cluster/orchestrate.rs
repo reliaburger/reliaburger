@@ -1794,12 +1794,7 @@ fn ended_drain_statuses(
                     .saturating_sub(last.started_at_unix_secs),
                 force: last.force,
                 forced_stops: last.stopped.clone(),
-                // A status doesn't say whether its drain moves volumes
-                // (#657), but what it lists does: without `--move-volumes`
-                // nothing is ever in `moving_cold`, and with it a volume
-                // replica still on the node always is, unless a forced
-                // stop holds it, which reads the same either way.
-                move_volumes: !last.moving_cold.is_empty(),
+                move_volumes: last.move_volumes,
             },
         );
     }
@@ -13021,6 +13016,79 @@ image = "web:v1"
         assert_eq!(recorded.len(), 3);
         assert_eq!(recorded[2].kind, EventKind::Drain);
         assert_eq!(recorded[2].details["change"], "ended");
+    }
+
+    /// #659 with #3164: the last look at a drain whose record has gone
+    /// judges it as the drain it was. A drain started without
+    /// `--move-volumes` lists an operator's activated move off its node as
+    /// moving cold, and that must not make the last look take it for a
+    /// drain that moves volumes: the volume app on the node was blocked,
+    /// and the end says so.
+    #[tokio::test]
+    async fn the_last_look_at_an_ended_drain_knows_whether_it_moved_volumes() {
+        use crate::bun::events::EventStore;
+        use crate::cluster::drain::NodeActivity;
+
+        let db = AppId::new("db", "default");
+        let web = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(db.clone(), app_with_volume(100));
+        desired.scheduling.insert(db.clone(), placed_on(&["n1"]));
+        // alice's move of web off n1 has activated: the replica is n2's.
+        desired.apps.insert(web.clone(), app_spec(100, 1));
+        desired.scheduling.insert(web.clone(), placed_on(&["n2"]));
+        desired.moves.records.insert(
+            crate::moves::MoveId(5),
+            crate::moves::MoveRecord {
+                id: crate::moves::MoveId(5),
+                replica: crate::moves::Replica {
+                    app: web.clone(),
+                    ordinal: 0,
+                },
+                source: NodeId::new("n1"),
+                target: NodeId::new("n2"),
+                mode: crate::moves::MoveMode::Cold,
+                epoch: 0,
+                spec_fingerprint: String::new(),
+                phase: crate::moves::MovePhase::Active,
+                carries_volumes: false,
+                volumes: Vec::new(),
+                requested_by: "alice".into(),
+                cause: crate::moves::MoveCause::Operator,
+                requested_at_unix_ms: 1,
+                changed_at_unix_ms: 2,
+                imported_bytes: 0,
+                sized_volumes: false,
+                reason: None,
+                stopped_in: None,
+            },
+        );
+        let events = Arc::new(tokio::sync::RwLock::new(EventStore::new()));
+        let mut observer = crate::cluster::drain_events::DrainObserver::default();
+        let idle = BTreeMap::from([("n1".to_string(), Some(NodeActivity::default()))]);
+        record_drain_changes(&mut observer, &desired, &idle, 1, Some(&events)).await;
+        drain_node(&mut desired, "n1", false);
+        record_drain_changes(&mut observer, &desired, &idle, 2, Some(&events)).await;
+        let recorded = events.read().await.recent(10, None, None);
+        assert_eq!(
+            recorded[0].message,
+            "drain of n1 started: 1 replica to move cold, 1 replica blocked"
+        );
+
+        desired.drains.clear();
+        desired
+            .cordons
+            .clear("n1", crate::cluster::cordon::CordonReason::Drain);
+        record_drain_changes(&mut observer, &desired, &idle, 3, Some(&events)).await;
+        let recorded = events.read().await.recent(10, None, None);
+        let ended = recorded.last().unwrap();
+        assert_eq!(ended.details["change"], "ended");
+        assert_eq!(
+            ended.message,
+            "drain of n1 ended with 1 replica still moving cold (default__web-0 to n2, active, \
+             requested by alice) and 1 replica blocked: what hadn't moved stays where it is, \
+             and a cold move under way carries on (relish move status)"
+        );
     }
 
     /// Drain `node` as the state machine's `DrainStart` does: the record

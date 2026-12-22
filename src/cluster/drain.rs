@@ -819,12 +819,23 @@ fn still_on(record: &crate::moves::MoveRecord) -> bool {
     )
 }
 
-/// A volume replica a drain moves cold, before the leader has requested
-/// its move (or after one was cancelled): `relish drain status`, `relish
+/// A replica a drain moves cold, before the leader has requested its move
+/// (or after one was cancelled): `relish drain status`, `relish
 /// wtf` and the timeline all say it in these words.
 pub const COLD_MOVE_WAITING: &str = "waiting for a node to move it to";
 
 impl ColdMoveWorkload {
+    /// Who asked for the replica's move, when it wasn't the drain: a drain
+    /// waits on every activated move off its node, an operator's `relish
+    /// move` included (#657). `None` for the drain's own move and for a
+    /// replica with no move yet.
+    pub fn asked_by_someone_else(&self) -> Option<&str> {
+        match (&self.cause, &self.requested_by) {
+            (Some(crate::moves::MoveCause::Operator), Some(by)) => Some(by),
+            _ => None,
+        }
+    }
+
     /// `replica` on `node`, and the move that carries it off, if any: the
     /// replica's latest move from `node`, whoever asked for it, that still
     /// matters to the node ([`still_on`]).
@@ -859,6 +870,32 @@ pub struct ReleasedMove {
     pub move_id: crate::moves::MoveId,
     /// The tombstones the move left on the node, one per volume.
     pub tombstones: Vec<TombstoneRef>,
+}
+
+impl ReleasedMove {
+    /// What to tell whoever is about to do maintenance on `node`, the
+    /// drained node: `released default/db replica 0 (move m4): don't wipe
+    /// node-2 until db#0 runs healthy elsewhere; its last good copy is the
+    /// tombstone at /data.move-tombstone-m4-e1 on node-2`. `relish drain
+    /// status`, `relish wtf` and the timeline all say it in these words.
+    pub fn warning(&self, node: &str) -> String {
+        let copies: Vec<String> = self
+            .tombstones
+            .iter()
+            .map(|tombstone| format!("{} on {}", tombstone.path, tombstone.node))
+            .collect();
+        format!(
+            "released {}/{} replica {} (move {}): don't wipe {node} until {}#{} runs healthy \
+             elsewhere; its last good copy is the tombstone at {}",
+            self.app.namespace,
+            self.app.name,
+            self.ordinal,
+            self.move_id,
+            self.app.name,
+            self.ordinal,
+            copies.join(", ")
+        )
+    }
 }
 
 /// Where a move's tombstone is: the node and the mount path `relish
@@ -1307,19 +1344,6 @@ pub fn forced_stops(
         .collect();
     stops.sort_by(|a, b| (&a.app, a.ordinal).cmp(&(&b.app, b.ordinal)));
     stops
-}
-
-/// Who a drain's cold move is requested by: `drain <node>`, which `relish
-/// move status` and `GET /v1/moves` show, so a drain's move is told from an
-/// operator's.
-pub fn drain_request(node: &str) -> String {
-    format!("drain {node}")
-}
-
-/// The draining node a move was requested for, when its `requested_by` is
-/// a drain's ([`drain_request`]); `None` for an operator's move.
-pub fn drain_of_request(requested_by: &str) -> Option<&str> {
-    requested_by.strip_prefix("drain ")
 }
 
 /// The node the leader chose for a drain's cold move, and what it chose

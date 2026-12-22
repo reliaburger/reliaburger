@@ -47,8 +47,11 @@
 //! The details key `change` names what happened (`started`, `timed_out`,
 //! `stalled`, `drained`, `ended`). A move records its own life the same
 //! way, as `move` events beside these ([`super::move_events`]); a drain
-//! started with `--move-volumes` counts and names its cold moves here, with
-//! each one's phase as `relish move status` names it.
+//! counts and names here the cold moves it waits on, with each one's phase
+//! as `relish move status` names it, and who asked for one the drain
+//! didn't. A move that needs recovery holds the drain (`stalled`). A
+//! released one doesn't, but the node may hold its replica's last good
+//! copy, so `drained` and `ended` say so, as warnings.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -105,10 +108,9 @@ struct Seen {
     /// missing for a tick takes the status back to draining, and its return
     /// mustn't say "drained" twice.
     said_drained: bool,
-    /// The cold moves this drain has been recorded as stalled on, each
-    /// with the phase it was in: one that needs recovery and is then
-    /// released is said twice, once for each.
-    said_stalled: BTreeSet<(MoveId, MovePhase)>,
+    /// The moves this drain has been recorded as stalled on: each waits
+    /// for recovery, and is said once.
+    said_stalled: BTreeSet<MoveId>,
     /// Every app the drain has touched since this leader first saw it, so
     /// an app that has already moved still finds the drain's later events.
     apps: BTreeSet<AppId>,
@@ -172,7 +174,7 @@ impl DrainObserver {
                         said_timed_out: status.phase == DrainPhase::TimedOut,
                         said_drained: status.phase == DrainPhase::Drained,
                         said_stalled: needing_someone(status)
-                            .filter_map(|cold| Some((cold.move_id?, cold.phase?)))
+                            .filter_map(|cold| cold.move_id)
                             .collect(),
                         apps: apps_of(status),
                     };
@@ -242,10 +244,7 @@ impl DrainObserver {
             events.extend(blocked_events(node, &newly_blocked));
             events.extend(forced_stop_events(node, &newly_stopped));
             let newly_stalled: Vec<&ColdMoveWorkload> = needing_someone(status)
-                .filter(|cold| match (cold.move_id, cold.phase) {
-                    (Some(id), Some(phase)) => next.said_stalled.insert((id, phase)),
-                    _ => false,
-                })
+                .filter(|cold| cold.move_id.is_some_and(|id| next.said_stalled.insert(id)))
                 .collect();
             if !newly_stalled.is_empty() {
                 events.push(stalled_event(status, &newly_stalled, &next.apps));
@@ -291,17 +290,59 @@ fn still_blocked(status: &DrainStatus) -> impl Iterator<Item = &BlockedWorkload>
     })
 }
 
-/// The cold moves of a drain that won't complete by themselves: one that
-/// needs recovery waits for `relish move resolve`, and a released one ended
-/// without completing. The drain lists both until it ends, so it never
-/// reads as drained while they're there.
+/// The moves a drain waits on that won't complete by themselves: one that
+/// needs recovery waits for `relish move resolve`, and holds the drain
+/// until then. A released move doesn't hold it (#657): the drain names it
+/// under [`DrainStatus::released`], and says so when it's drained and when
+/// it ends ([`released_words`]).
 fn needing_someone(status: &DrainStatus) -> impl Iterator<Item = &ColdMoveWorkload> {
-    status.moving_cold.iter().filter(|cold| {
-        matches!(
-            cold.phase,
-            Some(MovePhase::RecoveryRequired | MovePhase::Released)
-        )
-    })
+    status
+        .moving_cold
+        .iter()
+        .filter(|cold| cold.phase == Some(MovePhase::RecoveryRequired))
+}
+
+/// Who asked for a cold move, when it wasn't the drain: `, requested by
+/// alice`. A drain waits on every activated move off its node, an
+/// operator's included.
+fn asked_by(cold: &ColdMoveWorkload) -> String {
+    cold.asked_by_someone_else()
+        .map(|by| format!(", requested by {by}"))
+        .unwrap_or_default()
+}
+
+/// What a drained or ended drain says about the released moves off its
+/// node, in the words `relish drain status` uses
+/// ([`ReleasedMove::warning`](super::drain::ReleasedMove::warning)): the
+/// node may hold each replica's last good copy. Empty when there are none.
+/// The same facts go into `details` under `released`.
+fn released_words(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> String {
+    if status.released.is_empty() {
+        return String::new();
+    }
+    let named: Vec<String> = status
+        .released
+        .iter()
+        .map(|released| {
+            let copies: Vec<String> = released
+                .tombstones
+                .iter()
+                .map(|tombstone| format!("{} on {}", tombstone.path, tombstone.node))
+                .collect();
+            format!(
+                "{} ({}; {})",
+                released.move_id,
+                instance(&released.app, released.ordinal),
+                copies.join(", ")
+            )
+        })
+        .collect();
+    details.insert("released".to_string(), named.join(", "));
+    status
+        .released
+        .iter()
+        .map(|released| format!("; {}", released.warning(&status.node)))
+        .collect()
 }
 
 /// A cold move as a drain's sentences name it: `default__db-0 to node-3,
@@ -311,7 +352,9 @@ fn needing_someone(status: &DrainStatus) -> impl Iterator<Item = &ColdMoveWorklo
 fn cold_move_words(cold: &ColdMoveWorkload) -> String {
     let name = instance(&cold.app, cold.ordinal);
     match (&cold.target, cold.phase) {
-        (Some(target), Some(phase)) => format!("{name} to {target}, {phase}"),
+        (Some(target), Some(phase)) => {
+            format!("{name} to {target}, {phase}{}", asked_by(cold))
+        }
         _ => format!("{name} {COLD_MOVE_WAITING}"),
     }
 }
@@ -321,7 +364,9 @@ fn cold_move_words(cold: &ColdMoveWorkload) -> String {
 fn cold_move_detail(cold: &ColdMoveWorkload) -> String {
     let name = instance(&cold.app, cold.ordinal);
     match (cold.move_id, &cold.target, cold.phase) {
-        (Some(id), Some(target), Some(phase)) => format!("{name} ({id} to {target}, {phase})"),
+        (Some(id), Some(target), Some(phase)) => {
+            format!("{name} ({id} to {target}, {phase}{})", asked_by(cold))
+        }
         _ => format!("{name} ({COLD_MOVE_WAITING})"),
     }
 }
@@ -336,6 +381,7 @@ fn apps_of(status: &DrainStatus) -> BTreeSet<AppId> {
         .map(|workload| &workload.app);
     workloads
         .chain(status.moving_cold.iter().map(|cold| &cold.app))
+        .chain(status.released.iter().map(|released| &released.app))
         .chain(status.blocked.iter().map(|blocked| &blocked.app))
         .chain(status.stopped.iter().map(|stop| &stop.app))
         .cloned()
@@ -477,11 +523,7 @@ fn started_event(
     if !status.moving_cold.is_empty() {
         found.push(format!(
             "{} to move cold",
-            count(
-                status.moving_cold.len(),
-                "volume replica",
-                "volume replicas"
-            )
+            count(status.moving_cold.len(), "replica", "replicas")
         ));
     }
     if blocked > 0 {
@@ -548,8 +590,8 @@ struct Left {
     /// Cold moves under way: a move is the council's own record, and it
     /// carries on when the drain that asked for it ends.
     cold_moving: usize,
-    /// Cold moves that need recovery or were released: they wait for a
-    /// person, drain or no drain.
+    /// Cold moves that need recovery: they wait for a person, drain or
+    /// no drain.
     cold_held: usize,
     /// Job runs holding work there and chunks still running.
     job_work: usize,
@@ -589,8 +631,8 @@ fn work_left(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> Le
         }
     }
     let mut left = Vec::new();
-    // A volume replica the leader hasn't found a move for stays put, like
-    // one that hadn't moved.
+    // A replica the leader hasn't requested a move for stays put, like one
+    // that hadn't moved.
     let cold_waiting = status
         .moving_cold
         .iter()
@@ -610,11 +652,7 @@ fn work_left(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> Le
         let named: Vec<String> = status.moving_cold.iter().map(cold_move_words).collect();
         left.push(format!(
             "{} still moving cold ({})",
-            count(
-                status.moving_cold.len(),
-                "volume replica",
-                "volume replicas"
-            ),
+            count(status.moving_cold.len(), "replica", "replicas"),
             listed(&named).join("; ")
         ));
         let detailed: Vec<String> = status.moving_cold.iter().map(cold_move_detail).collect();
@@ -743,8 +781,9 @@ fn timed_out_event(status: &DrainStatus, apps: &BTreeSet<AppId>) -> DrainEvent {
     life_event(status, EventSeverity::Warning, message, details)
 }
 
-/// A cold move of the drain's that won't complete by itself, so neither
-/// will the drain: `stalled` are the ones not said before.
+/// A move the drain waits on that needs recovery: it won't complete by
+/// itself, so neither will the drain. `stalled` are the ones not said
+/// before.
 fn stalled_event(
     status: &DrainStatus,
     stalled: &[&ColdMoveWorkload],
@@ -753,8 +792,12 @@ fn stalled_event(
     let moves: Vec<String> = stalled
         .iter()
         .filter_map(|cold| {
+            let by = cold
+                .asked_by_someone_else()
+                .map(|by| format!(", requested by {by},"))
+                .unwrap_or_default();
             Some(format!(
-                "move {} of {} to {} is {}",
+                "move {} of {} to {}{by} is {}",
                 cold.move_id?,
                 instance(&cold.app, cold.ordinal),
                 cold.target.as_deref()?,
@@ -791,6 +834,17 @@ fn stalled_event(
     life_event(status, EventSeverity::Warning, message, details)
 }
 
+/// How much a drained or ended drain matters: a warning when a released
+/// move left what may be a replica's last good copy on the node, which
+/// whoever does the maintenance must not wipe.
+fn released_severity(status: &DrainStatus) -> EventSeverity {
+    if status.released.is_empty() {
+        EventSeverity::Info
+    } else {
+        EventSeverity::Warning
+    }
+}
+
 /// The node running nothing a drain waits for.
 fn drained_event(status: &DrainStatus, now_unix_secs: u64, apps: &BTreeSet<AppId>) -> DrainEvent {
     let took = now_unix_secs.saturating_sub(status.started_at_unix_secs);
@@ -804,16 +858,18 @@ fn drained_event(status: &DrainStatus, now_unix_secs: u64, apps: &BTreeSet<AppId
             if stopped == 1 { "its" } else { "their" }
         )
     };
+    let mut details = life_details("drained", status, apps);
+    let released = released_words(status, &mut details);
     let message = format!(
-        "{node} is drained after {}: {forced}it stays cordoned until relish uncordon {node}",
+        "{node} is drained after {}: {forced}it stays cordoned until relish uncordon \
+         {node}{released}",
         duration_words(took),
         node = status.node
     );
-    let mut details = life_details("drained", status, apps);
     details.insert("duration_secs".to_string(), took.to_string());
     details.insert("forced_stops".to_string(), stopped.to_string());
     details.insert("stays".to_string(), status.stays.len().to_string());
-    life_event(status, EventSeverity::Info, message, details)
+    life_event(status, released_severity(status), message, details)
 }
 
 /// The drain's record going away, with how things stood: `status` is the
@@ -848,7 +904,7 @@ fn ended_event(status: &DrainStatus, apps: &BTreeSet<AppId>) -> DrainEvent {
             after.push("cold moves under way carry on (relish move status)");
         }
         if left.cold_held > 0 {
-            after.push("a move that didn't complete still needs a look (relish move status)");
+            after.push("a move that needs recovery still needs a look (relish move status)");
         }
         if left.job_work > 0 {
             after.push("job work there carries on");
@@ -879,7 +935,10 @@ fn ended_event(status: &DrainStatus, apps: &BTreeSet<AppId>) -> DrainEvent {
             if stopped == 1 { "starts" } else { "start" }
         ));
     }
-    life_event(status, EventSeverity::Info, message, details)
+    // Last, as it's what outlives the drain: uncordoned or not, the node
+    // may hold a replica's last good copy.
+    message.push_str(&released_words(status, &mut details));
+    life_event(status, released_severity(status), message, details)
 }
 
 /// One decision per app whose replicas newly block the drain of `node`.
@@ -1548,6 +1607,20 @@ mod tests {
         }
     }
 
+    /// A move off `n1` that was released: it carried `/data`, and its
+    /// tombstone is on the node.
+    fn released_move(app: &str, ordinal: u32, id: u64) -> crate::cluster::drain::ReleasedMove {
+        crate::cluster::drain::ReleasedMove {
+            app: AppId::new(app, "default"),
+            ordinal,
+            move_id: crate::moves::MoveId(id),
+            tombstones: vec![crate::cluster::drain::TombstoneRef {
+                node: "n1".into(),
+                path: format!("/data.move-tombstone-m{id}-e1"),
+            }],
+        }
+    }
+
     /// A drain started with `--move-volumes` counts the volume replicas it
     /// will move cold apart from the ones that restart elsewhere, and an
     /// app's own timeline finds the drain through them.
@@ -1561,7 +1634,7 @@ mod tests {
         assert_eq!(changes(&events), ["started"]);
         assert_eq!(
             events[0].message,
-            "drain of n1 started: 1 replica to move, 2 volume replicas to move cold"
+            "drain of n1 started: 1 replica to move, 2 replicas to move cold"
         );
         assert_eq!(events[0].details["moving_cold"], "2");
         assert_eq!(events[0].details["workloads"], "db@default,web@default");
@@ -1585,7 +1658,7 @@ mod tests {
         assert_eq!(changes(&events), ["timed_out"]);
         assert_eq!(
             events[0].message,
-            "drain of n1 timed out after 30m with 2 volume replicas still moving cold \
+            "drain of n1 timed out after 30m with 2 replicas still moving cold \
              (default__db-0 to n3, source-fenced; default__queue-0 waiting for a node to move \
              it to): the node stays cordoned, the moves carry on and nothing blocked was \
              stopped"
@@ -1621,14 +1694,16 @@ mod tests {
         assert_eq!(events[0].details["workloads"], "db@default");
     }
 
-    /// A move that needs recovery, or was released, never completes by
-    /// itself, so the drain can't finish: it says so once, as a warning,
-    /// with the move to look at.
+    /// A move that needs recovery never completes by itself, so the drain
+    /// can't finish: it says so once, as a warning, with the move to look
+    /// at. Once the move is released it no longer holds the drain, and the
+    /// drain says nothing more about being stalled.
     #[test]
     fn a_drain_whose_move_needs_recovery_says_it_cannot_finish_once() {
         use crate::moves::MovePhase;
         let mut observer = leading();
         let mut draining = status("n1");
+        draining.moving = vec![workload("web", 0)];
         draining.moving_cold = vec![cold(
             "db",
             0,
@@ -1650,16 +1725,126 @@ mod tests {
             "m4 (default__db-0 to n3, recovery-required)"
         );
         assert!(observer.observe(&one(draining.clone()), 1_701).is_empty());
-        // Resolved by hand, it's released: still not completed, and said.
-        draining.moving_cold = vec![cold("db", 0, Some((4, MovePhase::Released, "n3")))];
-        let events = observer.observe(&one(draining.clone()), 1_800);
+        // Resolved by hand, it's released: it leaves the drain's cold moves
+        // for its `released` list, and the drain, with other work left,
+        // has nothing to say.
+        draining.moving_cold.clear();
+        draining.released = vec![released_move("db", 0, 4)];
+        assert!(observer.observe(&one(draining), 1_800).is_empty());
+    }
+
+    /// A move off the node that was released doesn't hold the drain, but
+    /// the node may hold the replica's last good copy: the drain says so
+    /// when the node is drained, as a warning, in the words `relish drain
+    /// status` uses, and again when it ends.
+    #[test]
+    fn a_drained_node_with_a_released_move_says_not_to_wipe_it() {
+        use crate::moves::MovePhase;
+        let mut observer = leading();
+        let mut draining = status("n1");
+        draining.moving_cold = vec![cold("db", 0, Some((4, MovePhase::RecoveryRequired, "n3")))];
+        observer.observe(&one(draining.clone()), 1_001);
+        draining.moving_cold.clear();
+        draining.released = vec![released_move("db", 0, 4)];
+        draining.phase = DrainPhase::Drained;
+        let events = observer.observe(&one(draining.clone()), 1_042);
+        assert_eq!(changes(&events), ["drained"]);
+        assert_eq!(events[0].severity, EventSeverity::Warning);
+        assert_eq!(
+            events[0].message,
+            "n1 is drained after 42s: it stays cordoned until relish uncordon n1; released \
+             default/db replica 0 (move m4): don't wipe n1 until db#0 runs healthy elsewhere; \
+             its last good copy is the tombstone at /data.move-tombstone-m4-e1 on n1"
+        );
+        assert_eq!(
+            events[0].details["released"],
+            "m4 (default__db-0; /data.move-tombstone-m4-e1 on n1)"
+        );
+        assert_eq!(events[0].details["workloads"], "db@default");
+
+        // The record goes with no last look: the end is described from the
+        // status seen before it, which still has the released move.
+        let events = observer.observe(&BTreeMap::new(), 1_100);
+        assert_eq!(changes(&events), ["ended"]);
+        assert_eq!(events[0].severity, EventSeverity::Warning);
+        assert_eq!(
+            events[0].message,
+            "drain of n1 ended: the node was drained; released default/db replica 0 (move m4): \
+             don't wipe n1 until db#0 runs healthy elsewhere; its last good copy is the \
+             tombstone at /data.move-tombstone-m4-e1 on n1"
+        );
+        assert_eq!(
+            events[0].details["released"],
+            "m4 (default__db-0; /data.move-tombstone-m4-e1 on n1)"
+        );
+
+        // A node drained with nothing released reads as before.
+        let mut observer = leading();
+        let mut plain = status("n1");
+        observer.observe(&one(plain.clone()), 1_001);
+        plain.phase = DrainPhase::Drained;
+        let events = observer.observe(&one(plain), 1_042);
+        assert_eq!(events[0].severity, EventSeverity::Info);
+        assert_eq!(
+            events[0].message,
+            "n1 is drained after 42s: it stays cordoned until relish uncordon n1"
+        );
+    }
+
+    /// A drain holds every activated move off its node, whoever asked: a
+    /// move the drain didn't ask for says who did, here and in `details`.
+    #[test]
+    fn a_move_the_drain_did_not_ask_for_says_who_did() {
+        use crate::moves::MovePhase;
+        let mut observer = leading();
+        let mut draining = status("n1");
+        let mut alices = cold("web", 0, Some((5, MovePhase::Active, "n2")));
+        alices.requested_by = Some("alice".into());
+        alices.cause = Some(crate::moves::MoveCause::Operator);
+        draining.moving_cold = vec![
+            cold("db", 0, Some((4, MovePhase::SourceFenced, "n3"))),
+            alices,
+        ];
+        observer.observe(&one(draining.clone()), 1_001);
+        draining.phase = DrainPhase::TimedOut;
+        let events = observer.observe(&one(draining.clone()), 2_800);
+        assert_eq!(
+            events[0].message,
+            "drain of n1 timed out after 30m with 2 replicas still moving cold (default__db-0 \
+             to n3, source-fenced; default__web-0 to n2, active, requested by alice): the node \
+             stays cordoned, the moves carry on and nothing blocked was stopped"
+        );
+        assert_eq!(
+            events[0].details["moving_cold"],
+            "default__db-0 (m4 to n3, source-fenced), default__web-0 (m5 to n2, active, \
+             requested by alice)"
+        );
+        // One that needs recovery stalls the drain whoever asked for it.
+        draining.moving_cold[1].phase = Some(MovePhase::RecoveryRequired);
+        let events = observer.observe(&one(draining), 2_801);
         assert_eq!(changes(&events), ["stalled"]);
         assert_eq!(
             events[0].message,
-            "drain of n1 can't finish by itself: move m4 of default__db-0 to n3 is released \
-             (relish move status m4)"
+            "drain of n1 can't finish by itself: move m5 of default__web-0 to n2, requested by \
+             alice, is recovery-required (relish move status m5)"
         );
-        assert!(observer.observe(&one(draining), 1_801).is_empty());
+    }
+
+    /// An end with a move waiting for recovery says what it waits for.
+    #[test]
+    fn an_end_with_a_move_that_needs_recovery_names_the_command() {
+        use crate::moves::MovePhase;
+        let mut observer = leading();
+        let mut draining = status("n1");
+        draining.moving_cold = vec![cold("db", 0, Some((4, MovePhase::RecoveryRequired, "n3")))];
+        observer.observe(&one(draining.clone()), 1_001);
+        let events = observer.observe_with_ends(&BTreeMap::new(), &one(draining), 1_003);
+        assert_eq!(
+            events.last().unwrap().message,
+            "drain of n1 ended with 1 replica still moving cold (default__db-0 to n3, \
+             recovery-required): a move that needs recovery still needs a look (relish move \
+             status)"
+        );
     }
 
     /// A new leader that finds a drain already stalled doesn't say it again.
@@ -1687,7 +1872,7 @@ mod tests {
         assert_eq!(changes(&events), ["ended"]);
         assert_eq!(
             events[0].message,
-            "drain of n1 ended with 1 volume replica still moving cold (default__db-0 to n3, \
+            "drain of n1 ended with 1 replica still moving cold (default__db-0 to n3, \
              prepared): a cold move under way carries on (relish move status)"
         );
 
@@ -1698,8 +1883,8 @@ mod tests {
         let events = observer.observe_with_ends(&BTreeMap::new(), &one(waiting), 1_003);
         assert_eq!(
             events[0].message,
-            "drain of n1 ended with 1 volume replica still moving cold (default__db-0 waiting \
-             for a node to move it to): what hadn't moved stays where it is"
+            "drain of n1 ended with 1 replica still moving cold (default__db-0 waiting for a \
+             node to move it to): what hadn't moved stays where it is"
         );
     }
 }

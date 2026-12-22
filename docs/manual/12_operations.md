@@ -724,7 +724,7 @@ TIME (UTC)            SOURCE  KIND        RULE OR ACTION            NODE        
 2027-01-15 08:00:50   event   move        -                         node-2        db                        move m1 requested by the drain of node-2: default__db-0 from node-2 to node-1, cold, with its volume
 2027-01-15 08:00:40   event   placement   placement.scored          node-1        web                       placed default/web: default__web-1 on node-1
 2027-01-15 08:00:30   event   placement   placement.move_target     node-2        db                        moving default/db cold off node-2, which is draining: default__db-0 goes to node-1, which holds the fewest placements of the 2 nodes that can take it (move m1)
-2027-01-15 08:00:20   event   drain       -                         node-2        -                         drain of node-2 started: 1 replica to move, 1 volume replica to move cold
+2027-01-15 08:00:20   event   drain       -                         node-2        -                         drain of node-2 started: 1 replica to move, 1 replica to move cold
 2027-01-15 08:00:10   event   cordon      -                         node-2        -                         node-2 cordoned by a drain (set by alice): it takes no new work
 2027-01-15 08:00:00   event   operation   node.drain_started        node-1        -                         node.drain_started node-2 by alice (timeout 10m, moving volumes)
 ```
@@ -742,14 +742,26 @@ move it is.
 
 `placement.move_target` is the leader's choice of where a drain's move goes,
 with what it chose from. When no node can take the replica, it records
-`placement.move_no_target` once, with each node's reason, and the drain
-waits. The node is drained only after its last move completed: `drained`
-never comes before `completed`. If a move the drain asked for ends as
-`recovery-required` or `released`, the drain says so in a warning of its own
+`placement.move_no_target` once, with why, and the drain waits. A replica
+that has a node to go to and waits for something else (its app's budget, a
+rollout in flight, another relocation) records nothing: the leader's log
+says why. The node is drained only after the last move it waits on
+completed: `drained` never comes before `completed`. If one of those moves
+becomes `recovery-required`, the drain says so in a warning of its own
 (`drain of node-2 can't finish by itself: move m1 of default__db-0 to node-1
 is recovery-required`), and its timeout and its end name each move still
-listed with its phase. A drain that ends with a cold move under way says the
-move carries on: uncordoning a node doesn't cancel a move.
+listed with its phase, and who asked for it when that wasn't the drain
+(`default__web-0 to node-1, active, requested by alice`). A drain that ends
+with a cold move under way says the move carries on: uncordoning a node
+doesn't cancel a move.
+
+A released move doesn't hold the drain, so the node can read `drained` with
+one. The `drained` line is then a warning, and so is the drain's end, and
+both repeat what `relish drain status` says first:
+
+```text
+node-2 is drained after 42s: it stays cordoned until relish uncordon node-2; released default/db replica 0 (move m1): don't wipe node-2 until db#0 runs healthy elsewhere; its last good copy is the tombstone at /data.move-tombstone-m1-e1 on node-2
+```
 
 `relish timeline --app db` finds all of it: the move, the leader's choice and
 the drain's lines.

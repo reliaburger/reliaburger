@@ -233,20 +233,22 @@ pub const RULES: &[DecisionRule] = &[
         kind: DecisionKind::Placement,
         meaning: "a drain started with `--move-volumes` moves a replica with a managed volume \
                   cold, and the leader chose where: among the nodes that are alive, not \
-                  draining, retired or cordoned, that the scheduler's filter admits, that hold \
-                  no replica of the app and haven't refused this move during the drain, the \
-                  one holding the fewest placements, then the first by name",
+                  draining, retired or cordoned, that the scheduler's filter admits and that \
+                  hold no replica of the app, the one holding the fewest placements, then the \
+                  first by name. The node the replica's last move was cancelled to sits this \
+                  request out, unless it's the only one left",
         evidence: &[
             (
                 "<instance>",
                 "the node chosen, the placements it holds, how many nodes could have taken \
-                 the replica, and the runner-up",
+                 the replica (one sitting out isn't counted), and the runner-up",
             ),
             ("draining", "the draining node the replica leaves"),
             ("move", "the move's id, for `relish move status`"),
             (
-                "refused",
-                "nodes left out because they refused this move earlier in the drain",
+                "sat_out",
+                "the node that sat this request out, because the replica's last move was \
+                 cancelled to it",
             ),
         ],
     },
@@ -254,12 +256,15 @@ pub const RULES: &[DecisionRule] = &[
         id: "placement.move_no_target",
         kind: DecisionKind::Placement,
         meaning: "a drain started with `--move-volumes` should move a replica cold, and no \
-                  node can take it, so it stays and the drain waits; recorded once per wait",
+                  node can take it, so it stays and the drain waits; recorded once per wait. \
+                  A replica whose move the council would refuse (its app's budget is spent, \
+                  a rollout is in flight, a drain or rollout is relocating it) has a node to \
+                  go to and isn't recorded here: the leader's log says why it waits",
         evidence: &[
             (
                 "<instance>",
-                "every other node with the first reason it can't take the replica; four \
-                 are named and the rest counted",
+                "why, in the leader's words: every other node is down, draining, cordoned, \
+                 retired, full or already holds the app",
             ),
             ("draining", "the draining node the replica is on"),
         ],

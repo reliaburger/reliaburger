@@ -566,6 +566,12 @@ async fn a_drain_that_moves_volumes_reads_back_as_a_timeline() {
         .await
         .expect("the leader requested db's move");
     assert_eq!(requested.requested_by, "drain node-2");
+    assert_eq!(
+        requested.cause,
+        crate::moves::MoveCause::Drain {
+            node: "node-2".into()
+        }
+    );
     assert_eq!(requested.source, NodeId::new("node-2"));
     let (id, epoch, target) = (requested.id, requested.epoch, requested.target.clone());
     assert_eq!(id, MoveId(1));
@@ -681,11 +687,7 @@ async fn a_drain_that_moves_volumes_reads_back_as_a_timeline() {
         .collect();
     assert_eq!(changes, ["requested", "activated", "completed"]);
     assert!(moves.iter().all(|event| event.details["move"] == "m1"));
-    assert!(
-        moves
-            .iter()
-            .all(|event| event.details["requested_by"] == "drain node-2")
-    );
+    assert!(moves.iter().all(|event| event.details["drain"] == "node-2"));
     // The drain is drained only after the move completed.
     let position = |wanted: &dyn Fn(&crate::bun::events::ClusterEvent) -> bool| {
         view.events.iter().position(wanted).expect("in the ring")

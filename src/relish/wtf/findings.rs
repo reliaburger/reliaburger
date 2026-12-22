@@ -287,7 +287,13 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "drain-move-unfinished",
         severities: WARNING,
-        meaning: "a drain started with `--move-volumes` waits on a cold move that ended without completing: it is `recovery-required` (its target keeps the replica and keeps trying it until `relish move resolve`) or was `released`. The drain lists such a move until it ends, so it never reports drained, and the draining node may hold the only good copy of the volume",
+        meaning: "a drain waits on a move off its node that is `recovery-required`: its target keeps the replica and keeps trying it until `relish move resolve`. Such a move holds the drain, whoever asked for it, so the drain doesn't report drained until it's resolved",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "drain-move-released",
+        severities: WARNING,
+        meaning: "a move off a draining or drained node was `released` after it activated (its target was lost, or `relish move resolve`) and nothing has moved the replica since. It doesn't hold the drain, which can report drained, but the tombstone the move left on the node may be the replica's last good copy: the finding names it, as `relish drain status` does, and the node's disk should be kept until the replica runs healthy elsewhere",
         thresholds: &[],
     },
     FindingKind {

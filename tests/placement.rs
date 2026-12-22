@@ -1800,7 +1800,7 @@ async fn drain_exit_test(size: Option<&str>, root: Option<std::path::PathBuf>) {
         .expect("wtf never showed the drain with its replica moving cold");
     assert!(
         note.starts_with(&format!("node {source} is draining (started by alice at "))
-            && note.contains("1 volume replica moving cold"),
+            && note.contains("1 replica moving cold"),
         "{note}"
     );
     assert!(
@@ -1843,7 +1843,7 @@ async fn drain_exit_test(size: Option<&str>, root: Option<std::path::PathBuf>) {
     );
     for event in &of_move {
         assert_eq!(event.app.as_deref(), Some("db"), "{event:?}");
-        assert_eq!(event.details["requested_by"], format!("drain {source}"));
+        assert_eq!(event.details["drain"], source, "the drain's move");
         assert_eq!(event.details["source"], source);
         assert_eq!(event.details["target"], target);
         assert_eq!(event.details["workloads"], "db@default");
@@ -1874,7 +1874,7 @@ async fn drain_exit_test(size: Option<&str>, root: Option<std::path::PathBuf>) {
         .collect();
     assert_eq!(
         of_drain[0].message,
-        format!("drain of {source} started: 1 volume replica to move cold"),
+        format!("drain of {source} started: 1 replica to move cold"),
     );
     // Drained is said after the move completed, never before.
     let position = |wanted: &str, kind: EventKind| {

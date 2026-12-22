@@ -859,6 +859,20 @@ steps spend, so a drain never moves more of an app at once than its
 because a move that activated and then failed leaves the replica somewhere
 the operator needs to look.
 
+Which moves does a drain wait on? Our first answer compared clocks: a move
+requested since the drain began. Two machines' clocks never agree, so the
+answer became the move's source. Every activated move off the node that
+hasn't completed holds the drain, whoever asked for it, with or without
+`--move-volumes`. One that waits for recovery holds it until someone
+resolves it. A released one doesn't: its source copy is set aside and the
+replica is back with ordinary scheduling, so the node isn't needed for it.
+But that copy, the tombstone, may be the replica's last good one, so the
+status lists the move under `released` and `relish drain status` prints it
+first: don't wipe the node yet. Before it writes a request, the leader also
+asks the council's own admission question (`cold_move_plan`), so a move the
+council would refuse costs no Raft entry, and the replica is returned as
+waiting, with the reason in words.
+
 `--force` changes that for the blocked ones. A forced replica fails `keeps`,
 and the app's replica target drops by one for every forced stop recorded
 against it (`forced_stop_count`). Without that second part, the pass would
@@ -1521,16 +1535,18 @@ so the compiler pointed at every function that describes a relation in words
 and refused to build until each had an answer for the new one. That's the
 state-machine-as-enum rule paying rent again.
 
-Cold moves (`--move-volumes`, later in this chapter) gave the check two more
-findings, sorted by the same question. A replica that's moving cold needs
+Cold moves (`--move-volumes`, later in this chapter) gave the check three
+more findings, sorted by the same question. A replica that's moving cold needs
 nobody: it's part of the note, and with one of them the note says where it's
-going and in which phase, `1 volume replica moving cold to node-1
-(source-fenced)`. It's never counted as blocked. But a move that ended
-without completing does need someone. It's `recovery-required` or
-`released`, the drain keeps listing it, and so the drain never reports
-drained. That's `drain-move-unfinished`, and its next step is the two
-commands the manual gives for such a move, then `relish uncordon`. The
-other, `drain-move-stuck`, is a hint more than a verdict. The leader cancels
+going and in which phase, `1 replica moving cold to node-1
+(source-fenced)`. It's never counted as blocked. But a move that's
+`recovery-required` does need someone: it holds the drain until it's
+resolved. That's `drain-move-unfinished`, and its next step is the two
+commands the manual gives for such a move. A released move holds nothing,
+and still gets a warning, `drain-move-released`: the node may read as
+drained while it holds the replica's last good copy, and "do the
+maintenance" is the wrong thing to say about it. The third,
+`drain-move-stuck`, is a hint more than a verdict. The leader cancels
 a move that makes no progress for ten minutes before activation, and holds
 one for recovery after it. `wtf` reads the same constants through
 `plan::phase_deadline_ms` and compares them with how long the record has sat
@@ -2430,13 +2446,25 @@ Two things the leader decides got rules, because someone will ask why. When
 a drain moves a replica cold, the leader picks the target:
 `placement.move_target`, with how many nodes could have taken it and the
 runner-up. When no node can take it, the drain would wait in silence, so
-that's `placement.move_no_target`, with each node's first reason, recorded
-once per wait. To have reasons to record, `drain::cold_move_requests` became
-`cold_move_plans`. The chain of `.filter()` calls that chose a target could
-only say yes or no, so it's now one closure that returns the first reason a
-node is turned down, as a `TurnedDown` enum, or `None`. An operator's `relish
-move --to` names its own target, and has no rule: there's no decision of
-ours to explain.
+that's `placement.move_no_target`, with the leader's reason, recorded once
+per wait. An operator's `relish move --to` names its own target, and has no
+rule: there's no decision of ours to explain.
+
+Our first version of this rewrote `drain::cold_move_requests` as
+`cold_move_plans`, with a `TurnedDown` enum that gave every node its own
+reason. Then the moves work underneath us changed the same function into
+`cold_move_plan`: it asks the council's own admission before it writes a
+request, and returns each replica that waits with a reason in words. Two vocabularies for why a replica waits is one too
+many, so ours went. What the rules still need rides on that plan: a
+`TargetChoice` per request, and on each wait the draining node and the
+target the leader would have picked. That last field is an `Option`, and it
+carries the distinction that matters. `None` means no node can take the
+replica, which is what `move_no_target` says. `Some(node)` means a node
+could, and the council would refuse the move for another reason: the app's
+budget is spent, a rollout is in flight. We record nothing for that one.
+Calling it "no target" would be a lie, and inventing a third rule for it is
+a decision we left to whoever next reads a drain that waits that way; until
+then the leader's log has the reason.
 
 Remembering which replicas are waiting uses `Option::replace`:
 
@@ -2454,12 +2482,42 @@ tick's set to compare with. In Go you'd write the swap and the nil check as
 three statements and hope nobody reordered them.
 
 The drain's own lines learned about cold moves too. Its start counts them
-(`1 replica to move, 1 volume replica to move cold`), and its timeout and
-its end name each one still listed with its phase. If a move the drain asked
-for ends without completing, the drain records a warning of its own, once
-per move and phase, that it can't finish by itself. And when a drain ends
-with a move under way, the end says the move carries on, because it does:
-the move belongs to the council, and uncordoning the node doesn't cancel it.
+(`1 replica to move, 1 replica to move cold`), and its timeout and its end
+name each one still listed with its phase. A drain waits on every activated
+move off its node, so a move it didn't ask for says who did (`default__web-0
+to node-1, active, requested by alice`), and the count says "replica", not
+"volume replica": your own move may carry no volume. If a move the drain
+waits on needs recovery, the drain records a warning of its own, once per
+move, that it can't finish by itself. And when a drain ends with a move
+under way, the end says the move carries on, because it does: the move
+belongs to the council, and uncordoning the node doesn't cancel it.
+
+A released move is the odd one. It doesn't hold the drain, so a node can
+read `drained` while the only good copy of a replica's data sits on it as a
+tombstone. `relish drain status` says so first, in one sentence
+(`ReleasedMove::warning`), and we reuse that sentence instead of writing a
+second one: the timeline's `drained` and `ended` lines end with it and
+become warnings, and `relish wtf` raises `drain-move-released` with it in
+place of the "do the maintenance" row. Three readers, one sentence, one
+function. If someone tells you over the phone what the timeline said, you
+can find the same words in the status.
+
+"Is this the drain's move?" used to be a string question: does
+`requested_by` start with `drain `? A token can be named anything, so
+that was a guess. A move now has a `cause`, an enum with two variants,
+`Operator` and `Drain { node }`, and `requested_by` is only for people. In
+Rust that turns the question into a `match`, and the compiler makes every
+reader answer for both variants:
+
+```rust
+match &record.cause {
+    MoveCause::Drain { node } => format!("the drain of {node}"),
+    MoveCause::Operator => record.requested_by.clone(),
+}
+```
+
+`Drain { node }` is a struct-like variant: it carries a named field, and the
+pattern binds it to `node` in that arm.
 
 The words for a phase come from one place, `MovePhase::as_str`, which
 `relish move status` already printed. The timeline, `relish drain status`
@@ -2468,10 +2526,14 @@ and "waiting for a node to move it to" is one constant in `drain.rs`.
 
 One thing came up on the way that's worth knowing about. The drain's
 observer takes a last look at a drain whose record has gone, and to do that
-the loop rebuilds the record from the last status it saw. A status doesn't say
-whether its drain moves volumes. We read it from what the status lists:
-nothing is ever in `moving_cold` without `--move-volumes`. That's sound, but
-it's an inference where a field would be a fact.
+the loop rebuilds the record from the last status it saw. A status didn't
+say whether its drain moves volumes, so we read it from what the status
+listed: nothing was ever in `moving_cold` without `--move-volumes`. It was
+an inference where a field would be a fact, and it stopped being sound the
+day a drain began to list an operator's move too. The last look then took a
+plain drain for one that moves volumes, and reported its blocked volume app
+as "waiting for a node to move it to". `DrainStatus` has a `move_volumes`
+field now, and the rebuild copies it.
 
 `a_drain_that_moves_volumes_reads_back_as_a_timeline` runs the whole story
 through the real routes. It drains with `move_volumes`, lets the leader's

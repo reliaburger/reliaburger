@@ -219,7 +219,9 @@ pub(crate) fn work_left(status: &DrainStatus) -> String {
         parts.push(count(status.moving.len(), "replica", "still moving"));
     }
     if !status.moving_cold.is_empty() {
-        let mut cold = count(status.moving_cold.len(), "volume replica", "moving cold");
+        // Not "volume replica": a drain waits on every activated move off
+        // its node, and an operator's move may carry no volume (#657).
+        let mut cold = count(status.moving_cold.len(), "replica", "moving cold");
         // One cold move says where it's going and how far it has got; more
         // are counted, and `drain status` lists each.
         if let [only] = status.moving_cold.as_slice() {
@@ -346,24 +348,7 @@ pub fn render_status(status: &DrainStatus) -> String {
     );
     // First: what the operator must not lose by wiping the node.
     for released in &status.released {
-        let copies: Vec<String> = released
-            .tombstones
-            .iter()
-            .map(|tombstone| format!("{} on {}", tombstone.path, tombstone.node))
-            .collect();
-        let _ = writeln!(
-            text,
-            "  released {}/{} replica {} (move {}): don't wipe {} until {}#{} runs healthy \
-             elsewhere; its last good copy is the tombstone at {}",
-            released.app.namespace,
-            released.app.name,
-            released.ordinal,
-            released.move_id,
-            status.node,
-            released.app.name,
-            released.ordinal,
-            copies.join(", ")
-        );
+        let _ = writeln!(text, "  {}", released.warning(&status.node));
     }
     if status.force {
         let _ = writeln!(
