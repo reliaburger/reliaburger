@@ -80,6 +80,8 @@ mod tests {
                 history: vec![entry("node-1"), entry("node-2")],
                 warnings: vec!["node node-3 timed out".into()],
                 spec_redaction: Default::default(),
+                rollouts: Vec::new(),
+                rollout_waiting_on: Vec::new(),
             },
         );
         app.view_stack.push(View::AppDetail {

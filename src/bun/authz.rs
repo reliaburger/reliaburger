@@ -309,6 +309,14 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(Post, "/v1/addresses/{name}/delete", Admin, Cluster(ADMIN)),
     route(Post, "/v1/addresses/renew", System),
     route(Post, "/v1/addresses/release", System),
+    // Cold moves (#657): anyone may see them; asking for or cancelling one
+    // moves a workload between nodes, an operator's call. Reports are a
+    // node's own, under its service identity.
+    route(Get, "/v1/moves", AnyToken),
+    gated(Post, "/v1/moves", Admin, Cluster(ADMIN)),
+    gated(Post, "/v1/moves/{id}/cancel", Admin, Cluster(ADMIN)),
+    gated(Post, "/v1/moves/{id}/resolve", Admin, Cluster(ADMIN)),
+    route(Post, "/v1/moves/report", System),
     route(Get, "/v1/gitops", AnyToken),
     gated(Post, "/v1/gitops/config", Admin, Cluster(ADMIN)),
     // Policies (#1117): anyone may read them; deleting one is an Admin
@@ -360,6 +368,16 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(
         Delete,
         "/v1/snapshots/{namespace}/{app}/{name}",
+        Deployer,
+        App(DEPLOY),
+    ),
+    // Managed volumes (#2121). The list is scope-filtered in the handler;
+    // removing one of an app's volumes destroys its data the way a delete
+    // or a restore does, so it needs what they need.
+    route(Get, "/v1/volumes", AnyToken),
+    gated(
+        Delete,
+        "/v1/volumes/{namespace}/{app}",
         Deployer,
         App(DEPLOY),
     ),
@@ -431,6 +449,12 @@ pub const ROUTE_MATRIX: &[Route] = &[
     // A node's reconciler reports a failed rollout to the leader (#692).
     route(Post, "/v1/rollouts/failed", System),
     gated(Post, "/v1/nodes/decommission", Admin, Cluster(ADMIN)),
+    // Maintenance (#656): taking a node out of service, or putting it back,
+    // changes where every tenant's work runs, so an unscoped Admin only.
+    gated(Post, "/v1/nodes/{node}/cordon", Admin, Cluster(ADMIN)),
+    gated(Post, "/v1/nodes/{node}/uncordon", Admin, Cluster(ADMIN)),
+    gated(Post, "/v1/nodes/{node}/drain", Admin, Cluster(ADMIN)),
+    route(Get, "/v1/nodes/{node}/drain", AnyToken),
     route(Get, "/v1/images", AnyToken),
     // Batch + build. `track`/`sign` are node-to-node (System).
     route(Post, "/v1/batch", Deployer),
@@ -848,6 +872,8 @@ mod tests {
         include_str!("api/faults.rs"),
         include_str!("api/acme.rs"),
         include_str!("api/addresses.rs"),
+        include_str!("api/moves.rs"),
+        include_str!("api/drain.rs"),
         include_str!("api/gitops.rs"),
         include_str!("api/identity.rs"),
         include_str!("api/internal.rs"),
@@ -869,6 +895,7 @@ mod tests {
         include_str!("api/ui.rs"),
         include_str!("api/ui_proposals.rs"),
         include_str!("api/upgrade.rs"),
+        include_str!("api/volumes.rs"),
     ];
 
     /// A mounted handler's body, from the file that mounts it or from one
@@ -1291,6 +1318,9 @@ mod tests {
             "os_rollout_start_handler",
             "os_rollout_resume_handler",
             "os_rollout_abort_handler",
+            "node_cordon_handler",
+            "node_uncordon_handler",
+            "node_drain_handler",
         ] {
             let body = mounted_handler_body(source, handler).expect(handler);
             assert!(

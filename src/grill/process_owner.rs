@@ -907,7 +907,7 @@ pub(crate) fn remove_socket(path: &Path) -> io::Result<()> {
 /// Reliaburger's own hierarchy, on rootful cgroup v2 Linux. The agent binds
 /// that cgroup to the workload's namespace before start, which is how
 /// namespace isolation holds host commands too. `None` elsewhere.
-fn workload_cgroup(spec: &super::oci::OciSpec) -> Option<PathBuf> {
+pub(crate) fn workload_cgroup(spec: &super::oci::OciSpec) -> Option<PathBuf> {
     if !cfg!(target_os = "linux")
         || !nix::unistd::geteuid().is_root()
         || !Path::new("/sys/fs/cgroup/cgroup.controllers").exists()

@@ -173,6 +173,17 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 filter = '(binary(runc_intent) & test(=inventory_leaves_out_intents_forgotten_while_it_reads)) | test(=upgrade::manager::tests::preparing_a_large_binary_leaves_the_runtime_free)'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# The bundle size test compresses the whole source tarball, about 40 MB,
+# at zstd level 19, on one thread, to measure what a release would embed.
+# zstd itself is optimised in test builds (Cargo.toml), and level 19 is
+# simply that slow: about 13 s alone on a Mac Studio performance core. CI's
+# coverage run gives it a share of a small runner beside seven other tests,
+# where it ran out of the default 60 s (#3139). A cheaper level wouldn't
+# measure what ships. The limit only has to catch a hang.
+[[profile.default.overrides]]
+filter = 'test(=relish::source_bundle::tests::the_bundle_stays_under_ten_megabytes_at_release_level)'
+slow-timeout = { period = "60s", terminate-after = 3 }
+
 # Two `relish agent patch` tests extract the whole embedded source bundle,
 # git-add and commit its thousands of files, then run git again in three or
 # five more `relish` processes. Their work is object writes, not waiting:
@@ -302,6 +313,11 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 # The runc intent race and upgrade stall override above (#2009, #2021).
 [[profile.ci.overrides]]
 filter = '(binary(runc_intent) & test(=inventory_leaves_out_intents_forgotten_while_it_reads)) | test(=upgrade::manager::tests::preparing_a_large_binary_leaves_the_runtime_free)'
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+# The bundle size override above (#3139).
+[[profile.ci.overrides]]
+filter = 'test(=relish::source_bundle::tests::the_bundle_stays_under_ten_megabytes_at_release_level)'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
 # The agent patch and process job case overrides above (#2034, #2035).

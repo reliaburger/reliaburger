@@ -22,7 +22,7 @@
 //! old per-poll computation gave; a property test holds the two side by
 //! side.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -94,8 +94,18 @@ struct Holds {
 
 /// One rolling app's held nodes and the spec they hold on.
 struct HeldApp {
-    spec: AppSpec,
-    nodes: HashSet<NodeId>,
+    /// The spec nodes held on the previous version get, when any is.
+    spec: Option<AppSpec>,
+    /// The held nodes, and whether each is held on the previous version or
+    /// on the current one as a first placement only (#3081).
+    nodes: HashMap<NodeId, HeldOn>,
+}
+
+/// What a held node is handed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldOn {
+    Previous,
+    FirstPlacement,
 }
 
 impl PlacementIndex {
@@ -135,9 +145,10 @@ impl PlacementIndex {
                     .holds
                     .as_ref()
                     .and_then(|holds| holds.held.get(app_id))
-                    .filter(|held| held.nodes.contains(node));
+                    .and_then(|held| Some((held, *held.nodes.get(node)?)));
                 let (spec, held) = match held {
-                    Some(held) => (held.spec.clone(), true),
+                    Some((held, HeldOn::Previous)) => (held.spec.clone()?, true),
+                    Some((_, HeldOn::FirstPlacement)) => (spec.clone(), true),
                     None => (spec.clone(), false),
                 };
                 Some(NodeAssignment {
@@ -222,7 +233,9 @@ impl Holds {
             .iter()
             .filter_map(|(app_id, placements)| {
                 let spec = inputs.apps.get(app_id)?;
-                rollout::rollout_gate(spec, inputs.rollouts.get(app_id))?;
+                if !rollout::may_gate(spec, inputs.rollouts.get(app_id)) {
+                    return None;
+                }
                 let mut placed: BTreeMap<NodeId, usize> = BTreeMap::new();
                 for placement in placements {
                     *placed.entry(placement.node_id.clone()).or_default() += 1;
@@ -261,17 +274,21 @@ impl Holds {
             .filter_map(|((app_id, spec, _), shares)| {
                 let plan = rollout::plan_release(spec, inputs.rollouts.get(*app_id), shares);
                 let mut previous = None;
-                let nodes: HashSet<NodeId> = plan
+                let nodes: HashMap<NodeId, HeldOn> = plan
                     .into_iter()
                     .filter_map(|(node, release)| match release {
                         Release::Hold(spec) => {
                             previous = Some(spec);
-                            Some(node)
+                            Some((node, HeldOn::Previous))
                         }
+                        Release::FirstPlacement => Some((node, HeldOn::FirstPlacement)),
                         Release::Desired => None,
                     })
                     .collect();
-                let spec = previous?.clone();
+                if nodes.is_empty() {
+                    return None;
+                }
+                let spec = previous.cloned();
                 Some(((*app_id).clone(), HeldApp { spec, nodes }))
             })
             .collect();
@@ -291,7 +308,9 @@ mod tests {
 
     use super::*;
     use crate::meat::Resources;
-    use crate::meat::deploy_types::{RolloutFailure, rollout_fingerprint};
+    use crate::meat::deploy_types::{
+        ClusterRollout, NodeStep, RolloutBudget, RolloutFailure, RolloutKind, rollout_fingerprint,
+    };
     use crate::reporting::types::{
         AppResourceUsage, ReportHealthStatus, ResourceUsage, RolloutReport, RunningApp, StateReport,
     };
@@ -325,6 +344,7 @@ mod tests {
             });
             let (spec, held) = match release {
                 Some(crate::cluster::rollout::Release::Hold(previous)) => (previous.clone(), true),
+                Some(crate::cluster::rollout::Release::FirstPlacement) => (spec.clone(), true),
                 _ => (spec.clone(), false),
             };
             apps.push(NodeAssignment {
@@ -357,6 +377,8 @@ mod tests {
         placements: Vec<(usize, u32)>,
         released: Vec<usize>,
         failed: Option<usize>,
+        /// Steps in flight (#1776): a node, and the image it rolls to.
+        steps: Vec<(usize, usize)>,
     }
 
     /// One node's report in a generated reports snapshot.
@@ -375,12 +397,14 @@ mod tests {
             proptest::collection::vec((0..NODES.len(), 0u32..8), 0..7),
             proptest::collection::vec(0..IMAGES.len(), 0..3),
             proptest::option::weighted(0.3, 0..IMAGES.len()),
+            proptest::collection::vec((0..NODES.len(), 0..IMAGES.len()), 0..3),
         )
-            .prop_map(|(spec, placements, released, failed)| AppCase {
+            .prop_map(|(spec, placements, released, failed, steps)| AppCase {
                 spec,
                 placements,
                 released,
                 failed,
+                steps,
             })
     }
 
@@ -417,8 +441,36 @@ mod tests {
                     })
                     .collect(),
             );
-            if !case.released.is_empty() || case.failed.is_some() {
+            if !case.released.is_empty() || case.failed.is_some() || !case.steps.is_empty() {
                 let mut rollouts = AppRollouts::default();
+                if let (Some(image), false) = (case.spec, case.steps.is_empty()) {
+                    rollouts.active = Some(ClusterRollout {
+                        id: 1,
+                        fingerprint: rollout_fingerprint(&spec(image)),
+                        image: None,
+                        kind: RolloutKind::Deploy,
+                        budget: RolloutBudget {
+                            max_surge: 1,
+                            max_unavailable: 0,
+                        },
+                        started_at_unix_ms: 0,
+                        steps: case
+                            .steps
+                            .iter()
+                            .map(|(node, image)| NodeStep {
+                                node: NODES[*node].into(),
+                                fingerprint: rollout_fingerprint(&spec(*image)),
+                                surge: 1,
+                                unavailable: 0,
+                                granted_at_unix_ms: 0,
+                                finished_at_unix_ms: None,
+                            })
+                            .collect(),
+                        steps_dropped: 0,
+                        outcome: None,
+                        finished_at_unix_ms: None,
+                    });
+                }
                 for image in &case.released {
                     rollouts.release(&spec(*image));
                 }
@@ -590,15 +642,22 @@ mod tests {
             placements: vec![(0, 0), (1, 1)],
             released: vec![0],
             failed: None,
+            steps: Vec::new(),
         }])
     }
 
     #[test]
-    fn a_node_holds_until_the_rollout_reaches_it() {
+    fn a_node_holds_until_the_leader_grants_it_a_step() {
         let start = Instant::now();
-        let desired = rolling_cluster();
-        // Both nodes run v1 healthy: the rollout releases n0 first and holds
-        // n1 on v1.
+        // The leader has granted n0 a step to v2 (#1776).
+        let desired = desired_state(&[AppCase {
+            spec: Some(1),
+            placements: vec![(0, 0), (1, 1)],
+            released: vec![0],
+            failed: None,
+            steps: vec![(0, 1)],
+        }]);
+        // Both nodes run v1 healthy: n0 has its step and n1 holds on v1.
         let on_v1 = ReportCase {
             running: vec![(0, 0)],
             converged: vec![(0, 0)],
@@ -627,6 +686,7 @@ mod tests {
             placements: vec![(0, 0), (1, 1)],
             released: vec![0],
             failed: Some(1),
+            steps: Vec::new(),
         }]);
         let on_v1 = ReportCase {
             running: vec![(0, 0)],
@@ -674,12 +734,12 @@ mod tests {
         let (_tx, rx) = watch::channel(aggregated(&[Some(on_v2), Some(on_v1)], start));
         let mut index = PlacementIndex::new(Some(rx));
         let inputs = PlacementInputs::of(&desired);
-        let n1 = NodeId::new("n1");
-        assert!(!index.node_assignments(&inputs, &n1, start)[0].held);
-        // No new snapshot, but n0's report is stale now: its share is
-        // unsettled, so the rollout waits on it and n1 holds.
+        let n0 = NodeId::new("n0");
+        assert!(!index.node_assignments(&inputs, &n0, start)[0].held);
+        // No new snapshot, but n0's report is stale now: the leader can't
+        // tell that it runs v2, and it has no step, so it holds.
         let later = start + Duration::from_secs(11);
-        assert!(index.node_assignments(&inputs, &n1, later)[0].held);
+        assert!(index.node_assignments(&inputs, &n0, later)[0].held);
     }
 
     #[test]
@@ -691,6 +751,7 @@ mod tests {
             placements: vec![(0, 0), (1, 1)],
             released: vec![0],
             failed: None,
+            steps: Vec::new(),
         }]);
         let (_tx, rx) = watch::channel(AggregatedState::default());
         let mut index = PlacementIndex::new(Some(rx));

@@ -186,6 +186,7 @@ fn answers(arrays: &TaskArrays, nodes: usize) -> Vec<(NodeId, NodeSyncResponse)>
         .map(|i| {
             let node = NodeId::new(format!("n{i:02}"));
             let response = NodeSyncResponse {
+                live_chunks: Default::default(),
                 arrays: arrays
                     .active()
                     .map(|(batch_id, record)| ArrayProgress {
@@ -240,6 +241,7 @@ fn tick(arrays: &mut TaskArrays, answers: &[(NodeId, NodeSyncResponse)]) -> usiz
         eligible: answers.iter().map(|(node, _)| node.clone()).collect(),
         stuck: Default::default(),
         withheld: Default::default(),
+        drained: Default::default(),
     };
     let entries = tick_entries(plan_tick(arrays, None, &inputs));
     for entry in &entries {

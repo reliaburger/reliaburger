@@ -414,8 +414,17 @@ fn bun_running() -> bool {
         .any(|exe| {
             exe.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name == "bun" || name == "bun (deleted)")
+                .is_some_and(is_bun_executable)
         })
+}
+
+/// Whether a `/proc/<pid>/exe` file name is a Bun binary. An owned install
+/// runs the versioned file `bun-vX.Y.Z` that the `bun` symlink points at, and
+/// `/proc` resolves the link, so the bare name alone misses it. The kernel
+/// adds ` (deleted)` once an upgrade has replaced the file on disk.
+fn is_bun_executable(name: &str) -> bool {
+    let name = name.strip_suffix(" (deleted)").unwrap_or(name);
+    name == "bun" || name.starts_with("bun-v")
 }
 
 /// The container addresses the host routes through a veth.
@@ -2127,5 +2136,15 @@ async fn actual_bun_kernel_discovery_host_reboot() {
             retire_kernel(root);
         }
         phase => panic!("unknown reboot phase {phase}"),
+    }
+}
+
+#[test]
+fn bun_running_counts_the_versioned_binary_an_owned_install_runs() {
+    for name in ["bun", "bun (deleted)", "bun-v0.4.1", "bun-v0.4.1 (deleted)"] {
+        assert!(is_bun_executable(name), "{name} is a Bun binary");
+    }
+    for name in ["bunny", "bun-helper", "relish", "runc", "bun (deleted) x"] {
+        assert!(!is_bun_executable(name), "{name} is not a Bun binary");
     }
 }

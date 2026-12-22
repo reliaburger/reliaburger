@@ -133,6 +133,27 @@ async fn the_configured_signal_arrives_and_a_trapping_workload_exits_within_its_
     );
 }
 
+/// #3162: a replica the runtime never created (a reservation a failed
+/// deploy kept) or has already forgotten has nothing left to stop. Its
+/// retirement counts it stopped. The process runtime used to answer
+/// "failed to stop: No such file or directory", and the deploy retried the
+/// retirement until the lane's case ran out of time.
+#[tokio::test]
+async fn stopping_an_instance_the_process_runtime_never_created_counts_as_stopped() {
+    let root = tempfile::tempdir().unwrap();
+    let owned = ProcessGrill::with_owner(root.path().join("owners"), "/bin/false".into());
+    let plain = ProcessGrill::new();
+    let id = InstanceId("default__never-created-0".into());
+    let stop = InstanceStop::for_policy(None, Duration::from_secs(30));
+    for grill in [&owned, &plain] {
+        let begun = Instant::now();
+        stop_runtime_instance(grill, &id, &stop, CONFIRMATION)
+            .await
+            .unwrap();
+        assert!(begun.elapsed() < CONFIRMATION, "{:?}", begun.elapsed());
+    }
+}
+
 #[tokio::test]
 async fn a_workload_that_ignores_its_signal_is_killed_once_the_grace_runs_out() {
     let dir = tempfile::tempdir().unwrap();
@@ -815,4 +836,38 @@ async fn a_stop_answered_late_in_the_grace_still_kills_within_grace_and_confirma
         "the workload ignored its signal, so it's killed"
     );
     assert!(took < grace + confirmation, "{took:?}");
+}
+
+/// #1315: the placement loop's allowance for a retirement counts each
+/// sidecar's own stop, its pre-stop bound and its grace where that's longer
+/// than the node's, and the extra ask that releases the app's network once
+/// the sidecars are gone.
+#[test]
+fn the_stop_allowance_counts_each_sidecars_own_stop() {
+    let config = Config::parse(
+        r#"
+        [app.web]
+        image = "web:v1"
+
+        [[app.web.sidecar]]
+        name = "logs"
+        stop_grace = "20s"
+        pre_stop = ["/bin/ship"]
+        pre_stop_timeout = "5s"
+
+        [[app.web.sidecar]]
+        name = "proxy"
+        "#,
+    )
+    .unwrap();
+    let confirmation = Duration::from_secs(1);
+    let allowance = crate::bun::agent::app_stop_allowance(&config.app["web"], confirmation);
+    // logs: 5 s pre-stop, its own 20 s grace, four confirmations; proxy: the
+    // node's 10 s and four confirmations; then one more for the release.
+    assert_eq!(allowance, Duration::from_secs((5 + 20 + 4) + (10 + 4) + 1));
+    let alone = Config::parse("[app.web]\nimage = \"web:v1\"\n").unwrap();
+    assert_eq!(
+        crate::bun::agent::app_stop_allowance(&alone.app["web"], confirmation),
+        Duration::ZERO
+    );
 }

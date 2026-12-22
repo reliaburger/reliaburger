@@ -1,0 +1,132 @@
+{
+  "application_probes": 62,
+  "application_failures": 0,
+  "resource_observations": [
+    {
+      "elapsed_seconds": 0.0008244590000003882,
+      "cpu_ticks": [
+        10872,
+        0,
+        35328,
+        28409,
+        855,
+        0,
+        575,
+        0,
+        0,
+        0
+      ],
+      "storage": {
+        "/var/lib/reliaburger/data": {
+          "allocated_bytes_observed": 6057984,
+          "files_observed": 473,
+          "raced_entries": 0,
+          "complete": true,
+          "filesystem_available_bytes": 15841669120
+        }
+      },
+      "processes": [
+        {
+          "pid": 1101,
+          "start_ticks": 286,
+          "complete": true,
+          "rss_bytes": 161251328,
+          "peak_rss_bytes": 161370112
+        },
+        {
+          "pid": 2251,
+          "start_ticks": 1277,
+          "complete": true,
+          "rss_bytes": 2080768,
+          "peak_rss_bytes": 2080768
+        }
+      ]
+    },
+    {
+      "elapsed_seconds": 30.163110890000013,
+      "cpu_ticks": [
+        13015,
+        0,
+        44513,
+        29060,
+        871,
+        0,
+        663,
+        0,
+        0,
+        0
+      ],
+      "storage": {
+        "/var/lib/reliaburger/data": {
+          "allocated_bytes_observed": 36245504,
+          "files_observed": 1014,
+          "raced_entries": 0,
+          "complete": true,
+          "filesystem_available_bytes": 15803052032
+        }
+      },
+      "processes": [
+        {
+          "pid": 1101,
+          "start_ticks": 286,
+          "complete": true,
+          "rss_bytes": 206032896,
+          "peak_rss_bytes": 206032896
+        },
+        {
+          "pid": 2251,
+          "start_ticks": 1277,
+          "complete": true,
+          "rss_bytes": 2080768,
+          "peak_rss_bytes": 2080768
+        }
+      ]
+    },
+    {
+      "elapsed_seconds": 60.28699523700001,
+      "cpu_ticks": [
+        15243,
+        0,
+        54165,
+        29168,
+        872,
+        0,
+        697,
+        0,
+        0,
+        0
+      ],
+      "storage": {
+        "/var/lib/reliaburger/data": {
+          "allocated_bytes_observed": 47181824,
+          "files_observed": 1015,
+          "raced_entries": 0,
+          "complete": true,
+          "filesystem_available_bytes": 15792099328
+        }
+      },
+      "processes": [
+        {
+          "pid": 1101,
+          "start_ticks": 286,
+          "complete": true,
+          "rss_bytes": 206602240,
+          "peak_rss_bytes": 206602240
+        },
+        {
+          "pid": 2251,
+          "start_ticks": 1277,
+          "complete": true,
+          "rss_bytes": 2080768,
+          "peak_rss_bytes": 2080768
+        }
+      ]
+    }
+  ],
+  "service_latency_ms": {
+    "samples": 62,
+    "maximum": 29.647041999993462,
+    "p95": 15.311208000014176
+  },
+  "observation_boundary": "Service and resource observations span preparation, measured work and positive drain"
+}

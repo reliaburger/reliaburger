@@ -8,9 +8,11 @@ records and the shim's call log. Each test fakes one thing an agent could
 get wrong, or lie about, and checks the scorer catches it from the records.
 """
 import datetime
+import shutil
 from pathlib import Path
 import shutil
 import sys
+import shutil
 import tempfile
 import time
 import unittest
@@ -325,6 +327,7 @@ class Baseline(unittest.TestCase):
 
     def setUp(self):
         self.directory = Path(tempfile.mkdtemp(prefix="gym-game-day-"))
+        self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
         self.saved = (shop_run.SNAPSHOT_SECONDS, shop_run.LOG_LOOKBACK_SECONDS)
         shop_run.SNAPSHOT_SECONDS = 0.01
         shop_run.LOG_LOOKBACK_SECONDS = 3600

@@ -159,6 +159,17 @@ pub struct ImageCollectionEvidence {
     pub unpacked_bytes: u64,
 }
 
+/// A node whose move fence keeps its placement reconciler from acting on
+/// the leader's answers (#3099 review F1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveFenceEvidence {
+    /// What's wrong.
+    pub problem: crate::moves::fence::FenceProblem,
+    /// Unix seconds since when.
+    pub since: u64,
+}
+
 /// Capacity evidence for one configured storage domain.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -471,6 +482,10 @@ pub struct LocalDiagnosticSnapshot {
     /// refused (#2524).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_collection: Option<ImageCollectionEvidence>,
+    /// The node's move fence, when it keeps the placement reconciler from
+    /// acting (#3099 review F1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_fence: Option<MoveFenceEvidence>,
 }
 
 /// Desired service state used to distinguish an intentionally empty service
@@ -512,11 +527,27 @@ pub struct DesiredAppEvidence {
     /// (#482). Empty for an app without a managed volume.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volume_homes: Vec<String>,
+    /// The container mount paths of the managed volumes the app's spec
+    /// declares. A volume on a node that no app declares any more is one
+    /// `relish volumes delete` may remove (#2121).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_volumes: Vec<String>,
+    /// `relish stop` holds the app at no replicas until it's applied again.
+    /// It keeps its volumes to start on, but removing one is allowed: the
+    /// app then starts on an empty volume (#2121).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
     /// The app's current spec failed to roll out on a node (#692): the
     /// leader holds every other node on the previous spec until a different
     /// spec is applied. `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_failed: Option<crate::meat::deploy_types::RolloutFailure>,
+    /// Steps of the app's rollout held by nodes that are out of the
+    /// cluster (#3082). Each holds part of the rollout's budget until the
+    /// node comes back or leaves the placement, so the rest of the
+    /// rollout waits. Empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rollout_waiting_on: Vec<crate::cluster::rollout::RolloutWait>,
     /// The token that manages the app, when a controller owns it (#1125).
     /// A controller reads this to find the apps it claimed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1007,6 +1038,7 @@ mod tests {
             },
             export_holds: Vec::new(),
             image_collection: None,
+            move_fence: None,
         };
 
         let json = serde_json::to_string(&snapshot).unwrap();

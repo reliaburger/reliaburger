@@ -242,6 +242,51 @@ pulls a newer image behind a moving tag. And the body may carry
 `current_replicas`, borrowed from `kubectl scale --current-replicas`: the
 scale is refused when the spec's count is no longer the one you saw.
 
+A third decision was a bug first. The handler used to finish the copy with
+`spec.namespace = Some(app_id.namespace.clone())`, so the one-app config
+landed in the right namespace. It looks harmless, and for an app whose file
+says `namespace = "shop"` it is. But most files name no namespace. Their
+stored spec holds `namespace: None`, which means `default`, and the scale
+wrote `Some("default")` over it. Same meaning, different value. A rollout
+tells versions apart by `rollout_fingerprint` (Chapter 7), a hash of the
+spec with the count and ordinals set aside, and `None` and
+`Some("default")` hash differently. So the first exit test of `relish
+drain` saw `relish scale ctl --replicas 5` roll all three running replicas,
+node by node, about 40 seconds each, and bring them back as `ctl-g2-0`: a
+second generation of a version nobody had changed. With the leader's
+rollout record of 0.4.1 (#1776, Chapter 7) it got worse: the leader ran the
+scale as a whole cluster rollout, and the new replicas waited their turn in
+it. The bug shipped in
+0.3.2 with the scale handler itself and hid for a month, because every
+scale test named a namespace in its file. `relish set env` had copied the
+line; there it only showed when the change changed nothing.
+
+The fix keeps the stored field unless it disagrees with the app's key:
+
+```rust
+pub(super) fn keep_stored_namespace(spec: &mut AppSpec, namespace: &str) {
+    if spec.namespace.as_deref().unwrap_or("default") != namespace {
+        spec.namespace = Some(namespace.to_string());
+    }
+}
+```
+
+`as_deref()` turns the `Option<String>` we own into an `Option<&str>`
+borrowing from it, so `unwrap_or("default")` can supply a string literal
+without allocating. `&mut AppSpec` is a mutable borrow: the caller keeps
+the spec and lends us the right to change it. In Go you'd pass a pointer,
+and nothing would say whether the function writes through it.
+
+`Option` is doing what we asked of it. "Not set" and "set to the default"
+are two values, and that's right for a file a person wrote. A hash of the
+spec sees two values too, and that's the trap: once you compare
+representations, every writer has to preserve the one it read. The test
+`a_scale_of_an_app_with_no_namespace_in_its_file_keeps_its_version` holds
+the handler to it, and the cluster test
+`a_scale_leaves_the_running_replicas_alone` checks what you'd check by
+hand: the replicas that stay keep their instance ids and their pids, up
+and down.
+
 In the TUI, `+` and `-` on the Instances tab don't do anything straight
 away. They fill `scale_prompt`, an `Option<ScalePrompt>`, and the next key
 answers it:
@@ -488,6 +533,26 @@ no boxing and no runtime type check, unlike an `interface{}` field in Go. With
 still finds it there, now next to `node`. Events already had a `node` field;
 the merge fills it in where the recording node left it empty.
 
+That `node` is the node an event is *about*, and for a while the merge sorted
+by it too: `(timestamp, node, sequence)`. It read naturally and was wrong. A
+timestamp is whole seconds, and a sequence number counts one process's
+events, so within a second only the sequence says which came first, and only
+between events the same node recorded. The leader records most of the
+cluster's cross-node stories, and #3169's drain test caught it: in one second
+the leader recorded a move's `completed` (about the target, `j2`) and then the
+drain's `drained` (about the drained node, `j1`), and the timeline showed
+`drained` first, because `j1` sorts before `j2` (#3170). So each event now
+also carries a `recorder`, the node whose answer held it. A node's own store
+leaves it empty, the merge sets it, and the sort is `(timestamp, recorder,
+sequence)`. Rust compares tuples field by field, left to right, the way
+Python does, so moving one field is the whole change to the ordering.
+`one_nodes_events_in_one_second_keep_the_order_it_recorded_them` is the
+issue's reproducer. Two recorders' events in the same second still have no
+knowable order: a millisecond timestamp would narrow that, but it's a change
+to every event and audit record for a guess between two clocks that disagree
+by more than a millisecond anyway, so the merge lists them recorder by
+recorder and leaves it there.
+
 One compile error from this work is worth showing. The events handler built
 the peer's query string with `url::form_urlencoded::Serializer`, right there
 in the `async fn`, and axum refused the handler with a wall of trait errors.
@@ -520,7 +585,8 @@ each member's feed the way a cluster-wide `relish logs -f` follows each node's
 log stream: it re-reads the membership every two seconds, opens feeds to new
 members, drops those of members that left, and reopens one that ended. Its own
 feed subscribes before it reads the backlog, so an event recorded in between
-arrives twice; the live half drops it by node, sequence and timestamp. The
+arrives twice; the live half drops it by recorder, sequence and timestamp
+(the recorder, not the node the event is about, owns the sequence). The
 timestamp is there because sequences are per process: a member that restarts
 counts from one again, and without it its first new events would look like
 ones the backlog already sent. `the_live_event_stream_merges_every_members_events`

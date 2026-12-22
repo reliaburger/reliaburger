@@ -1,0 +1,2 @@
+  app dq-late: committed to the cluster
+applied 1 app(s); the scheduler places them now (watch with `relish apps`)

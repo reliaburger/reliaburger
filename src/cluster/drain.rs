@@ -1,0 +1,2126 @@
+//! Draining a node (#656): cordon it, move what can move, name the rest.
+//!
+//! `relish drain <node>` writes a [`DrainRecord`] through
+//! `RaftRequest::DrainStart`. In the same entry the state machine sets the
+//! node's [`CordonReason::Drain`](crate::cluster::cordon::CordonReason)
+//! mark, so the node takes no new work, and that reason moves work. From
+//! then on the leader's scheduling pass does the moving, one rule per kind
+//! of workload ([`AppDrain`]):
+//!
+//! - A replica of an app that can restart elsewhere **moves**. The pass
+//!   places its replacement on another node first and keeps the old one
+//!   running until the app has enough serving replicas without it
+//!   ([`releasable`]), so a drain never takes an app below its availability
+//!   budget: its replica count less the deploy's `max_unavailable`.
+//! - A replica whose data lives on the node (a managed volume or a host
+//!   path) **blocks** the drain, named with its [`Blocker`]. The drain never
+//!   stops it by itself, however long it waits. `--force` stops it, leaves
+//!   its data where it is, and records it as a [`ForcedStop`], never as a
+//!   move.
+//! - A daemon set's copy **stays**: it runs on every node by design.
+//! - Job work isn't moved. Job grants already skip a cordoned node. Chunks
+//!   of a run that replays at least once (a bulk task array, or a job with
+//!   `replay_unknown`) go back to the queue; the task-array leader requeues
+//!   them. Chunks of a single-attempt run are waited for, named, until they
+//!   finish.
+//!
+//! The stops spend the app's one availability budget, the same one its
+//! rolling deploys spend (#3098). The leader commits a
+//! [`ReplicaStep`] for each replica a drain may stop ([`plan_steps`], in
+//! the same Raft entry as the rollout's own steps), and the scheduling pass
+//! stops only a replica that holds one ([`stoppable`]). The rollout
+//! planner counts those steps before it lets a node take replicas down,
+//! and the drain counts the rollout's, so the two never each spend the
+//! budget. A new leader reads the steps from the council and grants none
+//! twice.
+//!
+//! [`status`] reads all of it from the council's desired state, and checks
+//! it against what the drained node itself last said it runs
+//! ([`NodeActivity`]): a replica the drain moved off stops with its grace
+//! and its `pre_stop` hook, so the node isn't drained until its own fresh
+//! report shows it gone. A requeued chunk is the same: the council's state
+//! takes it from the node at once, but the node only hears at the leader's
+//! next task sync, and then stops the chunk's tasks with their grace. Job
+//! tasks aren't in a node's report, so the node counts the chunks it still
+//! runs in its answer to that sync, and it isn't drained until the count
+//! is zero (#3098). The leader holds the reports and the sync answers, so
+//! the API answers a drain's status there. A drain whose deadline passes with work left is timed out: the
+//! node stays cordoned and the status lists what's left. Nothing is torn
+//! down because a clock ran out.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::AppSpec;
+use crate::config::types::Replicas;
+use crate::meat::deploy_types::{
+    AppRollouts, DeployConfig, REPLICA_STEPS_KEPT, ReplicaStep, StepHolder,
+};
+use crate::meat::types::AppId;
+use crate::reporting::aggregator::AggregatedState;
+use crate::reporting::types::ReportHealthStatus;
+
+/// How long `relish drain` waits for a node to empty when no `--timeout`
+/// is given.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 30 * 60;
+
+/// The longest timeout a drain may ask for. A day is far beyond any stop
+/// hook; anything longer is a typo, not a plan.
+pub const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+
+/// One drain, as the council holds it: who started it, when, how long it
+/// may take, and whether it may stop what can't move.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrainRecord {
+    /// Who started it: the name of the operator's token
+    /// ([`crate::cluster::cordon::operator_setter`]).
+    pub set_by: String,
+    /// When it started, on the clock of the node that took the request.
+    pub started_at_unix_secs: u64,
+    /// How long it may take before its status says it timed out.
+    pub timeout_secs: u64,
+    /// Whether it stops the workloads that block it (`--force`).
+    pub force: bool,
+    /// What a forced drain stopped instead of moving, written in the same
+    /// entry that forced it. Each stays stopped until the node is
+    /// uncordoned.
+    pub forced_stops: Vec<ForcedStop>,
+}
+
+impl DrainRecord {
+    /// When its status turns to timed out.
+    pub fn deadline_unix_secs(&self) -> u64 {
+        self.started_at_unix_secs.saturating_add(self.timeout_secs)
+    }
+}
+
+/// A replica a forced drain stopped rather than moved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForcedStop {
+    /// The app.
+    pub app: AppId,
+    /// The replica's ordinal.
+    pub ordinal: u32,
+    /// Why it couldn't move.
+    pub blocker: Blocker,
+}
+
+/// Why a workload can't move off a draining node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Blocker {
+    /// It keeps data in a managed volume on the node. Moving it cold is
+    /// #657; until then it waits for the node.
+    ManagedVolume,
+    /// It bind-mounts a path from the node's own disk.
+    HostPath,
+}
+
+impl fmt::Display for Blocker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Blocker::ManagedVolume => "keeps its data in a managed volume on this node",
+            Blocker::HostPath => "keeps its data in a host path on this node",
+        })
+    }
+}
+
+/// What a drain does with an app's replica on the draining node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppDrain {
+    /// It restarts elsewhere: surge a replacement, then stop it.
+    Moves,
+    /// A daemon set's copy: it stays.
+    Stays,
+    /// Its data is on the node: the drain waits for it, by name.
+    Blocked(Blocker),
+}
+
+/// How a drain treats `spec`'s replicas.
+// TODO(#659): an app's `[app.x.move]` policy decides this once it exists.
+pub fn classify(spec: &AppSpec) -> AppDrain {
+    if matches!(spec.replicas, Replicas::DaemonSet) {
+        return AppDrain::Stays;
+    }
+    if crate::cluster::orchestrate::has_managed_volume(spec) {
+        return AppDrain::Blocked(Blocker::ManagedVolume);
+    }
+    if crate::cluster::orchestrate::has_host_path_volume(spec) {
+        return AppDrain::Blocked(Blocker::HostPath);
+    }
+    AppDrain::Moves
+}
+
+/// One replica of a moving app still on the draining node, and whether
+/// its node reports it serving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Leaving {
+    /// The replica's ordinal.
+    pub ordinal: u32,
+    /// Whether it's serving (running and healthy).
+    pub serving: bool,
+}
+
+/// Which leaving replicas may stop this pass.
+///
+/// `serving_staying` counts the app's other replicas that are serving now;
+/// a replacement placed this pass hasn't started, so it isn't one.
+/// `floor` is the app's availability budget: the fewest serving replicas
+/// it may have. `must_keep` is how many leaving replicas have no
+/// replacement placed at all (no room elsewhere): that many stay whatever
+/// the budget says, as the scheduler keeps a stranded replica.
+///
+/// A leaving replica that isn't serving adds nothing, so it may stop. A
+/// serving one may stop only while the app keeps at least `floor` serving
+/// replicas without it. So the serving count after the stops is never
+/// below `floor`, or below what it was, whichever is lower.
+pub fn releasable(
+    leaving: &[Leaving],
+    serving_staying: usize,
+    floor: usize,
+    must_keep: usize,
+) -> BTreeSet<u32> {
+    let may_stop = leaving.len().saturating_sub(must_keep);
+    release_order(leaving, serving_staying, floor, may_stop)
+        .into_iter()
+        .map(|leaving| leaving.ordinal)
+        .collect()
+}
+
+/// [`releasable`]'s rule, in the order the replicas stop: at most
+/// `may_stop` of `candidates`, and no serving one once the app, with
+/// `serving_other` serving replicas besides them, is down to `floor`.
+fn release_order(
+    candidates: &[Leaving],
+    serving_other: usize,
+    floor: usize,
+    may_stop: usize,
+) -> Vec<Leaving> {
+    let mut order: Vec<Leaving> = candidates.to_vec();
+    // Stop the ones that serve nothing first, then the highest ordinals.
+    order.sort_by_key(|leaving| (leaving.serving, std::cmp::Reverse(leaving.ordinal)));
+    let mut serving = serving_other + candidates.iter().filter(|leaving| leaving.serving).count();
+    let mut released = Vec::new();
+    for candidate in order {
+        if released.len() >= may_stop {
+            break;
+        }
+        if candidate.serving {
+            if serving <= floor {
+                break;
+            }
+            serving -= 1;
+        }
+        released.push(candidate);
+    }
+    released
+}
+
+/// What a drain may spend of an app's availability: its own `[deploy]`
+/// table's `max_unavailable`, not the one its node rolls it out with.
+/// `DeployConfig::for_app` lets a host app with a port go one below its
+/// count, since its replacement can't start beside it on the same node, but
+/// a drain's replacement starts on another node (the review of #3090).
+pub fn drain_budget(spec: &AppSpec) -> u32 {
+    spec.deploy
+        .as_ref()
+        .map(DeployConfig::from_spec)
+        .unwrap_or_default()
+        .max_unavailable
+}
+
+/// What an app's other steps spend of its `max_unavailable` as a drain
+/// sees it (#3098): the rollout's steps in flight (`roll_unavailable`) and
+/// the replica steps a drain doesn't hold. A drain's own steps aren't in
+/// it: the replicas they stop are already missing from the serving count
+/// the drain plans from.
+///
+/// This counts some unavailability twice, on purpose. A rollout step
+/// that has already taken its replica down is here as a step and is also
+/// missing from the serving count the floor is checked against. The
+/// leader can't tell a step that has acted from one that hasn't, so it
+/// charges both: the drain may wait a tick or two longer than a perfect
+/// ledger would make it, and never stops a replica early.
+fn spent_elsewhere(rollouts: Option<&AppRollouts>, roll_unavailable: u32) -> u32 {
+    rollouts
+        .into_iter()
+        .flat_map(|rollouts| &rollouts.relocating)
+        .filter(|step| step.holder != StepHolder::Drain)
+        .fold(roll_unavailable, |sum, step| {
+            sum.saturating_add(step.unavailable)
+        })
+}
+
+/// The fewest serving replicas a drain may leave an app that wants `want`:
+/// its count less what's left of `max_unavailable` once the app's other
+/// steps have spent `spent` of it.
+fn floor(want: usize, max_unavailable: u32, spent: u32) -> usize {
+    let left = max_unavailable.saturating_sub(spent);
+    want.saturating_sub(usize::try_from(left).unwrap_or(usize::MAX))
+}
+
+/// Whether `rollouts` holds a drain's step for `ordinal` leaving `node`.
+fn has_drain_step(rollouts: Option<&AppRollouts>, ordinal: u32, node: &str) -> bool {
+    rollouts
+        .and_then(|rollouts| rollouts.replica_step(ordinal))
+        .is_some_and(|step| step.holder == StepHolder::Drain && step.from == node)
+}
+
+/// Which leaving replicas the scheduling pass stops (#3098): those that
+/// hold a drain's committed step in `rollouts`, and that [`releasable`]'s
+/// rule still lets go. Each entry of `leaving` is a replica and the node
+/// it's on.
+///
+/// The step is the leader's leave, committed before the pass, so a
+/// rollout planned in the same tick has counted it. The rule is checked
+/// again because the pass may see newer reports than the planner did. Its
+/// floor rises by what the app's other steps spend: a rollout that may
+/// take one replica down leaves a drain one fewer to stop early. A
+/// leaving replica with no step yet counts as one that stays.
+///
+/// An app that wants no replica at all (it's stopped) has nothing to keep
+/// serving, so every leaving replica stops, step or none.
+pub fn stoppable(
+    leaving: &[(Leaving, &str)],
+    rollouts: Option<&AppRollouts>,
+    serving_staying: usize,
+    want: usize,
+    max_unavailable: u32,
+    must_keep: usize,
+) -> BTreeSet<u32> {
+    if want == 0 {
+        return leaving.iter().map(|(replica, _)| replica.ordinal).collect();
+    }
+    let (stepped, waiting): (Vec<_>, Vec<_>) = leaving
+        .iter()
+        .partition(|(replica, node)| has_drain_step(rollouts, replica.ordinal, node));
+    let stepped: Vec<Leaving> = stepped.into_iter().map(|(replica, _)| replica).collect();
+    let serving_other = serving_staying
+        + waiting
+            .iter()
+            .filter(|(replica, _)| replica.serving)
+            .count();
+    let roll = rollouts.map_or(0, AppRollouts::roll_unavailable_in_flight);
+    let floor = floor(want, max_unavailable, spent_elsewhere(rollouts, roll));
+    let may_stop = leaving.len().saturating_sub(must_keep);
+    release_order(&stepped, serving_other, floor, may_stop)
+        .into_iter()
+        .map(|replica| replica.ordinal)
+        .collect()
+}
+
+/// One committed replica of an app, as the step planner reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicaView {
+    /// The replica's ordinal.
+    pub ordinal: u32,
+    /// The node it's committed to.
+    pub node: String,
+    /// Whether its node's fresh report shows it serving, or `None` with no
+    /// fresh report from the node.
+    pub serving: Option<bool>,
+}
+
+/// What [`plan_app_steps`] plans one app's replica steps from.
+#[derive(Debug, Clone, Copy)]
+pub struct StepInputs<'a> {
+    /// How many replicas the app should run.
+    pub want: usize,
+    /// What a drain may spend of the app's availability ([`drain_budget`]).
+    pub max_unavailable: u32,
+    /// Whether a drain moves the app's replicas ([`AppDrain::Moves`]).
+    pub moves: bool,
+    /// What the rollout's steps in flight spend of `max_unavailable`, once
+    /// this tick's rollout advance has applied.
+    pub roll_unavailable: u32,
+    /// The app's rollout record, with the replica steps held.
+    pub rollouts: Option<&'a AppRollouts>,
+    /// The app's committed replicas.
+    pub replicas: &'a [ReplicaView],
+    /// The nodes being drained.
+    pub draining: &'a BTreeSet<String>,
+    /// The leader's clock, in milliseconds since the Unix epoch.
+    pub now_unix_ms: u64,
+}
+
+/// One app's change to its replica steps this tick.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StepPlan {
+    /// Steps to grant.
+    pub relocate: Vec<ReplicaStep>,
+    /// Ordinals whose step is released.
+    pub relocated: Vec<u32>,
+}
+
+impl StepPlan {
+    /// Whether the plan changes nothing.
+    pub fn is_empty(&self) -> bool {
+        self.relocate.is_empty() && self.relocated.is_empty()
+    }
+}
+
+/// Plan the drain steps of one app (#3098): which to release, and which
+/// leaving replicas get one.
+///
+/// **Grant.** A replica on a draining node with no step gets one when
+/// [`releasable`]'s rule lets it stop: it has a replacement placed, and
+/// the app keeps its floor without it. The floor is the app's count less
+/// what's left of `max_unavailable` after the rollout's steps and other
+/// holders' steps. A replica that already holds a drain's step counts as
+/// stopped, whether its node has stopped it or not. The step spends 1 of
+/// `max_unavailable` when its stop leaves the app short of its count, and
+/// 0 when the replacement already serves. A step that spends is granted
+/// only while every step in the ledger, with it, stays within
+/// `max_unavailable`. A replica reported not serving costs nothing to
+/// stop, so the budget can't bound how many go at once; when the app is
+/// already down by its budget or more, they get a step one at a time, and
+/// only while no other drain step is held, so a health check that flaps
+/// on a whole node doesn't stop every replica there together.
+///
+/// **Release.** A drain's step is released when the drain has ended, or
+/// the app no longer moves or wants no replica. One that spends nothing is
+/// released once the pass has dropped its replica. One that spends 1 is
+/// held after that for as long as the app is short of its count by it:
+/// the steps still spending never number more than the replicas the app is
+/// short of, and the oldest are released first. No clock ends a step, so a
+/// drain past its timeout changes nothing here.
+pub fn plan_app_steps(inputs: &StepInputs<'_>) -> StepPlan {
+    let StepInputs {
+        want,
+        max_unavailable,
+        moves,
+        roll_unavailable,
+        rollouts,
+        replicas,
+        draining,
+        now_unix_ms,
+    } = *inputs;
+    let held: &[ReplicaStep] = rollouts
+        .map(|rollouts| rollouts.relocating.as_slice())
+        .unwrap_or_default();
+    let mut plan = StepPlan::default();
+    if held.is_empty() && !replicas.iter().any(|r| draining.contains(&r.node)) {
+        return plan;
+    }
+
+    // Sort the replicas: the ones a drain may still give a step, the ones
+    // that hold a drain's step already (as good as stopped), and the rest.
+    let mut candidates: Vec<Leaving> = Vec::new();
+    let (mut staying, mut on_draining, mut stepped, mut serving_other) =
+        (0usize, 0usize, 0usize, 0usize);
+    for replica in replicas {
+        let leaving = draining.contains(&replica.node);
+        if leaving {
+            on_draining += 1;
+        } else {
+            staying += 1;
+        }
+        if leaving && has_drain_step(rollouts, replica.ordinal, &replica.node) {
+            stepped += 1;
+            continue;
+        }
+        // A leaving replica serves unless its node's fresh report says it
+        // doesn't; one that stays serves only when its node says so.
+        let serving = replica.serving.unwrap_or(leaving);
+        let has_step = held.iter().any(|step| step.ordinal == replica.ordinal);
+        if leaving && !has_step {
+            candidates.push(Leaving {
+                ordinal: replica.ordinal,
+                serving,
+            });
+        } else if serving {
+            serving_other += 1;
+        }
+    }
+    let serving_now = serving_other + candidates.iter().filter(|c| c.serving).count();
+
+    let over = !moves || want == 0;
+    let placed = |step: &ReplicaStep| {
+        replicas
+            .iter()
+            .any(|replica| replica.ordinal == step.ordinal && replica.node == step.from)
+    };
+    // What the steps of replicas still placed spend, and the steps of
+    // replicas already stopped that spend something.
+    let mut pending_cost = 0u32;
+    let mut paid: Vec<&ReplicaStep> = Vec::new();
+    for step in held.iter().filter(|s| s.holder == StepHolder::Drain) {
+        if over || !draining.contains(&step.from) {
+            plan.relocated.push(step.ordinal);
+        } else if placed(step) {
+            pending_cost = pending_cost.saturating_add(step.unavailable);
+        } else if step.unavailable == 0 {
+            plan.relocated.push(step.ordinal);
+        } else {
+            paid.push(step);
+        }
+    }
+    let shortfall = u32::try_from(want.saturating_sub(serving_now)).unwrap_or(u32::MAX);
+    let room = shortfall.saturating_sub(pending_cost);
+    paid.sort_by_key(|step| (step.granted_at_unix_ms, step.ordinal));
+    let mut spending = paid
+        .iter()
+        .fold(0u32, |sum, step| sum.saturating_add(step.unavailable));
+    for step in paid {
+        if spending <= room {
+            break;
+        }
+        plan.relocated.push(step.ordinal);
+        spending = spending.saturating_sub(step.unavailable);
+    }
+    if over {
+        return plan;
+    }
+
+    let spent = spent_elsewhere(rollouts, roll_unavailable);
+    let floor = floor(want, max_unavailable, spent);
+    // What the drain's steps may still spend. The floor alone isn't
+    // enough: a step granted earlier keeps its price until it's released,
+    // even when a replica has come back since and its stop would now cost
+    // nothing. A new step that spends on top of it would put the ledger
+    // over the budget, so it waits for the pass to use the first one.
+    let mut left = max_unavailable
+        .saturating_sub(spent)
+        .saturating_sub(pending_cost)
+        .saturating_sub(spending);
+    let must_keep = want.saturating_sub(staying);
+    let may_stop = on_draining
+        .saturating_sub(must_keep)
+        .saturating_sub(stepped)
+        .min(REPLICA_STEPS_KEPT.saturating_sub(held.len() - plan.relocated.len()));
+    let surge = u32::from(replicas.len() > want);
+    let mut serving = serving_now;
+    // Whether the app is already down by its budget or more, and whether a
+    // drain step is held or granted: the two conditions under which a
+    // replica reported not serving waits its turn.
+    let at_budget = shortfall.saturating_add(spent) >= max_unavailable;
+    let drain_steps = held
+        .iter()
+        .filter(|step| step.holder == StepHolder::Drain)
+        .count();
+    let mut alone = drain_steps == plan.relocated.len();
+    for candidate in release_order(&candidates, serving_other, floor, may_stop) {
+        if !candidate.serving && at_budget && !alone {
+            continue;
+        }
+        let unavailable = if candidate.serving {
+            serving -= 1;
+            u32::from(serving < want)
+        } else {
+            0
+        };
+        if unavailable > left {
+            break;
+        }
+        left -= unavailable;
+        let Some(replica) = replicas
+            .iter()
+            .find(|replica| replica.ordinal == candidate.ordinal)
+        else {
+            continue;
+        };
+        alone = false;
+        plan.relocate.push(ReplicaStep {
+            ordinal: candidate.ordinal,
+            from: replica.node.clone(),
+            holder: StepHolder::Drain,
+            unavailable,
+            surge,
+            granted_at_unix_ms: now_unix_ms,
+        });
+    }
+    plan
+}
+
+/// The draining nodes a drain is moving the app's replicas off right now
+/// (the review of #3124): those with a replica that holds a drain's step,
+/// and, once at least one replacement is placed off the draining nodes,
+/// every draining node with a replica. A draining node whose replica has
+/// nowhere to go isn't one: that replica stays until there's room, so a
+/// rollout rolls it where it is instead of waiting for a move that isn't
+/// happening.
+pub fn emptying(
+    want: usize,
+    rollouts: Option<&AppRollouts>,
+    replicas: &[ReplicaView],
+    draining: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let on_draining = replicas
+        .iter()
+        .filter(|replica| draining.contains(&replica.node))
+        .count();
+    let staying = replicas.len() - on_draining;
+    let replaced = want.saturating_sub(staying) < on_draining;
+    replicas
+        .iter()
+        .filter(|replica| draining.contains(&replica.node))
+        .filter(|replica| replaced || has_drain_step(rollouts, replica.ordinal, &replica.node))
+        .map(|replica| replica.node.clone())
+        .collect()
+}
+
+/// [`emptying`] for `app` as the council's desired state has it at
+/// `now_unix_secs`, each node with when its drain started. A drain past
+/// its deadline isn't in it: it has stopped promising to finish, so
+/// nothing waits for it.
+pub fn nodes_being_emptied(
+    desired: &crate::council::types::DesiredState,
+    app: &AppId,
+    now_unix_secs: u64,
+) -> Vec<(String, u64)> {
+    if desired.drains.is_empty() {
+        return Vec::new();
+    }
+    let Some(spec) = desired.apps.get(app) else {
+        return Vec::new();
+    };
+    let Some(want) = wanted_replicas(desired, app, spec) else {
+        return Vec::new();
+    };
+    if classify(spec) != AppDrain::Moves {
+        return Vec::new();
+    }
+    let draining: BTreeSet<String> = desired.drains.keys().cloned().collect();
+    let replicas: Vec<ReplicaView> = desired
+        .scheduling
+        .get(app)
+        .into_iter()
+        .flatten()
+        .map(|placement| ReplicaView {
+            ordinal: placement.ordinal,
+            node: placement.node_id.0.clone(),
+            serving: None,
+        })
+        .collect();
+    emptying(want, desired.rollouts.get(app), &replicas, &draining)
+        .into_iter()
+        .filter_map(|node| {
+            let record = desired.drains.get(&node)?;
+            (now_unix_secs < record.deadline_unix_secs())
+                .then_some((node, record.started_at_unix_secs))
+        })
+        .collect()
+}
+
+/// The apps [`plan_steps`] has something to plan for: those with a
+/// replica on a draining node, and those that hold a replica step. With
+/// no drain and no step it's empty, so the leader reads no reports.
+pub fn apps_in_motion(desired: &crate::council::types::DesiredState) -> BTreeSet<AppId> {
+    let mut apps: BTreeSet<AppId> = desired
+        .rollouts
+        .iter()
+        .filter(|(_, rollouts)| !rollouts.relocating.is_empty())
+        .map(|(app, _)| app.clone())
+        .collect();
+    if desired.drains.is_empty() {
+        return apps;
+    }
+    for (app, placements) in &desired.scheduling {
+        if placements
+            .iter()
+            .any(|placement| desired.drains.contains_key(&placement.node_id.0))
+        {
+            apps.insert(app.clone());
+        }
+    }
+    apps
+}
+
+/// How many replicas the scheduler runs of `app`: none when it's stopped,
+/// the autoscaler's count when it set one, else the spec's, less what
+/// forced drains hold stopped. `None` for a daemon set.
+pub(crate) fn wanted_replicas(
+    desired: &crate::council::types::DesiredState,
+    app: &AppId,
+    spec: &AppSpec,
+) -> Option<usize> {
+    if desired.stopped_apps.contains(app) {
+        return Some(0);
+    }
+    let key = app.to_string();
+    let scaled = desired
+        .autoscale_overrides
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, replicas)| *replicas);
+    let replicas = match (scaled, spec.replicas) {
+        (Some(replicas), _) => replicas,
+        (None, Replicas::Fixed(replicas)) => replicas,
+        (None, Replicas::DaemonSet) => return None,
+    };
+    Some((replicas as usize).saturating_sub(forced_stop_count(desired, app)))
+}
+
+/// Plan `app`'s drain steps from the council's desired state and the
+/// nodes' reports as of `now` ([`plan_app_steps`] holds the rule).
+/// `roll_unavailable` is what the app's rollout steps spend once this
+/// tick's rollout advance has applied, so the two plans of one tick don't
+/// each spend the budget.
+pub fn plan_steps(
+    desired: &crate::council::types::DesiredState,
+    reports: &AggregatedState,
+    app: &AppId,
+    spec: &AppSpec,
+    roll_unavailable: u32,
+    now: tokio::time::Instant,
+    now_unix_ms: u64,
+) -> StepPlan {
+    let draining: BTreeSet<String> = desired.drains.keys().cloned().collect();
+    let replicas: Vec<ReplicaView> = desired
+        .scheduling
+        .get(app)
+        .into_iter()
+        .flatten()
+        .map(|placement| {
+            let node = &placement.node_id;
+            let report = reports
+                .reports
+                .get(node)
+                .filter(|_| reports.report_is_fresh_at(node, now));
+            let serving = report.map(|report| {
+                report.running_apps.iter().any(|instance| {
+                    instance.app_name == app.name
+                        && instance.namespace == app.namespace
+                        && instance.instance_id == placement.ordinal
+                        && instance.health_status == ReportHealthStatus::Healthy
+                })
+            });
+            ReplicaView {
+                ordinal: placement.ordinal,
+                node: node.0.clone(),
+                serving,
+            }
+        })
+        .collect();
+    let want = wanted_replicas(desired, app, spec);
+    plan_app_steps(&StepInputs {
+        want: want.unwrap_or(0),
+        max_unavailable: drain_budget(spec),
+        moves: want.is_some() && classify(spec) == AppDrain::Moves,
+        roll_unavailable,
+        rollouts: desired.rollouts.get(app),
+        replicas: &replicas,
+        draining: &draining,
+        now_unix_ms,
+    })
+}
+
+/// Where a drain stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrainPhase {
+    /// Work is still moving or blocked, within the timeout.
+    Draining,
+    /// Nothing that a drain waits for is left. The node stays cordoned
+    /// until `relish uncordon`.
+    Drained,
+    /// The timeout passed with work left. The node stays cordoned, the
+    /// moves carry on, and nothing blocked was stopped.
+    TimedOut,
+}
+
+impl fmt::Display for DrainPhase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            DrainPhase::Draining => "draining",
+            DrainPhase::Drained => "drained",
+            DrainPhase::TimedOut => "timed out",
+        })
+    }
+}
+
+/// One replica a drain still waits for, or one it leaves alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrainWorkload {
+    /// The app.
+    pub app: AppId,
+    /// The replica's ordinal.
+    pub ordinal: u32,
+}
+
+/// A replica that blocks the drain, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedWorkload {
+    /// The app.
+    pub app: AppId,
+    /// The replica's ordinal.
+    pub ordinal: u32,
+    /// Why it can't move.
+    pub blocker: Blocker,
+}
+
+/// Job work still held on the draining node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldJobWork {
+    /// The run (`relish batch-status <id>`).
+    pub batch_id: u64,
+    /// The job's name, when the run belongs to one.
+    pub job: Option<String>,
+    /// How many chunks the node holds.
+    pub chunks: u64,
+    /// Whether the run replays at least once, so its chunks go back to the
+    /// queue; a single-attempt run's are waited for.
+    pub requeued: bool,
+}
+
+/// What `relish drain status` shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrainStatus {
+    /// The node.
+    pub node: String,
+    /// Where it stands.
+    pub phase: DrainPhase,
+    /// Who started it.
+    pub set_by: String,
+    /// When it started.
+    pub started_at_unix_secs: u64,
+    /// When it times out.
+    pub deadline_unix_secs: u64,
+    /// Whether it stops what blocks it.
+    pub force: bool,
+    /// Replicas still on the node that will move: each has a replacement
+    /// starting, or is waiting for room or for the app's budget.
+    pub moving: Vec<DrainWorkload>,
+    /// Replicas that block the drain.
+    pub blocked: Vec<BlockedWorkload>,
+    /// Replicas the drain stopped because it was forced. Not moved: their
+    /// data is still on the node.
+    pub stopped: Vec<ForcedStop>,
+    /// Daemon set copies, which stay.
+    pub stays: Vec<DrainWorkload>,
+    /// Job work still held on the node.
+    pub jobs: Vec<HeldJobWork>,
+    /// Replicas the drain moved or stopped that haven't finished stopping:
+    /// ones the node still reports running (the grace, a `pre_stop` hook),
+    /// and ones a forced drain has recorded as stopped whose placement the
+    /// leader's next scheduling pass hasn't dropped yet.
+    pub stopping: Vec<DrainWorkload>,
+    /// The chunks of job work the node says it still runs, by run: ones
+    /// it holds, and ones the drain took back whose tasks it hasn't
+    /// finished stopping (#3098). Empty when it runs none; when the leader
+    /// can't say, it's empty too and `awaiting_report` is set.
+    pub job_chunks_running: Vec<RunningChunks>,
+    /// Whether the answer lacks a fresh report from the node, or its
+    /// answer to the leader's last task sync, so it can't say yet that the
+    /// node stopped what the drain moved off it. A new leader has neither
+    /// for a few seconds.
+    pub awaiting_report: bool,
+}
+
+/// One run's chunks a draining node still runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningChunks {
+    /// The run (`relish batch-status <id>`).
+    pub batch_id: u64,
+    /// The job's name, when the run belongs to one the cluster still
+    /// lists.
+    pub job: Option<String>,
+    /// How many of its chunks the node still runs.
+    pub chunks: u64,
+}
+
+/// What a draining node itself last said it runs, which [`status`] checks
+/// the council's state against.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeActivity {
+    /// The replicas in its fresh report, as app and ordinal. Job tasks
+    /// aren't among them: a node reports its supervisor's instances, and
+    /// tasks run outside the supervisor.
+    pub replicas: Vec<DrainWorkload>,
+    /// The job chunks it still runs, by run (batch id), by its answer to
+    /// the leader's last task sync.
+    pub job_chunks: BTreeMap<u64, u64>,
+}
+
+/// What `node` itself last said it runs, for [`status`], from the two
+/// things a leader holds about it: its state report in `reports`, the
+/// leader's aggregated reports, and `job_chunks`, its answer to the
+/// leader's last task sync (`TaskArrayService::live_chunks_on`).
+///
+/// `None` when either is missing for a node that is still
+/// [`NodePresence::Present`]: a report that isn't fresh counts as missing,
+/// and so does a chunk count the leader can't vouch for, which is never
+/// read as zero. A node that is [`NodePresence::Gone`] runs nothing, so it
+/// gets an empty activity whatever is missing.
+///
+/// The drain's API route and anything else that waits for a node to empty
+/// (an OS rollout before its reboot) build the activity here, so they
+/// can't come to different answers about the same node.
+pub fn node_activity(
+    reports: &crate::reporting::aggregator::AggregatedState,
+    node: &crate::meat::NodeId,
+    job_chunks: Option<BTreeMap<u64, u64>>,
+    presence: NodePresence,
+) -> Option<NodeActivity> {
+    let replicas = reports
+        .reports
+        .get(node)
+        .filter(|_| reports.report_is_fresh(node))
+        .map(|report| {
+            report
+                .running_apps
+                .iter()
+                .map(|instance| DrainWorkload {
+                    app: AppId::new(&instance.app_name, &instance.namespace),
+                    ordinal: instance.instance_id,
+                })
+                .collect::<Vec<_>>()
+        });
+    match (replicas, job_chunks) {
+        (Some(replicas), Some(job_chunks)) => Some(NodeActivity {
+            replicas,
+            job_chunks,
+        }),
+        _ => (presence == NodePresence::Gone).then(NodeActivity::default),
+    }
+}
+
+/// Whether a draining node could still be running what the drain moved
+/// off it, when the leader has nothing fresh from it to judge by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodePresence {
+    /// It may still be running its work: no evidence says it has stopped.
+    /// Missing reports are waited for.
+    Present,
+    /// It has gone and runs nothing: gossip confirmed it dead or saw it
+    /// leave, or an operator retired it.
+    Gone,
+}
+
+impl NodePresence {
+    /// A node's presence from `gossip`, its SWIM state as this node last
+    /// saw it (`None` when the roster doesn't know the node), and
+    /// `retired`, whether an operator decommissioned it.
+    ///
+    /// Only proof that it has gone makes a node `Gone`: `Dead`, `Left` or
+    /// retired. A `Suspect` node has missed a probe, which a busy node
+    /// does while it runs everything it ran before, so it is `Present`. A
+    /// node the roster doesn't know is `Present` too. That is a node this
+    /// leader has never heard of (it has just started, or the name is a
+    /// node dead for so long the roster forgot it), and not knowing isn't
+    /// proof. Its drain then waits until the node reports, or until it is
+    /// decommissioned, which is the operator saying it has stopped.
+    ///
+    /// Every caller of [`node_activity`] gets its presence here, so no two
+    /// of them can disagree about which nodes have gone.
+    pub fn of(gossip: Option<crate::mustard::state::NodeState>, retired: bool) -> Self {
+        use crate::mustard::state::NodeState;
+        match gossip {
+            _ if retired => NodePresence::Gone,
+            Some(NodeState::Dead | NodeState::Left) => NodePresence::Gone,
+            Some(NodeState::Alive | NodeState::Suspect) | None => NodePresence::Present,
+        }
+    }
+}
+
+impl DrainStatus {
+    /// Whether anything is left that the drain waits for.
+    pub fn has_work_left(&self) -> bool {
+        !self.moving.is_empty()
+            || !self.blocked.is_empty()
+            || !self.jobs.is_empty()
+            || !self.stopping.is_empty()
+            || !self.job_chunks_running.is_empty()
+            || self.awaiting_report
+    }
+}
+
+/// The drain on `node` as the council's desired state has it at `now`, or
+/// `None` when the node isn't draining.
+///
+/// `activity` is what the node itself last said it runs (nothing, for a
+/// node that has gone, see [`NodePresence`]), or `None` when the leader lacks its
+/// fresh report or its answer to the last task sync. A replica it runs
+/// that isn't committed there any more is still stopping, and so is a
+/// chunk it still runs; the drain isn't done until both have stopped.
+pub fn status(
+    desired: &crate::council::types::DesiredState,
+    node: &str,
+    now_unix_secs: u64,
+    activity: Option<NodeActivity>,
+) -> Option<DrainStatus> {
+    let record = desired.drains.get(node)?;
+    let mut moving = Vec::new();
+    let mut blocked = Vec::new();
+    let mut stays = Vec::new();
+    let mut stopping = Vec::new();
+    let mut apps: Vec<&AppId> = desired.scheduling.keys().collect();
+    apps.sort();
+    for app in apps {
+        let Some(spec) = desired.apps.get(app) else {
+            continue;
+        };
+        let mut here: Vec<u32> = desired.scheduling[app]
+            .iter()
+            .filter(|placement| placement.node_id.0 == node)
+            .map(|placement| placement.ordinal)
+            .collect();
+        here.sort_unstable();
+        for ordinal in here {
+            let workload = DrainWorkload {
+                app: app.clone(),
+                ordinal,
+            };
+            match classify(spec) {
+                AppDrain::Moves => moving.push(workload),
+                AppDrain::Stays => stays.push(workload),
+                // A forced drain records its stops in the entry that forces
+                // it, a pass before the leader drops the placements. Until
+                // then the replica isn't blocked any more, and it hasn't
+                // stopped: it's stopping.
+                AppDrain::Blocked(_)
+                    if record
+                        .forced_stops
+                        .iter()
+                        .any(|stop| stop.app == *app && stop.ordinal == ordinal) =>
+                {
+                    stopping.push(workload);
+                }
+                AppDrain::Blocked(blocker) => blocked.push(BlockedWorkload {
+                    app: app.clone(),
+                    ordinal,
+                    blocker,
+                }),
+            }
+        }
+    }
+    let node_id = crate::meat::NodeId::new(node);
+    let jobs = desired
+        .task_arrays
+        .iter()
+        .filter_map(|(batch_id, array)| {
+            let held = array.state.held_by(&node_id)?;
+            let run = desired.task_arrays.jobs().run(batch_id);
+            Some(HeldJobWork {
+                batch_id,
+                job: run.map(|run| run.name.clone()),
+                chunks: held.len(),
+                requeued: run.is_none_or(|run| run.replay_unknown),
+            })
+        })
+        .collect();
+    let awaiting_report = activity.is_none();
+    let activity = activity.unwrap_or_default();
+    stopping.extend(activity.replicas.into_iter().filter(|running| {
+        !desired
+            .scheduling
+            .get(&running.app)
+            .is_some_and(|placements| {
+                placements
+                    .iter()
+                    .any(|p| p.node_id.0 == node && p.ordinal == running.ordinal)
+            })
+    }));
+    stopping.sort_by(|a, b| (&a.app, a.ordinal).cmp(&(&b.app, b.ordinal)));
+    stopping.dedup();
+    let mut status = DrainStatus {
+        node: node.to_string(),
+        phase: DrainPhase::Draining,
+        set_by: record.set_by.clone(),
+        started_at_unix_secs: record.started_at_unix_secs,
+        deadline_unix_secs: record.deadline_unix_secs(),
+        force: record.force,
+        moving,
+        blocked,
+        stopped: record.forced_stops.clone(),
+        stays,
+        jobs,
+        stopping,
+        job_chunks_running: activity
+            .job_chunks
+            .into_iter()
+            .filter(|(_, chunks)| *chunks > 0)
+            .map(|(batch_id, chunks)| RunningChunks {
+                batch_id,
+                job: desired
+                    .task_arrays
+                    .jobs()
+                    .run(batch_id)
+                    .map(|run| run.name.clone()),
+                chunks,
+            })
+            .collect(),
+        awaiting_report,
+    };
+    status.phase = if !status.has_work_left() {
+        DrainPhase::Drained
+    } else if now_unix_secs >= status.deadline_unix_secs {
+        DrainPhase::TimedOut
+    } else {
+        DrainPhase::Draining
+    };
+    Some(status)
+}
+
+/// The replicas a forced drain of `node` stops: every replica there whose
+/// app blocks a drain. Called by the state machine when it applies the
+/// drain, so every replica records the same list.
+pub fn forced_stops(desired: &crate::council::types::DesiredState, node: &str) -> Vec<ForcedStop> {
+    let mut stops: Vec<ForcedStop> = desired
+        .scheduling
+        .iter()
+        .filter_map(|(app, placements)| {
+            let AppDrain::Blocked(blocker) = classify(desired.apps.get(app)?) else {
+                return None;
+            };
+            Some(
+                placements
+                    .iter()
+                    .filter(|placement| placement.node_id.0 == node)
+                    .map(move |placement| ForcedStop {
+                        app: app.clone(),
+                        ordinal: placement.ordinal,
+                        blocker,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .flatten()
+        .collect();
+    stops.sort_by(|a, b| (&a.app, a.ordinal).cmp(&(&b.app, b.ordinal)));
+    stops
+}
+
+/// How many of `app`'s replicas forced drains hold stopped, across every
+/// draining node. The scheduler runs the app with that many fewer until
+/// the node is uncordoned, so it doesn't start them again elsewhere on an
+/// empty volume.
+pub fn forced_stop_count(desired: &crate::council::types::DesiredState, app: &AppId) -> usize {
+    desired
+        .drains
+        .values()
+        .flat_map(|record| &record.forced_stops)
+        .filter(|stop| &stop.app == app)
+        .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::meat::types::{NodeId, Placement};
+
+    fn spec(toml_text: &str) -> AppSpec {
+        toml::from_str(toml_text).unwrap()
+    }
+
+    /// An app with one volume: managed with no `source`, a host path with.
+    fn with_volume(image: &str, source: Option<&str>) -> AppSpec {
+        let mut spec = spec(&format!("image = \"{image}\""));
+        spec.volumes.push(crate::config::types::VolumeSpec {
+            path: "/data".into(),
+            source: source.map(Into::into),
+            size: None,
+        });
+        spec
+    }
+
+    fn placed(node: &str, ordinal: u32) -> Placement {
+        Placement {
+            node_id: NodeId::new(node),
+            resources: Default::default(),
+            ordinal,
+        }
+    }
+
+    fn draining(desired: &mut crate::council::types::DesiredState, node: &str, force: bool) {
+        desired.drains.insert(
+            node.to_string(),
+            DrainRecord {
+                set_by: "alice".into(),
+                started_at_unix_secs: 100,
+                timeout_secs: 60,
+                force,
+                forced_stops: Vec::new(),
+            },
+        );
+    }
+
+    #[test]
+    fn a_stateless_app_moves_a_volume_app_blocks_and_a_daemon_stays() {
+        assert_eq!(classify(&spec(r#"image = "web:1""#)), AppDrain::Moves);
+        assert_eq!(
+            classify(&with_volume("db:1", None)),
+            AppDrain::Blocked(Blocker::ManagedVolume)
+        );
+        assert_eq!(
+            classify(&with_volume("cache:1", Some("/srv/cache"))),
+            AppDrain::Blocked(Blocker::HostPath)
+        );
+        assert_eq!(
+            classify(&spec("image = \"ship:1\"\nreplicas = \"*\"\n")),
+            AppDrain::Stays
+        );
+    }
+
+    #[test]
+    fn the_old_replica_stays_until_its_replacement_serves() {
+        let leaving = [Leaving {
+            ordinal: 0,
+            serving: true,
+        }];
+        // Three replicas, budget three: two others serve, the replacement
+        // is still starting.
+        assert!(releasable(&leaving, 2, 3, 0).is_empty());
+        // The replacement serves.
+        assert_eq!(releasable(&leaving, 3, 3, 0), BTreeSet::from([0]));
+    }
+
+    #[test]
+    fn a_replica_that_serves_nothing_stops_at_once() {
+        let leaving = [Leaving {
+            ordinal: 4,
+            serving: false,
+        }];
+        assert_eq!(releasable(&leaving, 0, 3, 0), BTreeSet::from([4]));
+    }
+
+    #[test]
+    fn a_replica_with_no_replacement_stays_whatever_the_budget() {
+        let leaving = [
+            Leaving {
+                ordinal: 0,
+                serving: true,
+            },
+            Leaving {
+                ordinal: 1,
+                serving: false,
+            },
+        ];
+        assert_eq!(releasable(&leaving, 5, 0, 1), BTreeSet::from([1]));
+        assert!(releasable(&leaving, 5, 0, 2).is_empty());
+    }
+
+    #[test]
+    fn max_unavailable_lets_a_replica_stop_before_its_replacement_serves() {
+        let leaving = [
+            Leaving {
+                ordinal: 0,
+                serving: true,
+            },
+            Leaving {
+                ordinal: 1,
+                serving: true,
+            },
+        ];
+        // Four replicas, two here, max_unavailable = 1: one may stop now.
+        assert_eq!(releasable(&leaving, 2, 3, 0), BTreeSet::from([1]));
+    }
+
+    #[test]
+    fn status_sorts_the_node_into_moving_blocked_stays_and_jobs() {
+        let mut desired = crate::council::types::DesiredState::default();
+        let apps = [
+            (
+                "web",
+                spec(r#"image = "web:1""#),
+                vec![placed("n1", 0), placed("n2", 1)],
+            ),
+            ("db", with_volume("db:1", None), vec![placed("n1", 0)]),
+            (
+                "ship",
+                spec("image = \"ship:1\"\nreplicas = \"*\"\n"),
+                vec![placed("n1", 0), placed("n2", 1)],
+            ),
+            ("api", spec(r#"image = "api:1""#), vec![placed("n2", 0)]),
+        ];
+        for (name, app_spec, placements) in apps {
+            let app = AppId::new(name, "default");
+            desired.apps.insert(app.clone(), app_spec);
+            desired.scheduling.insert(app, placements);
+        }
+        assert!(
+            status(&desired, "n1", 0, Some(NodeActivity::default())).is_none(),
+            "not draining"
+        );
+        draining(&mut desired, "n1", false);
+
+        let drain = status(&desired, "n1", 120, Some(NodeActivity::default())).unwrap();
+        assert_eq!(drain.phase, DrainPhase::Draining);
+        assert_eq!(drain.deadline_unix_secs, 160);
+        assert_eq!(
+            drain.moving,
+            vec![DrainWorkload {
+                app: AppId::new("web", "default"),
+                ordinal: 0
+            }]
+        );
+        assert_eq!(
+            drain.blocked,
+            vec![BlockedWorkload {
+                app: AppId::new("db", "default"),
+                ordinal: 0,
+                blocker: Blocker::ManagedVolume,
+            }]
+        );
+        assert_eq!(drain.stays.len(), 1);
+        assert!(drain.jobs.is_empty());
+
+        // Past the deadline with work left: timed out, nothing dropped.
+        let late = status(&desired, "n1", 160, Some(NodeActivity::default())).unwrap();
+        assert_eq!(late.phase, DrainPhase::TimedOut);
+        assert_eq!(late.blocked.len(), 1);
+
+        // The web replica moved and the db was forced off: drained, with
+        // the daemon still there.
+        let web = AppId::new("web", "default");
+        desired
+            .scheduling
+            .insert(web, vec![placed("n2", 1), placed("n3", 2)]);
+        let db = AppId::new("db", "default");
+        let stops = forced_stops(&desired, "n1");
+        assert_eq!(
+            stops,
+            vec![ForcedStop {
+                app: db.clone(),
+                ordinal: 0,
+                blocker: Blocker::ManagedVolume,
+            }]
+        );
+        desired.scheduling.insert(db.clone(), Vec::new());
+        desired.drains.get_mut("n1").unwrap().forced_stops = stops;
+        let done = status(&desired, "n1", 500, Some(NodeActivity::default())).unwrap();
+        assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
+        assert_eq!(done.stopped.len(), 1);
+        assert_eq!(done.stays.len(), 1);
+        assert_eq!(forced_stop_count(&desired, &db), 1);
+        assert_eq!(
+            forced_stop_count(&desired, &AppId::new("api", "default")),
+            0
+        );
+    }
+
+    /// The review of #3090 (M2): the node isn't drained while it still runs
+    /// a replica the drain moved off it, or while there's no fresh report
+    /// from it to say it doesn't.
+    #[test]
+    fn a_node_is_drained_only_once_its_own_report_shows_the_moved_replica_gone() {
+        let mut desired = crate::council::types::DesiredState::default();
+        let web = AppId::new("web", "default");
+        let ship = AppId::new("ship", "default");
+        desired.apps.insert(web.clone(), spec(r#"image = "web:1""#));
+        desired
+            .apps
+            .insert(ship.clone(), spec("image = \"ship:1\"\nreplicas = \"*\"\n"));
+        // The web replica has moved to n2; the daemon's copy stays on n1.
+        desired
+            .scheduling
+            .insert(web.clone(), vec![placed("n2", 1)]);
+        desired
+            .scheduling
+            .insert(ship.clone(), vec![placed("n1", 0)]);
+        draining(&mut desired, "n1", false);
+        let runs = |workloads: &[(&AppId, u32)]| {
+            Some(NodeActivity {
+                replicas: workloads
+                    .iter()
+                    .map(|(app, ordinal)| DrainWorkload {
+                        app: (*app).clone(),
+                        ordinal: *ordinal,
+                    })
+                    .collect(),
+                job_chunks: BTreeMap::new(),
+            })
+        };
+
+        let stopping = status(&desired, "n1", 120, runs(&[(&web, 0), (&ship, 0)])).unwrap();
+        assert_eq!(stopping.phase, DrainPhase::Draining);
+        assert_eq!(
+            stopping.stopping,
+            vec![DrainWorkload {
+                app: web.clone(),
+                ordinal: 0
+            }]
+        );
+        let unheard = status(&desired, "n1", 120, None).unwrap();
+        assert_eq!(unheard.phase, DrainPhase::Draining);
+        assert!(unheard.awaiting_report);
+
+        let done = status(&desired, "n1", 120, runs(&[(&ship, 0)])).unwrap();
+        assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
+        assert!(done.stopping.is_empty() && !done.awaiting_report);
+    }
+
+    /// #3098, found by #656's exit test on the quickstart cluster: a forced
+    /// drain records its stops in the entry that forces it, and the leader
+    /// drops their placements a pass later. In between, the first answer
+    /// listed the replica as both blocked and stopped. It is neither
+    /// blocked nor gone: it's stopping, and the node isn't drained.
+    #[test]
+    fn a_forced_stop_still_placed_is_stopping_not_blocked_and_not_drained() {
+        let mut desired = crate::council::types::DesiredState::default();
+        let db = AppId::new("db", "default");
+        desired.apps.insert(db.clone(), with_volume("db:1", None));
+        desired.scheduling.insert(db.clone(), vec![placed("n1", 0)]);
+        draining(&mut desired, "n1", true);
+        desired.drains.get_mut("n1").unwrap().forced_stops = forced_stops(&desired, "n1");
+        let replica = DrainWorkload {
+            app: db.clone(),
+            ordinal: 0,
+        };
+        let runs = |replicas: Vec<DrainWorkload>| {
+            Some(NodeActivity {
+                replicas,
+                job_chunks: BTreeMap::new(),
+            })
+        };
+
+        // The first answer: the placement is still there, and the node
+        // still runs the replica.
+        let first = status(&desired, "n1", 120, runs(vec![replica.clone()])).unwrap();
+        assert!(first.blocked.is_empty(), "{first:?}");
+        assert_eq!(first.stopping, vec![replica.clone()]);
+        assert_eq!(first.stopped.len(), 1);
+        assert_eq!(first.phase, DrainPhase::Draining);
+        // What `relish drain --force --no-wait -o json` prints.
+        let json = serde_json::to_value(&first).unwrap();
+        assert_eq!(json["phase"], "draining");
+        assert_eq!(json["blocked"], serde_json::json!([]));
+        assert_eq!(json["stopping"].as_array().map(Vec::len), Some(1));
+        assert_eq!(json["stopping"][0]["ordinal"], 0);
+        assert_eq!(json["stopped"][0]["blocker"], "managed_volume");
+
+        // Still placed, whatever the node's report says: not drained.
+        let unreported = status(&desired, "n1", 120, runs(Vec::new())).unwrap();
+        assert_eq!(unreported.stopping, vec![replica.clone()]);
+        assert_eq!(unreported.phase, DrainPhase::Draining);
+
+        // The pass dropped the placement and the node hasn't stopped it.
+        desired.scheduling.insert(db.clone(), Vec::new());
+        let dropped = status(&desired, "n1", 120, runs(vec![replica.clone()])).unwrap();
+        assert_eq!(dropped.stopping, vec![replica]);
+        assert_eq!(dropped.phase, DrainPhase::Draining);
+
+        // Gone from the node: drained, and listed as a forced stop.
+        let done = status(&desired, "n1", 120, runs(Vec::new())).unwrap();
+        assert!(done.stopping.is_empty() && done.blocked.is_empty());
+        assert_eq!(done.stopped.len(), 1);
+        assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
+    }
+
+    /// The leader's reports with a fresh one from `node` that lists
+    /// `default/web` replica 3.
+    fn reports_with(node: &NodeId) -> crate::reporting::aggregator::AggregatedState {
+        use crate::reporting::types::{
+            AppResourceUsage, ReportHealthStatus, ResourceUsage, RunningApp, StateReport,
+        };
+        let report = StateReport {
+            has_buildah: false,
+            node_id: node.clone(),
+            timestamp: std::time::SystemTime::now(),
+            running_apps: vec![RunningApp {
+                execution: None,
+                app_name: "web".into(),
+                namespace: "default".into(),
+                instance_id: 3,
+                image: "web:1".into(),
+                port: None,
+                health_status: ReportHealthStatus::Healthy,
+                uptime: std::time::Duration::from_secs(1),
+                resource_usage: AppResourceUsage::default(),
+            }],
+            cached_specs: vec![],
+            rollouts: Vec::new(),
+            resource_usage: ResourceUsage {
+                cpu_used_millicores: 0,
+                memory_used_mb: 0,
+                disk_used_mb: 0,
+                gpu_used: 0,
+                gpu_total: 0,
+                allocated_ports: vec![],
+                cpu_total_millicores: 1000,
+                memory_total_mb: 1024,
+            },
+            event_log: vec![],
+            job_reservations: Default::default(),
+            capacity_refusals: Vec::new(),
+        };
+        let mut reports = crate::reporting::aggregator::AggregatedState::default();
+        reports.reports.insert(node.clone(), report);
+        reports.receive_deadlines.insert(
+            node.clone(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+        );
+        reports
+    }
+
+    /// #3098: the drain's API and the OS rollout build a node's activity
+    /// from the same two sources with this one function. A chunk count the
+    /// leader can't vouch for stays unknown, and so does a stale report;
+    /// only a node that has gone is taken to run nothing.
+    #[test]
+    fn a_nodes_activity_is_unknown_unless_its_report_and_its_chunk_count_are_both_fresh() {
+        let node = NodeId::new("n1");
+        let reports = reports_with(&node);
+        let web = DrainWorkload {
+            app: AppId::new("web", "default"),
+            ordinal: 3,
+        };
+
+        assert_eq!(
+            node_activity(
+                &reports,
+                &node,
+                Some(BTreeMap::from([(7, 2)])),
+                NodePresence::Present
+            ),
+            Some(NodeActivity {
+                replicas: vec![web],
+                job_chunks: BTreeMap::from([(7, 2)]),
+            })
+        );
+        assert_eq!(
+            node_activity(&reports, &node, None, NodePresence::Present),
+            None,
+            "an unknown chunk count is not zero"
+        );
+        let mut stale = reports.clone();
+        stale.stale_nodes.insert(node.clone());
+        assert_eq!(
+            node_activity(&stale, &node, Some(BTreeMap::new()), NodePresence::Present),
+            None
+        );
+        let unheard = crate::reporting::aggregator::AggregatedState::default();
+        assert_eq!(
+            node_activity(
+                &unheard,
+                &node,
+                Some(BTreeMap::new()),
+                NodePresence::Present
+            ),
+            None
+        );
+
+        // A node that has gone runs nothing, whatever is missing.
+        assert_eq!(
+            node_activity(&unheard, &node, None, NodePresence::Gone),
+            Some(NodeActivity::default())
+        );
+    }
+
+    /// The review of #3134: the API took "not among the live members" for
+    /// "gone", and its live members are the `Alive` ones only. A draining
+    /// node that missed one probe (`Suspect`) then had an empty activity,
+    /// and its drain read `drained` while it still ran everything. Only a
+    /// node gossip confirmed dead or saw leave, or one an operator
+    /// retired, has gone.
+    #[test]
+    fn a_suspect_node_is_not_gone_and_its_drain_is_not_drained() {
+        use crate::mustard::state::NodeState;
+        let node = NodeId::new("n1");
+        let unheard = crate::reporting::aggregator::AggregatedState::default();
+        let mut desired = crate::council::types::DesiredState::default();
+        draining(&mut desired, "n1", false);
+        let status_for = |presence| {
+            let activity = node_activity(&unheard, &node, None, presence);
+            status(&desired, "n1", 120, activity).unwrap()
+        };
+
+        for (gossip, retired) in [
+            (Some(NodeState::Suspect), false),
+            (Some(NodeState::Alive), false),
+            // Unknown to the roster isn't proof it has stopped.
+            (None, false),
+        ] {
+            let presence = NodePresence::of(gossip, retired);
+            assert_eq!(presence, NodePresence::Present, "{gossip:?}");
+            assert_eq!(node_activity(&unheard, &node, None, presence), None);
+            let waiting = status_for(presence);
+            assert!(waiting.awaiting_report, "{gossip:?}");
+            assert_eq!(waiting.phase, DrainPhase::Draining, "{gossip:?}");
+        }
+
+        for (gossip, retired) in [
+            (Some(NodeState::Dead), false),
+            (Some(NodeState::Left), false),
+            // Retired: an operator said it has stopped, whatever gossip
+            // last saw, and a retired node isn't in the roster at all.
+            (None, true),
+            (Some(NodeState::Suspect), true),
+        ] {
+            let presence = NodePresence::of(gossip, retired);
+            assert_eq!(presence, NodePresence::Gone, "{gossip:?} {retired}");
+            assert_eq!(
+                node_activity(&unheard, &node, None, presence),
+                Some(NodeActivity::default())
+            );
+            assert_eq!(status_for(presence).phase, DrainPhase::Drained);
+        }
+    }
+
+    /// #3098: a requeued chunk leaves the node in the council's state the
+    /// moment it's requeued, while the node still runs its tasks. The node
+    /// isn't drained until it says it runs no chunk.
+    #[test]
+    fn a_node_is_drained_only_once_it_has_stopped_the_chunks_the_drain_took_back() {
+        let mut desired = crate::council::types::DesiredState::default();
+        draining(&mut desired, "n1", false);
+        let running = |job_chunks: &[(u64, u64)]| {
+            Some(NodeActivity {
+                replicas: Vec::new(),
+                job_chunks: job_chunks.iter().copied().collect(),
+            })
+        };
+
+        // The review of #3125 (F2): the status names each run, so an
+        // operator can tell which one the node is stuck on.
+        let stopping = status(&desired, "n1", 120, running(&[(9, 2), (7, 1)])).unwrap();
+        assert!(stopping.jobs.is_empty(), "the council holds none there");
+        assert_eq!(
+            stopping.job_chunks_running,
+            vec![
+                RunningChunks {
+                    batch_id: 7,
+                    job: None,
+                    chunks: 1,
+                },
+                RunningChunks {
+                    batch_id: 9,
+                    job: None,
+                    chunks: 2,
+                },
+            ]
+        );
+        assert_eq!(stopping.phase, DrainPhase::Draining);
+        let json = serde_json::to_value(&stopping).unwrap();
+        assert_eq!(
+            json["job_chunks_running"],
+            serde_json::json!([
+                { "batch_id": 7, "job": null, "chunks": 1 },
+                { "batch_id": 9, "job": null, "chunks": 2 },
+            ])
+        );
+        let late = status(&desired, "n1", 160, running(&[(9, 2)])).unwrap();
+        assert_eq!(late.phase, DrainPhase::TimedOut);
+
+        // Unknown is not "none": no list, and the status says it waits.
+        let unknown = status(&desired, "n1", 120, None).unwrap();
+        assert!(unknown.job_chunks_running.is_empty() && unknown.awaiting_report);
+        assert_eq!(unknown.phase, DrainPhase::Draining);
+
+        // A run listed with no chunk left doesn't hold the drain.
+        let done = status(&desired, "n1", 120, running(&[(9, 0)])).unwrap();
+        assert!(done.job_chunks_running.is_empty());
+        assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
+        let done = status(&desired, "n1", 120, running(&[])).unwrap();
+        assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
+    }
+
+    #[test]
+    fn the_record_serialises_with_its_forced_stops() {
+        let record = DrainRecord {
+            set_by: "alice".into(),
+            started_at_unix_secs: 1,
+            timeout_secs: 2,
+            force: true,
+            forced_stops: vec![ForcedStop {
+                app: AppId::new("db", "default"),
+                ordinal: 0,
+                blocker: Blocker::HostPath,
+            }],
+        };
+        let json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["forced_stops"][0]["blocker"], "host_path");
+        let back: DrainRecord = serde_json::from_value(json).unwrap();
+        assert_eq!(back, record);
+    }
+
+    fn step(ordinal: u32, from: &str, holder: StepHolder, unavailable: u32) -> ReplicaStep {
+        ReplicaStep {
+            ordinal,
+            from: from.to_string(),
+            holder,
+            unavailable,
+            surge: 1,
+            granted_at_unix_ms: u64::from(ordinal),
+        }
+    }
+
+    /// A rollout with one step in flight that spends `unavailable`.
+    fn rollout_spending(unavailable: u32) -> crate::meat::deploy_types::ClusterRollout {
+        use crate::meat::deploy_types::{ClusterRollout, NodeStep, RolloutBudget, RolloutKind};
+        ClusterRollout {
+            id: 1,
+            fingerprint: "v2".into(),
+            image: None,
+            kind: RolloutKind::Deploy,
+            budget: RolloutBudget {
+                max_surge: 0,
+                max_unavailable: unavailable,
+            },
+            started_at_unix_ms: 1,
+            steps: vec![NodeStep {
+                node: "n5".into(),
+                fingerprint: "v2".into(),
+                surge: 0,
+                unavailable,
+                granted_at_unix_ms: 1,
+                finished_at_unix_ms: None,
+            }],
+            steps_dropped: 0,
+            outcome: None,
+            finished_at_unix_ms: None,
+        }
+    }
+
+    fn view(ordinal: u32, node: &str, serving: Option<bool>) -> ReplicaView {
+        ReplicaView {
+            ordinal,
+            node: node.to_string(),
+            serving,
+        }
+    }
+
+    /// Plan one app's steps with `n1` draining.
+    fn plan(
+        want: usize,
+        max_unavailable: u32,
+        roll_unavailable: u32,
+        rollouts: &AppRollouts,
+        replicas: &[ReplicaView],
+    ) -> StepPlan {
+        plan_app_steps(&StepInputs {
+            want,
+            max_unavailable,
+            moves: true,
+            roll_unavailable,
+            rollouts: Some(rollouts),
+            replicas,
+            draining: &BTreeSet::from(["n1".to_string()]),
+            now_unix_ms: 50,
+        })
+    }
+
+    /// Commit `plan` to `rollouts` as the council would.
+    fn commit(rollouts: &mut AppRollouts, plan: StepPlan) {
+        let advance = crate::meat::deploy_types::RolloutAdvance {
+            relocate: plan.relocate,
+            relocated: plan.relocated,
+            ..crate::meat::deploy_types::RolloutAdvance::new(
+                AppId::new("web", "default"),
+                rollouts.generation,
+                50,
+            )
+        };
+        rollouts.advance(&advance, "unused").unwrap();
+    }
+
+    /// #3098: the leader grants a step to a leaving replica only when the
+    /// drain's rule lets it stop, and the step says what its stop costs.
+    #[test]
+    fn a_leaving_replica_gets_its_step_once_its_replacement_serves() {
+        let rollouts = AppRollouts::default();
+        // No replacement placed: no step.
+        assert!(plan(1, 0, 0, &rollouts, &[view(0, "n1", Some(true))]).is_empty());
+        // Placed, still starting: no step.
+        let starting = [view(0, "n1", Some(true)), view(1, "n2", Some(false))];
+        assert!(plan(1, 0, 0, &rollouts, &starting).is_empty());
+        // Serving: the old replica may stop, and stopping it costs nothing.
+        let serving = [view(0, "n1", Some(true)), view(1, "n2", Some(true))];
+        let granted = plan(1, 0, 0, &rollouts, &serving);
+        assert_eq!(
+            granted.relocate,
+            vec![ReplicaStep {
+                ordinal: 0,
+                from: "n1".into(),
+                holder: StepHolder::Drain,
+                unavailable: 0,
+                surge: 1,
+                granted_at_unix_ms: 50,
+            }]
+        );
+        assert!(granted.relocated.is_empty());
+    }
+
+    /// With `max_unavailable = 1`, one of two leaving replicas may stop
+    /// before its replacement serves. Its step spends the 1, so the other
+    /// waits; and a rollout step or a move's step that already spends it
+    /// leaves the drain nothing.
+    #[test]
+    fn a_step_that_stops_a_replica_early_spends_the_budget() {
+        let replicas = [
+            view(0, "n1", Some(true)),
+            view(1, "n1", Some(true)),
+            view(2, "n2", Some(true)),
+            view(3, "n3", Some(true)),
+            view(4, "n2", Some(false)),
+            view(5, "n3", Some(false)),
+        ];
+        let mut rollouts = AppRollouts::default();
+        let granted = plan(4, 1, 0, &rollouts, &replicas);
+        assert_eq!(granted.relocate.len(), 1, "{granted:?}");
+        assert_eq!(
+            (granted.relocate[0].ordinal, granted.relocate[0].unavailable),
+            (1, 1)
+        );
+
+        // A rollout's step in flight spends it instead.
+        assert!(plan(4, 1, 1, &rollouts, &replicas).is_empty());
+        // So does a move's.
+        rollouts
+            .relocating
+            .push(step(9, "n4", StepHolder::Move { id: 3 }, 1));
+        assert!(plan(4, 1, 0, &rollouts, &replicas).is_empty());
+        rollouts.relocating.clear();
+
+        // Committed: replica 1 counts as stopped, whether the pass has
+        // dropped it yet or not, so replica 0 gets no step and replica 1
+        // no second one.
+        commit(&mut rollouts, granted);
+        assert!(plan(4, 1, 0, &rollouts, &replicas).is_empty());
+    }
+
+    /// A step that spent nothing is released once the pass has dropped its
+    /// replica. One that spent 1 is held until the app is no longer short
+    /// of that replica, and then the next replica's step is granted in the
+    /// same plan.
+    #[test]
+    fn a_step_is_released_when_the_app_is_no_longer_short_of_its_replica() {
+        let mut rollouts = AppRollouts::default();
+        rollouts
+            .relocating
+            .push(step(7, "n1", StepHolder::Drain, 0));
+        let moved = [view(1, "n2", Some(true))];
+        assert_eq!(plan(1, 0, 0, &rollouts, &moved).relocated, [7]);
+
+        // Replica 1 stopped early (its step spends 1); replica 0 waits.
+        let mut rollouts = AppRollouts::default();
+        rollouts
+            .relocating
+            .push(step(1, "n1", StepHolder::Drain, 1));
+        let short = [
+            view(0, "n1", Some(true)),
+            view(2, "n2", Some(true)),
+            view(3, "n3", Some(true)),
+            view(4, "n2", Some(false)),
+            view(5, "n3", Some(false)),
+        ];
+        assert!(plan(4, 1, 0, &rollouts, &short).is_empty());
+
+        // A replacement serves: the app has its four, so the step is
+        // released, and replica 0 may now stop early in its turn.
+        let caught_up = [
+            view(0, "n1", Some(true)),
+            view(2, "n2", Some(true)),
+            view(3, "n3", Some(true)),
+            view(4, "n2", Some(true)),
+            view(5, "n3", Some(false)),
+        ];
+        let next = plan(4, 1, 0, &rollouts, &caught_up);
+        assert_eq!(next.relocated, [1]);
+        assert_eq!(next.relocate.len(), 1);
+        assert_eq!(
+            (next.relocate[0].ordinal, next.relocate[0].unavailable),
+            (0, 1)
+        );
+        commit(&mut rollouts, next);
+        assert_eq!(rollouts.unavailable_in_flight(), 1);
+    }
+
+    /// The review of #3124 (D3): replicas reported not serving cost nothing
+    /// to stop, so nothing bounded how many went in one tick. A health
+    /// check that flaps on a whole node would have stopped every replica
+    /// there at once. With the app at its budget, they go one at a time,
+    /// and only while no other drain step is held.
+    #[test]
+    fn replicas_reported_not_serving_stop_one_at_a_time_at_the_budget() {
+        let mut rollouts = AppRollouts::default();
+        // Three leaving replicas all read not serving; their replacements
+        // are placed and starting. No budget to spare.
+        let replicas = [
+            view(0, "n1", Some(false)),
+            view(1, "n1", Some(false)),
+            view(2, "n1", Some(false)),
+            view(3, "n2", Some(false)),
+            view(4, "n3", Some(false)),
+            view(5, "n2", Some(false)),
+        ];
+        let first = plan(3, 0, 0, &rollouts, &replicas);
+        assert_eq!(first.relocate.len(), 1, "{first:?}");
+        assert_eq!(first.relocate[0].unavailable, 0);
+        commit(&mut rollouts, first);
+        // Its step is still held: the next waits.
+        assert!(plan(3, 0, 0, &rollouts, &replicas).is_empty());
+
+        // With budget to spare (the app is short by three of a budget of
+        // five), they aren't held back.
+        let spare = plan(3, 5, 0, &AppRollouts::default(), &replicas);
+        assert_eq!(spare.relocate.len(), 3, "{spare:?}");
+    }
+
+    /// A step keeps the price it was granted at until it's released. If a
+    /// replica comes back before the pass has used the step, the serving
+    /// count alone would let a second replica stop early; the ledger
+    /// wouldn't. The second waits for the pass (found by
+    /// `a_drain_and_a_rollout_spend_one_budget` at 20,000 cases).
+    #[test]
+    fn a_step_not_yet_used_holds_its_price_against_the_next_grant() {
+        let rollouts = AppRollouts {
+            relocating: vec![step(3, "n1", StepHolder::Drain, 1)],
+            ..AppRollouts::default()
+        };
+        // Replica 3 holds its step and still runs; the three others serve,
+        // so by the serving count replica 0 could stop early too.
+        let replicas = [
+            view(0, "n1", Some(true)),
+            view(3, "n1", Some(true)),
+            view(1, "n2", Some(true)),
+            view(2, "n3", Some(true)),
+            view(4, "n2", Some(false)),
+        ];
+        assert!(plan(3, 1, 0, &rollouts, &replicas).is_empty());
+        // With two to spare it may.
+        let granted = plan(3, 2, 0, &rollouts, &replicas);
+        assert_eq!(granted.relocate.len(), 1);
+        assert_eq!(
+            (granted.relocate[0].ordinal, granted.relocate[0].unavailable),
+            (0, 1)
+        );
+        // The pass has stopped replica 3 and the app has its three: the
+        // step is released and replica 0 gets its own in the same plan.
+        let stopped = [
+            view(0, "n1", Some(true)),
+            view(1, "n2", Some(true)),
+            view(2, "n3", Some(true)),
+            view(4, "n2", Some(false)),
+        ];
+        let next = plan(3, 1, 0, &rollouts, &stopped);
+        assert_eq!(next.relocated, [3]);
+        assert_eq!(next.relocate.len(), 1);
+    }
+
+    /// A drain's steps go when the drain ends, when the app stops, and
+    /// when the app no longer moves. A move's step is never the drain's to
+    /// release. Nothing here reads a clock: a drain past its timeout keeps
+    /// its steps.
+    #[test]
+    fn a_drains_steps_are_released_with_the_drain_or_the_app() {
+        let rollouts = AppRollouts {
+            relocating: vec![
+                step(0, "n1", StepHolder::Drain, 1),
+                step(1, "n9", StepHolder::Drain, 1),
+                step(2, "n1", StepHolder::Move { id: 3 }, 1),
+            ],
+            ..AppRollouts::default()
+        };
+        let replicas = [
+            view(0, "n1", Some(true)),
+            view(1, "n9", Some(true)),
+            view(2, "n1", Some(true)),
+            view(3, "n2", Some(false)),
+        ];
+        // n9's drain has ended; n1's step waits for the pass.
+        assert_eq!(plan(3, 1, 0, &rollouts, &replicas).relocated, [1]);
+
+        let inputs = |want: usize, moves: bool| {
+            let draining = BTreeSet::from(["n1".to_string(), "n9".to_string()]);
+            plan_app_steps(&StepInputs {
+                want,
+                max_unavailable: 1,
+                moves,
+                roll_unavailable: 0,
+                rollouts: Some(&rollouts),
+                replicas: &replicas,
+                draining: &draining,
+                now_unix_ms: u64::MAX,
+            })
+        };
+        // Still draining, however late the clock: nothing changes.
+        assert!(inputs(3, true).is_empty());
+        // Stopped: both of the drains' steps go, and nothing is granted.
+        let stopped = inputs(0, true);
+        assert_eq!(stopped.relocated, [0, 1]);
+        assert!(stopped.relocate.is_empty());
+        // The app gained a volume, so it no longer moves: the same.
+        assert_eq!(inputs(3, false).relocated, [0, 1]);
+    }
+
+    /// The pass stops only a replica that holds a committed step from its
+    /// own node, and a rollout step in flight raises the floor under it.
+    #[test]
+    fn the_pass_stops_only_a_replica_that_holds_a_step() {
+        let replica = Leaving {
+            ordinal: 0,
+            serving: true,
+        };
+        let mut rollouts = AppRollouts::default();
+        // The replacement serves, but no step is committed: it stays.
+        assert!(stoppable(&[(replica, "n1")], Some(&rollouts), 1, 1, 0, 0).is_empty());
+        assert!(stoppable(&[(replica, "n1")], None, 1, 1, 0, 0).is_empty());
+        // A step for the same ordinal on another node isn't its leave.
+        rollouts.relocating = vec![step(0, "n9", StepHolder::Drain, 0)];
+        assert!(stoppable(&[(replica, "n1")], Some(&rollouts), 1, 1, 0, 0).is_empty());
+        rollouts.relocating = vec![step(0, "n1", StepHolder::Move { id: 1 }, 0)];
+        assert!(stoppable(&[(replica, "n1")], Some(&rollouts), 1, 1, 0, 0).is_empty());
+
+        rollouts.relocating = vec![step(0, "n1", StepHolder::Drain, 0)];
+        assert_eq!(
+            stoppable(&[(replica, "n1")], Some(&rollouts), 1, 1, 0, 0),
+            BTreeSet::from([0])
+        );
+        // The rule still holds: the replacement stopped serving since.
+        assert!(stoppable(&[(replica, "n1")], Some(&rollouts), 0, 1, 0, 0).is_empty());
+
+        // Two replicas, `max_unavailable = 1`: the step lets it stop
+        // before its replacement serves, unless a rollout step spends the
+        // 1 first.
+        assert_eq!(
+            stoppable(&[(replica, "n1")], Some(&rollouts), 1, 2, 1, 0),
+            BTreeSet::from([0])
+        );
+        rollouts.active = Some(rollout_spending(1));
+        assert!(stoppable(&[(replica, "n1")], Some(&rollouts), 1, 2, 1, 0).is_empty());
+
+        // A stopped app keeps nothing serving: no step is needed.
+        assert_eq!(
+            stoppable(&[(replica, "n1")], None, 0, 0, 0, 0),
+            BTreeSet::from([0])
+        );
+    }
+
+    /// A replica with a step isn't starved by a higher ordinal with none:
+    /// the rule is asked about the replicas that may stop, and the others
+    /// count as staying.
+    #[test]
+    fn a_stepped_replica_stops_ahead_of_a_higher_ordinal_without_a_step() {
+        let leaving = [
+            (
+                Leaving {
+                    ordinal: 0,
+                    serving: true,
+                },
+                "n1",
+            ),
+            (
+                Leaving {
+                    ordinal: 5,
+                    serving: true,
+                },
+                "n1",
+            ),
+        ];
+        let rollouts = AppRollouts {
+            relocating: vec![step(0, "n1", StepHolder::Drain, 0)],
+            ..AppRollouts::default()
+        };
+        // Three wanted, two serve elsewhere: one of the two may stop.
+        assert_eq!(
+            stoppable(&leaving, Some(&rollouts), 2, 3, 0, 0),
+            BTreeSet::from([0])
+        );
+    }
+
+    fn leaving() -> impl Strategy<Value = Vec<Leaving>> {
+        prop::collection::btree_map(0u32..32, any::<bool>(), 0..8).prop_map(|replicas| {
+            replicas
+                .into_iter()
+                .map(|(ordinal, serving)| Leaving { ordinal, serving })
+                .collect()
+        })
+    }
+
+    proptest! {
+        /// #656's property: whatever is serving, whatever the budget and
+        /// however few replacements found room, the stops a pass makes
+        /// never leave the app with fewer serving replicas than its budget,
+        /// unless it already had fewer, and then it loses none.
+        #[test]
+        fn a_drain_never_takes_an_app_below_its_budget(
+            leaving in leaving(),
+            serving_staying in 0usize..8,
+            floor in 0usize..12,
+            must_keep in 0usize..8,
+        ) {
+            let released = releasable(&leaving, serving_staying, floor, must_keep);
+            let serving_before =
+                serving_staying + leaving.iter().filter(|l| l.serving).count();
+            let serving_after = serving_before
+                - leaving
+                    .iter()
+                    .filter(|l| l.serving && released.contains(&l.ordinal))
+                    .count();
+            prop_assert!(serving_after >= floor.min(serving_before));
+            prop_assert!(leaving.len() - released.len() >= must_keep.min(leaving.len()));
+            for ordinal in &released {
+                prop_assert!(leaving.iter().any(|l| l.ordinal == *ordinal));
+            }
+        }
+
+        /// The same property with a rollout's steps in flight (#3098): the
+        /// pass stops only replicas that hold a drain's step, and what the
+        /// rollout's steps and a move's steps spend comes off what the
+        /// drain may. So the stops never leave fewer serving replicas than
+        /// the app's count less what's left of `max_unavailable`, unless it
+        /// already had fewer, and then it loses none.
+        #[test]
+        fn a_drain_beside_a_rollout_never_takes_an_app_below_its_budget(
+            leaving in leaving(),
+            stepped in prop::collection::vec(any::<bool>(), 8),
+            serving_staying in 0usize..8,
+            want in 1usize..12,
+            max_unavailable in 0u32..4,
+            roll_unavailable in 0u32..4,
+            move_unavailable in 0u32..3,
+            must_keep in 0usize..8,
+        ) {
+            let mut rollouts = AppRollouts {
+                active: Some(rollout_spending(roll_unavailable)),
+                ..AppRollouts::default()
+            };
+            for (replica, stepped) in leaving.iter().zip(&stepped) {
+                if *stepped {
+                    rollouts.relocating.push(step(replica.ordinal, "n1", StepHolder::Drain, 1));
+                }
+            }
+            if move_unavailable > 0 {
+                rollouts
+                    .relocating
+                    .push(step(900, "n7", StepHolder::Move { id: 1 }, move_unavailable));
+            }
+            let on_node: Vec<(Leaving, &str)> =
+                leaving.iter().map(|replica| (*replica, "n1")).collect();
+            let stops = stoppable(
+                &on_node,
+                Some(&rollouts),
+                serving_staying,
+                want,
+                max_unavailable,
+                must_keep,
+            );
+            let serving_before =
+                serving_staying + leaving.iter().filter(|l| l.serving).count();
+            let serving_after = serving_before
+                - leaving
+                    .iter()
+                    .filter(|l| l.serving && stops.contains(&l.ordinal))
+                    .count();
+            let left = max_unavailable.saturating_sub(roll_unavailable + move_unavailable);
+            let floor = want.saturating_sub(left as usize);
+            prop_assert!(serving_after >= floor.min(serving_before));
+            prop_assert!(leaving.len() - stops.len() >= must_keep.min(leaving.len()));
+            for ordinal in &stops {
+                prop_assert!(
+                    rollouts.replica_step(*ordinal).is_some(),
+                    "replica {ordinal} stopped with no step"
+                );
+            }
+        }
+
+        /// Stopping is never held back without cause: a replica that serves
+        /// nothing always stops when the room allows.
+        #[test]
+        fn a_replica_serving_nothing_is_never_held_by_the_budget(
+            leaving in leaving(),
+            serving_staying in 0usize..8,
+            floor in 0usize..12,
+        ) {
+            let released = releasable(&leaving, serving_staying, floor, 0);
+            for replica in leaving.iter().filter(|l| !l.serving) {
+                prop_assert!(released.contains(&replica.ordinal));
+            }
+        }
+    }
+}
