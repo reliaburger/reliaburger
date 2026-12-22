@@ -372,6 +372,32 @@ pub(super) async fn cluster_deploy_history(
         }
         _ => Vec::new(),
     };
+    // Which steps wait on a node the cluster no longer counts alive
+    // (#3082). Only the node answering for the cluster says.
+    let rollout_waiting_on = match (&state.council, &state.membership, local_only) {
+        (Some(council), Some(membership), false) => {
+            let mut live: std::collections::HashSet<String> = membership
+                .read()
+                .await
+                .iter()
+                .map(|member| member.node_id.0.clone())
+                .collect();
+            if !state.static_capabilities.node_id.is_empty() {
+                live.insert(state.static_capabilities.node_id.clone());
+            }
+            let app_id = crate::meat::AppId::new(app, namespace);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or_default();
+            council
+                .read_desired(|desired| {
+                    crate::cluster::rollout::rollout_waits(desired, &app_id, &live, now)
+                })
+                .await
+        }
+        _ => Vec::new(),
+    };
     crate::bun::cluster_view::ClusterDeployHistory {
         app: app.to_string(),
         namespace: namespace.to_string(),
@@ -379,6 +405,7 @@ pub(super) async fn cluster_deploy_history(
         warnings,
         spec_redaction,
         rollouts,
+        rollout_waiting_on,
     }
 }
 

@@ -298,6 +298,12 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "volume-orphaned",
+        severities: WARNING,
+        meaning: "a managed volume no app claims any more (its app was deleted, dropped it from its spec, or keeps its volume on another node) holds disk on its node until `relish volumes delete` removes it",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "move-fence-blocked",
         severities: &[Severity::Warning, Severity::Critical],
         meaning: "a node's move fence keeps its placement reconciler from acting: critical when the fence file can't be read (the node acts on no placement), a warning while the leader's answers name a council the fence has left (it follows that council after about a minute)",
@@ -602,6 +608,18 @@ pub const FINDINGS: &[FindingKind] = &[
         id: "rollout-failed",
         severities: WARNING,
         meaning: "an app's current spec failed to roll out on a node; the leader holds its other nodes on the previous spec",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "rollout-waiting",
+        severities: WARNING,
+        meaning: "a node out of the cluster holds a step of an app's rollout, and with it part of the rollout's budget, so the rest of the rollout waits",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "rollout-waiting-for-drain",
+        severities: WARNING,
+        meaning: "a drain is moving an app's replicas off a node, so the app's rollout gives the node no step and completes once they have moved",
         thresholds: &[],
     },
     FindingKind {

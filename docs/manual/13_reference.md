@@ -85,7 +85,7 @@ Changing it:
 | `council recover`, `council re-enrol` | what was restored or removed, and the epochs |
 | `decommission-node` | the retirement record |
 | `cordon`, `uncordon` | the `node`, whether it's still `cordoned`, and `cordoned_by`, as `nodes` prints it |
-| `drain`, `drain status` | the drain: `node`, `phase` (`draining`, `drained`, `timed_out`), `set_by`, `started_at_unix_secs`, `deadline_unix_secs`, `force`, and the replicas it's `moving`, the `blocked` ones with their `blocker` (`managed_volume`, `host_path`), the ones it `stopped`, the daemon copies that `stays`, the `jobs` still holding work there, the replicas the node is still `stopping` after they moved, and `awaiting_report` when there's no fresh report from the node yet; `drain` prints it when it stops following |
+| `drain`, `drain status` | the drain: `node`, `phase` (`draining`, `drained`, `timed_out`), `set_by`, `started_at_unix_secs`, `deadline_unix_secs`, `force`, and the replicas it's `moving`, the `blocked` ones with their `blocker` (`managed_volume`, `host_path`), the ones it `stopped`, the daemon copies that `stays`, the `jobs` still holding work there, the replicas the node is still `stopping` after they moved or were forced, `job_chunks_running` (the job chunks the node says it still runs, held ones and requeued ones it's still stopping, as a list with one entry per run: `batch_id`, `job` (the job's name, or null for a bare task array) and `chunks`; empty when it runs none), and `awaiting_report` when there's no fresh report or task-sync answer from the node yet; `drain` prints it when it stops following |
 
 On your machine:
 
@@ -858,6 +858,8 @@ See [images and volumes](11_images-and-volumes.md).
 - `relish images`: List images in the Pickle registry, or delete a tag
   - `relish images delete <REFERENCE>`: Delete a tag (`repository:tag`). The image stays pullable by digest until it has been untagged for `[images] gc_retain_days`; then it expires, unless an app or job pins it, and GC reclaims its layers
 - `relish build <PATH>`: Build an OCI image and push to Pickle
+- `relish volumes`: List the managed volumes on every node and whether an app still claims each, or remove one that no app does *(0.4.0, not in 0.3.6)*
+  - `relish volumes delete <APP> <VOLUME>`: Remove one managed volume, and its data, for good, after asking. Refused while an app is placed with it or waits to start on it; a stopped app's volume may go, and the app then starts on an empty one *(0.4.0, not in 0.3.6)*
 - `relish snapshot`: Manage volume snapshots (Btrfs-backed volumes only)
   - `relish snapshot create <APP>`: Snapshot an app's managed volumes
   - `relish snapshot list <APP>`: List an app's snapshots, newest first

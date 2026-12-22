@@ -20,7 +20,8 @@ from unittest import mock
 
 import nightly
 
-from nightly import (FAIL, GATE_TIERS, JOBS_FAST, JOBS_FINAL, NOT_RUN, PASS, POWER_CUT, V02_FAST,
+from nightly import (BY_HAND, FAIL, GATE_TIERS, JOBS_FAST, JOBS_FINAL, NOT_RUN, OPERATIONS, PASS,
+                     POWER_CUT, PROBATION, SSH_SETUP, V02_FAST,
                      choose_gate, freeze_problems, green, load_records, main, plan_steps, render_readme,
                      required_gate, run_tiers, signature_problems, staged_problems, tier_environment)
 
@@ -48,11 +49,36 @@ FULL_GREEN = dict(PATCH_GREEN, **{JOBS_FINAL: PASS})
 
 
 class PlanTests(unittest.TestCase):
-    def test_the_patch_gate_runs_power_cut_then_both_fast_soaks(self):
-        self.assertEqual([name for name, _, _ in steps()], [POWER_CUT, V02_FAST, JOBS_FAST])
+    def test_the_patch_gate_runs_power_cut_then_both_fast_soaks_then_the_probation_lanes(self):
+        self.assertEqual([name for name, _, _ in steps()],
+                         [POWER_CUT, V02_FAST, JOBS_FAST, OPERATIONS, BY_HAND, SSH_SETUP])
 
     def test_the_full_gate_adds_the_job_final_last(self):
-        self.assertEqual([name for name, _, _ in steps("full")], [POWER_CUT, V02_FAST, JOBS_FAST, JOBS_FINAL])
+        self.assertEqual([name for name, _, _ in steps("full")],
+                         [POWER_CUT, V02_FAST, JOBS_FAST, OPERATIONS, BY_HAND, SSH_SETUP, JOBS_FINAL])
+
+    def test_the_probation_lanes_install_the_staged_build_and_keep_their_own_records(self):
+        # 0.4.1's new gate lanes (#3072), on probation: each on Lima VMs of
+        # its own, against the night's staged build.
+        by_name = {name: (argv, note) for name, argv, note in steps()}
+        scripts = {OPERATIONS: "qualify-operations.sh", BY_HAND: "qualify-by-hand.sh",
+                   SSH_SETUP: "qualify-ssh-setup.sh"}
+        for name, script in scripts.items():
+            with self.subTest(name=name):
+                argv, note = by_name[name]
+                self.assertEqual(Path(argv[0]).name, script)
+                self.assertEqual(argv[argv.index("--base-url") + 1], STAGED[0])
+                self.assertEqual(argv[argv.index("--qualified-digest") + 1], STAGED[1])
+                self.assertEqual(argv[argv.index("--record") + 1], f"/records/night/{name}.md")
+                self.assertIn("probation", note)
+        self.assertIn("--agent-cloud-init", by_name[SSH_SETUP][0])
+
+    def test_proving_a_fix_isnt_a_nightly_lane(self):
+        # qualify-agent-patch.sh runs a full Rust build: it needs a quiet
+        # host, which the soaks beside it don't leave.
+        for name, argv, _ in steps("full"):
+            with self.subTest(name=name):
+                self.assertNotIn("agent-patch", " ".join(argv or [name]))
 
     def test_every_tier_runs_the_tip_s_own_scripts_against_the_tip(self):
         for name, argv, _ in steps("full"):
@@ -102,21 +128,31 @@ class RunTests(unittest.TestCase):
 
     def test_a_clean_night_passes_every_tier(self):
         results, calls = self.run_with(steps("full"))
-        self.assertEqual([result["status"] for result in results], [PASS] * 4)
-        self.assertEqual(len(calls), 4)
+        self.assertEqual([result["status"] for result in results], [PASS] * 7)
+        self.assertEqual(len(calls), 7)
         self.assertEqual(results[0]["seconds"], 60)
         self.assertEqual(results[0]["load_before"], 1.5)
 
     def test_a_failed_fast_tier_still_runs_the_other_fast_tiers_but_not_the_final(self):
         planned = steps("full")
         results, calls = self.run_with(planned, failing="/records/night/v02-fast.md")
-        self.assertEqual([result["status"] for result in results], [PASS, FAIL, PASS, NOT_RUN])
-        self.assertEqual(len(calls), 3)
-        self.assertIn("earlier tier", results[3]["note"])
+        self.assertEqual([result["status"] for result in results],
+                         [PASS, FAIL, PASS, PASS, PASS, PASS, NOT_RUN])
+        self.assertEqual(len(calls), 6)
+        self.assertIn("earlier tier", results[-1]["note"])
+
+    def test_a_failed_probation_lane_neither_skips_the_final_nor_turns_the_night_red(self):
+        results, calls = self.run_with(steps("full"), failing="/records/night/by-hand.md")
+        statuses = {result["name"]: result["status"] for result in results}
+        self.assertEqual(statuses[BY_HAND], FAIL)
+        self.assertEqual(statuses[JOBS_FINAL], PASS)
+        night = record("2026-11-03", statuses)
+        self.assertTrue(green(night, "full"))
+        self.assertIn("| `by-hand` | fail (probation) |", render_readme(night))
 
     def test_a_tier_that_cannot_run_is_recorded_not_run(self):
         results, calls = self.run_with(steps(staged=None))
-        self.assertEqual([result["status"] for result in results], [PASS, NOT_RUN, NOT_RUN])
+        self.assertEqual([result["status"] for result in results], [PASS] + [NOT_RUN] * 5)
         self.assertEqual(len(calls), 1)
 
 

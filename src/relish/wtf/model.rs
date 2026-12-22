@@ -241,6 +241,9 @@ pub struct ReplicaObservation {
     /// holds the other nodes on the previous spec (#692).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_failed: Option<crate::meat::deploy_types::RolloutFailure>,
+    /// Steps of the app's rollout held by nodes out of the cluster (#3082).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rollout_waiting_on: Vec<crate::cluster::rollout::RolloutWait>,
     /// Instances the runtime refused to launch, with why (#881).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub launch_failures: Vec<LaunchFailureObservation>,
@@ -403,6 +406,26 @@ pub struct ImageCollectionObservation {
     pub unpacked_bytes: u64,
 }
 
+/// A managed volume that no app claims any more (#2121): its app was
+/// deleted, no longer declares it, or keeps its volume on another node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrphanVolumeObservation {
+    /// The node that holds it.
+    pub node_id: String,
+    /// The namespace of the app it was made for.
+    pub namespace: String,
+    /// The app it was made for.
+    pub app: String,
+    /// Its container mount path.
+    pub path: String,
+    /// Bytes it holds on the node's disk.
+    pub disk_bytes: u64,
+    /// Why no app claims it.
+    pub reason: String,
+    /// A removal started and didn't finish.
+    pub removing: bool,
+}
+
 /// A node whose move fence keeps its placement reconciler from acting
 /// (#3099 review F1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -549,6 +572,8 @@ pub struct ClusterEvidence {
     pub export_holds: Evidence<Vec<ExportHoldObservation>>,
     /// Nodes whose image collection keeps failing or being refused.
     pub image_collection: Evidence<Vec<ImageCollectionObservation>>,
+    /// Managed volumes no app claims any more, on every node.
+    pub orphan_volumes: Evidence<Vec<OrphanVolumeObservation>>,
     /// Nodes whose move fence keeps their placement reconciler from acting.
     pub move_fence: Evidence<Vec<MoveFenceObservation>>,
     /// Safe public certificate metadata.

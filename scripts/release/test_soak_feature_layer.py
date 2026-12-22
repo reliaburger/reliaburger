@@ -194,12 +194,12 @@ setup_fail() {{ echo "setup_fail $*" >> {log}; exit 7; }}
     def test_the_cycle_hook_runs_after_the_special_and_outside_windows(self):
         body = self.bodies["run_cycle"]
         self.assertLess(body.index("run_slot special_for_cycle"), body.index("run_slot feature_cycle"))
-        # A fixed clock: a slot that straddles a second boundary on a busy
-        # host would otherwise record a duration of 1 s.
-        extra = 'CLOCK=1000\ndate() { echo "$CLOCK"; }'
+        # A stand-in clock: the slot's length comes from two whole-second
+        # `date +%s` readings, so on the real clock a slot that crossed a
+        # second boundary measured 1 s, not 0 (#3062).
         log, result = self.run_harness(("feature_cycle",), "window_label=\nfeature_cycle fixture 3\n"
                                                            "window_label=power-off\nfeature_cycle fixture 4",
-                                       extra=extra)
+                                       extra='date() { echo 1000; }')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(log.splitlines(), [
             "cycle 3", "event --phase feature:fixture:tick --verdict ok --detail cycle 3",

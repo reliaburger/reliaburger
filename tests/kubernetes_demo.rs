@@ -14,6 +14,8 @@
 
 #[path = "support/bun_process.rs"]
 mod bun_process;
+#[path = "support/fixture_dir.rs"]
+mod fixture_dir;
 // `bun_process` includes `root_processes.rs` itself (#3017).
 use bun_process::root_processes;
 
@@ -32,6 +34,9 @@ const APPS: [&str; 4] = ["frontend", "backend", "redis", "loadgen"];
 struct Cleanup {
     root: PathBuf,
     api: Option<std::net::SocketAddr>,
+    // Removed by `drop` (mounts and all) before this drops and finds
+    // nothing left to remove.
+    _dir: tempfile::TempDir,
 }
 
 impl Drop for Cleanup {
@@ -64,6 +69,15 @@ impl Drop for Cleanup {
         for app in APPS {
             remove_network(&format!("default__{app}"));
             remove_cgroup(&Path::new("/sys/fs/cgroup/reliaburger/default").join(app));
+        }
+        // Last, once nothing runs from the root: a root Bun's identity
+        // tmpfs stay mounted beneath it after the process dies, and
+        // `remove_dir_all` can't remove a mount point (#3151).
+        if let Err(error) = fixture_dir::clear_fixture_dir(&self.root) {
+            eprintln!(
+                "test cleanup: cannot remove {}: {error}",
+                self.root.display()
+            );
         }
     }
 }
@@ -211,10 +225,12 @@ fn inline_mirrors() -> String {
 /// name. `extra_config` is appended to the node config.
 async fn start_demo(extra_config: &str) -> Demo {
     assert!(nix::unistd::geteuid().is_root(), "run as root");
-    let root = tempfile::tempdir().unwrap().keep();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
     let mut cleanup = Cleanup {
         root: root.clone(),
         api: None,
+        _dir: dir,
     };
     let ingress = reserve_address().port();
     let config = root.join("node.toml");

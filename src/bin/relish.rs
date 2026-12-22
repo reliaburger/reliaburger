@@ -821,7 +821,8 @@ enum Command {
     /// Search exported Parquet log archives with SQL.
     #[command(name = "logs-search")]
     LogsSearch {
-        /// Path to exported Parquet directory.
+        /// An exported Parquet directory, or an s3:// or gs:// URL read with
+        /// this environment's credentials (AWS_* or GOOGLE_*).
         source: String,
         /// SQL query against the `logs` table.
         sql: String,
@@ -1079,6 +1080,18 @@ enum Command {
     /// What changed in a window, newest first: events (with the decisions
     /// they record), the audit log and an app's deploys.
     Timeline(Box<reliaburger::relish::agent::timeline::TimelineArgs>),
+    /// List the managed volumes on every node and whether an app still
+    /// claims each, or remove one that no app does.
+    Volumes {
+        #[command(subcommand)]
+        action: Option<VolumesAction>,
+        /// Only this namespace.
+        #[arg(short = 'n', long)]
+        namespace: Option<String>,
+        /// Only volumes no app claims.
+        #[arg(long)]
+        orphaned: bool,
+    },
     /// Manage volume snapshots (Btrfs-backed volumes only).
     Snapshot {
         #[command(subcommand)]
@@ -2766,6 +2779,30 @@ enum DevAction {
 }
 
 #[derive(Subcommand)]
+enum VolumesAction {
+    /// Remove one managed volume, and its data, for good, after asking.
+    /// Refused while an app is placed with it or waits to start on it; a
+    /// stopped app's volume may go, and the app then starts on an empty one.
+    Delete {
+        /// The app the volume was made for.
+        app: String,
+        /// The volume's container mount path, exactly as `relish volumes`
+        /// lists it (e.g. /data). No patterns.
+        volume: String,
+        /// Namespace (default: "default").
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+        /// The node that holds the copy to remove. Needed when several
+        /// nodes hold one; otherwise found from `relish volumes`.
+        #[arg(long)]
+        node: Option<String>,
+        /// Don't ask first (required with -o json or without a terminal).
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum SnapshotAction {
     /// Snapshot an app's managed volumes.
     Create {
@@ -3364,6 +3401,43 @@ async fn main() -> ExitCode {
             ref namespace,
         } => commands::resolve(name, namespace.as_deref(), cli.output).await,
         Command::Routes => commands::routes(cli.output).await,
+        Command::Volumes {
+            action: None,
+            ref namespace,
+            orphaned,
+        } => {
+            reliaburger::relish::volumes_cmd::list(
+                &reliaburger::relish::volumes_cmd::VolumesArgs {
+                    namespace: namespace.clone(),
+                    orphaned,
+                },
+                cli.output,
+            )
+            .await
+        }
+        Command::Volumes {
+            action:
+                Some(VolumesAction::Delete {
+                    ref app,
+                    ref volume,
+                    ref namespace,
+                    ref node,
+                    yes,
+                }),
+            ..
+        } => {
+            reliaburger::relish::volumes_cmd::delete(
+                &reliaburger::relish::volumes_cmd::DeleteArgs {
+                    app: app.clone(),
+                    namespace: namespace.clone(),
+                    path: volume.clone(),
+                    node: node.clone(),
+                    yes,
+                },
+                cli.output,
+            )
+            .await
+        }
         Command::Snapshot { ref action } => match action {
             SnapshotAction::Create {
                 app,
@@ -4869,6 +4943,7 @@ fn output_support(command: &Command) -> OutputSupport {
         Command::Apply { .. }
         | Command::Council { .. }
         | Command::Images { .. }
+        | Command::Volumes { .. }
         | Command::Batch { .. }
         | Command::Gitops { .. }
         | Command::Acme { .. }
@@ -5094,6 +5169,8 @@ mod tests {
         "fmt",
         "import",
         "images",
+        // `volumes` lists, but `volumes delete` removes data for good.
+        "volumes",
         "build",
         "batch",
         "run",
@@ -8712,6 +8789,63 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn parse_volumes_commands() {
+        let cli = parse(&["relish", "volumes", "--orphaned", "-n", "prod"]).unwrap();
+        match cli.command {
+            Command::Volumes {
+                action: None,
+                namespace,
+                orphaned,
+            } => {
+                assert_eq!(namespace.as_deref(), Some("prod"));
+                assert!(orphaned);
+            }
+            _ => panic!("expected a volumes listing"),
+        }
+
+        let cli = parse(&[
+            "relish", "volumes", "delete", "web", "/data", "-n", "prod", "--node", "node-2",
+            "--yes",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Volumes {
+                action:
+                    Some(VolumesAction::Delete {
+                        app,
+                        volume,
+                        namespace,
+                        node,
+                        yes,
+                    }),
+                ..
+            } => {
+                assert_eq!(app, "web");
+                assert_eq!(volume, "/data");
+                assert_eq!(namespace, "prod");
+                assert_eq!(node.as_deref(), Some("node-2"));
+                assert!(yes);
+            }
+            _ => panic!("expected a volume delete"),
+        }
+        // Without --yes, the command asks (or refuses with nowhere to ask).
+        match parse(&["relish", "volumes", "delete", "web", "/data"])
+            .unwrap()
+            .command
+        {
+            Command::Volumes {
+                action: Some(VolumesAction::Delete { yes, .. }),
+                ..
+            } => assert!(!yes),
+            _ => panic!("expected a volume delete"),
+        }
+
+        // A removal names its volume: there is no "delete them all".
+        assert!(parse(&["relish", "volumes", "delete", "web"]).is_err());
+        assert!(parse(&["relish", "volumes", "delete"]).is_err());
     }
 
     #[test]

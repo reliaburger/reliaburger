@@ -477,6 +477,11 @@ pub struct Compatibility {
 /// `author` (its token's kind and an agent's sponsor) in `FaultRequest`,
 /// the fault registry's `FaultRule` and every `FaultSummary` nodes exchange
 /// when they route, list or clear faults.
+/// Managed-volume removal (#2121): `managed_volumes` and `stopped` in the
+/// desired-apps answer (`DesiredAppEvidence`), which a node reads before it
+/// removes a volume, and `retiring` in a volume's provisioning record. An
+/// older leader leaves `managed_volumes` out, which would read as no app
+/// declaring any volume, so its answer must never reach a newer node.
 /// A sidecar's own stop settings (#1315): `stop_signal`, `stop_grace`,
 /// `pre_stop` and `pre_stop_timeout` on `SidecarSpec`, in every applied
 /// config the council stores and every app spec nodes exchange, and the
@@ -512,9 +517,27 @@ pub struct Compatibility {
 /// and `Uncordon`, and `UnplacedReason::EveryNodeCordoned`. An older node
 /// can't read the entry or the snapshot; this bump already keeps it out.
 /// Drains (#656): `DesiredState::drains` (no serde default), the `drain`
-/// cordon reason, and `RaftRequest::DrainStart` and `DrainEnd`; and
+/// cordon reason, and `RaftRequest::DrainStart`; and
 /// `DrainStatus::stopping` and `awaiting_report`, which a follower relays
 /// from the leader's answer to `GET /v1/nodes/{node}/drain`.
+/// One budget for drains and rollouts (#3098): `AppRollouts::relocating`,
+/// the replica steps a drain (and later a move) holds, and
+/// `RolloutAdvance::relocate` and `relocated`, which grant and release them
+/// inside the `RolloutsAdvanced` entry. An older node would drop the steps
+/// from the entry and stop a drain's replicas with no leave; this bump
+/// already keeps it out of the cluster.
+/// Uncordon in one entry (#3098): `RaftRequest::Uncordon` of the operator's
+/// reason also ends the node's drain, and `RaftRequest::DrainEnd`, which
+/// earlier 0.4.1 train builds wrote, is gone. A council log holding one
+/// doesn't load; before 1.0 that cluster starts fresh.
+/// A drain's job work (#3098): `NodeSyncResponse::live_chunks`, a map
+/// from batch id to the chunks the node still runs, required in every
+/// node's answer to the leader's task sync, so a leader can't take an
+/// answer without it for "runs nothing"; and
+/// `DrainStatus::job_chunks_running`, one entry per run, relayed like the
+/// two above. Both were single numbers in the train's builds between
+/// #3125 and this change; a node from one of those can't sync with a
+/// leader from after it, or the other way round.
 /// One record for a forwarded call (#3143): a follower's forward to the
 /// leader carries `x-reliaburger-forwarded-client`, and the leader's answer
 /// `x-reliaburger-audited-by` once it has recorded the call; a follower that

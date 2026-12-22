@@ -513,8 +513,19 @@ relish drain status node-2
 relish uncordon node-2
 ```
 
+`node-2` stands for the node's name as `relish nodes` lists it. On a
+quickstart cluster that looks like `rb-b61af60035e1-2`: the `node-2` and `2`
+that `relish local stop` takes are its own shorthand for the VMs on your
+laptop, and the cluster doesn't know them. A name the cluster doesn't have
+gets a refusal that lists the ones it does:
+
+```text
+no live node named node-2: the live nodes are rb-b61af60035e1-1, rb-b61af60035e1-2, rb-b61af60035e1-3 (relish nodes lists them)
+```
+
 `relish cordon` keeps new work off the node. What it already runs stays where
-it is. `relish nodes` names the cordon and who set it.
+it is. `relish nodes` names the cordon and who set it, by the name of their
+token (the audit log has the token's id).
 
 `relish drain` cordons the node and moves what can move. For each replica on
 it, the leader starts a replacement on another node first and stops the old
@@ -526,11 +537,29 @@ hasn't heard from the node yet, just after an election, keeps the old
 replica until the replacement serves. If no other node has room, the replica
 stays and the drain waits.
 
-The drain doesn't yet share a budget with deploys (#1776). If you roll an app
-out while one of its replicas is moving off a drained node, each spends its
-own `max_unavailable`, so the app can briefly have up to twice that many
-replicas down. With the default of 0 nothing changes; if you set it, avoid
-deploying an app while it moves.
+A drain and a rolling deploy of the same app keep one ledger. The leader
+records a step in the council for every replica either may stop, and each
+counts the other's steps before it stops one, so you can deploy an app while
+it moves: whichever takes a replica first, the other waits. Each checks the
+ledger against its own ceiling. For a drain that's the app's
+`max_unavailable` as you wrote it; for a rollout it's the same number,
+except that an app with a managed volume, or a host app with a port, always
+rolls with at least 1. A few things follow:
+
+- A node the drain is emptying isn't rolled in place. Its replicas reach the
+  new version by moving: each replacement starts the new version on its new
+  node. `relish history APP` and `relish wtf` say "waits for the drain of
+  NODE" while the rollout waits for that.
+- A replica that isn't moving is rolled where it is: one with no room
+  anywhere else, or one on a node whose drain has timed out. The rollout
+  doesn't wait for a drain that's stuck.
+- Replicas the node reports not serving cost nothing to stop. When the app
+  is already down by its budget, the drain stops them one at a time.
+- The drain's surge isn't counted against `max_surge`. While an app moves
+  and rolls at once, it can run more instances over its count than
+  `max_surge` says.
+- A drain past its timeout keeps the budget it holds. Nothing is torn down,
+  or handed back, because a clock ran out.
 
 Some work can't move, and the drain names it instead of breaking it:
 
@@ -539,12 +568,39 @@ Some work can't move, and the drain names it instead of breaking it:
 - A daemon set's copy **stays**: it runs on every node by design.
 - Job work isn't moved. The node takes no new grants. Chunks of a run that
   replays at least once (a task array, or a job with `replay_unknown`) go back
-  to the queue; a single-attempt run's chunks are waited for until they finish.
+  to the queue, and another node runs them from the start. The drained node
+  hears at the leader's next task sync, about a second later, and stops their
+  tasks. Whatever those chunks had done there is done again elsewhere, so a
+  drain costs a bulk run the unfinished chunks the node held. A
+  single-attempt run's chunks are waited for until they finish.
 
 `relish drain` follows the drain and prints a line whenever it changes. A
-node is drained only once its own report shows it has stopped what moved,
-after each replica's stop grace and `pre_stop` hook, so `stopping` lines can
-follow the last `moving` one. It stops when the node is drained (exit 0), when the timeout passes, or when only
+node is drained only once it says itself that it has stopped what moved. For
+a replica that's its own report, after the replica's stop grace and
+`pre_stop` hook, so `stopping` lines can follow the last `moving` one. For a
+requeued chunk it's the node's count of the job chunks it still runs, run by
+run (`job_chunks_running`), which it sends the leader about once a second:
+the queue has the chunk back at once, but the node isn't drained until it
+runs none, and until then the status names each run it's still stopping:
+
+```text
+  stopping run 9 (task array): 2 chunks back in the queue for another node, and node-2 is still stopping their tasks
+  stopping run 12 (backup): 1 chunk back in the queue for another node, and node-2 is still stopping its tasks
+```
+
+The line `relish drain` prints while it follows names them too (`3 job
+chunks running of run 9 (task array), run 12 (backup)`). If one run stays in
+that list, `relish batch-status 9` is where to look next.
+
+A node that stops answering part-way through isn't taken for empty. While
+gossip only suspects it (it missed a probe), the drain waits for its next
+report and the status says `waiting for a fresh report`. Once gossip
+confirms it dead, or it left cleanly, or you retire it with `relish
+decommission-node`, it runs nothing and the drain is done. A node the
+leader has no record of at all is waited for too; decommissioning it is how
+you say it has stopped.
+
+`relish drain` stops when the node is drained (exit 0), when the timeout passes, or when only
 blocked work is left (both exit 1). Either way the node stays cordoned, and a
 timeout stops nothing: the moves carry on and `relish drain status` lists
 what's left. `--no-wait` starts the drain and returns.
@@ -560,7 +616,9 @@ only work that can't move is left: `relish drain node-2 --force` stops it and le
 `--force` stops the blocked workloads. Their data stays on the node, and they
 stay stopped (not started anywhere else on an empty volume) until you
 uncordon the node; then a volume app goes back to its data. The status lists
-each under `stopped`, never as moved.
+each under `stopped`, never as moved. Until the node has finished stopping
+one, the status lists it under `stopping` too, and the node isn't drained
+yet.
 
 `relish uncordon` ends the drain and clears your cordon. A node an upgrade, an
 OS rollout or a fault also holds stays cordoned until that clears too, and the

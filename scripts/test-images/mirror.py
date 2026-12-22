@@ -37,6 +37,9 @@ import urllib.parse
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# The server binds without a reverse lookup of its address (#3051).
+sys.path.insert(0, os.path.join(ROOT, "scripts", "release"))
+import no_lookup_http  # noqa: E402
 DEFAULT_LIST = os.path.join(ROOT, "tests", "fixtures", "pinned-images.txt")
 DEFAULT_CACHE = os.path.join(os.path.expanduser("~"), ".cache", "reliaburger", "test-images")
 DEFAULT_LISTEN = "127.0.0.1:5099"
@@ -303,7 +306,7 @@ def handler_for(cache):
     return Handler
 
 
-class Server(http.server.ThreadingHTTPServer):
+class Server(no_lookup_http.ThreadingHTTPServer):
     daemon_threads = True
 
     def handle_error(self, request, client_address):

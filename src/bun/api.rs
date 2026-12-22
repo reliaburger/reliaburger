@@ -81,6 +81,7 @@ mod test_leases;
 mod ui;
 mod ui_proposals;
 mod upgrade;
+mod volumes;
 
 use acme::{acme_settings_handler, acme_status_handler};
 use addresses::{
@@ -207,6 +208,7 @@ use upgrade::{
     upgrade_cluster_rollback_handler, upgrade_resume_handler, upgrade_rollback_handler,
     upgrade_start_handler, upgrade_status_handler,
 };
+use volumes::{volume_delete_handler, volumes_handler};
 
 /// Lightweight node membership info for cross-node queries.
 ///
@@ -395,6 +397,42 @@ impl KnownMembers {
                 || now.saturating_duration_since(known.last_heard) <= KNOWN_MEMBER_RETENTION
         });
         *table = next;
+    }
+
+    /// A member's SWIM state as this node last saw it, or `None` for a
+    /// node this table doesn't know: one it never heard of, one retired,
+    /// or one down for longer than [`KNOWN_MEMBER_RETENTION`].
+    pub async fn state_of(
+        &self,
+        node_id: &crate::meat::NodeId,
+    ) -> Option<crate::mustard::state::NodeState> {
+        self.0
+            .read()
+            .await
+            .iter()
+            .find(|known| &known.member.info.node_id == node_id)
+            .map(|known| known.member.state)
+    }
+
+    /// Whether `node_id` could still be running work, for a drain that
+    /// lacks a fresh word from it: its state here and whether `desired`
+    /// has it retired, through
+    /// [`NodePresence::of`](crate::cluster::drain::NodePresence::of).
+    /// The drain's API and the OS rollout both ask here, so they agree on
+    /// which nodes have gone.
+    pub async fn presence(
+        &self,
+        desired: &crate::council::types::DesiredState,
+        node_id: &crate::meat::NodeId,
+    ) -> crate::cluster::drain::NodePresence {
+        crate::cluster::drain::NodePresence::of(
+            self.state_of(node_id).await,
+            desired
+                .security_state
+                .crl
+                .retired_nodes
+                .contains_key(&node_id.0),
+        )
     }
 
     /// The last API address of a member, live or down.
@@ -948,6 +986,11 @@ pub fn router_with_upgrade(
         .route(
             "/v1/snapshots/{namespace}/{app}/{name}",
             axum::routing::delete(snapshot_delete_handler),
+        )
+        .route("/v1/volumes", get(volumes_handler))
+        .route(
+            "/v1/volumes/{namespace}/{app}",
+            axum::routing::delete(volume_delete_handler),
         )
         .route("/v1/fault", post(fault_inject_handler))
         .route("/v1/fault", axum::routing::delete(fault_clear_all_handler))
@@ -1707,6 +1750,8 @@ mod policy_tests;
 mod proposal_tests;
 #[cfg(test)]
 mod scale_tests;
+#[cfg(test)]
+mod set_by_tests;
 
 #[cfg(test)]
 mod cluster_view_tests;

@@ -51,6 +51,10 @@ pub struct ClusterDeployHistory {
     /// local answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rollouts: Vec<crate::meat::deploy_types::ClusterRollout>,
+    /// Steps of the rollout in flight held by nodes out of the cluster
+    /// (#3082): the rest of the rollout waits on them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rollout_waiting_on: Vec<crate::cluster::rollout::RolloutWait>,
 }
 
 /// `GET /v1/events`: the newest events across every node, oldest first.

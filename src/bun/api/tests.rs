@@ -63,7 +63,10 @@ fn desired_app_diagnostics_filter_to_the_token_scope() {
         volume_home_away: None,
         unschedulable: None,
         rollout_failed: None,
+        rollout_waiting_on: Vec::new(),
         volume_homes: Vec::new(),
+        managed_volumes: Vec::new(),
+        stopped: false,
         cpu_autoscale: None,
     };
 
@@ -9869,7 +9872,10 @@ fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
             reason: crate::meat::types::UnplacedReason::NoLabelMatch,
         }),
         rollout_failed: None,
+        rollout_waiting_on: Vec::new(),
         volume_homes: Vec::new(),
+        managed_volumes: Vec::new(),
+        stopped: false,
         cpu_autoscale: None,
     };
     let unreachable =
@@ -9914,7 +9920,10 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             volume_homes: Vec::new(),
+            managed_volumes: Vec::new(),
+            stopped: false,
             cpu_autoscale: None,
         },
         crate::bun::diagnostics::DesiredAppEvidence {
@@ -9929,7 +9938,10 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             volume_homes: Vec::new(),
+            managed_volumes: Vec::new(),
+            stopped: false,
             cpu_autoscale: None,
         },
     ];
@@ -14862,6 +14874,269 @@ async fn an_unreachable_leader_means_kill_mode_is_off() {
     }
 }
 
+/// A router in front of a real agent whose volumes live in `volumes_dir`,
+/// and a Deployer token scoped to namespace `prod`.
+async fn volume_router(volumes_dir: &std::path::Path) -> (Router, String, CancellationToken) {
+    let (cmd_tx, cmd_rx) = mpsc::channel(32);
+    let shutdown = CancellationToken::new();
+    let mut agent = BunAgent::new(
+        MockGrill::new(),
+        PortAllocator::new(30000, 31000),
+        cmd_rx,
+        shutdown.clone(),
+    );
+    agent.set_volumes_dir(volumes_dir.to_path_buf());
+    tokio::spawn(async move {
+        agent.run().await;
+    });
+    let created = crate::sesame::token::create_token(
+        "prod-deployer",
+        crate::sesame::types::ApiRole::Deployer,
+        crate::sesame::types::TokenScope {
+            apps: None,
+            namespaces: Some(vec!["prod".to_string()]),
+        },
+        None,
+    )
+    .unwrap();
+    let store = crate::sesame::auth::new_token_store();
+    store.write().await.push(created.token);
+    let app = router(
+        cmd_tx,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(store),
+        None,
+        None,
+        None,
+        None,
+        9117,
+        None,
+    );
+    (app, created.plaintext, shutdown)
+}
+
+async fn send_as(app: &Router, token: &str, method: &str, uri: &str) -> (StatusCode, String) {
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// #2121 through the real router and agent: the listing shows the
+/// caller's volumes, an orphaned owned volume goes, and a traversal, an
+/// unowned directory, another namespace and a pattern all leave the disk
+/// exactly as it was.
+#[tokio::test]
+async fn an_orphaned_volume_is_removed_and_nothing_else_is_touched() {
+    let volumes_dir = tempfile::tempdir().unwrap();
+    let volumes = crate::grill::volume::VolumeManager::new(volumes_dir.path());
+    for (namespace, app, path) in [
+        ("prod", "web", "/data"),
+        ("prod", "web", "/cache"),
+        ("prod", "db", "/data"),
+        ("team-b", "web", "/data"),
+    ] {
+        let volume = volumes
+            .create_managed_volume(namespace, app, std::path::Path::new(path), None)
+            .unwrap();
+        std::fs::write(volume.join("keep"), b"rows").unwrap();
+    }
+    std::fs::create_dir_all(volumes_dir.path().join("prod/web/unowned")).unwrap();
+    std::fs::write(volumes_dir.path().join("prod/web/unowned/keep"), b"x").unwrap();
+    let (app, token, shutdown) = volume_router(volumes_dir.path()).await;
+
+    let (status, body) = send_as(&app, &token, "GET", "/v1/volumes").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed: crate::bun::volume_retirement::NodeVolumes = serde_json::from_str(&body).unwrap();
+    let names: Vec<_> = listed
+        .volumes
+        .iter()
+        .map(|volume| format!("{}/{}{}", volume.namespace, volume.app, volume.path))
+        .collect();
+    assert_eq!(names, ["prod/db/data", "prod/web/cache", "prod/web/data"]);
+
+    let before = volumes.inventory();
+    for (uri, expected) in [
+        (
+            "/v1/volumes/prod/web?path=/../db/data",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/v1/volumes/prod/web?path=../db/data",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("/v1/volumes/prod/web?path=/data/", StatusCode::BAD_REQUEST),
+        ("/v1/volumes/prod/web?path=/unowned", StatusCode::NOT_FOUND),
+        ("/v1/volumes/prod/web?path=/*", StatusCode::NOT_FOUND),
+        (
+            "/v1/volumes/prod/web?path=/srv/import",
+            StatusCode::NOT_FOUND,
+        ),
+        ("/v1/volumes/prod/web", StatusCode::BAD_REQUEST),
+        ("/v1/volumes/team-b/web?path=/data", StatusCode::FORBIDDEN),
+    ] {
+        let (status, body) = send_as(&app, &token, "DELETE", uri).await;
+        assert_eq!(status, expected, "{uri}: {body}");
+    }
+    assert_eq!(
+        volumes.inventory(),
+        before,
+        "a refused removal touched a volume"
+    );
+    assert!(volumes_dir.path().join("prod/web/unowned/keep").exists());
+
+    let (status, body) = send_as(&app, &token, "DELETE", "/v1/volumes/prod/web?path=/data").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let removal: crate::bun::volume_retirement::VolumeRemoval =
+        serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (removal.app.as_str(), removal.path.as_str()),
+        ("web", "/data")
+    );
+    assert!(removal.freed_bytes > 0, "{removal:?}");
+    let left: Vec<_> = volumes
+        .inventory()
+        .into_iter()
+        .map(|volume| format!("{}/{}{}", volume.namespace, volume.app, volume.path))
+        .collect();
+    assert_eq!(left, ["prod/db/data", "prod/web/cache", "team-b/web/data"]);
+    assert!(!volumes_dir.path().join("prod/web/data").exists());
+    shutdown.cancel();
+}
+
+/// #2121, the maintainer's call: a stopped app's volume may be removed. The
+/// node asks its agent (which still refuses a running instance) and the
+/// answer says the app starts on an empty volume next time.
+#[tokio::test]
+async fn a_stopped_apps_volume_is_removed_and_the_answer_says_it_starts_empty() {
+    let (commands, mut receiver) = mpsc::channel(8);
+    tokio::spawn(async move {
+        while let Some(command) = receiver.recv().await {
+            match command {
+                AgentCommand::DesiredApps { response } => {
+                    let _ = response.send(vec![crate::bun::diagnostics::DesiredAppEvidence {
+                        app: "web".into(),
+                        namespace: "prod".into(),
+                        desired_replicas: 1,
+                        scheduled_replicas: 0,
+                        placements: Default::default(),
+                        service_port: None,
+                        blocked: None,
+                        volume_home_away: None,
+                        unschedulable: None,
+                        volume_homes: vec!["local".into()],
+                        managed_volumes: vec!["/data".into()],
+                        rollout_failed: None,
+                        rollout_waiting_on: Vec::new(),
+                        owner: None,
+                        stopped: true,
+                        cpu_autoscale: None,
+                    }]);
+                }
+                AgentCommand::VolumeRemove { response, .. } => {
+                    let _ = response.send(Ok(crate::grill::volume::RetiredVolume {
+                        backend: crate::grill::btrfs::VolumeBackend::Plain,
+                        freed_bytes: 4096,
+                    }));
+                }
+                _ => {}
+            }
+        }
+    });
+    let app = router(
+        commands, None, None, None, None, None, None, None, None, None, None, None, 9117, None,
+    );
+
+    let request = axum::http::Request::builder()
+        .method("DELETE")
+        .uri("/v1/volumes/prod/web?path=/data")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&bytes);
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let removal: crate::bun::volume_retirement::VolumeRemoval =
+        serde_json::from_str(&body).unwrap();
+    assert!(removal.app_stopped, "{body}");
+    assert_eq!(removal.freed_bytes, 4096);
+}
+
+/// #2121: the node refuses a volume the desired state says an app still
+/// claims, naming the app and the node, and never asks its agent to
+/// remove it.
+#[tokio::test]
+async fn a_volume_an_app_still_claims_is_refused_naming_the_app_and_node() {
+    let (commands, mut receiver) = mpsc::channel(8);
+    let (asked_tx, mut asked_rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(command) = receiver.recv().await {
+            match command {
+                AgentCommand::DesiredApps { response } => {
+                    let _ = response.send(vec![crate::bun::diagnostics::DesiredAppEvidence {
+                        app: "web".into(),
+                        namespace: "prod".into(),
+                        desired_replicas: 1,
+                        scheduled_replicas: 1,
+                        placements: [("local".to_string(), 1)].into_iter().collect(),
+                        service_port: None,
+                        blocked: None,
+                        volume_home_away: None,
+                        unschedulable: None,
+                        volume_homes: vec!["local".into()],
+                        managed_volumes: vec!["/data".into()],
+                        rollout_failed: None,
+                        rollout_waiting_on: Vec::new(),
+                        owner: None,
+                        stopped: false,
+                        cpu_autoscale: None,
+                    }]);
+                }
+                AgentCommand::VolumeRemove { response, .. } => {
+                    let _ = asked_tx.send(());
+                    let _ = response.send(Err(
+                        crate::bun::volume_retirement::VolumeRemovalError::Task("unused".into()),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    });
+    let app = router(
+        commands, None, None, None, None, None, None, None, None, None, None, None, 9117, None,
+    );
+
+    let request = axum::http::Request::builder()
+        .method("DELETE")
+        .uri("/v1/volumes/prod/web?path=/data")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&bytes);
+
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("prod/web is placed on local"), "{body}");
+    assert!(
+        asked_rx.try_recv().is_err(),
+        "the agent was asked to remove it"
+    );
+}
+
 /// #656: an Admin cordons a node, drains it and puts it back, and each
 /// step lands in the council's cordon record and drain records.
 #[tokio::test]
@@ -14934,6 +15209,77 @@ async fn admin_cordons_drains_and_uncordons_a_node() {
     council.shutdown().await.unwrap();
 }
 
+/// #3098, found by #656's exit test: a forced drain's first answer, the one
+/// `relish drain --force --no-wait -o json` prints, comes before the
+/// leader's pass drops the stopped replica's placement. It lists the
+/// replica as stopping and as a forced stop, not as blocked, and the node
+/// isn't drained.
+#[tokio::test]
+async fn a_forced_drains_first_answer_lists_the_replica_as_stopping_not_blocked() {
+    use crate::council::CouncilResponse;
+    use crate::meat::Resources;
+    use crate::meat::types::{AppId, NodeId, Placement, SchedulingDecision};
+
+    let (admin, plaintext) = named_user_token("alice", crate::sesame::types::ApiRole::Admin);
+    let council = seeded_council("drain-api-forced").await;
+    let db = AppId::new("db", "default");
+    let mut spec: crate::config::AppSpec = toml::from_str(r#"image = "db:1""#).unwrap();
+    spec.volumes.push(crate::config::types::VolumeSpec {
+        path: "/data".into(),
+        source: None,
+        size: None,
+    });
+    for request in [
+        crate::council::RaftRequest::AppSpec {
+            app_id: db.clone(),
+            spec: Box::new(spec),
+        },
+        crate::council::RaftRequest::SchedulingDecision(SchedulingDecision {
+            app_id: db.clone(),
+            placements: vec![Placement {
+                node_id: NodeId::new("node-2"),
+                resources: Resources::new(500, 1024, 0),
+                ordinal: 0,
+            }],
+        }),
+    ] {
+        assert!(!matches!(
+            write_admission_fixture(&council, request).await.unwrap(),
+            CouncilResponse::Refused { .. }
+        ));
+    }
+    // No scheduler runs here, so the placement stays, as it does until the
+    // leader's next pass.
+    let (app, shutdown) = setup_with_auth_leases_events_and_council(
+        vec![admin],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        crate::bun::capabilities::StaticCapabilities::default(),
+        None,
+        None,
+        Some(council.clone()),
+    )
+    .await;
+
+    let (status, body) = post_authenticated(
+        app.clone(),
+        "/v1/nodes/node-2/drain",
+        &plaintext,
+        r#"{"force": true}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let drain: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(drain["phase"], "draining", "{drain}");
+    assert_eq!(drain["blocked"], serde_json::json!([]), "{drain}");
+    assert_eq!(drain["stopping"][0]["ordinal"], 0, "{drain}");
+    assert_eq!(drain["stopping"].as_array().unwrap().len(), 1, "{drain}");
+    assert_eq!(drain["stopped"][0]["blocker"], "managed_volume", "{drain}");
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+}
+
 /// The review of #3090: a cordon and a drain record who set them. A node
 /// whose API has no tokens yet lets every request through with no one to
 /// name, so it refuses both with a reason that says so, not the council's
@@ -14966,6 +15312,285 @@ async fn a_cordon_or_drain_with_no_one_to_name_is_refused_clearly() {
     }
     let desired = council.desired_state().await;
     assert!(desired.cordons.is_empty() && desired.drains.is_empty());
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+}
+
+/// An API with tokens, a council and a gossip membership of `names`.
+async fn setup_with_council_and_members(
+    tokens: Vec<crate::sesame::types::ApiToken>,
+    council: Arc<crate::council::CouncilNode>,
+    names: &[&str],
+) -> (
+    Router,
+    CancellationToken,
+    Arc<RwLock<Vec<NodeMembershipInfo>>>,
+) {
+    setup_with_council_members_and_reports(tokens, council, names, None).await
+}
+
+/// [`setup_with_council_and_members`], with a reporting tree when
+/// `aggregated` is given, as a leader has.
+async fn setup_with_council_members_and_reports(
+    tokens: Vec<crate::sesame::types::ApiToken>,
+    council: Arc<crate::council::CouncilNode>,
+    names: &[&str],
+    aggregated: Option<tokio::sync::watch::Receiver<crate::reporting::aggregator::AggregatedState>>,
+) -> (
+    Router,
+    CancellationToken,
+    Arc<RwLock<Vec<NodeMembershipInfo>>>,
+) {
+    let (cmd_tx, cmd_rx) = mpsc::channel(32);
+    let shutdown = CancellationToken::new();
+    let mut agent = BunAgent::new(
+        MockGrill::new(),
+        PortAllocator::new(30000, 31000),
+        cmd_rx,
+        shutdown.clone(),
+    );
+    tokio::spawn(async move {
+        agent.run().await;
+    });
+    let store = crate::sesame::auth::new_token_store();
+    *store.write().await = tokens;
+    let membership = Arc::new(RwLock::new(
+        names
+            .iter()
+            .map(|name| NodeMembershipInfo {
+                node_id: crate::meat::NodeId::new(*name),
+                address: "127.0.0.1:1".parse().unwrap(),
+                api_advertised: true,
+                jobs: None,
+            })
+            .collect::<Vec<_>>(),
+    ));
+    let app = router_with_upgrade(
+        cmd_tx,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(council),
+        Some(store),
+        None,
+        None,
+        Some(membership.clone()),
+        None,
+        None,
+        9117,
+        None,
+        None,
+        aggregated,
+        "default".to_string(),
+        None,
+        crate::bun::build_runner::BuildSettings::with_timeout(900),
+        crate::cluster::ClusterHttp::plaintext(),
+        5050,
+        "http",
+        256 * 1024 * 1024,
+        false,
+        crate::bun::capabilities::StaticCapabilities::default(),
+        crate::bun::readiness::ReadinessTracker::new(),
+        None,
+        None,
+        None,
+        None,
+    );
+    (app, shutdown, membership)
+}
+
+/// #3098, found by #656's exit test: `relish cordon node-1` on a quickstart
+/// cluster, whose nodes are named `rb-…-1`, got a 404 that didn't say what
+/// the names are. `node-N` is `relish local`'s shorthand and no cluster
+/// name, so the verbs still refuse it, and now name the live nodes.
+/// Uncordon used to answer such a name with success.
+#[tokio::test]
+async fn a_maintenance_verb_given_a_name_no_node_has_names_the_live_nodes() {
+    let (admin, plaintext) = named_user_token("alice", crate::sesame::types::ApiRole::Admin);
+    let council = seeded_council("drain-api-names").await;
+    let (app, shutdown, membership) = setup_with_council_and_members(
+        vec![admin],
+        council.clone(),
+        &["rb-b61a-2", "rb-b61a-1", "rb-b61a-3"],
+    )
+    .await;
+
+    for verb in ["cordon", "drain", "uncordon"] {
+        let (status, body) = post_authenticated(
+            app.clone(),
+            &format!("/v1/nodes/node-1/{verb}"),
+            &plaintext,
+            "",
+            None,
+        )
+        .await;
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::NOT_FOUND, "{verb}: {body}");
+        assert!(
+            body.contains(
+                "no live node named node-1: the live nodes are rb-b61a-1, rb-b61a-2, rb-b61a-3"
+            ),
+            "{verb}: {body}"
+        );
+    }
+    let (status, body) = get_authenticated(app.clone(), "/v1/nodes/node-1/drain", &plaintext).await;
+    let body = String::from_utf8_lossy(&body);
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains("the live nodes are rb-b61a-1"), "{body}");
+    let desired = council.desired_state().await;
+    assert!(desired.cordons.is_empty() && desired.drains.is_empty());
+
+    // A real node that isn't being drained still gets the drain's own answer.
+    let (status, body) =
+        get_authenticated(app.clone(), "/v1/nodes/rb-b61a-1/drain", &plaintext).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(String::from_utf8_lossy(&body).contains("isn't being drained"));
+
+    // A cordoned node that has since gone can still be uncordoned, in one
+    // council entry (#3098).
+    let (status, _) = post_authenticated(
+        app.clone(),
+        "/v1/nodes/rb-b61a-3/drain",
+        &plaintext,
+        "",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    membership
+        .write()
+        .await
+        .retain(|member| member.node_id.0 != "rb-b61a-3");
+    let before = council.desired_state().await.last_applied_log;
+    let (status, body) = post_authenticated(
+        app.clone(),
+        "/v1/nodes/rb-b61a-3/uncordon",
+        &plaintext,
+        "",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let desired = council.desired_state().await;
+    assert!(desired.cordons.is_empty() && desired.drains.is_empty());
+    assert_eq!(
+        desired.last_applied_log.map(|log| log.index),
+        before.map(|log| log.index + 1),
+        "uncordon is one council entry"
+    );
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+}
+
+/// The review of #3134, through the real route. The API's live members
+/// are gossip's `Alive` ones only, and the drain took "not among them" for
+/// "gone". A draining node that misses one probe turns `Suspect`, and its
+/// drain then read `drained` while it still ran everything: `relish drain`
+/// would exit 0 and an operator might power it off. A suspect node's drain
+/// waits for its report; only a node gossip confirms dead has gone.
+#[tokio::test]
+async fn a_suspect_nodes_drain_waits_for_its_report_and_a_dead_nodes_is_drained() {
+    use crate::mustard::state::NodeState;
+    let (admin, plaintext) = named_user_token("alice", crate::sesame::types::ApiRole::Admin);
+    let council = seeded_council("drain-api-suspect").await;
+    // A leader with a reporting tree that has heard from nobody.
+    let (_reports_tx, reports_rx) =
+        tokio::sync::watch::channel(crate::reporting::aggregator::AggregatedState::default());
+    let (app, shutdown, membership) = setup_with_council_members_and_reports(
+        vec![admin],
+        council.clone(),
+        &["n-a", "n-b"],
+        Some(reports_rx),
+    )
+    .await;
+    let known = KnownMembers::default();
+    let app = app.layer(axum::Extension(known.clone()));
+    let roster = |state_of_b: NodeState| {
+        [("n-a", NodeState::Alive), ("n-b", state_of_b)]
+            .into_iter()
+            .map(|(name, state)| RosterMember {
+                info: NodeMembershipInfo {
+                    node_id: crate::meat::NodeId::new(name),
+                    address: "127.0.0.1:1".parse().unwrap(),
+                    api_advertised: true,
+                    jobs: None,
+                },
+                gossip_address: "127.0.0.1:2".parse().unwrap(),
+                state,
+                incarnation: 1,
+                labels: Default::default(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let nobody_retired = std::collections::BTreeSet::new();
+    known
+        .refresh(
+            roster(NodeState::Alive),
+            &nobody_retired,
+            std::time::Instant::now(),
+        )
+        .await;
+
+    let (status, body) =
+        post_authenticated(app.clone(), "/v1/nodes/n-b/drain", &plaintext, "", None).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let read = async || {
+        let (status, body) =
+            get_authenticated(app.clone(), "/v1/nodes/n-b/drain", &plaintext).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+    };
+
+    // One missed probe: gossip suspects n-b, and the API's live list drops it.
+    membership
+        .write()
+        .await
+        .retain(|member| member.node_id.0 != "n-b");
+    known
+        .refresh(
+            roster(NodeState::Suspect),
+            &nobody_retired,
+            std::time::Instant::now(),
+        )
+        .await;
+    let suspect = read().await;
+    assert_eq!(suspect["phase"], "draining", "{suspect}");
+    assert_eq!(suspect["awaiting_report"], true, "{suspect}");
+
+    // Gossip confirms it dead: it runs nothing, and the drain is done.
+    known
+        .refresh(
+            roster(NodeState::Dead),
+            &nobody_retired,
+            std::time::Instant::now(),
+        )
+        .await;
+    let dead = read().await;
+    assert_eq!(dead["phase"], "drained", "{dead}");
+    assert_eq!(dead["awaiting_report"], false, "{dead}");
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+}
+
+/// A refusal names at most eight live nodes, then counts the rest.
+#[tokio::test]
+async fn a_refusal_on_a_large_cluster_names_eight_nodes_and_counts_the_rest() {
+    let (admin, plaintext) = named_user_token("alice", crate::sesame::types::ApiRole::Admin);
+    let council = seeded_council("drain-api-many-names").await;
+    let names: Vec<String> = (0..11).map(|n| format!("n{n:02}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (app, shutdown, _membership) =
+        setup_with_council_and_members(vec![admin], council.clone(), &names).await;
+    let (status, body) =
+        post_authenticated(app, "/v1/nodes/typo/cordon", &plaintext, "", None).await;
+    let body = String::from_utf8_lossy(&body);
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(
+        body.contains("the live nodes are n00, n01, n02, n03, n04, n05, n06, n07 and 3 more"),
+        "{body}"
+    );
     shutdown.cancel();
     council.shutdown().await.unwrap();
 }
