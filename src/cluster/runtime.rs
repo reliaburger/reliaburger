@@ -2180,6 +2180,15 @@ mod tests {
             initialise_bootstrap(&council, members, None, None)
                 .await
                 .unwrap();
+            // Bootstrap returns before the node has elected itself; under
+            // load a write straight after it meets no leader (#3168).
+            let elected = tokio::time::timeout(Duration::from_secs(10), async {
+                while council.current_leader().await != Some(1) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(elected.is_ok(), "the one-node council never led");
             council
                 .write(crate::council::types::RaftRequest::Noop)
                 .await
