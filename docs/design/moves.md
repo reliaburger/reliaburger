@@ -377,13 +377,36 @@ on epochs the new council never handed out. `Moves::epochs` itself is never
 pruned: it stays monotonic, which the fences rely on, and grows by one entry
 per replica ever moved.
 
+## Drains that move volumes (step 4)
+
+`relish drain NODE --move-volumes` (`DrainRecord::move_volumes`) makes
+`drain::classify` sort a volume app into `AppDrain::ColdMoves` instead of
+`Blocked(ManagedVolume)`; a host path still blocks. The drain's planner
+grants such a replica no drain step: it stays placed on the node, and the
+leader's scheduler requests a cold move for it each pass
+(`drain::cold_move_requests`), one per app at a time, to a node the
+scheduler's own filter admits (`passes_filter`, so not cordoned) that
+gossip calls alive, isn't draining or retired, holds no replica of the app
+and hasn't refused this replica's move during the drain (a cancelled move to
+it); the one with the fewest placements. The move says `requested_by: drain
+NODE`. `DrainStatus::moving_cold` lists each such replica with its move id,
+phase, target and when the phase began, until the move completes, including
+after activation; a move waiting for recovery, or released, keeps the drain
+from finishing. A forced drain stops a replica in place and cancels its move
+in the same entry, unless the move has activated, which is never
+interrupted.
+
 ## Open seams
 
 - **The rollout budget** ([#1776](https://github.com/reliaburger/reliaburger/issues/1776)):
   a move is refused while the app has a rollout in flight
   (`AppRollouts::active`), and the leader cancels a move whose app gets a
-  new spec before activation. A move doesn't yet hold a step of its own in
-  the rollout's per-app budget; a drain (#656) that moves replicas will.
+  new spec before activation. Every move holds a step of its own in the
+  app's ledger (#3124's `rollouts.relocating`, `StepHolder::Move { id }`,
+  one unavailable) from its request until it completes, is cancelled or is
+  released, and the admission counts the app's other steps (a drain's)
+  against `max_unavailable`, so a move and a drain never spend the same
+  unit.
   A rollout that starts after activation isn't refused: the target's
   replica may still be starting while the rollout spends `max_unavailable`.
   That shared spending is #656's to settle.

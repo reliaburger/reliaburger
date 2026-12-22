@@ -847,6 +847,18 @@ stays where it is, gained one rule: a placement on a drained node stays if
 its app doesn't move, unless the node has gone, when it's lost like any
 other dead node's.
 
+With cold moves (#657), a volume app needn't wait. `relish drain NODE
+--move-volumes` adds a fourth answer, `AppDrain::ColdMoves`, and the leader's
+scheduler asks the council for a cold move of each such replica, one per
+app at a time, to the emptiest node its own filter admits. It's an opt-in,
+not the default: a cold move stops the app while its volume travels, and
+that's a choice the operator makes, not one a drain makes for them. The
+move holds a step in the same per-app ledger a drain's and a rollout's
+steps spend, so a drain never moves more of an app at once than its
+`max_unavailable`. And the drain isn't done until each move has completed,
+because a move that activated and then failed leaves the replica somewhere
+the operator needs to look.
+
 `--force` changes that for the blocked ones. A forced replica fails `keeps`,
 and the app's replica target drops by one for every forced stop recorded
 against it (`forced_stop_count`). Without that second part, the pass would
