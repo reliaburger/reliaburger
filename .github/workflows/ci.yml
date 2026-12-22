@@ -688,8 +688,10 @@ jobs:
           retention-days: 14
       - name: Run only provisioned Linux tests
         id: linux_root_storage
-        # 9 to 13 minutes in passing runs.
-        timeout-minutes: 20
+        # 9 to 13 minutes in passing runs on the train; over 20 on the 0.4.1
+        # batch, under investigation (#3171). 30 until the cause is known, so
+        # a slow run finishes and leaves its timings.
+        timeout-minutes: 30
         run: |
           choom -n 0 -- scripts/ci/as-root python3 scripts/ci/workflow_adapter.py produce --root . --manifest tests/contracts/manifest.json --gate linux-root-storage --host linux --directory target/contracts/linux/linux-root-storage --commit "$EXPECTED_CHECKOUT_COMMIT" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --github-output "$GITHUB_OUTPUT"
       - name: Restore root-storage evidence ownership
