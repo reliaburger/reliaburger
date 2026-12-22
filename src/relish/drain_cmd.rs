@@ -202,11 +202,7 @@ fn unfinished_reason(status: &DrainStatus) -> String {
         parts.push(count(status.moving.len(), "replica", "still moving"));
     }
     if !status.moving_cold.is_empty() {
-        parts.push(count(
-            status.moving_cold.len(),
-            "volume replica",
-            "moving cold",
-        ));
+        parts.push(count(status.moving_cold.len(), "replica", "moving cold"));
     }
     if !status.stopping.is_empty() {
         parts.push(count(status.stopping.len(), "replica", "still stopping"));
@@ -776,6 +772,27 @@ mod tests {
             "node-2 cordoned by an operator (set by alice): it takes no new work, and what it \
              runs stays (relish drain node-2 moves it)"
         );
+    }
+
+    /// What's left names cold moves as replicas: under D1 a listed move
+    /// may carry no volume.
+    #[test]
+    fn what_is_left_counts_replicas_moving_cold() {
+        let mut status = draining();
+        status.moving_cold = vec![crate::cluster::drain::ColdMoveWorkload {
+            app: AppId::new("web", "default"),
+            ordinal: 0,
+            move_id: Some(crate::moves::MoveId(4)),
+            phase: Some(crate::moves::MovePhase::Active),
+            target: Some("node-3".into()),
+            since_unix_ms: Some(1),
+            requested_by: Some("alice".into()),
+            cause: Some(crate::moves::MoveCause::Operator),
+            waiting: None,
+        }];
+        let left = unfinished_reason(&status);
+        assert!(left.contains("1 replica moving cold"), "{left}");
+        assert!(!left.contains("volume replica"), "{left}");
     }
 
     /// A cold move the drain didn't ask for says who did; one not requested
