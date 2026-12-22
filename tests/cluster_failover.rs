@@ -2997,7 +2997,7 @@ async fn drain_beside_a_slow_rollout(first: usize, kill_leader: bool) {
                     rollouts.active.is_none()
                         && rollouts.relocating.is_empty()
                         && rollouts.history.last().is_some_and(|ended| {
-                            ended.outcome == Some(RolloutOutcome::Completed)
+                            ended.outcome == RolloutOutcome::Completed
                                 && ended.fingerprint == next_fingerprint
                         })
                 });

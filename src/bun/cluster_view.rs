@@ -45,12 +45,14 @@ pub struct ClusterDeployHistory {
     /// whole answer.
     #[serde(default)]
     pub spec_redaction: crate::config::node::SpecRedaction,
-    /// The app's cluster-wide rollouts from the council (#1776), oldest
-    /// first: the last ten that ended, then the one in flight, each with
-    /// its steps. Empty on a node without a council, and in a peer's
-    /// local answer.
+    /// The app's cluster-wide rollouts from the council (#1776) that
+    /// ended, oldest first, as summaries (#3077). Empty on a node without a
+    /// council, and in a peer's local answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub rollouts: Vec<crate::meat::deploy_types::ClusterRollout>,
+    pub rollouts: Vec<crate::meat::deploy_types::RolloutSummary>,
+    /// The app's rollout in flight, with every step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout_in_flight: Option<crate::meat::deploy_types::ClusterRollout>,
     /// Steps of the rollout in flight held by nodes out of the cluster
     /// (#3082): the rest of the rollout waits on them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

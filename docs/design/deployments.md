@@ -776,12 +776,23 @@ aborts with their specs, capped at fifty per app and lost on restart. The
 council's `AppRollouts::released` list holds the last ten distinct specs that
 rolled out healthy on every node; cluster rollback reads it, so `relish
 rollback` survives every node restarting. And from 0.4.1 (#1776) the council
-keeps each app's cluster-wide rollouts, `AppRollouts::history` (the last ten
-that ended) and `active`, each with its kind, version, budget, outcome and
-every node's step: when it was granted, what it spent and when it finished.
-`relish history` prints them under the per-node table (`rollouts` in `-o
-json`), and the leader records each rollout's start, steps and end as
-`deploy` events, which `relish events` and the timeline show. None of them
+keeps each app's cluster-wide rollouts: `active`, with every node's step
+(when it was granted, what it spent and when it finished), and
+`AppRollouts::history`, the last ten that ended, each as a `RolloutSummary`
+(kind, version, budget, times, outcome, and how many steps on how many
+nodes; #3077), since the record is cloned every tick and a daemon app's
+rollout can take a thousand steps. `relish history` prints them under the
+per-node table (`rollouts` and `in_flight` in `-o json`). The leader turns
+every change it reads in the committed record into `deploy` events
+(`RolloutObserver`, #3076), which `relish events` and the timeline show; an
+advance whose write timed out but committed later still gets its events.
+The events are a view, not the record: a new leader's first read is its
+baseline, so what changed before it led has none, and when more than one
+advance commits between two reads some are missing (a step granted and
+finished in between keeps only its finish, a rollout that started and
+ended in between only "started" and "completed", and the finished steps
+of a rollout superseded in between, or trimmed past `ROLLOUT_STEPS_KEPT`,
+none). None of them
 should be confused with the Raft-backed design below, which remains the
 target architecture.
 
