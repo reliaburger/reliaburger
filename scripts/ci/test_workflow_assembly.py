@@ -190,6 +190,9 @@ class WorkflowAssembly(unittest.TestCase):
         # it runs, nextest included; the owner has to expect it in the
         # child's compiler context, or it refuses the run (#3039).
         self.assertEqual(self.w.make_exports(REPO, 'test-linux'), {'CARGO_PROFILE_TEST_DEBUG': '0'})
+        # test-rootless-runc builds the same tests first in the same CI job,
+        # so it exports the same setting (#3171).
+        self.assertEqual(self.w.make_exports(REPO, 'test-rootless-runc'), {'CARGO_PROFILE_TEST_DEBUG': '0'})
         self.assertEqual(self.w.make_exports(REPO, 'test-cluster'), {})
 
     def test_a_goal_conditional_export_applies_only_to_its_goals(self):
@@ -322,6 +325,20 @@ class WorkflowAssembly(unittest.TestCase):
         self.assertEqual(entry['selector_context'], {'profile': 'ci', 'ignored': 'default', 'default_filter': 'honor'})
         self.assertNotIn('--ignore-default-filter', run)
         self.assertNotIn('--test-threads=2', run)
+
+    def test_a_make_owner_run_logs_every_finished_test_as_it_goes(self):
+        # The ci profile prints only leaks, failures and slow tests. A step
+        # killed at its limit then left four lines in execution.log and no
+        # JUnit, so nothing said what had run or for how long (#3171). A
+        # PASS line per test, with its time, lands in the log as it happens.
+        self.root.joinpath('.config').mkdir()
+        self.root.joinpath('.config/nextest.toml').write_text('synthetic expected config')
+        manifest = {'gates': {'portable-darwin': {'command': ['make', 'test-macos'], 'hosts': ['darwin']}},
+                    'contracts': [{'cases': [{'requires': ['portable-darwin'], 'sources': ['src/contract.rs']}]}]}
+        entry = self.w.entry_from_make(self.root, manifest, 'portable-darwin', 'darwin')
+        run, listed = self.w.gates.commands(entry)
+        self.assertIn('--status-level=pass', run)
+        self.assertNotIn('--status-level=pass', listed)
 
     def test_coverage_and_oci_cannot_be_replaced_by_plain_nextest_entry(self):
         for gate in ['portable-linux', 'oci-interruptions']:

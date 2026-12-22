@@ -97,7 +97,10 @@ Ubuntu 26.04, the disk-io fault test finds no block device to throttle.
 `RUN_TMP_PARENT=DIR` moves it. `make test-linux` also builds its tests with
 no debug info (`CARGO_PROFILE_TEST_DEBUG=0`, exported to both the `--no-run`
 prebuild and nextest, so nothing compiles twice): with full debug info the
-lib tests' rustc took about 15.5 GiB and was OOM-killed in a 16 GiB VM. Set
+lib tests' rustc took about 15.5 GiB and was OOM-killed in a 16 GiB VM. `make
+test-rootless-runc` builds the same tests and exports the same setting, since
+CI runs it first in the same target directory: with debug info in only one,
+`make test-linux` compiled everything again (#3171). Set
 `CARGO_PROFILE_TEST_DEBUG=2` for a debugger. CI's contract gate checks that
 the compiler settings nextest sees are the ones it planned for, so it reads
 what a goal's block exports (`make_exports` in

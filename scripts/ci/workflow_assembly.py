@@ -313,7 +313,7 @@ def entry_from_make(root, manifest, gate, host, *, archive_origin=None, archive_
         for name in ('Cargo.toml', 'Cargo.lock', 'tests/contracts/cron/Cargo.toml', 'tests/contracts/cron/Cargo.lock'):
             inputs[name] = c.digest(Path(root) / name)
     entry = dict(gate=gate, host=host, owner_command=owner, selectors=selectors,
-                 run_options=['--no-tests=fail', '--retries=0'], environment=environment,
+                 run_options=['--no-tests=fail', '--retries=0', '--status-level=pass'], environment=environment,
                  inputs=inputs, source_files=source_files,
                  junit_source=('tests/contracts/cron/' if gate == 'optimized-cron' else '') + 'target/nextest/ci/junit.xml',
                  selector_context=dict(profile='ci', ignored='only' if '--run-ignored=only' in selectors else 'default',

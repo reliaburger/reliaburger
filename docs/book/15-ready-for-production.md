@@ -15997,6 +15997,23 @@ it planned for and refused the first run that had the export, saying only
 that the context "changed". The gate now reads the goal's block from the
 `Makefile` and plans for what it exports, and a refusal names each setting
 that differs with both values, so the next one is a one-line diagnosis.
+
+That export had a second victim, and it took a timed-out CI step to find
+it. CI's Ubuntu 24.04 privileged job runs `make test-rootless-runc` first,
+then `make test-linux`, in one checkout and one target directory. Both
+build the same tests. With the export in only one of them, the first built
+everything with debug info and the second built it all again without: 17
+minutes of compiling inside a 20-minute step, and the step died a few
+minutes into its tests (#3171). Cargo keys its build cache on the profile,
+so a different `debug` setting is a different build, and nothing warned. So
+the export now covers both goals, and a test groups the `Makefile`'s
+targets by their `cargo test --no-run` lines and fails when two that
+prebuild alike would get different settings. The same timeout showed a
+second gap: CI's nextest profile prints only failures, leaks and slow
+tests, so the killed run left four lines and no timings. The contract gate
+now runs its nextest with `--status-level=pass`, a line per finished test
+with its time, written to the evidence log as each one ends.
+
 The guard's
 `--sticky` makes the directory sticky and world-writable, as `/tmp`
 is, because `make test-linux` runs as root and its containers may run as
