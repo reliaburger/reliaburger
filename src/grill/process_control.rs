@@ -322,9 +322,16 @@ impl ProcessControl {
                             "process generation changed before preparation",
                         ));
                     }
+                    // A generation nothing started holds no process: the
+                    // owner lock held here proves no owner runs it, and a
+                    // helper still waiting to start it finds a new nonce and
+                    // refuses. A prepare a dropped deploy left queued can
+                    // publish one after the stop that found no owner and
+                    // counted the instance stopped (#3162), so it's replaced,
+                    // not refused for ever.
                     if !matches!(
                         previous.phase,
-                        OwnerPhase::Retired { .. } | OwnerPhase::Cancelled
+                        OwnerPhase::Retired { .. } | OwnerPhase::Cancelled | OwnerPhase::Prepared
                     ) {
                         return Err(io::Error::other(
                             "previous process generation has not retired",
@@ -526,6 +533,16 @@ impl ProcessControl {
             }
             return Ok(current);
         }
+    }
+
+    /// Whether `id` has no owner directory at all: its generation was never
+    /// prepared, or a forget renamed its retired owner away whole. Nothing
+    /// of it can still run (#877, #3162).
+    pub(crate) async fn owner_absent(&self, id: &InstanceId) -> io::Result<bool> {
+        self.run(id, |this, id| {
+            this.load_enumerated(&id).map(|record| record.is_none())
+        })
+        .await
     }
 
     pub(crate) async fn signal(&self, id: &InstanceId, force: bool) -> io::Result<()> {

@@ -752,9 +752,12 @@ pub(super) async fn forward_streamed_to_leader(
             if let Some(content_type) = response.headers().get(axum::http::header::CONTENT_TYPE) {
                 builder = builder.header(axum::http::header::CONTENT_TYPE, content_type);
             }
-            builder
+            let headers = response.headers().clone();
+            let mut relayed = builder
                 .body(axum::body::Body::from_stream(response.bytes_stream()))
-                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+            carry_leader_audit(&headers, &mut relayed);
+            relayed
         }
         Ok(Err(error)) => (
             StatusCode::BAD_GATEWAY,

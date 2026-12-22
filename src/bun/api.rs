@@ -89,7 +89,8 @@ use addresses::{
     addresses_handler,
 };
 pub(crate) use apply::{
-    LEADER_FORWARDED_HEADER, NoLeaderRoute, bind_images, leader_api_url, leader_to_forward_to,
+    AuditedByLeader, FORWARDED_CLIENT_HEADER, LEADER_AUDITED_HEADER, LEADER_FORWARDED_HEADER,
+    NoLeaderRoute, bind_images, carry_leader_audit, leader_api_url, leader_to_forward_to,
     mark_leader_forwarded,
 };
 use apply::{apply_handler, cluster_apply};
@@ -1455,6 +1456,14 @@ pub(super) async fn record_caller_action(
     let (principal, token_name) = audit_principal(auth);
     let mut details = action.details;
     details.insert("token_name".to_string(), token_name);
+    let mut message = action.message;
+    // A request a peer node proved it forwarded: one record, here, naming
+    // both nodes (#3143).
+    if let Some(follower) = crate::bun::audit::forwarded_by() {
+        message = format!("{message}, forwarded by {follower}");
+        details.insert("forwarded_from".to_string(), follower);
+        details.insert("forwarded_to".to_string(), local_node_name(state));
+    }
     write_audit(
         state,
         crate::bun::events::AuditEvent {
@@ -1469,7 +1478,7 @@ pub(super) async fn record_caller_action(
             node: Some(action.node.unwrap_or_else(|| local_node_name(state))),
             source_address: crate::bun::audit::caller_address(),
             details,
-            message: action.message,
+            message,
         },
     )
     .await;
@@ -1487,7 +1496,12 @@ pub(super) async fn write_audit(state: &ApiState, event: crate::bun::events::Aud
         let has_log = store.audit_log().is_some();
         (has_log, store.record_audit(event))
     };
-    if has_log && !receipt.written().await {
+    if !has_log {
+        return;
+    }
+    if receipt.written().await {
+        crate::bun::audit::mark_recorded();
+    } else {
         crate::diag!("bun: audit record {action} is not on disk; the action went ahead");
     }
 }

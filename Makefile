@@ -86,10 +86,16 @@ release: ## Compile all crates (optimised release)
 # RUN_TMP_PARENT=/var/tmp` there. Keep it short on macOS, for the sockets.
 RUN_TMP_PARENT ?= /tmp
 RUN_STARTED = mkdir -p "$(TARGET_DIR)" && date +%s > "$(TARGET_DIR)/test-run-$@-started" && mktemp -d "$(RUN_TMP_PARENT)/rbt.XXXXXX" > "$(TARGET_DIR)/test-run-$@-tmpdir" && chmod 1777 "$$(cat "$(TARGET_DIR)/test-run-$@-tmpdir")"
+# A running Lima VM made without the ignore rule in docs/testing.md forwards
+# its guests' test ports onto this Mac's loopback, where the leases don't
+# reach: a node restarting on a leased port can find it taken (#3080). A
+# warning, not a refusal: the VM may be another session's.
+LIMA_FORWARDS_CHECK = if command -v limactl >/dev/null 2>&1; then limactl list --json 2>/dev/null | python3 scripts/release/lima_forwards.py check-running || true; fi
 RUN_TMPDIR = TMPDIR="$$(cat "$(TARGET_DIR)/test-run-$@-tmpdir")"
 LEFTOVER_CHECK = python3 scripts/ci/leftover_processes.py --since-file "$(TARGET_DIR)/test-run-$@-started" --under "$(TARGET_DIR)" --run-tmpdir-file "$(TARGET_DIR)/test-run-$@-tmpdir"
 TMP_GUARD_RUN = python3 scripts/ci/tmp_leaks.py --parent "$(RUN_TMP_PARENT)" --root-file "$(TARGET_DIR)/test-run-$@-tmpdir" --
 test: warm-executables ## Run the portable suite with nextest (ignored suites are separate), then check that it left no temporary files and no test process outlived it
+	$(LIMA_FORWARDS_CHECK)
 	mkdir -p "$(TARGET_DIR)" && date +%s > "$(TARGET_DIR)/test-run-$@-started"
 	$(TMP_GUARD_RUN) $(NEXTEST) || { $(LEFTOVER_CHECK); exit 1; }
 	$(LEFTOVER_CHECK)
@@ -172,6 +178,7 @@ test-rootless-runc: ## Prove rootless runc networking and port adoption as a non
 	$(LEFTOVER_CHECK)
 
 test-cluster: ## Run all real multi-node cluster acceptance suites and the scripted feature demos
+	$(LIMA_FORWARDS_CHECK)
 	$(RUN_STARTED)
 	$(RUN_TMPDIR) RELIABURGER_CLUSTER_TESTS=1 $(NEXTEST) $(call only_test,cluster_failover) $(call only_test,cluster_gossip) $(call only_test,council_self_healing) $(call only_test,council_disaster_recovery) $(call only_test,placement) $(call only_test,cluster_task_arrays) $(call only_test,registry_durability) $(call only_test,demos) --run-ignored=only -E '(binary(cluster_failover) | binary(cluster_gossip) | binary(council_self_healing) | binary(council_disaster_recovery) | binary(placement) | binary(cluster_task_arrays) | binary(registry_durability) | binary(demos))' || { $(LEFTOVER_CHECK); exit 1; }
 	$(LEFTOVER_CHECK)
@@ -192,16 +199,19 @@ test-hollow: ## Run the 20-node hollow-node harness check (#1401), the 100-node,
 	$(LEFTOVER_CHECK)
 
 test-upgrade: ## Run all real-binary self-upgrade acceptance tests
+	$(LIMA_FORWARDS_CHECK)
 	$(RUN_STARTED)
 	$(RUN_TMPDIR) RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) $(call only_test,self_upgrade) $(call only_test,self_upgrade_cluster) --run-ignored=only -E 'binary(self_upgrade) | binary(self_upgrade_cluster)' || { $(LEFTOVER_CHECK); exit 1; }
 	$(LEFTOVER_CHECK)
 
 test-upgrade-node: ## Run only the single-node self-upgrade tests
+	$(LIMA_FORWARDS_CHECK)
 	$(RUN_STARTED)
 	$(RUN_TMPDIR) RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) $(call only_test,self_upgrade) --run-ignored=only -E 'binary(self_upgrade)' || { $(LEFTOVER_CHECK); exit 1; }
 	$(LEFTOVER_CHECK)
 
 test-upgrade-cluster: ## Run only the cluster self-upgrade tests
+	$(LIMA_FORWARDS_CHECK)
 	$(RUN_STARTED)
 	$(RUN_TMPDIR) RELIABURGER_UPGRADE_TESTS=1 $(NEXTEST) $(call only_test,self_upgrade_cluster) --run-ignored=only -E 'binary(self_upgrade_cluster)' || { $(LEFTOVER_CHECK); exit 1; }
 	$(LEFTOVER_CHECK)

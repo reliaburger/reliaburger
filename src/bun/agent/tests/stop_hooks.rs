@@ -133,6 +133,27 @@ async fn the_configured_signal_arrives_and_a_trapping_workload_exits_within_its_
     );
 }
 
+/// #3162: a replica the runtime never created (a reservation a failed
+/// deploy kept) or has already forgotten has nothing left to stop. Its
+/// retirement counts it stopped. The process runtime used to answer
+/// "failed to stop: No such file or directory", and the deploy retried the
+/// retirement until the lane's case ran out of time.
+#[tokio::test]
+async fn stopping_an_instance_the_process_runtime_never_created_counts_as_stopped() {
+    let root = tempfile::tempdir().unwrap();
+    let owned = ProcessGrill::with_owner(root.path().join("owners"), "/bin/false".into());
+    let plain = ProcessGrill::new();
+    let id = InstanceId("default__never-created-0".into());
+    let stop = InstanceStop::for_policy(None, Duration::from_secs(30));
+    for grill in [&owned, &plain] {
+        let begun = Instant::now();
+        stop_runtime_instance(grill, &id, &stop, CONFIRMATION)
+            .await
+            .unwrap();
+        assert!(begun.elapsed() < CONFIRMATION, "{:?}", begun.elapsed());
+    }
+}
+
 #[tokio::test]
 async fn a_workload_that_ignores_its_signal_is_killed_once_the_grace_runs_out() {
     let dir = tempfile::tempdir().unwrap();

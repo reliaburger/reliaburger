@@ -1,0 +1,16 @@
+jobs-vm-baseline: 60 seconds, concurrency 27 locally; image/executable preparation precedes the window; positive drain follows it
+0.0s: 1 raw successful exits within the window; 0 failures
+5.0s: 79597 raw successful exits within the window; 0 failures
+10.0s: 159193 raw successful exits within the window; 0 failures
+15.0s: 239133 raw successful exits within the window; 0 failures
+20.0s: 319198 raw successful exits within the window; 0 failures
+25.0s: 399288 raw successful exits within the window; 0 failures
+30.0s: 479694 raw successful exits within the window; 0 failures
+35.0s: 560147 raw successful exits within the window; 0 failures
+40.0s: 640494 raw successful exits within the window; 0 failures
+45.0s: 721019 raw successful exits within the window; 0 failures
+50.0s: 801644 raw successful exits within the window; 0 failures
+55.0s: 882194 raw successful exits within the window; 0 failures
+jobs-vm-baseline: 962823 raw successful exits in 60 seconds (16047.0/s)
+0 failures, 0 retries; cleanup verified
+1.4B runs/day extrapolated — not an observed daily total
