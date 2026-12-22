@@ -24,7 +24,9 @@
 # one-node lane's, so the three-node lane goes straight to the profile, and
 # its verdict allows no required case to be skipped.
 #
-# It writes a Markdown record and the logs to the evidence directory. It
+# It writes a Markdown record and the logs to the evidence directory. When
+# a step fails it also prints, to its own stderr, the command that failed,
+# the end of lane.log and the end of each Bun's log (#3159). It
 # needs sudo once, to put bun at /usr/local/bin/bun, where `relish test`'s
 # workload cases run it from; it removes it again if it wasn't there. With
 # --nodes 3 it also uses sudo for the namespaces and their bridge, and Bun
@@ -41,6 +43,8 @@
 #                           directory under /tmp)
 #   --nodes 1|3             one node (default), or three in network namespaces
 set -euo pipefail
+# -E: functions inherit the ERR trap that names a failing command (#3159).
+set -E
 
 usage() { sed -n '3,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
 fail() { printf 'process-runtime: %s\n' "$*" >&2; exit 1; }
@@ -94,6 +98,11 @@ placed_bun=false
 bridge=rbpr0
 namespaces_made=false
 printf 'evidence: %s\nwork: %s\n' "$evidence" "$work"
+# A step sends its output to lane.log, and a failing command ends the lane
+# inside that redirection, so the EXIT trap would write there too. Keep the
+# caller's stdout and stderr on 3 and 4 for it (#3159); a Bun, which
+# outlives the step, gets neither.
+exec 3>&1 4>&2
 
 stage=preparing
 step_started=
@@ -103,15 +112,21 @@ version=
 commit=
 candidate_digest=
 test_summary='not run'
+failed_command=
+# errexit ends the lane at the first failing command, so this is it.
+trap 'failed_command=${failed_command:-"line $LINENO: $BASH_COMMAND"}' ERR
 
 finish() {
     local status=$?
-    trap - EXIT
+    trap - EXIT ERR
+    exec 1>&3 2>&4
     if [ "$status" = 0 ] && [ "$stage" = finished ]; then
         result=PASS
     else
         rows+="| $stage | $(( $(date +%s) - ${step_started:-$(date +%s)} )) s | FAIL ($status) |"$'\n'
-        tail -20 "$evidence/lane.log" >&2 || true
+        printf 'process-runtime: "%s" failed: %s (exit %s)\n' "$stage" "${failed_command:-unknown}" "$status" >&2
+        show_tail "$evidence/lane.log"
+        for log in "$work"/bun*.log; do [ -e "$log" ] && show_tail "$log"; done
     fi
     if [ -n "$bun_pid" ]; then
         "$relish" delete web >/dev/null 2>&1 || true
@@ -124,6 +139,7 @@ finish() {
     {
         printf '# Process runtime lane: %s\n\n' "${version:-unknown}"
         printf -- '- **Result:** %s%s\n' "$result" "$([ "$result" = PASS ] || printf ' (at: %s)' "$stage")"
+        [ "$result" = PASS ] || printf -- '- **Failed command:** `%s`\n' "${failed_command:-unknown}"
         printf -- '- **Candidate:** `%s/candidate.json`, SHA-256 `%s`\n' "$base_url" "${candidate_digest:-unknown}"
         printf -- '- **Commit:** `%s`\n' "${commit:-unknown}"
         printf -- '- **Nodes:** %s\n' "$([ "$nodes" = 3 ] && echo 'three, one per network namespace' || echo one)"
@@ -139,6 +155,11 @@ finish() {
     exit "$status"
 }
 trap finish EXIT
+
+show_tail() { # show_tail FILE: its last 40 lines, on stderr
+    printf -- '--- the last 40 lines of %s\n' "${1##*/}" >&2
+    tail -40 "$1" >&2 || true
+}
 
 # One step: its name, then a command. It runs under errexit, not in a
 # conditional, so the first failing command in it ends the lane; the EXIT
@@ -212,7 +233,7 @@ make_cluster() {
         --passphrase-file "$work/passphrase")
     "$python" "$here/process_runtime.py" config "$config" "$work" "$python"
     export RELIABURGER_CA_CERT=$work/init/identity/root-ca.crt
-    (cd "$work" && exec "$bun" --cluster --runtime process --config "$config" > "$work/bun.log" 2>&1) &
+    (cd "$work" && exec "$bun" --cluster --runtime process --config "$config" > "$work/bun.log" 2>&1 3>&- 4>&-) &
     bun_pid=$!
     within 90 "$relish" status
     RELIABURGER_TOKEN=$("$relish" token create --name lane-admin --role admin -o json \
@@ -323,13 +344,19 @@ make_namespaces() {
     done
 }
 
+# signal_namespace NAMESPACE SIGNAL: signal every process in it. A process
+# can exit between `ip netns pids` listing it and `kill` reaching it. kill
+# then fails, and xargs with it (exit 123), so the caller checks instead that
+# the namespace empties (#3159).
+signal_namespace() {
+    sudo ip netns pids "$1" 2>/dev/null | xargs -r sudo kill "-$2" 2>/dev/null || true
+}
+
 # Stop every process in the namespaces, then remove them and the bridge.
 remove_namespaces() {
     local index signal
     for signal in TERM KILL; do
-        for index in 1 2 3; do
-            sudo ip netns pids "rbpr$index" 2>/dev/null | xargs -r sudo kill "-$signal" 2>/dev/null || true
-        done
+        for index in 1 2 3; do signal_namespace "rbpr$index" "$signal"; done
         [ "$signal" = KILL ] || sleep 5
     done
     for index in 1 2 3; do sudo ip netns del "rbpr$index" 2>/dev/null || true; done
@@ -340,7 +367,7 @@ start_node() { # start_node INDEX LISTEN
     (cd "$work" && exec sudo ip netns exec "rbpr$1" setpriv --reuid="$(id -u)" --regid="$(id -g)" \
         --init-groups env HOME="$HOME" PATH="$PATH" \
         "$bun" --cluster --runtime process --config "$work/n$1.toml" --listen "$2" \
-        >> "$work/bun-$1.log" 2>&1 < /dev/null) &
+        >> "$work/bun-$1.log" 2>&1 < /dev/null 3>&- 4>&-) &
 }
 
 three_alive() {
@@ -366,7 +393,7 @@ make_three_nodes() {
     within 90 in_namespace rbpr1 env RELIABURGER_CA_CERT="$ca" "$relish" status
     token=$(in_namespace rbpr1 env RELIABURGER_CA_CERT="$ca" "$relish" token create \
         --name lane-admin --role admin -o json | "$python" -c 'import json,sys; print(json.load(sys.stdin)["token"])')
-    sudo ip netns pids rbpr1 | xargs -r sudo kill
+    signal_namespace rbpr1 TERM
     within 30 bash -c '[ -z "$(sudo ip netns pids rbpr1)" ]'
     start_node 1 0.0.0.0:9117
     export RELIABURGER_TOKEN=$token RELIABURGER_ENDPOINT=https://10.88.0.1:9117
