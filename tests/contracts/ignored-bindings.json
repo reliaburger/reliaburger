@@ -2716,5 +2716,17 @@
     "function": "draining_with_move_volumes_carries_every_acknowledged_write",
     "binary": "reliaburger::placement",
     "test": "draining_with_move_volumes_carries_every_acknowledged_write"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "drain_exit_on_a_loop_volume_carries_every_acknowledged_write",
+    "binary": "reliaburger::placement",
+    "test": "drain_exit_on_a_loop_volume_carries_every_acknowledged_write"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "btrfs_drain_exit_carries_every_acknowledged_write",
+    "binary": "reliaburger::placement",
+    "test": "btrfs_drain_exit_carries_every_acknowledged_write"
   }
 ]
