@@ -528,6 +528,16 @@ impl ProcessControl {
         }
     }
 
+    /// Whether `id` has no owner directory at all: its generation was never
+    /// prepared, or a forget renamed its retired owner away whole. Nothing
+    /// of it can still run (#877, #3162).
+    pub(crate) async fn owner_absent(&self, id: &InstanceId) -> io::Result<bool> {
+        self.run(id, |this, id| {
+            this.load_enumerated(&id).map(|record| record.is_none())
+        })
+        .await
+    }
+
     pub(crate) async fn signal(&self, id: &InstanceId, force: bool) -> io::Result<()> {
         let nonce = self.record(id).await?.nonce;
         self.run(id, move |this, id| {

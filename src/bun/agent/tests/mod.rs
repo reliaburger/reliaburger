@@ -1241,6 +1241,51 @@ async fn a_failed_replacement_in_place_fails_like_a_first_deploy_not_a_rollout()
     assert!(reported_refusals(&mut agent).await.is_empty());
 }
 
+/// #3162: the process-runtime lane's `resolve_reflects_scale_up`. A
+/// replica of an app with a port exited as it started, so the node had no
+/// pid to record and the fresh deploy failed, leaving the replica owned and
+/// its service registered. The retry replaced it in place, and the
+/// replacement exited as it started too and was discarded: no replica left,
+/// but the service still registered. The next retry found no replica, took
+/// the fresh path and failed on "service … already registered", and
+/// every retry after that did the same, so the app never came back.
+#[tokio::test]
+async fn a_retry_after_replacements_that_exited_as_they_started_reuses_the_service() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    agent.set_records_dir(root.path().join("records"));
+    let web = || {
+        Config::parse(&listening(
+            "[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 1\n",
+        ))
+        .unwrap()
+    };
+    // No pid: each start exited before the node could record it.
+    let first = drain_deploy(&mut agent, web()).await;
+    assert!(
+        matches!(first.last(), Some(ApplyEvent::Error { message, .. })
+            if message.contains("no running process to record")),
+        "{first:?}"
+    );
+    let second = drain_deploy(&mut agent, web()).await;
+    assert!(replaced_in_place(&second), "{second:?}");
+    assert!(
+        matches!(second.last(), Some(ApplyEvent::Error { .. })),
+        "{second:?}"
+    );
+    assert!(web_instances(&agent).is_empty(), "{second:?}");
+
+    // The workload starts and stays up now.
+    grill.set_pid(std::process::id());
+    let retry = drain_deploy(&mut agent, web()).await;
+
+    expect_complete(&retry);
+    assert_eq!(live_web_ids(&agent).len(), 1, "{retry:?}");
+    let service = crate::onion::service_id::ServiceId::new("default", "web");
+    let entry = agent.service_map.resolve(&service).unwrap();
+    assert_eq!(entry.backends.len(), 1, "{entry:?}");
+}
+
 /// #2951 review: a new version replacing never-healthy replicas in place
 /// that fails too is a rollout failure, not a retried first deploy. It's
 /// reported, with nothing rolled back, so the leader marks the version and

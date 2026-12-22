@@ -1703,14 +1703,28 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 reply,
             } => {
                 let service_id = crate::onion::service_id::ServiceId::new(&namespace, &app_name);
-                let result = self
-                    .register_and_publish_service(
+                // Only a fresh deploy registers, so this node owns none of
+                // the app's replicas. The service can still be registered:
+                // an earlier deploy's replicas all went without releasing
+                // it, as a replacement that exited as it started and was
+                // discarded does (#3162). With the same port and firewall it
+                // is this deploy's registration already, published when it
+                // was made; registering again failed every retry with
+                // "already registered".
+                let registered = self.service_map.resolve(&service_id).is_some_and(|entry| {
+                    entry.port == port && entry.firewall_allow_from == firewall
+                });
+                let result = if registered {
+                    Ok(())
+                } else {
+                    self.register_and_publish_service(
                         &service_id,
                         port,
                         firewall,
                         "register_service_app/landed",
                     )
-                    .await;
+                    .await
+                };
                 let _ = reply.send(result);
             }
             DeployOp::RestoreStoppedRouting {
