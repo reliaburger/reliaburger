@@ -423,6 +423,18 @@ pub struct OrphanVolumeObservation {
     pub removing: bool,
 }
 
+/// A node whose move fence keeps its placement reconciler from acting
+/// (#3099 review F1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveFenceObservation {
+    /// Node identifier.
+    pub node_id: String,
+    /// What's wrong.
+    pub problem: crate::moves::fence::FenceProblem,
+    /// Unix seconds since when.
+    pub since: u64,
+}
+
 /// One instance's CPU throttling over a window of its stored history
 /// (#2847): the increase of its cgroup's `cpu.stat` counters, as the
 /// node's metrics store recorded them, so it's there after the peak.
@@ -559,6 +571,8 @@ pub struct ClusterEvidence {
     pub image_collection: Evidence<Vec<ImageCollectionObservation>>,
     /// Managed volumes no app claims any more, on every node.
     pub orphan_volumes: Evidence<Vec<OrphanVolumeObservation>>,
+    /// Nodes whose move fence keeps their placement reconciler from acting.
+    pub move_fence: Evidence<Vec<MoveFenceObservation>>,
     /// Safe public certificate metadata.
     pub certificates: Evidence<Vec<CertificateObservation>>,
     /// Per-node Pickle readiness and redundancy evidence.

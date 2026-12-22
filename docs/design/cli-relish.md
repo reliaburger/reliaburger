@@ -1163,7 +1163,10 @@ There is no `--instance` flag and no `--no-follow` (following is opt-in).
 
 Lists the newest events across the cluster, oldest first (D36): the node relish
 talks to merges its own in-memory events with every live member's, through
-`GET /v1/events`, and names any member that didn't answer on stderr. `--app`
+`GET /v1/events`, and names any member that didn't answer on stderr. Each
+event names the node it's about (`node`) and the node that recorded it
+(`recorder`); events in one second sort by recorder, then sequence, so one
+node's keep their order (#3170). `--app`
 and `--severity` (at least `info`, `warning` or `critical`) filter on each
 node, and `--limit` (default 100) counts matching events. `-o json` prints the
 API's answer. It needs an unscoped token. There's no `--follow`; the TUI's

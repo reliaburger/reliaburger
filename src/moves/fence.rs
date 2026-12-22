@@ -24,6 +24,72 @@ pub const FILE_NAME: &str = "move-fence.json";
 const SCHEMA: u32 = 1;
 const MAX_FENCE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// How many councils a fence remembers having left. A recovery or a
+/// restore is rare, so a handful covers any real history.
+pub const LEFT_KEPT: usize = 16;
+
+/// Whether council generation `candidate` is provably older than `bound`
+/// in the same council's history (#3099 review, round 2): the same root
+/// CA and a lower recovery epoch, or the same root, epoch and recovery id
+/// but no council id where `bound` has one (the council before its first
+/// move). Only a leader whose state lags serves such an answer, and
+/// following it would undo the fence: it may place a replica back on a
+/// source at an epoch the fence gave up, while the target runs it. A
+/// generation that doesn't parse, or differs in root, or has an equal
+/// epoch with another recovery id, isn't provably older: that is #694's
+/// two recoveries, which no order settles.
+///
+/// Generations are [`crate::moves::council_generation`]'s
+/// `root:recovery_epoch:recovery_id:council_id`, with `-` for an id that
+/// isn't set.
+pub fn provably_older(candidate: &str, bound: &str) -> bool {
+    fn parts(generation: &str) -> Option<(&str, u64, &str, &str)> {
+        let mut parts = generation.split(':');
+        let root = parts.next()?;
+        let epoch = parts.next()?.parse().ok()?;
+        let recovery = parts.next()?;
+        let council = parts.next()?;
+        parts
+            .next()
+            .is_none()
+            .then_some((root, epoch, recovery, council))
+    }
+    let (Some(candidate), Some(bound)) = (parts(candidate), parts(bound)) else {
+        return false;
+    };
+    let (root, epoch, recovery, council) = candidate;
+    let (bound_root, bound_epoch, bound_recovery, bound_council) = bound;
+    root == bound_root
+        && (epoch < bound_epoch
+            || (epoch == bound_epoch
+                && recovery == bound_recovery
+                && council == "-"
+                && bound_council != "-"))
+}
+
+/// How many polls in a row may name a council the fence has left before
+/// the node follows it anyway ([`MoveFence::rebind`]). A lagging answer
+/// comes from a leader that hasn't applied the latest entry yet, which
+/// takes it seconds; at one poll every two seconds this is a minute.
+pub const STALE_REBIND_AFTER: u32 = 30;
+
+/// What [`MoveFence::bind`] made of a council generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Binding {
+    /// The fence already follows this council.
+    Same,
+    /// The fence now follows this council. It dropped this many entries
+    /// that belonged to the council it followed before.
+    Bound {
+        /// Entries dropped.
+        dropped: usize,
+    },
+    /// The fence left this council already: the answer that named it came
+    /// from state older than what the node has seen. Nothing changed, and
+    /// the node must not act on it.
+    Stale,
+}
+
 /// The fence: each replica the node gave up, and the epoch it gave it up at.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MoveFence {
@@ -32,6 +98,9 @@ pub struct MoveFence {
     /// another cluster the node's data directory came from) says nothing
     /// about this one's epochs.
     generation: Option<String>,
+    /// The councils the fence followed before, oldest first. Binding is
+    /// one-way: the fence never goes back to one of these.
+    left: Vec<String>,
     retired: BTreeMap<Replica, u64>,
 }
 
@@ -71,19 +140,54 @@ impl MoveFence {
     }
 
     /// Bind the fence to `generation`. A fence bound to another council is
-    /// emptied: its epochs mean nothing here. Returns how many entries it
-    /// dropped, or `None` when nothing changed.
-    pub fn bind(&mut self, generation: &str) -> Option<usize> {
+    /// emptied: its epochs mean nothing here. Binding is one-way: a council
+    /// the fence has left is [`Binding::Stale`], so an answer from lagging
+    /// state can't empty the fence twice (#3099).
+    pub fn bind(&mut self, generation: &str) -> Binding {
         if self.generation.as_deref() == Some(generation) {
-            return None;
+            return Binding::Same;
         }
-        let dropped = if self.generation.is_some() {
-            std::mem::take(&mut self.retired).len()
-        } else {
-            0
+        if self.left.iter().any(|left| left == generation) {
+            return Binding::Stale;
+        }
+        // A fence that never had a council wrote its entries for this one.
+        let Some(previous) = self.generation.replace(generation.to_string()) else {
+            return Binding::Bound { dropped: 0 };
         };
-        self.generation = Some(generation.to_string());
-        Some(dropped)
+        self.left.push(previous);
+        if self.left.len() > LEFT_KEPT {
+            self.left.remove(0);
+        }
+        Binding::Bound {
+            dropped: std::mem::take(&mut self.retired).len(),
+        }
+    }
+
+    /// Whether the fence may ever follow `generation` after leaving it: not
+    /// when it's [`provably_older`] than the council the fence follows.
+    pub fn may_follow(&self, generation: &str) -> bool {
+        self.generation
+            .as_deref()
+            .is_none_or(|bound| !provably_older(generation, bound))
+    }
+
+    /// Bind the fence to `generation` even though it left that council
+    /// once, and empty it. For a node whose answers have named a council
+    /// it left for [`STALE_REBIND_AFTER`] polls in a row: that is no
+    /// lagging answer but the council the cluster now runs (two recoveries
+    /// at one epoch, say, #694), and following it forever as stale would
+    /// leave the node acting on nothing. Returns how many entries it
+    /// dropped.
+    ///
+    /// Never call it for a generation [`provably_older`] than the bound
+    /// one: see [`MoveFence::may_follow`].
+    pub fn rebind(&mut self, generation: &str) -> usize {
+        debug_assert!(self.may_follow(generation));
+        self.left.retain(|left| left != generation);
+        match self.bind(generation) {
+            Binding::Bound { dropped } => dropped,
+            Binding::Same | Binding::Stale => 0,
+        }
     }
 }
 
@@ -93,6 +197,8 @@ struct FenceFile {
     schema: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    left: Vec<String>,
     retired: Vec<Entry>,
 }
 
@@ -101,6 +207,57 @@ struct FenceFile {
 struct Entry {
     replica: Replica,
     epoch: u64,
+}
+
+/// Why a node's move fence keeps its placement reconciler from acting: what
+/// `relish wtf` reports (#3099 review F1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FenceProblem {
+    /// The fence file can't be read, so the node acts on nothing: reading
+    /// it as empty could start a replica the node gave up.
+    Unreadable,
+    /// The leader's answers name a council the fence has left. The node
+    /// skips them, and follows that council anyway after
+    /// [`STALE_REBIND_AFTER`] in a row.
+    StaleCouncil,
+}
+
+// Each node's fence problem and since when (Unix seconds), keyed by node
+// name because a test process runs several nodes side by side. The placement
+// reconciler records it and the diagnostics endpoint reads it, as
+// `moves::serving` does for a source's moves. A `std::sync::Mutex` held only
+// for a map lookup or insert, never across an `.await`.
+static PROBLEMS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, (FenceProblem, u64)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
+
+/// Record how `node`'s fence stands at `now` (Unix seconds): a problem
+/// starts (or continues, keeping when it started) a record, `None` ends it.
+pub fn record_problem(node: &str, problem: Option<FenceProblem>, now: u64) {
+    let mut problems = PROBLEMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match problem {
+        None => {
+            problems.remove(node);
+        }
+        Some(problem) => {
+            let since = match problems.get(node) {
+                Some((same, since)) if *same == problem => *since,
+                _ => now,
+            };
+            problems.insert(node.to_string(), (problem, since));
+        }
+    }
+}
+
+/// `node`'s fence problem and since when, if it has one.
+pub fn problem(node: &str) -> Option<(FenceProblem, u64)> {
+    PROBLEMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(node)
+        .copied()
 }
 
 /// The fence's path in a node's state directory.
@@ -129,6 +286,7 @@ pub fn load(path: &Path) -> std::io::Result<MoveFence> {
     }
     let mut fence = MoveFence {
         generation: file.generation,
+        left: file.left,
         ..MoveFence::default()
     };
     for entry in file.retired {
@@ -148,6 +306,7 @@ pub fn save(path: &Path, fence: &MoveFence) -> std::io::Result<()> {
     let file = FenceFile {
         schema: SCHEMA,
         generation: fence.generation.clone(),
+        left: fence.left.clone(),
         retired: fence
             .retired
             .iter()
@@ -237,15 +396,103 @@ mod tests {
     #[test]
     fn a_fence_from_another_council_is_dropped_and_this_one_kept() {
         let mut fence = MoveFence::default();
-        assert_eq!(fence.bind("c1:0"), Some(0), "an unbound fence binds");
+        assert_eq!(
+            fence.bind("c1:0"),
+            Binding::Bound { dropped: 0 },
+            "an unbound fence binds"
+        );
         fence.retire(&web(0), 4);
-        assert_eq!(fence.bind("c1:0"), None, "the same council changes nothing");
+        assert_eq!(fence.bind("c1:0"), Binding::Same);
         assert_eq!(fence.retired_at(&web(0)), Some(4));
         // The council was recovered from an older backup: its epochs restart.
-        assert_eq!(fence.bind("c1:1"), Some(1));
+        assert_eq!(fence.bind("c1:1"), Binding::Bound { dropped: 1 });
         assert!(fence.allows(&web(0), 0));
         let root = tempfile::tempdir().unwrap();
         save(&path(root.path()), &fence).unwrap();
         assert_eq!(load(&path(root.path())).unwrap().generation(), Some("c1:1"));
+    }
+
+    /// #3099 (R2-2): an answer from a council the fence already left (a
+    /// deposed leader's lagging state) changes nothing, and stays refused
+    /// across a restart.
+    #[test]
+    fn binding_never_goes_back_to_a_council_it_left() {
+        let mut fence = MoveFence::default();
+        fence.bind("old");
+        fence.bind("new");
+        fence.retire(&web(0), 2);
+        assert_eq!(fence.bind("old"), Binding::Stale);
+        assert_eq!(fence.generation(), Some("new"));
+        assert_eq!(fence.retired_at(&web(0)), Some(2), "nothing dropped");
+        let root = tempfile::tempdir().unwrap();
+        save(&path(root.path()), &fence).unwrap();
+        let mut reloaded = load(&path(root.path())).unwrap();
+        assert_eq!(reloaded.bind("old"), Binding::Stale);
+        assert_eq!(reloaded.bind("new"), Binding::Same);
+    }
+
+    #[test]
+    fn a_fence_remembers_only_the_last_councils_it_left() {
+        let mut fence = MoveFence::default();
+        for generation in 0..=LEFT_KEPT + 1 {
+            fence.bind(&generation.to_string());
+        }
+        assert_eq!(fence.left.len(), LEFT_KEPT);
+        assert_eq!(fence.bind("1"), Binding::Stale);
+        assert!(
+            matches!(fence.bind("0"), Binding::Bound { .. }),
+            "forgotten"
+        );
+    }
+
+    /// #3099 review F1: forcing a council the fence left empties the
+    /// fence, follows that council, and remembers the one it left instead.
+    #[test]
+    fn rebinding_follows_a_council_the_fence_left_and_empties_it() {
+        let mut fence = MoveFence::default();
+        fence.bind("winner");
+        fence.bind("loser");
+        fence.retire(&web(0), 3);
+        assert_eq!(fence.bind("winner"), Binding::Stale);
+        assert_eq!(fence.rebind("winner"), 1);
+        assert_eq!(fence.generation(), Some("winner"));
+        assert!(fence.allows(&web(0), 0));
+        assert_eq!(fence.bind("loser"), Binding::Stale);
+        assert_eq!(fence.bind("winner"), Binding::Same);
+    }
+
+    #[test]
+    fn a_fence_problem_keeps_when_it_started_until_it_ends() {
+        let node = "fence-problem-test-node";
+        record_problem(node, Some(FenceProblem::StaleCouncil), 10);
+        record_problem(node, Some(FenceProblem::StaleCouncil), 20);
+        assert_eq!(problem(node), Some((FenceProblem::StaleCouncil, 10)));
+        record_problem(node, Some(FenceProblem::Unreadable), 30);
+        assert_eq!(problem(node), Some((FenceProblem::Unreadable, 30)));
+        record_problem(node, None, 40);
+        assert_eq!(problem(node), None);
+    }
+
+    /// #3099 review round 2: a generation from earlier in the same
+    /// council's history is provably older; one from a recovery at the same
+    /// epoch, or another root, isn't.
+    #[test]
+    fn only_an_earlier_generation_of_the_same_council_is_provably_older() {
+        let bound = "root:2:id:c1";
+        assert!(provably_older("root:1:old:c1", bound), "a lower epoch");
+        assert!(provably_older("root:1:-:-", bound), "a lower epoch");
+        assert!(
+            provably_older("root:2:id:-", bound),
+            "before the first move"
+        );
+        assert!(!provably_older("root:2:other:c1", bound), "#694's split");
+        assert!(!provably_older("root:2:id:c2", bound), "another council id");
+        assert!(!provably_older("other:1:old:c1", bound), "another root");
+        assert!(!provably_older("root:3:new:c1", bound), "newer");
+        assert!(!provably_older("garbled", bound));
+        let mut fence = MoveFence::default();
+        fence.bind(bound);
+        assert!(!fence.may_follow("root:1:old:c1"));
+        assert!(fence.may_follow("root:2:other:c1"));
     }
 }

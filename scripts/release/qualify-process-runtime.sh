@@ -24,7 +24,8 @@
 # one-node lane's, so the three-node lane goes straight to the profile, and
 # its verdict allows no required case to be skipped.
 #
-# It writes a Markdown record and the logs to the evidence directory. When
+# It writes a Markdown record and the logs to the evidence directory, with
+# each node's workload output (workload-logs-N.json, #3165). When
 # a step fails it also prints, to its own stderr, the command that failed,
 # the end of lane.log and the end of each Bun's log (#3159). It
 # needs sudo once, to put bun at /usr/local/bin/bun, where `relish test`'s
@@ -128,6 +129,7 @@ finish() {
         show_tail "$evidence/lane.log"
         for log in "$work"/bun*.log; do [ -e "$log" ] && show_tail "$log"; done
     fi
+    keep_workload_logs
     if [ -n "$bun_pid" ]; then
         "$relish" delete web >/dev/null 2>&1 || true
         kill "$bun_pid" 2>/dev/null || true
@@ -155,6 +157,27 @@ finish() {
     exit "$status"
 }
 trap finish EXIT
+
+# Each node's workload output, from its log store, while its Bun still runs
+# (#3165). A workload that exits as it starts leaves its reason nowhere
+# else: the runtime removes its owner directory, capture files and all.
+# These are the newest rows from `relish test`'s namespaces plus every
+# stderr line, at most the endpoint's 10,000 per node. A node that doesn't
+# answer leaves its error in the file instead.
+workload_logs_sql="SELECT timestamp, namespace, app, instance, stream, line FROM logs \
+WHERE namespace LIKE 'rbtest-%' OR stream = 'stderr' ORDER BY timestamp DESC"
+keep_workload_logs() {
+    local index address
+    [ -n "${RELIABURGER_TOKEN:-}" ] || return 0
+    for index in $(seq "$nodes"); do
+        address=127.0.0.1
+        [ "$nodes" = 1 ] || address=10.88.0.$index
+        curl -sS --fail-with-body --max-time 30 --cacert "$RELIABURGER_CA_CERT" \
+            --header @<(printf 'Authorization: Bearer %s\n' "$RELIABURGER_TOKEN") \
+            --get --data-urlencode "q=$workload_logs_sql" "https://$address:9117/v1/logs/sql" \
+            > "$evidence/workload-logs-$index.json" 2>&1 || true
+    done
+}
 
 show_tail() { # show_tail FILE: its last 40 lines, on stderr
     printf -- '--- the last 40 lines of %s\n' "${1##*/}" >&2

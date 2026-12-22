@@ -22,7 +22,18 @@
 //! - nodes that die outright, their containers with them, and come back
 //!   later or never; the leader's ordinary scheduling re-places a replica
 //!   from a dead node when no move holds it (#657 review, H2);
-//! - the clock jumping past the move deadlines.
+//! - the clock jumping past the move deadlines;
+//! - gossip calling live nodes Suspect, on and off, and the leader judging
+//!   a node down only as the real leader does ([`crate::bun::moves::Watch`]:
+//!   Suspect never counts, Dead only once it has lasted);
+//! - nodes that fill up, so a replica can't start there. The API's fit check
+//!   refuses a move to a node that's full when it's asked (#3099); one that
+//!   fills up later fails the start, the move ends held for recovery, an
+//!   operator resolves it, and ordinary scheduling re-places the replica
+//!   from a node that reported it couldn't start it, as the real leader
+//!   does with a capacity refusal;
+//! - leaders that change faster than the deadlines, which the record's own
+//!   clock caps before activation (#3099, R2-4).
 //!
 //! The invariants, checked after every event:
 //!
@@ -38,7 +49,11 @@
 //! with or without moves, rests on the same assumption: a released replica
 //! is re-placed at the epoch it has, and a node that never gave it up has no
 //! fence to stop it. So "at most one node runs it" holds as long as gossip
-//! only declares dead a node that is (#657 review, R2-1). A volume app
+//! only declares dead a node that is (#657 review, R2-1). The same holds
+//! for a replica the leader re-places from a live node that said it couldn't
+//! start it: the model assumes that node hears it has gone before it could
+//! start the replica from an older assignment, since an epoch can't stop a
+//! node that never gave the replica up (#3099). A volume app
 //! doesn't fail over at all while its home node is merely out of the cluster:
 //! it waits for that node.
 //!
@@ -108,6 +123,10 @@ struct Node {
     dead: bool,
     /// Cut off from the council and the leader.
     cut_off: bool,
+    /// Gossip calls it Suspect for now (it's alive).
+    suspect: bool,
+    /// It has no room: a start there fails before the replica runs.
+    full: bool,
     fence: MoveFence,
     /// The replica's container, which outlives a Bun crash.
     container: Option<Container>,
@@ -137,6 +156,19 @@ struct Leader {
     node: usize,
     reports: BTreeSet<MoveReport>,
     watched: BTreeMap<(u64, MovePhase), u64>,
+    /// When it first saw each node dead, as the real leader keeps it.
+    clocks: crate::bun::moves::Watch,
+}
+
+impl Leader {
+    fn new(node: usize) -> Self {
+        Self {
+            node,
+            reports: BTreeSet::new(),
+            watched: BTreeMap::new(),
+            clocks: crate::bun::moves::Watch::default(),
+        }
+    }
 }
 
 struct Simulation {
@@ -147,6 +179,8 @@ struct Simulation {
     in_flight: Vec<InFlight>,
     step: u64,
     now_ms: u64,
+    /// The instant `now_ms` was at the start, for the leader's clocks.
+    origin: (std::time::Instant, u64),
     faults: bool,
 }
 
@@ -172,6 +206,8 @@ impl Simulation {
                 bun_alive: true,
                 dead: false,
                 cut_off: false,
+                suspect: false,
+                full: false,
                 fence: MoveFence::default(),
                 container: None,
                 assignment: None,
@@ -191,14 +227,11 @@ impl Simulation {
                 owners: vec![0],
             },
             nodes,
-            leader: Some(Leader {
-                node: 0,
-                reports: BTreeSet::new(),
-                watched: BTreeMap::new(),
-            }),
+            leader: Some(Leader::new(0)),
             in_flight: Vec::new(),
             step: 0,
             now_ms: 1_000_000,
+            origin: (std::time::Instant::now(), 1_000_000),
             faults: true,
         }
     }
@@ -337,12 +370,30 @@ impl Simulation {
             .is_some_and(|leader| !self.nodes[leader.node].cut_off && !self.nodes[leader.node].dead)
     }
 
-    fn health(&self, index: usize) -> plan::NodeHealth {
-        if self.nodes[index].dead {
-            plan::NodeHealth::Down
-        } else {
-            plan::NodeHealth::Up
-        }
+    /// The nodes gossip doesn't call dead: alive or suspect. A node cut
+    /// off from the council is suspect at worst; only a dead one is Dead
+    /// (the model's one assumption, above).
+    fn not_dead(&self) -> Vec<NodeId> {
+        use crate::mustard::state::NodeState;
+        (0..NODES)
+            .filter(|index| {
+                let node = &self.nodes[*index];
+                let gossip = if node.dead {
+                    NodeState::Dead
+                } else if node.suspect || node.cut_off {
+                    NodeState::Suspect
+                } else {
+                    NodeState::Alive
+                };
+                // As `run_move_leader` reads its membership.
+                matches!(gossip, NodeState::Alive | NodeState::Suspect)
+            })
+            .map(node_id)
+            .collect()
+    }
+
+    fn instant(&self) -> std::time::Instant {
+        self.origin.0 + std::time::Duration::from_millis(self.now_ms - self.origin.1)
     }
 
     fn leader_tick(&mut self) {
@@ -367,10 +418,20 @@ impl Simulation {
             })
             .cloned()
             .collect();
-        let health: Vec<plan::NodeHealth> = (0..NODES).map(|index| self.health(index)).collect();
+        let not_dead = self.not_dead();
+        let instant = self.instant();
         let Some(leader) = self.leader.as_mut() else {
             return;
         };
+        let health: Vec<plan::NodeHealth> = (0..NODES)
+            .map(|index| {
+                if leader.clocks.down(&node_id(index), &not_dead, instant) {
+                    plan::NodeHealth::Down
+                } else {
+                    plan::NodeHealth::Up
+                }
+            })
+            .collect();
         let mut changes = Vec::new();
         for record in &held {
             let started = *leader
@@ -396,12 +457,31 @@ impl Simulation {
             // A refusal is a stale plan, as in the real leader: plan again.
             let _ = self.commit(&change, target);
         }
-        // Ordinary scheduling: a replica on a dead node that no move holds
-        // goes to a live one, at the epoch it has.
-        if self.nodes[self.council.placed_on].dead && !self.council.moves.holds(&replica()) {
+        // Ordinary scheduling: a replica that no move holds, on a dead node
+        // or on one that reported it couldn't start it, goes to a live one
+        // with room if there is one, at the epoch it has.
+        let placed = &self.nodes[self.council.placed_on];
+        let refused = placed.full && placed.container.is_none();
+        if (placed.dead || refused) && !self.council.moves.holds(&replica()) {
             let live: Vec<usize> = (0..NODES).filter(|i| !self.nodes[*i].dead).collect();
+            let roomy: Vec<usize> = live
+                .iter()
+                .copied()
+                .filter(|i| !self.nodes[*i].full)
+                .collect();
+            let live = if roomy.is_empty() { live } else { roomy };
             if !live.is_empty() {
                 let pick = live[self.rng.below(live.len() as u64) as usize];
+                // The second assumption: a live node that couldn't start
+                // the replica learns it has gone before it could start it
+                // from an older assignment.
+                let from = self.council.placed_on;
+                if refused && !self.nodes[from].dead {
+                    self.nodes[from].assignment = None;
+                    self.in_flight.retain(|flight| {
+                        !matches!(&flight.message, Message::Assignment { to, .. } if *to == from)
+                    });
+                }
                 self.council.placed_on = pick;
                 let epoch = self.council.moves.epoch(&replica()) as usize;
                 self.council.owners.truncate(epoch);
@@ -479,6 +559,11 @@ impl Simulation {
                     }
                 }
                 NodeAction::Start { epoch, .. } => {
+                    // A node with no room refuses the start in its own
+                    // admission, before anything runs.
+                    if self.nodes[index].full {
+                        continue;
+                    }
                     self.check_start(index, epoch);
                     // A start can fail before the process runs, or after.
                     let runs = !(self.faults && self.rng.chance(15));
@@ -598,7 +683,8 @@ impl Simulation {
         match self.rng.below(100) {
             0..=7 => {
                 let target = self.rng.below(NODES as u64) as usize;
-                if self.leader_reachable() {
+                // The API's fit check refuses a target with no room.
+                if self.leader_reachable() && !self.nodes[target].full {
                     let _ = self.commit(
                         &MoveChange::Request {
                             replica: replica(),
@@ -608,6 +694,7 @@ impl Simulation {
                             requested_by: "operator".into(),
                             transport: crate::moves::VolumeTransport::NodeCertificates,
                             at_unix_ms: self.now_ms,
+                            council_id: "model".into(),
                         },
                         target,
                     );
@@ -661,6 +748,19 @@ impl Simulation {
                     self.nodes[index].bun_alive = true;
                 }
             }
+            45..=46 => {
+                let index = self.rng.below(NODES as u64) as usize;
+                self.nodes[index].full = true;
+            }
+            47..=50 => {
+                let index = self.rng.below(NODES as u64) as usize;
+                self.nodes[index].full = false;
+            }
+            51..=56 => {
+                let index = self.rng.below(NODES as u64) as usize;
+                self.nodes[index].suspect = !self.nodes[index].suspect;
+            }
+            57 => self.operator_resolves(),
             _ => {}
         }
     }
@@ -671,11 +771,7 @@ impl Simulation {
                 .filter(|index| !self.nodes[*index].cut_off && !self.nodes[*index].dead)
                 .collect();
             if let Some(index) = candidates.get(self.rng.below(candidates.len() as u64) as usize) {
-                self.leader = Some(Leader {
-                    node: *index,
-                    reports: BTreeSet::new(),
-                    watched: BTreeMap::new(),
-                });
+                self.leader = Some(Leader::new(*index));
             }
         }
     }
@@ -685,6 +781,8 @@ impl Simulation {
         self.now_ms += STEP_MS;
         if self.faults {
             self.fault();
+        } else {
+            self.operator_resolves();
         }
         self.elect();
         self.deliver();
@@ -696,12 +794,41 @@ impl Simulation {
         self.check_one_runs();
     }
 
-    /// The faults stop. Partitions heal and Buns restart; a node that died
-    /// may stay dead, which is the case a move must not pin the replica to.
+    /// An operator resolves the move held for recovery, as `relish move
+    /// resolve` does.
+    fn operator_resolves(&mut self) {
+        if !self.leader_reachable() {
+            return;
+        }
+        let held: Vec<_> = self
+            .council
+            .moves
+            .records
+            .values()
+            .filter(|record| record.phase == MovePhase::RecoveryRequired)
+            .map(|record| (record.id, index_of(&record.target)))
+            .collect();
+        for (id, target) in held {
+            let _ = self.commit(
+                &MoveChange::Resolve {
+                    id,
+                    reason: "resolved by the operator".into(),
+                    at_unix_ms: self.now_ms,
+                },
+                target,
+            );
+        }
+    }
+
+    /// The faults stop. Partitions heal, Buns restart and gossip settles; a
+    /// node that died may stay dead, and one that filled up may stay full,
+    /// which are the cases a move must not pin the replica to. Some live
+    /// node has room.
     fn heal(&mut self) {
         self.faults = false;
         for node in &mut self.nodes {
             node.cut_off = false;
+            node.suspect = false;
             if !node.dead {
                 node.bun_alive = true;
             }
@@ -709,6 +836,11 @@ impl Simulation {
         if self.nodes.iter().all(|node| node.dead) {
             self.nodes[0].dead = false;
             self.nodes[0].bun_alive = true;
+        }
+        if self.nodes.iter().all(|node| node.dead || node.full)
+            && let Some(node) = self.nodes.iter_mut().find(|node| !node.dead)
+        {
+            node.full = false;
         }
     }
 
@@ -783,6 +915,7 @@ fn start_move(simulation: &mut Simulation, target: usize) {
                 requested_by: "operator".into(),
                 transport: crate::moves::VolumeTransport::NodeCertificates,
                 at_unix_ms: at,
+                council_id: "model".into(),
             },
             target,
         )
@@ -853,4 +986,70 @@ fn the_model_reaches_every_outcome() {
     ] {
         assert!(seen.contains(&outcome), "no run ended {outcome}: {seen:?}");
     }
+}
+
+/// Gossip calling the target Suspect on and off never cancels a move or
+/// releases its replica: only Dead that lasts counts as down.
+#[test]
+fn a_target_that_flaps_suspect_still_completes_the_move() {
+    let mut simulation = Simulation::new(13);
+    simulation.heal();
+    start_move(&mut simulation, 2);
+    for _ in 0..60 {
+        simulation.nodes[2].suspect = !simulation.nodes[2].suspect;
+        simulation.tick();
+    }
+    simulation.nodes[2].suspect = false;
+    simulation.settled().unwrap();
+    let record = simulation.council.moves.records.values().next().unwrap();
+    assert_eq!(record.phase, MovePhase::Completed);
+    assert_eq!(simulation.council.placed_on, 2);
+}
+
+/// #3099: a target that fills up after the fit check fails the start. The
+/// move ends held for recovery, the operator resolves it, and ordinary
+/// scheduling re-places the replica on a node with room.
+#[test]
+fn a_target_that_fills_up_after_the_request_doesnt_strand_the_replica() {
+    let mut simulation = Simulation::new(17);
+    simulation.heal();
+    start_move(&mut simulation, 2);
+    simulation.nodes[2].full = true;
+    for _ in 0..(plan::HEALTHY_DEADLINE_MS / STEP_MS + 120) {
+        simulation.tick();
+    }
+    simulation.settled().unwrap();
+    let record = simulation.council.moves.records.values().next().unwrap();
+    assert_eq!(record.phase, MovePhase::Released, "{:?}", record.reason);
+    assert_ne!(simulation.council.placed_on, 2);
+}
+
+/// #3099 (R2-4): a move stuck before activation (its target's Bun is down,
+/// so it never prepares) still cancels when the leader changes every minute,
+/// though no leader watches it for the whole deadline.
+#[test]
+fn a_stuck_move_cancels_though_leaders_change_faster_than_its_deadline() {
+    let mut simulation = Simulation::new(19);
+    simulation.heal();
+    start_move(&mut simulation, 2);
+    let mut cancelled_at = None;
+    let cap = plan::RECORD_CLOCK_MARGIN * plan::PREPARE_DEADLINE_MS / STEP_MS + 600;
+    for tick in 0..cap {
+        simulation.crash_bun(2);
+        if tick % 60 == 0 {
+            simulation.leader = None;
+        }
+        simulation.tick();
+        let record = simulation.council.moves.records.values().next().unwrap();
+        if record.phase == MovePhase::Cancelled {
+            cancelled_at = Some(tick);
+            break;
+        }
+    }
+    let cancelled_at = cancelled_at.expect("the move never ended");
+    assert!(
+        cancelled_at * STEP_MS > plan::PREPARE_DEADLINE_MS,
+        "not before a leader could have watched it the whole deadline"
+    );
+    assert_eq!(simulation.council.placed_on, 0);
 }
