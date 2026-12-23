@@ -233,9 +233,10 @@ pub const RULES: &[DecisionRule] = &[
         kind: DecisionKind::Placement,
         meaning: "a drain started with `--move-volumes` moves a replica with a managed volume \
                   cold, and the leader chose where: among the nodes that are alive, not \
-                  draining, retired or cordoned, that the scheduler's filter admits and that \
-                  hold no replica of the app, the one holding the fewest placements, then the \
-                  first by name. The node the replica's last move was cancelled to sits this \
+                  draining or retired, that hold no replica of the app and that the scheduler \
+                  judges can run one more (labels, readiness, cordons and room, with every \
+                  placement and move already committed counted), the one holding the fewest \
+                  placements, then the first by name. The node the replica's last move was cancelled to sits this \
                   request out, unless it's the only one left",
         evidence: &[
             (
@@ -264,8 +265,9 @@ pub const RULES: &[DecisionRule] = &[
         evidence: &[
             (
                 "<instance>",
-                "why, in the leader's words: every other node is down, draining, cordoned, \
-                 retired, full or already holds the app",
+                "why, in the leader's words: every other node is down, draining, retired or \
+                 already holds the app, or what the scheduler said of each node that was \
+                 left",
             ),
             ("draining", "the draining node the replica is on"),
         ],
