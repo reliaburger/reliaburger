@@ -18,16 +18,17 @@ tokens               ok
 namespace-isolation  ok
 backups              ok
 crashloops           ok
+orphaned-workloads   ok
 services             ok
 replicas             ok
 deploys              ok
 alerts               ok
 cpu-throttling       ok
 
-Summary: 0 critical, 1 warning, 0 unknown, 16 OK
+Summary: 0 critical, 1 warning, 0 unknown, 17 OK
 
 --short
-Summary: 0 critical, 1 warning, 0 unknown, 16 OK
+Summary: 0 critical, 1 warning, 0 unknown, 17 OK
 WARNING [drain-timed-out] node node-3's drain timed out with work left; it stays cordoned (node.node-3)
   next: the timeout stopped nothing, and what can move carries on: `relish drain status node-3` lists what's left; `relish drain node-3 --force` stops what can't move and leaves its data on the node, or `relish uncordon node-3` gives up the drain
 

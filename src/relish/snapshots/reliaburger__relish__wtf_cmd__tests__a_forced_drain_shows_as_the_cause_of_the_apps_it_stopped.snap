@@ -20,14 +20,15 @@ tokens               ok
 namespace-isolation  ok
 backups              ok
 crashloops           ok
+orphaned-workloads   ok
 deploys              ok
 alerts               ok
 cpu-throttling       ok
 
-Summary: 1 critical, 3 warning, 0 unknown, 14 OK
+Summary: 1 critical, 3 warning, 0 unknown, 15 OK
 
 --short
-Summary: 1 critical, 3 warning, 0 unknown, 14 OK
+Summary: 1 critical, 3 warning, 0 unknown, 15 OK
 CRITICAL [no-backends] service db/default has no healthy backends (app.db/default)
   caused by: [drain-forced-stops] node.node-3
   next: the app isn't broken, a forced drain stopped it: its data is still on node-3, and `relish uncordon node-3` starts it there again once the maintenance is done (`relish drain status node-3` shows the drain)
