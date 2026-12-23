@@ -256,6 +256,13 @@ pub struct ReplicaObservation {
     /// [`super::findings::SIDECAR_CRASH_LOOP_RESTARTS`] restarts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub crashing_sidecars: Vec<SidecarObservation>,
+    /// Sidecars beside a running instance that are down short of a crash
+    /// loop (#1315): failing their own health check (`not_ready`), or in
+    /// backoff or restarting after fewer restarts than
+    /// [`super::findings::SIDECAR_CRASH_LOOP_RESTARTS`]. `relish status`
+    /// warns about each, so `wtf` names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub down_sidecars: Vec<SidecarObservation>,
     /// Instances whose health is worth a look (#634): starting, not
     /// ready, or withdrawn at least once in the last hour.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

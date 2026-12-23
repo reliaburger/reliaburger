@@ -575,6 +575,12 @@ pub const FINDINGS: &[FindingKind] = &[
         }],
     },
     FindingKind {
+        id: "sidecar-down",
+        severities: WARNING,
+        meaning: "an app runs, but a sidecar beside one of its instances is down: failing its own health check, or restarting short of a crash loop",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "quota-blocked",
         severities: WARNING,
         meaning: "an app isn't placed because its namespace quota has no room",

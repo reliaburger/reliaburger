@@ -486,6 +486,12 @@ pub struct SidecarSpec {
     /// How long `pre_stop` may run. 30 s when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_stop_timeout: Option<crate::grill::stop::StopDuration>,
+    /// A health check of its own (#1315), written as an app's `[health]`.
+    /// Its app starts only once it has passed, and it's restarted on its
+    /// own once it has failed for `restart_after`. A network check names
+    /// its `port`: a sidecar has none of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<HealthSpec>,
 }
 
 /// Ingress configuration for external traffic routing.

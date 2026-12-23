@@ -114,6 +114,7 @@ mod retirement;
 mod routing;
 mod runtime_inventory;
 mod scale_in_place;
+mod sidecar_health;
 mod sidecars;
 mod signal_faults;
 mod startup_recovery;
@@ -2261,6 +2262,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.run_health_checks().await;
         self.begin_state_sweep();
         self.relaunch_due_sidecars();
+        self.probe_due_sidecars();
         self.drive_pending_restarts().await;
         self.expire_faults().await;
         self.reconcile_firewall().await;

@@ -349,6 +349,7 @@ pub const CHECKS: &[CheckKind] = &[
             "launch-failed",
             "sidecar-refused",
             "sidecar-crash-loop",
+            "sidecar-down",
             "quota-blocked",
             "volume-home-away",
             "replicas-unknown",

@@ -823,6 +823,7 @@ fn collect_replicas(
             let mut launch_failures = Vec::new();
             let mut refused_sidecars = Vec::new();
             let mut crashing_sidecars = Vec::new();
+            let mut down_sidecars = Vec::new();
             let mut health = Vec::new();
             let mut never_ready = Vec::new();
             for node in collected {
@@ -891,25 +892,22 @@ fn collect_replicas(
                             })
                         }),
                 );
-                crashing_sidecars.extend(
-                    own()
-                        .filter(|instance| instance.has_live_process())
-                        .flat_map(|instance| &instance.sidecars)
-                        .filter(|sidecar| {
-                            matches!(
-                                sidecar.state,
-                                crate::bun::agent::SidecarState::Backoff
-                                    | crate::bun::agent::SidecarState::Restarting
-                            ) && sidecar.restart_count
-                                >= super::findings::SIDECAR_CRASH_LOOP_RESTARTS
-                        })
-                        .map(|sidecar| SidecarObservation {
-                            node: node.node_id.clone(),
-                            sidecar: sidecar.id.clone(),
-                            state: sidecar.state,
-                            restart_count: sidecar.restart_count,
-                        }),
-                );
+                for sidecar in own()
+                    .filter(|instance| instance.has_live_process())
+                    .flat_map(|instance| &instance.sidecars)
+                {
+                    let observed = || SidecarObservation {
+                        node: node.node_id.clone(),
+                        sidecar: sidecar.id.clone(),
+                        state: sidecar.state,
+                        restart_count: sidecar.restart_count,
+                    };
+                    match sidecar_trouble(sidecar) {
+                        Some(SidecarTrouble::CrashLoop) => crashing_sidecars.push(observed()),
+                        Some(SidecarTrouble::Down) => down_sidecars.push(observed()),
+                        None => {}
+                    }
+                }
                 launch_failures.extend(
                     instances
                         .iter()
@@ -955,6 +953,7 @@ fn collect_replicas(
                 launch_failures,
                 refused_sidecars,
                 crashing_sidecars,
+                down_sidecars,
                 health,
                 never_ready,
                 cpu_autoscale: desired.cpu_autoscale,
@@ -1615,8 +1614,73 @@ fn unix_seconds() -> u64 {
         .as_secs()
 }
 
+/// Why `wtf` names a sidecar beside a running instance (#1315).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidecarTrouble {
+    /// In backoff or restarting after
+    /// [`super::findings::SIDECAR_CRASH_LOOP_RESTARTS`] restarts or more.
+    CrashLoop,
+    /// Down short of that: failing its health check, or in backoff or
+    /// restarting after fewer restarts. `relish status` counts it as down.
+    Down,
+}
+
+/// What's wrong with `sidecar`, if anything. A refused sidecar has a
+/// finding of its own (`sidecar-refused`).
+fn sidecar_trouble(sidecar: &crate::bun::agent::SidecarStatus) -> Option<SidecarTrouble> {
+    use crate::bun::agent::SidecarState;
+    match sidecar.state {
+        SidecarState::Backoff | SidecarState::Restarting
+            if sidecar.restart_count >= super::findings::SIDECAR_CRASH_LOOP_RESTARTS =>
+        {
+            Some(SidecarTrouble::CrashLoop)
+        }
+        SidecarState::Backoff | SidecarState::Restarting | SidecarState::NotReady => {
+            Some(SidecarTrouble::Down)
+        }
+        SidecarState::Starting | SidecarState::Running | SidecarState::Stopped => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// #1315: every sidecar `relish status` counts as down beside a running
+    /// instance is named by `wtf`: a crash loop from three restarts, the
+    /// rest as down. Running, starting and stopped ones aren't trouble.
+    #[test]
+    fn each_sidecar_status_counts_as_down_is_named() {
+        use crate::bun::agent::{SidecarState, SidecarStatus};
+        let sidecar = |state, restart_count| SidecarStatus {
+            name: "proxy".to_string(),
+            id: "default__web-0__sidecar-proxy".to_string(),
+            state,
+            restart_count,
+            refused: None,
+        };
+        let threshold = super::super::findings::SIDECAR_CRASH_LOOP_RESTARTS;
+        for state in [SidecarState::Backoff, SidecarState::Restarting] {
+            assert_eq!(
+                super::sidecar_trouble(&sidecar(state, threshold)),
+                Some(super::SidecarTrouble::CrashLoop)
+            );
+            assert_eq!(
+                super::sidecar_trouble(&sidecar(state, 0)),
+                Some(super::SidecarTrouble::Down)
+            );
+        }
+        assert_eq!(
+            super::sidecar_trouble(&sidecar(SidecarState::NotReady, 0)),
+            Some(super::SidecarTrouble::Down)
+        );
+        for state in [
+            SidecarState::Running,
+            SidecarState::Starting,
+            SidecarState::Stopped,
+        ] {
+            assert_eq!(super::sidecar_trouble(&sidecar(state, 9)), None);
+        }
+    }
+
     use super::*;
     use crate::bun::diagnostics::{
         CpuThrottleEvidence, DiagnosticSource, DiskUsageEvidence, PublicCertificateMetadata,

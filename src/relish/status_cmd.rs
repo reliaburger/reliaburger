@@ -642,9 +642,10 @@ mod tests {
     }
 
     /// #1315: sidecars show on the instances line, and one that's down
-    /// beside a running instance is a note naming where they're listed.
+    /// beside a running instance is a problem naming where they're listed:
+    /// the cluster isn't healthy while it is (maintainer, 19 Dec 2026).
     #[test]
-    fn a_sidecar_down_beside_its_instance_is_a_note_naming_the_instance_list() {
+    fn a_sidecar_down_beside_its_instance_is_a_problem_naming_the_instance_list() {
         let mut summary = healthy();
         let instances = summary.instances.value.as_mut().unwrap();
         instances.sidecars_running = 8;
@@ -663,11 +664,16 @@ mod tests {
         instances.sidecars_running = 7;
         instances.sidecars_down = 1;
         let data = status_data(summary, checked(0, 0));
-        let noted = line(&data);
-        assert_eq!(noted.text, "9 of 9 running; 7 sidecars running, 1 down");
-        assert_eq!(noted.mark, Mark::Note);
-        assert_eq!(noted.next.as_deref(), Some(verdict::INSTANCES_HINT));
-        assert_eq!(data.verdict, Verdict::Healthy, "a note isn't a problem");
+        let flagged = line(&data);
+        assert_eq!(flagged.text, "9 of 9 running; 7 sidecars running, 1 down");
+        assert_eq!(flagged.mark, Mark::Problem);
+        assert_eq!(flagged.next.as_deref(), Some(verdict::INSTANCES_HINT));
+        assert_eq!(
+            data.verdict,
+            Verdict::Degraded,
+            "a sidecar down is a problem"
+        );
+        insta::assert_snapshot!(render(&data, false));
     }
 
     #[test]
