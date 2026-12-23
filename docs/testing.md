@@ -97,8 +97,15 @@ Ubuntu 26.04, the disk-io fault test finds no block device to throttle.
 `RUN_TMP_PARENT=DIR` moves it. `make test-linux` also builds its tests with
 no debug info (`CARGO_PROFILE_TEST_DEBUG=0`, exported to both the `--no-run`
 prebuild and nextest, so nothing compiles twice): with full debug info the
-lib tests' rustc took about 15.5 GiB and was OOM-killed in a 16 GiB VM. Set
-`CARGO_PROFILE_TEST_DEBUG=2` for a debugger.
+lib tests' rustc took about 15.5 GiB and was OOM-killed in a 16 GiB VM. `make
+test-rootless-runc` builds the same tests and exports the same setting, since
+CI runs it first in the same target directory: with debug info in only one,
+`make test-linux` compiled everything again (#3171). Set
+`CARGO_PROFILE_TEST_DEBUG=2` for a debugger. CI's contract gate checks that
+the compiler settings nextest sees are the ones it planned for, so it reads
+what a goal's block exports (`make_exports` in
+`scripts/ci/workflow_assembly.py`) and refuses a block it can't read; a
+refusal names each setting that differs, with both values.
 
 The same rule holds for every target that builds before its tests. `make
 test-linux` needs `debug/bun` with the `ebpf` feature
@@ -2526,7 +2533,16 @@ The usual causes, and their fixes:
 - **A background task that outlives its directory.** A task still running
   when the test's `TempDir` drops (a task-array leader loop, a blocking
   write in flight) creates its files again after the delete. Stop the task
-  and await it before the directory goes, or, where the fixture can't, use
+  and await it before the directory goes. A wired cluster node
+  (`start_wired_node` in [`tests/support/cluster.rs`](../tests/support/cluster.rs))
+  does this when it drops: it cancels itself and waits for its placement
+  reconciler, its council's stop and its other tasks, so declare a test's
+  `TempDir` before its nodes and they stop writing before it goes
+  ([#3145](https://github.com/reliaburger/reliaburger/issues/3145)). Its
+  task arrays are the exception: attempts carry on after a node stops, as
+  Bun's do, and so do the node syncs its leader loop started, so
+  `tests/cluster_task_arrays.rs` keeps them under the process's scratch
+  root (`task_array_root`). Where the fixture can't stop its tasks, use
   `process_scratch_dir()` from
   [`tests/support/process_scratch.rs`](../tests/support/process_scratch.rs)
   (`crate::process_scratch` in the library's tests; `ScratchDir` stands in
@@ -2537,6 +2553,14 @@ The usual causes, and their fixes:
   upload leaves Pickle's `initiate_upload` blocking task to create the
   upload file after the test. `tests/placement.rs` keeps its nodes there too, because its restart tests
   start a node again on the directory a stopped one left.
+- **A mount beneath the directory.** A Bun that runs as root mounts a tmpfs
+  for each workload's identity beneath its volumes directory, and a killed
+  Bun leaves them mounted. `remove_dir_all` can't remove a mount point, and
+  `TempDir`'s drop ignores the error. End the fixture's clean-up with
+  `clear_fixture_dir` from
+  [`tests/support/fixture_dir.rs`](../tests/support/fixture_dir.rs), which
+  unmounts everything beneath the root, deepest first, then removes it
+  ([#3151](https://github.com/reliaburger/reliaburger/issues/3151)).
 - **A detached helper that a child process leaves behind.** `git commit`
   starts `git maintenance run --auto --detach`, which repacked a fresh
   `relish agent patch init` workspace a second after `relish` exited and
@@ -2558,10 +2582,7 @@ and installer tools that macOS assesses once per content
 They go in `$RELIABURGER_SHARED_TMPDIR`, which the guard sets to your own
 `$TMPDIR`; each is one directory per user that doesn't grow from run to run.
 
-The gated suites (`make test-cluster`, `test-slow`, `test-linux` and the
-rest) don't run under the guard. Their fixtures keep a failed run's
-directory for its evidence: the Linux root suites print the fixture path and
-remove it only when the test passes. Note that macOS's `mktemp` with no
+Note that macOS's `mktemp` with no
 template ignores `$TMPDIR`, so a shell script's leak escapes the guard; give
 it a template, `mktemp -d "${TMPDIR:-/tmp}/name.XXXXXX"`.
 

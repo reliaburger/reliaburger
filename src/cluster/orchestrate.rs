@@ -355,6 +355,9 @@ pub fn spawn_leader_scheduler(
         // Why each replica a drain would move cold waits, as last logged.
         let mut cold_move_waits: std::collections::BTreeMap<String, String> =
             std::collections::BTreeMap::new();
+        // The rollout records this leader has seen committed, which it turns
+        // into events (#3076). A new leader's first read is its baseline.
+        let mut rollout_observer = super::rollout::RolloutObserver::default();
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
         'tick: loop {
             let capacity_request = tokio::select! {
@@ -378,6 +381,7 @@ pub fn spawn_leader_scheduler(
             was_leader = is_leader;
             if !is_leader {
                 carried_reports = super::rollout::CarriedReports::default();
+                rollout_observer = super::rollout::RolloutObserver::default();
                 seen_cordons = None;
                 // Only the leader judges the replicated ledger.
                 withdrawal_ledger_gauge().clear();
@@ -390,6 +394,7 @@ pub fn spawn_leader_scheduler(
             }
 
             let desired = council.desired_state().await;
+            record_rollout_events(&mut rollout_observer, &desired, events.as_ref()).await;
             let cordon_changes = cordon_changes_since(&mut seen_cordons, &desired.cordons);
             record_cordon_events(&cordon_changes, events.as_ref()).await;
             let mut members = membership_rx.borrow().clone();
@@ -543,25 +548,19 @@ pub fn spawn_leader_scheduler(
                 for advance in &advances {
                     crate::diag!("scheduler: {}", super::rollout::describe_advance(advance));
                 }
-                let request = RaftRequest::RolloutsAdvanced {
-                    advances: advances.clone(),
-                };
-                let committed = match council.write_within(SCHEDULER_WRITE_TIMEOUT, request).await {
+                let request = RaftRequest::RolloutsAdvanced { advances };
+                match council.write_within(SCHEDULER_WRITE_TIMEOUT, request).await {
                     // Some apps' advances may still have applied.
                     Ok(CouncilResponse::Refused { reason }) => {
                         crate::diag!("scheduler: {reason}");
-                        true
                     }
-                    Ok(_) => true,
-                    Err(e) => {
-                        crate::diag!("scheduler: failed to advance rollouts: {e}");
-                        false
-                    }
-                };
-                if committed {
-                    let after = council.desired_state().await;
-                    record_rollout_events(&advances, &desired, &after, events.as_ref()).await;
+                    Ok(_) => {}
+                    // It may still commit: the events come from the record
+                    // whenever it does (#3076).
+                    Err(e) => crate::diag!("scheduler: failed to advance rollouts: {e}"),
                 }
+                let after = council.desired_state().await;
+                record_rollout_events(&mut rollout_observer, &after, events.as_ref()).await;
             }
 
             let alive: HashSet<NodeId> = alive.into_iter().collect();
@@ -655,6 +654,17 @@ pub fn spawn_leader_scheduler(
                             &request.apps,
                         );
                         let _ = request.response.send(Ok(forecast));
+                        continue 'tick;
+                    }
+                    Some(super::capacity::SchedulerRequest::MoveFit(request)) => {
+                        let fit = move_fit(
+                            cache,
+                            &desired,
+                            dns_required,
+                            &request.app_id,
+                            &request.target,
+                        );
+                        let _ = request.response.send(fit);
                         continue 'tick;
                     }
                     Some(super::capacity::SchedulerRequest::Admit(request)) => Some(*request),
@@ -814,6 +824,95 @@ pub fn spawn_leader_scheduler(
         }
     });
     admission
+}
+
+/// Whether `target` can take one more replica of `app` (#3099): `cache` as
+/// the real pass starts from it, with every committed placement reserved,
+/// and every replica moving in before activation reserved on its target,
+/// judged as the pass judges any node. A move checks its target with it
+/// when it's requested, so a target that can't run the replica refuses
+/// the move rather than failing to start it after activation.
+///
+/// It's stricter than the pass in one way (#3099 review, F3): the pass may
+/// place a replica in room only job work holds, since job work yields to an
+/// app (#1967), and this counts that room as taken. It never admits what
+/// the pass would refuse. Each question costs the scheduling loop one tick,
+/// as a forecast does (F4); moves are admin-only and rare, but a drain that
+/// asks in bulk should ask once for all its targets.
+pub fn move_fit(
+    mut cache: ClusterStateCache,
+    desired: &crate::council::types::DesiredState,
+    dns_required: bool,
+    app: &crate::meat::types::AppId,
+    target: &NodeId,
+) -> Result<(), super::capacity::MoveFitError> {
+    reserve_for_moves(&mut cache, desired);
+    reserved_move_fit(&cache, desired, dns_required, app, target)
+}
+
+/// Reserve in `cache` what [`move_fit`] counts as taken: every committed
+/// placement, and every replica moving in before activation on its target.
+pub fn reserve_for_moves(
+    cache: &mut ClusterStateCache,
+    desired: &crate::council::types::DesiredState,
+) {
+    crate::meat::admission::reserve_commitments(cache, desired);
+    // A replica moving in is committed to its source until activation, so
+    // reserve it on its target too: two moves to one tight node can't both
+    // fit (#3099 review, F2).
+    for record in desired.moves.live() {
+        if record.phase.activated() {
+            continue;
+        }
+        reserve_move_target(cache, desired, &record.replica, &record.target);
+    }
+}
+
+/// Reserve one replica of a move on its target, as [`reserve_for_moves`]
+/// does for every live move.
+pub fn reserve_move_target(
+    cache: &mut ClusterStateCache,
+    desired: &crate::council::types::DesiredState,
+    replica: &crate::moves::Replica,
+    target: &NodeId,
+) {
+    if let Some(moving) = desired.apps.get(&replica.app) {
+        cache.reserve_committed_instance(
+            target,
+            &replica.app,
+            replica.ordinal,
+            scheduler_resources(moving),
+        );
+    }
+}
+
+/// [`move_fit`] against a cache [`reserve_for_moves`] has already
+/// reserved, so a caller judging many targets builds it once.
+pub fn reserved_move_fit(
+    cache: &ClusterStateCache,
+    desired: &crate::council::types::DesiredState,
+    dns_required: bool,
+    app: &crate::meat::types::AppId,
+    target: &NodeId,
+) -> Result<(), super::capacity::MoveFitError> {
+    use super::capacity::MoveFitError;
+    let spec = desired
+        .apps
+        .get(app)
+        .ok_or_else(|| MoveFitError::NoApp(app.clone()))?;
+    let requirements = crate::meat::filter::WorkloadRequirements::for_app(spec, dns_required);
+    let refusal = match cache.get_node(target) {
+        None => Some(crate::meat::filter::NodeRefusal::Unreported),
+        Some(node) => crate::meat::filter::node_refusal(&requirements, cache, node),
+    };
+    match refusal {
+        None => Ok(()),
+        Some(reason) => Err(MoveFitError::Unfit {
+            app: app.clone(),
+            target: target.clone(),
+            reason: Box::new(reason),
+        }),
+    }
 }
 
 /// The scheduler's dry run for a proposal (#1682): the placement pass run
@@ -1271,45 +1370,38 @@ fn provenance_events(
         .collect()
 }
 
-/// Record, on this node, the events of every advance in `advances` the
-/// council applied (#1776): those whose app's rollout record moved from
-/// the generation the advance was planned from (in `before`) to the next
-/// (in `after`).
+/// Record, on this node, the rollout events between the last committed
+/// record the leader read and `desired` (#3076): read from the record, so
+/// an advance whose write timed out and committed later still has its
+/// events.
 async fn record_rollout_events(
-    advances: &[crate::meat::deploy_types::RolloutAdvance],
-    before: &crate::council::types::DesiredState,
-    after: &crate::council::types::DesiredState,
+    observer: &mut super::rollout::RolloutObserver,
+    desired: &crate::council::types::DesiredState,
     events: Option<&Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
 ) {
+    let found = observer.observe(desired);
     let Some(events) = events else {
         return;
     };
+    if found.is_empty() {
+        return;
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or_default();
     let mut store = events.write().await;
-    for advance in advances {
-        let applied = after
-            .rollouts
-            .get(&advance.app_id)
-            .is_some_and(|rollouts| rollouts.generation == advance.generation + 1);
-        if !applied {
-            continue;
-        }
-        let planned_from = before.rollouts.get(&advance.app_id);
-        for event in super::rollout::rollout_events(advance, planned_from) {
-            store.record_with_details(
-                now,
-                crate::bun::events::EventKind::Deploy,
-                crate::bun::events::EventSeverity::Info,
-                Some(advance.app_id.name.clone()),
-                Some(advance.app_id.namespace.clone()),
-                event.node,
-                event.message,
-                event.details,
-            );
-        }
+    for (app_id, event) in found {
+        store.record_with_details(
+            now,
+            crate::bun::events::EventKind::Deploy,
+            crate::bun::events::EventSeverity::Info,
+            Some(app_id.name.clone()),
+            Some(app_id.namespace.clone()),
+            event.node,
+            event.message,
+            event.details,
+        );
     }
 }
 
@@ -3877,9 +3969,25 @@ fn spawn_placement_reconciler_with_io_timeout(
             .await
             .map_err(std::io::Error::other)
             .and_then(|result| result);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or_default();
             match loaded {
-                Ok(guard) => break guard,
-                Err(error) => crate::diag!("orchestrator: cannot load the move fence: {error}"),
+                Ok(guard) => {
+                    crate::moves::fence::record_problem(&node_name, None, now);
+                    break guard.reporting_as(&node_name);
+                }
+                Err(error) => {
+                    // `relish wtf` names the node: until the file reads, it
+                    // acts on no placement at all.
+                    crate::moves::fence::record_problem(
+                        &node_name,
+                        Some(crate::moves::fence::FenceProblem::Unreadable),
+                        now,
+                    );
+                    crate::diag!("orchestrator: cannot load the move fence: {error}")
+                }
             }
             tokio::select! {
                 _ = shutdown.cancelled() => return,
@@ -3969,7 +4077,7 @@ fn spawn_placement_reconciler_with_io_timeout(
             // acting on anything, and leave out what the fence covers (#657).
             if let Err(error) = move_guard.admit(&mut assignments).await {
                 crate::diag!(
-                    "orchestrator: cannot write the move fence; not acting on this poll: {error}"
+                    "orchestrator: cannot apply the move fence; not acting on this poll: {error}"
                 );
                 continue;
             }
@@ -9603,6 +9711,130 @@ image = "web:v1"
             "second app must not double-book: {decisions:?}"
         );
         assert_eq!(decisions[0].app_id, a);
+    }
+
+    /// #3099: a move's target must have room for the replica beside what
+    /// is committed to it, the labels the app requires, and be known to
+    /// the leader at all.
+    #[test]
+    fn a_move_target_must_fit_the_replica_beside_its_commitments() {
+        use super::super::capacity::MoveFitError;
+        use crate::meat::filter::NodeRefusal;
+        fn refusal(fit: &Result<(), MoveFitError>) -> Option<&NodeRefusal> {
+            match fit {
+                Err(MoveFitError::Unfit { reason, .. }) => Some(reason),
+                _ => None,
+            }
+        }
+        let web = AppId::new("web", "shop");
+        let big = AppId::new("big", "shop");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(web.clone(), app_spec(1000, 1));
+        desired
+            .scheduling
+            .insert(web.clone(), placed_as(&app_spec(1000, 1), &[("n1", 0)]));
+        let (cache, _) = three_node_cache();
+        assert!(move_fit(cache.clone(), &desired, false, &web, &NodeId::new("n2")).is_ok());
+
+        // n2 is committed to something that leaves it 500m.
+        desired.apps.insert(big.clone(), app_spec(3500, 1));
+        desired
+            .scheduling
+            .insert(big.clone(), placed_as(&app_spec(3500, 1), &[("n2", 0)]));
+        let refused = move_fit(cache.clone(), &desired, false, &web, &NodeId::new("n2"));
+        assert!(
+            matches!(refusal(&refused), Some(NodeRefusal::NoRoom { .. })),
+            "{refused:?}"
+        );
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("node n2 can't take"),
+            "names the node"
+        );
+
+        // n3 has room for one 3000m replica. A move of another app there,
+        // still before activation, already takes it (F2).
+        let other = AppId::new("other", "shop");
+        desired.apps.insert(other.clone(), app_spec(3000, 1));
+        desired
+            .scheduling
+            .insert(other.clone(), placed_as(&app_spec(3000, 1), &[("n1", 0)]));
+        desired.apps.insert(web.clone(), app_spec(1500, 1));
+        assert!(move_fit(cache.clone(), &desired, false, &web, &NodeId::new("n3")).is_ok());
+        desired.moves.records.insert(
+            crate::moves::MoveId(1),
+            crate::moves::MoveRecord {
+                id: crate::moves::MoveId(1),
+                replica: crate::moves::Replica {
+                    app: other.clone(),
+                    ordinal: 0,
+                },
+                source: NodeId::new("n1"),
+                target: NodeId::new("n3"),
+                mode: crate::moves::MoveMode::Cold,
+                epoch: 0,
+                spec_fingerprint: String::new(),
+                phase: crate::moves::MovePhase::Prepared,
+                requested_by: "alice".into(),
+                requested_at_unix_ms: 1,
+                changed_at_unix_ms: 1,
+                reason: None,
+                stopped_in: None,
+                carries_volumes: false,
+                volumes: Vec::new(),
+                imported_bytes: 0,
+                sized_volumes: false,
+                cause: crate::moves::MoveCause::Operator,
+            },
+        );
+        assert!(matches!(
+            refusal(&move_fit(
+                cache.clone(),
+                &desired,
+                false,
+                &web,
+                &NodeId::new("n3")
+            )),
+            Some(NodeRefusal::NoRoom { .. })
+        ));
+        desired.moves.records.clear();
+        desired.apps.insert(web.clone(), app_spec(1000, 1));
+
+        let mut labelled = app_spec(100, 1);
+        labelled.placement = Some(toml::from_str("required = [\"zone=east\"]").unwrap());
+        desired.apps.insert(web.clone(), labelled);
+        assert!(matches!(
+            refusal(&move_fit(
+                cache.clone(),
+                &desired,
+                false,
+                &web,
+                &NodeId::new("n3")
+            )),
+            Some(NodeRefusal::MissingLabel(_))
+        ));
+        assert_eq!(
+            refusal(&move_fit(
+                cache.clone(),
+                &desired,
+                false,
+                &web,
+                &NodeId::new("n9")
+            )),
+            Some(&NodeRefusal::Unreported)
+        );
+        assert!(matches!(
+            move_fit(
+                cache,
+                &desired,
+                false,
+                &AppId::new("ghost", "shop"),
+                &NodeId::new("n3")
+            ),
+            Err(MoveFitError::NoApp(_))
+        ));
     }
 
     /// #1682: a proposal's forecast is the placement pass run over its

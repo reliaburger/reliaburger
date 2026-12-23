@@ -350,7 +350,7 @@ pub(super) async fn cluster_deploy_history(
     }
     // The council's rollouts are the same on every member, so the node
     // answering for the cluster reads them once.
-    let rollouts = match (&state.council, local_only) {
+    let (rollouts, rollout_in_flight) = match (&state.council, local_only) {
         (Some(council), false) => {
             let app_id = crate::meat::AppId::new(app, namespace);
             council
@@ -358,19 +358,12 @@ pub(super) async fn cluster_deploy_history(
                     desired
                         .rollouts
                         .get(&app_id)
-                        .map(|rollouts| {
-                            rollouts
-                                .history
-                                .iter()
-                                .chain(rollouts.active.iter())
-                                .cloned()
-                                .collect()
-                        })
+                        .map(|rollouts| (rollouts.history.clone(), rollouts.active.clone()))
                         .unwrap_or_default()
                 })
                 .await
         }
-        _ => Vec::new(),
+        _ => (Vec::new(), None),
     };
     // Which steps wait on a node the cluster no longer counts alive
     // (#3082). Only the node answering for the cluster says.
@@ -405,6 +398,7 @@ pub(super) async fn cluster_deploy_history(
         warnings,
         spec_redaction,
         rollouts,
+        rollout_in_flight,
         rollout_waiting_on,
     }
 }

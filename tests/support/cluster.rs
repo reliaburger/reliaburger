@@ -385,6 +385,54 @@ pub struct WiredNode {
     pub _tasks: TestTasks,
 }
 
+/// How long a dropped [`WiredNode`] waits for its council to stop, as Bun
+/// does before it exits (`COUNCIL_STOP_TIMEOUT` in `src/bin/bun.rs`).
+const COUNCIL_STOP_PATIENCE: Duration = Duration::from_secs(20);
+
+/// A dropped node stops the way Bun does, and has stopped writing into its
+/// data directory by the time the drop returns.
+///
+/// A test's data directory is a `TempDir` declared before its nodes, so it
+/// is removed right after they drop. A task still running then writes into
+/// the directory while it is being removed: the removal fails and leaves
+/// files behind, which the gated suites' leak guard fails on (#3039). The
+/// placement reconciler rewrites `applied-placements.json` and
+/// `move-fence.json` mid-pass, and the council's stop writes the Raft log's
+/// committed pointer after shutdown is cancelled (#3017), so the drop
+/// cancels the node and waits for both. `_tasks` drops after this body
+/// and waits for the agent and the node's other tasks (#3145).
+///
+/// Like [`TestTasks`], this needs Tokio's multi-thread runtime, which every
+/// wired-node test uses.
+impl Drop for WiredNode {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                // A test may have awaited the reconciler already, and a
+                // finished `JoinHandle` mustn't be polled again.
+                if !self.reconciler.is_finished()
+                    && tokio::time::timeout(
+                        reliaburger::bun::agent::shutdown_completion_bound()
+                            + Duration::from_secs(5),
+                        &mut self.reconciler,
+                    )
+                    .await
+                    .is_err()
+                {
+                    self.reconciler.abort();
+                }
+                if !self._runtime.council_stop.wait(COUNCIL_STOP_PATIENCE).await {
+                    eprintln!(
+                        "wired node {}: the council did not stop within {COUNCIL_STOP_PATIENCE:?}",
+                        self.name
+                    );
+                }
+            })
+        });
+    }
+}
+
 /// Start one fully wired node: the same subsystems `bun --cluster` runs.
 pub async fn start_wired_node(options: WiredNodeOptions) -> WiredNode {
     let name = options.name.clone();

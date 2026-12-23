@@ -805,7 +805,8 @@ async fn cluster_recent_events(
 }
 
 /// Copy this node's new events into `events`, each tagged with this node's
-/// name, until `events` closes. `None` when the node keeps no events.
+/// name as its recorder (and as its node, when it names none), until
+/// `events` closes. `None` when the node keeps no events.
 /// Subscribes before it returns, so nothing recorded afterwards is missed.
 async fn spawn_local_event_relay(
     state: &ApiState,
@@ -821,6 +822,7 @@ async fn spawn_local_event_relay(
                     event = receiver.recv() => match event {
                         Ok(mut event) => {
                             event.node.get_or_insert_with(|| node.clone());
+                            event.recorder = Some(node.clone());
                             if events.send(event).await.is_err() {
                                 return;
                             }
@@ -889,8 +891,8 @@ async fn relay_peer_events(
     }
 }
 
-/// Read one member's SSE feed of new events into `events`, tagging each
-/// with `node` when the member didn't.
+/// Read one member's SSE feed of new events into `events`, each with
+/// `node` as its recorder, and as its node when the member named none.
 async fn relay_one_peer_feed(
     request: reqwest::RequestBuilder,
     node: &str,
@@ -917,6 +919,7 @@ async fn relay_one_peer_feed(
                 continue;
             };
             event.node.get_or_insert_with(|| node.to_string());
+            event.recorder = Some(node.to_string());
             if events.send(event).await.is_err() {
                 return Ok(());
             }
@@ -951,8 +954,8 @@ const LIVE_EVENTS_BACKLOG: usize = 50;
 /// every member's new ones as they happen, each tagged with its node.
 ///
 /// This node's feed subscribes before the backlog is read, so an event that
-/// lands in between arrives in both; it's dropped from the live half by its
-/// node, sequence and time. A member's events are relayed from its own
+/// lands in between arrives in both; it's dropped from the live half by
+/// [`live_event_identity`]. A member's events are relayed from its own
 /// `follow=true&local=true` feed, so a peer never fans out again.
 pub(super) async fn ws_events_session(
     mut socket: WebSocket,
@@ -975,12 +978,7 @@ pub(super) async fn ws_events_session(
     let backlog = cluster_recent_events(&state, &backlog_query, LIVE_EVENTS_BACKLOG, None)
         .await
         .events;
-    // Sequences are per process, so a member that restarts reuses them; the
-    // timestamp keeps its new events from passing as the backlog's.
-    let identity = |event: &crate::bun::events::ClusterEvent| {
-        (event.node.clone(), event.sequence, event.timestamp)
-    };
-    let sent: std::collections::HashSet<_> = backlog.iter().map(identity).collect();
+    let sent: std::collections::HashSet<_> = backlog.iter().map(live_event_identity).collect();
     let peers = tokio::spawn(relay_peer_events(state.clone(), events_tx));
     let send = |event: &crate::bun::events::ClusterEvent| {
         serde_json::to_string(event)
@@ -1001,7 +999,7 @@ pub(super) async fn ws_events_session(
             tokio::select! {
                 event = events_rx.recv() => {
                     let Some(event) = event else { break 'session };
-                    if sent.contains(&identity(&event)) {
+                    if sent.contains(&live_event_identity(&event)) {
                         continue;
                     }
                     if let Some(message) = send(&event)
@@ -1020,6 +1018,17 @@ pub(super) async fn ws_events_session(
     }
     local_feed.abort();
     peers.abort();
+}
+
+/// What tells one streamed event from another: the node that recorded it,
+/// its sequence there and its time. Sequences are per process, so the
+/// recorder, not the node the event is about, owns them (#3170); and a
+/// member that restarts reuses them, so the timestamp keeps its new events
+/// from passing as the backlog's.
+pub(super) fn live_event_identity(
+    event: &crate::bun::events::ClusterEvent,
+) -> (Option<String>, u64, u64) {
+    (event.recorder.clone(), event.sequence, event.timestamp)
 }
 
 /// Status for a specific app.

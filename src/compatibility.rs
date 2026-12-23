@@ -482,7 +482,6 @@ pub struct Compatibility {
 /// removes a volume, and `retiring` in a volume's provisioning record. An
 /// older leader leaves `managed_volumes` out, which would read as no app
 /// declaring any volume, so its answer must never reach a newer node.
-///
 /// A sidecar's own stop settings (#1315): `stop_signal`, `stop_grace`,
 /// `pre_stop` and `pre_stop_timeout` on `SidecarSpec`, in every applied
 /// config the council stores and every app spec nodes exchange, and the
@@ -501,13 +500,23 @@ pub struct Compatibility {
 /// and `generation` in the council's rollout records, and the
 /// `RaftRequest::RolloutsAdvanced` entry that changes them. An older node
 /// can't read the entry; this bump already keeps it out of the cluster.
+/// Ended rollouts kept as summaries (#3077): `AppRollouts::history` holds
+/// `RolloutSummary` entries (id, version, kind, budget, times, outcome and
+/// step and node counts) instead of whole `ClusterRollout`s with their
+/// steps; and `GET /v1/deploys/history` serves them as `rollouts`, with the
+/// rollout in flight as `rollout_in_flight`.
 /// Cold moves (#657): `DesiredState::moves` (every move record and each
 /// moved replica's ownership epoch) and the `RaftRequest::Move` entry that
 /// changes it (`Resolve` and the `Released` phase from the step's review);
 /// `epochs`, `moves` and `move_generation` in `NodeAssignments`, and
 /// `POST /v1/moves/report` between nodes. A node's `move-fence.json` is new
 /// durable node state at schema 1, with the council generation it belongs
-/// to. Step 2 adds `MoveRecord::carries_volumes` and `volumes`, the
+/// to. Its follow-ups (#3099): `MoveChange::Request::council_id` and
+/// `Moves::council_id`, which `move_generation` now includes with the
+/// recovery id; and the fence's `left` list of councils it won't bind to
+/// again (until 30 answers in a row name one). `LocalDiagnosticSnapshot`
+/// carries the node's `move_fence` problem for `relish wtf`.
+/// Step 2 adds `MoveRecord::carries_volumes` and `volumes`, the
 /// `Imported`, `Importing` and `Refused` reports, the request's `transport`,
 /// `MoveChange::Progress` and `MoveRecord::imported_bytes`,
 /// each order's `volumes` and `peer`, and the node-to-node
@@ -559,6 +568,10 @@ pub struct Compatibility {
 /// `x-reliaburger-audited-by` once it has recorded the call; a follower that
 /// gets it records nothing. Neither header changes what an older node does,
 /// and this bump already keeps one out of the cluster.
+/// An event's recorder (#3170): `ClusterEvent::recorder`, optional, on
+/// cluster-wide `GET /v1/events` answers and the live event stream, which
+/// order and deduplicate one node's events by it. A peer's own answer
+/// leaves it out, so an older peer's answer still merges.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
