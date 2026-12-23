@@ -1021,6 +1021,30 @@
   },
   {
     "source": "tests/ebpf.rs",
+    "function": "deleting_a_stopped_owners_data_leaves_no_hook_attached",
+    "binary": "reliaburger::ebpf",
+    "test": "deleting_a_stopped_owners_data_leaves_no_hook_attached"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "orphan_cleanup_keeps_a_live_or_stopped_owners_hooks",
+    "binary": "reliaburger::ebpf",
+    "test": "orphan_cleanup_keeps_a_live_or_stopped_owners_hooks"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "retiring_a_stopped_owner_removes_its_hooks_and_record",
+    "binary": "reliaburger::ebpf",
+    "test": "retiring_a_stopped_owner_removes_its_hooks_and_record"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "bun_retire_and_cleanup_remove_a_stopped_nodes_hooks",
+    "binary": "reliaburger::ebpf",
+    "test": "bun_retire_and_cleanup_remove_a_stopped_nodes_hooks"
+  },
+  {
+    "source": "tests/ebpf.rs",
     "function": "persistent_policy_refuses_conflicting_owners_and_retired_state",
     "binary": "reliaburger::ebpf",
     "test": "persistent_policy_refuses_conflicting_owners_and_retired_state"

@@ -999,7 +999,51 @@ names any node that's missing it.
 
 ---
 
-## 10. Summary of essential CLI commands
+## 10. Removing Reliaburger from a server
+
+If `relish setup --ssh` built the cluster, `relish setup --ssh MACHINES
+--remove` does all of this for you. For a node you set up by hand, run these
+on the node, as root, in this order:
+
+```sh
+# 1. Stop Bun. Its workloads keep running: the unit has KillMode=process.
+sudo systemctl disable --now reliaburger.service
+# 2. Stop the workloads Bun left behind.
+echo 1 | sudo tee /sys/fs/cgroup/reliaburger/cgroup.kill
+# 3. Unhook Bun's eBPF programs, while the data that records them is still there.
+sudo bun --config /etc/reliaburger/node.toml retire
+# 4. Delete the configuration, the data and the service.
+sudo rm -r /etc/reliaburger /var/lib/reliaburger /etc/systemd/system/reliaburger.service
+sudo systemctl daemon-reload
+# 5. Remove the firewall tables Bun made.
+sudo nft list tables | awk '$3 ~ /^reliaburger/ { print $2, $3 }' |
+    while read -r family name; do sudo nft delete table "$family" "$name"; done
+```
+
+Before step 4, `findmnt | grep reliaburger` should print nothing: a
+workload's volume is a bind mount of a host directory, and `rm` through it
+deletes the host's files. `umount` anything it lists first.
+
+Step 3 matters. A stopped Bun leaves its eBPF hooks pinned in
+`/sys/fs/bpf/reliaburger-<hash>` on purpose, so its workloads stay isolated
+until the next Bun adopts them. Those hooks run on every connection on the
+machine. `bun retire` removes them. It refuses while Bun is running. Once
+it has run, Bun won't start on that data directory again; delete it.
+
+If the data directory was deleted first, the hooks are orphaned: no Bun can
+adopt them again, and they stay until a reboot. `sudo bun cleanup --orphans`
+lists every Bun pin directory on the machine with who owns it, and removes
+the orphaned ones after asking (`--yes` to skip the question). It never
+touches a running Bun's pins or a stopped one's. A data directory it can't
+see isn't proof of deletion: if the directory's disk is unmounted, or was its
+own filesystem, the pins are reported as unverifiable and kept. Mount it
+again first; then `bun retire` (or the next Bun) takes it from there. It can't tell pins made
+before 0.4.1 from a running Bun's, so it only lists those, with the `rm`
+that removes them.
+
+---
+
+## 11. Summary of essential CLI commands
 
 | Task | Command |
 |------|---------|
