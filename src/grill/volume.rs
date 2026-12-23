@@ -98,6 +98,10 @@ pub enum VolumeError {
     },
     #[error("mount path {0:?} escapes the volumes directory")]
     PathTraversal(String),
+    /// A cold move's copy of this volume is staged beside it and not yet in
+    /// place (#657).
+    #[error("volume {0} is waiting for a moved copy to be switched in")]
+    MovePending(String),
     /// A snapshot restore of this volume was interrupted and hasn't been
     /// recovered yet, so the live name may not hold a complete volume.
     #[error("volume {0} has an interrupted snapshot restore awaiting recovery")]
@@ -221,6 +225,20 @@ impl VolumeManager {
         // path to a container could mount nothing, or the wrong data.
         if super::snapshot::restore_journal_path(&host_path).exists() {
             return Err(VolumeError::RestorePending(host_path.display().to_string()));
+        }
+        // A cold move's copy is staged beside the volume and not switched
+        // in yet (#657): while a move this node polls still owes the
+        // switch, wait for it rather than start empty. Staging no move owes
+        // any more is set aside as a listed volume instead, so it never
+        // blocks a deploy (#657 step 2 review round 2, R2S-2).
+        if !host_path.exists() && move_import_pending(&host_path) {
+            // The same spelling the council records it under ("/data/" is
+            // "/data").
+            let mount = crate::bun::volume_retirement::mount_path_name(mount_path);
+            if crate::moves::serving::switch_owed(namespace, app_name, &mount) {
+                return Err(VolumeError::MovePending(host_path.display().to_string()));
+            }
+            set_aside_move_leftovers(&host_path)?;
         }
 
         let size_bytes = size_limit
@@ -742,6 +760,102 @@ fn write_sidecar(host_path: &Path, sidecar: &VolumeSidecar) -> Result<(), Volume
     Ok(())
 }
 
+/// The backend that provisioned the volume at `host_path`, from its
+/// record; `None` when there's no record (#657: a source serves, and a
+/// target imports, only plain-directory volumes until step 3).
+pub(crate) fn recorded_backend(
+    host_path: &Path,
+) -> Result<Option<super::btrfs::VolumeBackend>, VolumeError> {
+    Ok(read_sidecar(host_path)?.map(|sidecar| sidecar.backend))
+}
+
+/// Record a volume a cold move switched in (#657) as a plain directory, so
+/// the next deploy takes it as provisioned instead of making a new one
+/// over it. A record already there is left alone.
+pub(crate) fn record_moved_plain_volume(host_path: &Path) -> Result<(), VolumeError> {
+    if read_sidecar(host_path)?.is_some() {
+        return Ok(());
+    }
+    write_sidecar(
+        host_path,
+        &VolumeSidecar {
+            schema: 1,
+            backend: super::btrfs::VolumeBackend::Plain,
+            owner: None,
+            quota_bytes: None,
+            size_bytes: None,
+            retiring: false,
+        },
+    )
+}
+
+/// Rename each `<volume>.move-staged-<id>` beside `host_path` to
+/// `<volume>.move-orphan-<id>` with a plain-directory record, so `relish
+/// volumes` lists it and `relish volumes delete` can remove it, and drop
+/// its import receipt. The copy may be incomplete (an import can stop
+/// part-way), but nothing is deleted: it may be the only one left of a move
+/// that went wrong. Blocking.
+fn set_aside_move_leftovers(host_path: &Path) -> Result<(), VolumeError> {
+    let (Some(parent), Some(name)) = (host_path.parent(), host_path.file_name()) else {
+        return Ok(());
+    };
+    let name = name.to_string_lossy().into_owned();
+    let prefix = format!("{name}.move-staged-");
+    for entry in std::fs::read_dir(parent)?.flatten() {
+        let entry_name = entry.file_name().to_string_lossy().into_owned();
+        let Some(id) = entry_name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let orphan = parent.join(format!("{name}.move-orphan-{id}"));
+        if !orphan.exists() {
+            std::fs::rename(entry.path(), &orphan)?;
+        }
+        record_moved_plain_volume(&orphan)?;
+        let receipt = parent.join(format!("{name}.move-receipt-{id}.json"));
+        match std::fs::remove_file(&receipt) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.into());
+            }
+            _ => {}
+        }
+        crate::diag!(
+            "volumes: set aside a moved copy no move owes any more as {}; it may be \
+             incomplete (an import may have stopped part-way); `relish volumes` lists it and \
+             `relish volumes delete` removes it",
+            orphan.display()
+        );
+    }
+    Ok(())
+}
+
+/// Whether a cold move's import is waiting beside the volume at
+/// `host_path` (a `<volume>.move-staged-<id>` directory): provisioning an
+/// empty volume there would start the app without the data on its way.
+fn move_import_pending(host_path: &Path) -> bool {
+    let (Some(parent), Some(name)) = (host_path.parent(), host_path.file_name()) else {
+        return false;
+    };
+    let mut prefix = name.to_os_string();
+    prefix.push(".move-staged-");
+    let prefix = prefix.to_string_lossy().into_owned();
+    std::fs::read_dir(parent).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+    })
+}
+
+/// Where `namespace/app`'s managed volume for `mount_path` lives on this
+/// node, below `volumes_dir` (#657: a cold move serves and imports it).
+pub(crate) fn managed_host_path(
+    volumes_dir: &Path,
+    namespace: &str,
+    app_name: &str,
+    mount_path: &Path,
+) -> Result<PathBuf, VolumeError> {
+    Ok(volumes_dir.join(managed_relative_path(namespace, app_name, mount_path)?))
+}
+
 /// The path of a managed volume below the volumes directory:
 /// `namespace/app/<mount path>`. Every component must be a plain name.
 fn managed_relative_path(
@@ -1226,6 +1340,128 @@ pub fn parse_volume_size(s: &str) -> Result<u64, VolumeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #657 step 2 review, S2-2: a moved copy staged beside a volume and not
+    /// switched in yet is never provisioned over with an empty volume.
+    #[test]
+    fn a_volume_waiting_for_a_moved_copy_is_not_provisioned_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let staged = dir.path().join("default/db/data.move-staged-m4");
+        std::fs::create_dir_all(&staged).unwrap();
+        crate::moves::serving::record_switches_owed(
+            "volume-test-owed",
+            [("default", "db", "/data")],
+        );
+        let error = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap_err();
+        crate::moves::serving::record_switches_owed(
+            "volume-test-owed",
+            std::iter::empty::<(&str, &str, &str)>(),
+        );
+        assert!(matches!(error, VolumeError::MovePending(_)), "{error}");
+        assert!(!dir.path().join("default/db/data").exists());
+    }
+
+    /// #657 step 2 review round 3: the owed switch is recorded under the
+    /// normalised mount path, and a spec may spell it with a trailing slash
+    /// or a doubled one; either spelling still waits for the moved copy
+    /// instead of setting it aside and starting empty.
+    #[test]
+    fn an_owed_switch_holds_whatever_the_mount_paths_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        std::fs::create_dir_all(dir.path().join("default/db/data.move-staged-m4")).unwrap();
+        crate::moves::serving::record_switches_owed(
+            "volume-test-spelling",
+            [("default", "db", "/data")],
+        );
+        for spelling in ["/data/", "//data", "/data//"] {
+            let error = manager
+                .create_managed_volume("default", "db", Path::new(spelling), None)
+                .unwrap_err();
+            assert!(
+                matches!(error, VolumeError::MovePending(_)),
+                "{spelling}: {error}"
+            );
+        }
+        crate::moves::serving::record_switches_owed(
+            "volume-test-spelling",
+            std::iter::empty::<(&str, &str, &str)>(),
+        );
+        assert!(dir.path().join("default/db/data.move-staged-m4").exists());
+    }
+
+    /// #657 step 2 review round 2, R2S-2: staging no move owes any more (its
+    /// cancelled record left the council's window, the replica was placed
+    /// elsewhere, or the app was deleted and made again) never blocks a
+    /// deploy. The new volume is made, and the leftover copy is kept as an
+    /// ordinary listed volume, `relish volumes delete` can remove.
+    #[test]
+    fn leftover_staging_no_move_owes_is_kept_aside_and_the_volume_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let app = dir.path().join("default/db");
+        std::fs::create_dir_all(app.join("data.move-staged-m4")).unwrap();
+        std::fs::write(app.join("data.move-staged-m4/ledger"), b"old\n").unwrap();
+        std::fs::write(app.join("data.move-receipt-m4.json"), b"{}").unwrap();
+
+        let path = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        assert_eq!(path, app.join("data"));
+        assert!(path.is_dir());
+        assert!(!app.join("data.move-staged-m4").exists());
+        assert!(!app.join("data.move-receipt-m4.json").exists());
+        assert_eq!(
+            std::fs::read(app.join("data.move-orphan-m4/ledger")).unwrap(),
+            b"old\n",
+            "nothing is deleted"
+        );
+        assert_eq!(
+            manager.provisioned_volumes("default", "db"),
+            vec!["/data".to_string(), "/data.move-orphan-m4".to_string()]
+        );
+    }
+
+    /// #657 step 2 review, S2-1: a moved copy switched in and recorded as a
+    /// plain directory is taken as provisioned; its data stays.
+    #[test]
+    fn a_switched_in_copy_recorded_as_plain_keeps_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let live = dir.path().join("default/db/data");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("ledger"), b"write 1\n").unwrap();
+        record_moved_plain_volume(&live).unwrap();
+        assert_eq!(
+            recorded_backend(&live).unwrap(),
+            Some(super::super::btrfs::VolumeBackend::Plain)
+        );
+        let path = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        assert_eq!(std::fs::read(path.join("ledger")).unwrap(), b"write 1\n");
+    }
+
+    /// The same as root on Linux, where a new volume could be made by
+    /// another backend: the recorded plain copy is still taken as is.
+    #[test]
+    #[ignore = "run with make test-linux"]
+    fn a_switched_in_copy_keeps_its_data_as_root() {
+        assert!(nix::unistd::geteuid().is_root(), "needs root");
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let live = dir.path().join("default/db/data");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("ledger"), b"write 1\n").unwrap();
+        record_moved_plain_volume(&live).unwrap();
+        let path = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        assert_eq!(std::fs::read(path.join("ledger")).unwrap(), b"write 1\n");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

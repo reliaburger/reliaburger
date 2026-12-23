@@ -516,6 +516,12 @@ pub struct Compatibility {
 /// recovery id; and the fence's `left` list of councils it won't bind to
 /// again (until 30 answers in a row name one). `LocalDiagnosticSnapshot`
 /// carries the node's `move_fence` problem for `relish wtf`.
+/// Step 2 adds `MoveRecord::carries_volumes` and `volumes`, the
+/// `Imported`, `Importing` and `Refused` reports, the request's `transport`,
+/// `MoveChange::Progress` and `MoveRecord::imported_bytes`,
+/// each order's `volumes` and `peer`, and the node-to-node
+/// `GET /v1/moves/{id}/volumes[/chunk]` a target fetches a source's frozen
+/// copy over.
 ///
 /// The cordon record (#2106): `DesiredState::cordons` (no serde default),
 /// each mark with its `set_by` and `set_at_unix_ms`, `RaftRequest::Cordon`

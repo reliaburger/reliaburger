@@ -39,6 +39,14 @@ pub struct MoveOrder {
     pub epoch: u64,
     /// Where the move stands.
     pub phase: MovePhase,
+    /// The mount paths of the managed volumes the move carries; empty for a
+    /// replica with none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<String>,
+    /// The other node of the move: the source for a target, the target for
+    /// a source. A target fetches the volumes from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<NodeId>,
 }
 
 /// The moves one node takes part in.
@@ -90,6 +98,38 @@ pub enum MoveReport {
         /// The node reporting.
         node: NodeId,
     },
+    /// The target is importing the replica's managed volumes and has
+    /// written `bytes` so far: the leader's import deadline runs from the
+    /// last progress, so a large volume isn't cancelled while it copies.
+    Importing {
+        /// The move.
+        id: MoveId,
+        /// The node reporting.
+        node: NodeId,
+        /// Bytes written so far.
+        bytes: u64,
+    },
+    /// The target holds a durable, verified copy of the replica's managed
+    /// volumes for the move at `epoch` (its import receipt is on disk).
+    Imported {
+        /// The move.
+        id: MoveId,
+        /// The move's epoch.
+        epoch: u64,
+        /// The node reporting.
+        node: NodeId,
+    },
+    /// The node can't take part in the move, and says why before the
+    /// source stops the replica (#657 step 2 review round 2): the leader
+    /// cancels the move.
+    Refused {
+        /// The move.
+        id: MoveId,
+        /// The node reporting.
+        node: NodeId,
+        /// Why.
+        reason: String,
+    },
     /// The replica runs healthy on the target.
     Healthy {
         /// The move.
@@ -115,6 +155,9 @@ impl MoveReport {
             MoveReport::Prepared { id, .. }
             | MoveReport::Fenced { id, .. }
             | MoveReport::Started { id, .. }
+            | MoveReport::Imported { id, .. }
+            | MoveReport::Importing { id, .. }
+            | MoveReport::Refused { id, .. }
             | MoveReport::Healthy { id, .. } => *id,
         }
     }
@@ -125,6 +168,9 @@ impl MoveReport {
             MoveReport::Prepared { node, .. }
             | MoveReport::Fenced { node, .. }
             | MoveReport::Started { node, .. }
+            | MoveReport::Imported { node, .. }
+            | MoveReport::Importing { node, .. }
+            | MoveReport::Refused { node, .. }
             | MoveReport::Healthy { node, .. } => node,
         }
     }
@@ -231,6 +277,9 @@ pub fn may_run(grants: &[ReplicaGrant], fence: &MoveFence, replica: &Replica) ->
 
 /// What the node tells the leader, given what it runs once it has acted.
 /// `placed` says whether the council places the replica on this node.
+// Each input is a separate fact the node reads from a separate place; a
+// struct to carry them would only rename the arguments.
+#[allow(clippy::too_many_arguments)]
 pub fn reports(
     node: &NodeId,
     grants: &[ReplicaGrant],
@@ -239,6 +288,7 @@ pub fn reports(
     observed: &[Observed],
     placed: impl Fn(&Replica) -> bool,
     ready_for: impl Fn(&Replica) -> bool,
+    imported: impl Fn(MoveId) -> bool,
 ) -> Vec<MoveReport> {
     let mut reports = Vec::new();
     let seen = |replica: &Replica| observed.iter().find(|run| &run.replica == replica);
@@ -268,6 +318,11 @@ pub fn reports(
         let report = match order.phase {
             MovePhase::Requested if ready_for(&order.replica) => MoveReport::Prepared {
                 id: order.id,
+                node: node.clone(),
+            },
+            MovePhase::SourceFenced if imported(order.id) => MoveReport::Imported {
+                id: order.id,
+                epoch: order.epoch,
                 node: node.clone(),
             },
             MovePhase::ActivationAuthorised | MovePhase::Active if runs_it() => {
@@ -369,7 +424,17 @@ pub fn decide(
     }
 
     // 4. Report, from the inventory as it stands.
-    for report in reports(node, grants, moves, &fence, &observed, placed, ready_for) {
+    // The model's replica carries no volume, so there's nothing to import.
+    for report in reports(
+        node,
+        grants,
+        moves,
+        &fence,
+        &observed,
+        placed,
+        ready_for,
+        |_| true,
+    ) {
         actions.push(NodeAction::Report(report));
     }
     actions
@@ -397,6 +462,8 @@ mod tests {
             replica: web(),
             epoch: 0,
             phase,
+            volumes: Vec::new(),
+            peer: None,
         }
     }
 
@@ -636,9 +703,19 @@ mod tests {
             &still_running,
             |_| false,
             |_| true,
+            |_| true,
         );
         assert!(reported.is_empty(), "{reported:?}");
-        let reported = reports(&node("a"), &[], &moves, &fence, &[], |_| false, |_| true);
+        let reported = reports(
+            &node("a"),
+            &[],
+            &moves,
+            &fence,
+            &[],
+            |_| false,
+            |_| true,
+            |_| true,
+        );
         assert_eq!(
             reported,
             vec![MoveReport::Fenced {
@@ -669,6 +746,7 @@ mod tests {
             &runs,
             |_| true,
             |_| true,
+            |_| true,
         );
         assert!(stale.is_empty(), "{stale:?}");
         let started = reports(
@@ -677,6 +755,7 @@ mod tests {
             &moves,
             &MoveFence::default(),
             &runs,
+            |_| true,
             |_| true,
             |_| true,
         );
@@ -708,6 +787,7 @@ mod tests {
                 &MoveFence::default(),
                 &unhealthy,
                 |_| true,
+                |_| true,
                 |_| true
             )
             .is_empty()
@@ -723,6 +803,7 @@ mod tests {
                 &moves,
                 &MoveFence::default(),
                 &healthy,
+                |_| true,
                 |_| true,
                 |_| true
             ),
@@ -740,5 +821,42 @@ mod tests {
         fence.retire(&web(), 0);
         assert!(!may_run(&[], &fence, &web()), "never moved back: epoch 0");
         assert!(may_run(&[grant(2)], &fence, &web()));
+    }
+
+    #[test]
+    fn a_target_reports_imported_only_once_its_copy_is_durable() {
+        let moves = NodeMoves {
+            outgoing: vec![],
+            incoming: vec![order(MovePhase::SourceFenced)],
+        };
+        let none = reports(
+            &node("b"),
+            &[],
+            &moves,
+            &MoveFence::default(),
+            &[],
+            |_| false,
+            |_| true,
+            |_| false,
+        );
+        assert!(none.is_empty());
+        let done = reports(
+            &node("b"),
+            &[],
+            &moves,
+            &MoveFence::default(),
+            &[],
+            |_| false,
+            |_| true,
+            |id| id == MoveId(1),
+        );
+        assert_eq!(
+            done,
+            vec![MoveReport::Imported {
+                id: MoveId(1),
+                epoch: 0,
+                node: node("b")
+            }]
+        );
     }
 }

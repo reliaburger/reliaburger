@@ -516,6 +516,7 @@ mod tests {
 
     fn desired(app: &str, volumes: &[&str], node: &str) -> DesiredAppEvidence {
         DesiredAppEvidence {
+            moving_copies: Vec::new(),
             app: app.to_string(),
             namespace: "prod".to_string(),
             desired_replicas: 1,

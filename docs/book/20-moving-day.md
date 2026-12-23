@@ -1802,6 +1802,122 @@ CA and the recovery epoch, so a council recovered from an old backup, whose
 epochs start again from zero, doesn't find every replica a node once gave up
 stripped from it forever.
 
+### Carrying the data
+
+Step 2 is the bytes, and it reuses every idea from step 1: nothing counts
+until it's durable, and every step can be repeated after a crash.
+
+The source's copy is frozen the moment the replica stops, so the source can
+describe it exactly: `moves::volume::build_manifest` walks the volume and
+writes down every directory, file and symlink, with its mode, owner, size and
+SHA-256, and which files are hard links of each other. The manifest names the
+move and its epoch and carries a digest over all of it, so a target can't be
+handed a manifest for another move, or one altered on the way.
+
+The target treats that manifest as hostile until proven otherwise.
+`VolumeManifest::validate` refuses, before a single byte is written, any path
+that's absolute, has a `..` in it, goes through a symlink, or names a symlink
+pointing outside the volume. Then `import` writes into a staging directory
+next to the volume, never the volume itself, checks each file's digest as it
+arrives (a file changed in place to the same size and the same mtime is
+caught, which is why the issue says "never size-and-mtime alone"), syncs every
+file and every directory, and only then writes a receipt. The receipt is the
+whole point. A crash anywhere before it leaves staging that means nothing;
+the next attempt deletes it and starts again. A crash after it leaves a
+complete copy that the next pass picks up as done.
+
+The source's side of the conversation has its own trap. A target asks for
+"bytes 0 to 1 MiB of `pg/base/1`", and a naive server would open
+`volume/pg/base/1`. If `pg` were a symlink to `/etc`, that's a read outside
+the volume. So `read_chunk` opens every path component relative to the one
+before with `O_NOFOLLOW`, using `nix::fcntl::openat`: the kernel, not a
+string check, guarantees the path never leaves the directory it started in.
+
+At activation, `switch` makes the copy live with two renames: whatever was at
+the live name moves aside, labelled with the move, and the staging takes its
+place. A rename is atomic, so at every instant the live name points at one
+complete copy or another, and `switch` is written so running it again
+finishes whatever a crash interrupted. The source never deletes its copy:
+it renames it to a tombstone labelled with the move and its epoch, and its
+`.volume.json` record goes with it, so no record is left claiming a volume
+that isn't there.
+
+There's a small Rust lesson in how the target fetches chunks. The import is
+blocking file I/O, so it runs on `spawn_blocking`, but each chunk comes over
+HTTP, which is async. The blocking thread calls back into the runtime with
+`Handle::block_on`, which is allowed on a thread `spawn_blocking` started and
+would deadlock on one of the runtime's own worker threads. The import never
+holds the reconciler up: it runs in the background, and the reconciler
+reports `Imported` on the pass after it finishes.
+
+Review found the gaps a first version of this always has, and each one was
+a way to lose or leak the very data the move exists to keep:
+
+- **A plain directory can be mistaken for a missing volume.** The target
+  makes a volume the first time a replica starts. A copy switched in
+  without a record looked like nothing at all to the volume code, and on a
+  node that would make a loop-ext4 or Btrfs volume, it would have made a
+  new, empty one over the data. Now the switch writes a plain-directory
+  record, an app whose volume has a size is refused until step 3, and
+  `create_managed_volume` refuses (`MovePending`) to make a volume while a
+  moved copy waits beside it.
+- **A move can end before the target hears of it.** If the leader released
+  the move between activation and the target's next poll, the target never
+  saw an order to switch and started the replica on an empty volume. Now a
+  target hears of an activated volume move for as long as the replica is
+  placed on it, whatever phase the move has reached.
+- **A deadline measured in seconds punishes a large volume.** The import
+  now reports the bytes it has written (`Importing`), and the leader's
+  clock for the phase starts again whenever that number grows. Only a
+  stall times out, not a large volume.
+- **Who is asking?** The source serves a volume to the node whose
+  certificate says it's the target. A cluster without node certificates
+  can't tell, so there the council refuses a volume move before it starts.
+  The leader stamps each request with what it sees (a small enum,
+  `VolumeTransport`, which every request has to carry, so the compiler
+  catches any new way to ask for a move that forgets to say), and the
+  source checks again. Development clusters opt in with
+  `[security] allow_insecure_volume_transfer`.
+- **A file can carry more than its bytes.** A setuid binary copied from a
+  peer would run as its owner on this node, so the import clears the
+  setuid and setgid bits.
+
+Why put the transport in the request instead of having the council look it
+up? The council's state machine must decide the same way on every member,
+from the log alone. A node's config isn't in the log, so the leader that
+reads its config writes what it saw into the entry, and every member then
+decides from the entry.
+
+A second round of review found that the fixes had sharp edges of their own:
+
+- **A refusal that waits for the stop costs downtime.** A source that
+  couldn't serve its volume only found out when the target asked for it,
+  after the replica had stopped, and the move then sat until its deadline.
+  Now each node vets a new move before anything stops (`MoveGuard::vet`
+  runs before the fence is written). A node that can't take part reports
+  `Refused` with a reason: a refusing source never fences, and the leader
+  cancels the move while the replica is still running.
+- **A backstop that never lets go.** Refusing to make a volume while any
+  moved copy sat staged beside it was right while a move still owed the
+  switch. It was wrong forever after, once the move's record had left the
+  council's window or the app had been deleted and made again. Now the
+  refusal holds only while the node's latest poll lists a move that owes
+  the switch. Any other staging is renamed aside as an ordinary listed
+  volume, `<volume>.move-orphan-<id>`, which the operator can remove.
+- **`abort` doesn't stop a blocking thread.** `JoinHandle::abort` cancels a
+  task at its next `.await`, and code running under `spawn_blocking` has no
+  `.await` to stop at. So a cancelled move's import kept writing while the
+  staging was deleted under it. The fix is the plainest Rust there is: an
+  `Arc<AtomicBool>` shared with the import, checked between files and
+  chunks, and the staging cleared only once the task reports it has
+  finished.
+- **A clock in memory doesn't survive a change of leader.** Resetting the
+  leader's in-memory clock on progress kept one leader patient, but a
+  rule measured from the record's own `changed_at` would still cancel a
+  long copy. So the leader now commits progress to the record every few
+  minutes (`MoveChange::Progress`), and a test drives a 45-minute import
+  through it.
+
 ### Loose ends from the review
 
 The review left four smaller holes open, and they went into one issue
@@ -1845,6 +1961,11 @@ cancels. That leaves twenty minutes for two clocks to disagree. We use it
 only before activation, where a cancel is always safe. After activation it
 would hold a healthy move for recovery because of a wrong clock, and that's
 not a trade worth making for a move that's merely slow to say it finished.
+A move that carries a volume can sit fenced far longer than ten minutes
+while its target copies, so the leader commits the copy's progress to the
+record at most every five minutes, and each commit moves the record's clock
+on. A copy that keeps going never looks stuck; one that stops does, and the
+cap cancels it like any other.
 
 The third was the fence's idea of which council it belongs to. It was the
 root CA plus the recovery epoch, and a cluster with no credentials has no CA,

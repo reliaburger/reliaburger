@@ -3984,6 +3984,17 @@ fn spawn_placement_reconciler_with_io_timeout(
                 continue;
             };
 
+            let links = crate::cluster::move_guard::VolumeLinks {
+                cmd_tx: &cmd_tx,
+                cluster_http: &cluster_http,
+                service_token: &service_token,
+                directory: &directory_rx,
+                node_name: &node_name,
+                policy: crate::moves::serving::transfer_policy(&node_name),
+            };
+            // Refuse, before anything stops, a move whose volumes this node
+            // can't carry (#657).
+            move_guard.vet(&links, &assignments).await;
             // Fence what a move asks this node to give up, durably, before
             // acting on anything, and leave out what the fence covers (#657).
             if let Err(error) = move_guard.admit(&mut assignments).await {
@@ -3992,6 +4003,10 @@ fn spawn_placement_reconciler_with_io_timeout(
                 );
                 continue;
             }
+            // Carry the moves' volumes: import as a target, switch the copy
+            // in at activation (or leave the replica out), label the old copy
+            // as a source (#657, step 2).
+            move_guard.carry_volumes(&links, &mut assignments).await;
 
             // Placements already gone from this node retire before anything
             // deploys: that costs no availability, and a deploy may take
@@ -4148,6 +4163,14 @@ fn spawn_placement_reconciler_with_io_timeout(
                             ).await else {
                                 continue;
                             };
+                            move_guard.vet(&crate::cluster::move_guard::VolumeLinks {
+                                cmd_tx: &cmd_tx,
+                                cluster_http: &cluster_http,
+                                service_token: &service_token,
+                                directory: &directory_rx,
+                                node_name: &node_name,
+                                policy: crate::moves::serving::transfer_policy(&node_name),
+                            }, &fresh).await;
                             if move_guard.admit(&mut fresh).await.is_err() {
                                 continue;
                             }
@@ -5309,6 +5332,8 @@ mod tests {
                     replica: replica.clone(),
                     epoch: 0,
                     phase: MovePhase::Prepared,
+                    volumes: Vec::new(),
+                    peer: None,
                 }],
                 incoming: vec![],
             },
@@ -9678,6 +9703,9 @@ image = "web:v1"
                 changed_at_unix_ms: 1,
                 reason: None,
                 stopped_in: None,
+                carries_volumes: false,
+                volumes: Vec::new(),
+                imported_bytes: 0,
             },
         );
         assert!(matches!(
@@ -10235,6 +10263,7 @@ image = "web:v1"
         assert_eq!(homes.len(), 1, "{homes:?}");
         let kept = homes[0].clone();
         let evidence = crate::bun::diagnostics::DesiredAppEvidence {
+            moving_copies: Vec::new(),
             app: "db".into(),
             namespace: "default".into(),
             desired_replicas: 1,
@@ -10569,9 +10598,12 @@ image = "web:v1"
                 epoch: 0,
                 spec_fingerprint: String::new(),
                 phase: crate::moves::MovePhase::Released,
+                carries_volumes: false,
+                volumes: Vec::new(),
                 requested_by: "alice".into(),
                 requested_at_unix_ms: 1,
                 changed_at_unix_ms: 2,
+                imported_bytes: 0,
                 reason: Some("target home is down".into()),
                 stopped_in: Some(crate::moves::MovePhase::ActivationAuthorised),
             },

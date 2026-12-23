@@ -79,6 +79,7 @@ pub(super) async fn move_request_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
     directory: Option<axum::Extension<LeaderDirectory>>,
+    policy: Option<axum::Extension<crate::moves::serving::VolumeTransferPolicy>>,
     capacity: Option<axum::Extension<crate::cluster::capacity::CapacityAdmission>>,
     headers: HeaderMap,
     body: String,
@@ -145,6 +146,12 @@ pub(super) async fn move_request_handler(
         target,
         mode: command.mode,
         requested_by,
+        // The leader's own view: a cluster with node certificates, or this
+        // node's development opt-in (#657 step 2 review, S2-4).
+        transport: crate::moves::serving::VolumeTransferPolicy::transport(
+            policy.as_deref(),
+            state.cluster_http.scheme() == "https",
+        ),
         at_unix_ms: now_unix_ms(),
         council_id: format!("{:032x}", rand::random::<u128>()),
     };
@@ -387,6 +394,239 @@ pub(super) async fn move_report_handler(
         "dropped": total - kept,
     }))
     .into_response()
+}
+
+/// What a target asks a source for, beyond the move.
+#[derive(Debug, Clone)]
+struct ChunkQuery {
+    /// The volume's mount path in the app's spec.
+    volume: String,
+    /// The file's path inside the volume.
+    path: String,
+    /// Where to start.
+    offset: u64,
+    /// How many bytes at most.
+    len: u64,
+}
+
+impl ChunkQuery {
+    /// Read the query string's fields, after the caller is authorised.
+    fn from_params(params: &std::collections::HashMap<String, String>) -> Result<Self, String> {
+        let field = |name: &str| {
+            params
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("missing `{name}`"))
+        };
+        let number = |name: &str| {
+            field(name)?
+                .parse::<u64>()
+                .map_err(|_| format!("`{name}` isn't a number"))
+        };
+        Ok(Self {
+            volume: field("volume")?,
+            path: field("path")?,
+            offset: number("offset")?,
+            len: number("len")?,
+        })
+    }
+}
+
+/// The move a source serves its frozen volumes for, after checking it may:
+/// the move carries volumes, this node is its source, the source has
+/// fenced and stopped the replica (the move is past `SourceFenced` and not
+/// yet activated), and over TLS the caller is the move's target. The
+/// handler has already required the system principal.
+// `Response` is large but it IS the HTTP reply to send on failure.
+#[allow(clippy::result_large_err)]
+async fn served_move(
+    state: &ApiState,
+    peer: Option<&crate::sesame::renewal::TlsPeerCertificate>,
+    policy: Option<&crate::moves::serving::VolumeTransferPolicy>,
+    id: &str,
+) -> Result<(crate::moves::node::MoveOrder, std::path::PathBuf), Response> {
+    // A volume is app data: it goes only to a peer that proves it is the
+    // target, unless this node opted in for development (S2-4).
+    let https = state.cluster_http.scheme() == "https";
+    if peer.is_none()
+        && !https
+        && !crate::moves::serving::VolumeTransferPolicy::serves_unidentified(policy, https)
+    {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "this node serves a moved volume only to a node certificate, and this cluster has \
+             none; on a development cluster set `[security] allow_insecure_volume_transfer = \
+             true` on every node",
+        ));
+    }
+    let id: MoveId = id
+        .parse()
+        .map_err(|reason: String| refuse(StatusCode::BAD_REQUEST, reason))?;
+    let Some(council) = &state.council else {
+        return Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not running in cluster mode",
+        ));
+    };
+    let Some(node) = state.node_name.as_deref() else {
+        return Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this node has no name",
+        ));
+    };
+    // The move as the leader last handed it to this node, its source; not
+    // this node's own copy of the council's state, which a node outside the
+    // council may not hold (#657 step 2 review, S2-5).
+    let Some(order) = crate::moves::serving::outgoing(node, id) else {
+        return Err(refuse(
+            StatusCode::NOT_FOUND,
+            format!("this node isn't the source of a move {id} it knows of"),
+        ));
+    };
+    if order.volumes.is_empty()
+        || !matches!(
+            order.phase,
+            crate::moves::MovePhase::SourceFenced | crate::moves::MovePhase::StateReady
+        )
+    {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "move {id} is {}; its volumes aren't being carried now",
+                order.phase
+            ),
+        ));
+    }
+    let Some(target) = order.peer.clone() else {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            format!("move {id} names no target"),
+        ));
+    };
+    super::addresses::authorise_node(state, council, peer, &target.0).await?;
+    let volumes_dir = super::ask_agent(&state.cmd_tx, |response| AgentCommand::VolumesDir {
+        response,
+    })
+    .await?;
+    Ok((order, volumes_dir))
+}
+
+/// `GET /v1/moves/{id}/volumes` — the source's manifests of the replica's
+/// managed volumes, its frozen cut, for the move's target (#657).
+pub(super) async fn move_volumes_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    peer: Option<axum::Extension<crate::sesame::renewal::TlsPeerCertificate>>,
+    policy: Option<axum::Extension<crate::moves::serving::VolumeTransferPolicy>>,
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Response {
+    let credential_free =
+        super::internal::credential_free_development_cluster(auth.as_deref(), &state).await;
+    if !credential_free && let Err(response) = crate::sesame::auth::require_system(auth.as_deref())
+    {
+        return response;
+    }
+    let (order, volumes_dir) =
+        match served_move(&state, peer.as_deref(), policy.as_deref(), &id).await {
+            Ok(served) => served,
+            Err(response) => return response,
+        };
+    let node = state.node_name.clone().unwrap_or_default();
+    if let Some(manifests) = crate::moves::serving::manifests(&node, order.id) {
+        return Json(manifests.as_ref()).into_response();
+    }
+    let id = order.id;
+    let built = tokio::task::spawn_blocking(move || {
+        order
+            .volumes
+            .iter()
+            .map(|volume| {
+                let live = crate::grill::volume::managed_host_path(
+                    &volumes_dir,
+                    &order.replica.app.namespace,
+                    &order.replica.app.name,
+                    std::path::Path::new(volume),
+                )
+                .map_err(|error| error.to_string())?;
+                // Only plain-directory volumes move until step 3: a loop or
+                // Btrfs volume would be copied as files and lose its quota.
+                let backend =
+                    crate::grill::volume::recorded_backend(&live).map_err(|e| e.to_string())?;
+                if let Some(other) =
+                    backend.filter(|b| *b != crate::grill::btrfs::VolumeBackend::Plain)
+                {
+                    return Err(format!(
+                        "volume {volume} is {other:?}; moves carry only plain-directory volumes so far"
+                    ));
+                }
+                crate::moves::volume::build_manifest(&live, order.id, order.epoch, volume)
+                    .map_err(|error| error.to_string())
+            })
+            .collect::<Result<Vec<_>, String>>()
+    })
+    .await;
+    match built {
+        Ok(Ok(manifests)) => {
+            let manifests = std::sync::Arc::new(manifests);
+            crate::moves::serving::keep_manifests(&node, id, manifests.clone());
+            Json(manifests.as_ref()).into_response()
+        }
+        Ok(Err(reason)) => refuse(StatusCode::CONFLICT, reason),
+        Err(error) => refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
+
+/// `GET /v1/moves/{id}/volumes/chunk` — one chunk of one file of the
+/// source's frozen copy, for the move's target (#657).
+pub(super) async fn move_volume_chunk_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    peer: Option<axum::Extension<crate::sesame::renewal::TlsPeerCertificate>>,
+    policy: Option<axum::Extension<crate::moves::serving::VolumeTransferPolicy>>,
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let credential_free =
+        super::internal::credential_free_development_cluster(auth.as_deref(), &state).await;
+    if !credential_free && let Err(response) = crate::sesame::auth::require_system(auth.as_deref())
+    {
+        return response;
+    }
+    let query = match ChunkQuery::from_params(&params) {
+        Ok(query) => query,
+        Err(reason) => return refuse(StatusCode::BAD_REQUEST, reason),
+    };
+    let (record, volumes_dir) =
+        match served_move(&state, peer.as_deref(), policy.as_deref(), &id).await {
+            Ok(served) => served,
+            Err(response) => return response,
+        };
+    if !record.volumes.contains(&query.volume) {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            format!("{} isn't a volume move {} carries", query.volume, record.id),
+        );
+    }
+    let read = tokio::task::spawn_blocking(move || {
+        let live = crate::grill::volume::managed_host_path(
+            &volumes_dir,
+            &record.replica.app.namespace,
+            &record.replica.app.name,
+            std::path::Path::new(&query.volume),
+        )
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+        crate::moves::volume::read_chunk(&live, &query.path, query.offset, query.len)
+    })
+    .await;
+    match read {
+        Ok(Ok(bytes)) => (
+            [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(error)) => refuse(StatusCode::BAD_REQUEST, error.to_string()),
+        Err(error) => refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
 }
 
 #[cfg(test)]

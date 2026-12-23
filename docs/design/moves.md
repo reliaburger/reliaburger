@@ -135,6 +135,130 @@ The target reports `Prepared` as soon as it sees the move; it pulls the image
 when it starts the replica. Pulling ahead, while the move is prepared, comes
 with the volume transfer in step 2.
 
+## Carrying a volume (step 2)
+
+`src/moves/volume.rs`, driven by `MoveGuard::carry_volumes` on each node.
+
+A volume app may move unless another of its replicas uses the app's volume
+on the source or the target (a managed volume is per app per node;
+`SharedVolume`), or one of its managed volumes has a `size` (`SizedVolume`:
+loop-ext4 and Btrfs quota volumes are step 3). Its record says it
+`carries_volumes` and which, and the leader then takes `SourceFenced` to
+`StateReady` only on the target's `Imported` report. The source refuses to
+serve a volume whose record names another backend than a plain directory,
+and the target refuses to import onto a volumes directory on Btrfs, so a
+copy never lands where a later deploy would make a different volume over
+it.
+
+The import deadline measures a stall, not the volume's size: the target
+reports `Importing` with the bytes it has written, and every bit of progress
+starts the leader's clock for the phase again. The leader also commits the
+progress to the record (`MoveChange::Progress`, at most every five minutes
+while the bytes grow), which moves the record's `changed_at`: a clock read
+from the record, such as a new leader's or a cap on how long a move may wait
+before activation, sees an import that keeps copying as alive.
+
+Each node checks, before the source stops anything, that it can carry the
+move (`MoveGuard::vet`, before `admit` in every pass): a source serves only
+volumes recorded as plain directories, and on a cluster without node
+certificates only with its own opt-in; a target can't import onto Btrfs. A
+node that can't says so (`MoveReport::Refused`); a refusing source never
+fences, a refusing target never reports `Prepared`, and the leader cancels
+the move in `Requested` or `Prepared`, so the replica never stops for a move
+that can't finish. Before it starts, the target
+checks it has the volumes' size free, plus a tenth. A cancelled move's
+staging and receipts are removed by the target, which hears of a cancelled
+move that carried volumes for as long as the council keeps it. The import
+runs on a blocking thread, which can't be aborted, so a cancel sets the
+import's stop flag (checked after every file and before every chunk) and
+clears the staging only once the import has stopped.
+
+The volume layer refuses to make a volume empty while a moved copy is
+staged beside it only while a move this node's latest poll lists still owes
+the switch (`moves::serving::switch_owed`). Staging no move owes any more
+(its cancelled record left the council's window of 50, the replica was
+placed elsewhere after release, or the app was deleted and made again) is
+set aside as `<volume>.move-orphan-<id>` with a plain-directory record (it
+may be incomplete: an import can stop part-way), so
+it never blocks a deploy, `relish volumes` lists it, and `relish volumes
+delete` removes it. Nothing is deleted on its own: it may be the only copy
+left of a move that went wrong. A source's tombstone carries the volume's
+record too, so it is listed and deletable the same way.
+
+Which moves a source serves is the leader's view from its last placement
+poll (`moves::serving`), not its own copy of the council's state; the
+manifests it builds are kept with the move, so a target asking again doesn't
+make it hash the volume again.
+
+Who may pull a volume: over TLS, only the move's target, by its node
+certificate (checked against the node's own replica of the security state,
+or on a node with no Raft seat the leader's view it fetched), and only while the move is `SourceFenced` or `StateReady`. A
+cluster without TLS can't check a peer's identity, so there a volume move
+is refused at admission (`InsecureVolumeTransfer`): the leader stamps each
+request with the `VolumeTransport` it sees (node certificates, the
+development opt-in, or neither), and the council refuses a volume app's
+request stamped with neither, so it never starts and nothing is stranded.
+The source checks again before it serves: without a peer certificate it
+serves a volume only if its own node config opts in. The opt-in is
+`[security] allow_insecure_volume_transfer` (default `false`), for
+development and tests: with it, any holder of the system token (and on a
+cluster with no credentials, anything that can reach the API) can read a
+volume while a move carries it.
+
+A move never carries setuid or setgid bits: the target clears them, so a
+peer can't plant a privileged binary in this node's volume. Sockets and
+FIFOs aren't carried (the app makes them again when it starts); device
+files refuse the move. Extended attributes, ACLs and modification times
+aren't carried yet either.
+
+1. **The source's cut.** Once the source has fenced and stopped the replica,
+   its copy is frozen. `GET /v1/moves/{id}/volumes` (node-to-node, only to
+   the move's target, only while the move is `SourceFenced` or `StateReady`)
+   answers a `VolumeManifest` per volume: every directory, file and symlink
+   with its mode, owner, size and SHA-256, hard links named by their first
+   path, bound to the move, its epoch and a digest over everything.
+   `GET /v1/moves/{id}/volumes/chunk` serves a file's bytes, opening each
+   path component relative to the last and never following a symlink.
+2. **The target's import.** In the background, the target validates each
+   manifest before writing anything (absolute paths, `..`, paths through a
+   symlink, symlinks that point outside the volume and hard links to
+   anything but an earlier file are all refused), imports into
+   `<volume>.move-staged-<id>` beside the live path, checks every file's
+   digest (never size and mtime alone), leaves all-zero blocks as holes,
+   applies modes and (as root) owners, syncs every file and directory, and
+   only then writes a durable receipt, `<volume>.move-receipt-<id>.json`.
+   Without a receipt the staging is nothing; with one the target reports
+   `Imported`.
+3. **Activation.** Before the target's reconciler deploys the replica, it
+   switches each volume in (and records it as a plain-directory volume, so
+   the deploy takes it as provisioned). The target hears of a move that
+   carried volumes for as long as the replica is placed on it after
+   activation, whatever became of the move, so a move released or held for
+   recovery before the target's next poll still switches the copy in; and
+   the volume layer refuses to make a new, empty volume while a moved copy
+   is staged beside it. It switches: an earlier copy at the live path (and its
+   `.volume.json` record) moves aside to `<volume>.move-displaced-<id>`, and
+   the staging takes the live name. Every step is a rename, and the switch
+   runs again after a crash at any point. A replica whose copy can't be
+   switched in is left out of the assignment: it never starts on an empty
+   volume.
+4. **The source's tombstone.** Once the move has activated (or ended, which
+   the leader keeps telling the source about for a while), the source renames
+   its copy, record and all, to `<volume>.move-tombstone-<id>-e<epoch>`.
+   Nothing mounts it again. It shows in `relish volumes` as a volume no app
+   declares, so `relish volumes delete` can remove it.
+5. **Claims.** While a move holds its replica, `relish volumes delete` and
+   `relish wtf` treat both copies as claimed (`VolumeClaim::Moving`).
+
+Crash tests stop the import after every directory, file sync, link,
+directory sync, receipt write and receipt rename, and check that exactly one
+copy is authoritative: before the receipt the source's; from it on the
+target's, which the switch completes.
+
+Not yet: loop-ext4 and Btrfs backends (step 3), xattrs and ACLs, the
+tombstone's retention and removal, pulling the image while the move is
+prepared, and a resumable transfer (an interrupted import starts again).
+
 ## Activation is a one-way door
 
 `ActivationAuthorised` commits before the target can start anything. After it,

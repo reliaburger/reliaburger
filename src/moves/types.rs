@@ -31,6 +31,10 @@ use serde::{Deserialize, Serialize};
 use crate::meat::NodeId;
 use crate::meat::types::AppId;
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 /// How many finished moves the council keeps for `relish move status`.
 pub const FINISHED_MOVES_KEPT: usize = 50;
 
@@ -175,6 +179,13 @@ impl MovePhase {
         )
     }
 
+    /// Whether the move got past activation, ended or not: the target's copy
+    /// became the replica's (a move is held for recovery, or released, only
+    /// after activation).
+    pub fn past_activation(self) -> bool {
+        self.activated() || matches!(self, MovePhase::RecoveryRequired | MovePhase::Released)
+    }
+
     /// Whether the source has been asked to give the replica up.
     pub fn source_told_to_stop(self) -> bool {
         !matches!(self, MovePhase::Requested | MovePhase::Cancelled)
@@ -228,12 +239,24 @@ pub struct MoveRecord {
     pub spec_fingerprint: String,
     /// Where it stands.
     pub phase: MovePhase,
+    /// Whether the replica's managed volumes travel with it: the target must
+    /// hold their copy before activation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub carries_volumes: bool,
+    /// The mount paths of the volumes it carries, from the app's spec when
+    /// it was requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<String>,
     /// Who asked for it: a person's or token's name, or `drain`.
     pub requested_by: String,
     /// When it was requested, in milliseconds since the Unix epoch.
     pub requested_at_unix_ms: u64,
     /// When it last changed phase.
     pub changed_at_unix_ms: u64,
+    /// How many bytes of the move's volumes the target had written, the
+    /// last time the leader committed its progress.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub imported_bytes: u64,
     /// Why it was cancelled or needs recovery, in words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -274,6 +297,21 @@ pub struct MoveListing {
     pub moves: Vec<MoveRecord>,
 }
 
+/// How a target pulls a moved replica's volumes from the source's API, as
+/// the leader that admits the move sees its cluster. A volume is app data,
+/// so it may only go to a peer the source can prove is the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeTransport {
+    /// The cluster has node certificates: the source checks the target's.
+    NodeCertificates,
+    /// No node certificates, and the leader's node config sets
+    /// `[security] allow_insecure_volume_transfer` (development only).
+    InsecureOptIn,
+    /// No node certificates and no opt-in: a volume move is refused.
+    Unauthenticated,
+}
+
 /// One change to the cluster's moves: a Raft entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "change")]
@@ -290,12 +328,30 @@ pub enum MoveChange {
         mode: MoveMode,
         /// Who asked.
         requested_by: String,
+        /// How the target could pull the replica's volumes, as the leader
+        /// that took the request saw it.
+        transport: VolumeTransport,
         /// When.
         at_unix_ms: u64,
         /// A fresh random id the proposer drew. The council keeps the first
         /// one it admits as [`Moves::council_id`] and ignores the rest.
         #[serde(default)]
         council_id: String,
+    },
+    /// Note that the target's import of the move's volumes has reached
+    /// `bytes` (#657 step 2 review round 2, R2S-1). Applies only while the
+    /// move at `epoch` is `SourceFenced`, and only to more bytes than the
+    /// record holds; it moves `changed_at`, so a clock read from the record
+    /// sees a copy that keeps going as alive.
+    Progress {
+        /// The move.
+        id: MoveId,
+        /// The epoch the leader saw it at.
+        epoch: u64,
+        /// Bytes the target has written.
+        bytes: u64,
+        /// When.
+        at_unix_ms: u64,
     },
     /// Take a move one phase further, on evidence the leader holds. Applies
     /// only to the move at `epoch`, and only from the phase before `to`;
@@ -355,6 +411,15 @@ pub struct Admission {
     pub spec_fingerprint: Option<String>,
     /// Whether the app has a managed volume (a volume with no `source`).
     pub managed_volumes: bool,
+    /// Whether another replica of the app is placed on the source or the
+    /// target. A managed volume is per app per node, so moving one replica's
+    /// volume would split or overwrite another's.
+    pub volume_sharers: bool,
+    /// The mount paths of the app's managed volumes.
+    pub volumes: Vec<String>,
+    /// Whether any managed volume has a `size`: a loop-ext4 or Btrfs quota
+    /// volume, which step 3 carries, not this one.
+    pub sized_volumes: bool,
     /// Whether the app's spec reads a host path.
     pub host_paths: bool,
     /// Whether the app runs one copy per node rather than a replica count.
@@ -439,9 +504,28 @@ pub enum MoveRefusal {
     /// A rollout of the app is in flight.
     #[error("app {0} is rolling out a new version; move it when the rollout ends")]
     RolloutInFlight(String),
-    /// The app has managed volumes, which this build can't carry yet.
-    #[error("app {0} has a managed volume, and moving volumes isn't supported yet")]
-    ManagedVolumes(String),
+    /// The app has a managed volume, and another of its replicas shares
+    /// that volume on the source or the target.
+    #[error(
+        "app {0} has a managed volume and another replica on the source or the target node; \
+         a volume belongs to its app on each node, so this replica can't move its copy alone"
+    )]
+    SharedVolume(String),
+    /// A sized managed volume: loop-ext4 or a Btrfs quota, not carried yet.
+    #[error(
+        "app {0} has a managed volume with a size (loop-ext4 or a Btrfs quota), and moves \
+         carry only plain-directory volumes so far"
+    )]
+    SizedVolume(String),
+    /// The cluster has no node certificates, so nothing proves which node
+    /// pulls the volume, and the leader hasn't opted in.
+    #[error(
+        "app {0} has a managed volume, and this cluster has no node certificates to prove \
+         which node pulls it; give the cluster node certificates (`relish init`), or on a \
+         development cluster set `[security] allow_insecure_volume_transfer = true` on every \
+         node"
+    )]
+    InsecureVolumeTransfer(String),
     /// The target is cordoned: it takes no new work.
     #[error("node {0} is cordoned, so it takes no new work; uncordon it or move elsewhere")]
     TargetCordoned(String),
@@ -569,10 +653,11 @@ impl Moves {
                 target,
                 mode,
                 requested_by,
+                transport,
                 at_unix_ms,
                 council_id,
             } => {
-                let fingerprint = self.admit(replica, source, target, admission)?;
+                let fingerprint = self.admit(replica, source, target, *transport, admission)?;
                 if self.council_id.is_none() && !council_id.is_empty() {
                     self.council_id = Some(council_id.clone());
                 }
@@ -589,9 +674,16 @@ impl Moves {
                         epoch: self.epoch(replica),
                         spec_fingerprint: fingerprint,
                         phase: MovePhase::Requested,
+                        carries_volumes: admission.managed_volumes,
+                        volumes: if admission.managed_volumes {
+                            admission.volumes.clone()
+                        } else {
+                            Vec::new()
+                        },
                         requested_by: requested_by.clone(),
                         requested_at_unix_ms: *at_unix_ms,
                         changed_at_unix_ms: *at_unix_ms,
+                        imported_bytes: 0,
                         reason: None,
                         stopped_in: None,
                     },
@@ -609,6 +701,23 @@ impl Moves {
                 reason,
                 at_unix_ms,
             } => self.cancel(*id, reason, *at_unix_ms),
+            MoveChange::Progress {
+                id,
+                epoch,
+                bytes,
+                at_unix_ms,
+            } => {
+                let record = self.records.get_mut(id).ok_or(MoveRefusal::NoMove(*id))?;
+                if record.epoch != *epoch
+                    || record.phase != MovePhase::SourceFenced
+                    || *bytes <= record.imported_bytes
+                {
+                    return Ok(Applied::Unchanged);
+                }
+                record.imported_bytes = *bytes;
+                record.changed_at_unix_ms = record.changed_at_unix_ms.max(*at_unix_ms);
+                Ok(Applied::Recorded(*id))
+            }
             MoveChange::Resolve {
                 id,
                 reason,
@@ -663,6 +772,7 @@ impl Moves {
         replica: &Replica,
         source: &NodeId,
         target: &NodeId,
+        transport: VolumeTransport,
         admission: &Admission,
     ) -> Result<String, MoveRefusal> {
         let app = replica.app.to_string();
@@ -698,8 +808,14 @@ impl Moves {
         if admission.host_paths {
             return Err(MoveRefusal::HostPath(app));
         }
-        if admission.managed_volumes {
-            return Err(MoveRefusal::ManagedVolumes(app));
+        if admission.managed_volumes && admission.sized_volumes {
+            return Err(MoveRefusal::SizedVolume(app));
+        }
+        if admission.managed_volumes && transport == VolumeTransport::Unauthenticated {
+            return Err(MoveRefusal::InsecureVolumeTransfer(app));
+        }
+        if admission.managed_volumes && admission.volume_sharers {
+            return Err(MoveRefusal::SharedVolume(app));
         }
         if admission.rollout_in_flight {
             return Err(MoveRefusal::RolloutInFlight(app));
@@ -890,6 +1006,9 @@ mod tests {
             placed_on: Some(node("a")),
             spec_fingerprint: Some("v1".into()),
             managed_volumes: false,
+            volume_sharers: false,
+            volumes: Vec::new(),
+            sized_volumes: false,
             host_paths: false,
             daemon_set: false,
             target_retired: false,
@@ -906,9 +1025,103 @@ mod tests {
             target: node(target),
             mode: MoveMode::Cold,
             requested_by: "alice".into(),
+            transport: VolumeTransport::NodeCertificates,
             at_unix_ms: 1,
             council_id: "c1".into(),
         }
+    }
+
+    #[test]
+    fn progress_moves_the_record_only_forward_and_only_while_importing() {
+        let mut moves = Moves::default();
+        moves.apply(&request(0, "b"), &admission()).unwrap();
+        let id = MoveId(1);
+        let progress = |bytes, at| MoveChange::Progress {
+            id,
+            epoch: 0,
+            bytes,
+            at_unix_ms: at,
+        };
+        assert_eq!(
+            moves.apply(&progress(10, 50), &admission()),
+            Ok(Applied::Unchanged),
+            "not before the source has fenced"
+        );
+        advance(&mut moves, id, MovePhase::Prepared).unwrap();
+        advance(&mut moves, id, MovePhase::SourceFenced).unwrap();
+        assert_eq!(
+            moves.apply(&progress(10, 50), &admission()),
+            Ok(Applied::Recorded(id))
+        );
+        assert_eq!(moves.records[&id].imported_bytes, 10);
+        assert_eq!(moves.records[&id].changed_at_unix_ms, 50);
+        assert_eq!(
+            moves.apply(&progress(10, 90), &admission()),
+            Ok(Applied::Unchanged),
+            "no progress, no change"
+        );
+        assert_eq!(moves.records[&id].changed_at_unix_ms, 50);
+        let stale_epoch = MoveChange::Progress {
+            id,
+            epoch: 9,
+            bytes: 99,
+            at_unix_ms: 99,
+        };
+        assert_eq!(
+            moves.apply(&stale_epoch, &admission()),
+            Ok(Applied::Unchanged)
+        );
+    }
+
+    /// #657 step 2 review, S2-4: a volume is pulled by the target over the
+    /// source's API. Without node certificates nothing proves which node
+    /// pulls it, so a volume move is refused before it starts unless the
+    /// leader's node config opts in for development.
+    #[test]
+    fn a_volume_move_without_node_certificates_is_refused_unless_opted_in() {
+        let volumes = Admission {
+            managed_volumes: true,
+            ..admission()
+        };
+        let over = |transport| MoveChange::Request {
+            replica: web(0),
+            source: node("a"),
+            target: node("b"),
+            mode: MoveMode::Cold,
+            requested_by: "alice".into(),
+            transport,
+            at_unix_ms: 1,
+            council_id: String::new(),
+        };
+        let mut moves = Moves::default();
+        assert_eq!(
+            moves.apply(&over(VolumeTransport::Unauthenticated), &volumes),
+            Err(MoveRefusal::InsecureVolumeTransfer("default/web".into()))
+        );
+        assert_eq!(moves, Moves::default(), "a refusal changes nothing");
+        let message = MoveRefusal::InsecureVolumeTransfer("default/web".into()).to_string();
+        assert!(
+            message.contains("allow_insecure_volume_transfer"),
+            "{message}"
+        );
+
+        for transport in [
+            VolumeTransport::NodeCertificates,
+            VolumeTransport::InsecureOptIn,
+        ] {
+            let mut moves = Moves::default();
+            assert!(
+                moves.apply(&over(transport), &volumes).is_ok(),
+                "{transport:?}"
+            );
+        }
+        let mut moves = Moves::default();
+        assert!(
+            moves
+                .apply(&over(VolumeTransport::Unauthenticated), &admission())
+                .is_ok(),
+            "an app with no managed volume moves no data, so it needs no opt-in"
+        );
     }
 
     fn advance(moves: &mut Moves, id: MoveId, to: MovePhase) -> Result<Applied, MoveRefusal> {
@@ -1000,10 +1213,20 @@ mod tests {
             (
                 Admission {
                     managed_volumes: true,
+                    sized_volumes: true,
                     ..admission()
                 },
                 "b",
-                MoveRefusal::ManagedVolumes("default/web".into()),
+                MoveRefusal::SizedVolume("default/web".into()),
+            ),
+            (
+                Admission {
+                    managed_volumes: true,
+                    volume_sharers: true,
+                    ..admission()
+                },
+                "b",
+                MoveRefusal::SharedVolume("default/web".into()),
             ),
             (
                 Admission {
@@ -1166,6 +1389,7 @@ mod tests {
             target: node("b"),
             mode: MoveMode::Cold,
             requested_by: "alice".into(),
+            transport: VolumeTransport::NodeCertificates,
             at_unix_ms: 2,
             council_id: "c9".into(),
         };
@@ -1199,6 +1423,7 @@ mod tests {
             target: node("c"),
             mode: MoveMode::Cold,
             requested_by: "alice".into(),
+            transport: VolumeTransport::NodeCertificates,
             at_unix_ms: 5,
             council_id: "c2".into(),
         };
@@ -1250,6 +1475,7 @@ mod tests {
             target: node("c"),
             mode: MoveMode::Cold,
             requested_by: "alice".into(),
+            transport: VolumeTransport::NodeCertificates,
             at_unix_ms: 6,
             council_id: "c2".into(),
         };
