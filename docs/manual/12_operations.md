@@ -614,6 +614,12 @@ The line `relish drain` prints while it follows names them too (`3 job
 chunks running of run 9 (task array), run 12 (backup)`). If one run stays in
 that list, `relish batch-status 9` is where to look next.
 
+Once the status says `drained` it stays `drained` while the node holds
+nothing, keeps reporting and the leader doesn't change: a script can read it
+again after `relish drain` exits 0 and get the same answer. After a leader
+change the status says `waiting for a fresh report` for a second or two,
+until the new leader has heard from the node itself.
+
 A node that stops answering part-way through isn't taken for empty. While
 gossip only suspects it (it missed a probe), the drain waits for its next
 report and the status says `waiting for a fresh report`. Once gossip
@@ -646,6 +652,27 @@ yet.
 OS rollout or a fault also holds stays cordoned until that clears too, and the
 command says which. All three verbs need an unscoped admin token, like
 `relish decommission-node`.
+
+### Rebooting nodes that aren't appliances
+
+An [appliance](17_appliance.md) cluster updates its own OS with
+`relish os upgrade`, which drains each node before its reboot. On a cluster
+of Ubuntu (or other) nodes you patch the OS yourself, and the same three
+commands do the drain. One node at a time:
+
+```bash
+relish drain node-2            # waits until the node is drained (exit 0)
+ssh node-2 'sudo apt-get update && sudo apt-get -y full-upgrade && sudo reboot'
+relish nodes                   # wait until node-2 is back and ready
+relish uncordon node-2
+```
+
+Then the next node. Wait for each node to be back and ready before you move
+on, and do the council's nodes one at a time, so the others keep a majority.
+`relish drain` exits 1 if only blocked work is left: an app with a managed
+volume or a host path waits on the node through its reboot, as it would
+through any reboot, and comes back with it. Reboot anyway if a minute or two
+of downtime for those apps is fine, or stop them first.
 
 `relish fault node-drain` is a different thing: a [Smoker fault](05_chaos.md)
 that makes the node look unready for a while, to see how the cluster copes.

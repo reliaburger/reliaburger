@@ -1472,6 +1472,7 @@ mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -1591,6 +1592,7 @@ mod tests {
                         line: "exiting".to_string(),
                     },
                 ]),
+                orphan_refusals: available(Vec::new()),
             },
         }
     }
@@ -2906,6 +2908,7 @@ mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -3004,6 +3007,7 @@ mod tests {
                 is_error: true,
                 line: "web: fatal: listener refused to bind".to_string(),
             }]),
+            orphan_refusals: available(Vec::new()),
         };
         inputs
     }

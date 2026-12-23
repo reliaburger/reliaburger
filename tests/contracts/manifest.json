@@ -5407,6 +5407,61 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-ebpf-deleting_a_stopped_owners_data_leaves_no_hook_attached",
+          "binary": "reliaburger::ebpf",
+          "test": "deleting_a_stopped_owners_data_leaves_no_hook_attached",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-orphan_cleanup_keeps_a_live_or_stopped_owners_hooks",
+          "binary": "reliaburger::ebpf",
+          "test": "orphan_cleanup_keeps_a_live_or_stopped_owners_hooks",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-retiring_a_stopped_owner_removes_its_hooks_and_record",
+          "binary": "reliaburger::ebpf",
+          "test": "retiring_a_stopped_owner_removes_its_hooks_and_record",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-an_unmounted_same_filesystem_bind_mount_keeps_its_pins",
+          "binary": "reliaburger::ebpf",
+          "test": "an_unmounted_same_filesystem_bind_mount_keeps_its_pins",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-bun_retire_and_cleanup_remove_a_stopped_nodes_hooks",
+          "binary": "reliaburger::ebpf",
+          "test": "bun_retire_and_cleanup_remove_a_stopped_nodes_hooks",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-ebpf-persistent_policy_refuses_conflicting_owners_and_retired_state",
           "binary": "reliaburger::ebpf",
           "test": "persistent_policy_refuses_conflicting_owners_and_retired_state",
@@ -9873,6 +9928,37 @@
       "boundaries": [
         "Which of the two takes the one replica first depends on timing; both cases accept either and check the floor and the council's steps at every sample. The planners' unit and property tests in src/cluster/rollout.rs and src/cluster/drain.rs pin each order.",
         "A drain's steps spend max_unavailable only; its surge isn't counted against max_surge."
+      ]
+    },
+    {
+      "id": "issue-661-os-rollout-drains-before-reboot",
+      "issue": 661,
+      "promise": "An OS rollout drains each node through the drain planner before it tells the node to update: the node is drained under the rollout's own name, an app never has fewer committed replicas than it wants, no node is told to update while it still holds a replica that can move, the nodes go one at a time with the leader last, and once each is back on the target the rollout ends its drain and uncordons it.",
+      "supported_paths": [
+        "In-process clusters on the real cluster runtime, with process apps, the leader's real rollout loop on every node, and a fake OS fleet whose nodes stage and come back on the target at once"
+      ],
+      "cases": [
+        {
+          "id": "issue-661-an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after",
+          "binary": "reliaburger::cluster_failover",
+          "test": "an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/os/rollout.rs",
+            "src/council/state_machine.rs",
+            "src/cluster/drain.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A drain that doesn't finish within 30 minutes pauses the rollout with the node still cordoned, naming what's left; the unit tests in src/os/rollout.rs pin it."
+      ],
+      "boundaries": [
+        "The slot, sysupdate and the reboot are faked: image/tests/os-update.sh runs them in QEMU, and the Wyse exit test on hardware.",
+        "Volume apps can't move until cold moves (#657); process apps can't have volumes, so the unit tests cover them."
       ]
     },
     {

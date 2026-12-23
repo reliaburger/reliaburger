@@ -529,6 +529,12 @@ pub const FINDINGS: &[FindingKind] = &[
         ],
     },
     FindingKind {
+        id: "orphaned-workload-refused",
+        severities: CRITICAL,
+        meaning: "a host workload's process owner died, and Bun refused to stop the workload (no cgroup of its own to stop it by, say), so it runs unsupervised and its instance can't start again; the finding names the node, the reason and the process group to kill by hand",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "no-backends",
         severities: CRITICAL,
         meaning: "a service wants replicas but none of its backends is healthy",
@@ -573,6 +579,12 @@ pub const FINDINGS: &[FindingKind] = &[
             unit: Unit::Count,
             meaning: "restarts of a sidecar, in backoff or restarting, that make a crash loop",
         }],
+    },
+    FindingKind {
+        id: "sidecar-down",
+        severities: WARNING,
+        meaning: "an app runs, but a sidecar beside one of its instances is down: failing its own health check, or restarting short of a crash loop",
+        thresholds: &[],
     },
     FindingKind {
         id: "quota-blocked",

@@ -748,6 +748,15 @@ impl Default for ProcessGrill {
 }
 
 impl super::Grill for ProcessGrill {
+    /// What the owners' control did with workloads whose owner had died
+    /// (#3102). A runtime without owners has none.
+    fn take_orphan_stops(&self) -> Vec<super::OrphanStop> {
+        self.control
+            .as_ref()
+            .map(ProcessControl::take_orphan_stops)
+            .unwrap_or_default()
+    }
+
     /// The owned execution gate joins the spec's cgroup before it runs the
     /// command, on rootful cgroup v2 Linux.
     fn places_host_processes(&self) -> bool {

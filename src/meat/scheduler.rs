@@ -85,6 +85,9 @@ impl std::fmt::Display for ReplicaChoice {
             score.stability,
             self.candidates,
         )?;
+        if score.updated > 0 {
+            write!(f, "; already on the OS rollout's target")?;
+        }
         match &self.runner_up {
             Some((node, replicas, total)) => write!(
                 f,

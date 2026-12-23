@@ -347,6 +347,8 @@ async fn run_step<G: Grill>(
                 &sidecars.namespace,
                 &sidecars.launches,
                 sidecars.network.as_ref(),
+                None,
+                &|| gate.is_cancelled(),
             )
             .await
             {

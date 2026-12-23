@@ -1282,15 +1282,50 @@ relish os status
 `relish os upgrade` takes the newest release, or a version you name. The
 leader takes the nodes in turn: workers first, then the council (only while
 the others can keep a majority), and itself last. For each node it first
-moves the workloads it can elsewhere, then tells the node to update. The node
+drains it, with the same drain `relish drain` starts, then tells the node to
+update. The node
 downloads the release from GitHub, checks its signature against the key its
 own image carries and every file against the release's `SHA256SUMS`, checks
 that the UKI is built for its own architecture, writes it into the spare slot
-and reboots. Once it's healthy on the new version, the
-leader moves on. Apps with a managed volume or a host-path mount (a volume
-with a `source`) stay with their data and are back when the node is, a minute
-or two later. While a node drains and updates it takes no new work, and
-`relish nodes` and `relish status` say it's cordoned by the OS rollout.
+and reboots. Once it's healthy on the new version, and its boot is
+blessed, the leader ends the node's drain, uncordons it and moves on.
+
+The drain moves each replica the way `relish drain` does: the replacement
+starts on another node before the old one stops, and no app drops below its
+replica count less its `max_unavailable`
+([Taking a node out of service](12_operations.md#taking-a-node-out-of-service)).
+The scheduler leans towards nodes already on the new version, so between
+two nodes with about the same room the updated one takes the replacement,
+and most workloads move once per rollout. The leader reboots the node only
+once nothing that moves is left on it and the node's own report shows the
+old replicas stopped. While a node drains and updates it takes no new work,
+`relish nodes` and `relish status` say it's cordoned by the OS rollout and
+its drain, and `relish drain status <node>` shows what's still moving.
+`relish uncordon` ends a drain of your own on the node, but the rollout's
+drain stays (or comes back, in the same step) until the node is done;
+`relish os abort` ends that one.
+
+**The drain doesn't cover volume apps yet.** An app with a managed volume or
+a host-path mount (a volume with a `source`) can't move until cold moves
+ship (#657). The drain names it as blocked, the rollout doesn't wait for it,
+and it stays with its data and goes down with the node for the reboot, a
+minute or two, as it did before drains. Plan for that downtime, or run more
+than one replica where the app allows it.
+
+A cluster with only one live node has nowhere to move anything, so the
+rollout reboots it without waiting on its drain, and its apps are down for
+the reboot.
+
+If the drain doesn't finish in 30 minutes (no room elsewhere for a replica,
+or a stop hook that runs longer), the rollout pauses and names what's left.
+It doesn't reboot the node under them. The node stays cordoned and its drain
+carries on, so you can make room or stop the app, and `relish os resume`
+gives the drain another 30 minutes. If it can't finish (an app with nowhere
+to go that you'd rather have down for a minute), `relish os resume
+--skip-drain <node>` reboots that node without waiting any more: what still
+runs there goes down with it, as before drains. It only works on a node
+whose drain has stalled, and the audit log records it
+(`os.rollout_resumed`, with `skip_drain`).
 
 If a node comes back on its old version, because the new one failed its boot
 check on both tries, or doesn't come back within 45 minutes, the rollout

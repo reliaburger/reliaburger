@@ -496,7 +496,9 @@ async fn a_node_the_os_rollout_is_draining_is_cordoned_by_it() {
         set_at_unix_ms,
     };
     // The rollout's mark carries when its node started draining (the plan
-    // above stamped 0); the operator's, the time its write carried.
+    // above stamped 0); the operator's, the time its write carried. The
+    // rollout drains its node through a drain record (#661), whose mark
+    // names the rollout too.
     assert_eq!(
         cordons,
         [
@@ -508,7 +510,10 @@ async fn a_node_the_os_rollout_is_draining_is_cordoned_by_it() {
             (
                 "node-2",
                 true,
-                vec![mark(CordonReason::OsRollout, "OS rollout os-1", 0)]
+                vec![
+                    mark(CordonReason::Drain, "OS rollout os-1", 0),
+                    mark(CordonReason::OsRollout, "OS rollout os-1", 0)
+                ]
             )
         ]
     );

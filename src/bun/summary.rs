@@ -1006,7 +1006,9 @@ pub fn count_app_instances(statuses: Vec<crate::bun::agent::InstanceStatus>) -> 
         for sidecar in &status.sidecars {
             match sidecar.state {
                 SidecarState::Running => entry.sidecars_running += 1,
-                SidecarState::Backoff | SidecarState::Restarting => entry.sidecars_down += 1,
+                SidecarState::NotReady | SidecarState::Backoff | SidecarState::Restarting => {
+                    entry.sidecars_down += 1
+                }
                 SidecarState::Stopped if sidecar.refused.is_some() => entry.sidecars_down += 1,
                 SidecarState::Starting | SidecarState::Stopped => {}
             }

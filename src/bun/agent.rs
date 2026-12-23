@@ -104,6 +104,7 @@ mod logs;
 mod networking;
 mod node_pressure_work;
 mod off_loop_work;
+mod orphans;
 mod port_forward;
 mod producer_release;
 mod records;
@@ -113,6 +114,7 @@ mod retirement;
 mod routing;
 mod runtime_inventory;
 mod scale_in_place;
+mod sidecar_health;
 mod sidecars;
 mod signal_faults;
 mod startup_recovery;
@@ -2189,6 +2191,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             if !self.consumer_syncs.end_turn() {
                 self.start_consumer_refresh().await;
             }
+            // A state read or stop this turn may have killed a host
+            // workload whose owner had died (#3102).
+            self.record_orphan_stops().await;
             // Status readers answer from this, not by queueing for a turn.
             self.publish_status();
             self.turn_deadline = None;
@@ -2257,6 +2262,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.run_health_checks().await;
         self.begin_state_sweep();
         self.relaunch_due_sidecars();
+        self.probe_due_sidecars();
         self.drive_pending_restarts().await;
         self.expire_faults().await;
         self.reconcile_firewall().await;

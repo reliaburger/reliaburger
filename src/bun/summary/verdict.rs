@@ -527,8 +527,10 @@ fn usage_line(usage: &crate::bun::summary::UsageSection, now_ms: u64) -> Line {
 }
 
 /// The instances line: running against wanted, then the sidecars beside
-/// them (#1315). A sidecar that's down is a note: its app still runs, but
-/// whatever the sidecar does for it doesn't happen meanwhile.
+/// them (#1315). A sidecar that's down is a problem (maintainer, 19 Dec
+/// 2026): its app still runs, but whatever the sidecar does for it (a
+/// proxy, a log shipper) doesn't happen meanwhile, so the cluster isn't
+/// healthy.
 fn instances_line(instances: &crate::bun::summary::InstancesSection) -> Line {
     let mut text = format!(
         "{} of {} running",
@@ -547,7 +549,7 @@ fn instances_line(instances: &crate::bun::summary::InstancesSection) -> Line {
         return quiet("instances", text);
     }
     let _ = write!(text, ", {} down", grouped(instances.sidecars_down.into()));
-    flagged("instances", text, Mark::Note, Some(INSTANCES_HINT))
+    flagged("instances", text, Mark::Problem, Some(INSTANCES_HINT))
 }
 
 pub(crate) fn apps_line(apps: &crate::bun::summary::AppsSection) -> Line {

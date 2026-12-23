@@ -892,6 +892,15 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             namespace,
             &launches,
             self.sidecar_network(),
+            // A checked sidecar's wait shares the deploy's own health wait
+            // (`[deploy] health_timeout`), so a fast rollback isn't held
+            // for each sidecar's whole startup window (#3089).
+            tokio::time::Instant::now().checked_add(effective_health_wait(spec)),
+            &|| {
+                self.operation
+                    .as_ref()
+                    .is_some_and(|operation| operation.cancellation_requested())
+            },
         )
         .await
         else {

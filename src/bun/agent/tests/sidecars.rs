@@ -1639,3 +1639,288 @@ async fn a_cancelled_restart_whose_kill_fails_leaves_the_sidecar_bound() {
         "a sidecar whose kill wasn't confirmed was taken for exited"
     );
 }
+
+/// #3089: a cancelled restart's kill that the runtime answers `NotFound`
+/// found nothing to kill (nothing of the launch was left), so the sidecar
+/// is exited, not left bound as one that may still run.
+#[tokio::test]
+async fn a_cancelled_restart_whose_kill_finds_nothing_takes_the_sidecar_for_exited() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    with_finished_init(&grill, WEB);
+    expect_complete(&drain_deploy(&mut agent, web_with_sidecars("myapp:v1")).await);
+    let (web, proxy) = (id(WEB), id(PROXY));
+    grill.set_state(&proxy, ContainerState::Stopped);
+    agent.check_apps().await;
+    grill.set_call_delay(
+        crate::grill::mock::MockCall::Create,
+        Some(std::time::Duration::from_millis(500)),
+    );
+    agent.relaunch_due_sidecars();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(agent.sidecars.relaunching(&web));
+
+    // Its instance stops meanwhile, and the runtime knows nothing to kill.
+    agent.sidecars.cancel_relaunches(&web);
+    grill.set_kill_not_found(true);
+    agent.relaunch_due_sidecars_to_completion().await;
+
+    assert!(
+        !agent.sidecars.running_beside(&web).contains(&proxy),
+        "a sidecar the runtime doesn't know was kept as possibly running"
+    );
+}
+
+/// `web` with one sidecar, `proxy`, whose health check is `health` (TOML
+/// lines), and no init container.
+fn web_with_a_checked_sidecar(health: &str) -> Config {
+    Config::parse(&listening(&format!(
+        r#"
+        [app.web]
+        image = "myapp:v1"
+        port = 8080
+
+        [[app.web.sidecar]]
+        name = "proxy"
+        image = "envoy:1.31"
+
+        [app.web.sidecar.health]
+        {health}
+        "#
+    )))
+    .unwrap()
+}
+
+/// A local port nothing listens on: a TCP probe of it is refused.
+fn closed_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn exec_exit(exit_code: i32) -> crate::grill::ExecOutput {
+    crate::grill::ExecOutput {
+        output: String::new(),
+        exit_code,
+        start_failure: None,
+    }
+}
+
+/// #1315: a sidecar whose health check never passes within its
+/// `startup_timeout` fails its instance's launch, and the app behind it
+/// never starts; the sidecar goes with its instance.
+#[tokio::test]
+async fn a_checked_sidecar_that_never_passes_fails_its_instance_before_the_app_starts() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    let config = web_with_a_checked_sidecar(&format!(
+        "protocol = \"tcp\"\nport = {}\ninterval = 1\nstartup_timeout = 1",
+        closed_port()
+    ));
+
+    let events = drain_deploy(&mut agent, config).await;
+
+    let message = events
+        .iter()
+        .find_map(|event| match event {
+            ApplyEvent::Error { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .expect("the failing sidecar produced no Error event");
+    assert!(message.contains("health check"), "{message}");
+    let calls = grill.calls();
+    assert!(
+        !operations(&calls, &id(WEB)).contains(&"start".to_string()),
+        "the app started behind a sidecar that never passed: {calls:?}"
+    );
+    let proxy = id(PROXY);
+    assert!(position(&calls, "start", &proxy) < position(&calls, "kill", &proxy));
+}
+
+/// #1315: a sidecar that passes its check lets its app start; until it
+/// passed, the app's start waited.
+#[tokio::test]
+async fn a_checked_sidecar_that_passes_lets_its_app_start() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    let config = web_with_a_checked_sidecar(&format!(
+        "protocol = \"tcp\"\nport = {}\nthreshold_healthy = 2",
+        crate::grill::mock::listening_port()
+    ));
+
+    expect_complete(&drain_deploy(&mut agent, config).await);
+
+    let calls = grill.calls();
+    assert!(position(&calls, "start", &id(PROXY)) < position(&calls, "start", &id(WEB)));
+    assert_eq!(
+        sidecar_statuses(&agent, WEB),
+        vec![(PROXY.to_string(), SidecarState::Running, 0)]
+    );
+}
+
+/// #1315: once its app runs, a sidecar failing its check is `not-ready`,
+/// and once it has been for `restart_after` it's killed and restarts on
+/// its own, its app untouched; its check starts over ready.
+#[tokio::test]
+async fn a_sidecar_failing_its_check_for_restart_after_restarts_alone() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    let config = web_with_a_checked_sidecar(
+        "protocol = \"exec\"\ncommand = [\"/bin/ready\"]\ninterval = 5\n\
+         threshold_unhealthy = 1\nrestart_after = 30",
+    );
+    // The startup wait's probe passes.
+    grill.push_exec_result(exec_exit(0));
+    expect_complete(&drain_deploy(&mut agent, config).await);
+    let (web, proxy) = (id(WEB), id(PROXY));
+    let from = grill.calls().len();
+
+    // Not yet due: nothing probes it.
+    agent.probe_due_sidecars_to_completion().await;
+    assert!(!operations(&grill.calls()[from..], &proxy).contains(&"exec".to_string()));
+
+    grill.push_exec_result(exec_exit(1));
+    agent
+        .sidecars
+        .age_health(&proxy, std::time::Duration::from_secs(5));
+    agent.probe_due_sidecars_to_completion().await;
+    assert_eq!(
+        sidecar_statuses(&agent, WEB),
+        vec![(PROXY.to_string(), SidecarState::NotReady, 0)]
+    );
+    assert!(!operations(&grill.calls()[from..], &proxy).contains(&"kill".to_string()));
+
+    // Still failing after restart_after: stopped with its own signal, so
+    // it can flush, and down for its backoff. The mock exits on the signal,
+    // so nothing has to be killed.
+    grill.push_exec_result(exec_exit(1));
+    agent
+        .sidecars
+        .age_health(&proxy, std::time::Duration::from_secs(30));
+    agent.probe_due_sidecars_to_completion().await;
+    let stopped = operations(&grill.calls()[from..], &proxy);
+    assert!(stopped.contains(&"stop".to_string()), "{stopped:?}");
+    assert!(!stopped.contains(&"kill".to_string()), "{stopped:?}");
+    assert_eq!(sidecar_statuses(&agent, WEB)[0].1, SidecarState::Backoff);
+
+    // It comes back alone, passing its startup wait again.
+    grill.push_exec_result(exec_exit(0));
+    agent.relaunch_due_sidecars_to_completion().await;
+    assert_eq!(
+        sidecar_statuses(&agent, WEB),
+        vec![(PROXY.to_string(), SidecarState::Running, 1)]
+    );
+    let calls = grill.calls()[from..].to_vec();
+    for op in ["stop", "kill", "create", "start"] {
+        assert!(
+            !operations(&calls, &web).contains(&op.to_string()),
+            "the app was touched ({op}): {calls:?}"
+        );
+    }
+}
+
+/// #3089 (review, round 4): a deploy's wait for a checked sidecar ends at
+/// the deploy's own `health_timeout`, not the sidecar's 300 s startup
+/// window, so a fast rollback stays fast.
+#[tokio::test]
+async fn a_deploys_health_timeout_caps_its_wait_for_a_sidecar() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    let config = Config::parse(&listening(&format!(
+        r#"
+        [app.web]
+        image = "myapp:v1"
+        port = 8080
+
+        [app.web.deploy]
+        health_timeout = "1s"
+
+        [[app.web.sidecar]]
+        name = "proxy"
+        image = "envoy:1.31"
+
+        [app.web.sidecar.health]
+        protocol = "tcp"
+        port = {}
+        interval = 1
+        "#,
+        closed_port()
+    )))
+    .unwrap();
+
+    let started = std::time::Instant::now();
+    let events = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        drain_deploy(&mut agent, config),
+    )
+    .await
+    .expect("the deploy waited out the sidecar's startup window");
+
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ApplyEvent::Error { .. })),
+        "a sidecar that never passed let the deploy succeed"
+    );
+    assert!(!operations(&grill.calls(), &id(WEB)).contains(&"start".to_string()));
+}
+
+/// #3089 (review, round 4): an app that crashes while its sidecar's health
+/// restart is still stopping the sidecar waits for that stop to end before
+/// its own restart starts the sidecar again: the stop can't reach the new
+/// one.
+#[tokio::test]
+async fn a_whole_restart_waits_for_a_sidecars_health_stop_in_flight() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    let config = web_with_a_checked_sidecar(
+        "protocol = \"exec\"\ncommand = [\"/bin/ready\"]\ninterval = 5\n\
+         threshold_unhealthy = 1\nrestart_after = 30",
+    );
+    grill.push_exec_result(exec_exit(0));
+    expect_complete(&drain_deploy(&mut agent, config).await);
+    let (web, proxy) = (id(WEB), id(PROXY));
+    grill.push_exec_result(exec_exit(1));
+    agent
+        .sidecars
+        .age_health(&proxy, std::time::Duration::from_secs(5));
+    agent.probe_due_sidecars_to_completion().await;
+
+    // The probe that asks for the restart lands; its stop is slow.
+    grill.set_call_delay(
+        crate::grill::mock::MockCall::Stop,
+        Some(std::time::Duration::from_millis(1500)),
+    );
+    grill.push_exec_result(exec_exit(1));
+    agent
+        .sidecars
+        .age_health(&proxy, std::time::Duration::from_secs(30));
+    agent.probe_due_sidecars();
+    let probed = agent.follow_ups.join_next_with_id().await.unwrap();
+    agent.apply_follow_up(probed).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(agent.sidecars.relaunching(&web), "no stop in flight");
+
+    // The app crashes meanwhile: its restart waits.
+    let from = grill.calls().len();
+    grill.set_state(&web, ContainerState::Stopped);
+    agent.check_apps().await;
+    agent.drive_pending_restarts_to_completion().await;
+    assert!(
+        !operations(&grill.calls()[from..], &proxy).contains(&"create".to_string()),
+        "the sidecar was started again under a stop in flight"
+    );
+
+    // Once the stop has ended, the restart goes ahead.
+    grill.set_call_delay(crate::grill::mock::MockCall::Stop, None);
+    while let Some(done) = agent.follow_ups.join_next_with_id().await {
+        agent.apply_follow_up(done).await;
+    }
+    assert!(!agent.sidecars.relaunching(&web));
+    grill.push_exec_result(exec_exit(0));
+    agent.drive_pending_restarts_to_completion().await;
+    let calls = grill.calls()[from..].to_vec();
+    assert!(
+        operations(&calls, &proxy).contains(&"create".to_string()),
+        "{calls:?}"
+    );
+    assert!(position(&calls, "create", &proxy) < position(&calls, "start", &web));
+}

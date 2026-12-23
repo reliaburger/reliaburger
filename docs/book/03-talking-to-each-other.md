@@ -2410,6 +2410,58 @@ On startup Bun reopens the journal, compares it against the runtime's own invent
 
 The kernel side has its own twist. If Bun dies but the machine doesn't, the pinned eBPF maps and cgroup links are still live and must be adopted. If the whole machine loses power, they're gone. An empty pin directory means completely different things in those two cases, so the kernel ownership record stores the Linux boot ID. Same boot: every pin must be present. Different boot: every pin must be absent, and we rebuild. Anything in between refuses to start. So does a missing lock or manifest file; quietly recreating one would give two processes an "exclusive" claim each.
 
+### Whose pins are these?
+
+Keeping the pins across a stop is deliberate. Runc workloads outlive Bun, and their egress allowlists, namespace isolation and VIP rewrites live in those maps. If a `systemctl stop` before an upgrade detached the hooks, every surviving workload would lose its isolation until the next Bun came up. So a stop leaves them, and the next Bun swaps its fresh programs into the same links with no gap.
+
+That left a hole, and the shared test VM fell into it in December (#3033). The pin directory's name is `reliaburger-` plus a SHA-256 of the data directory, which keeps it short and safe to put in a path, but a hash only goes one way. Delete a stopped node's data directory and you've deleted the manifest too. Nothing can claim those pins again, nothing can say whose they were, and the connect hooks stay on the root cgroup, acting on every connection on the machine, until a reboot. Their maps are frozen, so a VIP that has since moved gets `EPERM`. Tests on the VM started failing for reasons that had nothing to do with them.
+
+The obvious fix is to retire the pins on every clean stop. It breaks both reasons for pinning, so we didn't. We added three smaller things instead.
+
+**A deliberate teardown.** `bun retire` claims the node's `kernel-policy` directory and retires through `retire_owned_state`, the same unpin-and-check code the kernel tests already covered. It refuses while a Bun runs, because the claim's `flock` is exclusive. `relish setup --ssh --remove` runs it before deleting the data, and keeps its `rm -rf /sys/fs/bpf/reliaburger-*` as the backstop. The Linux servers guide gained the same step for a node you set up by hand.
+
+**A record you can read.** bpffs holds only pins and directories, so the record goes beside it, in `/run/reliaburger/kernel-owners/<pin directory name>`. `/run` is a tmpfs, cleared by a reboot just as the pins are, so the two always have the same lifetime. The record names the owner's state directory, and the owner holds an exclusive lock on it for as long as it runs. That gives five answers:
+
+- **live**: someone holds the lock. That's a running Bun, even one whose data directory was deleted under it;
+- **stopped**: nobody holds it, and the data directory's `owner.json` still names these pins. They're kept on purpose;
+- **orphaned**: nobody holds it, and the data directory is provably gone or now names other pins. No Bun will ever adopt them;
+- **unverifiable**: the data directory can't be seen, but that doesn't prove it was deleted. Kept;
+- **unrecorded**: no trustworthy record. Pins from before the change look like this, and so would a live Bun's, so they're only reported.
+
+"Provably gone" took a review to get right. Our first version treated "I can't see the data directory" as "it was deleted". Now picture a server whose `/var/lib/reliaburger` is its own disk. The operator stops Bun, unmounts the disk for maintenance, and runs the cleanup. The directory isn't there, so the pins look orphaned, and the cleanup pulls the hooks out from under workloads that are still running. Worse, the next Bun can't start, because its manifest says `Active` and its pins have vanished. So the record also stores the filesystem device (`st_dev`) of three things at claim time: the data directory's parent, the data directory and the state directory. A missing directory counts as deleted only when the deepest part of the path that still exists is on the device it was on, and nothing below it was a mount point. An unmounted volume fails that test: it leaves either nothing, or an empty mount point on the parent's filesystem. So does a cleanup running in a mount namespace that can't see the volume. Either way it's reported as unverifiable and kept.
+
+The second review found the hole in that: a bind mount. Bind `/srv/rb` onto `/var/lib/reliaburger` when both are on `/`, and the data directory has its source's device number. Unmount it and you're left with an empty directory on the very device the record expects, which looks exactly like a deletion (#3055). Devices can't tell those apart; mounts can. Linux 5.8 added a mount ID to `statx`, the newer version of `stat`. So the record now stores the three paths' mount IDs beside their devices, and the same rule runs over both: nothing missing may have been its own mount, and what's left must be on the mount it was on. On 6.8 and later we ask for the 64-bit unique mount ID, which the kernel never reuses. If IDs were recorded but can't be read now, that proves nothing either.
+
+`statx` is our first raw system call in this chapter, so a word on `unsafe`. The `libc` crate gives us the C function and the C struct, and Rust can't check what the kernel does with a pointer. So the call sits in an `unsafe` block, with a `// SAFETY:` comment that says why it's fine: the path is a NUL-terminated `CString` that outlives the call, and the buffer is a `MaybeUninit<statx>` the size of the struct. `MaybeUninit` is Rust's way of saying "memory that isn't a valid value yet". We only call `assume_init` after the kernel has returned success. In C you'd just declare `struct statx buf;` and trust yourself. Rust makes you write down the trust.
+
+That's the right side to err on, but it leaves a way to get stuck: a data directory that was its own filesystem and really was wiped stays "unverifiable" for good. So the cleanup prints the `sudo rm -r` for those pins too, worded for that case: if the data directory is really gone, not just unmounted. A wrong "kept" costs a reboot's worth of stale hooks; a wrong "removed" costs the isolation of everything still running. The rule is in `provably_deleted`, a pure function with a test for each case.
+
+The record directory and every record get the same suspicion as `owner.lock`. The directory must be a real directory, owned by root, mode `0700`, and each record a regular file, mode `0600`, with one link. Records and manifests are opened with `O_NOFOLLOW | O_NONBLOCK`, so a symlink is refused and a FIFO can't hang the cleanup. Anything that fails these checks is "unrecorded", never "orphaned". A record that couldn't be classified at all, say because a path component turned into a file, is reported on its own line as "unknown, kept", and the rest of the survey goes on.
+
+The lock is what makes the classification safe. A cleanup holds it only for a moment, while it classifies, or while it unpins about fourteen files. So a Bun that starts during a cleanup waits up to five seconds for the record (`FileLock::lock_within`) instead of failing its start. Our first idea was to check the data directory's own `owner.lock`, but that misses a running Bun whose data was deleted under it: there's no lock file left to test. A lock on the record in `/run` follows the process, not the data directory. `claim` writes the record before anything is pinned, and a record that can't be written fails the claim, so there are never fresh pins nobody can attribute. Retirement removes the record after the last pin goes.
+
+There's a small Rust detail in that last step. The record lives in a field of `Ownership`, and `detach` only borrows the struct (`&mut self`), so it can't move the field out the way a function that took `self` could. The field is an `Option<OwnerRecord>`, and `self.record.take()` hands back what was there and leaves `None` in its place. `OwnerRecord::remove(self)` then consumes the record, so nothing can use it after the file is gone. In Go you'd set the field to `nil` and hope nobody kept a copy. Here the compiler checks it.
+
+Retirement saves the `Retired` phase before it removes the record. If removing the record fails, the pins are already gone, and the error says exactly that. Retiring again claims the record and removes it: a retired owner still takes its record on a claim, and a `load` that refuses a retired owner removes the record on the way out. `bun retire` without `--config` reads the cgroup from the manifest, so `--data DIR` works on a node whose `[ebpf] cgroup_path` isn't the default. It checks `owner.lock` first, so "a running Bun holds it" is said only when one does.
+
+**A cleanup for after the fact.** `bun cleanup --orphans` lists every `reliaburger-*` directory with its answer and removes only the orphaned ones, after asking. It classifies each one again just before removing it, with the record's lock held, so a Bun that started in between is left alone. The removal unpins each file: removing a link's last pin detaches the hook, and a map goes when no program holds it.
+
+```rust
+pub fn remove_orphan(records: &Path, pin_directory: &Path) -> io::Result<PinOwner> {
+    let (owner, held) = inspect(records, pin_directory)?;
+    let (PinOwner::Orphaned { .. }, Some((lock, path))) = (&owner, held) else {
+        return Ok(owner);
+    };
+    remove_pins(pin_directory)?;
+    lock.remove(&path)?;
+    Ok(owner)
+}
+```
+
+`let ... else` matches a tuple here: only an orphan whose lock we still hold gets past it, and everything else returns what was found, untouched.
+
+All the classification is ordinary file work, so `src/onion/kernel_owners/tests.rs` tests every case on any Unix, with temporary directories standing in for bpffs and `/run`. `tests/ebpf.rs` then does it with real pins on a real kernel. `deleting_a_stopped_owners_data_leaves_no_hook_attached` started life as the failing test that showed the hole; now it loads an owned policy, stops, deletes the data and checks that orphan cleanup leaves no link pin. `orphan_cleanup_keeps_a_live_or_stopped_owners_hooks` checks that it touches neither a running Bun, even one whose data directory has vanished, nor a stopped one, and that the next load still adopts what was kept. `bun_retire_and_cleanup_remove_a_stopped_nodes_hooks` runs the two commands as an operator would. The cleanup in it is host-wide by nature, and the gated suite runs tests in parallel, so a sweep there could remove another test's orphan between that test's own steps. The test passes the hidden `--pin-directory` flag to clean up only its own pins.
+
 ### Other nodes hold copies too
 
 Everything so far is local. But the endpoint catalogue went to every node, and a node on the far side of a partition may still route to an address long after this one withdrew it. The leader replacing its catalogue doesn't erase anybody else's copy.
