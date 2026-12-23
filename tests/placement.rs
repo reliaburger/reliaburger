@@ -1374,6 +1374,91 @@ async fn a_host_apps_port_holds_one_instance_per_node() {
 /// V02 soak on 9e6a6b6: `relish stop` then `apply` brought a volume app back
 /// on another node, with an empty volume. It must go back to the node that
 /// holds its data, even when the scheduler would now rather go elsewhere.
+/// #657: a cold move takes a replica with no volume from its node to
+/// another. It stops on the source before it starts on the target, keeps
+/// its ordinal (and so its instance name), and the move ends completed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_cold_move_carries_a_replica_to_another_node() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("m1", base, vec![], &shutdown).await;
+    let n2 = start_node("m2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("m3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let web = r#"
+        [app.web]
+        image = "app:v1"
+        command = ["sleep", "600"]
+    "#;
+    let source = apply_until_live(&n1, &nodes, web, "web").await;
+    assert_eq!(source.len(), 1, "{source:?}");
+    let target = ["m1", "m2", "m3"]
+        .into_iter()
+        .find(|name| *name != source[0])
+        .unwrap()
+        .to_string();
+
+    let command = reliaburger::moves::MoveCommand {
+        app: "web".into(),
+        namespace: "default".into(),
+        replica: None,
+        to: target.clone(),
+        mode: reliaburger::moves::MoveMode::Cold,
+    };
+    let record = n1
+        .client
+        .move_request(&command)
+        .await
+        .expect("move accepted");
+    assert_eq!(record.replica.ordinal, 0);
+
+    // Never on two nodes at once, and on the target in the end.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let mut done = false;
+    while tokio::time::Instant::now() < deadline {
+        let live = nodes_with_live(&nodes, "web").await;
+        assert!(live.len() <= 1, "web runs on {live:?} at once");
+        let listing = n1.client.moves().await.expect("move listing");
+        let phase = listing
+            .moves
+            .iter()
+            .find(|m| m.id == record.id)
+            .map(|m| m.phase);
+        if phase == Some(reliaburger::moves::MovePhase::Completed) && live == [target.clone()] {
+            done = true;
+            break;
+        }
+        assert_ne!(phase, Some(reliaburger::moves::MovePhase::Cancelled));
+        assert_ne!(phase, Some(reliaburger::moves::MovePhase::RecoveryRequired));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(done, "the move never completed on {target}");
+
+    let on_target = nodes.iter().find(|n| n.name == target).unwrap();
+    let statuses = on_target.client.status().await.unwrap();
+    assert!(
+        statuses.iter().any(|s| s.id == "default__web-0"),
+        "the replica keeps its ordinal: {:?}",
+        statuses.iter().map(|s| &s.id).collect::<Vec<_>>()
+    );
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
 async fn a_stopped_volume_app_starts_again_on_the_node_that_holds_its_volume() {
@@ -4797,7 +4882,8 @@ async fn cluster_audit_query_merges_every_node() {
         .await
     );
     // One audited action through each node: each records it in its own log
-    // (and the leader again, for the ones forwarded to it).
+    // (and the leader again, for the ones forwarded to it: these nodes talk
+    // plaintext, so no certificate proves a forward came from a node, #3143).
     for node in nodes {
         let manifest = format!("[namespace.from-{}]\nmax_apps = 1\n", node.name);
         let response = reqwest::Client::new()
@@ -5790,12 +5876,15 @@ fn slow_web(version: &str, slow: bool, port: u16) -> String {
     )
 }
 
-/// The rollout generations (`-g{n}-`) of `web` each node has run, added to
-/// `seen` from what each node runs now.
-async fn note_web_generations(
-    nodes: &[&Node],
-    seen: &mut std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
-) {
+/// What a #1776 cluster test saw of `web` while it rolled.
+#[derive(Debug, Default)]
+struct WebSeen {
+    /// The rollout generations (`-g{n}-`) each node has run.
+    generations: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+}
+
+/// Note the rollout generations each node runs now.
+async fn note_web_generations(nodes: &[&Node], seen: &mut WebSeen) {
     let (_, generated) = web_rollout_view(nodes).await;
     for id in generated {
         let Some((node, instance)) = id.split_once('/') else {
@@ -5807,7 +5896,8 @@ async fn note_web_generations(
         else {
             continue;
         };
-        seen.entry(node.to_string())
+        seen.generations
+            .entry(node.to_string())
             .or_default()
             .insert(generation.to_string());
     }
@@ -5818,7 +5908,7 @@ async fn note_web_generations(
 async fn wait_for_web_rollout_of(
     nodes: &[&Node],
     version: &str,
-    seen: &mut std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    seen: &mut WebSeen,
 ) -> reliaburger::meat::deploy_types::AppRollouts {
     // Inside the placement suite's 180 s limit, so a stuck rollout says
     // what it was waiting for.
@@ -5839,7 +5929,7 @@ async fn wait_for_web_rollout_of(
             }
             let released = rollouts.last_released().and_then(web_version) == Some(version);
             let completed = rollouts.history.last().is_some_and(|ended| {
-                ended.outcome == Some(reliaburger::meat::deploy_types::RolloutOutcome::Completed)
+                ended.outcome == reliaburger::meat::deploy_types::RolloutOutcome::Completed
             });
             if released && completed && rollouts.active.is_none() {
                 return rollouts;
@@ -5895,7 +5985,7 @@ async fn a_rollout_finishes_once_through_a_leader_kill() {
         wait_for_released_web(live[0], 1).await;
     }
 
-    let mut seen = std::collections::BTreeMap::new();
+    let mut seen = WebSeen::default();
     {
         let live: Vec<&Node> = nodes.iter().flatten().collect();
         apply_web(live[0], &slow_web("v2", true, web_port)).await;
@@ -5953,28 +6043,26 @@ async fn a_rollout_finishes_once_through_a_leader_kill() {
     // is rollout 1, and it is the only one that ended.
     let ids: Vec<u64> = rollouts.history.iter().map(|ended| ended.id).collect();
     assert_eq!(ids, [1], "the rollout restarted: {:#?}", rollouts.history);
+    // The council's summary counts every step it granted and every node it
+    // granted one (#3077). Each survivor took one (and rolled once, below).
+    // The killed node may take a second: its replica died with it, the
+    // leader may drop its placement while it's away, which ends its step,
+    // and when it's placed again it takes another. Or it may take none, if
+    // it came back with nothing and started v2 as a first placement. So at
+    // most one step more than nodes, never two.
     let record = &rollouts.history[0];
+    assert!((2..=3).contains(&record.nodes), "{record:#?}");
+    assert!(
+        record.steps <= u64::from(record.nodes) + 1,
+        "a node took more than its steps: {record:#?}"
+    );
     for (name, _) in ports.iter().filter(|(name, _)| *name != leader_name) {
-        let steps = record
-            .steps
-            .iter()
-            .filter(|step| step.node == *name)
-            .count();
-        assert_eq!(steps, 1, "{name} took {steps} steps: {record:#?}");
-        let generations = seen.get(*name).map_or(0, |set| set.len());
+        let generations = seen.generations.get(*name).map_or(0, |set| set.len());
         assert_eq!(
             generations, 1,
             "{name} rolled web {generations} times: {seen:?}"
         );
     }
-    // The killed node's replica died with it; coming back, it may start
-    // its old version first and then take its step. Never more than that.
-    let steps = record
-        .steps
-        .iter()
-        .filter(|step| step.node == leader_name)
-        .count();
-    assert!(steps <= 2, "{leader_name} took {steps} steps: {record:#?}");
 
     root.cancel();
     for node in nodes.iter().flatten() {
@@ -6003,7 +6091,7 @@ async fn a_superseding_deploy_mid_rollout_ends_at_the_newer_version() {
     let nodes: Vec<&Node> = cluster.iter().collect();
     wait_for_released_web(nodes[0], 1).await;
 
-    let mut seen = std::collections::BTreeMap::new();
+    let mut seen = WebSeen::default();
     apply_web(nodes[0], &slow_web("v2", true, web_port)).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     loop {
@@ -6022,7 +6110,7 @@ async fn a_superseding_deploy_mid_rollout_ends_at_the_newer_version() {
     let rollouts = wait_for_web_rollout_of(&nodes, "v3", &mut seen).await;
 
     use reliaburger::meat::deploy_types::RolloutOutcome;
-    let outcomes: Vec<(u64, Option<RolloutOutcome>)> = rollouts
+    let outcomes: Vec<(u64, RolloutOutcome)> = rollouts
         .history
         .iter()
         .map(|ended| (ended.id, ended.outcome))
@@ -6030,28 +6118,22 @@ async fn a_superseding_deploy_mid_rollout_ends_at_the_newer_version() {
     assert_eq!(
         outcomes,
         [
-            (1, Some(RolloutOutcome::Superseded)),
-            (2, Some(RolloutOutcome::Completed))
+            (1, RolloutOutcome::Superseded),
+            (2, RolloutOutcome::Completed)
         ],
         "{:#?}",
         rollouts.history
     );
     let v3 = rollouts.last_released().cloned().expect("v3 released");
     assert_eq!(web_version(&v3), Some("v3"));
-    // The v3 rollout took every node to v3.
+    // The v3 rollout took every node to v3, one step each: the node
+    // mid-step when v3 came was carried over and re-targeted, not granted
+    // again. Every step of a rollout is to its own version (#3077's
+    // summary counts them).
     let fingerprint = reliaburger::meat::deploy_types::rollout_fingerprint(&v3);
-    assert_eq!(rollouts.history[1].fingerprint, fingerprint);
-    for node in &nodes {
-        let to_v3 = rollouts.history[1]
-            .steps
-            .iter()
-            .any(|step| step.node == node.name && step.fingerprint == fingerprint);
-        assert!(
-            to_v3,
-            "{} never stepped to v3: {:#?}",
-            node.name, rollouts.history
-        );
-    }
+    let record = &rollouts.history[1];
+    assert_eq!(record.fingerprint, fingerprint);
+    assert_eq!((record.steps, record.nodes), (3, 3), "{record:#?}");
     // `relish history` and `relish events` read the same rollouts: the
     // history from the council through any node, the events from every
     // node's ring, where the leader recorded them.

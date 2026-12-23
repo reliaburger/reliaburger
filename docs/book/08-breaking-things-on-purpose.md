@@ -1680,6 +1680,186 @@ anything else reads as still present and Bun simply asks again later. Once the
 group is empty, Bun records retirement with an unknown exit code, because nobody
 saw the exit.
 
+"Asks again later" hid a trap, and the 0.4.1 gate rehearsal fell straight into
+it ([#3070](https://github.com/reliaburger/reliaburger/issues/3070)). Someone
+ran `systemctl kill -s KILL reliaburger` on a node with a host app. That
+signals every process in Bun's unit, the owners included. The app itself lived
+on, because the gate had moved it into its own cgroup, outside the unit's. Now
+nobody would ever empty that process group: the owner was dead, and Bun never
+signals a recorded PID. So the refusal never changed its answer. Worse, Bun's
+startup reads every launch before it adopts anything, and it treats a launch
+it can't read as a reason not to start at all. Every start exited with
+"process owner died while its workload still runs", and systemd started it
+again 181 times in seven minutes. One stray `python3` took the whole node
+down. An OOM kill of the owner would have done the same.
+
+Waiting was never going to work, so Bun has to stop the workload itself. The
+question is how, without the PID rule we just praised. The answer is the
+cgroup. The gate moves itself into the workload's cgroup before it `exec`s
+any user code, every descendant inherits it, and its leaf is named after this
+exact instance (`/sys/fs/cgroup/reliaburger/default/web/0`, or `g3-0` for a
+later generation), so the instance's next launch can't use it until this one
+retires. Everything in it belongs to this launch. A cgroup can't be recycled
+behind our back the way a PID can, so killing what's in it can't hit a
+stranger. `cgroup.kill` (Linux 5.14) kills the lot in one write; an older
+kernel gets the freezer, which stops the members forking, and a SIGKILL for
+each member. So the owner-is-dead branch of
+`finish_retirement` now reads:
+
+```rust
+if let OwnerPhase::Running { pid } = record.phase {
+    if !process_owner::process_group_absent(pid)? {
+        self.kill_orphaned_workload(id, &record, pid, graceful)?;
+    }
+    // Nobody observed the exit, so its code stays unknown.
+    record.phase = OwnerPhase::Retiring { exit_code: None };
+```
+
+`kill_orphaned_workload` kills the cgroup, then waits up to two seconds until
+the cgroup is empty *and* the process group has gone. Asking for both keeps the
+old proof: the kill is a new way to make the workload go, not a new way to
+declare it gone. Then it removes the empty cgroup, as the owner does on its own
+retirement, and the launch retires with an unknown exit code. Every caller gets
+this, because every caller goes through `finish_retirement`: startup adoption,
+the state polls, a stop. So a script app, an `exec` app, an init container and
+a host job all recover the same way. At startup the instance isn't adopted, so
+it starts again through the normal path, and the journal says why:
+
+```text
+bun: default__web-0: process owner died while its workload still runs; stopping the workload through /sys/fs/cgroup/reliaburger/default/web/0
+```
+
+A journal line is easy to miss, though: nobody reads a node's journal until
+something is already wrong, and `relish events` and `relish wtf` never saw
+it. So the kill is a cluster event too, of kind `orphaned-workload`
+([#3102](https://github.com/reliaburger/reliaburger/issues/3102)), naming the
+instance, the node, the process group, the cgroup, and the outcome: `killed`
+as a warning, or `refused`, with the reason, as critical.
+
+Getting it there took some plumbing, because of where the kill happens. It
+runs deep inside `finish_retirement`, on a blocking thread, during a state
+read that knows nothing about events. Passing the event store down into the
+runtime would tie the runtime to the agent. Instead the runtime keeps a note,
+and the agent collects it. Every `ProcessControl` clone shares one
+`Arc<std::sync::Mutex<OrphanReports>>`, and `kill_orphaned_workload` pushes an
+`OrphanStop` into it. A plain `std` mutex is fine here, and better than
+tokio's: it's only held for a push or a drain, never across an `.await`, and
+the pusher isn't async at all. The `Grill` trait gains one method with a
+default body,
+
+```rust
+fn take_orphan_stops(&self) -> Vec<OrphanStop> {
+    Vec::new()
+}
+```
+
+so runc, Apple and every test double inherit "nothing to report", and only the
+process runtime, and the enums that wrap it, override it. The agent calls it at
+the end of every loop turn and once after startup adoption, and turns each
+`OrphanStop` into an event. A refusal comes back on every state poll, every
+few seconds, so the notes remember which workloads they've already reported as
+refused, and say so once; the pending list is capped, so a runtime nobody
+drains can't grow without bound.
+
+One gap remains, and it's the case the event matters most for. When the
+refusal happens at startup, Bun doesn't start, and the event ring lives in
+that process's memory, so the event goes with it. There the journal line and
+Bun's exit error are still the whole record.
+
+We considered adopting the workload instead. It runs, after all, so why kill
+it? But with no owner, nothing can stop it later, run `relish exec` in it, or
+see it exit, and a new owner can't take it on, because it isn't that owner's
+child. Adopting it would publish an instance Bun can't manage. A restart costs
+one instance a few seconds.
+
+Where there's no workload cgroup (macOS, a rootless node, cgroup v1), nothing
+but the dead owner could tell the workload's processes from strangers, so the
+launch still refuses and Bun still won't start, with an error that names the
+process group to stop by hand. Production nodes run Bun as root on cgroup v2,
+where this can't happen. The unit tests stand a directory in for the cgroup
+mount (`ProcessControl::with_cgroup_mount`), with a real `sleep` as the orphan,
+and check that a status and a stop both stop it and retire the launch, and that
+without a cgroup the orphan is left alone.
+`cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts`, under
+`make test-linux`, does the real thing as root: it deploys a script app, kills
+Bun's agent and the owner together, and checks that the next startup adopts
+nothing, the `sleep` and its cgroup are gone and the journal is forgotten.
+
+The review of that change asked four more questions
+([#3086](https://github.com/reliaburger/reliaburger/issues/3086)), and each
+answer tightened it.
+
+*Which cgroup, exactly?* The first version took the record's path on trust,
+once it sat under `/sys/fs/cgroup/reliaburger`. Bun writes those records
+itself, and only root can touch them, but a path of just `reliaburger`, or
+`reliaburger/default`, would have passed, and `cgroup.kill` there stops every
+workload on the node, or in the namespace. The damage would be the whole node,
+so the check costs almost nothing by comparison. Now `instance_owns_cgroup`
+accepts only the leaf Bun builds for this instance with `instance_cgroup_path`:
+`reliaburger/<ns>/<app>/<leaf>`, where an init container (`X__init-N`) gets
+its app instance `X`'s leaf, a sidecar `X__sidecar-NAME` gets `X`'s leaf with
+`-sidecar-NAME` on the end, and a reusable executor's helper gets its
+instance's `helper` below. Anything else, deeper, shallower or another
+instance's, refuses as if there were no cgroup at all. The match is the
+interesting bit of Rust:
+
+```rust
+let (namespace, app, leaf) = match parts.as_slice() {
+    ["reliaburger", namespace, app, leaf] => (*namespace, *app, *leaf),
+    ["reliaburger", namespace, app, leaf, "helper"] => (*namespace, *app, *leaf),
+    _ => return false,
+};
+```
+
+`parts` is a `Vec<&str>` of the path's components, and `as_slice` borrows it
+as a slice, which `match` can take apart by shape: a slice pattern with five
+elements matches only a five-element slice, a string literal in it must equal
+that element, and a name binds whatever is there. Go would need a length check
+and five indexings; here the shape *is* the check.
+
+*Why kill at once?* A dead owner's workload got SIGKILL, even when the caller
+had asked for a graceful stop. A database run as a host app would crash where
+a clean shutdown was possible. Now a stop, a status read and startup all send
+the app's stop signal first (SIGTERM unless the app names another) and wait up
+to the app's grace, capped at three seconds, before the kill. The cap is there
+because the wait happens with the owner lock held, and startup gives each
+instance ten seconds: three for the grace and two for the kill leave half of it
+for a loaded node. Only a forced kill skips it. Pre-stop hooks don't run:
+they'd run through the owner, which is gone.
+
+Listing the members and signalling them happen with the cgroup frozen, so none
+can exit and hand its PID to someone else between the list and the signal. Our
+first version wrote `cgroup.freeze` and read the members straight away, and the
+second review caught it: the freezer works asynchronously, and the cgroup is
+frozen only once `cgroup.events` says `frozen 1`. Until then a member can still
+exit. So Bun now waits up to 100 ms for that line, and a cgroup that doesn't
+report it gets no signal from a member list at all; `cgroup.kill`, which needs
+no list, does the job. The cgroup is thawed before the grace, because a frozen
+process can't act on anything.
+
+*What if the cgroup is empty but the group isn't?* The workload may have died
+unobserved, and the kernel handed its PID to a stranger who leads a group of
+their own. The null signal then finds a group, and Bun refused, which put the
+crash loop back in a rarer form. Now, once the cgroup is empty, Bun reads
+`/proc/<leader>/cgroup`. A leader that's alive and in another cgroup is taken
+for a stranger, and the launch retires. That has one blind spot, and we'd
+rather name it: a workload that runs as root can move its own group leader out
+of its cgroup, and it would then read as a stranger too. The kill missed it, so
+it runs on while its instance starts again. A leader that's gone, or still in
+the cgroup, proves nothing, and the launch still refuses.
+
+*What if the kill fails?* On a kernel without `cgroup.kill` the cgroup was
+frozen and then left frozen on every error, so even the operator's own `kill
+-TERM` couldn't land. Now it's thawed on every way out, and the fallback walks
+the cgroups below the leaf too, which `cgroup.procs` alone doesn't list.
+
+Some cases still refuse, and still stop Bun's start: workload processes that
+left their cgroup while their leader didn't; durable runtime commands, which
+run in no workload cgroup (`grill/command.rs`); and a host executor's helper
+whose task processes sit in the sibling `task` cgroup and share its process
+group, so they outlive a kill of the helper's leaf. Each is rare, and each
+error names the process group to stop by hand.
+
 A reboot is the cleanest owner death of all. Each record stores the boot that
 admitted it (`/proc/sys/kernel/random/boot_id` on Linux, the
 `kern.bootsessionuuid` sysctl on macOS), and a record from another boot retires
@@ -1984,6 +2164,19 @@ It would sit out its whole grace and die by SIGKILL. So a stop now sends the
 app's stop signal, then SIGCONT to the root and its group: a paused workload
 takes its signal at once, and one that isn't paused ignores the SIGCONT. The
 in-memory process runtime that tests use does the same, so both paths agree.
+
+The test that pins all this, in `tests/suite/paused_workloads.rs`, later
+failed about once in thirty runs on a loaded Mac, and the owner had nothing
+to do with it ([#3126](https://github.com/reliaburger/reliaburger/issues/3126)).
+Its workload runs `touch ready; exec sleep 300`, and the test paused it the
+moment the file appeared, while the shell was still inside `exec`. XNU loses
+a SIGSTOP that lands there: `kill` succeeds, and the process comes out of the
+`exec` as a running `sleep` that never stops. A Python loop that sends the
+SIGSTOP up to 3 ms after the file appears lost 47 of 400 on a loaded Studio.
+Linux keeps a pending signal across `exec`, as POSIX says it should, so a
+production node doesn't lose a pause this way; on a Mac, a pause that lands
+on a workload mid-`exec` can be lost. The test now waits until `ps` names the
+pid `sleep` before it pauses it, so it tests the runtime, not that race.
 
 Runc and Apple Container don't share the bug. Smoker's pause is SIGSTOP on
 every runtime, but runc's container process isn't watched through `waitid` on

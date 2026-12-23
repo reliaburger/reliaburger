@@ -803,6 +803,33 @@ fn validate_sidecar_stop(
     Ok(())
 }
 
+/// Refuse a sidecar's health check that can't probe or can only fail
+/// (#1315), as [`validate_health`] does an app's. A sidecar has no port of
+/// its own, so an `http`, `https` or `tcp` check names the one it probes.
+fn validate_sidecar_health(
+    context: &str,
+    sidecar: &super::app::SidecarSpec,
+) -> Result<(), ConfigError> {
+    let Some(health) = &sidecar.health else {
+        return Ok(());
+    };
+    let refuse = |field: &str, reason: String| ConfigError::Validation {
+        field: format!("sidecar.{}.{field}", sidecar.name),
+        context: context.to_string(),
+        reason,
+    };
+    if health.protocol != super::app::HealthProtocol::Exec && health.port.is_none() {
+        return Err(refuse(
+            "health.port",
+            format!(
+                "a sidecar's {} health check needs a port: a sidecar has none of its own",
+                health.protocol
+            ),
+        ));
+    }
+    validate_health(health, None, refuse)
+}
+
 /// Refuse an encrypted value in an init container's own `env` (#1498). The
 /// init's environment is built from the app's finished one, whose secrets
 /// are already decrypted, so its own values have no decryption step. One
@@ -856,6 +883,7 @@ fn validate_app_sidecars(name: &str, app: &super::app::AppSpec) -> Result<(), Co
             return Err(refuse(format!("two sidecars are named {:?}", sidecar.name)));
         }
         validate_sidecar_stop(&context, sidecar)?;
+        validate_sidecar_health(&context, sidecar)?;
         if let Some(variable) = sidecar
             .env
             .iter()
@@ -2429,6 +2457,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(field, "sidecar.logs.pre_stop");
+    }
+
+    /// #1315: a sidecar's health check is checked as an app's is, and a
+    /// network check names its port: a sidecar has none of its own.
+    #[test]
+    fn a_sidecars_health_check_validates_as_an_apps_and_names_its_port() {
+        assert_eq!(
+            sidecar_refusal(
+                "image = \"web:v1\"\nport = 8080\n[[sidecar]]\nname = \"proxy\"\n\
+                 [sidecar.health]\npath = \"/ready\"\nport = 9901\n\
+                 [[sidecar]]\nname = \"logs\"\n\
+                 [sidecar.health]\nprotocol = \"exec\"\ncommand = [\"ship\", \"--ping\"]\n"
+            ),
+            None
+        );
+        // The app's port is the app's: the sidecar's check doesn't take it.
+        let (field, reason) = sidecar_refusal(
+            "image = \"web:v1\"\nport = 8080\n[[sidecar]]\nname = \"proxy\"\n\
+             [sidecar.health]\nprotocol = \"tcp\"\n",
+        )
+        .unwrap();
+        assert_eq!(field, "sidecar.proxy.health.port");
+        assert!(reason.contains("port"), "{reason}");
+        let (field, _) = sidecar_refusal(
+            "image = \"web:v1\"\n[[sidecar]]\nname = \"proxy\"\n\
+             [sidecar.health]\nport = 9901\n",
+        )
+        .unwrap();
+        assert_eq!(field, "sidecar.proxy.health.path");
+        let (field, _) = sidecar_refusal(
+            "image = \"web:v1\"\n[[sidecar]]\nname = \"logs\"\n\
+             [sidecar.health]\nprotocol = \"exec\"\ncommand = [\"ship\"]\ninterval = 1\n",
+        )
+        .unwrap();
+        assert_eq!(field, "sidecar.logs.health.interval");
     }
 
     #[test]

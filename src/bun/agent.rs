@@ -104,6 +104,7 @@ mod logs;
 mod networking;
 mod node_pressure_work;
 mod off_loop_work;
+mod orphans;
 mod port_forward;
 mod producer_release;
 mod records;
@@ -113,6 +114,7 @@ mod retirement;
 mod routing;
 mod runtime_inventory;
 mod scale_in_place;
+mod sidecar_health;
 mod sidecars;
 mod signal_faults;
 mod startup_recovery;
@@ -467,7 +469,7 @@ async fn stop_instance_alone<G: Grill>(
         .checked_add(stop.grace)
         .or_else(|| now.checked_add(crate::grill::stop::MAX_STOP_DURATION))
         .unwrap_or(now);
-    let signalled = ask_until_answered(grace_ends, |_left| async {
+    let asked = ask_until_answered(grace_ends, |_left| async {
         tokio::time::timeout(confirmation_timeout, grill.stop(id))
             .await
             .map_err(|_| BunError::StopUnconfirmed {
@@ -476,7 +478,14 @@ async fn stop_instance_alone<G: Grill>(
             })?
             .map_err(BunError::from)
     })
-    .await?;
+    .await;
+    let signalled = match asked {
+        // The runtime has no such instance: it never created it (a
+        // reservation a failed deploy kept) or forgot it once it retired.
+        // Nothing of it runs, so it's stopped (#3162).
+        Err(BunError::Grill(crate::grill::GrillError::NotFound { .. })) => return Ok(()),
+        asked => asked?,
+    };
     // The grace started at the first ask, so a late answer leaves only
     // what's left of it, and a grace spent asking goes straight to the kill.
     let grace_left = grace_ends.saturating_duration_since(tokio::time::Instant::now());
@@ -572,7 +581,13 @@ async fn kill_runtime_instance<G: Grill>(
                 .map_err(BunError::from)
         },
     )
-    .await?;
+    .await;
+    let killed = match killed {
+        // Nothing of an instance the runtime doesn't know is left to kill
+        // (#3162), as `sidecars::kill_unless_forgotten` says for a sidecar.
+        Err(BunError::Grill(crate::grill::GrillError::NotFound { .. })) => return Ok(()),
+        killed => killed?,
+    };
     if !killed {
         return Err(BunError::StopUnconfirmed {
             instance_id: id.clone(),
@@ -603,7 +618,11 @@ async fn observe_runtime_exit<G: Grill>(
     let observation = async {
         loop {
             match grill.state(id).await {
-                Ok(ContainerState::Stopped) => return Ok::<(), BunError>(()),
+                // An instance the runtime no longer knows has exited
+                // (#3162): its retirement forgot it, or it never ran.
+                Ok(ContainerState::Stopped) | Err(crate::grill::GrillError::NotFound { .. }) => {
+                    return Ok::<(), BunError>(());
+                }
                 Ok(_) | Err(crate::grill::GrillError::StateUnavailable { .. }) => {}
                 Err(error) => return Err(error.into()),
             }
@@ -2172,6 +2191,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             if !self.consumer_syncs.end_turn() {
                 self.start_consumer_refresh().await;
             }
+            // A state read or stop this turn may have killed a host
+            // workload whose owner had died (#3102).
+            self.record_orphan_stops().await;
             // Status readers answer from this, not by queueing for a turn.
             self.publish_status();
             self.turn_deadline = None;
@@ -2240,6 +2262,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.run_health_checks().await;
         self.begin_state_sweep();
         self.relaunch_due_sidecars();
+        self.probe_due_sidecars();
         self.drive_pending_restarts().await;
         self.expire_faults().await;
         self.reconcile_firewall().await;

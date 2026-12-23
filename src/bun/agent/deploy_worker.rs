@@ -514,7 +514,15 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                 continue;
             }
 
-            // Fresh deploy: no existing instances.
+            // Fresh deploy: no existing instances. A service an earlier
+            // deploy left registered with nothing of the app behind it goes
+            // first, so this one registers what it asks for (#3162). If it
+            // can't go yet, the registration below decides.
+            if let Err(error) = self.ops.release_empty_service(app_name, namespace).await {
+                crate::diag!(
+                    "deploy: could not release {namespace}/{app_name}'s empty service before a fresh deploy: {error}"
+                );
+            }
             let _ = events
                 .send(ApplyEvent::Progress {
                     message: format!("deploying app {app_name} (replicas: {})", spec.replicas),
@@ -884,6 +892,15 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             namespace,
             &launches,
             self.sidecar_network(),
+            // A checked sidecar's wait shares the deploy's own health wait
+            // (`[deploy] health_timeout`), so a fast rollback isn't held
+            // for each sidecar's whole startup window (#3089).
+            tokio::time::Instant::now().checked_add(effective_health_wait(spec)),
+            &|| {
+                self.operation
+                    .as_ref()
+                    .is_some_and(|operation| operation.cancellation_requested())
+            },
         )
         .await
         else {
@@ -1949,6 +1966,14 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                     reason: message.clone(),
                 })
                 .await;
+        }
+        // A rollout that ends with nothing of the app on this node, as a
+        // replacement in place that failed and was discarded does, releases
+        // the app's service here too (#3162). A no-op while anything stays.
+        if let Err(error) = self.ops.release_empty_service(app_name, namespace).await {
+            crate::diag!(
+                "deploy: could not release {namespace}/{app_name}'s service after its last replica went: {error}"
+            );
         }
         let _ = events
             .send(ApplyEvent::Error {

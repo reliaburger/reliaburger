@@ -398,6 +398,24 @@ pub const RULES: &[DecisionRule] = &[
         ],
     },
     DecisionRule {
+        id: "restart.sidecar_unhealthy",
+        kind: DecisionKind::Restart,
+        meaning: "a sidecar failed its own health check for `restart_after` while its instance \
+                  kept running, so the node killed it to restart it alone",
+        evidence: &[
+            ("instance", "the instance the sidecar belongs to"),
+            ("sidecar", "the sidecar"),
+            (
+                "probe",
+                "what was probed: the kind, then the port and path or the command",
+            ),
+            (
+                "restart_after_seconds",
+                "seconds it may fail its check before it's restarted (`restart_after`)",
+            ),
+        ],
+    },
+    DecisionRule {
         id: "deploy.refused.policy",
         kind: DecisionKind::Refusal,
         meaning: "an enforcing policy denied the apply, so nothing in it was written",

@@ -1744,8 +1744,14 @@ in three ways, besides the candidate build's reuse of a passing CI run
 
 A nightly runs the long tiers on the tip of the release's train, one after
 another on the quiet host: the power-cut and reboot runs, the V02 and jobs
-fast soaks and, for a release that needs the full gate (below), the job
-final. It runs only when a release is close: the evening before a planned
+fast soaks, the gate lanes on probation and, for a release that needs the
+full gate (below), the job final. The lanes on probation are 0.4.1's
+operations, by-hand and SSH setup lanes
+([below](#a-gate-scaled-to-the-release)), each against the night's staged
+build on Lima VMs of its own: their records sit beside the soaks', and the
+README marks their rows `(probation)`, but they never make a night red or
+stop the job final. Proving a fix (`qualify-agent-patch.sh`) isn't a nightly
+lane: its full Rust build needs a quiet host. It runs only when a release is close: the evening before a planned
 freeze, when the train should be nearly frozen, so that
 [`freeze-check`](#code-freeze) can use its evidence and the gate gets
 shorter. The rest of the time the Studio is busy with agents and long runs
@@ -2050,6 +2056,8 @@ regression they find goes into the next patch release.
 
 The qualification scripts and `make test-ci-scripts` need Python 3.11 or later for `tomllib`, and macOS's `/usr/bin/python3` is 3.9. Each checks first and says what to install; put a newer `python3` first on `PATH` ([`require_python.py`](../scripts/release/require_python.py)).
 
+The process-runtime lane also checks that its `python3` names 127.0.0.1 and ::1 within a second ([`require_fast_lookup.py`](../scripts/release/require_fast_lookup.py)), and stops with the cause when it doesn't. After a macOS upgrade, Homebrew's Python 3.13 on the Studio took 35 seconds over each such lookup, and Python's `http.server` makes one before it listens (#3051). The repository's own servers no longer do ([testing.md](testing.md#python-http-servers)), but run the check yourself before a gate on a Mac that was just upgraded: `python3 scripts/release/require_fast_lookup.py`.
+
 Before promoting a release, publish the exact signed candidate to HTTPS and run
 the real `curl … | sh` install against it on every host we advertise.
 
@@ -2218,8 +2226,9 @@ the real `curl … | sh` install against it on every host we advertise.
    - makes a one-node cluster with `relish init`;
    - starts `bun --cluster --runtime process` with an `allowed_binaries`
      list;
-   - runs an `exec` app through a kill and restart and a roll to a new
-     command, and checks that an image app is refused (#914);
+   - runs an `exec` app (`no_lookup_http.py`, Python's HTTP server
+     without its reverse lookup, #3051) through a kill and restart and a
+     roll to a new command, and checks that an image app is refused (#914);
    - runs `relish test --profile process-grill --timeout 300s`.
 
    Each architecture runs it twice, with `--nodes 1` and `--nodes 3`. One
@@ -2238,9 +2247,86 @@ the real `curl … | sh` install against it on every host we advertise.
 
    The per-case timeout is longer than the default because a probe that
    hangs from the start takes about three minutes to give up on. Each
-   architecture's `record.md` and logs come back as an artefact. Copy them
+   architecture's `record.md` and logs come back as an artefact, with each
+   node's workload output from its log store (`workload-logs-N.json`), the
+   only place a workload that exited as it started leaves its reason
+   (#3165). Copy them
    into a `DATE-vX.Y.Z-process-runtime.md` record. A pull request that
    changes the lane runs it against the latest published release.
+
+   From 0.4.1 four more lanes run against the staging pre-release, each
+   on Lima VMs of its own, so they need no quiet host and the laptop will
+   do (the soak coverage plan's chunks I, K and Q). Each writes its own
+   record, and a lane that fails keeps its rows at Beta:
+
+   ```sh
+   BASE=https://github.com/reliaburger/reliaburger/releases/download/staging-v0.4.1-RUN_ID-ATTEMPT
+   scripts/release/qualify-operations.sh --base-url "$BASE" --qualified-digest QUALIFIED_DIGEST \
+     --record docs/qualification/DATE-v0.4.1-operations.md
+   scripts/release/qualify-by-hand.sh --base-url "$BASE" --qualified-digest QUALIFIED_DIGEST \
+     --record docs/qualification/DATE-v0.4.1-by-hand.md
+   scripts/release/qualify-ssh-setup.sh --base-url "$BASE" --qualified-digest QUALIFIED_DIGEST \
+     --agent-cloud-init --record docs/qualification/DATE-v0.4.1-ssh-setup.md
+   ```
+
+   - **Cluster built by hand** (`qualify-by-hand.sh`): three Ubuntu VMs,
+     and [`docs/linux-servers.md`](linux-servers.md) typed into them in
+     order. [`by_hand.py`](../scripts/release/by_hand.py) reads each command
+     and config file out of the guide, so the gate runs the guide as it
+     stands, and a guide that has lost a step the lane needs fails `make
+     test-ci-scripts` by section. §2.1 installs the candidate (`VERSION`
+     and `BASE_URL` set to it), §3 and §4 build the cluster with `relish
+     init`, join tokens and `relish join`, and §6 and §7 run from node 1:
+     the hello app answers through every node's ingress. Then three voters,
+     `relish wtf` with nothing critical, and one catalogue pulse. The
+     record lists what the lane does that the guide doesn't (the
+     deviations) and a transcript of every command.
+   - **Recovering a lost council, Retiring a dead node and the CRL fence**
+     (`qualify-operations.sh`): a cluster built the same way, with sealed
+     council backups to `file://`. It stops every node and runs `relish
+     council recover --from` on node 1, brings the old leader back unwiped
+     (it must fence itself), re-enrols the old voters, and checks three
+     voters, the app applied before the backup and `relish wtf`. Then the
+     same from node 1's own Raft data. Then it cuts node 3 off from the others and
+     kills its Bun (Lima loses a VM on its shared network that is stopped
+     and started again, so that stands in for a power-off), retires it with
+     `relish decommission-node --workloads-stopped` (its catalogue receipts
+     released, one retired identity, a new app ready), reboots it and
+     checks that nodes 1 and 2 refuse its certificate in an
+     mTLS handshake that admitted it before, and enrols the machine afresh
+     as `node-04`. About 10 minutes.
+   - **Cluster over SSH** (`qualify-ssh-setup.sh --agent-cloud-init`): the
+     agent playbook's `relish setup --ssh` path. With `--base-url` it
+     fetches the candidate's `relish` for this host, checks it and
+     `candidate.json` against the digest, and passes `--release-mirror` to
+     setup, so the nodes install the candidate too.
+
+   The by-hand, operations and SSH lanes were first run against the published
+   v0.4.0 on 19 December 2026, from the 0.4.1 train's scripts and guide:
+   [by hand](qualification/2026-12-19-v0.4.0-by-hand-lane-trial.md),
+   [operations](qualification/2026-12-19-v0.4.0-operations-lane-trial.md)
+   and [SSH](qualification/2026-12-19-v0.4.0-ssh-setup-lane-trial.md),
+   with `--base-url`, all PASS.
+
+   **Proving a fix** (`qualify-agent-patch.sh`) is the one of these that
+   needs a quiet host, because `relish agent patch build` is a full Rust
+   build: run it in the quiet window beside the soaks' set-up, never during
+   a soak.
+
+   ```sh
+   scripts/release/qualify-agent-patch.sh --quiet-host --base-url "$BASE" \
+     --qualified-digest QUALIFIED_DIGEST --record docs/qualification/DATE-v0.4.1-agent-patch.md
+   ```
+
+   With the candidate's `relish` it runs the manual's seven commands with
+   `-o json`: `init`, `apply` of a one-line change that makes Bun log a
+   marker unique to the run, `test` with one filter (`data.ok` true),
+   `build`, `try` (ready, and the throwaway node's journal has the
+   marker), `diff` and `destroy` (the cluster's home and VMs gone). On
+   macOS `patch build` makes a Lima build VM named `reliaburger-test`, the
+   shared development VM's name, so the lane gives it a `LIMA_HOME` of its
+   own and deletes it afterwards. `--stop-after apply` tries the lane out
+   without the build.
 
 4. **Soak it (V02)** on Apple silicon, in two tiers
    ([plan](plans/2026-09-25-v02-sustained.md), D3). When

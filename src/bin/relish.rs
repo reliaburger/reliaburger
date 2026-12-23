@@ -821,7 +821,8 @@ enum Command {
     /// Search exported Parquet log archives with SQL.
     #[command(name = "logs-search")]
     LogsSearch {
-        /// Path to exported Parquet directory.
+        /// An exported Parquet directory, or an s3:// or gs:// URL read with
+        /// this environment's credentials (AWS_* or GOOGLE_*).
         source: String,
         /// SQL query against the `logs` table.
         sql: String,
@@ -1079,6 +1080,18 @@ enum Command {
     /// What changed in a window, newest first: events (with the decisions
     /// they record), the audit log and an app's deploys.
     Timeline(Box<reliaburger::relish::agent::timeline::TimelineArgs>),
+    /// List the managed volumes on every node and whether an app still
+    /// claims each, or remove one that no app does.
+    Volumes {
+        #[command(subcommand)]
+        action: Option<VolumesAction>,
+        /// Only this namespace.
+        #[arg(short = 'n', long)]
+        namespace: Option<String>,
+        /// Only volumes no app claims.
+        #[arg(long)]
+        orphaned: bool,
+    },
     /// Manage volume snapshots (Btrfs-backed volumes only).
     Snapshot {
         #[command(subcommand)]
@@ -1297,6 +1310,23 @@ enum Command {
     Policy {
         #[command(subcommand)]
         action: PolicyAction,
+    },
+    /// Move one replica of an app, and its volumes, to another node (admin
+    /// only): it stops on its node and starts fresh on the target, keeping
+    /// its name, service and DNS. `move status` follows moves, `move cancel`
+    /// stops one before it activates.
+    #[command(args_conflicts_with_subcommands = true)]
+    Move {
+        #[command(subcommand)]
+        action: Option<MoveAction>,
+        /// The app, as NAMESPACE/APP (or APP in `default`).
+        target: Option<String>,
+        /// The node to move the replica to.
+        #[arg(long)]
+        to: Option<String>,
+        /// Which replica, by ordinal; may be left out when the app has one.
+        #[arg(long)]
+        replica: Option<u32>,
     },
     /// The cluster's failover addresses: who holds each, and moving or
     /// removing one.
@@ -2244,6 +2274,31 @@ enum GitopsAction {
 }
 
 #[derive(Subcommand)]
+enum MoveAction {
+    /// One move, or every move the cluster keeps, newest first. Leads with
+    /// the outcome: source, target, phase and what's unresolved.
+    Status {
+        /// The move's id, such as m3.
+        id: Option<String>,
+    },
+    /// Cancel a move before it activates (admin only): the replica stays
+    /// on its source. After activation the target's copy is the current
+    /// one, and the council refuses.
+    Cancel {
+        /// The move's id, such as m3.
+        id: String,
+    },
+    /// Release a move's hold on its replica after it activated (admin
+    /// only): one that needs recovery, or one waiting on its target. The
+    /// replica stays where it's placed and is scheduled as usual from then
+    /// on.
+    Resolve {
+        /// The move's id, such as m3.
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum AddressesAction {
     /// Hand an address over to another node (admin only), gracefully:
     /// the holder drains, gives it up, and the leader grants it on.
@@ -2720,6 +2775,30 @@ enum DevAction {
         out: Option<std::path::PathBuf>,
         /// Binary the envelope belongs to.
         binary: std::path::PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum VolumesAction {
+    /// Remove one managed volume, and its data, for good, after asking.
+    /// Refused while an app is placed with it or waits to start on it; a
+    /// stopped app's volume may go, and the app then starts on an empty one.
+    Delete {
+        /// The app the volume was made for.
+        app: String,
+        /// The volume's container mount path, exactly as `relish volumes`
+        /// lists it (e.g. /data). No patterns.
+        volume: String,
+        /// Namespace (default: "default").
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+        /// The node that holds the copy to remove. Needed when several
+        /// nodes hold one; otherwise found from `relish volumes`.
+        #[arg(long)]
+        node: Option<String>,
+        /// Don't ask first (required with -o json or without a terminal).
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -3322,6 +3401,43 @@ async fn main() -> ExitCode {
             ref namespace,
         } => commands::resolve(name, namespace.as_deref(), cli.output).await,
         Command::Routes => commands::routes(cli.output).await,
+        Command::Volumes {
+            action: None,
+            ref namespace,
+            orphaned,
+        } => {
+            reliaburger::relish::volumes_cmd::list(
+                &reliaburger::relish::volumes_cmd::VolumesArgs {
+                    namespace: namespace.clone(),
+                    orphaned,
+                },
+                cli.output,
+            )
+            .await
+        }
+        Command::Volumes {
+            action:
+                Some(VolumesAction::Delete {
+                    ref app,
+                    ref volume,
+                    ref namespace,
+                    ref node,
+                    yes,
+                }),
+            ..
+        } => {
+            reliaburger::relish::volumes_cmd::delete(
+                &reliaburger::relish::volumes_cmd::DeleteArgs {
+                    app: app.clone(),
+                    namespace: namespace.clone(),
+                    path: volume.clone(),
+                    node: node.clone(),
+                    yes,
+                },
+                cli.output,
+            )
+            .await
+        }
         Command::Snapshot { ref action } => match action {
             SnapshotAction::Create {
                 app,
@@ -3824,6 +3940,38 @@ async fn main() -> ExitCode {
                 LeaseAction::Break { target } => lease_cmd::lease_break(target, cli.output).await,
             }
         }
+        Command::Move {
+            action,
+            target,
+            to,
+            replica,
+        } => match (&action, target.as_deref(), to.as_deref()) {
+            (Some(MoveAction::Status { id }), _, _) => {
+                reliaburger::relish::move_cmd::move_status(id.as_deref(), cli.output).await
+            }
+            (Some(MoveAction::Cancel { id }), _, _) => {
+                reliaburger::relish::move_cmd::move_cancel(id, cli.output).await
+            }
+            (Some(MoveAction::Resolve { id }), _, _) => {
+                reliaburger::relish::move_cmd::move_resolve(id, cli.output).await
+            }
+            // Only cold moves exist, so there's no --mode to pick one.
+            (None, Some(target), Some(to)) => {
+                reliaburger::relish::move_cmd::move_request(
+                    target,
+                    to,
+                    replica,
+                    reliaburger::moves::MoveMode::Cold,
+                    cli.output,
+                )
+                .await
+            }
+            (None, _, _) => Err(reliaburger::relish::RelishError::InvalidArgument {
+                argument: "TARGET".into(),
+                reason: "name the app and where it goes: relish move NAMESPACE/APP --to NODE"
+                    .into(),
+            }),
+        },
         Command::Addresses { action } => match &action {
             None => reliaburger::relish::addresses_cmd::addresses_list(cli.output).await,
             Some(AddressesAction::Move { name, to }) => {
@@ -4795,11 +4943,13 @@ fn output_support(command: &Command) -> OutputSupport {
         Command::Apply { .. }
         | Command::Council { .. }
         | Command::Images { .. }
+        | Command::Volumes { .. }
         | Command::Batch { .. }
         | Command::Gitops { .. }
         | Command::Acme { .. }
         | Command::Policy { .. }
         | Command::Addresses { .. }
+        | Command::Move { .. }
         | Command::Lease { .. }
         | Command::Proposal { .. }
         | Command::Undo { .. }
@@ -4992,6 +5142,7 @@ mod tests {
     /// Every top-level command that changes the cluster or local files.
     const MUTATING: &[&str] = &[
         "apply",
+        "move",
         "proposal",
         "undo",
         "exec",
@@ -5018,6 +5169,8 @@ mod tests {
         "fmt",
         "import",
         "images",
+        // `volumes` lists, but `volumes delete` removes data for good.
+        "volumes",
         "build",
         "batch",
         "run",
@@ -8636,6 +8789,63 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn parse_volumes_commands() {
+        let cli = parse(&["relish", "volumes", "--orphaned", "-n", "prod"]).unwrap();
+        match cli.command {
+            Command::Volumes {
+                action: None,
+                namespace,
+                orphaned,
+            } => {
+                assert_eq!(namespace.as_deref(), Some("prod"));
+                assert!(orphaned);
+            }
+            _ => panic!("expected a volumes listing"),
+        }
+
+        let cli = parse(&[
+            "relish", "volumes", "delete", "web", "/data", "-n", "prod", "--node", "node-2",
+            "--yes",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Volumes {
+                action:
+                    Some(VolumesAction::Delete {
+                        app,
+                        volume,
+                        namespace,
+                        node,
+                        yes,
+                    }),
+                ..
+            } => {
+                assert_eq!(app, "web");
+                assert_eq!(volume, "/data");
+                assert_eq!(namespace, "prod");
+                assert_eq!(node.as_deref(), Some("node-2"));
+                assert!(yes);
+            }
+            _ => panic!("expected a volume delete"),
+        }
+        // Without --yes, the command asks (or refuses with nowhere to ask).
+        match parse(&["relish", "volumes", "delete", "web", "/data"])
+            .unwrap()
+            .command
+        {
+            Command::Volumes {
+                action: Some(VolumesAction::Delete { yes, .. }),
+                ..
+            } => assert!(!yes),
+            _ => panic!("expected a volume delete"),
+        }
+
+        // A removal names its volume: there is no "delete them all".
+        assert!(parse(&["relish", "volumes", "delete", "web"]).is_err());
+        assert!(parse(&["relish", "volumes", "delete"]).is_err());
     }
 
     #[test]

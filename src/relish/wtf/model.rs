@@ -241,6 +241,9 @@ pub struct ReplicaObservation {
     /// holds the other nodes on the previous spec (#692).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_failed: Option<crate::meat::deploy_types::RolloutFailure>,
+    /// Steps of the app's rollout held by nodes out of the cluster (#3082).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rollout_waiting_on: Vec<crate::cluster::rollout::RolloutWait>,
     /// Instances the runtime refused to launch, with why (#881).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub launch_failures: Vec<LaunchFailureObservation>,
@@ -253,6 +256,13 @@ pub struct ReplicaObservation {
     /// [`super::findings::SIDECAR_CRASH_LOOP_RESTARTS`] restarts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub crashing_sidecars: Vec<SidecarObservation>,
+    /// Sidecars beside a running instance that are down short of a crash
+    /// loop (#1315): failing their own health check (`not_ready`), or in
+    /// backoff or restarting after fewer restarts than
+    /// [`super::findings::SIDECAR_CRASH_LOOP_RESTARTS`]. `relish status`
+    /// warns about each, so `wtf` names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub down_sidecars: Vec<SidecarObservation>,
     /// Instances whose health is worth a look (#634): starting, not
     /// ready, or withdrawn at least once in the last hour.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -403,6 +413,38 @@ pub struct ImageCollectionObservation {
     pub unpacked_bytes: u64,
 }
 
+/// A managed volume that no app claims any more (#2121): its app was
+/// deleted, no longer declares it, or keeps its volume on another node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrphanVolumeObservation {
+    /// The node that holds it.
+    pub node_id: String,
+    /// The namespace of the app it was made for.
+    pub namespace: String,
+    /// The app it was made for.
+    pub app: String,
+    /// Its container mount path.
+    pub path: String,
+    /// Bytes it holds on the node's disk.
+    pub disk_bytes: u64,
+    /// Why no app claims it.
+    pub reason: String,
+    /// A removal started and didn't finish.
+    pub removing: bool,
+}
+
+/// A node whose move fence keeps its placement reconciler from acting
+/// (#3099 review F1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveFenceObservation {
+    /// Node identifier.
+    pub node_id: String,
+    /// What's wrong.
+    pub problem: crate::moves::fence::FenceProblem,
+    /// Unix seconds since when.
+    pub since: u64,
+}
+
 /// One instance's CPU throttling over a window of its stored history
 /// (#2847): the increase of its cgroup's `cpu.stat` counters, as the
 /// node's metrics store recorded them, so it's there after the peak.
@@ -537,6 +579,10 @@ pub struct ClusterEvidence {
     pub export_holds: Evidence<Vec<ExportHoldObservation>>,
     /// Nodes whose image collection keeps failing or being refused.
     pub image_collection: Evidence<Vec<ImageCollectionObservation>>,
+    /// Managed volumes no app claims any more, on every node.
+    pub orphan_volumes: Evidence<Vec<OrphanVolumeObservation>>,
+    /// Nodes whose move fence keeps their placement reconciler from acting.
+    pub move_fence: Evidence<Vec<MoveFenceObservation>>,
     /// Safe public certificate metadata.
     pub certificates: Evidence<Vec<CertificateObservation>>,
     /// Per-node Pickle readiness and redundancy evidence.

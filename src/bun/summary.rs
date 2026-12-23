@@ -1006,7 +1006,9 @@ pub fn count_app_instances(statuses: Vec<crate::bun::agent::InstanceStatus>) -> 
         for sidecar in &status.sidecars {
             match sidecar.state {
                 SidecarState::Running => entry.sidecars_running += 1,
-                SidecarState::Backoff | SidecarState::Restarting => entry.sidecars_down += 1,
+                SidecarState::NotReady | SidecarState::Backoff | SidecarState::Restarting => {
+                    entry.sidecars_down += 1
+                }
                 SidecarState::Stopped if sidecar.refused.is_some() => entry.sidecars_down += 1,
                 SidecarState::Starting | SidecarState::Stopped => {}
             }
@@ -2055,6 +2057,7 @@ mod tests {
 
     fn desired(app: &str, replicas: u32) -> crate::bun::diagnostics::DesiredAppEvidence {
         crate::bun::diagnostics::DesiredAppEvidence {
+            moving_copies: Vec::new(),
             app: app.to_string(),
             namespace: "default".to_string(),
             desired_replicas: replicas,
@@ -2065,7 +2068,10 @@ mod tests {
             volume_home_away: None,
             unschedulable: None,
             volume_homes: Vec::new(),
+            managed_volumes: Vec::new(),
+            stopped: false,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             owner: None,
             cpu_autoscale: None,
         }

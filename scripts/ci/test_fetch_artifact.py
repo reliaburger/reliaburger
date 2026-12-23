@@ -1,5 +1,5 @@
 """The test archive download resumes a slow or stalled transfer instead of restarting it (#977)."""
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import hashlib
 import io
 import json
@@ -7,10 +7,15 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+import sys
 import unittest
 import zipfile
 
 import fetch_artifact
+
+# Its servers bind without a reverse lookup of their address (#3051).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
+import no_lookup_http  # noqa: E402
 
 TOKEN = "ghs_test-token"
 REPOSITORY = "owner/repo"
@@ -114,7 +119,7 @@ class FetchTests(unittest.TestCase):
 
     def setUp(self):
         self.storage = Storage(zipped(self.MEMBERS))
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(self.storage))
+        self.server = no_lookup_http.ThreadingHTTPServer(("127.0.0.1", 0), handler_for(self.storage))
         self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, kwargs=dict(poll_interval=0.05),
                          daemon=True).start()

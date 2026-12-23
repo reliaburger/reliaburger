@@ -93,8 +93,9 @@ pub struct RuncGrill {
     /// Active host-port publications, torn down with the container.
     port_handles: Arc<Mutex<HashMap<InstanceId, PortMapHandle>>>,
     /// Instances whose own exit is confirmed but whose network stays for a
-    /// sidecar still running in it, each since when (#1315).
-    held_networks: Arc<Mutex<HashMap<InstanceId, tokio::time::Instant>>>,
+    /// sidecar still running in it, each with its clock (#1315). In memory
+    /// only: a restarted Bun starts each clock again.
+    held_networks: Arc<Mutex<HashMap<InstanceId, owned::NetworkHold>>>,
     /// Node index for IP address assignment (maps to a /23 subnet).
     node_index: u16,
     /// Durable reservations, including incomplete network setup.

@@ -297,6 +297,88 @@ pub fn unplaced_reason(
     UnplacedReason::NoRoom
 }
 
+/// Why one named node can't take one more replica of a workload: the
+/// first constraint, in [`filter_nodes`]' order, that it fails. A move
+/// checks its target with it (#3099), so the operator hears why at once
+/// rather than after the target fails to start the replica.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NodeRefusal {
+    /// The leader has no fresh capacity report from it, or gossip doesn't
+    /// see it alive.
+    #[error("the leader has no fresh capacity report from it, or gossip doesn't see it alive")]
+    Unreported,
+    /// It isn't ready to take work.
+    #[error("it isn't ready to take work (`relish nodes` says why)")]
+    NotReady,
+    /// It's cordoned.
+    #[error("it's cordoned, so it takes no new work")]
+    Cordoned,
+    /// It lacks a `required` placement label.
+    #[error("it lacks the required label {0}")]
+    MissingLabel(String),
+    /// The workload runs an image, and it has no container runtime.
+    #[error("it has no container runtime to run the app's image")]
+    NoContainerRuntime,
+    /// It can't enforce or run something the workload needs.
+    #[error(
+        "it can't enforce the app's egress or DNS needs, run its host binary, call its secret \
+         providers or allow its runtime knobs"
+    )]
+    NotCapable,
+    /// A host app there already holds the workload's host port.
+    #[error("port {0} is already held there by a host app")]
+    HostPortTaken(u16),
+    /// It's short of CPU, memory or GPUs.
+    #[error("it has {available} free, and one replica requests {requested}")]
+    NoRoom {
+        /// What it has free.
+        available: Resources,
+        /// What one replica requests.
+        requested: Resources,
+    },
+}
+
+/// Whether `node` can take one more replica of a workload, judged as
+/// [`filter_nodes`] judges it; the reason when it can't.
+pub fn node_refusal(
+    requirements: &WorkloadRequirements,
+    cluster: &ClusterStateCache,
+    node: &SchedulerNodeState,
+) -> Option<NodeRefusal> {
+    if !node.ready {
+        return Some(NodeRefusal::NotReady);
+    }
+    if node.cordoned {
+        return Some(NodeRefusal::Cordoned);
+    }
+    if let Some((key, value)) = requirements
+        .labels
+        .iter()
+        .find(|(key, value)| node.labels.get(*key) != Some(*value))
+    {
+        return Some(NodeRefusal::MissingLabel(format!("{key}={value}")));
+    }
+    if !runs_its_kind(node, requirements) {
+        return Some(NodeRefusal::NoContainerRuntime);
+    }
+    if !node_can_run(node, requirements) {
+        return Some(NodeRefusal::NotCapable);
+    }
+    if let Some(port) = requirements
+        .host_port
+        .filter(|_| !host_port_free(requirements, cluster, node, None))
+    {
+        return Some(NodeRefusal::HostPortTaken(port));
+    }
+    if !node.can_fit(&requirements.resources) {
+        return Some(NodeRefusal::NoRoom {
+            available: node.available(),
+            requested: requirements.resources,
+        });
+    }
+    None
+}
+
 /// Mark every node the cordon record holds as cordoned (#2106), so
 /// [`filter_nodes`] puts nothing new on it. Call after populating the cache,
 /// with `cordons` from the Raft `DesiredState`.
@@ -1043,6 +1125,58 @@ mod tests {
         assert_eq!(
             unplaced_reason(&needs_room, &cluster),
             UnplacedReason::NoRoom
+        );
+    }
+
+    /// #3099: a move's target is judged as the scheduler judges any node,
+    /// and the refusal names the first constraint it fails.
+    #[test]
+    fn a_node_refusal_names_the_first_constraint_the_node_fails() {
+        let mut cluster = ClusterStateCache::new();
+        let mut node = node_state("b", 1000, 1024, labels(&[("zone", "west")]), true);
+        cluster.set_node(node.clone());
+        let mut needs = WorkloadRequirements {
+            labels: labels(&[("zone", "east")]),
+            resources: Resources::new(2000, 0, 0),
+            ..Default::default()
+        };
+        assert_eq!(
+            node_refusal(&needs, &cluster, &node),
+            Some(NodeRefusal::MissingLabel("zone=east".into()))
+        );
+        needs.labels.clear();
+        let refusal = node_refusal(&needs, &cluster, &node).unwrap();
+        assert!(matches!(refusal, NodeRefusal::NoRoom { .. }), "{refusal:?}");
+        assert!(refusal.to_string().contains("cpu=2000m"), "{refusal}");
+        needs.resources = Resources::new(500, 0, 0);
+        assert_eq!(node_refusal(&needs, &cluster, &node), None);
+
+        node.cordoned = true;
+        assert_eq!(
+            node_refusal(&needs, &cluster, &node),
+            Some(NodeRefusal::Cordoned)
+        );
+        node.ready = false;
+        assert_eq!(
+            node_refusal(&needs, &cluster, &node),
+            Some(NodeRefusal::NotReady)
+        );
+    }
+
+    #[test]
+    fn a_node_refusal_names_a_host_port_another_host_app_holds() {
+        let mut cluster = ClusterStateCache::new();
+        let node = running("a", true, &["/bin/sh"]);
+        cluster.set_node(node.clone());
+        let web: AppSpec = toml::from_str("script = \"serve\"\nport = 8080").unwrap();
+        let rival_id = crate::meat::AppId::new("rival", "default");
+        cluster.record_host_port(&rival_id, Some(8080));
+        cluster.reserve(&NodeId::new("a"), &rival_id, &Resources::default());
+        let needs = WorkloadRequirements::for_app(&web, false);
+        let node = cluster.get_node(&NodeId::new("a")).unwrap();
+        assert_eq!(
+            node_refusal(&needs, &cluster, node),
+            Some(NodeRefusal::HostPortTaken(8080))
         );
     }
 }

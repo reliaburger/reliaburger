@@ -104,6 +104,8 @@ pub struct CouncilNode {
     /// When this node, as leader, last answered each node's failover
     /// address renewal (#2109).
     address_contacts: tokio::sync::Mutex<crate::address::contacts::AddressContacts>,
+    /// What nodes have told this node, as leader, about their moves (#657).
+    move_reports: tokio::sync::Mutex<std::collections::BTreeSet<crate::moves::node::MoveReport>>,
     /// Master secret for unwrapping CA private keys (in-memory only).
     wrapping_ikm: Option<[u8; 32]>,
     /// The recovery fence (#424) and the Raft metrics as the rest of the node
@@ -258,6 +260,7 @@ impl CouncilNode {
             consumer_contacts: tokio::sync::Mutex::new(crate::onion::lease::ConsumerContacts::new(
                 std::time::Instant::now(),
             )),
+            move_reports: tokio::sync::Mutex::new(std::collections::BTreeSet::new()),
             address_contacts: tokio::sync::Mutex::new(
                 crate::address::contacts::AddressContacts::new(),
             ),
@@ -653,6 +656,14 @@ impl CouncilNode {
         &self,
     ) -> &tokio::sync::Mutex<crate::address::contacts::AddressContacts> {
         &self.address_contacts
+    }
+
+    /// The leader's volatile record of what nodes report about their moves
+    /// (#657). The report handler and the move loop both take this lock.
+    pub fn move_reports(
+        &self,
+    ) -> &tokio::sync::Mutex<std::collections::BTreeSet<crate::moves::node::MoveReport>> {
+        &self.move_reports
     }
 
     /// The Raft term this node currently knows.

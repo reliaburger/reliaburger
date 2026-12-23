@@ -205,6 +205,20 @@ where
     F: Fn(BunClient) -> Fut,
     Fut: Future<Output = Result<T, RelishError>>,
 {
+    ask_each_node_within(client, nodes, NODE_TIMEOUT, ask).await
+}
+
+/// [`ask_each_node`], giving each node `timeout` to answer.
+pub(crate) async fn ask_each_node_within<T, F, Fut>(
+    client: &BunClient,
+    nodes: &[NodeStatus],
+    timeout: Duration,
+    ask: F,
+) -> (Vec<(String, T)>, Vec<(String, String)>)
+where
+    F: Fn(BunClient) -> Fut,
+    Fut: Future<Output = Result<T, RelishError>>,
+{
     // Built up front: a lazy `filter`/`map` over borrowed nodes leaves the
     // compiler unable to prove the stream `Send` for every lifetime, which
     // the terminal UI's provider needs (#2168).
@@ -216,10 +230,10 @@ where
             let answer = client.via_node(&name).map(&ask);
             async move {
                 let answer = match answer {
-                    Ok(request) => match tokio::time::timeout(NODE_TIMEOUT, request).await {
+                    Ok(request) => match tokio::time::timeout(timeout, request).await {
                         Ok(Ok(value)) => Ok(value),
                         Ok(Err(error)) => Err(error.to_string()),
-                        Err(_) => Err(format!("no answer in {} s", NODE_TIMEOUT.as_secs())),
+                        Err(_) => Err(format!("no answer in {} s", timeout.as_secs())),
                     },
                     Err(error) => Err(error.to_string()),
                 };
@@ -694,6 +708,7 @@ mod tests {
 
     fn evidence(app: &str, replicas: u32) -> DesiredAppEvidence {
         DesiredAppEvidence {
+            moving_copies: Vec::new(),
             owner: None,
             app: app.to_string(),
             namespace: "prod".to_string(),
@@ -705,7 +720,10 @@ mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             volume_homes: Vec::new(),
+            managed_volumes: Vec::new(),
+            stopped: false,
             cpu_autoscale: None,
         }
     }
@@ -1109,6 +1127,7 @@ mod tests {
                 reason: "web-g2-0 failed its health check".to_string(),
                 at_unix_ms: 1,
             }),
+            rollout_waiting_on: Vec::new(),
             ..evidence("web", 3)
         };
         let output = render_instances(

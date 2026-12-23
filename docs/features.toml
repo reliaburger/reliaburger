@@ -239,11 +239,11 @@ evidence = "Gate from 0.3.6: scripts/release/soak_features/kitchen.py gives an a
 name = "Sidecars"
 status = "beta"
 since = "0.2.4"
-summary = "Extra containers that share an app's network, start before it and stop after it; from 0.3.3 `relish apps NAME` lists each instance's sidecars with their state and restarts (from 0.4.1 `relish status` counts them and `relish wtf` warns about one that keeps crashing), and a Bun restart adopts them instead of restarting them; from 0.4.1 an app's egress allowlist holds its sidecars too, on runc a sidecar keeps its app's network until it has exited, and each sidecar has its own stop signal, grace and pre-stop command."
-restrictions = "A sidecar has no health check of its own yet (#1315). Kubernetes sidecars are dropped on import."
-issues = [1315]
+summary = "Extra containers that share an app's network, start before it and stop after it; from 0.3.3 `relish apps NAME` lists each instance's sidecars with their state and restarts (from 0.4.1 `relish status` counts them and warns while one is down, and `relish wtf` names it), and a Bun restart adopts them instead of restarting them; from 0.4.1 an app's egress allowlist holds its sidecars too, on runc a sidecar keeps its app's network until it has exited, each sidecar has its own stop signal, grace and pre-stop command, and a sidecar can have a health check of its own, which holds its app's start until it passes and restarts it alone once it has failed for `restart_after`."
+restrictions = "A sidecar's health check isn't exported to Kubernetes, and a Kubernetes sidecar's probes are dropped on import."
+issues = []
 docs = ["docs/manual/01_deploy-an-app.md#sidecars"]
-evidence = "Shipped in 0.2.4 (roadmap); adoption and visibility in 0.3.3 (#2336). Gate from 0.3.6: scripts/release/soak_features/kitchen.py reads a helper beside every instance across Bun restarts, and it passed in every 0.3.6 soak (in the 8-hour final, 401 reads across 13 Bun restarts, 0 restarts, 0 missing; qualification/2026-12-11-v0.3.6-jobs-final.md). It stays Beta from the 0.3.6 review: the rest of #1315 leaves a sidecar outside its app's egress allowlist and network rules during stop. 0.4.1 holds sidecars to the allowlist (tests/ebpf.rs a_sidecar_is_held_to_its_apps_egress_allowlist) and keeps their network until they exit (src/grill/runc.rs runc_sidecar_keeps_its_apps_network_until_it_exits)."
+evidence = "Shipped in 0.2.4 (roadmap); adoption and visibility in 0.3.3 (#2336). Gate from 0.3.6: scripts/release/soak_features/kitchen.py reads a helper beside every instance across Bun restarts, and it passed in every 0.3.6 soak (in the 8-hour final, 401 reads across 13 Bun restarts, 0 restarts, 0 missing; qualification/2026-12-11-v0.3.6-jobs-final.md). It stays Beta from the 0.3.6 review: the rest of #1315 leaves a sidecar outside its app's egress allowlist and network rules during stop. 0.4.1 holds sidecars to the allowlist (tests/ebpf.rs a_sidecar_is_held_to_its_apps_egress_allowlist) and keeps their network until they exit (src/grill/runc.rs runc_sidecar_keeps_its_apps_network_until_it_exits); sidecar health checks are tested on the mock runtime (src/bun/agent/tests/sidecars.rs a_sidecar_failing_its_check_for_restart_after_restarts_alone)."
 
 [[group.feature]]
 name = "Stop signals, grace and pre-stop commands"
@@ -333,7 +333,7 @@ summary = "Cordon, drain and uncordon, and cold moves that carry volumes."
 restrictions = "Today a managed-volume app stays with its node. Keeping memory across a move is planned for VM apps only (0.4.5); container checkpoints by CRIU are in Later (#658)."
 issues = [2106, 656, 657, 658, 659]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "Milestone 0.4.1, \"Planned maintenance\" (renumbered from 0.4.0 after 0.3.5); #658 in Later, the rest in 0.4.1."
+evidence = "Milestone 0.4.1, \"Planned maintenance\" (renumbered from 0.4.0 after 0.3.5); #658 in Later, the rest in 0.4.1. On the 0.4.1 train, `relish move` moves a replica with no volume cold (#657 step 1): a unit property test for the fencing and a three-node cluster test, no gate yet."
 
 [[group.feature]]
 name = "Apps as virtual machines"
@@ -493,10 +493,10 @@ name = "Egress allowlists"
 status = "beta"
 since = "0.2.0"
 summary = "Apps and jobs can be held to the hosts and networks they list."
-restrictions = "An app with an egress allowlist can't have sidecars: config refuses the pair until sidecars get allowlists of their own (#1315). Service VIPs are exempt and left to namespace isolation (manual 03). In 0.3.6's 8-hour final the listed port was unreachable for 66 minutes, cause not yet known."
-issues = [1315]
+restrictions = "Service VIPs are exempt and left to namespace isolation (manual 03). In 0.3.6's 8-hour final the listed port was unreachable for 66 minutes, cause not yet known."
+issues = []
 docs = ["docs/manual/03_networking.md#who-may-connect"]
-evidence = "0.2.0 (roadmap); tests/ebpf.rs covers the CIDR trie and, since 0.4.0, the VIP exemption (#2685); config refuses a sidecar beside an egress allowlist; sidecar egress itself is in #1315, which blocks Ready. Gate from 0.3.6, on probation: scripts/release/soak_features/network.py. In 0.3.6's 8-hour final the listed port was unreachable for 66 minutes outside fault windows (qualification/2026-12-11-v0.3.6-jobs-final.md), so the probation check failed and the row stays Beta until that's understood."
+evidence = "0.2.0 (roadmap); tests/ebpf.rs covers the CIDR trie and, since 0.4.0, the VIP exemption (#2685); from 0.4.1 an app's allowlist holds its sidecars too (tests/ebpf.rs a_sidecar_is_held_to_its_apps_egress_allowlist). Gate from 0.3.6, on probation: scripts/release/soak_features/network.py. In 0.3.6's 8-hour final the listed port was unreachable for 66 minutes outside fault windows (qualification/2026-12-11-v0.3.6-jobs-final.md), so the probation check failed and the row stays Beta until that's understood."
 
 # --- Ingress and TLS ---------------------------------------------------------
 
@@ -698,7 +698,7 @@ name = "Managed volumes"
 status = "ready"
 since = "0.1.0"
 summary = "A volume Bun creates and owns on the node, which survives restarts and redeploys, with an optional hard size limit."
-restrictions = "Node-local, not network storage: the app stays with its node. The size can't change once the volume exists, and rootless or macOS nodes refuse a sized volume."
+restrictions = "Node-local, not network storage: the app stays with its node. The size can't change once the volume exists, and rootless or macOS nodes refuse a sized volume. `relish stop` and `relish delete` keep the volume on purpose; `relish volumes delete`, which removes one by name, comes with 0.4.1."
 issues = []
 docs = ["docs/manual/11_images-and-volumes.md#volumes"]
 evidence = "Gate: the soak's writer and Redis keep data on managed volumes, and a lost write fails the release (0.2.7 V02 fast tier, Data); the storage power-cut lane runs 25 times."
@@ -731,7 +731,7 @@ summary = "Cold moves that carry an app's volumes to another node."
 restrictions = "Today an app with a managed volume moves only when its node is decommissioned, and then starts on an empty volume."
 issues = [657]
 docs = ["docs/manual/11_images-and-volumes.md#volumes"]
-evidence = "#657 in 0.4.1; managed-volume retirement is #2121, also 0.4.1."
+evidence = "#657 in 0.4.1: its move records and fencing are on the train; on the step 2 branch a plain-directory volume travels with its replica (verified per file, crash-tested at every step, a test moving one over HTTP between two nodes' APIs), and the source keeps a tombstone that `relish volumes delete` (#2121) removes. Loop-ext4 and Btrfs are step 3."
 
 # --- Registry and images -----------------------------------------------------
 
@@ -820,10 +820,10 @@ name = "Parquet export and SQL search"
 status = "beta"
 since = "0.1.0"
 summary = "Logs and metrics export as Parquet to disk or object storage, and `relish logs-search` queries them with SQL."
-restrictions = "From 0.4.1 the gate exports node 1's logs to a local S3 server (SeaweedFS) on the soak host, on probation. `relish logs-search` can't read an `s3://` or `gs://` archive in 0.4.0: copy it locally first."
+restrictions = "From 0.4.1 the gate exports node 1's logs to a local S3 server (SeaweedFS) on the soak host, on probation. Before 0.4.1, `relish logs-search` couldn't read an `s3://` or `gs://` archive, only a local copy."
 issues = []
 docs = ["docs/manual/04_observability.md#remote-metrics-archives", "docs/manual/04_observability.md#logs"]
-evidence = "Gate: offline export runs 3 times in the 0.2.7 V02 fast tier, to file://. `make test-s3` in CI since 0.2.6 (#1534). From 0.4.1 the soak's s3 feature (scripts/release/soak_features/s3.py, on probation) checks every Parquet file leaving node 1's store is in the bucket byte for byte, and runs `relish logs-search` over the bucket each cycle; against 0.4.0's relish that search fails with DataFusion's 'No suitable object store found for s3://' (found 19 December 2026 with a local SeaweedFS)."
+evidence = "Gate: offline export runs 3 times in the 0.2.7 V02 fast tier, to file://. `make test-s3` in CI since 0.2.6 (#1534) exports to S3, and since 0.4.1 also searches an archive there with `relish logs-search`. From 0.4.1 the soak's s3 feature (scripts/release/soak_features/s3.py, on probation) checks every Parquet file leaving node 1's store is in the bucket byte for byte, and runs `relish logs-search` over the bucket each cycle."
 
 [[group.feature]]
 name = "Alerts and webhooks"

@@ -243,6 +243,8 @@ fn history_peer(entries: Vec<DeployHistoryEntry>) -> Router {
                     warnings: Vec::new(),
                     spec_redaction: Default::default(),
                     rollouts: Vec::new(),
+                    rollout_in_flight: None,
+                    rollout_waiting_on: Vec::new(),
                 }))
             }
         }),
@@ -1231,7 +1233,7 @@ async fn events_peer(
 /// only the connected node's events, so the TUI refreshed the merged
 /// history every 2 s instead. Now it opens with every member's recent
 /// events, then relays each member's new ones as they happen, each tagged
-/// with its node.
+/// with its node and its recorder.
 #[tokio::test]
 async fn the_live_event_stream_merges_every_members_events() {
     use futures_util::StreamExt as _;
@@ -1268,6 +1270,9 @@ async fn the_live_event_stream_merges_every_members_events() {
             .unwrap();
         if let WsMessage::Text(text) = frame {
             let event: crate::bun::events::ClusterEvent = serde_json::from_str(&text).unwrap();
+            // These events name no node, so the node that recorded each is
+            // both its node and its recorder (#3170).
+            assert_eq!(event.recorder, event.node, "{text}");
             seen.push((event.node.unwrap_or_default(), event.message));
         }
         // Once the backlog is in, something new happens on this node.
@@ -1292,6 +1297,29 @@ async fn the_live_event_stream_merges_every_members_events() {
             ("local".to_string(), "local live".to_string()),
             ("peer".to_string(), "peer live".to_string()),
         ]
+    );
+}
+
+/// The live stream drops an event the backlog already sent by who recorded
+/// it, not by the node it's about (#3170): the leader's event about node-2
+/// and node-2's own event can share a sequence number and a second.
+#[test]
+fn the_live_stream_tells_events_apart_by_their_recorder() {
+    let recorded = |recorder: &str| {
+        let mut store = EventStore::new();
+        record(&mut store, 30, "about node-2");
+        let mut event = store.recent(1, None, None).remove(0);
+        event.node = Some("node-2".to_string());
+        event.recorder = Some(recorder.to_string());
+        event
+    };
+    assert_ne!(
+        status::live_event_identity(&recorded("node-1")),
+        status::live_event_identity(&recorded("node-2"))
+    );
+    assert_eq!(
+        status::live_event_identity(&recorded("node-2")),
+        status::live_event_identity(&recorded("node-2"))
     );
 }
 

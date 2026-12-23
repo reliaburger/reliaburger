@@ -84,8 +84,9 @@ impl CordonReason {
     /// reason. The others follow their subsystem's own state, which writes
     /// them in the same entry: an operator clearing an upgrade's mark would
     /// see it come back on the upgrade's next step. A drain's mark follows
-    /// its drain record (`RaftRequest::DrainStart` and `DrainEnd`), which
-    /// carries its timeout and what it forced.
+    /// its drain record, which carries its timeout and what it forced:
+    /// `RaftRequest::DrainStart` sets both, and an `Uncordon` of the
+    /// operator's reason clears both.
     pub fn set_directly(self) -> bool {
         match self {
             CordonReason::Operator => true,
@@ -129,7 +130,8 @@ impl fmt::Display for CordonReason {
 /// new work", not "until I say so".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CordonMark {
-    /// Who set it: the operator's principal, or the run that holds the node
+    /// Who set it: the name of the operator's token, as the audit trail
+    /// prints it ([`operator_setter`]), or the run that holds the node
     /// (`upgrade up-1`, `OS rollout os-3`, `node-drain fault 7`).
     pub set_by: String,
     /// When, in Unix milliseconds. It comes from the Raft entry that set the
@@ -354,11 +356,60 @@ pub fn fault_setter(sequence: u64) -> String {
     format!("node-drain fault {sequence}")
 }
 
+/// Who an operator's cordon or drain is set by: the name the audit trail
+/// prints for the caller, which is `token_name` in the request's
+/// authentication (a token's name, `workload:<namespace>/<app>` for a
+/// workload identity, the service or console principal's name).
+///
+/// It's a name people read, in `relish nodes`, `relish drain status` and
+/// the timeline, so it isn't the principal id: `token:<sha256>` is no use
+/// to a reader, and the timeline's secret redactor takes it for a
+/// credential and prints `token:[redacted]`. The audit record of the
+/// request holds the id beside the same name.
+///
+/// A token's name is whatever its creator typed, and the council refuses a
+/// `set_by` with a control character or over [`MAX_SET_BY_BYTES`]. So this
+/// drops control characters and cuts a long name at a character boundary,
+/// rather than have a cordon refused for how a token was named. A name
+/// with nothing left is `unnamed`.
+pub fn operator_setter(token_name: &str) -> String {
+    let mut name: String = token_name
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    let mut end = name.len().min(MAX_SET_BY_BYTES);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name.truncate(end);
+    if name.trim().is_empty() {
+        return "unnamed".to_string();
+    }
+    name
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn an_operators_setter_is_the_token_name_made_safe_to_print() {
+        assert_eq!(operator_setter("alice"), "alice");
+        assert_eq!(
+            operator_setter("workload:ci/deployer"),
+            "workload:ci/deployer"
+        );
+        // A control character could rewrite the reader's terminal.
+        assert_eq!(operator_setter("al\u{1b}[2Jice\n"), "al[2Jice");
+        assert_eq!(operator_setter("\n\t"), "unnamed");
+        assert_eq!(operator_setter(""), "unnamed");
+        // Cut at a character boundary, within what the council accepts.
+        let long = operator_setter(&"é".repeat(MAX_SET_BY_BYTES));
+        assert_eq!(long.len(), MAX_SET_BY_BYTES);
+        assert!(long.chars().all(|character| character == 'é'));
+    }
 
     #[test]
     fn a_node_with_no_mark_is_not_cordoned() {

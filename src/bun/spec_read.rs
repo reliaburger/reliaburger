@@ -217,6 +217,13 @@ pub(crate) fn redact_spec(
             &format!("{path}.pre_stop"),
             redactions,
         );
+        if let Some(probe) = sidecar
+            .health
+            .as_mut()
+            .and_then(|health| health.path.as_mut())
+        {
+            redact_text(probe, &format!("{path}.health.path"), redactions);
+        }
     }
     spec
 }
@@ -890,6 +897,25 @@ mod tests {
         );
         assert!(view.redacted.contains(&"spec.health.path".to_string()));
         assert!(view.redacted.contains(&"spec.ingress.path".to_string()));
+    }
+
+    /// #1315: a sidecar's probe path can carry a token as its app's can.
+    #[test]
+    fn a_token_in_a_sidecars_health_path_is_redacted() {
+        let token = format!("rbrg_{}", "c".repeat(40));
+        let (desired, id) = desired_with(&format!(
+            "[app.web]\nimage = 'web:v1'\n[[app.web.sidecar]]\nname = 'proxy'\n\
+             [app.web.sidecar.health]\npath = '/ready?token={token}'\nport = 9901\n"
+        ));
+        let view = app_spec_view(&desired, &id, SpecRedaction::Secrets).unwrap();
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(!json.contains(&token), "{json}");
+        assert!(
+            view.redacted
+                .contains(&"spec.sidecar.proxy.health.path".to_string()),
+            "{:?}",
+            view.redacted
+        );
     }
 
     #[test]
