@@ -42,6 +42,8 @@ pub struct DrainOptions {
     pub force: bool,
     /// Start the drain and return at once, without following it.
     pub no_wait: bool,
+    /// Move volume apps cold (#657).
+    pub move_volumes: bool,
 }
 
 fn print<T: Serialize>(value: &T, output: OutputFormat) -> Result<(), RelishError> {
@@ -98,6 +100,7 @@ pub async fn drain(
     let request = crate::bun::api::DrainRequest {
         timeout_secs: Some(options.timeout.as_secs().max(1)),
         force: options.force,
+        move_volumes: options.move_volumes,
     };
     let mut status = client.drain_node(node, &request).await?;
     let mut last = String::new();
@@ -132,13 +135,29 @@ pub async fn drain(
 /// timed out, or nothing is left that will finish on its own (only
 /// blocked workloads, which wait for `--force` or `uncordon`).
 fn waiting_is_over(status: &DrainStatus) -> bool {
+    let stuck = status
+        .moving_cold
+        .iter()
+        .filter(|cold| cold_move_needs_you(cold))
+        .count();
     status.phase != DrainPhase::Draining
         || (status.moving.is_empty()
+            && status.moving_cold.len() == stuck
             && status.jobs.is_empty()
             && status.stopping.is_empty()
             && status.job_chunks_running.is_empty()
             && !status.awaiting_report
-            && !status.blocked.is_empty())
+            && (!status.blocked.is_empty() || stuck > 0))
+}
+
+/// Whether a drain's cold move won't finish on its own: it needs
+/// recovery, or it was released (`relish move status`, `relish move
+/// resolve`).
+fn cold_move_needs_you(cold: &crate::cluster::drain::ColdMoveWorkload) -> bool {
+    matches!(
+        cold.phase,
+        Some(crate::moves::MovePhase::RecoveryRequired | crate::moves::MovePhase::Released)
+    )
 }
 
 /// The runs whose chunks the node is still stopping: it runs them though
@@ -181,6 +200,9 @@ fn unfinished_reason(status: &DrainStatus) -> String {
     let mut parts = Vec::new();
     if !status.moving.is_empty() {
         parts.push(count(status.moving.len(), "replica", "still moving"));
+    }
+    if !status.moving_cold.is_empty() {
+        parts.push(count(status.moving_cold.len(), "replica", "moving cold"));
     }
     if !status.stopping.is_empty() {
         parts.push(count(status.stopping.len(), "replica", "still stopping"));
@@ -230,8 +252,14 @@ fn render_progress(status: &DrainStatus) -> String {
     } else {
         format!(" of {}", run_labels(&status.job_chunks_running))
     };
+    // Named only when a drain moves volumes, so other drains read as before.
+    let cold = if status.moving_cold.is_empty() {
+        String::new()
+    } else {
+        format!(", {} moving cold", status.moving_cold.len())
+    };
     format!(
-        "{}: {}, {} moving, {} stopping, {} blocked, {} job run{} holding work, \
+        "{}: {}, {} moving{cold}, {} stopping, {} blocked, {} job run{} holding work, \
          {} job chunk{} running{runs}, {} stopped",
         status.node,
         status.phase,
@@ -301,6 +329,28 @@ pub fn render_status(status: &DrainStatus) -> String {
         "{}: {} (started by {}{when})",
         status.node, status.phase, status.set_by,
     );
+    // First: what the operator must not lose by wiping the node.
+    for released in &status.released {
+        let copies: Vec<String> = released
+            .tombstones
+            .iter()
+            .map(|tombstone| format!("{} on {}", tombstone.path, tombstone.node))
+            .collect();
+        let _ = writeln!(
+            text,
+            "  released {}/{} replica {} (move {}): don't wipe {} until {}#{} runs healthy \
+             elsewhere; its last good copy was set aside as {}; `relish volumes` lists it if \
+             it's still there",
+            released.app.namespace,
+            released.app.name,
+            released.ordinal,
+            released.move_id,
+            status.node,
+            released.app.name,
+            released.ordinal,
+            copies.join(", ")
+        );
+    }
     if status.force {
         let _ = writeln!(
             text,
@@ -312,6 +362,31 @@ pub fn render_status(status: &DrainStatus) -> String {
             text,
             "  moving   {}/{} replica {}: its replacement starts elsewhere first",
             workload.app.namespace, workload.app.name, workload.ordinal
+        );
+    }
+    for cold in &status.moving_cold {
+        let how = match (cold.move_id, cold.phase, &cold.target) {
+            (Some(id), Some(phase), Some(target)) => {
+                // A move the drain didn't ask for says who did.
+                let asked = match (&cold.cause, &cold.requested_by) {
+                    (Some(crate::moves::MoveCause::Operator), Some(who)) => {
+                        format!(", requested by {who}")
+                    }
+                    _ => String::new(),
+                };
+                format!("move {id} to {target} is {phase}{asked}")
+            }
+            _ => format!(
+                "no move yet: {}",
+                cold.waiting
+                    .as_deref()
+                    .unwrap_or("the leader is finding a node to move it to")
+            ),
+        };
+        let _ = writeln!(
+            text,
+            "  cold     {}/{} replica {}: {how}",
+            cold.app.namespace, cold.app.name, cold.ordinal
         );
     }
     // A forced stop that hasn't finished is named once, as stopping.
@@ -437,10 +512,13 @@ mod tests {
             started_at_unix_secs: 1_000,
             deadline_unix_secs: 2_800,
             force: false,
+            move_volumes: false,
             moving: vec![DrainWorkload {
                 app: AppId::new("web", "default"),
                 ordinal: 1,
             }],
+            moving_cold: Vec::new(),
+            released: Vec::new(),
             blocked: vec![BlockedWorkload {
                 app: AppId::new("db", "default"),
                 ordinal: 0,
@@ -694,6 +772,88 @@ mod tests {
             render_cordoned(&answer),
             "node-2 cordoned by an operator (set by alice): it takes no new work, and what it \
              runs stays (relish drain node-2 moves it)"
+        );
+    }
+
+    /// What's left names cold moves as replicas: under D1 a listed move
+    /// may carry no volume.
+    #[test]
+    fn what_is_left_counts_replicas_moving_cold() {
+        let mut status = draining();
+        status.moving_cold = vec![crate::cluster::drain::ColdMoveWorkload {
+            app: AppId::new("web", "default"),
+            ordinal: 0,
+            move_id: Some(crate::moves::MoveId(4)),
+            phase: Some(crate::moves::MovePhase::Active),
+            target: Some("node-3".into()),
+            since_unix_ms: Some(1),
+            requested_by: Some("alice".into()),
+            cause: Some(crate::moves::MoveCause::Operator),
+            waiting: None,
+        }];
+        let left = unfinished_reason(&status);
+        assert!(left.contains("1 replica moving cold"), "{left}");
+        assert!(!left.contains("volume replica"), "{left}");
+    }
+
+    /// A cold move the drain didn't ask for says who did; one not requested
+    /// yet says why, in the council's words.
+    #[test]
+    fn a_cold_move_says_who_asked_and_why_one_waits() {
+        let mut status = draining();
+        let cold = |move_id: Option<u64>, cause, waiting: Option<&str>| {
+            crate::cluster::drain::ColdMoveWorkload {
+                app: AppId::new("db", "default"),
+                ordinal: 0,
+                move_id: move_id.map(crate::moves::MoveId),
+                phase: move_id.map(|_| crate::moves::MovePhase::SourceFenced),
+                target: move_id.map(|_| "node-3".to_string()),
+                since_unix_ms: move_id.map(|_| 1),
+                requested_by: move_id.map(|_| "alice".to_string()),
+                cause,
+                waiting: waiting.map(str::to_string),
+            }
+        };
+        status.moving_cold = vec![
+            cold(Some(4), Some(crate::moves::MoveCause::Operator), None),
+            cold(
+                None,
+                None,
+                Some("app default/db already has 1 replica(s) moving"),
+            ),
+        ];
+        let text = render_status(&status);
+        assert!(
+            text.contains("move m4 to node-3 is source-fenced, requested by alice"),
+            "{text}"
+        );
+        assert!(
+            text.contains("no move yet: app default/db already has 1"),
+            "{text}"
+        );
+    }
+
+    /// #657 step 4 review: a released move off the node comes first, with
+    /// where its replica's last good copy is.
+    #[test]
+    fn a_released_move_is_named_first_with_its_tombstone() {
+        let mut status = draining();
+        status.released = vec![crate::cluster::drain::ReleasedMove {
+            app: AppId::new("db", "default"),
+            ordinal: 0,
+            move_id: crate::moves::MoveId(4),
+            tombstones: vec![crate::cluster::drain::TombstoneRef {
+                node: "node-2".into(),
+                path: "/data.move-tombstone-m4-e1".into(),
+            }],
+        }];
+        let text = render_status(&status);
+        let second = text.lines().nth(1).unwrap();
+        assert!(
+            second.contains("don't wipe node-2 until db#0 runs healthy elsewhere")
+                && second.contains("set aside as /data.move-tombstone-m4-e1 on node-2")
+                && second.contains("if it's still there"),
+            "{text}"
         );
     }
 

@@ -564,7 +564,29 @@ rolls with at least 1. A few things follow:
 Some work can't move, and the drain names it instead of breaking it:
 
 - An app with a managed volume or a host path keeps its data on the node, so
-  it **blocks** the drain. Moving a volume app is #657's cold move.
+  it **blocks** the drain. With `relish drain NODE --move-volumes`, an app
+  with a managed volume **moves cold** instead: the leader requests a cold
+  move for each replica, one per app at a time, to a node the scheduler
+  would place it on that holds no replica of the app. The leader checks the
+  node has room for it, as it does for `relish move`, so a drain never sends
+  a replica somewhere it can't start. With no such node the replica waits:
+  `relish drain status` shows it as moving cold with no move yet, and the
+  leader's Bun log says why ("no node can take it: ..."). The
+  replica stops, its volume travels, and it starts there (see "Moving a
+  replica" above). Its
+  move is in `relish move status`, requested by `drain NODE`, and `relish
+  drain status` lists it as moving cold, with its move and phase, until the
+  move completes. Any move off the node that has activated holds the drain
+  the same way, whoever asked for it, with or without `--move-volumes`. A
+  move that needs recovery holds the drain until you resolve it; a released
+  one doesn't, but `relish drain status` names it first: don't wipe the
+  node until that replica runs healthy elsewhere, since its last good copy
+  may be the tombstone the move left there, which the status names.
+  A replica a drain or a rollout is already relocating can't be moved as
+  well. `--move-volumes` is your choice to stop a stateful app for the
+  move; a host path still blocks. With `--force` as well, a replica whose
+  move hasn't activated is stopped in place instead, its move cancelled; an
+  activated move is never interrupted.
 - A daemon set's copy **stays**: it runs on every node by design.
 - Job work isn't moved. The node takes no new grants. Chunks of a run that
   replays at least once (a task array, or a job with `replay_unknown`) go back

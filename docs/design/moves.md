@@ -480,13 +480,57 @@ app.
 rely on, and grows by one entry per replica ever moved, including replicas
 of apps since deleted.
 
+## Drains that move volumes (step 4)
+
+`relish drain NODE --move-volumes` (`DrainRecord::move_volumes`) makes
+`drain::classify` sort a volume app into `AppDrain::ColdMoves` instead of
+`Blocked(ManagedVolume)`; a host path still blocks. The drain's planner
+grants such a replica no drain step: it stays placed on the node, and the
+leader's scheduler requests a cold move for it each pass
+(`drain::cold_move_requests`), one per app at a time, to a node that
+gossip calls alive, isn't draining or retired and holds no replica of the
+app, and that #3099's fit check admits (`orchestrate::reserved_move_fit`,
+the `node_refusal` an operator's move gets: readiness, cordons, labels and
+room, against one cache that reserves every committed placement, every
+move moving in, and each move this pass requests); the one with the fewest
+placements, and one that refused this replica's move during the drain (a
+cancelled move to it) only when it's the only one left. With none that
+fits, the replica waits with every candidate's refusal ("no node can take
+it: node n2 can't take a replica of ..."), so a drain never requests a move
+that would end `recovery-required` for want of room. The move's `cause` is `Drain {
+node }` (an operator's is `Operator`), and `requested_by` says `drain NODE`
+for people. The leader asks the council's own admission first and logs why
+a replica waits only when the reason changes. `DrainStatus::moving_cold` lists each such replica with its move id,
+phase, target and when the phase began, until the move completes, including
+after activation. The drain knows a move off its node by the move's source,
+never by comparing the leader's clock with the drain's: every activated,
+uncompleted move from the node holds the drain, whoever asked for it. One
+waiting for recovery keeps it from finishing (the council never forgets
+such a move); a released one doesn't, as the source's copy is set aside,
+but `DrainStatus::released` names it, with its tombstones, while it is
+still the replica's latest move: wiping the node would lose what may be
+the replica's last good copy. The council keeps such a record past its
+bound of 50 finished moves until a later move of the replica supersedes it
+(#3169 review H1), so a drain that finishes many moves still names it. The leader asks the council's own admission
+(`moves::admission`, `Moves::admissible`) before it writes a drain's move,
+so a request it would refuse costs no Raft entry.
+The node a replica's last move was cancelled to sits out one request,
+unless it's the only one that can take it. A move of a replica that already
+holds a drain's or a rollout's step is refused (`Relocating`). A forced drain stops a replica in place and cancels its move
+in the same entry, unless the move has activated, which is never
+interrupted.
+
 ## Open seams
 
 - **The rollout budget** ([#1776](https://github.com/reliaburger/reliaburger/issues/1776)):
   a move is refused while the app has a rollout in flight
   (`AppRollouts::active`), and the leader cancels a move whose app gets a
-  new spec before activation. A move doesn't yet hold a step of its own in
-  the rollout's per-app budget; a drain (#656) that moves replicas will.
+  new spec before activation. Every move holds a step of its own in the
+  app's ledger (#3124's `rollouts.relocating`, `StepHolder::Move { id }`,
+  one unavailable) from its request until it completes, is cancelled or is
+  released, and the admission counts the app's other steps (a drain's)
+  against `max_unavailable`, so a move and a drain never spend the same
+  unit.
   A rollout that starts after activation isn't refused: the target's
   replica may still be starting while the rollout spends `max_unavailable`.
   That shared spending is #656's to settle.

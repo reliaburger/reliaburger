@@ -2327,6 +2327,12 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     stale_node_grace: std::time::Duration::from_secs(
                         config.reporting_tree.stale_node_grace_secs,
                     ),
+                    volume_transport: reliaburger::moves::serving::VolumeTransferPolicy::transport(
+                        Some(&reliaburger::moves::serving::VolumeTransferPolicy {
+                            allow_insecure: config.security.allow_insecure_volume_transfer,
+                        }),
+                        cluster_http.scheme() == "https",
+                    ),
                 },
                 Some(readiness.clone()),
                 Some(Arc::clone(&event_store)),

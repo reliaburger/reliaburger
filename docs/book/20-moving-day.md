@@ -847,6 +847,27 @@ stays where it is, gained one rule: a placement on a drained node stays if
 its app doesn't move, unless the node has gone, when it's lost like any
 other dead node's.
 
+With cold moves (#657), a volume app needn't wait. `relish drain NODE
+--move-volumes` adds a fourth answer, `AppDrain::ColdMoves`, and the leader's
+scheduler asks the council for a cold move of each such replica, one per
+app at a time, to the emptiest node that can run it. "Can run it" is the
+same question an operator's `relish move` gets asked (the fit check from
+the review's loose ends, below): the leader builds the cluster's view once,
+reserves every committed placement and every move moving in, and asks
+`node_refusal` about each candidate in turn, reserving each move it
+requests before judging the next. A target that's full would take the
+move all the way to activation and then fail to start the replica, which
+ends `recovery-required` and needs an operator. A drain is meant to finish
+on its own, so with no node that fits, the replica waits, and the leader
+logs why, once each time the reason changes. It's an opt-in,
+not the default: a cold move stops the app while its volume travels, and
+that's a choice the operator makes, not one a drain makes for them. The
+move holds a step in the same per-app ledger a drain's and a rollout's
+steps spend, so a drain never moves more of an app at once than its
+`max_unavailable`. And the drain isn't done until each move has completed,
+because a move that activated and then failed leaves the replica somewhere
+the operator needs to look.
+
 `--force` changes that for the blocked ones. A forced replica fails `keeps`,
 and the app's replica target drops by one for every forced stop recorded
 against it (`forced_stop_count`). Without that second part, the pass would
@@ -2219,6 +2240,16 @@ when it renames the copy aside. Each entry is the replica, the move, the
 volume and the time. The removal reads only the ledger and the node's
 latest poll: a move the poll still lists as waiting for recovery keeps its
 tombstone however old it is, and anything else goes once its day is up.
+
+The same bound bit the drain's status. A drain lists each released move off
+its node, because that move's tombstone may be the replica's last good copy,
+and it read the list from the council's record. A big drain finished its 50
+moves, the released one fell off the end, and the status said the node was
+drained and ready for its maintenance. Now the council never forgets a
+released move that carried volumes while it's still its replica's latest
+move. A later move of the replica supersedes it, and only then does it age
+out like any other. That keeps at most one extra record per replica, so the
+bound still bounds something.
 
 It goes through the agent's `VolumeRemove`, the command behind `relish
 volumes delete`, rather than a `remove_dir_all` of its own. That command

@@ -8,7 +8,7 @@
 use super::*;
 
 use crate::moves::node::NodeReports;
-use crate::moves::{MoveChange, MoveCommand, MoveId, MoveListing, MoveRecord, Replica};
+use crate::moves::{MoveCause, MoveChange, MoveCommand, MoveId, MoveListing, MoveRecord, Replica};
 
 fn refuse(status: StatusCode, error: impl Into<String>) -> Response {
     (status, Json(serde_json::json!({ "error": error.into() }))).into_response()
@@ -146,6 +146,7 @@ pub(super) async fn move_request_handler(
         target,
         mode: command.mode,
         requested_by,
+        cause: MoveCause::Operator,
         // The leader's own view: a cluster with node certificates, or this
         // node's development opt-in (#657 step 2 review, S2-4).
         transport: crate::moves::serving::VolumeTransferPolicy::transport(

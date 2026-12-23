@@ -527,7 +527,13 @@ pub struct Compatibility {
 /// It also adds each file entry's `allocated` bytes and `size_bytes` to a
 /// volume manifest (under its digest), `size_bytes` to the import receipt,
 /// `MoveRecord::sized_volumes` and `MoveOrder::sized`, and drops the
-/// `SizedVolume` refusal: every backend moves.
+/// `SizedVolume` refusal: every backend moves. Step 4 adds
+/// `DrainRecord::move_volumes` and `RaftRequest::DrainStart::move_volumes`
+/// (`relish drain --move-volumes`), `DrainStatus::moving_cold`, and a
+/// `StepHolder::Move` step in an app's `rollouts.relocating` for every cold
+/// move, `DrainStatus::released` and `move_volumes`, and the `cause` of a
+/// move (`MoveChange::Request`, `MoveRecord`, each `moving_cold` entry):
+/// an operator, or a drain of a node.
 ///
 /// The cordon record (#2106): `DesiredState::cordons` (no serde default),
 /// each mark with its `set_by` and `set_at_unix_ms`, `RaftRequest::Cordon`

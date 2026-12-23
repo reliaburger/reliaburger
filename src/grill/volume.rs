@@ -1668,8 +1668,127 @@ mod tests {
             .unwrap();
         assert!(super::super::rootfs::is_mountpoint(&mounted));
         assert_eq!(std::fs::read(mounted.join("ledger")).unwrap(), b"write 1\n");
+        // The size still holds after the move: writing past it fails
+        // (#657 acceptance: "after a loop-ext4 move the target quota is
+        // enforced").
+        let past = write_until_full(&mounted.join("filler"), 80 << 20);
+        assert!(past.is_err(), "wrote 80 MiB into a 64 MiB volume");
         for path in [&live, &mounted] {
             let _ = std::process::Command::new("umount").arg(path).status();
+        }
+    }
+
+    /// Write `bytes` of zeroes to `path` in 1 MiB chunks, syncing at the end;
+    /// the first error, such as a full filesystem or quota, ends it.
+    #[cfg(target_os = "linux")]
+    fn write_until_full(path: &Path, bytes: usize) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(path)?;
+        let chunk = vec![0u8; 1 << 20];
+        for _ in 0..bytes / chunk.len() {
+            file.write_all(&chunk)?;
+        }
+        file.sync_all()
+    }
+
+    /// Change `file` in place to `contents` of the same length and put its
+    /// modification time back, so neither size nor mtime shows the change.
+    #[cfg(target_os = "linux")]
+    fn change_in_place(file: &Path, contents: &[u8]) {
+        let mtime = std::fs::metadata(file).unwrap().modified().unwrap();
+        std::fs::write(file, contents).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+
+    /// The import catches a file changed under its manifest with the same
+    /// size and modification time, read from a volume of `backend`.
+    #[cfg(target_os = "linux")]
+    fn a_same_size_same_mtime_change_is_caught_on(live: &Path) {
+        std::fs::write(live.join("PG_VERSION"), b"16\n").unwrap();
+        let id = crate::moves::MoveId(4);
+        let manifest = crate::moves::volume::build_manifest(live, id, 1, "/data").unwrap();
+        change_in_place(&live.join("PG_VERSION"), b"17\n");
+        let target = tempfile::tempdir().unwrap();
+        let paths = crate::moves::volume::MovePaths::of(&target.path().join("data"), id);
+        let fetch =
+            |path: &str, offset, len| crate::moves::volume::read_chunk(live, path, offset, len);
+        let error =
+            crate::moves::volume::import(&manifest, id, 1, &paths, fetch, |_| false).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                crate::moves::volume::TransferError::FileDigest { .. }
+            ),
+            "{error}"
+        );
+    }
+
+    /// #657 acceptance: a same-size, same-mtime change is caught on a
+    /// loop-ext4 volume, as on a plain directory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run with make test-linux"]
+    fn a_same_size_same_mtime_change_is_caught_on_a_loop_volume() {
+        assert!(is_root(), "needs root");
+        let dir = tempfile::tempdir().unwrap();
+        let live = VolumeManager::new(dir.path().to_path_buf())
+            .create_managed_volume("default", "db", Path::new("/data"), Some("16Mi"))
+            .unwrap();
+        assert!(super::super::rootfs::is_mountpoint(&live));
+        a_same_size_same_mtime_change_is_caught_on(&live);
+        let _ = std::process::Command::new("umount").arg(&live).status();
+    }
+
+    /// The same on a Btrfs subvolume.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+    fn btrfs_a_same_size_same_mtime_change_is_caught_on_a_subvolume() {
+        assert!(is_root(), "needs root");
+        assert!(
+            std::env::var("RELIABURGER_BTRFS_TESTS").is_ok(),
+            "set RELIABURGER_BTRFS_TESTS=1 after provisioning Btrfs tools and root access"
+        );
+        let run = |program: &str, args: &[&str]| {
+            let status = std::process::Command::new(program)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{program} {args:?} failed");
+        };
+        let scratch = tempfile::tempdir().unwrap();
+        let image = scratch.path().join("btrfs.img");
+        let mount = scratch.path().join("mnt");
+        std::fs::create_dir_all(&mount).unwrap();
+        run("truncate", &["-s", "1G", image.to_str().unwrap()]);
+        run("mkfs.btrfs", &["-q", image.to_str().unwrap()]);
+        run(
+            "mount",
+            &[
+                "-o",
+                "loop",
+                image.to_str().unwrap(),
+                mount.to_str().unwrap(),
+            ],
+        );
+        let result = std::panic::catch_unwind(|| {
+            let live = VolumeManager::new(mount.clone())
+                .create_managed_volume("default", "db", Path::new("/data"), Some("64Mi"))
+                .unwrap();
+            assert_eq!(
+                recorded_backend(&live).unwrap(),
+                Some(super::super::btrfs::VolumeBackend::BtrfsSubvolume)
+            );
+            a_same_size_same_mtime_change_is_caught_on(&live);
+        });
+        let _ = std::process::Command::new("umount").arg(&mount).status();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
         }
     }
 
