@@ -67,11 +67,21 @@ PROPOSE='relish agent propose scale patty --replicas 2 --reason "a double is ple
 BURGER="curl http://burger.localhost:18080"
 # The burger's layers, top to bottom, each its own app.
 LAYERS="top-bun lettuce tomato cheese patty bottom-bun"
+# The till, the tour's app with a volume, and the node it's drained off.
+# Nobody knows in advance which node the till lands on, so the page asks it
+# into a shell variable, as the agent step does with its token.
+TILL="curl http://till.localhost:18080"
+TILL_NODE_LINE='NODE=$(curl -s http://till.localhost:18080/node)'
+DRAIN_TILL='relish drain "$NODE" --move-volumes --no-wait'
+DRAIN_STATUS='relish drain status "$NODE"'
+UNCORDON='relish uncordon "$NODE"'
 
 IDLE_LIMIT=2
 SETUP_SPEEDUP=4
 
 BATCH_ID=""
+TILL_NODE=""
+NODE=""
 MODE="run"
 SETUP_BINARIES=""
 INSTALL_VERSION=""
@@ -100,6 +110,7 @@ if [[ -n "${SETUP_BINARIES}" && -n "${INSTALL_VERSION}" ]]; then
     exit 64
 fi
 BURGER_SENT="http://burger.localhost:${INGRESS_PORT}"
+TILL_SENT="http://till.localhost:${INGRESS_PORT}"
 # Set when this script runs inside its own recording, so the narration only
 # mentions trimming and speed-ups that really happen.
 RECORDING="${TOUR_RECORDING:-}"
@@ -148,6 +159,13 @@ known_command() {
         | "relish fault delay patty 300ms --from counter --duration 2m --acknowledge" \
         | "relish path counter --to patty --count 3" \
         | "relish dashboard" \
+        | "relish apply burger/till.toml" \
+        | "${TILL}" \
+        | "${TILL_NODE_LINE}" \
+        | "${DRAIN_TILL}" \
+        | "${DRAIN_STATUS}" \
+        | "${UNCORDON}" \
+        | "relish delete till" \
         | "relish local stop node-3" \
         | "relish inspect counter" \
         | "relish wtf" \
@@ -308,6 +326,7 @@ step_title() {
         "relish metrics counter") echo "Metrics" ;;
         "relish fault delay patty 300ms --from counter --duration 2m --acknowledge") echo "Slow it down" ;;
         "relish dashboard") echo "Dashboard" ;;
+        "relish apply burger/till.toml") echo "Move a database" ;;
         "relish local stop node-3") echo "Lose a node" ;;
         "relish wtf") echo "What's wrong?" ;;
     esac
@@ -491,6 +510,79 @@ new_patty_replaced_one() {
     local now
     now=$(patty_instances)
     [[ $(wc -w <<<"${now}") -eq 3 && "${now}" != "${PATTIES_BEFORE}" ]]
+}
+
+# The till's takings as JSON: where it runs and what its journal holds.
+till_json() {
+    curl -fsS -m 10 -H 'Accept: application/json' "${TILL_SENT}" 2>/dev/null
+}
+
+# Whether the till's takings pass a check: a Python expression over `t`.
+till_is() {
+    till_json | python3 -c '
+import json, sys
+t = json.load(sys.stdin)
+sys.exit(0 if eval(sys.argv[1]) else 1)' "$1" 2>/dev/null
+}
+
+# One field of the till's takings, printed.
+till_field() {
+    till_json | python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1" 2>/dev/null
+}
+
+# The drain's phase and each cold move's phase, one line, to tell when
+# `relish drain status` has something new to show.
+drain_signature() {
+    relish --output json drain status "$1" 2>/dev/null | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+print(s["phase"], " ".join(str(c.get("phase")) for c in s.get("moving_cold", [])))' 2>/dev/null
+}
+
+drain_changed_from() {
+    local now
+    now=$(drain_signature "$1")
+    [[ -n "${now}" && "${now}" != "$2" ]]
+}
+
+# Show `relish drain status` each time the drain or its cold move reaches a
+# new phase, until it says the node is drained. Fast phases can pass between
+# two looks, so not every phase shows.
+follow_drain() {
+    local node="$1" output signature shown=0
+    while :; do
+        type_command "${DRAIN_STATUS}"
+        output=$(relish drain status "${node}" 2>&1) || true
+        printf '%s\n\n' "${output}"
+        sleep 1
+        shown=$((shown + 1))
+        if [[ "$(head -n 1 <<<"${output}")" == "${node}: drained"* ]]; then
+            return 0
+        fi
+        if [[ "${shown}" -ge 10 ]]; then
+            say "still not drained after ${shown} looks; giving up"
+            exit 1
+        fi
+        signature=$(drain_signature "${node}")
+        # Already drained since that look: show it now.
+        [[ "${signature}" == drained* ]] && continue
+        wait_quietly 120 drain_changed_from "${node}" "${signature}"
+    done
+}
+
+# Poll a check like wait_for, but without the narration: for a wait whose
+# result the next command shows.
+wait_quietly() {
+    local limit="$1" start
+    shift
+    start=$(date +%s)
+    until "$@"; do
+        if [[ $(( $(date +%s) - start )) -ge "${limit}" ]]; then
+            say "gave up after ${limit} s"
+            exit 1
+        fi
+        sleep 1
+    done
 }
 
 three_counters_without_node_3() {
@@ -724,6 +816,34 @@ while IFS= read -r command <&3; do
                     show "curl ${BURGER_SENT}"
                     ;;
             esac
+            ;;
+        "relish apply burger/till.toml")
+            show_in_work "${command}"
+            wait_for "the till to ring up its first sales" 180 till_is "t['sales'] >= 5"
+            ;;
+        "${TILL}")
+            case "${previous}" in
+                "relish apply burger/till.toml")
+                    show "curl ${TILL_SENT}"
+                    TILL_NODE=$(till_field node)
+                    [[ -n "${TILL_NODE}" ]] || { echo "the till didn't say which node it's on" >&2; exit 1; }
+                    ;;
+                "${DRAIN_STATUS}")
+                    wait_for "the till to ring up sales on another node" 120 \
+                        till_is "t['node'] != '${TILL_NODE}' and t['runs'][-1]['node'] == t['node']"
+                    till_is "t['runs'][0]['node'] == '${TILL_NODE}' and t['runs'][0]['first'] == 1" \
+                        || { echo "the till's journal lost the sales rung up on ${TILL_NODE}" >&2; exit 1; }
+                    show "curl ${TILL_SENT}"
+                    ;;
+            esac
+            ;;
+        "${TILL_NODE_LINE}")
+            show "NODE=\$(curl -s ${TILL_SENT}/node)"
+            [[ "${NODE}" == "${TILL_NODE}" ]] \
+                || { echo "the till said it runs on ${TILL_NODE}, then on ${NODE}" >&2; exit 1; }
+            ;;
+        "${DRAIN_STATUS}")
+            follow_drain "${NODE}"
             ;;
         "relish inspect counter")
             wait_for "three counters on the two surviving nodes" 240 three_counters_without_node_3

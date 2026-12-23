@@ -297,7 +297,7 @@ Kubernetes, managed or your own Heroku, Render or Railway
 
 ## Try it in five minutes
 
-Two names to know: `bun` is the agent every node runs, and `relish` is the CLI that you and your AI agent both use. The tour puts a burger built from eight apps through a batch of jobs, a rolling deploy, a rollback, a cut network, an agent’s proposal and a lost node.
+Two names to know: `bun` is the agent every node runs, and `relish` is the CLI that you and your AI agent both use. The tour puts a burger built from eight apps through a batch of jobs, a rolling deploy, a rollback, a cut network, an agent’s proposal, a moved database and a lost node.
 
 The whole tour on a real laptop cluster, run by [scripts/demo/tour.sh](https://github.com/reliaburger/reliaburger/blob/main/scripts/demo/tour.sh) against the published 0.3.6 install. Setup plays four times faster and idle time is cut to two seconds; every wait says how long it really took. Jump to a step with the buttons above, or the marks on the progress bar. 
 
@@ -305,6 +305,7 @@ The whole tour on a real laptop cluster, run by [scripts/demo/tour.sh](https://g
 - **Roll out.** A new version goes out an instance at a time, and a bad one rolls itself back.
 - **Break the network.** Cut one app off from another, or slow it down. The fault lifts itself.
 - **Let an agent ask.** It proposes a scale-down, you approve it, then undo it.
+- **Move a database.** Drain a node, and an app’s volume moves with it to another node.
 - **Lose things.** Kill an instance, then a whole node. The apps come back.
 - **Ask what’s wrong.** `relish wtf` is one screen on the problem and what to do.
 
@@ -467,6 +468,33 @@ Show the commands every step, with what to look for
      The same thing as live charts in your browser: CPU, memory in MiB, requests per second and latency in milliseconds, one line per replica. Ctrl-C closes it; the cluster keeps running.
 
 17.  ```
+     relish apply burger/till.toml
+     ```
+     ```
+     curl http://till.localhost:18080
+     ```
+     ```
+     NODE=$(curl -s http://till.localhost:18080/node)
+     ```
+     ```
+     relish drain "$NODE" --move-volumes --no-wait
+     ```
+     ```
+     relish drain status "$NODE"
+     ```
+     ```
+     curl http://till.localhost:18080
+     ```
+     ```
+     relish uncordon "$NODE"
+     ```
+     ```
+     relish delete till
+     ```
+
+     Now an app with data of its own: a till that rings up a sale a second and syncs each one to a journal on its volume, with the node that rang it up. Its data lives on its node, so a plain drain would leave it there and say so. Drain that node with `--move-volumes` and the till moves cold: it stops, its volume travels, every file checked, and it starts on another node. The node’s other apps move too, each replacement started before the old one stops. Run `drain status` again to watch the move go through its phases until the node is `drained`. Then `curl` shows the same journal on the new node, the old node’s sales first, and `uncordon` puts the node back into service. `delete` removes the till but, like every delete, keeps its volume, so `relish wtf` below names it as a volume no app claims, and `relish volumes` lists it with the command that removes it. New in 0.4.1.
+
+18.  ```
      relish local stop node-3
      ```
      ```
@@ -475,7 +503,7 @@ Show the commands every step, with what to look for
 
      Now lose a whole machine. About a minute later there are three running counters again, spread over the two nodes that are left: each keeps the one it had, and one of them starts a replacement under the lost one’s name. Any layer that lived on node-3 comes back the same way. Nobody had to notice first. `inspect` asks every node, lists each instance, running or stopped, with the node it’s on, and names the node that didn’t answer.
 
-18.  ```
+19.  ```
      relish wtf
      ```
      ```
@@ -525,7 +553,7 @@ One line installs `relish`, then builds a three-node cluster of Linux VMs on you
 
 You’ll need a Mac with Apple silicon, or Linux with QEMU and KVM, plus about 8 GiB of free memory and 15 GiB of disk. No Rust, no checkout.
 
-[One node, CLI only, cleanup](https://github.com/reliaburger/reliaburger/blob/main/docs/quickstart.md) · [Read the bootstrap script](https://reliaburger.com/install.sh) · [Release notes](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.6) 
+[One node, CLI only, cleanup](https://github.com/reliaburger/reliaburger/blob/main/docs/quickstart.md) · [Read the bootstrap script](https://reliaburger.com/install.sh) · [Release notes](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.6)
 
 NETBOOT sh
 
@@ -565,25 +593,25 @@ Homebrew manages only the CLI. A cluster’s nodes still upgrade with `relish up
 
 Good enough for home labs and dev clusters. Not for production until 1.0.0, which has no date yet. Until then, an upgrade can mean starting a fresh cluster. [What’s ready, feature by feature](https://reliaburger.com/features), and [what 1.0.0 requires](https://github.com/reliaburger/reliaburger/blob/main/docs/1.0.md).
 
-[Roadmap](https://github.com/reliaburger/reliaburger/blob/main/docs/roadmap.md) 
+[Roadmap](https://github.com/reliaburger/reliaburger/blob/main/docs/roadmap.md)
 
 **0.3.6: Reliability and the everyday tools**
 
 What that line installs, released on 12 December 2026. `relish exec -it` opens a shell in an instance, `relish port-forward` tunnels a local port to one, `relish import` reads a Docker Compose file, and `relish cluster export` carries a cluster’s configuration to a fresh one across a format bump. It fixes what the freeze found, and its release gate exercises about 30 more features, and since 0.3.5 a gallery of [worked examples](https://reliaburger.com/examples/) shows real apps end to end. It changes the cluster formats, so a 0.3.5 cluster starts afresh on 0.3.6, and an appliance reinstalls from the 0.3.6 image. Bare metal arrived in 0.3.0: our own appliance OS, installed over the network by `relish netboot`, and signed OS updates that `relish os` rolls one node at a time.
 
-[Release notes](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.6) 
+[Release notes](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.6)
 
 **0.4.0: The front door**
 
 In progress. ACME certificates for the ingress, an ingress address that fails over between bare-metal nodes, and TCP and exec health checks with startup, readiness and restart told apart.
 
-[Milestone](https://github.com/reliaburger/reliaburger/milestone/13) 
+[Milestone](https://github.com/reliaburger/reliaburger/milestone/13)
 
 **0.4.1: Planned maintenance**
 
 Planned. Cordon, drain and uncordon, cold moves that carry volumes, and weekly OS updates that drain each node first.
 
-[Milestone](https://github.com/reliaburger/reliaburger/milestone/7) 
+[Milestone](https://github.com/reliaburger/reliaburger/milestone/7)
 
 THE EVIDENCE
 
@@ -703,7 +731,7 @@ A million in one go? 0.3.6’s 8-hour release soak ran 64 arrays of 1,048,576 no
 
 What does each kind of isolation cost? Here’s the same command, run four ways on the same VM with the same concurrency.
 
-Recorded on 0.3.6, the published binaries, in one 4-vCPU, 8 GiB VM on a Mac Studio (12 December 2026). Four real 60-second windows: 975,612 VM baseline exits, then 638 fresh containers, 421,000 shared containers and 758,000 host jobs accepted. These rates are below 0.2.8’s recording because of the guest image, not Reliaburger: [on one guest](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-22-v0.2.8-v0.3.1-same-guest-job-throughput/README.md), 0.2.8 and 0.3.1 run within 2% of each other. Chapter jumps and playback speed change only your view; preparation and cleanup stay visible. 
+Recorded on 0.3.6, the published binaries, in one 4-vCPU, 8 GiB VM on a Mac Studio (12 December 2026). Four real 60-second windows: 975,612 VM baseline exits, then 638 fresh containers, 421,000 shared containers and 758,000 host jobs accepted. These rates are below 0.2.8’s recording because of the guest image, not Reliaburger: [on one guest](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-22-v0.2.8-v0.3.1-same-guest-job-throughput/README.md), 0.2.8 and 0.3.1 run within 2% of each other. Chapter jumps and playback speed change only your view; preparation and cleanup stay visible.
 
 Show the commands run the four scenarios on your own setup
 
@@ -781,7 +809,7 @@ What works: it’s [Beta](https://reliaburger.com/features#cluster-bare-metal-in
 
 Our test rig: three Dell Wyse 3040s and a switch.
 
-Three machines with blank disks network-boot into Reliaburger and become one cluster. They’re QEMU VMs with UEFI firmware on a virtual switch, run by [scripts/demo/netboot.sh](https://github.com/reliaburger/reliaburger/blob/main/scripts/demo/netboot.sh) in CI, serving a lab build of the OS signed with that run’s own key. Idle time is cut to two seconds; every wait says how long it really took. 
+Three machines with blank disks network-boot into Reliaburger and become one cluster. They’re QEMU VMs with UEFI firmware on a virtual switch, run by [scripts/demo/netboot.sh](https://github.com/reliaburger/reliaburger/blob/main/scripts/demo/netboot.sh) in CI, serving a lab build of the OS signed with that run’s own key. Idle time is cut to two seconds; every wait says how long it really took.
 
 Show the commands from blank disks to a cluster
 
@@ -821,7 +849,7 @@ Serving from a Mac, an isolated switch, firmware quirks: [the appliance chapter 
 
 ## Read more
 
-Documentation lives with the code.
+Documentation lives with the code. 
 
 DESIGN & INTENT
 
@@ -904,7 +932,7 @@ You’ll need Rust and your platform’s build tools. This runs `hello` as a hos
 
 For real OCI containers, use runc on Linux. On macOS, the managed laptop quickstart uses Linux VMs. Direct Apple Container is deferred beyond 0.3.6.
 
-[Build requirements & runtime setup](https://github.com/reliaburger/reliaburger/blob/main/docs/README.md)
+[Build requirements & runtime setup](https://github.com/reliaburger/reliaburger/blob/main/docs/README.md) 
 
 LOCAL DEVELOPMENT sh
 

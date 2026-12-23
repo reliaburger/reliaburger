@@ -828,7 +828,7 @@ $ relish agent patch try ./fix</span>
           <p class="tour-note">Two names to know: <code>bun</code> is the agent every node
             runs, and <code>relish</code> is the CLI that you and your AI agent both use. The
             tour puts a burger built from eight apps through a batch of jobs, a rolling deploy,
-            a rollback, a cut network, an agent’s proposal and a lost node.</p>
+            a rollback, a cut network, an agent’s proposal, a moved database and a lost node.</p>
           <!-- The recording is always on show. assets/tour-player.js loads the vendored
                asciinema player (assets/asciinema/) and the recording from this site as the
                figure nears the viewport. -->
@@ -855,6 +855,7 @@ $ relish agent patch try ./fix</span>
             <li><strong>Roll out.</strong> A new version goes out an instance at a time, and a bad one rolls itself back.</li>
             <li><strong>Break the network.</strong> Cut one app off from another, or slow it down. The fault lifts itself.</li>
             <li><strong>Let an agent ask.</strong> It proposes a scale-down, you approve it, then undo it.</li>
+            <li><strong>Move a database.</strong> Drain a node, and an app’s volume moves with it to another node.</li>
             <li><strong>Lose things.</strong> Kill an instance, then a whole node. The apps come back.</li>
             <li><strong>Ask what’s wrong.</strong> <code>relish wtf</code> is one screen on the problem and what to do.</li>
           </ul>
@@ -1007,6 +1008,30 @@ $ relish agent patch try ./fix</span>
                 <p>The same thing as live charts in your browser: CPU, memory in MiB, requests per
                   second and latency in milliseconds, one line per replica. Ctrl-C closes it; the
                   cluster keeps running.</p>
+              </li>
+              <li>
+                <pre><code data-tour>relish apply burger/till.toml</code>
+<code data-tour>curl http://till.localhost:18080</code>
+<code data-tour>NODE=$(curl -s http://till.localhost:18080/node)</code>
+<code data-tour>relish drain "$NODE" --move-volumes --no-wait</code>
+<code data-tour>relish drain status "$NODE"</code>
+<code data-tour>curl http://till.localhost:18080</code>
+<code data-tour>relish uncordon "$NODE"</code>
+<code data-tour>relish delete till</code></pre>
+                <p>Now an app with data of its own: a till that rings up a sale a second and
+                  syncs each one to a journal on its volume, with the node that rang it up.
+                  Its data lives on its node, so a plain drain would leave it there and say
+                  so. Drain that node with <code>--move-volumes</code> and the till moves
+                  cold: it stops, its volume travels, every file checked, and it starts on
+                  another node. The node’s other apps move too, each replacement started
+                  before the old one stops. Run <code>drain status</code> again to watch the
+                  move go through its phases until the node is <code>drained</code>. Then
+                  <code>curl</code> shows the same journal on the new node, the old node’s
+                  sales first, and <code>uncordon</code> puts the node back into service.
+                  <code>delete</code> removes the till but, like every delete, keeps its
+                  volume, so <code>relish wtf</code> below names it as a volume no app claims, and
+                  <code>relish volumes</code> lists it with the command that removes it. New in
+                  0.4.1.</p>
               </li>
               <li>
                 <pre><code data-tour>relish local stop node-3</code>

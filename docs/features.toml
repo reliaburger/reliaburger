@@ -730,8 +730,8 @@ milestone = "0.4.1"
 summary = "Cold moves that carry an app's volumes to another node."
 restrictions = "Today an app with a managed volume moves only when its node is decommissioned, and then starts on an empty volume."
 issues = [657]
-docs = ["docs/manual/11_images-and-volumes.md#volumes"]
-evidence = "#657 in 0.4.1: its move records and fencing are on the train; on the step 2 and 3 branches a volume of any backend (plain, loop-ext4 or a Btrfs quota) travels with its replica (verified per file, crash-tested at every step, a test moving one over HTTP between two nodes' APIs, a root test moving a loop volume), the target refuses what it can't enforce before anything stops, and the source keeps a tombstone for a day, which `relish volumes delete` (#2121) removes sooner."
+docs = ["docs/manual/11_images-and-volumes.md#volumes", "docs/manual/12_operations.md#moving-a-replica-to-another-node", "docs/manual/08_five-minute-tour.md#move-a-database"]
+evidence = "#657 in 0.4.1. The five-minute tour's \"Move a database\" step drains the node a laptop cluster's till runs on with `--move-volumes` and checks that its journal arrives whole (scripts/demo/tour.sh); a dry run on the train on 23 December 2026 moved every synced sale between runc nodes intact, twice. No gate exercises it yet. Its move records and fencing are on the train; on the step 2 and 3 branches a volume of any backend (plain, loop-ext4 or a Btrfs quota) travels with its replica (verified per file, crash-tested at every step, a test moving one over HTTP between two nodes' APIs, a root test moving a loop volume), the target refuses what it can't enforce before anything stops, and the source keeps a tombstone for a day, which `relish volumes delete` (#2121) removes sooner."
 
 # --- Registry and images -----------------------------------------------------
 

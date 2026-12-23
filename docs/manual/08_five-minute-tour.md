@@ -3,7 +3,8 @@
 The same tour as the homepage's "Try it in five minutes": install, build a
 burger on a three-node laptop cluster and watch it, layer by layer, while you
 cook a batch of patties beside it, cut a layer off, roll one forward, roll a
-bad one back, scale one up, let an AI agent propose a change and undo it, set a house rule, kill one, slow it down and lose a whole node. Open it any time with
+bad one back, scale one up, let an AI agent propose a change and undo it, set a house rule, kill one, slow it down, move a database
+with its data and lose a whole node. Open it any time with
 `relish manual tour`.
 
 It needs a Mac with Apple silicon, or Linux with QEMU and KVM, plus about 8 GiB
@@ -317,6 +318,50 @@ The same numbers as live charts in your browser: CPU, memory in MiB, requests
 per second and mean latency in milliseconds, one line per replica. It runs over
 the CLI's own authenticated connection. Ctrl-C closes it; the cluster keeps
 running.
+
+## Move a database
+
+```sh
+relish apply burger/till.toml
+curl http://till.localhost:18080
+```
+
+Now an app with data of its own: a till, from the same image, that rings up a
+sale a second. It appends each sale to a journal on its volume, with the node
+that rang it up, and syncs it before it counts it. `curl` shows how many sales
+the journal holds and the node the till runs on.
+
+```sh
+NODE=$(curl -s http://till.localhost:18080/node)
+relish drain "$NODE" --move-volumes --no-wait
+relish drain status "$NODE"
+```
+
+Drain the till's node. Its data lives there, so a plain drain would leave the
+till in place and say it blocks the drain. With `--move-volumes` the leader
+moves it cold: the till stops, its volume travels to another node, file by
+file with every file's checksum checked, and it starts there. The node's other
+apps move as they always do, each replacement started before the old one
+stops. `--no-wait` hands the prompt back at once, so run `drain status` again
+to watch the move go through its phases (`requested`, `prepared`,
+`source-fenced`, `activation-authorised` and on, though a quick look can miss
+one) until the node is `drained`.
+
+```sh
+curl http://till.localhost:18080
+relish uncordon "$NODE"
+relish delete till
+```
+
+The till is on another node now, and its journal came with it: the sales rung
+up on the old node come first, then the new node's, with no number missing.
+It rang up nothing while it moved, since a cold move stops the app.
+`uncordon` puts the node back into service. `delete` removes the till but, as
+`relish delete` always does, keeps its volume, so the `relish wtf` below names
+it as a volume no app claims, and `relish volumes` lists it with the `relish
+volumes delete` command that removes it. Operations' "Taking a node out of service" says what a drain moves, what
+blocks it and what `--force` does, and "Moving a replica to another node"
+walks a cold move phase by phase. New in 0.4.1.
 
 ## Lose a node
 
