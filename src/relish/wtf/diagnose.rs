@@ -2096,7 +2096,7 @@ fn check_orphan_volumes(inputs: &WtfInputs, report: &mut WtfReport) {
         return;
     };
     for volume in volumes {
-        let size = crate::relish::volumes_cmd::format_bytes(volume.disk_bytes);
+        let size = crate::units::format_bytes(volume.disk_bytes);
         let remove = format!(
             "relish volumes delete {} {} -n {} --node {}",
             volume.app, volume.path, volume.namespace, volume.node_id

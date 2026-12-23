@@ -198,6 +198,9 @@ pub enum TransferError {
     /// The source holds something the manifest can't describe.
     #[error("{0:?} is neither a directory, a file nor a symlink; a volume can't move with it")]
     Unsupported(String),
+    /// The hashing was told to stop.
+    #[error("hashing stopped: the move no longer carries this volume")]
+    Stopped,
     /// I/O.
     #[error("{context}: {error}")]
     Io {
@@ -345,6 +348,15 @@ fn link_stays_inside(link: &[&str], target: &str) -> bool {
     true
 }
 
+/// What [`build_manifest_watched`] has just done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hashed {
+    /// Described one more entry: a file, a directory or a link.
+    Entry,
+    /// Read this many more bytes of a file's contents.
+    Bytes(u64),
+}
+
 /// Describe the volume at `root` as the move's frozen cut. The replica must
 /// be stopped: the manifest is only as consistent as the files under it.
 /// Blocking I/O.
@@ -354,6 +366,20 @@ pub fn build_manifest(
     epoch: u64,
     volume: &str,
 ) -> Result<VolumeManifest, TransferError> {
+    build_manifest_watched(root, move_id, epoch, volume, &mut |_| true)
+}
+
+/// [`build_manifest`], telling `watch` of every entry described and every
+/// stretch of bytes read, so a source can say how far its hashing is
+/// (#3138). `watch` answers whether to go on: `false` stops the walk with
+/// [`TransferError::Stopped`]. Blocking I/O.
+pub fn build_manifest_watched(
+    root: &Path,
+    move_id: MoveId,
+    epoch: u64,
+    volume: &str,
+    watch: &mut dyn FnMut(Hashed) -> bool,
+) -> Result<VolumeManifest, TransferError> {
     let meta = fs::symlink_metadata(root).map_err(io_error(format!("read {}", root.display())))?;
     let root_meta = RootMeta {
         mode: meta.mode() & 0o7777,
@@ -362,7 +388,14 @@ pub fn build_manifest(
     };
     let mut entries = Vec::new();
     let mut inodes: BTreeMap<(u64, u64), String> = BTreeMap::new();
-    walk(root, "", &mut entries, &mut inodes, &mut BTreeMap::new())?;
+    walk(
+        root,
+        "",
+        &mut entries,
+        &mut inodes,
+        &mut BTreeMap::new(),
+        watch,
+    )?;
     let mut manifest = VolumeManifest {
         schema: MANIFEST_SCHEMA,
         move_id,
@@ -383,6 +416,7 @@ fn walk(
     entries: &mut Vec<Entry>,
     inodes: &mut BTreeMap<(u64, u64), String>,
     digests: &mut BTreeMap<String, String>,
+    watch: &mut dyn FnMut(Hashed) -> bool,
 ) -> Result<(), TransferError> {
     let mut names: Vec<String> = Vec::new();
     for item in fs::read_dir(dir).map_err(io_error(format!("list {}", dir.display())))? {
@@ -415,7 +449,8 @@ fn walk(
         let file_type = meta.file_type();
         if file_type.is_dir() {
             entries.push(common(EntryKind::Dir));
-            walk(&path, &relative, entries, inodes, digests)?;
+            described(watch)?;
+            walk(&path, &relative, entries, inodes, digests, watch)?;
         } else if file_type.is_symlink() {
             let target = fs::read_link(&path)
                 .map_err(io_error(format!("read link {}", path.display())))?
@@ -423,6 +458,7 @@ fn walk(
                 .into_string()
                 .map_err(|_| TransferError::UnsafePath(relative.clone()))?;
             entries.push(common(EntryKind::Symlink { target }));
+            described(watch)?;
         } else if file_type.is_file() {
             let key = (meta.dev(), meta.ino());
             let link_of = if meta.nlink() > 1 {
@@ -433,7 +469,7 @@ fn walk(
             let sha256 = match link_of.as_ref().and_then(|first| digests.get(first)) {
                 // A hard link has its first path's contents.
                 Some(digest) => digest.clone(),
-                None => file_digest(&path)?,
+                None => file_digest(&path, watch)?,
             };
             if meta.nlink() > 1 && link_of.is_none() {
                 inodes.insert(key, relative.clone());
@@ -445,6 +481,7 @@ fn walk(
                 link_of,
                 allocated: meta.blocks().saturating_mul(512),
             }));
+            described(watch)?;
         } else if file_type.is_socket() || file_type.is_fifo() {
             // A socket or a pipe is a live endpoint of a process that has
             // stopped; the app makes it again when it starts. Not carried.
@@ -456,7 +493,19 @@ fn walk(
     Ok(())
 }
 
-fn file_digest(path: &Path) -> Result<String, TransferError> {
+/// Tell `watch` of one more entry; an error if it says stop.
+fn described(watch: &mut dyn FnMut(Hashed) -> bool) -> Result<(), TransferError> {
+    if watch(Hashed::Entry) {
+        Ok(())
+    } else {
+        Err(TransferError::Stopped)
+    }
+}
+
+fn file_digest(
+    path: &Path,
+    watch: &mut dyn FnMut(Hashed) -> bool,
+) -> Result<String, TransferError> {
     let mut file = File::open(path).map_err(io_error(format!("open {}", path.display())))?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
@@ -468,6 +517,9 @@ fn file_digest(path: &Path) -> Result<String, TransferError> {
             break;
         }
         hasher.update(&buffer[..read]);
+        if !watch(Hashed::Bytes(read as u64)) {
+            return Err(TransferError::Stopped);
+        }
     }
     Ok(hex::encode(hasher.finalize()))
 }
@@ -955,6 +1007,49 @@ mod tests {
     fn signed(mut manifest: VolumeManifest) -> VolumeManifest {
         manifest.digest = manifest.compute_digest();
         manifest
+    }
+
+    /// #3138 review, F1: the source says how far its hashing is, so the
+    /// leader can tell a large volume from a stuck one. Every entry and
+    /// every byte read is counted once (a hard link's contents aren't read
+    /// again), the manifest is the same one, and a watcher that says stop
+    /// stops the walk.
+    #[test]
+    fn hashing_counts_every_entry_and_byte_and_stops_when_told() {
+        let source = tempfile::tempdir().unwrap();
+        let root = source.path();
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join("a/small"), b"0123456789").unwrap();
+        fs::write(root.join("a/b/large"), vec![7u8; 300_000]).unwrap();
+        fs::write(root.join("empty"), b"").unwrap();
+        fs::hard_link(root.join("a/b/large"), root.join("twin")).unwrap();
+        std::os::unix::fs::symlink("a/small", root.join("link")).unwrap();
+
+        let (mut entries, mut bytes) = (0u64, 0u64);
+        let manifest = build_manifest_watched(root, ID, 3, "/data", &mut |hashed| {
+            match hashed {
+                Hashed::Entry => entries += 1,
+                Hashed::Bytes(read) => bytes += read,
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(entries, manifest.entries.len() as u64);
+        assert_eq!(entries, 7);
+        assert_eq!(bytes, 300_010, "the hard link's bytes are read once");
+        assert_eq!(manifest, build_manifest(root, ID, 3, "/data").unwrap());
+        manifest.validate(ID, 3).unwrap();
+
+        let mut read = 0u64;
+        let stopped = build_manifest_watched(root, ID, 3, "/data", &mut |hashed| {
+            if let Hashed::Bytes(more) = hashed {
+                read += more;
+            }
+            read == 0
+        })
+        .unwrap_err();
+        assert!(matches!(stopped, TransferError::Stopped), "{stopped}");
+        assert!(read < 300_000, "it stopped inside the large file: {read}");
     }
 
     #[test]

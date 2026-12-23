@@ -19,6 +19,7 @@ use crate::bun::volume_retirement::{
     NodeVolumes, VolumeOwnership, VolumeRemoval, stopped_app_note,
 };
 use crate::grill::volume::ManagedVolumeRecord;
+use crate::units::format_bytes;
 
 /// How long each node gets to list its volumes. Sizing a volume walks its
 /// files, so this is longer than a status read.
@@ -380,22 +381,6 @@ fn print<T: Serialize>(
     Ok(())
 }
 
-/// Bytes as a short human size, in powers of 1,024 like `size = "10Gi"`.
-pub fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
-
 /// The table `relish volumes` prints.
 pub fn render_volumes(listing: &VolumeListing) -> String {
     let mut out = String::new();
@@ -717,12 +702,5 @@ mod tests {
         let stopped = render_removal(&removal);
         assert!(stopped.starts_with("removed volume /data"), "{stopped}");
         assert!(stopped.contains("starts on an empty volume"), "{stopped}");
-    }
-
-    #[test]
-    fn sizes_read_in_powers_of_two() {
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(3 << 30), "3.0 GiB");
-        assert_eq!(format_bytes(1536), "1.5 KiB");
     }
 }

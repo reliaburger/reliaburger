@@ -101,9 +101,30 @@ pub enum MoveReport {
         /// The node reporting.
         node: NodeId,
     },
+    /// The source is hashing the replica's managed volumes for their
+    /// manifests, which the target needs before it can copy a byte, and
+    /// has read `bytes` in `entries` files, directories and links so far
+    /// (#3138). The leader's stall deadline runs from the last growth
+    /// here too, so a volume that takes long to hash isn't cancelled
+    /// while it's read, and the leader measures the pace from the counts.
+    Hashing {
+        /// The move.
+        id: MoveId,
+        /// The node reporting.
+        node: NodeId,
+        /// Bytes of file contents read so far.
+        bytes: u64,
+        /// Files, directories and links described so far.
+        entries: u64,
+        /// Whether the manifests are built: nothing more will grow.
+        done: bool,
+    },
     /// The target is importing the replica's managed volumes and has
-    /// written `bytes` so far: the leader's import deadline runs from the
-    /// last progress, so a large volume isn't cancelled while it copies.
+    /// written `bytes` so far: the leader's stall deadline runs from the
+    /// last growth, so a large volume isn't cancelled while it copies, and
+    /// it measures the import's pace from the count, starting at the first
+    /// byte. Zero bytes means the target is still waiting for the source's
+    /// manifests.
     Importing {
         /// The move.
         id: MoveId,
@@ -160,6 +181,7 @@ impl MoveReport {
             | MoveReport::Started { id, .. }
             | MoveReport::Imported { id, .. }
             | MoveReport::Importing { id, .. }
+            | MoveReport::Hashing { id, .. }
             | MoveReport::Refused { id, .. }
             | MoveReport::Healthy { id, .. } => *id,
         }
@@ -173,6 +195,7 @@ impl MoveReport {
             | MoveReport::Started { node, .. }
             | MoveReport::Imported { node, .. }
             | MoveReport::Importing { node, .. }
+            | MoveReport::Hashing { node, .. }
             | MoveReport::Refused { node, .. }
             | MoveReport::Healthy { node, .. } => node,
         }
