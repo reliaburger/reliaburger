@@ -1593,6 +1593,8 @@ async fn image_seed_writes_a_join_seed_whose_token_the_council_accepts_for_that_
     let parent = tempfile::tempdir().unwrap();
     let directory = parent.path().join("home-cluster");
     let machine = |text: &str| bare_metal::parse_machine(text).unwrap();
+    let (_, operator) = reliaburger::upgrade::signing::generate_keypair().unwrap();
+    let operator_key = reliaburger::upgrade::signing::encode_public_key(&operator);
     bare_metal::create(&bare_metal::CreateOptions {
         directory: directory.clone(),
         cluster: "home".into(),
@@ -1602,7 +1604,7 @@ async fn image_seed_writes_a_join_seed_whose_token_the_council_accepts_for_that_
         faults: false,
         ssh_key: None,
         token_ttl: Duration::from_secs(3600),
-        external_signing_key: None,
+        external_signing_key: Some(operator_key.clone()),
         council_size: reliaburger::council::CouncilSize::APPLIANCE,
         root_backup_keys: parent.path().join("operator-keys"),
     })
@@ -1641,6 +1643,12 @@ async fn image_seed_writes_a_join_seed_whose_token_the_council_accepts_for_that_
         "a join seed holds no master key"
     );
     assert_eq!(files["authorized_keys"], b"ssh-ed25519 AAAA operator");
+    // A machine added later takes cluster bun upgrades like the first ones
+    // (#3101): it trusts the operator key the cluster was created with.
+    assert_eq!(
+        config.upgrades.external_signing_key.as_deref(),
+        Some(operator_key.as_str())
+    );
     let join = config.join.expect("a join seed has [join]");
     assert_eq!(
         join.members,

@@ -439,8 +439,9 @@ fn daemonset_spec(command_seconds: u32) -> reliaburger::config::app::AppSpec {
 /// A single-replica app with a port, so it lands on exactly one node and
 /// becomes a resolvable service with a backend.
 fn ported_service_spec(name_port: u16) -> reliaburger::config::app::AppSpec {
-    // The app listens on its port, so its implicit TCP check passes (#634).
-    cluster_support::listen_on(name_port);
+    // The test listens on the app's port, so its implicit TCP check passes
+    // (#634).
+    cluster_support::assert_listening(name_port);
     toml::from_str(&format!(
         r#"
         script = "exec sleep 600"
@@ -494,6 +495,7 @@ async fn settled_roles(nodes: &[WiredNode]) -> (usize, [usize; 2]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn service_on_one_node_resolves_and_survives_leader_change_from_another() {
+    let port = cluster_support::listening_port();
     assert!(
         cluster_tests_enabled(),
         "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
@@ -538,7 +540,7 @@ async fn service_on_one_node_resolves_and_survives_leader_change_from_another() 
         &all,
         RaftRequest::AppSpec {
             app_id: AppId::new("redis", "default"),
-            spec: Box::new(ported_service_spec(6379)),
+            spec: Box::new(ported_service_spec(port)),
         },
     )
     .await;
@@ -576,7 +578,7 @@ async fn service_on_one_node_resolves_and_survives_leader_change_from_another() 
     .await;
     let info = other.resolve("redis").await.expect("resolves");
     assert_eq!(info.app_name, "redis");
-    assert_eq!(info.port, 6379);
+    assert_eq!(info.port, port);
     assert!(info.total_backends >= 1, "cross-node backend missing");
 
     // Kill the leader; a survivor takes over. The replicated catalogue must
@@ -610,8 +612,9 @@ async fn service_on_one_node_resolves_and_survives_leader_change_from_another() 
 /// A ported service with an ingress route on `host`, plus `extra` ingress
 /// settings.
 fn ingress_service_spec(port: u16, host: &str, extra: &str) -> reliaburger::config::app::AppSpec {
-    // The app listens on its port, so its implicit TCP check passes (#634).
-    cluster_support::listen_on(port);
+    // The test listens on the app's port, so its implicit TCP check passes
+    // (#634).
+    cluster_support::assert_listening(port);
     toml::from_str(&format!(
         r#"
         script = "exec sleep 600"
@@ -670,7 +673,7 @@ async fn invalid_ingress_on_one_app_leaves_discovery_working_cluster_wide() {
         RaftRequest::AppSpec {
             app_id: AppId::new("broken", "default"),
             spec: Box::new(ingress_service_spec(
-                6380,
+                cluster_support::listening_port(),
                 "broken.local",
                 "tls = \"letsencrypt\"",
             )),
@@ -696,7 +699,11 @@ async fn invalid_ingress_on_one_app_leaves_discovery_working_cluster_wide() {
         &all,
         RaftRequest::AppSpec {
             app_id: AppId::new("redis", "default"),
-            spec: Box::new(ingress_service_spec(6379, "redis.local", "")),
+            spec: Box::new(ingress_service_spec(
+                cluster_support::listening_port(),
+                "redis.local",
+                "",
+            )),
         },
     )
     .await;
@@ -754,8 +761,9 @@ async fn invalid_ingress_on_one_app_leaves_discovery_working_cluster_wide() {
 /// its own address, so it rolls surge-first. A host app with a port shares
 /// the node's port and rolls stop-first (#2599).
 fn versioned_service_spec(port: u16, version: &str) -> reliaburger::config::app::AppSpec {
-    // The app listens on its port, so its implicit TCP check passes (#634).
-    cluster_support::listen_on(port);
+    // The test listens on the app's port, so its implicit TCP check passes
+    // (#634).
+    cluster_support::assert_listening(port);
     toml::from_str(&format!(
         r#"
         image = "cheese:{version}"
@@ -778,6 +786,7 @@ fn versioned_service_spec(port: u16, version: &str) -> reliaburger::config::app:
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn one_replica_rollout_keeps_a_healthy_backend_on_every_node() {
+    let port = cluster_support::listening_port();
     assert!(
         cluster_tests_enabled(),
         "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
@@ -815,7 +824,7 @@ async fn one_replica_rollout_keeps_a_healthy_backend_on_every_node() {
         &all,
         RaftRequest::AppSpec {
             app_id: app_id.clone(),
-            spec: Box::new(versioned_service_spec(6391, "v1")),
+            spec: Box::new(versioned_service_spec(port, "v1")),
         },
     )
     .await;
@@ -852,7 +861,7 @@ async fn one_replica_rollout_keeps_a_healthy_backend_on_every_node() {
         &all,
         RaftRequest::AppSpec {
             app_id,
-            spec: Box::new(versioned_service_spec(6391, "v2")),
+            spec: Box::new(versioned_service_spec(port, "v2")),
         },
     )
     .await;
@@ -907,8 +916,9 @@ async fn one_replica_rollout_keeps_a_healthy_backend_on_every_node() {
 /// [`versioned_service_spec`] it ignores SIGTERM, so blue keeps serving
 /// through its whole `drain_timeout` while it retires.
 fn blue_green_service_spec(port: u16, version: &str) -> reliaburger::config::app::AppSpec {
-    // The app listens on its port, so its implicit TCP check passes (#634).
-    cluster_support::listen_on(port);
+    // The test listens on the app's port, so its implicit TCP check passes
+    // (#634).
+    cluster_support::assert_listening(port);
     toml::from_str(&format!(
         r#"
         image = "bg:{version}"
@@ -1009,7 +1019,7 @@ async fn blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node() {
 
     let mut fixture = Fixture::new();
     const N: usize = 3;
-    const PORT: u16 = 6392;
+    let port = cluster_support::listening_port();
     let all: Vec<usize> = (0..N).collect();
     let mut nodes = Vec::with_capacity(N);
     nodes.push(fixture.start_node(310, vec![], true, None).await);
@@ -1051,7 +1061,7 @@ async fn blue_green_switch_and_rollback_keep_a_healthy_backend_on_every_node() {
             &all,
             RaftRequest::AppSpec {
                 app_id: app_id.clone(),
-                spec: Box::new(blue_green_service_spec(PORT, version)),
+                spec: Box::new(blue_green_service_spec(port, version)),
             },
         )
         .await;
@@ -1210,6 +1220,7 @@ async fn restarts_of(node: &WiredNode, app: &str) -> Vec<u32> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_restart() {
+    let port = bun_process::reserve_port_block(1);
     assert!(
         cluster_tests_enabled(),
         "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
@@ -1227,7 +1238,7 @@ async fn a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_rest
         &all,
         RaftRequest::AppSpec {
             app_id: AppId::new("ready", "default"),
-            spec: Box::new(health_checked_spec(6393, check_port, "v1", "rolling")),
+            spec: Box::new(health_checked_spec(port, check_port, "v1", "rolling")),
         },
     )
     .await;
@@ -1274,6 +1285,7 @@ async fn a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_rest
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn a_blue_green_whose_green_is_never_ready_never_takes_traffic() {
+    let port = bun_process::reserve_port_block(1);
     assert!(
         cluster_tests_enabled(),
         "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
@@ -1295,7 +1307,7 @@ async fn a_blue_green_whose_green_is_never_ready_never_takes_traffic() {
         &all,
         RaftRequest::AppSpec {
             app_id: app_id.clone(),
-            spec: Box::new(health_checked_spec(6394, check_port, "v1", "blue-green")),
+            spec: Box::new(health_checked_spec(port, check_port, "v1", "blue-green")),
         },
     )
     .await;
@@ -1319,7 +1331,7 @@ async fn a_blue_green_whose_green_is_never_ready_never_takes_traffic() {
         &all,
         RaftRequest::AppSpec {
             app_id,
-            spec: Box::new(health_checked_spec(6394, closed_port, "v2", "blue-green")),
+            spec: Box::new(health_checked_spec(port, closed_port, "v2", "blue-green")),
         },
     )
     .await;
@@ -1447,6 +1459,7 @@ async fn healthy_ports(nodes: &[WiredNode], app: &str) -> Vec<BTreeSet<u16>> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_stays() {
+    let port = bun_process::reserve_port_block(1);
     assert!(
         cluster_tests_enabled(),
         "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
@@ -1467,7 +1480,7 @@ async fn a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_s
         &all,
         RaftRequest::AppSpec {
             app_id: app_id.clone(),
-            spec: Box::new(slow_start_spec(6395, old_check, "v1")),
+            spec: Box::new(slow_start_spec(port, old_check, "v1")),
         },
     )
     .await;
@@ -1485,7 +1498,7 @@ async fn a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_s
         &all,
         RaftRequest::AppSpec {
             app_id,
-            spec: Box::new(slow_start_spec(6395, late_check, "v2")),
+            spec: Box::new(slow_start_spec(port, late_check, "v2")),
         },
     )
     .await;
@@ -1872,7 +1885,7 @@ async fn lease_retirement_waits_for_paused_worker_across_leader_change() {
     )
     .unwrap();
     let app_id = AppId::new("cleanup", &lease.namespace);
-    let mut spec = ported_service_spec(8181);
+    let mut spec = ported_service_spec(cluster_support::listening_port());
     spec.namespace = Some(lease.namespace.clone());
     for request in [
         RaftRequest::TestLeaseCreate(lease.clone()),
@@ -2051,7 +2064,7 @@ async fn decommissioned_worker_releases_cleanup_and_stays_retired_after_leader_c
     )
     .unwrap();
     let app_id = AppId::new("cleanup", &lease.namespace);
-    let mut spec = ported_service_spec(8182);
+    let mut spec = ported_service_spec(cluster_support::listening_port());
     spec.namespace = Some(lease.namespace.clone());
     for request in [
         RaftRequest::TestLeaseCreate(lease.clone()),
@@ -2378,6 +2391,689 @@ async fn an_operator_cordon_survives_a_leader_change_and_outlasts_one_of_two_rea
     )
     .await;
     fixture.root.cancel();
+}
+
+/// How many of `app`'s replicas the leader's reports show running, and on
+/// which nodes.
+async fn running_replicas(nodes: &[WiredNode], among: &[usize], app: &str) -> Vec<String> {
+    let Some(state) = leader_state(nodes, among).await else {
+        return Vec::new();
+    };
+    let mut running: Vec<String> = state
+        .reports
+        .iter()
+        .flat_map(|(node, report)| {
+            report
+                .running_apps
+                .iter()
+                .filter(|instance| instance.app_name == app)
+                .map(|_| node.0.clone())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    running.sort();
+    running
+}
+
+/// #656: draining one node of three moves its replica of a three-replica
+/// app to the other two, starting the replacement before it stops the old
+/// one, so the app's committed placements never drop below three. The
+/// drain reports the node drained and it stays cordoned; uncordoning it
+/// lets new work back on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again() {
+    use reliaburger::cluster::cordon::CordonReason;
+    use reliaburger::cluster::drain::DrainPhase;
+    assert!(cluster_tests_enabled());
+
+    let mut fixture = Fixture::new();
+    let mut nodes = vec![fixture.start_node(340, vec![], true, None).await];
+    for index in 341..343 {
+        let seed = fixture.gossip(340);
+        nodes.push(fixture.start_node(index, vec![seed], true, None).await);
+    }
+    let all = [0, 1, 2];
+    let (_, [first, second]) = settled_roles(&nodes).await;
+    wait_until(
+        "all nodes reporting to the leader",
+        Duration::from_secs(60),
+        async || {
+            leader_state(&nodes, &all)
+                .await
+                .is_some_and(|state| state.reports.len() == 3)
+        },
+    )
+    .await;
+
+    let web: reliaburger::config::app::AppSpec = toml::from_str(
+        r#"
+        script = "exec sleep 600"
+        replicas = 3
+        "#,
+    )
+    .unwrap();
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id: AppId::new("web", "default"),
+            spec: Box::new(web),
+        },
+    )
+    .await;
+    wait_until(
+        "three web replicas running",
+        Duration::from_secs(90),
+        async || running_replicas(&nodes, &all, "web").await.len() == 3,
+    )
+    .await;
+
+    // Drain a node that runs a replica and doesn't lead, so the leader
+    // that plans the moves stays put.
+    let running = running_replicas(&nodes, &all, "web").await;
+    let drained = [first, second]
+        .into_iter()
+        .find(|index| running.contains(&nodes[*index].name))
+        .expect("a non-leader runs a web replica");
+    let drained_name = nodes[drained].name.clone();
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let response = write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::DrainStart {
+            node_id: drained_name.clone(),
+            set_by: "alice".into(),
+            started_at_unix_secs: started,
+            timeout_secs: 600,
+            force: false,
+        },
+    )
+    .await;
+    assert!(
+        !matches!(response, CouncilResponse::Refused { .. }),
+        "{response:?}"
+    );
+
+    // Surge, then stop: the committed placements never fall below three,
+    // and once the drain is done none is on the drained node.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let mut surged = false;
+    loop {
+        let leader = wait_for_leader(&nodes, &all, Duration::from_secs(30)).await;
+        let desired = nodes[leader].council.desired_state().await;
+        let placements = desired
+            .scheduling
+            .get(&AppId::new("web", "default"))
+            .cloned()
+            .unwrap_or_default();
+        assert!(placements.len() >= 3, "below the budget: {placements:?}");
+        surged |= placements.len() > 3;
+        let status = drain_status(&nodes[leader], &desired, &drained_name, started)
+            .expect("the node is draining");
+        if status.phase == DrainPhase::Drained {
+            assert!(status.blocked.is_empty() && status.stopped.is_empty());
+            assert!(
+                placements.iter().all(|p| p.node_id.0 != drained_name),
+                "{placements:?}"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the drain didn't finish: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        surged,
+        "the replacement started before the old replica stopped"
+    );
+    wait_until(
+        "three web replicas running off the drained node",
+        Duration::from_secs(90),
+        async || {
+            let running = running_replicas(&nodes, &all, "web").await;
+            running.len() == 3 && !running.contains(&drained_name)
+        },
+    )
+    .await;
+
+    // Drained, the node stays cordoned: a daemon set skips it.
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id: AppId::new("ship", "default"),
+            spec: Box::new(daemonset_spec(600)),
+        },
+    )
+    .await;
+    wait_until("the daemon placed", Duration::from_secs(60), async || {
+        placed_nodes(&nodes, &all, "ship").await.len() == 2
+    })
+    .await;
+    assert!(
+        !placed_nodes(&nodes, &all, "ship")
+            .await
+            .contains(&drained_name)
+    );
+
+    // Uncordon, in one entry: the drain ends, its mark goes and the
+    // daemon set reaches the node.
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::Uncordon {
+            node_id: drained_name.clone(),
+            reason: CordonReason::Operator,
+        },
+    )
+    .await;
+    let leader = wait_for_leader(&nodes, &all, Duration::from_secs(30)).await;
+    let desired = nodes[leader].council.desired_state().await;
+    assert!(!desired.cordons.holds(&drained_name, CordonReason::Drain));
+    assert!(desired.drains.is_empty());
+    wait_until(
+        "the daemon placed on the uncordoned node",
+        Duration::from_secs(60),
+        async || {
+            placed_nodes(&nodes, &all, "ship")
+                .await
+                .contains(&drained_name)
+        },
+    )
+    .await;
+    fixture.root.cancel();
+}
+
+/// A two-replica app with no budget to spare whose `tcp` health check
+/// probes `check_port`, a listener the test opens and closes. An instance
+/// that has passed once stays serving for a long run of failures, so with
+/// the listener closed the old replicas keep serving and a new one never
+/// starts to.
+fn drain_budget_spec(check_port: u16) -> reliaburger::config::app::AppSpec {
+    toml::from_str(&format!(
+        r#"
+        script = "exec sleep 600"
+        replicas = 2
+        [health]
+        protocol = "tcp"
+        port = {check_port}
+        interval = 1
+        timeout = 1
+        threshold_healthy = 1
+        threshold_unhealthy = 100000
+        startup_timeout = 600
+        [deploy]
+        max_unavailable = 0
+        "#
+    ))
+    .unwrap()
+}
+
+/// The review of #3090 (H1): a leader killed mid-drain hands the drain to
+/// one that hasn't heard from the drained node yet. That leader must not
+/// take the drained node's replica for one that has stopped serving: it
+/// keeps it until a replacement serves, so the app never has fewer serving
+/// replicas than its budget allows. Once the replacements can serve, the
+/// drain finishes under the new leader, and the drained node's own report
+/// shows the replica gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves() {
+    use reliaburger::cluster::drain::DrainPhase;
+    assert!(cluster_tests_enabled());
+
+    let mut fixture = Fixture::new();
+    let mut nodes = vec![fixture.start_node(350, vec![], true, None).await];
+    for index in 351..353 {
+        let seed = fixture.gossip(350);
+        nodes.push(fixture.start_node(index, vec![seed], true, None).await);
+    }
+    let all = [0, 1, 2];
+    let (leader, [first, second]) = settled_roles(&nodes).await;
+    wait_until(
+        "all nodes reporting to the leader",
+        Duration::from_secs(60),
+        async || {
+            leader_state(&nodes, &all)
+                .await
+                .is_some_and(|state| state.reports.len() == 3)
+        },
+    )
+    .await;
+
+    // Leased: the test drops and binds this port again (#3030).
+    let check_port = bun_process::reserve_port_block(1);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", check_port)).unwrap();
+    let web = AppId::new("web", "default");
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id: web.clone(),
+            spec: Box::new(drain_budget_spec(check_port)),
+        },
+    )
+    .await;
+    wait_until(
+        "two web replicas serving",
+        Duration::from_secs(90),
+        async || serving_replicas(&nodes, &all, "web").await.len() == 2,
+    )
+    .await;
+    // From here a new replica never serves, and the old ones keep serving.
+    drop(listener);
+
+    let running = serving_replicas(&nodes, &all, "web").await;
+    let drained = [first, second]
+        .into_iter()
+        .find(|index| running.contains(&nodes[*index].name))
+        .expect("a non-leader runs a web replica");
+    let drained_name = nodes[drained].name.clone();
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::DrainStart {
+            node_id: drained_name.clone(),
+            set_by: "alice".into(),
+            started_at_unix_secs: started,
+            timeout_secs: 600,
+            force: false,
+        },
+    )
+    .await;
+    wait_until("the surge committed", Duration::from_secs(30), async || {
+        let leader = wait_for_leader(&nodes, &all, Duration::from_secs(30)).await;
+        let desired = nodes[leader].council.desired_state().await;
+        desired.scheduling.get(&web).is_some_and(|p| p.len() > 2)
+    })
+    .await;
+
+    kill(&nodes[leader]).await;
+    let survivors: Vec<usize> = all.iter().copied().filter(|&i| i != leader).collect();
+    wait_for_leader(&nodes, &survivors, Duration::from_secs(60)).await;
+
+    // The replacements can't serve, so for as long as we watch, the drained
+    // node's replica stays committed and keeps running there.
+    let watch_until = tokio::time::Instant::now() + Duration::from_secs(20);
+    while tokio::time::Instant::now() < watch_until {
+        let leader = wait_for_leader(&nodes, &survivors, Duration::from_secs(30)).await;
+        let desired = nodes[leader].council.desired_state().await;
+        let placements = desired.scheduling.get(&web).cloned().unwrap_or_default();
+        assert!(
+            placements.iter().any(|p| p.node_id.0 == drained_name),
+            "the drained replica was dropped before a replacement served \
+             (leader {}): {placements:?}",
+            nodes[leader].name
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        serving_replicas(&nodes, &survivors, "web")
+            .await
+            .contains(&drained_name),
+        "the drained node still serves its replica"
+    );
+
+    // The replacements can serve: the drain finishes under the new leader,
+    // and the drained node reports the replica gone.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", check_port)).unwrap();
+    wait_until("the drain finishes", Duration::from_secs(120), async || {
+        let Some(leader) = leader_of(&nodes, &survivors).await else {
+            return false;
+        };
+        let desired = nodes[leader].council.desired_state().await;
+        drain_status(&nodes[leader], &desired, &drained_name, started)
+            .is_some_and(|status| status.phase == DrainPhase::Drained)
+    })
+    .await;
+    assert!(
+        !serving_replicas(&nodes, &survivors, "web")
+            .await
+            .contains(&drained_name)
+    );
+    drop(listener);
+    fixture.root.cancel();
+}
+
+/// A two-replica app that rolls stop-first with one replica to spare
+/// (`max_surge = 0`, `max_unavailable = 1`), health-checked like
+/// [`drain_budget_spec`] on `check_port`. `seconds` tells its versions
+/// apart.
+fn shared_budget_spec(check_port: u16, seconds: u32) -> reliaburger::config::app::AppSpec {
+    toml::from_str(&format!(
+        r#"
+        script = "exec sleep {seconds}"
+        replicas = 2
+        [health]
+        protocol = "tcp"
+        port = {check_port}
+        interval = 1
+        timeout = 1
+        threshold_healthy = 1
+        threshold_unhealthy = 100000
+        startup_timeout = 600
+        [deploy]
+        max_surge = 0
+        max_unavailable = 1
+        "#
+    ))
+    .unwrap()
+}
+
+/// How many `app` instances the nodes in `among` run themselves, by each
+/// node's own agent: the ground truth, whatever a leader has heard.
+async fn running_instances(nodes: &[WiredNode], among: &[usize], app: &str) -> usize {
+    let mut running = 0;
+    for &index in among {
+        running += instances_of(&nodes[index], app)
+            .await
+            .iter()
+            .filter(|(_, state, _, _)| state == "ready")
+            .count();
+    }
+    running
+}
+
+/// #3098: a drain and a rolling deploy spend one `max_unavailable`.
+///
+/// Four nodes, three of them voters; the leader is cordoned so it holds no
+/// replica and can be killed without taking one down. A two-replica app that may have one
+/// replica down runs on two followers. Its health check is then closed, so
+/// no new instance comes up: whatever the rollout or the drain stops stays
+/// down. One follower is drained, and once its replacement is placed a new
+/// version is applied, so the rollout and the drain reach for the budget
+/// in the same leader ticks. Through all of it at least one instance runs
+/// and the council's steps never spend more than one. With `kill_leader`,
+/// the leader dies once a step is in flight, and the next leader carries
+/// on from the council's record. When the check opens again, the drain
+/// finishes, the rollout completes on the new version, and no step is left.
+async fn drain_beside_a_slow_rollout(first: usize, kill_leader: bool) {
+    use reliaburger::cluster::cordon::CordonReason;
+    use reliaburger::cluster::drain::DrainPhase;
+    use reliaburger::meat::deploy_types::{RolloutOutcome, rollout_fingerprint};
+    assert!(cluster_tests_enabled());
+
+    let mut fixture = Fixture::new();
+    let mut nodes = vec![fixture.start_node(first, vec![], true, None).await];
+    for index in first + 1..first + 4 {
+        let seed = fixture.gossip(first);
+        nodes.push(fixture.start_node(index, vec![seed], true, None).await);
+    }
+    let all = [0, 1, 2, 3];
+    // Three of the four become voters; the fourth stays a worker.
+    wait_until(
+        "three settled voters among four nodes",
+        Duration::from_secs(90),
+        async || {
+            let Some(leader) = leader_of(&nodes, &all).await else {
+                return false;
+            };
+            let ids = nodes[leader].voter_ids();
+            let voters: Vec<usize> = all
+                .iter()
+                .copied()
+                .filter(|&index| ids.contains(&nodes[index].raft_id))
+                .collect();
+            voters.len() == 3
+                && settled_voters(&pick(&nodes, &voters)).is_some_and(|ids| ids.len() == 3)
+        },
+    )
+    .await;
+    let leader = wait_for_leader(&nodes, &all, Duration::from_secs(30)).await;
+    let followers: Vec<usize> = all.iter().copied().filter(|&i| i != leader).collect();
+    wait_until(
+        "all nodes reporting to the leader",
+        Duration::from_secs(60),
+        async || {
+            leader_state(&nodes, &all)
+                .await
+                .is_some_and(|state| state.reports.len() == 4)
+        },
+    )
+    .await;
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::Cordon {
+            node_id: nodes[leader].name.clone(),
+            reason: CordonReason::Operator,
+            set_by: "alice".into(),
+            set_at_unix_ms: 1_797_674_400_000,
+        },
+    )
+    .await;
+
+    // Leased: the test drops and binds this port again (#3030).
+    let check_port = bun_process::reserve_port_block(1);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", check_port)).unwrap();
+    let web = AppId::new("web", "default");
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id: web.clone(),
+            spec: Box::new(shared_budget_spec(check_port, 600)),
+        },
+    )
+    .await;
+    // Serving, and recorded as rolled out: only then is the next version
+    // gated by the budget.
+    wait_until(
+        "two web replicas serving and released",
+        Duration::from_secs(120),
+        async || {
+            let Some(leader) = leader_of(&nodes, &all).await else {
+                return false;
+            };
+            let desired = nodes[leader].council.desired_state().await;
+            serving_replicas(&nodes, &all, "web").await.len() == 2
+                && desired
+                    .rollouts
+                    .get(&web)
+                    .is_some_and(|rollouts| rollouts.last_released().is_some())
+        },
+    )
+    .await;
+    assert!(
+        !serving_replicas(&nodes, &all, "web")
+            .await
+            .contains(&nodes[leader].name),
+        "the cordoned leader holds no replica"
+    );
+    // From here a new instance never serves, and the old ones keep serving.
+    drop(listener);
+
+    let serving = serving_replicas(&nodes, &all, "web").await;
+    let drained = followers
+        .iter()
+        .copied()
+        .find(|index| serving.contains(&nodes[*index].name))
+        .expect("a follower runs a web replica");
+    let drained_name = nodes[drained].name.clone();
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::DrainStart {
+            node_id: drained_name.clone(),
+            set_by: "alice".into(),
+            started_at_unix_secs: started,
+            timeout_secs: 600,
+            force: false,
+        },
+    )
+    .await;
+    wait_until("the surge committed", Duration::from_secs(30), async || {
+        let leader = wait_for_leader(&nodes, &all, Duration::from_secs(30)).await;
+        let desired = nodes[leader].council.desired_state().await;
+        desired.scheduling.get(&web).is_some_and(|p| p.len() > 2)
+    })
+    .await;
+    let next = shared_budget_spec(check_port, 601);
+    let next_fingerprint = rollout_fingerprint(&next);
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id: web.clone(),
+            spec: Box::new(next),
+        },
+    )
+    .await;
+
+    // One sample: at least one instance runs, and the steps in the
+    // council spend at most the one replica. Answers what they spend.
+    let sample = async |among: &[usize]| -> u32 {
+        let running = running_instances(&nodes, among, "web").await;
+        assert!(
+            running >= 1,
+            "nothing of web runs: the budget was spent twice"
+        );
+        let Some(leader) = leader_of(&nodes, among).await else {
+            return 0;
+        };
+        let desired = nodes[leader].council.desired_state().await;
+        let Some(rollouts) = desired.rollouts.get(&web) else {
+            return 0;
+        };
+        let spent = rollouts.unavailable_in_flight();
+        assert!(spent <= 1, "the steps spend {spent} of 1: {rollouts:#?}");
+        spent
+    };
+
+    // The rollout or the drain takes the one replica the budget allows.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while sample(&all).await == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "neither the rollout nor the drain took a step"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let survivors: Vec<usize> = if kill_leader {
+        kill(&nodes[leader]).await;
+        let survivors = followers.clone();
+        wait_for_leader(&nodes, &survivors, Duration::from_secs(60)).await;
+        survivors
+    } else {
+        all.to_vec()
+    };
+
+    // No new instance can serve, so nothing more may stop, for as long as
+    // we watch.
+    let watch_until = tokio::time::Instant::now() + Duration::from_secs(20);
+    while tokio::time::Instant::now() < watch_until {
+        sample(&survivors).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The check opens: the drain finishes, the rollout completes on the
+    // new version, and every step is released.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", check_port)).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+    loop {
+        sample(&survivors).await;
+        let done = match leader_of(&nodes, &survivors).await {
+            None => false,
+            Some(leader) => {
+                let desired = nodes[leader].council.desired_state().await;
+                let drained_now = drain_status(&nodes[leader], &desired, &drained_name, started)
+                    .is_some_and(|status| status.phase == DrainPhase::Drained);
+                let rolled = desired.rollouts.get(&web).is_some_and(|rollouts| {
+                    rollouts.active.is_none()
+                        && rollouts.relocating.is_empty()
+                        && rollouts.history.last().is_some_and(|ended| {
+                            ended.outcome == RolloutOutcome::Completed
+                                && ended.fingerprint == next_fingerprint
+                        })
+                });
+                drained_now && rolled
+            }
+        };
+        if done {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the drain and the rollout didn't both finish"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let serving = serving_replicas(&nodes, &survivors, "web").await;
+    assert_eq!(serving.len(), 2, "{serving:?}");
+    assert!(!serving.contains(&drained_name), "{serving:?}");
+    drop(listener);
+    fixture.root.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn a_drain_and_a_rolling_deploy_spend_one_availability_budget() {
+    drain_beside_a_slow_rollout(360, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn a_leader_killed_mid_drain_and_rollout_does_not_spend_the_budget_twice() {
+    drain_beside_a_slow_rollout(370, true).await;
+}
+
+/// The drain on `node` as `leader` answers it: from its desired state and
+/// the drained node's fresh report, as the API's status route does. These
+/// nodes have no task executor, so they run no job chunks; the task-array
+/// cluster suite drains a node that does.
+fn drain_status(
+    leader: &WiredNode,
+    desired: &reliaburger::council::types::DesiredState,
+    node: &str,
+    now_unix_secs: u64,
+) -> Option<reliaburger::cluster::drain::DrainStatus> {
+    let node_id = NodeId::new(node);
+    let runs = reliaburger::cluster::drain::node_activity(
+        &leader.aggregated_rx.borrow(),
+        &node_id,
+        Some(Default::default()),
+        reliaburger::cluster::drain::NodePresence::Present,
+    );
+    reliaburger::cluster::drain::status(desired, node, now_unix_secs, runs)
+}
+
+/// The nodes whose reports, in the leader's view, show a serving `app`
+/// replica, one entry per replica.
+async fn serving_replicas(nodes: &[WiredNode], among: &[usize], app: &str) -> Vec<String> {
+    let Some(state) = leader_state(nodes, among).await else {
+        return Vec::new();
+    };
+    state
+        .reports
+        .iter()
+        .flat_map(|(node, report)| {
+            report
+                .running_apps
+                .iter()
+                .filter(|instance| {
+                    instance.app_name == app
+                        && instance.health_status
+                            == reliaburger::reporting::types::ReportHealthStatus::Healthy
+                })
+                .map(|_| node.0.clone())
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// POST `manifest` to `node`'s apply route as `bearer`, answering the
@@ -2992,10 +3688,6 @@ mod controller;
 
 const POSTGRES_PAIR: &str = include_str!("../examples/controller/postgres-pair.toml");
 
-/// The port the stand-in for Postgres listens on, in place of the
-/// template's 5432, which a developer's own Postgres may hold.
-const STAND_IN_PORT: u16 = 6397;
-
 /// The published Postgres pair template with a stand-in for Postgres. The
 /// fixture's nodes run each container's command as a host process and pull
 /// nothing, so the image can't run, and a host process can't enforce a
@@ -3006,11 +3698,15 @@ const STAND_IN_PORT: u16 = 6397;
 /// ready only once that port accepts a connection (#634). Its image comes
 /// from a registry the platform policies trust, so the controller's writes
 /// pass them.
-fn stand_in_pair() -> String {
+///
+/// The stand-in listens on `port`, in place of the template's 5432, which a
+/// developer's own Postgres may hold: a leased port, which no other test, in
+/// this run or another on the host, binds (#3078).
+fn stand_in_pair(port: u16) -> String {
     let image = "image = \"postgres:${version}\"\n";
     let memory = "memory = \"256Mi-1Gi\"\n";
-    let port = "port = 5432\n";
-    for (line, what) in [(image, "image"), (memory, "memory"), (port, "port")] {
+    let port_line = "port = 5432\n";
+    for (line, what) in [(image, "image"), (memory, "memory"), (port_line, "port")] {
         assert!(
             POSTGRES_PAIR.contains(line),
             "the template's {what} line moved"
@@ -3018,13 +3714,13 @@ fn stand_in_pair() -> String {
     }
     POSTGRES_PAIR
         .replace(memory, "")
-        .replace(port, &format!("port = {STAND_IN_PORT}\n"))
+        .replace(port_line, &format!("port = {port}\n"))
         .replace(
             image,
             &format!(
                 "image = \"registry.example.com/postgres:${{version}}\"\n\
                  command = {}\n",
-                toml::Value::from(stand_in_command(STAND_IN_PORT))
+                toml::Value::from(stand_in_command(port))
             ),
         )
 }
@@ -3054,11 +3750,9 @@ fn stand_in_command(port: u16) -> Vec<String> {
 /// and the failover test then failed at its steady checks, far from the
 /// cause. It runs on a port of its own, before the cluster starts.
 async fn assert_stand_in_listens_promptly() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Leased: a port from a dropped `bind(0)` can be another process's by
+    // the time the stand-in binds it (#3030).
+    let port = bun_process::reserve_port_block(1);
     let command = stand_in_command(port);
     let mut child = tokio::process::Command::new(&command[0])
         .args(&command[1..])
@@ -3191,7 +3885,7 @@ async fn a_controller_fails_a_templated_database_pair_over_when_its_node_dies() 
         ca_cert: None,
         name: "db-failover".to_string(),
         namespace: "pg".to_string(),
-        manifest: stand_in_pair(),
+        manifest: stand_in_pair(bun_process::reserve_port_block(1)),
         threshold: CHECK_THRESHOLD,
     };
     let api = controller::Api::new(settings.clone()).unwrap();

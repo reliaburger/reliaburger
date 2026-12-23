@@ -38,6 +38,7 @@ pub mod live_attempts;
 pub mod loop_meter;
 pub mod loop_watchdog;
 pub mod malloc_trim;
+pub mod moves;
 pub mod namespace_keys;
 pub mod port_forward;
 pub mod probe;
@@ -67,6 +68,7 @@ pub mod token_sweep;
 pub mod top;
 mod unanswered;
 pub mod volume_maintenance;
+pub mod volume_retirement;
 pub mod withheld;
 
 pub use gpu::{GpuDetector, GpuInfo, NvidiaGpuDetector, StubGpuDetector};

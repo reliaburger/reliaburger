@@ -43,6 +43,19 @@ use crate::file_lock::{FileLock, FileLockError};
 /// test Bun hands a workload a port from here.
 pub const TEST_PORTS: Range<u16> = 27000..30000;
 
+/// Where every test node's workload host ports come from: a test Bun's
+/// `[network] port_range` and the in-process wired nodes' agents alike, so
+/// the host ports they hand workloads never land on a port another test
+/// holds a lease for (#2261). Bun's default, 10000–32767, covers all of
+/// [`TEST_PORTS`]: a workload could take a leased port while its owner's Bun
+/// was down between a kill and a restart, and the restart then failed with
+/// "Address already in use". The wired nodes' agents took theirs from inside
+/// [`TEST_PORTS`] too, and their allocator's free-port probe binds each
+/// candidate, so it could hold another test's leased port as that test's
+/// node bound it (#3079). This range lies below the fixed ports the
+/// in-process suites use (15000–26999) and below every ephemeral range.
+pub const TEST_WORKLOAD_PORTS: Range<u16> = 10000..15000;
+
 /// How many random blocks [`reserve_port_block_lease`] tries before it gives
 /// up.
 const ATTEMPTS: usize = 1_000;

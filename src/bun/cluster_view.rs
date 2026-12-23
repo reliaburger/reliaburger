@@ -45,6 +45,18 @@ pub struct ClusterDeployHistory {
     /// whole answer.
     #[serde(default)]
     pub spec_redaction: crate::config::node::SpecRedaction,
+    /// The app's cluster-wide rollouts from the council (#1776) that
+    /// ended, oldest first, as summaries (#3077). Empty on a node without a
+    /// council, and in a peer's local answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rollouts: Vec<crate::meat::deploy_types::RolloutSummary>,
+    /// The app's rollout in flight, with every step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout_in_flight: Option<crate::meat::deploy_types::ClusterRollout>,
+    /// Steps of the rollout in flight held by nodes out of the cluster
+    /// (#3082): the rest of the rollout waits on them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rollout_waiting_on: Vec<crate::cluster::rollout::RolloutWait>,
 }
 
 /// `GET /v1/events`: the newest events across every node, oldest first.
@@ -237,8 +249,13 @@ pub fn rollback_target(
 
 /// Merge each node's events and keep the newest `limit`, oldest first.
 ///
-/// Sequence numbers are per process, so they only break ties within one
-/// node. An event that didn't name a node gets the node that recorded it.
+/// Each event gets its `recorder`, the node whose answer held it, and an
+/// event that didn't name a node gets that node as its `node` too. They
+/// sort by timestamp, then recorder, then sequence: timestamps are whole
+/// seconds and sequence numbers are per process, so within one second only
+/// one recorder's events have a known order, and they keep it whichever
+/// nodes they are about (#3170). Two recorders' events in one second have
+/// no knowable order; they're listed recorder by recorder.
 pub fn merge_events(answers: Vec<(String, Vec<ClusterEvent>)>, limit: usize) -> Vec<ClusterEvent> {
     let mut events: Vec<ClusterEvent> = answers
         .into_iter()
@@ -247,14 +264,15 @@ pub fn merge_events(answers: Vec<(String, Vec<ClusterEvent>)>, limit: usize) -> 
                 if event.node.is_none() {
                     event.node = Some(node.clone());
                 }
+                event.recorder = Some(node.clone());
                 event
             })
         })
         .collect();
     events.sort_by(|left, right| {
-        (left.timestamp, &left.node, left.sequence).cmp(&(
+        (left.timestamp, &left.recorder, left.sequence).cmp(&(
             right.timestamp,
-            &right.node,
+            &right.recorder,
             right.sequence,
         ))
     });
@@ -300,6 +318,7 @@ mod tests {
             app: Some("web".into()),
             namespace: Some("default".into()),
             node: node.map(str::to_string),
+            recorder: None,
             action: None,
             principal: None,
             source_address: None,
@@ -498,6 +517,38 @@ mod tests {
                 (40, Some("b"))
             ]
         );
+    }
+
+    #[test]
+    fn one_nodes_events_in_one_second_keep_the_order_it_recorded_them() {
+        // The leader records a move's end (about the target, "z") and then
+        // the drain's end (about the drained node, "b") in one second
+        // (#3170). The node an event is about mustn't reorder them.
+        let merged = merge_events(
+            vec![(
+                "a".into(),
+                vec![event(1, 50, Some("z")), event(2, 50, Some("b"))],
+            )],
+            10,
+        );
+        let sequences: Vec<u64> = merged.iter().map(|event| event.sequence).collect();
+        assert_eq!(sequences, [1, 2]);
+    }
+
+    #[test]
+    fn merged_events_name_the_node_that_recorded_them() {
+        let merged = merge_events(
+            vec![
+                ("a".into(), vec![event(1, 10, Some("z"))]),
+                ("b".into(), vec![event(1, 10, None)]),
+            ],
+            10,
+        );
+        let named: Vec<(Option<&str>, Option<&str>)> = merged
+            .iter()
+            .map(|event| (event.recorder.as_deref(), event.node.as_deref()))
+            .collect();
+        assert_eq!(named, [(Some("a"), Some("z")), (Some("b"), Some("b"))]);
     }
 
     #[test]

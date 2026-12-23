@@ -2649,6 +2649,19 @@ directory that somehow resolved to the app's own cgroup counts as a
 failure. `BTreeSet::insert` returns whether the value was new, so a retry
 after `StillRunning` finds it recorded and doesn't write again.
 
+Under `make test-linux`,
+`a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup` in
+`tests/ebpf.rs` removes a sidecar's cgroup, as runc does when the sidecar
+dies, and checks the restart binds the allowlist to the new one. Its first
+version waited for the new cgroup to appear and then counted the runtime's
+`create` calls. That order is the bug: the directory is the first thing the
+restart makes, and the checkpoint and the kernel writes come between it and
+the create. On a loaded CI runner the test once read the calls in that gap
+and failed with "the sidecar was never restarted" (#3135). It now waits for
+the restart's `create`, which comes last, and so finds the allowlist
+already bound when it looks. A test that waits for a sign of progress has to
+wait for the last step it checks, not the first.
+
 The rest was making every place that handles an owner's cgroup see the
 sidecars'. `EgressBinding` grew one method, `answers_for(cgroup)`, for
 "this cgroup is mine or one of my sidecars'", and `egress_cgroups` lists

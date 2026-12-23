@@ -147,6 +147,14 @@ fn commit_tree(dir: &Path, message: &str) -> Result<String, String> {
     // run on our commit, and an info/exclude that is a symbolic link to one
     // file every repository shares (#1726, #1738, #1748).
     git(dir, &["init", "--quiet", "--template="], &[])?;
+    // Without these, `git commit` (ours, or the agent's later) starts a
+    // detached `git maintenance run --auto` that repacks the repository
+    // after relish has exited, racing whoever deletes the workspace and
+    // leaving half of it behind (#3039). A workspace this size never needs
+    // packing.
+    for (key, value) in [("maintenance.auto", "false"), ("gc.auto", "0")] {
+        git(dir, &["config", "--local", key, value], &[])?;
+    }
     // --force: the user's global ignore file mustn't leave a bundled file
     // out of the commit, or `git status` would show it as untracked.
     git(dir, &["add", "--all", "--force", "."], &[])?;
@@ -261,6 +269,19 @@ mod tests {
         run(&dir);
         assert!(!dir.join(".git/hooks").exists());
         assert!(!dir.join(".git/info").exists());
+    }
+
+    #[test]
+    fn the_extracted_repository_never_starts_background_maintenance() {
+        // A detached `git maintenance run --auto` after our commit repacks
+        // the repository a second later, and races whoever removes it
+        // (#3039).
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("source");
+        run(&dir);
+        let local = |key: &str| git_output(&dir, &["config", "--local", "--get", key]);
+        assert_eq!(local("maintenance.auto").trim(), "false");
+        assert_eq!(local("gc.auto").trim(), "0");
     }
 
     #[test]

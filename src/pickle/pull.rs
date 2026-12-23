@@ -486,6 +486,37 @@ mod tests {
     use std::collections::BTreeSet;
     use std::time::SystemTime;
 
+    fn floor_limits() -> PeerTransferLimits {
+        PeerTransferLimits {
+            idle: Duration::from_secs(30),
+            min_bytes_per_second: 1_000,
+            floor_grace: Duration::from_secs(1),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn floor_never_blames_the_peer_for_bytes_already_waiting() {
+        // A node too busy to keep up leaves bytes queued. They arrived, so
+        // the peer kept pace: the floor must not cut the transfer while a
+        // chunk is ready, however far behind the floor's schedule the
+        // node has fallen (#3110).
+        let watch = TransferWatch::start(floor_limits());
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(watch.wait(std::future::ready(())).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn floor_cuts_a_transfer_that_waits_on_a_peer_behind_its_schedule() {
+        let mut watch = TransferWatch::start(floor_limits());
+        watch.record(500);
+        // 500 bytes earn half a second on top of the one-second grace.
+        tokio::time::advance(Duration::from_millis(1_400)).await;
+        let waited = tokio::time::Instant::now();
+        let error = watch.wait(std::future::pending::<()>()).await.unwrap_err();
+        assert!(error.to_string().contains("throughput floor"), "{error}");
+        assert_eq!(waited.elapsed(), Duration::from_millis(100));
+    }
+
     fn test_digest(suffix: &str) -> Digest {
         Digest(format!("sha256:{suffix:0>64}"))
     }

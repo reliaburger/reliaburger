@@ -477,6 +477,11 @@ pub struct Compatibility {
 /// `author` (its token's kind and an agent's sponsor) in `FaultRequest`,
 /// the fault registry's `FaultRule` and every `FaultSummary` nodes exchange
 /// when they route, list or clear faults.
+/// Managed-volume removal (#2121): `managed_volumes` and `stopped` in the
+/// desired-apps answer (`DesiredAppEvidence`), which a node reads before it
+/// removes a volume, and `retiring` in a volume's provisioning record. An
+/// older leader leaves `managed_volumes` out, which would read as no app
+/// declaring any volume, so its answer must never reach a newer node.
 /// A sidecar's own stop settings (#1315): `stop_signal`, `stop_grace`,
 /// `pre_stop` and `pre_stop_timeout` on `SidecarSpec`, in every applied
 /// config the council stores and every app spec nodes exchange, and the
@@ -491,10 +496,62 @@ pub struct Compatibility {
 /// parsing the text. A list without `kind` doesn't decode, so a node from
 /// before can't hand the rail a list it would misread as "nothing out of
 /// service"; the 0.4.1 bump already keeps that node out of the cluster.
+/// Leader-coordinated rollouts (#1776): `AppRollouts::active`, `history`
+/// and `generation` in the council's rollout records, and the
+/// `RaftRequest::RolloutsAdvanced` entry that changes them. An older node
+/// can't read the entry; this bump already keeps it out of the cluster.
+/// Ended rollouts kept as summaries (#3077): `AppRollouts::history` holds
+/// `RolloutSummary` entries (id, version, kind, budget, times, outcome and
+/// step and node counts) instead of whole `ClusterRollout`s with their
+/// steps; and `GET /v1/deploys/history` serves them as `rollouts`, with the
+/// rollout in flight as `rollout_in_flight`.
+/// Cold moves (#657): `DesiredState::moves` (every move record and each
+/// moved replica's ownership epoch) and the `RaftRequest::Move` entry that
+/// changes it (`Resolve` and the `Released` phase from the step's review);
+/// `epochs`, `moves` and `move_generation` in `NodeAssignments`, and
+/// `POST /v1/moves/report` between nodes. A node's `move-fence.json` is new
+/// durable node state at schema 1, with the council generation it belongs
+/// to. Its follow-ups (#3099): `MoveChange::Request::council_id` and
+/// `Moves::council_id`, which `move_generation` now includes with the
+/// recovery id; and the fence's `left` list of councils it won't bind to
+/// again (until 30 answers in a row name one). `LocalDiagnosticSnapshot`
+/// carries the node's `move_fence` problem for `relish wtf`.
+///
 /// The cordon record (#2106): `DesiredState::cordons` (no serde default),
 /// each mark with its `set_by` and `set_at_unix_ms`, `RaftRequest::Cordon`
 /// and `Uncordon`, and `UnplacedReason::EveryNodeCordoned`. An older node
 /// can't read the entry or the snapshot; this bump already keeps it out.
+/// Drains (#656): `DesiredState::drains` (no serde default), the `drain`
+/// cordon reason, and `RaftRequest::DrainStart`; and
+/// `DrainStatus::stopping` and `awaiting_report`, which a follower relays
+/// from the leader's answer to `GET /v1/nodes/{node}/drain`.
+/// One budget for drains and rollouts (#3098): `AppRollouts::relocating`,
+/// the replica steps a drain (and later a move) holds, and
+/// `RolloutAdvance::relocate` and `relocated`, which grant and release them
+/// inside the `RolloutsAdvanced` entry. An older node would drop the steps
+/// from the entry and stop a drain's replicas with no leave; this bump
+/// already keeps it out of the cluster.
+/// Uncordon in one entry (#3098): `RaftRequest::Uncordon` of the operator's
+/// reason also ends the node's drain, and `RaftRequest::DrainEnd`, which
+/// earlier 0.4.1 train builds wrote, is gone. A council log holding one
+/// doesn't load; before 1.0 that cluster starts fresh.
+/// A drain's job work (#3098): `NodeSyncResponse::live_chunks`, a map
+/// from batch id to the chunks the node still runs, required in every
+/// node's answer to the leader's task sync, so a leader can't take an
+/// answer without it for "runs nothing"; and
+/// `DrainStatus::job_chunks_running`, one entry per run, relayed like the
+/// two above. Both were single numbers in the train's builds between
+/// #3125 and this change; a node from one of those can't sync with a
+/// leader from after it, or the other way round.
+/// One record for a forwarded call (#3143): a follower's forward to the
+/// leader carries `x-reliaburger-forwarded-client`, and the leader's answer
+/// `x-reliaburger-audited-by` once it has recorded the call; a follower that
+/// gets it records nothing. Neither header changes what an older node does,
+/// and this bump already keeps one out of the cluster.
+/// An event's recorder (#3170): `ClusterEvent::recorder`, optional, on
+/// cluster-wide `GET /v1/events` answers and the live event stream, which
+/// order and deduplicate one node's events by it. A peer's own answer
+/// leaves it out, so an older peer's answer still merges.
 /// A sidecar's own health check (#1315, #3089): `health` on `SidecarSpec`,
 /// in every applied config the council stores and every app spec nodes
 /// exchange, and `not_ready`, a new `SidecarState` in `/v1/status`

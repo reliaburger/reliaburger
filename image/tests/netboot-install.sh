@@ -25,7 +25,7 @@ for f in "$out"/reliaburger-os_"$version".{raw.zst,SHA256SUMS,SHA256SUMS.sig}; d
     ln -s "$f" "$web/x86_64/"
 done
 ln -s "$out/reliaburger-os-installer_$version.efi" "$web/x86_64/installer.efi"
-(cd "$web" && exec python3 -m http.server 8080 >"$work/http.log" 2>&1) &
+python3 "$(dirname "$0")/../../scripts/release/no_lookup_http.py" 8080 --directory "$web" >"$work/http.log" 2>&1 &
 http=$!
 blank_disk "$work/blank.raw" "$out/reliaburger-os_$version.raw.zst"
 cp /usr/share/OVMF/OVMF_VARS_4M.fd "$work/vars.fd"

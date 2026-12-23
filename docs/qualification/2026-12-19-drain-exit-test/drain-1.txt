@@ -1,0 +1,14 @@
+rb-b61af60035e1-3: draining, 2 moving, 0 stopping, 2 blocked, 2 job runs holding work, 0 stopped
+rb-b61af60035e1-3: draining, 2 moving, 0 stopping, 2 blocked, 1 job run holding work, 0 stopped
+rb-b61af60035e1-3: draining, 1 moving, 1 stopping, 2 blocked, 1 job run holding work, 0 stopped
+rb-b61af60035e1-3: draining, 0 moving, 2 stopping, 2 blocked, 1 job run holding work, 0 stopped
+rb-b61af60035e1-3: draining, 0 moving, 1 stopping, 2 blocked, 1 job run holding work, 0 stopped
+rb-b61af60035e1-3: draining, 0 moving, 0 stopping, 2 blocked, 1 job run holding work, 0 stopped
+rb-b61af60035e1-3: timed out, 0 moving, 0 stopping, 2 blocked, 1 job run holding work, 0 stopped
+rb-b61af60035e1-3: timed out (started by token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923, timed out 2026-12-19T21:49:09Z)
+  blocked  default/dq-db replica 0: keeps its data in a managed volume on this node
+  blocked  default/dq-files replica 0: keeps its data in a host path on this node
+  job      run 11 (dq-once): 1 chunk held, a single-attempt run, waited for until it finishes
+  stays    default/dq-ship replica 2: a daemon set runs on every node
+the timeout passed with work left; rb-b61af60035e1-3 stays cordoned and nothing blocked was stopped. `relish drain rb-b61af60035e1-3 --force` stops what can't move, or `relish uncordon rb-b61af60035e1-3` gives up
+error: rb-b61af60035e1-3 isn't drained: its timeout passed with 1 job run holding work there, 2 workloads that can't move; it stays cordoned (relish drain status rb-b61af60035e1-3)

@@ -60,6 +60,12 @@ pub(super) enum DeployOp {
         spec: Box<AppSpec>,
         reply: oneshot::Sender<Option<super::scale_in_place::InPlaceChange>>,
     },
+    /// Whether every one of `existing` never became ready, so a deploy
+    /// replaces them in place instead of rolling over them (#2951).
+    NeverBecameReady {
+        existing: Vec<InstanceId>,
+        reply: oneshot::Sender<bool>,
+    },
     /// A rollout stopped partway with the new spec recorded: every
     /// instance of the app but `current` still runs an older version
     /// (#2610).
@@ -103,6 +109,13 @@ pub(super) enum DeployOp {
         app_name: String,
         namespace: String,
         spec: Box<AppSpec>,
+        reply: oneshot::Sender<Result<(), BunError>>,
+    },
+    /// Release an app's service registration on this node once nothing of
+    /// the app is left here: no instance in any state, no backend (#3162).
+    ReleaseEmptyService {
+        app_name: String,
+        namespace: String,
         reply: oneshot::Sender<Result<(), BunError>>,
     },
     /// Forget fresh instances that never left Pending, so a deploy that failed
@@ -339,12 +352,14 @@ impl DeployOp {
             DeployOp::CommitDeployedSpec { .. } => "commit_deployed_spec",
             DeployOp::ListExistingOwned { .. } => "list_existing_owned",
             DeployOp::ShareChangeInPlace { .. } => "share_change_in_place",
+            DeployOp::NeverBecameReady { .. } => "never_became_ready",
             DeployOp::NoteOutdatedInstances { .. } => "note_outdated_instances",
             DeployOp::AddAppReplicas { .. } => "add_app_replicas",
             DeployOp::NextDeployGen { .. } => "next_deploy_gen",
             DeployOp::SupervisorDeployApp { .. } => "supervisor_deploy_app",
             DeployOp::RegisterServiceApp { .. } => "register_service_app",
             DeployOp::RestoreStoppedRouting { .. } => "restore_stopped_routing",
+            DeployOp::ReleaseEmptyService { .. } => "release_empty_service",
             DeployOp::AbandonUnstartedInstances { .. } => "abandon_unstarted_instances",
             DeployOp::StoreIngress { .. } => "store_ingress",
             DeployOp::PrepareFreshInstance { .. } => "prepare_fresh_instance",
@@ -679,6 +694,21 @@ impl DeployOps {
         .await
     }
 
+    /// Whether every one of `existing` never became ready (#2951): none
+    /// has ever been `Running`, none is on its first attempt and still
+    /// waiting for its first healthy probe, and none is stopping now.
+    /// `false` for an empty list.
+    pub(super) async fn never_became_ready(&self, existing: &[InstanceId]) -> bool {
+        self.call(
+            |reply| DeployOp::NeverBecameReady {
+                existing: existing.to_vec(),
+                reply,
+            },
+            false,
+        )
+        .await
+    }
+
     pub(super) async fn note_outdated_instances(
         &self,
         app_name: &str,
@@ -812,6 +842,30 @@ impl DeployOps {
                 Err(BunError::BackendPublication {
                     service: crate::onion::service_id::ServiceId::new(namespace, app_name),
                     reason: "agent loop closed before service registration".into(),
+                }),
+            )
+        })
+        .await
+    }
+
+    /// Release `namespace/app_name`'s service on this node if nothing of the
+    /// app is left here; a no-op otherwise. Asks again while the release's
+    /// journal writes are in flight (#1263).
+    pub(super) async fn release_empty_service(
+        &self,
+        app_name: &str,
+        namespace: &str,
+    ) -> Result<(), BunError> {
+        retry_while_still_running(|| {
+            self.call(
+                |reply| DeployOp::ReleaseEmptyService {
+                    app_name: app_name.to_string(),
+                    namespace: namespace.to_string(),
+                    reply,
+                },
+                Err(BunError::BackendPublication {
+                    service: crate::onion::service_id::ServiceId::new(namespace, app_name),
+                    reason: "agent loop closed before the service's release".into(),
                 }),
             )
         })
@@ -1569,6 +1623,32 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             } => {
                 let _ = reply.send(self.share_change_in_place(&app_name, &namespace, &spec));
             }
+            DeployOp::NeverBecameReady { existing, reply } => {
+                // One gone since the list was taken answers `false`: the
+                // deploy rolls as before, which copes with it.
+                let never = !existing.is_empty()
+                    && existing.iter().all(|id| {
+                        self.supervisor.get_instance(id).is_some_and(|instance| {
+                            // A first attempt in `HealthWait` is waiting for
+                            // its first healthy probe and may yet become
+                            // ready, so it's rolled over. One that has
+                            // restarted already failed to. An earlier state
+                            // here is a start that failed partway, or a
+                            // restart under way.
+                            let still_starting = instance.state == ContainerState::HealthWait
+                                && instance.restart_count == 0;
+                            !instance.became_ready
+                                && !still_starting
+                                && !matches!(
+                                    instance.state,
+                                    ContainerState::Running
+                                        | ContainerState::Unhealthy
+                                        | ContainerState::Stopping
+                                )
+                        })
+                    });
+                let _ = reply.send(never);
+            }
             DeployOp::NoteOutdatedInstances {
                 app_name,
                 namespace,
@@ -1655,14 +1735,24 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 reply,
             } => {
                 let service_id = crate::onion::service_id::ServiceId::new(&namespace, &app_name);
-                let result = self
-                    .register_and_publish_service(
+                // Only a fresh deploy registers, so this node owns none of
+                // the app's replicas. The service can still be registered,
+                // when an earlier deploy's replicas all went and its release
+                // couldn't run (#3162). If it's empty and still exactly what
+                // this deploy asks for, it is this deploy's registration
+                // already, published when it was made.
+                let registered = self.reusable_local_service(&service_id, port, &firewall);
+                let result = if registered {
+                    Ok(())
+                } else {
+                    self.register_and_publish_service(
                         &service_id,
                         port,
                         firewall,
                         "register_service_app/landed",
                     )
-                    .await;
+                    .await
+                };
                 let _ = reply.send(result);
             }
             DeployOp::RestoreStoppedRouting {
@@ -1674,6 +1764,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 let result = self
                     .restore_stopped_routing(&app_name, &namespace, &spec)
                     .await;
+                let _ = reply.send(result);
+            }
+            DeployOp::ReleaseEmptyService {
+                app_name,
+                namespace,
+                reply,
+            } => {
+                let result = self.release_empty_service(&app_name, &namespace).await;
                 let _ = reply.send(result);
             }
             DeployOp::AbandonUnstartedInstances {
@@ -1941,6 +2039,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                             && owner.namespace == instance.namespace =>
                     {
                         owner.state = ContainerState::Running;
+                        owner.became_ready = true;
                         owner.container_ip = container_ip;
                         owner.retry_pending = false;
                         owner.oci_spec = Some(instance.oci_spec);

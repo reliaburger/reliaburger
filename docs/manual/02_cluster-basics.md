@@ -149,12 +149,15 @@ its probes, not yet declared dead), `dead`, or `left` (it shut down cleanly,
 which is often a reboot), with `cordoned` or `disk` (85%
 full or more) added to an alive node's state. A cordoned node takes no new
 work. The cluster keeps one cordon record, and a node can be cordoned for
-several reasons at once: by an operator, by a bun upgrade or an OS rollout
-restarting it, or by a `relish fault node-drain`. An operator's cordon and a
-bun upgrade's leave what the node runs where it is. An OS rollout's and a
-node-drain fault's also move it: the rollout is about to reboot the node, and
-the fault withdraws the node's readiness, so the scheduler moves its replicas
-to other nodes. A line under the table names every reason, who set it and
+several reasons at once: by an operator (`relish cordon`), by a drain
+(`relish drain`), by a bun upgrade or an OS rollout restarting it, or by a
+`relish fault node-drain`. An operator's cordon and a bun upgrade's leave what
+the node runs where it is. A drain, an OS rollout and a node-drain fault also
+move it: a drain starts each replica elsewhere before stopping it, the rollout
+is about to reboot the node, and the fault withdraws the node's readiness, so
+the scheduler moves its replicas to other nodes.
+[Taking a node out of service](12_operations.md#taking-a-node-out-of-service)
+covers the operator's verbs. A line under the table names every reason, who set it and
 when (`node-2 is cordoned by the OS rollout (set by OS rollout os-1 at
 2026-12-19T10:00:00Z)`), and the node stays cordoned until the last reason is
 cleared. A node holds one operator cordon, whoever set it: a second operator's

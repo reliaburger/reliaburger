@@ -253,16 +253,18 @@ pub struct NodesSection {
     /// Nodes that left the cluster.
     pub left: u32,
     /// Alive nodes the cordon record holds (taking no new work), for any
-    /// reason (#2106).
+    /// reason (#2106). The `cordoned_by_*` counts split them by reason; a
+    /// node held for two reasons counts under both.
     pub cordoned: u32,
-    /// Of those, the ones an operator cordoned. A node cordoned for two
-    /// reasons counts under both.
+    /// By an operator.
     pub cordoned_by_operator: u32,
-    /// Of those, the ones a bun upgrade cordoned.
+    /// By a drain (#656).
+    pub cordoned_by_drain: u32,
+    /// By a bun upgrade.
     pub cordoned_by_upgrade: u32,
-    /// Of those, the ones an OS rollout cordoned (#2119).
+    /// By an OS rollout (#2119).
     pub cordoned_by_os_rollout: u32,
-    /// Of those, the ones a node-drain fault cordoned.
+    /// By a node-drain fault.
     pub cordoned_by_fault: u32,
     /// Nodes with a data path at least [`DISK_PRESSURE_PERCENT`] full.
     // Among those whose usage sample arrived.
@@ -1305,6 +1307,7 @@ fn nodes_section(
         left: state("left"),
         cordoned: cordoned(|node| node.cordoned),
         cordoned_by_operator: cordoned(|node| node.cordoned_for(CordonReason::Operator)),
+        cordoned_by_drain: cordoned(|node| node.cordoned_for(CordonReason::Drain)),
         cordoned_by_upgrade: cordoned(|node| node.cordoned_for(CordonReason::Upgrade)),
         cordoned_by_os_rollout: cordoned(|node| node.cordoned_for(CordonReason::OsRollout)),
         cordoned_by_fault: cordoned(|node| node.cordoned_for(CordonReason::Fault)),
@@ -2064,7 +2067,10 @@ mod tests {
             volume_home_away: None,
             unschedulable: None,
             volume_homes: Vec::new(),
+            managed_volumes: Vec::new(),
+            stopped: false,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             owner: None,
             cpu_autoscale: None,
         }
@@ -2583,6 +2589,7 @@ mod tests {
                 left: 0,
                 cordoned: 1,
                 cordoned_by_operator: 0,
+                cordoned_by_drain: 0,
                 cordoned_by_upgrade: 1,
                 cordoned_by_os_rollout: 0,
                 cordoned_by_fault: 0,
@@ -2608,7 +2615,10 @@ mod tests {
         if let Ok(view) = &mut inputs.leader {
             let nodes = &mut view.capacity.as_mut().unwrap().nodes;
             nodes[2].cordoned = true;
-            nodes[2].cordoned_by = vec![mark(CordonReason::OsRollout, "OS rollout os-1")];
+            nodes[2].cordoned_by = vec![
+                mark(CordonReason::Drain, "bob"),
+                mark(CordonReason::OsRollout, "OS rollout os-1"),
+            ];
             nodes[1].cordoned = true;
             nodes[1].cordoned_by = vec![
                 mark(CordonReason::Operator, "alice"),
@@ -2620,11 +2630,12 @@ mod tests {
             (
                 nodes.cordoned,
                 nodes.cordoned_by_operator,
+                nodes.cordoned_by_drain,
                 nodes.cordoned_by_upgrade,
                 nodes.cordoned_by_os_rollout,
                 nodes.cordoned_by_fault,
             ),
-            (2, 1, 0, 1, 1)
+            (2, 1, 1, 0, 1, 1)
         );
     }
 

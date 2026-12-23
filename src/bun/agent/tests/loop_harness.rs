@@ -5489,19 +5489,36 @@ async fn an_upgrade_verification_leaves_its_slow_commit_in_flight() {
     assert_eq!(agent.loop_stalls.reached(LoopStall::UpgradeCommit), 1);
 }
 
+/// A turn deadline no commit to a temporary directory misses, however
+/// loaded the host: the "healthy disk" of the in-turn scenario.
+const HEALTHY_DISK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// With a healthy disk the commit lands inside the verification's own turn,
 /// as it always did: the caller is answered there, and nothing is left for
 /// a later turn.
+///
+/// "Healthy" means the commit finishes before the turn's deadline. The test
+/// used to leave that to the host: the real fsyncs had to beat the 500 ms
+/// [`TURN_RUNTIME_BUDGET`], and on a CI runner under coverage they didn't,
+/// so the commit went to a follow-up turn and the answer wasn't there yet
+/// (#3177). The turn here gets a deadline the commit can't miss instead,
+/// as the slow-disk sibling above gets a stall the deadline can't outlast.
 #[tokio::test]
 async fn an_upgrade_verification_commits_within_its_turn_on_a_healthy_disk() {
-    let host = HostLateness::start();
     let upgrade = verifying_upgrade();
     let (mut agent, _tx, _shutdown) = test_agent();
     agent.set_upgrade_manager(upgrade.manager.clone());
     let (command, mut answer) = upgrade.verify();
-    let turn = verify_turn(&mut agent, command).await;
-    assert!(turn.took < host.turn_budget(), "{turn}");
-    assert!(matches!(answer.try_recv(), Ok(Ok(true))));
+    let turn = begin_scenario_turn(&mut agent, LoopBranch::Command, Some("upgrade_verify"));
+    agent.turn_deadline = Some(tokio::time::Instant::now() + HEALTHY_DISK_DEADLINE);
+    agent.handle_command(command).await;
+    let turn = end_scenario_turn(&mut agent, turn);
+    assert!(turn.took < HEALTHY_DISK_DEADLINE, "{turn}");
+    assert_eq!(agent.loop_stalls.reached(LoopStall::UpgradeCommit), 1);
+    assert!(
+        matches!(answer.try_recv(), Ok(Ok(true))),
+        "the verification wasn't answered in its own turn"
+    );
     assert!(agent.follow_ups.is_empty());
     assert!(!upgrade.marker_on_disk());
     assert_eq!(upgrade.committed_history(), 1);

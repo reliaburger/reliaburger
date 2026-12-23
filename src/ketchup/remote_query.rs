@@ -1,9 +1,10 @@
 //! Query Parquet log archives via DataFusion.
 //!
 //! Given a directory of exported Parquet files, registers them as a
-//! DataFusion `ListingTable` and executes SQL queries. Works with
-//! local filesystem paths and (with the right `object_store` features)
-//! S3/GCS URIs.
+//! DataFusion `ListingTable` and executes SQL queries. The directory is a
+//! local path or an `s3://` or `gs://` URL; for a URL, the session gets the
+//! bucket's object store, built from the standard environment by
+//! [`crate::object_storage::open`] (#3069).
 
 use std::sync::Arc;
 
@@ -47,6 +48,78 @@ fn bounded_session(config: SessionConfig) -> Result<SessionContext, KetchupError
     Ok(SessionContext::new_with_config_rt(config, runtime))
 }
 
+/// Register the archive at `source_path` as the `logs` table, with the
+/// object store it lives in.
+fn register_logs_table(ctx: &SessionContext, source_path: &str) -> Result<(), KetchupError> {
+    let table_url = ListingTableUrl::parse(source_path).map_err(|e| {
+        KetchupError::Io(std::io::Error::other(format!("invalid source path: {e}")))
+    })?;
+    register_source_store(ctx, &table_url, std::env::vars())?;
+
+    let listing_options =
+        ListingOptions::new(Arc::new(ParquetFormat::default())).with_file_extension(".parquet");
+
+    // The table gets our schema rather than one inferred from the files, so
+    // an empty archive still answers (with no rows).
+    let config = ListingTableConfig::new(table_url)
+        .with_listing_options(listing_options)
+        .with_schema(Arc::new(log_schema()));
+
+    let table = ListingTable::try_new(config).map_err(|e| {
+        KetchupError::Io(std::io::Error::other(format!(
+            "failed to create listing table: {e}"
+        )))
+    })?;
+
+    ctx.register_table("logs", Arc::new(table)).map_err(|e| {
+        KetchupError::Io(std::io::Error::other(format!(
+            "failed to register table: {e}"
+        )))
+    })?;
+    Ok(())
+}
+
+/// Give `ctx` the object store `table_url` lives in.
+///
+/// A DataFusion session knows only the local filesystem until it's told
+/// otherwise: without this, a search of `s3://bucket/logs` fails at execution
+/// with "No suitable object store found" (#3069). For an `s3://` or `gs://`
+/// URL this builds the bucket's store with [`crate::object_storage`], whose
+/// credentials, region and endpoint come from `env` (the backend's standard
+/// variables), and registers it for `scheme://bucket`. A local path needs
+/// nothing. Any other scheme is refused here, before the query is planned.
+fn register_source_store<I>(
+    ctx: &SessionContext,
+    table_url: &ListingTableUrl,
+    env: I,
+) -> Result<(), KetchupError>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    match table_url.scheme() {
+        "file" => return Ok(()),
+        "s3" | "gs" => {}
+        other => {
+            return Err(KetchupError::QueryRejected {
+                reason: format!(
+                    "can't search a {other}:// archive: give a local directory, an s3:// URL or a gs:// URL"
+                ),
+            });
+        }
+    }
+    // `object_store()` is the URL with its path dropped: `s3://bucket/`.
+    let bucket_url = table_url.object_store();
+    let (store, _) =
+        crate::object_storage::open_with_env(bucket_url.as_ref(), env).map_err(|e| {
+            KetchupError::Io(std::io::Error::other(format!(
+                "can't open the object store at {}: {e}",
+                bucket_url.as_str()
+            )))
+        })?;
+    ctx.register_object_store(bucket_url.as_ref(), Arc::from(store));
+    Ok(())
+}
+
 /// Query exported Parquet log files using SQL.
 ///
 /// `source_path` is a directory containing `.parquet` files (e.g.,
@@ -65,32 +138,7 @@ pub async fn query_remote(source_path: &str, sql: &str) -> Result<Vec<LogEntry>,
     let mut config = archive_session_config();
     config.options_mut().execution.parquet.bloom_filter_on_read = true;
     let ctx = bounded_session(config)?;
-
-    // Parse the source path as a ListingTableUrl
-    let table_url = ListingTableUrl::parse(source_path).map_err(|e| {
-        KetchupError::Io(std::io::Error::other(format!("invalid source path: {e}")))
-    })?;
-
-    // Configure listing options for Parquet files
-    let listing_options =
-        ListingOptions::new(Arc::new(ParquetFormat::default())).with_file_extension(".parquet");
-
-    // Create the listing table config with our schema
-    let config = ListingTableConfig::new(table_url)
-        .with_listing_options(listing_options)
-        .with_schema(Arc::new(log_schema()));
-
-    let table = ListingTable::try_new(config).map_err(|e| {
-        KetchupError::Io(std::io::Error::other(format!(
-            "failed to create listing table: {e}"
-        )))
-    })?;
-
-    ctx.register_table("logs", Arc::new(table)).map_err(|e| {
-        KetchupError::Io(std::io::Error::other(format!(
-            "failed to register table: {e}"
-        )))
-    })?;
+    register_logs_table(&ctx, source_path)?;
 
     // Execute the query
     let df = ctx
@@ -116,29 +164,7 @@ pub async fn query_remote_json(
     sql: &str,
 ) -> Result<Vec<serde_json::Value>, KetchupError> {
     let ctx = bounded_session(archive_session_config())?;
-
-    let table_url = ListingTableUrl::parse(source_path).map_err(|e| {
-        KetchupError::Io(std::io::Error::other(format!("invalid source path: {e}")))
-    })?;
-
-    let listing_options =
-        ListingOptions::new(Arc::new(ParquetFormat::default())).with_file_extension(".parquet");
-
-    let config = ListingTableConfig::new(table_url)
-        .with_listing_options(listing_options)
-        .with_schema(Arc::new(log_schema()));
-
-    let table = ListingTable::try_new(config).map_err(|e| {
-        KetchupError::Io(std::io::Error::other(format!(
-            "failed to create listing table: {e}"
-        )))
-    })?;
-
-    ctx.register_table("logs", Arc::new(table)).map_err(|e| {
-        KetchupError::Io(std::io::Error::other(format!(
-            "failed to register table: {e}"
-        )))
-    })?;
+    register_logs_table(&ctx, source_path)?;
 
     let df = ctx
         .sql(sql)
@@ -324,5 +350,125 @@ mod tests {
         assert_eq!(rows[0]["cnt"], 1);
         assert_eq!(rows[1]["app"], "web");
         assert_eq!(rows[1]["cnt"], 2);
+    }
+
+    fn s3_env() -> Vec<(String, String)> {
+        [
+            ("AWS_REGION", "eu-west-2"),
+            ("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE"),
+            ("AWS_SECRET_ACCESS_KEY", "secret"),
+        ]
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect()
+    }
+
+    /// The store a session holds for `url`, or the error DataFusion gives
+    /// when it holds none.
+    fn store_for(
+        ctx: &SessionContext,
+        url: &str,
+    ) -> datafusion::error::Result<Arc<dyn object_store::ObjectStore>> {
+        let url = datafusion::execution::object_store::ObjectStoreUrl::parse(url).unwrap();
+        ctx.runtime_env().object_store(&url)
+    }
+
+    #[test]
+    fn an_s3_archive_gets_its_bucket_store_from_the_environment() {
+        let ctx = SessionContext::new();
+        // The session starts with no S3 store: the #3069 failure.
+        assert!(store_for(&ctx, "s3://soak-export/").is_err());
+
+        let url = ListingTableUrl::parse("s3://soak-export/logs/rb-1").unwrap();
+        register_source_store(&ctx, &url, s3_env()).unwrap();
+
+        // Registered for the bucket, so every prefix inside it resolves, and
+        // configured from the environment it was given.
+        let store = store_for(&ctx, "s3://soak-export/").unwrap();
+        let described = format!("{store:?}");
+        assert!(described.contains("soak-export"), "{described}");
+        assert!(described.contains("eu-west-2"), "{described}");
+        // Another bucket gets nothing.
+        assert!(store_for(&ctx, "s3://elsewhere/").is_err());
+    }
+
+    #[test]
+    fn a_gcs_archive_gets_its_bucket_store() {
+        let ctx = SessionContext::new();
+        let url = ListingTableUrl::parse("gs://soak-export/logs").unwrap();
+        register_source_store(&ctx, &url, Vec::new()).unwrap();
+        let store = store_for(&ctx, "gs://soak-export/").unwrap();
+        assert!(format!("{store:?}").contains("soak-export"), "{store:?}");
+    }
+
+    #[test]
+    fn a_local_archive_needs_no_extra_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = SessionContext::new();
+        let url = ListingTableUrl::parse(dir.path().to_str().unwrap()).unwrap();
+        register_source_store(&ctx, &url, Vec::new()).unwrap();
+        assert!(store_for(&ctx, "s3://soak-export/").is_err());
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_scheme_is_refused_before_the_query_runs() {
+        let error = query_remote_json("ftp://example.invalid/logs", "SELECT 1")
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            matches!(error, KetchupError::QueryRejected { .. }),
+            "{message}"
+        );
+        assert!(message.contains("ftp://"), "{message}");
+        assert!(message.contains("s3://"), "{message}");
+    }
+
+    // The search over a real bucket, against what `make test-s3` provides: a
+    // throwaway SeaweedFS (or the real bucket in RELIABURGER_TEST_S3_URL),
+    // with its endpoint and credentials in the standard AWS_* variables.
+    // It uploads the checked-in fixture archive and searches the URL (#3069).
+    #[tokio::test]
+    #[ignore = "needs an S3 server, which make test-s3 starts (or a real bucket in RELIABURGER_TEST_S3_URL); run with make test-s3"]
+    async fn logs_search_reads_an_s3_archive() {
+        use object_store::ObjectStoreExt;
+        let Ok(base) = std::env::var("RELIABURGER_TEST_S3_URL") else {
+            panic!("run this suite with make test-s3, which sets RELIABURGER_TEST_S3_URL");
+        };
+        let archive = format!(
+            "{}/logs-search-{}",
+            base.trim_end_matches('/'),
+            std::process::id()
+        );
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/parquet-datafusion-55/logs/logs_000000.parquet");
+        let bytes = std::fs::read(&fixture).unwrap();
+
+        let (store, prefix) =
+            crate::object_storage::open(&url::Url::parse(&archive).unwrap()).unwrap();
+        // In a node's subdirectory, as an export files it.
+        let key = prefix.join("node-1").join("abc-logs_000000.parquet");
+        store.put(&key, bytes.into()).await.unwrap();
+
+        let local = tempfile::tempdir().unwrap();
+        std::fs::copy(&fixture, local.path().join("logs_000000.parquet")).unwrap();
+        let count = "SELECT count(*) AS n FROM logs";
+        let expected = query_remote_json(local.path().to_str().unwrap(), count)
+            .await
+            .unwrap();
+        assert!(expected[0]["n"].as_i64().unwrap() > 0, "{expected:?}");
+
+        let rows = query_remote_json(&archive, count).await.unwrap();
+        assert_eq!(rows, expected);
+
+        let entries = query_remote(
+            &archive,
+            "SELECT timestamp, app, namespace, stream, line FROM logs ORDER BY timestamp",
+        )
+        .await
+        .unwrap();
+        assert_eq!(entries.len() as i64, expected[0]["n"].as_i64().unwrap());
+
+        store.delete(&key).await.unwrap();
     }
 }

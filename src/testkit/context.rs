@@ -1521,15 +1521,33 @@ pub(crate) const HTTP_PAGE: &str = "reliaburger-test";
 /// The directory [`container_http_script`] creates and serves.
 const HTTP_ROOT: &str = "/tmp/reliaburger-test-http";
 
+/// Where a `testapp` workload listens: a process app binds its port on the
+/// node's host, so it must be a port nothing else on that host may hold
+/// (#3165). That rules out both ephemeral ranges, Linux's 32768–60999 and
+/// macOS's 49152–65535, where any outbound connection can take the port
+/// first and the app exits as it starts. It rules out a node's default
+/// `[network] port_range`, 10000–32766, from which Bun publishes
+/// containers' ports, and the test harness's ports inside it (the leases,
+/// 27000–29999, test nodes' workload ports and the in-process suites'
+/// fixed ones). What's left is below 10000. This stretch holds none of
+/// Bun's own ports (5050, 6666, 9117, 9119, 9443–9445) or macOS's AirPlay
+/// receiver (5000, 7000).
+///
+/// A hash, not a port the node picks: `testapp` takes its port on the
+/// command line, the health check names it, and the spec is written before
+/// anything is placed, so no node is there to ask. Cases run concurrently,
+/// and a unit test pins every case's app name to a port of its own.
+const TESTAPP_PORTS: std::ops::Range<u16> = 2_000..5_000;
+
+/// `app`'s port in [`TESTAPP_PORTS`], from an FNV-1a hash of its name.
 fn testapp_port(app: &str) -> u16 {
     let mut hash: u32 = 2_166_136_261;
     for byte in app.bytes() {
         hash ^= byte as u32;
         hash = hash.wrapping_mul(16_777_619);
     }
-    // 40000–59999: above the usual service range, below the OS ephemeral
-    // range that would clash with outbound connections.
-    40_000 + (hash % 20_000) as u16
+    let width = u32::from(TESTAPP_PORTS.end - TESTAPP_PORTS.start);
+    TESTAPP_PORTS.start + (hash % width) as u16
 }
 
 /// A context that talks to no cluster, for unit tests of spec generators.
@@ -2910,7 +2928,119 @@ mod tests {
         assert_eq!(testapp_port("web"), testapp_port("web"));
         for name in ["web", "api", "redis", "worker"] {
             let port = testapp_port(name);
-            assert!((40_000..60_000).contains(&port), "{name} -> {port}");
+            assert!(TESTAPP_PORTS.contains(&port), "{name} -> {port}");
+        }
+    }
+
+    /// Whether two half-open port ranges share a port.
+    fn overlaps(a: &std::ops::Range<u16>, b: &std::ops::Range<u32>) -> bool {
+        u32::from(a.start) < b.end && b.start < u32::from(a.end)
+    }
+
+    /// #3165: a test app binds its port on the node's host, so the port
+    /// must be one nothing else on that host can be holding. The old range,
+    /// 40000–59999, lay inside Linux's ephemeral range, so any outbound
+    /// connection could take it first and the app exited as it started.
+    #[test]
+    fn testapp_ports_avoid_ephemeral_node_and_test_harness_ports() {
+        let range = TESTAPP_PORTS;
+        let forbidden: [(&str, std::ops::Range<u32>); 8] = [
+            ("privileged ports", 0..1024),
+            // `net.ipv4.ip_local_port_range`'s default.
+            ("Linux's ephemeral range", 32_768..61_000),
+            // `net.inet.ip.portrange.first` to `.last`.
+            ("macOS's ephemeral range", 49_152..65_536),
+            ("a node's default [network] port_range", {
+                let ports = crate::config::node::PortRange::default();
+                u32::from(ports.start)..u32::from(ports.end)
+            }),
+            (
+                "the test lease range",
+                u32::from(crate::testkit::ports::TEST_PORTS.start)
+                    ..u32::from(crate::testkit::ports::TEST_PORTS.end),
+            ),
+            (
+                "test nodes' workload ports",
+                u32::from(crate::testkit::ports::TEST_WORKLOAD_PORTS.start)
+                    ..u32::from(crate::testkit::ports::TEST_WORKLOAD_PORTS.end),
+            ),
+            ("the in-process suites' fixed ports", 15_000..27_000),
+            ("the in-process suites' fixed ports", 30_000..31_000),
+        ];
+        for (name, forbidden) in &forbidden {
+            assert!(
+                !overlaps(&range, forbidden),
+                "{range:?} overlaps {name} {forbidden:?}"
+            );
+        }
+
+        let defaults = crate::config::node::NodeConfig::default();
+        let own_ports = [
+            ("the API", crate::appliance::console::remote::API_PORT),
+            ("the claim listener", crate::appliance::claim::CLAIM_PORT),
+            ("gossip", defaults.cluster.gossip_port),
+            ("Raft", defaults.cluster.raft_port),
+            ("reporting", defaults.cluster.reporting_port),
+            ("the registry", defaults.images.registry_port),
+            ("netlog", crate::os::netlog::DEFAULT_PORT),
+            // macOS's AirPlay receiver listens on 5000 and 7000.
+            ("AirPlay", 5000),
+            ("AirPlay", 7000),
+        ];
+        for (name, port) in own_ports {
+            assert!(!range.contains(&port), "{range:?} holds {name}'s {port}");
+        }
+    }
+
+    /// Every app name a case hands to a `testapp_port` spec. Cases run
+    /// concurrently, so no two of these may share a port. Add a case's new
+    /// app name here.
+    const CASE_APP_NAMES: &[&str] = &[
+        "roll",
+        "rollback",
+        "history",
+        "fw-target",
+        "fw-allowed",
+        "fw-target2",
+        "fw-ok",
+        "fw-blocked",
+        "fw-target3",
+        "fw-first",
+        "fw-second",
+        "fw-target4",
+        "fw-listed",
+        "fw-neighbour",
+        "fw-target5",
+        "fw-far",
+        "fw-stranger",
+        "fw-caller",
+        "unhealthy",
+        "notready",
+        "execready",
+        "hang",
+        "slow",
+        "registry-web",
+        "ing-web",
+        "ing-gone",
+        "ing-listed",
+        "proc-app",
+        "sched-spread",
+        "sched-pinned",
+        "quota-a",
+        "quota-b",
+        "svc-two",
+        "svc-scale",
+        "svc-stop",
+    ];
+
+    #[test]
+    fn concurrent_cases_never_share_a_testapp_port() {
+        let mut taken = std::collections::BTreeMap::new();
+        for name in CASE_APP_NAMES {
+            let port = testapp_port(name);
+            if let Some(other) = taken.insert(port, name) {
+                panic!("{name} and {other} both get port {port}");
+            }
         }
     }
 

@@ -99,6 +99,23 @@ def fixture_names(root):
     return sorted(names | {'RELIABURGER_TEST_IMAGE_MIRROR'})
 
 
+SECRET_NAME = re.compile('TOKEN|SECRET|PASSWORD|CREDENTIAL|_KEY', re.I)
+
+
+def difference(expected, actual):
+    """Name each key whose value differs, with both values; hide secret-looking ones."""
+    if not isinstance(actual, dict):
+        return 'the child sent no object'
+    def shown(name, value):
+        if value is None:
+            return 'unset'
+        return '(hidden)' if SECRET_NAME.search(name) else repr(value)
+    return '; '.join(name + ': expected ' + shown(name, expected.get(name)) + ', child '
+                     + shown(name, actual.get(name))
+                     for name in sorted(set(expected) | set(actual))
+                     if expected.get(name) != actual.get(name))
+
+
 def child_commands(expected):
     prefix = [expected['tools']['nextest']['path'], 'nextest']
     selectors = expected['entry']['selectors']
@@ -128,9 +145,11 @@ class Controller:
                     c.require(row['arguments'] == self.expected['entry']['selectors'],
                               'actual Make selectors differ from source plan')
                     c.require(row['compiler'] == self.expected['compiler'],
-                              'Make child compiler context changed')
+                              'Make child compiler context changed: '
+                              + difference(self.expected['compiler'], row['compiler']))
                     c.require(row['fixtures'] == self.expected['fixtures'],
-                              'Make child fixture context changed')
+                              'Make child fixture context changed: '
+                              + difference(self.expected['fixtures'], row['fixtures']))
                     tool_bytes(self.expected['tools'])
                     self.count = 1
                     return copy.deepcopy(self.expected)
@@ -231,6 +250,11 @@ def execute(root, directory, context, entry, *, tools=None, environment=None, ru
     for name in names:
         base.pop(name, None)
     base.update(CARGO=tools['cargo']['path'], RUSTC=tools['rustc']['path'])
+    # Make exports these to the child; `?=` keeps a value the environment
+    # already has. Without them the plan lacks what the child sees, and the
+    # gate refuses a correct run (CI run 50979770577, #3039).
+    for name, value in w.make_exports(root, entry['owner_command'][1]).items():
+        base.setdefault(name, value)
     c.require(base.get('RELIABURGER_GIT_SHA', context['commit']) == context['commit'],
               'Make build identity differs from checkout')
     expected = dict(context=context, entry=entry, nonce=secrets.token_hex(32), tools=tools,
