@@ -799,9 +799,15 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
                 )),
                 drain_view: {
                     // As `bun` fills it: the API's members and the node's
-                    // task-array service.
+                    // task-array service. A test that passed none has only
+                    // the API's default, which nothing syncs: no node runs
+                    // job chunks, and the view is told so, or the default
+                    // could never vouch for a count and no drain would end.
                     let view = reliaburger::cluster::orchestrate::DrainView::default();
-                    view.set(known_members.clone(), Some(Arc::clone(&task_arrays)));
+                    view.set(
+                        known_members.clone(),
+                        custom_task_arrays.then(|| Arc::clone(&task_arrays)),
+                    );
                     view
                 },
                 // A plaintext development cluster, opted in (#657).
