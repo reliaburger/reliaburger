@@ -139,6 +139,39 @@ async fn fault_targets_include_a_running_array_attempt() {
     );
 }
 
+/// #3098, from the reviews of #3090: does a job's task show up in the
+/// node's state report under some non-app name? It doesn't. The report's
+/// instances are the supervisor's, and an attempt lives in the live-attempt
+/// list and the execution budget instead. So a drain can't learn from the
+/// report that a node still runs job work; it reads the node's own count
+/// of live chunks.
+#[tokio::test]
+async fn a_running_job_attempt_is_not_among_the_instances_a_node_reports() {
+    let (mut agent, _tx, _shutdown) = test_agent();
+    let group = SleepingTaskGroup::new();
+    let _listing = agent.live_attempts().register(attempt(
+        "render",
+        3,
+        AttemptHandle::TaskGroup(group.path()),
+        true,
+    ));
+    let held = crate::meat::Resources::new(500, 1 << 20, 0);
+    let _lease = agent
+        .execution_budget()
+        .acquire(held, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let (tx, rx) = oneshot::channel();
+    agent
+        .handle_snapshot_request(crate::reporting::worker::CollectSnapshotRequest { response: tx })
+        .await;
+    let snapshot = rx.await.unwrap();
+
+    assert!(snapshot.instances.is_empty(), "{:?}", snapshot.instances);
+    assert_eq!(snapshot.job_reservations.cpu_millicores, 500);
+}
+
 #[tokio::test]
 async fn kill_of_one_task_index_hits_only_that_attempt() {
     let (mut agent, _tx, _shutdown) = test_agent();

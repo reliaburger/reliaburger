@@ -272,6 +272,44 @@
       ]
     },
     {
+      "id": "issue-2121",
+      "issue": 2121,
+      "promise": "Owned-volume removal requires explicit selection and preserves unrelated data.",
+      "supported_paths": [
+        "Removing one named managed volume Bun provisioned deletes its storage and its record, and nothing else."
+      ],
+      "refused_paths": [
+        "A pattern, a malformed or traversing mount path, a path without a provisioning record, a symlink, a host path and anything inside another volume are refused without touching the disk."
+      ],
+      "boundaries": [
+        "Unmounting a loop-backed ext4 volume and deleting its image requires the provisioned Linux root gate; the portable plain-directory checks cannot substitute for it."
+      ],
+      "cases": [
+        {
+          "id": "issue-2121-owned_volume_removal_requires_explicit_selection_and_preserves_unrelated_data",
+          "binary": "reliaburger",
+          "test": "grill::volume::retire::tests::owned_volume_removal_requires_explicit_selection_and_preserves_unrelated_data",
+          "requires": [
+            "portable-linux"
+          ],
+          "sources": [
+            "src/grill/volume/retire.rs"
+          ]
+        },
+        {
+          "id": "issue-2121-removing_a_loop_volume_unmounts_it_and_deletes_its_image",
+          "binary": "reliaburger",
+          "test": "grill::volume::retire::tests::removing_a_loop_volume_unmounts_it_and_deletes_its_image",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume/retire.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-529",
       "issue": 529,
       "promise": "Artifact signing credentials remain useful beyond the ordinary short-lived TLS leaf window.",
@@ -4753,6 +4791,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-runc_cron-runc_a_one_node_clusters_minute_cron_job_succeeds",
+          "binary": "reliaburger::runc_cron",
+          "test": "runc_a_one_node_clusters_minute_cron_job_succeeds",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/runc_cron.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-build-buildah_build_lands_in_the_catalog",
           "binary": "reliaburger::build",
           "test": "buildah_build_lands_in_the_catalog",
@@ -5130,6 +5179,39 @@
           "id": "legacy-ci-reliaburger-ebpf-a_sidecar_is_held_to_its_apps_namespace",
           "binary": "reliaburger::ebpf",
           "test": "a_sidecar_is_held_to_its_apps_namespace",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-a_sidecar_is_held_to_its_apps_egress_allowlist",
+          "binary": "reliaburger::ebpf",
+          "test": "a_sidecar_is_held_to_its_apps_egress_allowlist",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup",
+          "binary": "reliaburger::ebpf",
+          "test": "a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere",
+          "binary": "reliaburger::ebpf",
+          "test": "no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere",
           "requires": [
             "linux-root-storage"
           ],
@@ -6084,6 +6166,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-grill-runc-tests-runc_sidecar_keeps_its_apps_network_until_it_exits",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_sidecar_keeps_its_apps_network_until_it_exits",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-grill-runc-tests-runc_a_container_cannot_use_a_network_capability_or_make_device_nodes",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_a_container_cannot_use_a_network_capability_or_make_device_nodes",
@@ -6499,6 +6592,17 @@
           "id": "legacy-ci-reliaburger-placement-a_scale_through_a_follower_converges_until_the_file_is_applied_again",
           "binary": "reliaburger::placement",
           "test": "a_scale_through_a_follower_converges_until_the_file_is_applied_again",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-placement-a_scale_leaves_the_running_replicas_alone",
+          "binary": "reliaburger::placement",
+          "test": "a_scale_leaves_the_running_replicas_alone",
           "requires": [
             "cluster-tests"
           ],
@@ -9321,6 +9425,33 @@
       ]
     },
     {
+      "id": "issue-3070-orphaned-host-workload-does-not-stop-the-node",
+      "issue": 3070,
+      "promise": "A host workload whose process owner died while it still runs (killed with Bun's unit, or by the OOM killer) is killed through its own cgroup and its launch retired at the next look, so Bun's startup adopts nothing from it and starts, rather than refusing and crash-looping the whole node.",
+      "supported_paths": [
+        "Rootful Linux with cgroup v2, where the owner's gate puts the workload in its instance's cgroup"
+      ],
+      "cases": [
+        {
+          "id": "issue-3070-cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts",
+          "binary": "reliaburger::process_recovery",
+          "test": "cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/process_recovery.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "Without a workload cgroup (macOS, rootless, cgroup v1) the launch still refuses and Bun's startup stops, naming the process group to stop by hand."
+      ],
+      "boundaries": [
+        "Retirement still needs the process group to be gone as well as the cgroup to be empty; a group that outlives its cgroup's kill for 2 s still refuses."
+      ]
+    },
+    {
       "id": "issue-697-image_survives_loss_of_the_pushing_node",
       "issue": 697,
       "promise": "A pushed image survives losing the node it was pushed to: heal counts only live copies and re-replicates from a survivor.",
@@ -9505,7 +9636,76 @@
         "Re-applying the identical failed spec keeps RolloutFailed; only a different spec clears it."
       ],
       "boundaries": [
-        "Rollout progress comes from node reports; full leader-coordinated rollouts with a cluster-wide budget are not claimed."
+        "Rollout progress comes from node reports; the cluster-wide budget held in Raft is issue-1776-leader-coordinated-rollouts."
+      ]
+    },
+    {
+      "id": "issue-1776-leader-coordinated-rollouts",
+      "issue": 1776,
+      "promise": "The leader runs each rollout within one cluster-wide surge and unavailable budget held in Raft: a leader killed mid-rollout is replaced by one that finishes the same rollout without rolling a node twice, and a newer spec applied mid-rollout supersedes it and ends at the newer version on every node.",
+      "supported_paths": [
+        "Three-node ProcessGrill clusters wired as bun --cluster runs"
+      ],
+      "cases": [
+        {
+          "id": "issue-1776-a_rollout_finishes_once_through_a_leader_kill",
+          "binary": "reliaburger::placement",
+          "test": "a_rollout_finishes_once_through_a_leader_kill",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        },
+        {
+          "id": "issue-1776-a_superseding_deploy_mid_rollout_ends_at_the_newer_version",
+          "binary": "reliaburger::placement",
+          "test": "a_superseding_deploy_mid_rollout_ends_at_the_newer_version",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "The council refuses a rollout advance planned from an older record, one for a spec that is no longer current, and one whose steps spend more surge than the budget."
+      ],
+      "boundaries": [
+        "The budget-never-exceeded property is a unit proptest over the leader's planner and the council's apply; the cluster tests cover a leader kill and a superseding deploy, not every failure.",
+        "The node that was killed may take a second step after it restarts; every other node takes one."
+      ]
+    },
+    {
+      "id": "issue-2951-replace-never-healthy-in-place",
+      "issue": 2951,
+      "promise": "A deploy over replicas that never became healthy replaces them in place: each node stops them before it starts the new ones, so it never runs a new replica beside an old one, and nothing is rolled back or marked RolloutFailed.",
+      "supported_paths": [
+        "Three-node ProcessGrill clusters wired as bun --cluster runs"
+      ],
+      "cases": [
+        {
+          "id": "issue-2951-a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place",
+          "binary": "reliaburger::placement",
+          "test": "a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A replica that was ready once, even one that has failed since, is rolled over as before."
+      ],
+      "boundaries": [
+        "The room-for-one capacity case needs resource requests, which ProcessGrill refuses, so the agent unit tests cover it with a runc mock grill."
       ]
     },
     {
@@ -9616,6 +9816,128 @@
       ],
       "boundaries": [
         "No upgrade orchestrator runs in the in-process cluster, so the upgrade's mark comes from its UpgradeStart entry alone; the orchestrator's own steps write theirs the same way, through UpgradeUpdate, which the state machine tests pin."
+      ]
+    },
+    {
+      "id": "issue-656-drain-one-node-of-three",
+      "issue": 656,
+      "promise": "Draining a node moves each replica of an app that can restart elsewhere to another node, starting the replacement before it stops the old one, so the app's committed placements never fall below its replica count, and a leader that takes over mid-drain keeps the drained replica until a replacement serves; the drain reports the node drained only once the node's own report shows the moved replicas gone, the node stays cordoned until it is uncordoned, and then it takes new work again.",
+      "supported_paths": [
+        "In-process clusters on the real cluster runtime, with process apps, and the drain and its end written straight to the council as the API writes them"
+      ],
+      "cases": [
+        {
+          "id": "issue-656-draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again",
+          "binary": "reliaburger::cluster_failover",
+          "test": "draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/cluster/drain.rs",
+            "src/cluster/orchestrate.rs"
+          ]
+        },
+        {
+          "id": "issue-656-a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves",
+          "binary": "reliaburger::cluster_failover",
+          "test": "a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/cluster/drain.rs",
+            "src/cluster/orchestrate.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A workload whose data is on the node (a managed volume or a host path) blocks the drain by name and is never stopped unless the drain is forced; the unit tests in src/cluster/orchestrate.rs and src/cluster/drain.rs pin it, since process apps can't have volumes."
+      ],
+      "boundaries": [
+        "The availability budget is each app's replica count less its deploy's max_unavailable, shared with the app's rolling deploys (issue-3098-drain-and-rollout-share-one-budget).",
+        "The API routes and the relish commands are covered by the API and CLI unit tests, not by this case."
+      ]
+    },
+    {
+      "id": "issue-3098-drain-and-rollout-share-one-budget",
+      "issue": 3098,
+      "promise": "A drain and a rolling deploy of the same app spend one max_unavailable: the leader commits a step in the council for every replica either may stop, so with a budget of one, at least all but one of the app's replicas keep running while a node is drained mid-rollout, also when the leader is killed with a step in flight; once new instances can serve, the drain finishes, the rollout completes on the new version and no step is left.",
+      "supported_paths": [
+        "In-process four-node clusters on the real cluster runtime, with process apps, a tcp check against a listener the test opens and closes, and the drain and the new spec written straight to the council"
+      ],
+      "cases": [
+        {
+          "id": "issue-3098-a_drain_and_a_rolling_deploy_spend_one_availability_budget",
+          "binary": "reliaburger::cluster_failover",
+          "test": "a_drain_and_a_rolling_deploy_spend_one_availability_budget",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/cluster/drain.rs",
+            "src/cluster/rollout.rs",
+            "src/cluster/orchestrate.rs",
+            "src/meat/deploy_types.rs"
+          ]
+        },
+        {
+          "id": "issue-3098-a_leader_killed_mid_drain_and_rollout_does_not_spend_the_budget_twice",
+          "binary": "reliaburger::cluster_failover",
+          "test": "a_leader_killed_mid_drain_and_rollout_does_not_spend_the_budget_twice",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/cluster/drain.rs",
+            "src/cluster/rollout.rs",
+            "src/cluster/orchestrate.rs",
+            "src/meat/deploy_types.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "An app that never released a version is gated by a rollout budget only while some node serves another version (#2951); with nothing serving, its next spec reaches every node at once, drain or none."
+      ],
+      "boundaries": [
+        "Which of the two takes the one replica first depends on timing; both cases accept either and check the floor and the council's steps at every sample. The planners' unit and property tests in src/cluster/rollout.rs and src/cluster/drain.rs pin each order.",
+        "A drain's steps spend max_unavailable only; its surge isn't counted against max_surge."
+      ]
+    },
+    {
+      "id": "issue-3098-drain-waits-for-requeued-chunks",
+      "issue": 3098,
+      "promise": "A drain takes a bulk run's chunks back from the drained node, the node stops their processes, and the drain's status reports the node drained only once it has: every process the node ran for those chunks is gone by then. Job tasks never appear in the node's state report, so the status reads the node's own count of live chunks, and names the run while the node still runs its chunks. Uncordoning the node gives it the run's queued chunks again.",
+      "supported_paths": [
+        "In-process clusters on the real cluster runtime, with a task array of real host processes run through the agent's process runtime, drained, read and uncordoned through the API routes with an admin token"
+      ],
+      "cases": [
+        {
+          "id": "issue-3098-a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_back",
+          "binary": "reliaburger::cluster_task_arrays",
+          "test": "a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_back",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_task_arrays.rs",
+            "src/cluster/drain.rs",
+            "src/bun/api/drain.rs",
+            "src/bun/task_array_node.rs",
+            "src/bun/task_array_leader.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A single-attempt run's chunks are not taken back: the drain waits for them, which the task-array leader's unit tests pin."
+      ],
+      "boundaries": [
+        "Host processes only: tasks in runc containers and reusable executors go through the same take-back and the same count, but no case here runs them.",
+        "A leader change between the requeue and the node's answer is covered by the leader's unit test of the count, not by this case."
       ]
     },
     {
@@ -10219,6 +10541,35 @@
             "src/bun/api/exec_session.rs"
           ]
         }
+      ]
+    },
+    {
+      "id": "issue-657-cold-moves",
+      "issue": 657,
+      "promise": "A cold move carries one replica with no volume from its node to another: the council's move record walks its phases, the source fences and stops the replica before the target starts it, the replica never runs on two nodes at once, it keeps its ordinal, and the move ends completed.",
+      "supported_paths": [
+        "Three-node ProcessGrill clusters wired as bun --cluster runs"
+      ],
+      "cases": [
+        {
+          "id": "issue-657-a_cold_move_carries_a_replica_to_another_node",
+          "binary": "reliaburger::placement",
+          "test": "a_cold_move_carries_a_replica_to_another_node",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "The council refuses a move of an app with a managed volume (step 2), a host path, a daemon set, a rollout in flight, a replica already moving or needing recovery, a retired or cordoned target, and a cancel after activation."
+      ],
+      "boundaries": [
+        "At most one generation running, no stale replay and activation only after the source's fence are a unit property test (spike S12) over the real record, plans, node decisions and fence; the cluster test covers one move with nothing going wrong.",
+        "Volumes don't move yet: that is step 2 of #657."
       ]
     }
   ]

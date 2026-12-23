@@ -23,6 +23,7 @@ from pathlib import Path
 import random
 import re
 import signal
+import socketserver
 import sqlite3
 import subprocess
 import sys
@@ -406,22 +407,30 @@ def serve(path, token, address, port):
                 now = int(time.time()); ledger.expire(now); ledger.accept(pieces[2], int(pieces[3]), now,boot,ticks)
             except (ValueError, sqlite3.Error): self.send_error(409); return
             self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
-    # Each operation has a strict socket deadline; threads cannot linger indefinitely.
-    class Server(ThreadingHTTPServer):
-        daemon_threads = True
-        slots = threading.BoundedSemaphore(32)
-        def process_request(self, request, peer):
-            if not self.slots.acquire(blocking=False):
-                self.shutdown_request(request); return
-            try: super().process_request(request, peer)
-            except BaseException:
-                self.slots.release(); raise
-        def process_request_thread(self, request, peer):
-            try: super().process_request_thread(request, peer)
-            finally: self.slots.release()
-        def get_request(self):
-            connection, peer = super().get_request(); connection.settimeout(3); return connection, peer
-    Server((address, port), Handler).serve_forever()
+    LedgerServer((address, port), Handler).serve_forever()
+
+
+# Each operation has a strict socket deadline; threads cannot linger indefinitely.
+class LedgerServer(ThreadingHTTPServer):
+    daemon_threads = True
+    slots = threading.BoundedSemaphore(32)
+    def server_bind(self):
+        # HTTPServer's own looks up the address's name before it listens, which
+        # took 35 s on one host (#3051). This file is copied alone into the
+        # guests, so it can't import no_lookup_http.py.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+    def process_request(self, request, peer):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request); return
+        try: super().process_request(request, peer)
+        except BaseException:
+            self.slots.release(); raise
+    def process_request_thread(self, request, peer):
+        try: super().process_request_thread(request, peer)
+        finally: self.slots.release()
+    def get_request(self):
+        connection, peer = super().get_request(); connection.settimeout(3); return connection, peer
 
 
 class Campaign:

@@ -2532,27 +2532,176 @@ pub async fn history(app: &str, namespace: &str, output: OutputFormat) -> Result
         eprintln!("warning: history incomplete: {warning}");
     }
     let entries = &view.history;
+    // Machine output names both halves: every node's deploys, and the
+    // council's cluster-wide rollouts with their steps (#1776).
+    let both = HistoryOutput {
+        history: entries,
+        rollouts: &view.rollouts,
+        in_flight: view.rollout_in_flight.as_ref(),
+        waiting_on: &view.rollout_waiting_on,
+    };
+    let any_rollout = !view.rollouts.is_empty() || view.rollout_in_flight.is_some();
 
     match output {
         OutputFormat::Human => {
-            if entries.is_empty() {
+            if entries.is_empty() && !any_rollout {
                 println!("no deploy history for {app} in namespace {namespace}");
-            } else {
+            }
+            if !entries.is_empty() {
                 print!("{}", render_history_table(entries));
+            }
+            if any_rollout {
+                if !entries.is_empty() {
+                    println!();
+                }
+                print!(
+                    "{}",
+                    render_rollouts(&view.rollouts, view.rollout_in_flight.as_ref())
+                );
+                print!("{}", render_rollout_waits(&view.rollout_waiting_on));
             }
         }
         OutputFormat::Json => {
-            let json =
-                serde_json::to_string_pretty(&entries).map_err(RelishError::SerialiseJson)?;
+            let json = serde_json::to_string_pretty(&both).map_err(RelishError::SerialiseJson)?;
             println!("{json}");
         }
         OutputFormat::Yaml => {
-            let yaml = yaml_serde::to_string(&entries).map_err(RelishError::SerialiseYaml)?;
+            let yaml = yaml_serde::to_string(&both).map_err(RelishError::SerialiseYaml)?;
             print!("{yaml}");
         }
     }
 
     Ok(())
+}
+
+/// What `relish history -o json` prints.
+#[derive(Debug, serde::Serialize)]
+struct HistoryOutput<'a> {
+    /// One entry per node per deploy.
+    history:
+        &'a [crate::bun::cluster_view::NodeTagged<crate::meat::deploy_types::DeployHistoryEntry>],
+    /// The council's ended rollouts, oldest first, as summaries (#3077).
+    rollouts: &'a [crate::meat::deploy_types::RolloutSummary],
+    /// The rollout in flight, with its steps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    in_flight: Option<&'a crate::meat::deploy_types::ClusterRollout>,
+    /// Steps of the rollout in flight held by nodes out of the cluster.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    waiting_on: &'a [crate::cluster::rollout::RolloutWait],
+}
+
+/// One line per node a rollout waits on, naming the remedy: a step held
+/// by a node out of the cluster (#3082), or a node a drain is emptying
+/// (#3098). Empty when there's none.
+fn render_rollout_waits(waits: &[crate::cluster::rollout::RolloutWait]) -> String {
+    use crate::cluster::rollout::RolloutWaitReason;
+    waits
+        .iter()
+        .map(|wait| {
+            let node = &wait.node;
+            if wait.reason == RolloutWaitReason::Drain {
+                return format!(
+                    "rollout {} waits for the drain of {node} (started {}): its replicas \
+                     reach the new version by moving off it; `relish drain status {node}` \
+                     says what's left, and `relish uncordon {node}` rolls them where they \
+                     are\n",
+                    wait.rollout,
+                    rfc3339(wait.granted_at_unix_ms / 1000).unwrap_or_else(|| "-".to_string())
+                );
+            }
+            format!(
+                "rollout {} waits on {node}, which is out of the cluster (step granted {}): \
+                 bring it back, or `relish decommission-node {node} --workloads-stopped \
+                 --reason <why>` so its replicas move and the step ends\n",
+                wait.rollout,
+                rfc3339(wait.granted_at_unix_ms / 1000).unwrap_or_else(|| "-".to_string())
+            )
+        })
+        .collect()
+}
+
+/// The council's rollouts of an app (#1776), oldest first: a line per
+/// ended rollout with how many steps it took (the council keeps a summary,
+/// #3077), then the one in flight with a line per step.
+fn render_rollouts(
+    ended: &[crate::meat::deploy_types::RolloutSummary],
+    in_flight: Option<&crate::meat::deploy_types::ClusterRollout>,
+) -> String {
+    use crate::meat::deploy_types::{RolloutKind, RolloutOutcome};
+    let when = |unix_ms: u64| rfc3339(unix_ms / 1000).unwrap_or_else(|| "-".to_string());
+    let kind_of = |kind: RolloutKind| match kind {
+        RolloutKind::Deploy => "deploy",
+        RolloutKind::Rollback => "rollback",
+    };
+    let version_of = |image: &Option<String>, fingerprint: &str| -> String {
+        image
+            .clone()
+            .unwrap_or_else(|| fingerprint.chars().take(12).collect())
+    };
+    let mut out = format!(
+        "{:<8} {:<9} {:<24} {:<11} {:<22} {}\n",
+        "ROLLOUT", "KIND", "VERSION", "OUTCOME", "STARTED", "BUDGET"
+    );
+    for rollout in ended {
+        let outcome = match rollout.outcome {
+            RolloutOutcome::Completed => "completed",
+            RolloutOutcome::Superseded => "superseded",
+            RolloutOutcome::Failed => "failed",
+        };
+        out.push_str(&format!(
+            "{:<8} {:<9} {:<24} {:<11} {:<22} surge {}, unavailable {}\n",
+            rollout.id,
+            kind_of(rollout.kind),
+            version_of(&rollout.image, &rollout.fingerprint),
+            outcome,
+            when(rollout.started_at_unix_ms),
+            rollout.budget.max_surge,
+            rollout.budget.max_unavailable,
+        ));
+        out.push_str(&format!(
+            "  {} steps on {} nodes\n",
+            rollout.steps, rollout.nodes
+        ));
+    }
+    if let Some(rollout) = in_flight {
+        let version = |fingerprint: &str| -> String {
+            if fingerprint == rollout.fingerprint {
+                return version_of(&rollout.image, fingerprint);
+            }
+            fingerprint.chars().take(12).collect()
+        };
+        out.push_str(&format!(
+            "{:<8} {:<9} {:<24} {:<11} {:<22} surge {}, unavailable {}\n",
+            rollout.id,
+            kind_of(rollout.kind),
+            version(&rollout.fingerprint),
+            "in flight",
+            when(rollout.started_at_unix_ms),
+            rollout.budget.max_surge,
+            rollout.budget.max_unavailable,
+        ));
+        if rollout.steps_dropped > 0 {
+            out.push_str(&format!(
+                "  ({} earlier steps not kept)\n",
+                rollout.steps_dropped
+            ));
+        }
+        for step in &rollout.steps {
+            let finished = step
+                .finished_at_unix_ms
+                .map_or_else(|| "in flight".to_string(), when);
+            out.push_str(&format!(
+                "  step {:<16} to {:<21} surge {} unavailable {}  granted {}  finished {}\n",
+                step.node,
+                version(&step.fingerprint),
+                step.surge,
+                step.unavailable,
+                when(step.granted_at_unix_ms),
+                finished,
+            ));
+        }
+    }
+    out
 }
 
 /// `relish history` as a table: one row per node that rolled each deploy out.
@@ -6008,6 +6157,94 @@ mod tests {
             .unwrap();
         server.abort();
         assert_eq!((copied.files, copied.bytes), (0, 0));
+    }
+
+    #[test]
+    fn history_names_a_step_held_by_a_node_out_of_the_cluster() {
+        let text = super::render_rollout_waits(&[crate::cluster::rollout::RolloutWait {
+            node: "node-2".into(),
+            rollout: 4,
+            granted_at_unix_ms: 0,
+            reason: Default::default(),
+        }]);
+        assert!(text.starts_with("rollout 4 waits on node-2, which is out of the cluster"));
+        assert!(text.contains("relish decommission-node node-2"));
+        assert_eq!(super::render_rollout_waits(&[]), "");
+        // #3098: a node a drain is emptying gets no step; history says so.
+        let text = super::render_rollout_waits(&[crate::cluster::rollout::RolloutWait {
+            node: "node-3".into(),
+            rollout: 4,
+            granted_at_unix_ms: 0,
+            reason: crate::cluster::rollout::RolloutWaitReason::Drain,
+        }]);
+        assert!(
+            text.starts_with("rollout 4 waits for the drain of node-3"),
+            "{text}"
+        );
+        assert!(text.contains("relish drain status node-3"));
+    }
+
+    #[test]
+    fn history_shows_ended_rollouts_as_summaries_and_the_one_in_flight_with_its_steps() {
+        use crate::meat::deploy_types::{
+            ClusterRollout, NodeStep, RolloutBudget, RolloutKind, RolloutOutcome, RolloutSummary,
+        };
+        let budget = RolloutBudget {
+            max_surge: 1,
+            max_unavailable: 0,
+        };
+        let step = |node: &str, fingerprint: &str, finished: Option<u64>| NodeStep {
+            node: node.into(),
+            fingerprint: fingerprint.into(),
+            surge: 1,
+            unavailable: 0,
+            granted_at_unix_ms: 1_000,
+            finished_at_unix_ms: finished,
+        };
+        let ended = RolloutSummary {
+            id: 1,
+            fingerprint: "aaaaaaaaaaaaaaaa".into(),
+            image: Some("web:v2".into()),
+            kind: RolloutKind::Deploy,
+            budget,
+            started_at_unix_ms: 1_000,
+            finished_at_unix_ms: 4_000,
+            outcome: RolloutOutcome::Superseded,
+            steps: 3,
+            nodes: 2,
+        };
+        let in_flight = ClusterRollout {
+            id: 2,
+            fingerprint: "bbbbbbbbbbbbbbbb".into(),
+            image: Some("web:v3".into()),
+            kind: RolloutKind::Deploy,
+            budget,
+            started_at_unix_ms: 4_000,
+            steps: vec![
+                step("node-1", "aaaaaaaaaaaaaaaa", Some(5_000)),
+                step("node-2", "bbbbbbbbbbbbbbbb", None),
+            ],
+            steps_dropped: 0,
+            outcome: None,
+            finished_at_unix_ms: None,
+        };
+        let text = super::render_rollouts(&[ended], Some(&in_flight));
+        let lines: Vec<Vec<&str>> = text
+            .lines()
+            .map(|line| line.split_whitespace().collect())
+            .collect();
+        assert_eq!(
+            lines[0],
+            ["ROLLOUT", "KIND", "VERSION", "OUTCOME", "STARTED", "BUDGET"]
+        );
+        assert_eq!(&lines[1][..4], ["1", "deploy", "web:v2", "superseded"]);
+        // An ended rollout keeps a summary, not its steps (#3077).
+        assert_eq!(&lines[2], &["3", "steps", "on", "2", "nodes"]);
+        assert_eq!(&lines[3][..5], ["2", "deploy", "web:v3", "in", "flight"]);
+        // A step of another version names its own.
+        assert_eq!(&lines[4][..4], ["step", "node-1", "to", "aaaaaaaaaaaa"]);
+        assert_eq!(&lines[5][..4], ["step", "node-2", "to", "web:v3"]);
+        assert_eq!(lines[5].last(), Some(&"flight"));
     }
 
     #[test]

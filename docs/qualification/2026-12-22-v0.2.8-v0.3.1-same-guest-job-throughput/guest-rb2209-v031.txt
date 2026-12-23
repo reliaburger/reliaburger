@@ -1,0 +1,32 @@
+Linux lima-rb2209-v031 7.0.0-34-generic #34-Ubuntu SMP PREEMPT_DYNAMIC Wed Sep  2 14:34:54 UTC 2026 aarch64 GNU/Linux
+PRETTY_NAME="Ubuntu 26.04.1 LTS"
+NAME="Ubuntu"
+VERSION_ID="26.04"
+VERSION="26.04.1 LTS (Resolute Raccoon)"
+VERSION_CODENAME=resolute
+ID=ubuntu
+ID_LIKE=debian
+HOME_URL="https://www.ubuntu.com/"
+SUPPORT_URL="https://help.ubuntu.com/"
+BUG_REPORT_URL="https://bugs.launchpad.net/ubuntu/"
+PRIVACY_POLICY_URL="https://www.ubuntu.com/legal/terms-and-policies/privacy-policy"
+UBUNTU_CODENAME=resolute
+LOGO=ubuntu-logo
+4
+               total        used        free      shared  buff/cache   available
+Mem:            7914         576        6097           1        1412        7337
+Swap:              0           0           0
+{
+  "arch": "aarch64",
+  "packages": {
+    "btrfs-progs": "6.17.1-1build1",
+    "buildah": "1.42.1+ds1-2build1",
+    "iproute2": "6.19.0-1ubuntu1.1",
+    "iptables": "1.8.11-2ubuntu3",
+    "nftables": "1.1.6-1",
+    "runc": "1.4.0-0ubuntu1",
+    "uidmap": "1:4.17.4-2ubuntu3"
+  },
+  "schema": 1,
+  "source_sha256": "63a93bd5a8d76e33b15ceb5daa3657bd79be804748051ab178e643b0f5da22e7"
+}

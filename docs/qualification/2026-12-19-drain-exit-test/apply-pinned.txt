@@ -1,0 +1,5 @@
+  app.dq-files: host path /srv/reliaburger-drain-qualify is mounted only on a node whose [storage] allowed_host_paths lists a prefix covering it
+  app dq-db: committed to the cluster
+  app dq-files: committed to the cluster
+  app dq-solo: committed to the cluster
+applied 3 app(s); the scheduler places them now (watch with `relish apps`)

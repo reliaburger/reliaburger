@@ -79,9 +79,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 .await;
             return;
         }
-        if let Some((namespace, app)) = self.restoring_target(&config) {
+        if let Some((namespace, app, operation)) = self.blocked_target(&config) {
             let message = format!(
-                "volumes of {namespace}/{app} are being restored from a snapshot; retry once the restore finishes"
+                "volumes of {namespace}/{app} are {}; retry once that finishes",
+                operation.describe()
             );
             // LOOP-INLINE: one of the first events on the caller's fresh channel; never waits
             let _ = events
@@ -676,6 +677,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         if let Some(instance) = self.supervisor.get_instance_mut(instance_id) {
             instance.container_ip = evidence.container_ip;
             instance.state = state;
+            instance.became_ready |= state == ContainerState::Running;
             if state == ContainerState::HealthWait {
                 // Its startup window starts now (#634).
                 instance.health_counters.start_startup(Instant::now());
@@ -741,6 +743,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 identity_mount: None,
                 launch_failure: None,
                 restart_cause: None,
+                became_ready: false,
             },
         );
         self.supervisor
@@ -970,6 +973,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     identity_mount,
                     launch_failure: None,
                     restart_cause: None,
+                    became_ready: false,
                 },
             );
         }

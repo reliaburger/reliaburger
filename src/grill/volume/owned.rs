@@ -396,7 +396,7 @@ pub(super) fn prepare(
 }
 
 /// Commands run only in spawn_blocking; all writes retain their durable intent.
-fn run(program: &str, arguments: &[&std::ffi::OsStr]) -> Result<(), VolumeError> {
+pub(super) fn run(program: &str, arguments: &[&std::ffi::OsStr]) -> Result<(), VolumeError> {
     use std::io::{Seek, SeekFrom};
     use std::process::{Command, Stdio};
     let mut diagnostics = tempfile::tempfile()?;
@@ -459,8 +459,8 @@ fn run(program: &str, arguments: &[&std::ffi::OsStr]) -> Result<(), VolumeError>
 }
 
 #[derive(Debug)]
-struct Mount {
-    path: PathBuf,
+pub(super) struct Mount {
+    pub(super) path: PathBuf,
     #[cfg(target_os = "linux")]
     device: String,
     #[cfg(target_os = "linux")]
@@ -468,7 +468,7 @@ struct Mount {
 }
 
 #[cfg(target_os = "linux")]
-fn mounts() -> Result<Vec<Mount>, VolumeError> {
+pub(super) fn mounts() -> Result<Vec<Mount>, VolumeError> {
     use std::os::unix::ffi::OsStringExt;
     let mut result = Vec::new();
     for line in std::fs::read_to_string("/proc/self/mountinfo")?.lines() {
@@ -515,7 +515,7 @@ fn mounts() -> Result<Vec<Mount>, VolumeError> {
 }
 
 #[cfg(target_os = "macos")]
-fn mounts() -> Result<Vec<Mount>, VolumeError> {
+pub(super) fn mounts() -> Result<Vec<Mount>, VolumeError> {
     use std::os::unix::ffi::OsStringExt;
     // SAFETY: a null buffer asks only for the number of mounted filesystems.
     let count = unsafe { nix::libc::getfsstat(std::ptr::null_mut(), 0, nix::libc::MNT_NOWAIT) };
@@ -568,7 +568,7 @@ fn mounts() -> Result<Vec<Mount>, VolumeError> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn mounts() -> Result<Vec<Mount>, VolumeError> {
+pub(super) fn mounts() -> Result<Vec<Mount>, VolumeError> {
     Err(refuse(
         "test storage retirement is unsupported on this platform",
     ))

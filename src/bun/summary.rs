@@ -253,16 +253,18 @@ pub struct NodesSection {
     /// Nodes that left the cluster.
     pub left: u32,
     /// Alive nodes the cordon record holds (taking no new work), for any
-    /// reason (#2106).
+    /// reason (#2106). The `cordoned_by_*` counts split them by reason; a
+    /// node held for two reasons counts under both.
     pub cordoned: u32,
-    /// Of those, the ones an operator cordoned. A node cordoned for two
-    /// reasons counts under both.
+    /// By an operator.
     pub cordoned_by_operator: u32,
-    /// Of those, the ones a bun upgrade cordoned.
+    /// By a drain (#656).
+    pub cordoned_by_drain: u32,
+    /// By a bun upgrade.
     pub cordoned_by_upgrade: u32,
-    /// Of those, the ones an OS rollout cordoned (#2119).
+    /// By an OS rollout (#2119).
     pub cordoned_by_os_rollout: u32,
-    /// Of those, the ones a node-drain fault cordoned.
+    /// By a node-drain fault.
     pub cordoned_by_fault: u32,
     /// Nodes with a data path at least [`DISK_PRESSURE_PERCENT`] full.
     // Among those whose usage sample arrived.
@@ -638,6 +640,13 @@ pub struct InstancesSection {
     pub desired: u32,
     /// Instances in any other state (starting, failed, stopped).
     pub not_running: u32,
+    /// Sidecars running beside instances whose process is up (#1315).
+    #[serde(default)]
+    pub sidecars_running: u32,
+    /// Sidecars down beside instances whose process is up: in backoff,
+    /// restarting, or refused (#1315).
+    #[serde(default)]
+    pub sidecars_down: u32,
 }
 
 /// Run-to-completion jobs: runs by state and the tasks behind them.
@@ -960,6 +969,50 @@ pub struct AppInstances {
     pub running: u32,
     /// Instances in any other state.
     pub not_running: u32,
+    /// Sidecars running beside its instances whose process is up (#1315).
+    #[serde(default)]
+    pub sidecars_running: u32,
+    /// Sidecars down beside them: in backoff, restarting or refused.
+    #[serde(default)]
+    pub sidecars_down: u32,
+}
+
+/// `statuses`, a node's instances, counted per app, with the sidecars
+/// beside each instance whose process is up (#1315). A sidecar beside an
+/// instance that isn't up follows its instance, so it isn't counted, and
+/// one still starting with its instance is neither running nor down.
+pub fn count_app_instances(statuses: Vec<crate::bun::agent::InstanceStatus>) -> Vec<AppInstances> {
+    use crate::bun::agent::SidecarState;
+    let mut apps: std::collections::BTreeMap<(String, String), AppInstances> = Default::default();
+    for status in statuses {
+        let entry = apps
+            .entry((status.namespace.clone(), status.app_name.clone()))
+            .or_insert_with(|| AppInstances {
+                app: status.app_name.clone(),
+                namespace: status.namespace.clone(),
+                running: 0,
+                not_running: 0,
+                sidecars_running: 0,
+                sidecars_down: 0,
+            });
+        if status.is_ready() {
+            entry.running += 1;
+        } else {
+            entry.not_running += 1;
+        }
+        if !status.has_live_process() {
+            continue;
+        }
+        for sidecar in &status.sidecars {
+            match sidecar.state {
+                SidecarState::Running => entry.sidecars_running += 1,
+                SidecarState::Backoff | SidecarState::Restarting => entry.sidecars_down += 1,
+                SidecarState::Stopped if sidecar.refused.is_some() => entry.sidecars_down += 1,
+                SidecarState::Starting | SidecarState::Stopped => {}
+            }
+        }
+    }
+    apps.into_values().collect()
 }
 
 /// A node's newest node-level metrics.
@@ -1252,6 +1305,7 @@ fn nodes_section(
         left: state("left"),
         cordoned: cordoned(|node| node.cordoned),
         cordoned_by_operator: cordoned(|node| node.cordoned_for(CordonReason::Operator)),
+        cordoned_by_drain: cordoned(|node| node.cordoned_for(CordonReason::Drain)),
         cordoned_by_upgrade: cordoned(|node| node.cordoned_for(CordonReason::Upgrade)),
         cordoned_by_os_rollout: cordoned(|node| node.cordoned_for(CordonReason::OsRollout)),
         cordoned_by_fault: cordoned(|node| node.cordoned_for(CordonReason::Fault)),
@@ -1535,7 +1589,9 @@ fn instances_section(
     InstancesSection {
         running: apps.clone().map(|app| app.running).sum(),
         desired: desired.iter().map(|app| app.desired_replicas).sum(),
-        not_running: apps.map(|app| app.not_running).sum(),
+        not_running: apps.clone().map(|app| app.not_running).sum(),
+        sidecars_running: apps.clone().map(|app| app.sidecars_running).sum(),
+        sidecars_down: apps.map(|app| app.sidecars_down).sum(),
     }
 }
 
@@ -1977,6 +2033,8 @@ mod tests {
                     namespace: "default".to_string(),
                     running: *running,
                     not_running: 0,
+                    sidecars_running: 0,
+                    sidecars_down: 0,
                 })
                 .collect(),
             newest_log_unix_ms: Some(NOW_MS - 2_000),
@@ -2007,7 +2065,10 @@ mod tests {
             volume_home_away: None,
             unschedulable: None,
             volume_homes: Vec::new(),
+            managed_volumes: Vec::new(),
+            stopped: false,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             owner: None,
             cpu_autoscale: None,
         }
@@ -2054,6 +2115,54 @@ mod tests {
     }
 
     /// Three healthy nodes, each running one replica of `api` and `web`.
+    /// #1315: each node counts its sidecars beside the instances that run,
+    /// and the section adds them up. One beside an instance that isn't
+    /// running follows its instance, so it isn't counted.
+    #[test]
+    fn the_instances_section_counts_the_sidecars_beside_running_instances() {
+        use crate::bun::agent::{SidecarState, SidecarStatus};
+        let sidecar = |name: &str, state: SidecarState| SidecarStatus {
+            name: name.to_string(),
+            id: format!("default__web-0__sidecar-{name}"),
+            state,
+            restart_count: 0,
+            refused: None,
+        };
+        let instance = |state: &str| crate::bun::agent::InstanceStatus {
+            id: "default__web-0".to_string(),
+            app_name: "web".to_string(),
+            namespace: "default".to_string(),
+            state: state.to_string(),
+            runtime_state: None,
+            restart_count: 0,
+            host_port: None,
+            exit_code: None,
+            pid: None,
+            runtime_unknown: false,
+            status_age_ms: None,
+            age_seconds: None,
+            reason: None,
+            image: None,
+            data_on_node: false,
+            sidecars: Vec::new(),
+            health: None,
+        };
+        let mut ready = instance("ready");
+        ready.sidecars = vec![
+            sidecar("proxy", SidecarState::Running),
+            sidecar("logs", SidecarState::Backoff),
+        ];
+        let mut stopped = instance("failed");
+        stopped.sidecars = vec![sidecar("proxy", SidecarState::Stopped)];
+        let counted = count_app_instances(vec![ready, stopped]);
+        assert_eq!(counted.len(), 1);
+        assert_eq!((counted[0].running, counted[0].not_running), (1, 1));
+        assert_eq!(
+            (counted[0].sidecars_running, counted[0].sidecars_down),
+            (1, 1)
+        );
+    }
+
     fn healthy() -> SummaryInputs {
         SummaryInputs {
             now_unix_ms: NOW_MS,
@@ -2478,6 +2587,7 @@ mod tests {
                 left: 0,
                 cordoned: 1,
                 cordoned_by_operator: 0,
+                cordoned_by_drain: 0,
                 cordoned_by_upgrade: 1,
                 cordoned_by_os_rollout: 0,
                 cordoned_by_fault: 0,
@@ -2503,7 +2613,10 @@ mod tests {
         if let Ok(view) = &mut inputs.leader {
             let nodes = &mut view.capacity.as_mut().unwrap().nodes;
             nodes[2].cordoned = true;
-            nodes[2].cordoned_by = vec![mark(CordonReason::OsRollout, "OS rollout os-1")];
+            nodes[2].cordoned_by = vec![
+                mark(CordonReason::Drain, "bob"),
+                mark(CordonReason::OsRollout, "OS rollout os-1"),
+            ];
             nodes[1].cordoned = true;
             nodes[1].cordoned_by = vec![
                 mark(CordonReason::Operator, "alice"),
@@ -2515,11 +2628,12 @@ mod tests {
             (
                 nodes.cordoned,
                 nodes.cordoned_by_operator,
+                nodes.cordoned_by_drain,
                 nodes.cordoned_by_upgrade,
                 nodes.cordoned_by_os_rollout,
                 nodes.cordoned_by_fault,
             ),
-            (2, 1, 0, 1, 1)
+            (2, 1, 1, 0, 1, 1)
         );
     }
 

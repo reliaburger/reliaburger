@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 18b2f4ed45a5227201b0eaefa37b3f65014993e55a230a25ee651982b9e9a38f # shrinks to steps = [Step { apps: [AppCase { spec: Some(0), placements: [(0, 0)], released: [0], failed: None, steps: [] }, AppCase { spec: None, placements: [], released: [], failed: None, steps: [] }, AppCase { spec: None, placements: [], released: [], failed: None, steps: [] }], reports: [Some(ReportCase { running: [(0, 0)], converged: [(0, 1)], stale: false, deadline_secs: 30 }), None, None, None, None], at_secs: 0, same_desired: false, same_reports: false }]

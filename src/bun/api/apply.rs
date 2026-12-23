@@ -902,9 +902,12 @@ pub(super) async fn cluster_apply(
                 {
                     builder = builder.header(axum::http::header::CONTENT_TYPE, content_type);
                 }
-                builder
+                let headers = response.headers().clone();
+                let mut relayed = builder
                     .body(axum::body::Body::from_stream(response.bytes_stream()))
-                    .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+                    .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+                carry_leader_audit(&headers, &mut relayed);
+                relayed
             }
             Err(_) => (
                 StatusCode::GATEWAY_TIMEOUT,
@@ -1869,10 +1872,50 @@ impl IntoResponse for NoLeaderRoute {
     }
 }
 
+/// The address of the client whose request a node forwards to the leader,
+/// so the leader's audit record names who asked rather than the node in
+/// between (#3143). The leader believes it only from a peer whose TLS client
+/// certificate proves it is a node; from anyone else it is ignored.
+pub(crate) const FORWARDED_CLIENT_HEADER: &str = "x-reliaburger-forwarded-client";
+
+/// Set by the leader on its answer to a request a peer node forwarded, once
+/// the leader has recorded the request in its own audit log. Its value names
+/// the leader. The forwarding node then records nothing itself, so the
+/// action is in the trail once (#3143). A client can't use it to hide
+/// anything: the leader's record is already written, and a node reads it
+/// only on the leader's answer, never on a request.
+pub(crate) const LEADER_AUDITED_HEADER: &str = "x-reliaburger-audited-by";
+
+/// A response extension on an answer a node relayed from the leader: the
+/// leader says it recorded the request ([`LEADER_AUDITED_HEADER`]). The
+/// audit layer reads it; it never leaves the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuditedByLeader(pub(crate) String);
+
 /// Mark `request` as forwarded to the leader, so the node that receives it
-/// never forwards it again.
+/// never forwards it again, and pass on the address of the client being
+/// served, for the leader's audit record.
 pub(crate) fn mark_leader_forwarded(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    request.header(LEADER_FORWARDED_HEADER, "1")
+    let request = request.header(LEADER_FORWARDED_HEADER, "1");
+    match crate::bun::audit::caller_address() {
+        Some(client) => request.header(FORWARDED_CLIENT_HEADER, client.to_string()),
+        None => request,
+    }
+}
+
+/// Carry the leader's [`LEADER_AUDITED_HEADER`] from `upstream`, the headers
+/// of its answer, onto `relayed`, the response this node sends its caller,
+/// as an [`AuditedByLeader`] extension. Every relay of a leader's answer to
+/// an audited route calls it.
+pub(crate) fn carry_leader_audit(upstream: &reqwest::header::HeaderMap, relayed: &mut Response) {
+    if let Some(leader) = upstream
+        .get(LEADER_AUDITED_HEADER)
+        .and_then(|value| value.to_str().ok())
+    {
+        relayed
+            .extensions_mut()
+            .insert(AuditedByLeader(leader.to_string()));
+    }
 }
 
 /// The Raft id of the leader to forward a request to, or `None` when no

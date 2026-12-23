@@ -1,0 +1,39 @@
+... check machines
+... binaries for aarch64
+[ ok ] check machines                   0.1s
+couldn't tell this machine's address; relish will need an SSH tunnel
+[ ok ] binaries for aarch64            20.3s  108.4 MiB / 116.9 MiB  11.1 MiB/s
+... install packages on node 1
+... install files on node 1
+[ ok ] install packages on node 1      11.0s
+... start node 1
+[ ok ] install files on node 1          0.6s
+... form council quorum
+[ ok ] start node 1                     0.4s
+[ ok ] form council quorum              0.0s
+... run hello through ingress
+  app hello: committed to the cluster
+[ ok ] run hello through ingress       16.2s
+where the time went (48.7s in total):
+  host checks          0.1s
+  downloads           20.3s  225.4 MiB at 11.1 MiB/s
+  node setup          12.0s
+  cluster checks      16.2s
+
+cluster servers ready in 48.7s
+  app: http://127.0.0.1
+  next: /tmp/rb2209.gAlU/home-v0.3.1/bin/relish status (every app and node)
+  next: /tmp/rb2209.gAlU/home-v0.3.1/bin/relish logs hello (the demo app's logs)
+  next: /tmp/rb2209.gAlU/home-v0.3.1/bin/relish wtf (anything that needs attention)
+  remove it: the steps are in `relish manual getting-started`
+  back up /private/tmp/rb2209.gAlU/home-v0.3.1/clusters/servers/security: it holds the cluster's master key
+  root CA: only in /private/tmp/rb2209.gAlU/home-v0.3.1/clusters/servers/security/root-ca-backup.age, which /private/tmp/rb2209.gAlU/home-v0.3.1/root-backup-keys/root-fa8ed4e37f45f0a4.age-identity opens; move both offline, apart from each other
+
+warning: the cluster is up, but relish on this machine can't reach its API at https://127.0.0.1:9117, and every relish command needs it.
+Setup couldn't tell this machine's address, so Bun on 127.0.0.1 doesn't admit it. Add the address to `operator_cidrs` in /etc/reliaburger/node.toml on 127.0.0.1, run `sudo systemctl restart reliaburger.service`, and open TCP port 9117 to it.
+Or tunnel through SSH, which needs no firewall change:
+  ssh -f -N -L 19117:127.0.0.1:9117 -p 52136 miko@127.0.0.1
+  export RELIABURGER_ENDPOINT=https://127.0.0.1:19117
+  export RELIABURGER_CA_CERT='/private/tmp/rb2209.gAlU/home-v0.3.1/clusters/servers/security/identity/root-ca.crt'
+  export RELIABURGER_TOKEN="$(cat '/private/tmp/rb2209.gAlU/home-v0.3.1/clusters/servers/security/admin.token')"
+(docs/linux-servers.md, section 5.3)
