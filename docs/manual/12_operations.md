@@ -724,7 +724,10 @@ are about under `details` (`moving`, `moving_cold`, `blocked`, `stopping`,
 12 and then counts the rest (`+288 more`); the sentence gives the full
 count, and `relish drain status` names every one. A `drained` or `ended` line
 writes out the warnings for the first three released moves and counts the
-others.
+others. A `placement.drain_moved` line that stops more than 12 replicas says
+how many and names the first 12. A replica that goes because you scaled its
+app in while its node was draining isn't recorded as moved: nothing replaced
+it.
 
 With `--move-volumes` the same drain reads differently, because `db` isn't
 blocked any more: it moves cold. Here alice drains `node-2` again, this time

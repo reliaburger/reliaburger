@@ -1131,6 +1131,43 @@ works out which leaving replicas this pass lets go and hands the decision
 back in `PassPlan::drain_moves`; the loop records it once the placements
 commit, like every other placement decision.
 
+The event's sentence is written from the placements, not from the decision.
+Our first version read the names back out of the evidence, which had already
+been cut to 200 bytes, so a move of forty replicas ended in half a name and
+an ellipsis and never said how many had stopped. `DrainMoved` carries the
+full list beside the decision. Up to twelve replicas the sentence names them
+all; past that it reads "stopped 300 replicas there (default__web-0, ...,
++288 more)".
+
+"Moved" has to be true, and one case made it false. Scale an app from three
+replicas to two while one of the three sits on a draining node. The pass
+drops that replica, and it's a replica leaving a draining node that the pass
+didn't keep, so we recorded "moved default/web off node-3". Nothing moved.
+No replacement was placed; the app just got smaller.
+
+The review suggested telling the two apart by ordinal, since a scale-in
+retires the highest ones. That works until the first drain. A replacement
+takes the lowest free ordinal while the replica it replaces still holds its
+own, so an app that wants two can end up with replicas 0 and 2, and the next
+replica a drain moves may well be number 2. The harder truth is that the
+committed state can't tell the cases apart at all. An app that wants two and
+has surged to three, and an app that held three and was just asked for two,
+have the same placements, the same count and the same drain step. What
+differs is what the app wanted a moment ago, and the council doesn't keep
+that.
+
+So the leader does, in the loop, the way the observers keep what they saw.
+Each pass returns `PassPlan::wanted`, and the next one gets it back through
+`plan_pass_after`. If an app wants fewer replicas than at the last pass, the
+scale-in accounts for that many of the replicas the pass drops: first the
+surplus on healthy nodes, then the highest ordinals among those leaving a
+draining node. Only the rest are recorded as moved. The leader updates its
+memory when a pass had nothing to commit or its commit was acknowledged, so
+a pass that has to be planned again still sees the scale-in. A new leader has
+no memory, and takes a stop for a move. That's the same trade the observers
+make, and it errs towards the common case: almost every replica that leaves
+a draining node was moved.
+
 Two existing rules gained evidence. A `placement.scored` made during a drain
 carries `leaving`, the replicas it replaces. And a placement carries
 `cordoned` when a cordon changed what the scheduler could choose, with each
