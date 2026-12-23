@@ -2632,6 +2632,52 @@ file without its execute bit, for EACCES. A runc instance isn't covered:
 its gate `exec`s `runc exec`, which is always there, and runc reports the
 missing command as its own exit code.
 
+One gap stayed open until 0.4.1, and it took a loaded Mac Studio to show
+it: a missing program came back as exit `1` again, once, at load about 20
+(#3074). The owner writes `activate` to the gate and then sets a five-second
+read timeout on the channel, so that a gate stuck before its `exec` can't
+hold the owner forever. If the owner is descheduled between those two
+calls, the gate can read its activation, fail its `exec`, write its report
+and exit first. On Linux that's harmless. On macOS, `setsockopt` refuses a
+timeout on a socket whose peer has closed, with `EINVAL`, and the owner
+took that error for a gate that never answered: `Unanswered`, which isn't
+a start failure. A gate slower than the five seconds ended the same way.
+
+In both cases the answer wasn't lost, only unread: the gate writes its
+report before it exits, and its copy of the channel closes with it. So a
+refused timeout now reads the channel at once, and an owner that gave up
+waiting reads it again when it sees the gate's process exit. Both go
+through `settle_gate_report`, which never blocks:
+
+```rust
+fn settle_gate_report(report: GateReport, channel: &UnixStream) -> GateReport {
+    if report != GateReport::Unanswered {
+        return report;
+    }
+    let mut bytes = Vec::new();
+    let read = channel
+        .set_nonblocking(true)
+        .and_then(|()| channel.take(GATE_REPORT_LIMIT).read_to_end(&mut bytes));
+    match read {
+        Ok(_) => parse_gate_report(&bytes),
+        Err(_) => GateReport::Unanswered,
+    }
+}
+```
+
+`channel` is a shared reference, yet `take` and `read_to_end` read from it.
+That works because the standard library implements `Read` for
+`&UnixStream` as well as for `UnixStream`: reading a socket changes the
+kernel's state, not the Rust value, so a borrow is enough. Empty bytes
+mean the gate handed over to its command, and a report means it couldn't.
+A channel something still holds open gives `WouldBlock` and stays
+`Unanswered`. The gate also writes its report in one `write` now, so an
+owner that stops waiting mid-report never reads half of it. The unit tests
+drive a socket pair, so the race is the same every run:
+`a_gate_that_reported_and_exited_before_the_wait_is_still_heard` writes
+the report and closes the gate's end before the owner waits, and failed
+on the Mac before the fix.
+
 ### Sweeping up after a crash
 
 An owner directory holds more than `owner.json`. Every `relish exec` gets an
