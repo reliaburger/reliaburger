@@ -1761,6 +1761,23 @@ few seconds, so the notes remember which workloads they've already reported as
 refused, and say so once; the pending list is capped, so a runtime nobody
 drains can't grow without bound.
 
+A refused workload is the one that needs a person, so `relish wtf` turns its
+event into a critical finding, `orphaned-workload-refused`. It names the node,
+the instance and the refusal, and its suggestion is the remedy: check the
+process group is the workload's (`ps -o pid,args -g 4242`), then `sudo kill
+-TERM -- -4242`, and `-KILL` if anything is left. Once the group is empty, the
+next state read retires the launch and the instance starts again.
+
+The awkward part is knowing when the finding is over. The runtime reports a
+refusal once, so nothing repeats it while the workload runs, and nothing says
+"resolved" when someone kills it by hand either. So `collect_orphan_refusals`
+reads the node's ring as a history: a refusal stands until a later event on
+the same node names the instance again, an `orphaned-workload` kill or a
+`restart`. "Later" is the event's `sequence`, the node's own counter, not its
+timestamp, because a kill and the restart after it can share a second. The
+evidence carries the ring's caveat, as restarts do: the ring is bounded and
+lives in Bun's memory.
+
 One gap remains, and it's the case the event matters most for. When the
 refusal happens at startup, Bun doesn't start, and the event ring lives in
 that process's memory, so the event goes with it. There the journal line and

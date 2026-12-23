@@ -335,6 +335,18 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "diagnostics",
     },
     CheckKind {
+        id: "orphaned-workloads",
+        findings: &["orphaned-workload-refused"],
+        sources: &["orphan_refusals"],
+        tests: "Reads every node's `orphaned-workload` events (the same ones `relish events` \
+                shows). A host workload whose process owner died and that Bun refused to \
+                stop is critical, until a later event on that node names the instance \
+                again: a kill, or a restart after someone stopped it by hand. The finding \
+                names the node, the reason and the process group to kill.",
+        docs: "07_diagnostics.md#every-finding",
+        manual: "diagnostics",
+    },
+    CheckKind {
         id: "services",
         findings: &["no-backends"],
         sources: &["services"],
