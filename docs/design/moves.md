@@ -688,7 +688,9 @@ waiting for recovery keeps it from finishing (the council never forgets
 such a move); a released one doesn't, as the source's copy is set aside,
 but `DrainStatus::released` names it, with its tombstones, while it is
 still the replica's latest move: wiping the node would lose what may be
-the replica's last good copy. The leader asks the council's own admission
+the replica's last good copy. The council keeps such a record past its
+bound of 50 finished moves until a later move of the replica supersedes it
+(#3169 review H1), so a drain that finishes many moves still names it. The leader asks the council's own admission
 (`moves::admission`, `Moves::admissible`) before it writes a drain's move,
 so a request it would refuse costs no Raft entry.
 The node a replica's last move was cancelled to sits out one request,

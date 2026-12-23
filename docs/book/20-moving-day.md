@@ -2225,6 +2225,16 @@ volume and the time. The removal reads only the ledger and the node's
 latest poll: a move the poll still lists as waiting for recovery keeps its
 tombstone however old it is, and anything else goes once its day is up.
 
+The same bound bit the drain's status. A drain lists each released move off
+its node, because that move's tombstone may be the replica's last good copy,
+and it read the list from the council's record. A big drain finished its 50
+moves, the released one fell off the end, and the status said the node was
+drained and ready for its maintenance. Now the council never forgets a
+released move that carried volumes while it's still its replica's latest
+move. A later move of the replica supersedes it, and only then does it age
+out like any other. That keeps at most one extra record per replica, so the
+bound still bounds something.
+
 It goes through the agent's `VolumeRemove`, the command behind `relish
 volumes delete`, rather than a `remove_dir_all` of its own. That command
 already knows to refuse while an instance of the app runs on the node, to

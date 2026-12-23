@@ -1015,6 +1015,12 @@ impl Moves {
 
     /// Drop the oldest finished moves beyond [`FINISHED_MOVES_KEPT`]. A
     /// move that needs recovery is never dropped: it holds its replica.
+    /// Nor is a released move that carried volumes while it's still its
+    /// replica's latest move (#3169 review H1): its tombstone may be the
+    /// replica's last good copy, and a drain's status names it from this
+    /// record. A later move of the replica supersedes it. There's at most
+    /// one such record per replica, so what this keeps beyond the bound
+    /// grows with replicas released, never with moves.
     fn forget_finished(&mut self) {
         let finished: Vec<MoveId> = self
             .records
@@ -1024,6 +1030,13 @@ impl Moves {
                     record.phase,
                     MovePhase::Completed | MovePhase::Cancelled | MovePhase::Released
                 )
+            })
+            .filter(|record| {
+                !(record.phase == MovePhase::Released
+                    && record.carries_volumes
+                    && self
+                        .latest_for(&record.replica)
+                        .is_some_and(|latest| latest.id == record.id))
             })
             .map(|record| record.id)
             .collect();
@@ -1732,6 +1745,62 @@ mod tests {
         }
         assert_eq!(moves.records.len(), FINISHED_MOVES_KEPT);
         assert_eq!(moves.last_id, (FINISHED_MOVES_KEPT + 5) as u64);
+    }
+
+    /// #3169 review H1: a released move that carried volumes may be all
+    /// that says where the replica's last good copy is (its tombstone), and
+    /// a drain's status lists it from the record. However many moves finish
+    /// after it, it's kept while it's still its replica's latest move; a
+    /// later move of that replica supersedes it, and then it may go.
+    #[test]
+    fn a_released_volume_move_outlives_the_finished_bound_until_superseded() {
+        let volumes = Admission {
+            managed_volumes: true,
+            volumes: vec!["/data".into()],
+            ..admission()
+        };
+        let mut moves = Moves::default();
+        moves.apply(&request(0, "b"), &volumes).unwrap();
+        walk_to(&mut moves, MoveId(1), MovePhase::ActivationAuthorised);
+        moves
+            .apply(
+                &MoveChange::RecoveryRequired {
+                    id: MoveId(1),
+                    reason: "target silent".into(),
+                    at_unix_ms: 4,
+                },
+                &volumes,
+            )
+            .unwrap();
+        moves
+            .apply(
+                &MoveChange::Resolve {
+                    id: MoveId(1),
+                    reason: "resolved by alice".into(),
+                    at_unix_ms: 5,
+                },
+                &volumes,
+            )
+            .unwrap();
+        let complete = |moves: &mut Moves, ordinal: u32| {
+            moves.apply(&request(ordinal, "b"), &admission()).unwrap();
+            let id = MoveId(moves.last_id);
+            walk_to(moves, id, MovePhase::Completed);
+        };
+        for _ in 0..=FINISHED_MOVES_KEPT {
+            complete(&mut moves, 1);
+        }
+        let released = moves.records.get(&MoveId(1)).expect("the released move");
+        assert_eq!(released.phase, MovePhase::Released);
+        assert_eq!(moves.latest_for(&web(0)).map(|r| r.id), Some(MoveId(1)));
+
+        // A later move of the replica supersedes it: then it ages out.
+        complete(&mut moves, 0);
+        for _ in 0..=FINISHED_MOVES_KEPT {
+            complete(&mut moves, 1);
+        }
+        assert!(!moves.records.contains_key(&MoveId(1)));
+        assert_eq!(moves.records.len(), FINISHED_MOVES_KEPT);
     }
 
     #[test]
