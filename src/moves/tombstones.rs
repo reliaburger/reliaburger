@@ -88,6 +88,36 @@ impl Tombstone {
     }
 }
 
+/// What a tombstone's mount path says: the volume it was, and the move
+/// that set it aside. A client reads this from `relish volumes`' listing,
+/// which carries no ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TombstoneName {
+    /// The volume's own mount path.
+    pub volume: String,
+    /// The move that set it aside.
+    pub id: MoveId,
+    /// The move's epoch.
+    pub epoch: u64,
+}
+
+impl TombstoneName {
+    /// Read a mount path written by [`Tombstone::mount_path`], or `None` for
+    /// any other path.
+    pub fn parse(path: &str) -> Option<Self> {
+        let (volume, suffix) = path.rsplit_once(".move-tombstone-")?;
+        let (id, epoch) = suffix.split_once("-e")?;
+        if !volume.starts_with('/') || volume.len() < 2 || !id.starts_with('m') {
+            return None;
+        }
+        Some(Self {
+            volume: volume.to_string(),
+            id: id.parse().ok()?,
+            epoch: epoch.parse().ok()?,
+        })
+    }
+}
+
 /// Every tombstone this node still holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TombstoneLedger {
@@ -228,6 +258,32 @@ mod tests {
     #[test]
     fn a_tombstone_answers_to_its_volumes_path_with_the_moves_suffix() {
         assert_eq!(tombstone(4).mount_path(), "/data.move-tombstone-m4-e2");
+    }
+
+    #[test]
+    fn a_tombstones_mount_path_reads_back_and_nothing_else_does() {
+        let read = TombstoneName::parse(&tombstone(4).mount_path()).unwrap();
+        assert_eq!(
+            read,
+            TombstoneName {
+                volume: "/data".into(),
+                id: MoveId(4),
+                epoch: 2,
+            }
+        );
+        for path in [
+            "/data",
+            "/data.move-orphan-m4",
+            ".move-tombstone-m4-e2",
+            "/.move-tombstone-m4-e2",
+            "/data.move-tombstone-4-e2",
+            "/data.move-tombstone-m0-e2",
+            "/data.move-tombstone-m4-e",
+            "/data.move-tombstone-m4-e2x",
+            "/data.move-tombstone-m4",
+        ] {
+            assert_eq!(TombstoneName::parse(path), None, "{path}");
+        }
     }
 
     /// #657 step 3 review, T1: the day starts when the move completes; a

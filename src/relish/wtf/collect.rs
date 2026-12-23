@@ -531,7 +531,7 @@ fn collect_orphan_volumes(
             Ok(volumes) => builder.values.extend(
                 crate::relish::volumes_cmd::classify(vec![volumes.clone()], desired)
                     .into_iter()
-                    .filter(|row| row.state != crate::relish::volumes_cmd::VolumeState::InUse)
+                    .filter(crate::relish::volumes_cmd::VolumeRow::is_unclaimed)
                     .map(|row| OrphanVolumeObservation {
                         node_id: row.node,
                         removing: row.state == crate::relish::volumes_cmd::VolumeState::Removing,
@@ -2304,7 +2304,8 @@ mod tests {
     }
 
     /// #2121: each node's volumes reach wtf, and only those no app claims
-    /// become evidence. A node that didn't list its volumes degrades it.
+    /// become evidence; a move's tombstone isn't one. A node that didn't
+    /// list its volumes degrades it.
     #[test]
     fn volumes_no_app_claims_reach_wtf_with_their_node_and_size() {
         use crate::bun::volume_retirement::NodeVolumes;
@@ -2336,7 +2337,14 @@ mod tests {
                 "node-1",
                 Ok(NodeVolumes {
                     node: "node-1".into(),
-                    volumes: vec![record("db"), record("gone")],
+                    volumes: vec![
+                        record("db"),
+                        record("gone"),
+                        ManagedVolumeRecord {
+                            path: "/data.move-tombstone-m4-e2".into(),
+                            ..record("db")
+                        },
+                    ],
                 }),
             ),
             node("node-2", Err("volumes: timed out".into())),

@@ -2569,6 +2569,25 @@ in the ledger, because an appliance that set a tombstone aside before its
 first time sync could see the wall clock jump forward by years and find
 every tombstone due at once.
 
+A tombstone is still a volume directory with a provisioning record, so
+`relish volumes` lists it, and at first it listed it badly. Its mount path,
+`/data.move-tombstone-m4-e2`, is one no app declares, so the listing called
+it orphaned ("prod/db no longer declares /data.move-tombstone-m4-e2") and
+`relish wtf` warned about it with the command to delete it: advice to throw
+away the copy kept in case the move went wrong. The listing runs in
+`relish`, which has no ledger to read, but the name is enough. A small
+`TombstoneName::parse` reads the volume, the move and the epoch back out of
+the path, and `classify` matches on the pair `(ownership, tombstone)`. A
+tuple pattern like `(_, Some(tombstone))` takes any ownership as long as the
+second half is a tombstone, and the arms after it say `None`, so the
+compiler still checks that every combination has an arm. A tombstone gets a
+state of its own, `tombstone`, with a line naming its move.
+Only the node knows whether that move completed, so the line says both
+outcomes and points at `relish move status`. `relish wtf` and `relish
+volumes --orphaned` take only orphaned and part-removed volumes now, through
+one `VolumeRow::is_unclaimed`, so the two can't disagree about which rows
+are unclaimed.
+
 The same review found three ways a backend could trip the move. An old copy
 of the app's volume, still loop-mounted at the target's live path from an
 earlier placement, made the switch's rename fail every time, so the switch

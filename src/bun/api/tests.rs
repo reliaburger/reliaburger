@@ -14881,18 +14881,6 @@ async fn an_unreachable_leader_means_kill_mode_is_off() {
 /// A router in front of a real agent whose volumes live in `volumes_dir`,
 /// and a Deployer token scoped to namespace `prod`.
 async fn volume_router(volumes_dir: &std::path::Path) -> (Router, String, CancellationToken) {
-    let (cmd_tx, cmd_rx) = mpsc::channel(32);
-    let shutdown = CancellationToken::new();
-    let mut agent = BunAgent::new(
-        MockGrill::new(),
-        PortAllocator::new(30000, 31000),
-        cmd_rx,
-        shutdown.clone(),
-    );
-    agent.set_volumes_dir(volumes_dir.to_path_buf());
-    tokio::spawn(async move {
-        agent.run().await;
-    });
     let created = crate::sesame::token::create_token(
         "prod-deployer",
         crate::sesame::types::ApiRole::Deployer,
@@ -14905,23 +14893,206 @@ async fn volume_router(volumes_dir: &std::path::Path) -> (Router, String, Cancel
     .unwrap();
     let store = crate::sesame::auth::new_token_store();
     store.write().await.push(created.token);
-    let app = router(
+    let fixture = volume_router_with(volumes_dir, None, Some(store)).await;
+    (fixture.router, created.plaintext, fixture.shutdown)
+}
+
+/// The router and agent [`volume_router`] builds, with the event ring that
+/// holds its audit records.
+struct VolumeFixture {
+    router: Router,
+    events: Arc<RwLock<crate::bun::events::EventStore>>,
+    shutdown: CancellationToken,
+}
+
+/// A router over a real agent whose managed volumes live in `volumes_dir`,
+/// with an optional council (for `[permission]` blocks) and token store.
+async fn volume_router_with(
+    volumes_dir: &std::path::Path,
+    council: Option<Arc<crate::council::CouncilNode>>,
+    store: Option<crate::sesame::auth::TokenStore>,
+) -> VolumeFixture {
+    let (cmd_tx, cmd_rx) = mpsc::channel(32);
+    let shutdown = CancellationToken::new();
+    let mut agent = BunAgent::new(
+        MockGrill::new(),
+        PortAllocator::new(30000, 31000),
+        cmd_rx,
+        shutdown.clone(),
+    );
+    agent.set_volumes_dir(volumes_dir.to_path_buf());
+    tokio::spawn(async move {
+        agent.run().await;
+    });
+    let events = Arc::new(RwLock::new(crate::bun::events::EventStore::new()));
+    let router = router(
         cmd_tx,
         None,
         None,
         None,
         None,
         None,
-        None,
-        Some(store),
+        council,
+        store,
         None,
         None,
         None,
         None,
         9117,
-        None,
+        Some(Arc::clone(&events)),
     );
-    (app, created.plaintext, shutdown)
+    VolumeFixture {
+        router,
+        events,
+        shutdown,
+    }
+}
+
+/// The `volume.removed` audit records in `events`.
+async fn volume_removals(events: &RwLock<crate::bun::events::EventStore>) -> usize {
+    events
+        .read()
+        .await
+        .recent(1000, None, None)
+        .iter()
+        .filter(|event| event.action.as_deref() == Some("volume.removed"))
+        .count()
+}
+
+/// Two managed volumes, `prod/web/data` and `team-b/web/data`, each holding
+/// a file.
+fn two_tenant_volumes(volumes_dir: &std::path::Path) -> crate::grill::volume::VolumeManager {
+    let volumes = crate::grill::volume::VolumeManager::new(volumes_dir);
+    for namespace in ["prod", "team-b"] {
+        let volume = volumes
+            .create_managed_volume(namespace, "web", std::path::Path::new("/data"), None)
+            .unwrap();
+        std::fs::write(volume.join("keep"), b"rows").unwrap();
+    }
+    volumes
+}
+
+/// #2121: removing a volume takes a deployer. A read-only token, and a
+/// deployer scoped to another namespace, are refused with 403: the volume
+/// and its data stay, and no `volume.removed` record is written. The same
+/// request from the right deployer then goes through, so the refusals were
+/// the gate's and not the fixture's.
+#[tokio::test]
+async fn a_volume_removal_needs_a_deployer_in_the_volumes_namespace() {
+    let volumes_dir = tempfile::tempdir().unwrap();
+    let volumes = two_tenant_volumes(volumes_dir.path());
+    let token = |name: &str, role, namespace: &str| {
+        crate::sesame::token::create_token(
+            name,
+            role,
+            crate::sesame::types::TokenScope {
+                apps: None,
+                namespaces: Some(vec![namespace.to_string()]),
+            },
+            None,
+        )
+        .unwrap()
+    };
+    let viewer = token("viewer", crate::sesame::types::ApiRole::ReadOnly, "prod");
+    let other = token(
+        "team-b-deployer",
+        crate::sesame::types::ApiRole::Deployer,
+        "team-b",
+    );
+    let owner = token(
+        "prod-deployer",
+        crate::sesame::types::ApiRole::Deployer,
+        "prod",
+    );
+    let store = crate::sesame::auth::new_token_store();
+    for created in [&viewer, &other, &owner] {
+        store.write().await.push(created.token.clone());
+    }
+    let fixture = volume_router_with(volumes_dir.path(), None, Some(store)).await;
+    let before = volumes.inventory();
+
+    for (who, plaintext) in [
+        ("a read-only token", &viewer.plaintext),
+        ("a deployer for team-b", &other.plaintext),
+    ] {
+        let (status, body) = send_as(
+            &fixture.router,
+            plaintext,
+            "DELETE",
+            "/v1/volumes/prod/web?path=/data",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{who}: {body}");
+        assert_eq!(volumes.inventory(), before, "{who} removed a volume");
+        assert!(volumes_dir.path().join("prod/web/data/keep").exists());
+        assert_eq!(volume_removals(&fixture.events).await, 0, "{who}");
+    }
+
+    let (status, body) = send_as(
+        &fixture.router,
+        &owner.plaintext,
+        "DELETE",
+        "/v1/volumes/prod/web?path=/data",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!volumes_dir.path().join("prod/web/data").exists());
+    assert!(volumes_dir.path().join("team-b/web/data/keep").exists());
+    assert_eq!(volume_removals(&fixture.events).await, 1);
+    fixture.shutdown.cancel();
+}
+
+/// #2121: a deployer whose `[permission]` block doesn't grant `deploy`
+/// can't remove a volume, though its role and scope allow it. Granting
+/// `deploy` then lets the same request through.
+#[tokio::test]
+async fn a_volume_removal_needs_the_deploy_permission() {
+    let volumes_dir = tempfile::tempdir().unwrap();
+    let volumes = two_tenant_volumes(volumes_dir.path());
+    let council = seeded_council("volume-removal-permission").await;
+    let fixture = volume_router_with(volumes_dir.path(), Some(council.clone()), None).await;
+    let remove = || {
+        let mut request = axum::http::Request::delete("/v1/volumes/prod/web?path=/data")
+            .body(Body::empty())
+            .unwrap();
+        request.extensions_mut().insert(deployer_context());
+        fixture.router.clone().oneshot(request)
+    };
+    let grant = |actions: &[&str]| crate::council::RaftRequest::PermissionSpec {
+        name: "ci".into(),
+        spec: Box::new(crate::config::PermissionSpec {
+            actions: actions.iter().map(|action| action.to_string()).collect(),
+            apps: vec!["*".into()],
+            namespaces: None,
+        }),
+    };
+    let before = volumes.inventory();
+
+    council.write(grant(&["logs"])).await.unwrap();
+    let response = remove().await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        volumes.inventory(),
+        before,
+        "a refused removal went through"
+    );
+    assert!(volumes_dir.path().join("prod/web/data/keep").exists());
+    assert_eq!(volume_removals(&fixture.events).await, 0);
+
+    council.write(grant(&["deploy"])).await.unwrap();
+    let response = remove().await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(!volumes_dir.path().join("prod/web/data").exists());
+    assert_eq!(volume_removals(&fixture.events).await, 1);
+    fixture.shutdown.cancel();
+    council.shutdown().await.unwrap();
 }
 
 async fn send_as(app: &Router, token: &str, method: &str, uri: &str) -> (StatusCode, String) {

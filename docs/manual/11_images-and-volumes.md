@@ -652,7 +652,13 @@ scaling up again may use one. `relish wtf` reports each one as a
 `volume-orphaned` warning, with its node and size. A volume is `stopped` when
 its app is stopped (`relish stop`): the app still owns it, so `relish wtf`
 says nothing, but you may remove it, and the app then starts on an empty
-volume next time. Remove one with:
+volume next time. A volume named like `/data.move-tombstone-m4-e2` is a
+`tombstone`: the old copy a move left on its source node (see "Moving a
+replica" in [Operations](12_operations.md)). The node removes it a day after
+the move completed, and keeps it while the move didn't complete, since it may
+be the only good copy; its line names the move, for `relish move status m4`.
+It isn't orphaned, so `--orphaned` and `relish wtf` leave it out, but you may
+remove it sooner. Remove one with:
 
 ```sh
 relish volumes delete old /data -n prod --node node-1

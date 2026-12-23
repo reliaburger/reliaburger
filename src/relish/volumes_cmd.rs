@@ -35,6 +35,10 @@ pub enum VolumeState {
     Orphaned,
     /// A removal started and didn't finish: run it again.
     Removing,
+    /// The old copy a move set aside on its source (#657): the node removes
+    /// it a day after the move completes, and keeps it while the move didn't
+    /// complete. It may be removed sooner.
+    Tombstone,
 }
 
 /// One managed volume on one node.
@@ -53,6 +57,15 @@ pub struct VolumeRow {
     pub app_stopped: bool,
     /// Why, in a sentence.
     pub reason: String,
+}
+
+impl VolumeRow {
+    /// Whether no app claims it: orphaned, or part-way through removal.
+    /// `relish volumes --orphaned` and `relish wtf` show these. A move's
+    /// tombstone isn't one: its move, not an app, decides when it goes.
+    pub fn is_unclaimed(&self) -> bool {
+        matches!(self.state, VolumeState::Orphaned | VolumeState::Removing)
+    }
 }
 
 /// The rows, and the nodes that didn't answer.
@@ -89,23 +102,27 @@ pub fn classify(nodes: Vec<NodeVolumes>, desired: &[DesiredAppEvidence]) -> Vec<
                     &volume.path,
                 );
                 let app_stopped = matches!(ownership, VolumeOwnership::Stopped { .. });
-                let (state, reason) = match ownership {
+                let tombstone = crate::moves::tombstones::TombstoneName::parse(&volume.path);
+                let (state, reason) = match (ownership, tombstone) {
                     _ if volume.retiring => (
                         VolumeState::Removing,
                         "a removal started and didn't finish; run `relish volumes delete` again"
                             .to_string(),
                     ),
-                    VolumeOwnership::Claimed(claim) => (
+                    // Its name is never declared, so it would read as
+                    // orphaned; it's the move's safety copy instead.
+                    (_, Some(tombstone)) => (VolumeState::Tombstone, tombstone_note(&tombstone)),
+                    (VolumeOwnership::Claimed(claim), None) => (
                         VolumeState::InUse,
                         claim.refusal(&volume.namespace, &volume.app, &volume.path),
                     ),
                     // A stopped app still owns its data, so the volume isn't
                     // orphaned and `relish wtf` stays quiet about it.
-                    VolumeOwnership::Stopped { .. } => (
+                    (VolumeOwnership::Stopped { .. }, None) => (
                         VolumeState::InUse,
                         stopped_app_note(&volume.namespace, &volume.app),
                     ),
-                    VolumeOwnership::Unclaimed(why) => (
+                    (VolumeOwnership::Unclaimed(why), None) => (
                         VolumeState::Orphaned,
                         why.describe(&volume.namespace, &volume.app, &volume.path),
                     ),
@@ -135,6 +152,18 @@ pub fn classify(nodes: Vec<NodeVolumes>, desired: &[DesiredAppEvidence]) -> Vec<
             ))
     });
     rows
+}
+
+/// Why a tombstone is kept and when it goes. Only the node's ledger knows
+/// whether its move completed, so this says both outcomes.
+fn tombstone_note(tombstone: &crate::moves::tombstones::TombstoneName) -> String {
+    format!(
+        "the old copy of {volume} that move {id} set aside on this node; the node removes it \
+         a day after the move completed, and keeps it until you remove it if the move didn't \
+         complete, since it may be the only good copy (`relish move status {id}`)",
+        volume = tombstone.volume,
+        id = tombstone.id
+    )
 }
 
 /// Every node's volumes, through the entry node's relay. A standalone node
@@ -181,7 +210,7 @@ pub async fn list(args: &VolumesArgs, output: OutputFormat) -> Result<(), Relish
             args.namespace
                 .as_deref()
                 .is_none_or(|namespace| row.volume.namespace == namespace)
-                && (!args.orphaned || row.state != VolumeState::InUse)
+                && (!args.orphaned || row.is_unclaimed())
         })
         .collect();
     let listing = VolumeListing {
@@ -411,6 +440,7 @@ pub fn render_volumes(listing: &VolumeListing) -> String {
                     VolumeState::InUse => "in use",
                     VolumeState::Orphaned => "orphaned",
                     VolumeState::Removing => "removing",
+                    VolumeState::Tombstone => "tombstone",
                 }
                 .to_string(),
             ]
@@ -438,8 +468,8 @@ pub fn render_volumes(listing: &VolumeListing) -> String {
     for row in &rows {
         line(row.each_ref().map(String::as_str));
     }
-    // The rows that may be removed: orphaned, part-removed, or a stopped
-    // app's, each with why.
+    // The rows that may be removed: orphaned, part-removed, a move's
+    // tombstone or a stopped app's, each with why.
     let orphaned: Vec<&VolumeRow> = listing
         .volumes
         .iter()
@@ -623,6 +653,58 @@ mod tests {
         });
         assert!(table.contains("stopped"), "{table}");
         assert!(table.contains("starts on an empty volume"), "{table}");
+    }
+
+    /// The old copy a move left on its source is never declared by name,
+    /// so it used to read as orphaned, "no longer declares", with a
+    /// suggestion to delete it. It's the move's safety copy, which the node
+    /// removes once the move is safely done: it shows as a tombstone naming
+    /// the move, and `--orphaned` (and so `relish wtf`) leaves it out.
+    #[test]
+    fn a_moves_tombstone_shows_as_a_tombstone_not_an_orphan() {
+        let rows = classify(
+            vec![NodeVolumes {
+                node: "node-1".into(),
+                volumes: vec![
+                    volume("prod", "db", "/data", 3 << 30),
+                    volume("prod", "db", "/data.move-tombstone-m4-e2", 3 << 30),
+                ],
+            }],
+            &[desired("db", &["/data"], "node-1")],
+        );
+        let tombstone = &rows[1];
+        assert_eq!(tombstone.state, VolumeState::Tombstone);
+        assert!(!tombstone.is_unclaimed());
+        assert!(
+            tombstone.reason.contains("that move m4 set aside")
+                && tombstone.reason.contains("a day after the move completed")
+                && tombstone.reason.contains("relish move status m4"),
+            "{}",
+            tombstone.reason
+        );
+        assert!(
+            !tombstone.reason.contains("no longer declares"),
+            "{}",
+            tombstone.reason
+        );
+        let table = render_volumes(&VolumeListing {
+            volumes: rows,
+            unanswered: Vec::new(),
+        });
+        assert!(
+            table.contains("/data.move-tombstone-m4-e2  3.0 GiB  tombstone"),
+            "{table}"
+        );
+
+        // Its app deleted, it's still the move's copy.
+        let rows = classify(
+            vec![NodeVolumes {
+                node: "node-1".into(),
+                volumes: vec![volume("prod", "db", "/data.move-tombstone-m4-e2", 1)],
+            }],
+            &[],
+        );
+        assert_eq!(rows[0].state, VolumeState::Tombstone);
     }
 
     const ACTION: &str = "remove volume /data of prod/web";
