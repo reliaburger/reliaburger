@@ -712,9 +712,19 @@ moved won't claim a volume app did.
 The leader records these as it sees them, once a second. A drain that starts
 and ends within one second leaves only its requests, and so does one whose
 leader changes at that moment: the new leader starts from what it finds and
-doesn't repeat what the old one said. Like every event they live in the
-leader's memory, the newest 1,024, and the requests are in the audit log as
-well.
+doesn't repeat what the old one said. The other way round can happen: a
+leader cut off from the cluster that hasn't yet noticed it was replaced may
+record a change the new leader records too, so after a partition a line can
+appear twice. Like every event they live in the leader's memory, the newest
+1,024, and the requests are in the audit log as well.
+
+A drain's `timed_out`, `stalled`, `drained` and `ended` events list what they
+are about under `details` (`moving`, `moving_cold`, `blocked`, `stopping`,
+`jobs`, `job_chunks_running`, `moves`, `released`). Each list names the first
+12 and then counts the rest (`+288 more`); the sentence gives the full
+count, and `relish drain status` names every one. A `drained` or `ended` line
+writes out the warnings for the first three released moves and counts the
+others.
 
 With `--move-volumes` the same drain reads differently, because `db` isn't
 blocked any more: it moves cold. Here alice drains `node-2` again, this time

@@ -30,7 +30,11 @@
 //!   it finds. If the drain started in that gap there is no `started`; if
 //!   it became drained or timed out in it, there is no `drained` or
 //!   `timed_out` (the new leader takes them as already said); if it ended
-//!   in it, there is no `ended`. Nothing is ever said twice.
+//!   in it, there is no `ended`. One leader never says a thing twice.
+//! - Two leaders can. A deposed leader that hasn't noticed yet (cut off in
+//!   a partition, say) can record a transition the new leader records too.
+//!   The loop skips a tick whose reports aren't from its own term, which
+//!   narrows that window and doesn't close it.
 //! - The events live in the leader's ring, the newest 1,024, in memory.
 //!   The old leader's ring is still read by the timeline while that node
 //!   is up; a leader that restarts takes its events with it.
@@ -52,6 +56,10 @@
 //! didn't. A move that needs recovery holds the drain (`stalled`). A
 //! released one doesn't, but the node may hold its replica's last good
 //! copy, so `drained` and `ended` say so, as warnings.
+//!
+//! The details of a drain's own life are built here by hand, not through
+//! [`Decision`], so nothing clips them but this module: every list names
+//! its first [`NAMES_LISTED`] and counts the rest ([`capped`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,9 +74,17 @@ use crate::moves::{MoveId, MovePhase};
 /// The `details` key that says which change a `drain` event records.
 pub const CHANGE_KEY: &str = "change";
 
-/// How many apps a drain event lists under `details.workloads` before it
-/// counts the rest.
-const WORKLOADS_LISTED: usize = 12;
+/// How many names an event lists under one `details` key, or in a sentence
+/// that names everything it's about, before it counts the rest as `+N
+/// more`. A decision's evidence is clipped by [`Decision`]; the details of a
+/// drain's or a move's own life are built here by hand, so this is what
+/// bounds them. A node can hold hundreds of replicas and job runs, and
+/// every event sits in a ring of 1,024 (#3004).
+pub(super) const NAMES_LISTED: usize = 12;
+
+/// How many released moves a drain's sentence warns about in full before
+/// it counts the rest: each warning is a sentence of its own.
+const RELEASED_SAID: usize = 3;
 
 /// How many job runs a drain event names in its sentence before it counts
 /// them.
@@ -306,6 +322,9 @@ fn needing_someone(status: &DrainStatus) -> impl Iterator<Item = &ColdMoveWorklo
 /// ([`ReleasedMove::warning`](super::drain::ReleasedMove::warning)): the
 /// node may hold each replica's last good copy. Empty when there are none.
 /// The same facts go into `details` under `released`.
+///
+/// Only the first [`RELEASED_SAID`] warnings are written out, and `details`
+/// names the first [`NAMES_LISTED`]; `relish drain status` lists them all.
 fn released_words(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> String {
     if status.released.is_empty() {
         return String::new();
@@ -327,12 +346,21 @@ fn released_words(status: &DrainStatus, details: &mut BTreeMap<String, String>) 
             )
         })
         .collect();
-    details.insert("released".to_string(), named.join(", "));
-    status
+    details.insert("released".to_string(), capped(named).join(", "));
+    let mut words: String = status
         .released
         .iter()
+        .take(RELEASED_SAID)
         .map(|released| format!("; {}", released.warning(&status.node)))
-        .collect()
+        .collect();
+    let more = status.released.len().saturating_sub(RELEASED_SAID);
+    if more > 0 {
+        words.push_str(&format!(
+            "; +{} (see `relish drain status`)",
+            count(more, "more released move", "more released moves")
+        ));
+    }
+    words
 }
 
 /// A cold move as a drain's sentences name it: `default__db-0 to node-3,
@@ -401,6 +429,17 @@ pub(super) fn list_words(items: &[String]) -> String {
     }
 }
 
+/// The first [`NAMES_LISTED`] of `names`, then `+N more` for the rest, as
+/// [`workloads`] lists apps.
+pub(super) fn capped(mut names: Vec<String>) -> Vec<String> {
+    let more = names.len().saturating_sub(NAMES_LISTED);
+    names.truncate(NAMES_LISTED);
+    if more > 0 {
+        names.push(format!("+{more} more"));
+    }
+    names
+}
+
 /// The first [`REPLICAS_LISTED`] of `names`, then `N more` for the rest.
 fn listed(names: &[String]) -> Vec<String> {
     let mut listed: Vec<String> = names.iter().take(REPLICAS_LISTED).cloned().collect();
@@ -447,11 +486,11 @@ fn data_home(blocker: Blocker) -> &'static str {
 fn workloads(apps: &BTreeSet<AppId>) -> String {
     let mut listed: Vec<String> = apps
         .iter()
-        .take(WORKLOADS_LISTED)
+        .take(NAMES_LISTED)
         .map(|app| crate::bun::decisions::workload(&app.name, &app.namespace))
         .collect();
-    if apps.len() > WORKLOADS_LISTED {
-        listed.push(format!("+{} more", apps.len() - WORKLOADS_LISTED));
+    if apps.len() > NAMES_LISTED {
+        listed.push(format!("+{} more", apps.len() - NAMES_LISTED));
     }
     listed.join(",")
 }
@@ -596,14 +635,15 @@ impl Left {
 }
 
 /// What a drain still waits for, in words and by kind; the same facts go
-/// into `details` by name.
+/// into `details` by name, the first [`NAMES_LISTED`] of each kind. The
+/// sentence counts every one.
 fn work_left(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> Left {
     let names = |workloads: &[DrainWorkload]| {
-        workloads
+        let named = workloads
             .iter()
             .map(|workload| instance(&workload.app, workload.ordinal))
-            .collect::<Vec<_>>()
-            .join(", ")
+            .collect();
+        capped(named).join(", ")
     };
     let blocked: Vec<&BlockedWorkload> = still_blocked(status).collect();
     // A replica the drain was forced to stop is stopping from the moment
@@ -648,7 +688,7 @@ fn work_left(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> Le
             listed(&named).join("; ")
         ));
         let detailed: Vec<String> = status.moving_cold.iter().map(cold_move_detail).collect();
-        details.insert("moving_cold".to_string(), detailed.join(", "));
+        details.insert("moving_cold".to_string(), capped(detailed).join(", "));
     }
     if !blocked.is_empty() {
         left.push(format!(
@@ -665,7 +705,7 @@ fn work_left(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> Le
                 )
             })
             .collect();
-        details.insert("blocked".to_string(), named.join(", "));
+        details.insert("blocked".to_string(), capped(named).join(", "));
     }
     if !stopping.is_empty() {
         left.push(format!(
@@ -692,7 +732,7 @@ fn work_left(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> Le
                 )
             })
             .collect();
-        details.insert("jobs".to_string(), named.join(", "));
+        details.insert("jobs".to_string(), capped(named).join(", "));
     }
     if !status.job_chunks_running.is_empty() {
         let runs = &status.job_chunks_running;
@@ -736,7 +776,7 @@ fn work_left(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> Le
                 )
             })
             .collect();
-        details.insert("job_chunks_running".to_string(), named.join(", "));
+        details.insert("job_chunks_running".to_string(), capped(named).join(", "));
     }
     if status.awaiting_report {
         details.insert("awaiting_report".to_string(), "true".to_string());
@@ -807,7 +847,7 @@ fn stalled_event(
     let message = format!(
         "drain of {} can't finish by itself: {} ({look})",
         status.node,
-        list_words(&moves)
+        list_words(&capped(moves))
     );
     let mut details = life_details("stalled", status, apps);
     let named: Vec<String> = stalled
@@ -822,7 +862,7 @@ fn stalled_event(
             ))
         })
         .collect();
-    details.insert("moves".to_string(), named.join(", "));
+    details.insert("moves".to_string(), capped(named).join(", "));
     life_event(status, EventSeverity::Warning, message, details)
 }
 
@@ -1922,5 +1962,213 @@ mod tests {
             "default__db-0 (no move yet: app default/db is rolling out a new version; move it \
              when the rollout ends)"
         );
+    }
+
+    /// How many of each thing the crowded node below holds.
+    const CROWD: u32 = 300;
+
+    /// A draining node with [`CROWD`] of everything a drain waits for, as a
+    /// node under the million-jobs load can be.
+    fn crowded(node: &str) -> DrainStatus {
+        use crate::cluster::drain::{HeldJobWork, RunningChunks};
+        let mut crowded = status(node);
+        crowded.moving = (0..CROWD).map(|n| workload("web", n)).collect();
+        crowded.moving_cold = (0..CROWD)
+            .map(|n| {
+                cold(
+                    "db",
+                    n,
+                    Some((u64::from(n), crate::moves::MovePhase::Prepared, "n3")),
+                )
+            })
+            .collect();
+        crowded.blocked = (0..CROWD)
+            .map(|n| blocked("pg", n, Blocker::ManagedVolume))
+            .collect();
+        crowded.stopping = (0..CROWD).map(|n| workload("old", n)).collect();
+        crowded.jobs = (0..CROWD)
+            .map(|n| HeldJobWork {
+                batch_id: u64::from(n),
+                job: Some("nightly".to_string()),
+                chunks: 3,
+                requeued: false,
+            })
+            .collect();
+        crowded.job_chunks_running = (0..CROWD)
+            .map(|n| RunningChunks {
+                batch_id: u64::from(n),
+                job: Some("hourly".to_string()),
+                chunks: 2,
+            })
+            .collect();
+        crowded
+    }
+
+    /// `value` names twelve items that contain `item` and then counts the
+    /// other 288, in a few hundred bytes.
+    #[track_caller]
+    fn assert_twelve_and_the_rest(key: &str, value: &str, item: &str) {
+        assert_eq!(value.matches(item).count(), 12, "{key}: {value}");
+        assert!(value.ends_with(", +288 more"), "{key}: {value}");
+        assert!(value.len() < 1_024, "{key} is {} bytes", value.len());
+    }
+
+    /// M1 of the review of #3169: the details of a drain's own events are
+    /// built by hand, so nothing clipped them. A node with hundreds of
+    /// replicas and job runs put every one of them in the events ring. Each
+    /// list names twelve and counts the rest, as `workloads` does.
+    #[test]
+    fn a_crowded_nodes_timeout_and_end_name_twelve_of_each_and_count_the_rest() {
+        let mut observer = leading();
+        let mut draining = crowded("n1");
+        observer.observe(&one(draining.clone()), 1_001);
+        draining.phase = DrainPhase::TimedOut;
+        let timed_out = observer.observe(&one(draining), 2_800);
+        assert_eq!(changes(&timed_out), ["timed_out"]);
+        let ended = observer.observe(&BTreeMap::new(), 2_900);
+        assert_eq!(changes(&ended), ["ended"]);
+        for event in [&timed_out[0], &ended[0]] {
+            for (key, item) in [
+                ("moving", "default__web-"),
+                ("moving_cold", "default__db-"),
+                ("blocked", "default__pg-"),
+                ("stopping", "default__old-"),
+                ("jobs", " nightly (3 chunks)"),
+                ("job_chunks_running", " hourly (2 chunks)"),
+            ] {
+                assert_twelve_and_the_rest(key, &event.details[key], item);
+            }
+            assert!(
+                event.message.len() < 1_024,
+                "{} bytes: {}",
+                event.message.len(),
+                event.message
+            );
+        }
+        // The count is in the sentence, so nothing is lost by the cap.
+        assert!(
+            timed_out[0].message.contains("300 replicas still to move"),
+            "{}",
+            timed_out[0].message
+        );
+    }
+
+    /// The cap is the twelfth name: twelve are all named, and a thirteenth
+    /// is counted.
+    #[test]
+    fn twelve_replicas_are_all_named_and_a_thirteenth_is_counted() {
+        for (replicas, last) in [(12, "default__web-11"), (13, "default__web-11, +1 more")] {
+            let mut observer = leading();
+            let mut draining = status("n1");
+            draining.moving = (0..replicas).map(|n| workload("web", n)).collect();
+            observer.observe(&one(draining.clone()), 1_001);
+            draining.phase = DrainPhase::TimedOut;
+            let events = observer.observe(&one(draining), 2_800);
+            let moving = &events[0].details["moving"];
+            assert!(moving.ends_with(last), "{replicas}: {moving}");
+            assert_eq!(moving.matches("default__web-").count(), 12, "{moving}");
+        }
+    }
+
+    /// M1: a drain stalled on hundreds of moves names twelve, in its
+    /// sentence and in `details.moves`.
+    #[test]
+    fn a_drain_stalled_on_many_moves_names_twelve_and_counts_the_rest() {
+        let mut observer = leading();
+        let mut draining = status("n1");
+        draining.moving_cold = (0..CROWD)
+            .map(|n| {
+                cold(
+                    "db",
+                    n,
+                    Some((
+                        u64::from(n),
+                        crate::moves::MovePhase::RecoveryRequired,
+                        "n3",
+                    )),
+                )
+            })
+            .collect();
+        let events = observer.observe(&one(draining), 1_001);
+        assert_eq!(changes(&events), ["started", "stalled"]);
+        let stalled = &events[1];
+        assert_twelve_and_the_rest("moves", &stalled.details["moves"], "default__db-");
+        assert_eq!(
+            stalled.message.matches(" of default__db-").count(),
+            12,
+            "{}",
+            stalled.message
+        );
+        assert!(
+            stalled
+                .message
+                .ends_with("is recovery-required and +288 more (relish move status)"),
+            "{}",
+            stalled.message
+        );
+        assert!(stalled.message.len() < 1_024, "{}", stalled.message.len());
+    }
+
+    /// M1: a drained node with hundreds of released moves says the first
+    /// three warnings in full, as `relish drain status` words them, and
+    /// counts the rest; `details.released` names twelve.
+    #[test]
+    fn a_drained_node_with_many_released_moves_says_three_and_counts_the_rest() {
+        let mut observer = leading();
+        let mut draining = status("n1");
+        observer.observe(&one(draining.clone()), 1_001);
+        draining.released = (0..CROWD)
+            .map(|n| released_move("db", n, u64::from(n)))
+            .collect();
+        draining.phase = DrainPhase::Drained;
+        let drained = observer.observe(&one(draining.clone()), 1_042);
+        assert_eq!(changes(&drained), ["drained"]);
+        let ended = observer.observe(&BTreeMap::new(), 1_100);
+        assert_eq!(changes(&ended), ["ended"]);
+        for event in [&drained[0], &ended[0]] {
+            assert_twelve_and_the_rest("released", &event.details["released"], "default__db-");
+            assert_eq!(
+                event
+                    .message
+                    .matches("; released default/db replica ")
+                    .count(),
+                3,
+                "{}",
+                event.message
+            );
+            assert!(
+                event
+                    .message
+                    .ends_with("; +297 more released moves (see `relish drain status`)"),
+                "{}",
+                event.message
+            );
+            assert!(event.message.len() < 1_024, "{}", event.message.len());
+        }
+
+        // Three are all said; a fourth is counted, as one move.
+        for (released, tail) in [
+            (3, "`relish volumes` lists it if it's still there"),
+            (4, "; +1 more released move (see `relish drain status`)"),
+        ] {
+            let mut observer = leading();
+            let mut draining = status("n1");
+            observer.observe(&one(draining.clone()), 1_001);
+            draining.released = (0..released)
+                .map(|n| released_move("db", n, u64::from(n)))
+                .collect();
+            draining.phase = DrainPhase::Drained;
+            let events = observer.observe(&one(draining), 1_042);
+            assert!(events[0].message.ends_with(tail), "{}", events[0].message);
+            assert_eq!(
+                events[0]
+                    .message
+                    .matches("; released default/db replica ")
+                    .count(),
+                3,
+                "{}",
+                events[0].message
+            );
+        }
     }
 }

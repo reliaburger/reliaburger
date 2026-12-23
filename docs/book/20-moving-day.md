@@ -1012,11 +1012,19 @@ to be found. A drain that starts and ends inside one tick leaves only its
 requests. A leader change loses whatever happened between the old leader's
 last tick and the new one's first look, because the new leader seeds from
 what it finds: no `started` for a drain that began in the gap, no `drained`
-for one that finished in it. What it never does is say something twice. We
-chose silence over repetition because a second "drained" an hour later would
-send someone looking for a second drain. The requests are in the durable
-audit log either way, and `relish drain status` always says where a drain
-stands now.
+for one that finished in it. What one leader never does is say something
+twice. We chose silence over repetition because a second "drained" an hour
+later would send someone looking for a second drain. The requests are in the
+durable audit log either way, and `relish drain status` always says where a
+drain stands now.
+
+"One leader" is as far as that promise goes. A leader cut off from the
+others keeps ticking until it notices it has been replaced, and in that
+window it can record a change the new leader records too. The loop skips a
+tick when the reports it reads aren't from its own term, which narrows the
+window and can't close it: each leader writes to its own ring, and nothing
+either of them can see says the other has already spoken. After a partition
+the merged timeline can show one transition twice, once from each node.
 
 One of those blind spots turned out to be a lie, not a gap, and an
 integration run on a real cluster found it three times out of three. Drain a
@@ -1064,6 +1072,46 @@ matches "everything else", and `name @` binds what it matched, so `rest` is
 the slice of all items but the last. Three arms cover every length a slice
 can have, and the compiler checks that they do. In Go you'd index
 `items[len(items)-1]` and hope you'd tested the empty case.
+
+The other helper keeps a list short. A `timed_out` or `ended` event names
+what the drain still waits for under `details`: `moving`, `moving_cold`,
+`blocked`, `stopping`, `jobs`, `job_chunks_running`. Our first version joined
+every name. A decision's evidence is clipped to 200 bytes by `Decision`, as
+chapter 19 showed, but these details aren't a decision's. The module builds
+the map by hand, so nothing clipped them, and the review of the pull request
+did the sum we hadn't: a node under the million-jobs load holds hundreds of
+runs, so one event would carry several kilobytes per key into a ring of
+1,024 events, and from there into every `GET /v1/events` answer and every
+agent's timeline.
+
+```rust
+pub(super) const NAMES_LISTED: usize = 12;
+
+pub(super) fn capped(mut names: Vec<String>) -> Vec<String> {
+    let more = names.len().saturating_sub(NAMES_LISTED);
+    names.truncate(NAMES_LISTED);
+    if more > 0 {
+        names.push(format!("+{more} more"));
+    }
+    names
+}
+```
+
+`capped` takes the `Vec` by value and declares it `mut`. That `mut` is about
+the function's own binding, not about the caller: the caller gave the vector
+away, so the function may cut it short in place and hand it back, with no
+copy. `saturating_sub` is subtraction that stops at zero. A plain `-` on two
+`usize` values panics in a debug build when the answer would be negative,
+and here "twelve or fewer" is the common case.
+
+Twelve names and then `+288 more` is how `details.workloads` already listed
+apps, so every list in a drain's and a move's own events now reads the same
+way, the stalled drain's sentence included. Nothing is lost, because the
+sentence beside each list counts all of them ("300 replicas still to move")
+and `relish drain status` names every one. The released moves get a smaller
+number. Each is a whole warning sentence about a copy someone mustn't wipe,
+so the event writes out the first three and then says ``+297 more released
+moves (see `relish drain status`)``.
 
 #### Decisions, with rules
 
@@ -2565,7 +2613,8 @@ needs recovery got past activation too and its phase no longer says so.
 
 A new leader still says nothing on its first look. The old leader recorded
 how each move got to where it is, and "say nothing twice" matters more than
-filling a gap.
+filling a gap. As with drains, that holds for the leader the cluster has: a
+deposed one that hasn't noticed yet can repeat a line.
 
 Two things the leader decides got rules, because someone will ask why. When
 a drain moves a replica cold, the leader picks the target:

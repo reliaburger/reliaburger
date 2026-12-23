@@ -28,6 +28,9 @@
 //!   second. A record that has gone is dropped from the observer's memory
 //!   without a word.
 //! - The events live in the leader's ring, in memory, like a drain's.
+//! - That holds within one leader. A deposed leader that hasn't noticed
+//!   yet can record a change the new leader records too, as with a drain's
+//!   events ([`super::drain_events`]).
 //!
 //! Two decisions are recorded beside the phases, because the leader makes
 //! them and a reader may ask why: the target it chose for a drain's move
@@ -42,7 +45,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::drain::{ColdMoveWait, TargetChoice};
-use super::drain_events::{CHANGE_KEY, count, duration_words, instance, list_words};
+use super::drain_events::{CHANGE_KEY, capped, count, duration_words, instance, list_words};
 use crate::bun::decisions::Decision;
 use crate::bun::events::{EventKind, EventSeverity};
 use crate::meat::types::AppId;
@@ -268,9 +271,10 @@ fn requested_event(record: &MoveRecord) -> MoveEvent {
         MovePhase::Requested.as_str().to_string(),
     );
     if record.carries_volumes {
-        event
-            .details
-            .insert("volumes".to_string(), record.volumes.join(", "));
+        event.details.insert(
+            "volumes".to_string(),
+            capped(record.volumes.clone()).join(", "),
+        );
     }
     event
 }
@@ -399,7 +403,7 @@ pub fn target_chosen_event(choice: &TargetChoice, id: Option<MoveId>) -> MoveEve
     } else {
         format!(
             ", {} sitting out after the last move to it was cancelled",
-            list_words(&sat_out)
+            list_words(&capped(sat_out))
         )
     };
     let named = id.map(|id| format!(" (move {id})")).unwrap_or_default();
@@ -809,6 +813,33 @@ mod tests {
         );
         assert!(!event.details.contains_key("sat_out"));
         assert!(!event.details.contains_key("move"));
+    }
+
+    /// M1 of the review of #3169: `details.volumes` and the nodes sitting
+    /// out are lists built by hand, so each names twelve and counts the
+    /// rest, as a drain's own events do.
+    #[test]
+    fn a_long_list_in_a_moves_event_names_twelve_and_counts_the_rest() {
+        let mut observer = leading();
+        let mut asked = record(4, MovePhase::Requested);
+        asked.volumes = (0..300).map(|n| format!("/data-{n}")).collect();
+        let events = observer.observe(&moves(&[asked]));
+        let volumes = &events[0].details["volumes"];
+        assert_eq!(volumes.matches("/data-").count(), 12, "{volumes}");
+        assert!(volumes.ends_with("/data-11, +288 more"), "{volumes}");
+
+        let mut crowded = choice();
+        crowded.sat_out = (0..300).map(|n| NodeId::new(format!("n{n}"))).collect();
+        let event = target_chosen_event(&crowded, Some(MoveId(4)));
+        assert!(
+            event.message.ends_with(
+                "n10, n11 and +288 more sitting out after the last move to it was cancelled \
+                 (move m4)"
+            ),
+            "{}",
+            event.message
+        );
+        assert!(event.message.len() < 1_024, "{}", event.message.len());
     }
 
     fn wait() -> ColdMoveWait {
