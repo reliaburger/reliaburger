@@ -887,6 +887,7 @@ impl StateMachineInner {
                     timeout_secs: crate::os::rollout::DRAIN_TIMEOUT.as_secs(),
                     force: false,
                     forced_stops: Vec::new(),
+                    move_volumes: false,
                 },
             );
         }
@@ -11096,6 +11097,7 @@ mod tests {
             started_at_unix_secs: 50,
             timeout_secs: 600,
             force: false,
+            move_volumes: false,
         }
     }
 
@@ -11171,6 +11173,7 @@ mod tests {
             started_at_unix_secs: 50,
             timeout_secs: 600,
             force: false,
+            move_volumes: false,
         });
         inner.apply_request(&RaftRequest::OsRolloutStart {
             rollout: Box::new(os_rollout("os-1")),

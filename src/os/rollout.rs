@@ -978,6 +978,9 @@ mod tests {
             stopping: Vec::new(),
             job_chunks_running: Vec::new(),
             awaiting_report: false,
+            move_volumes: false,
+            moving_cold: Vec::new(),
+            released: Vec::new(),
         }
     }
 
@@ -1122,6 +1125,7 @@ mod tests {
                 timeout_secs: DRAIN_TIMEOUT.as_secs(),
                 force: false,
                 forced_stops: Vec::new(),
+                move_volumes: false,
             },
         );
         let mut aggregated = crate::reporting::aggregator::AggregatedState::default();
