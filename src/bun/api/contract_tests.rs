@@ -204,6 +204,7 @@ fn event_kinds_and_severities() {
         EventKind::Placement,
         EventKind::Autoscale,
         EventKind::Cordon,
+        EventKind::OrphanedWorkload,
         EventKind::Drain,
         EventKind::Move,
     ];

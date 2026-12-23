@@ -617,6 +617,12 @@ The line `relish drain` prints while it follows names them too (`3 job
 chunks running of run 9 (task array), run 12 (backup)`). If one run stays in
 that list, `relish batch-status 9` is where to look next.
 
+Once the status says `drained` it stays `drained` while the node holds
+nothing, keeps reporting and the leader doesn't change: a script can read it
+again after `relish drain` exits 0 and get the same answer. After a leader
+change the status says `waiting for a fresh report` for a second or two,
+until the new leader has heard from the node itself.
+
 A node that stops answering part-way through isn't taken for empty. While
 gossip only suspects it (it missed a probe), the drain waits for its next
 report and the status says `waiting for a fresh report`. Once gossip
@@ -659,6 +665,27 @@ and that `relish uncordon` brings it back
 OS rollout or a fault also holds stays cordoned until that clears too, and the
 command says which. All three verbs need an unscoped admin token, like
 `relish decommission-node`.
+
+### Rebooting nodes that aren't appliances
+
+An [appliance](17_appliance.md) cluster updates its own OS with
+`relish os upgrade`, which drains each node before its reboot. On a cluster
+of Ubuntu (or other) nodes you patch the OS yourself, and the same three
+commands do the drain. One node at a time:
+
+```bash
+relish drain node-2            # waits until the node is drained (exit 0)
+ssh node-2 'sudo apt-get update && sudo apt-get -y full-upgrade && sudo reboot'
+relish nodes                   # wait until node-2 is back and ready
+relish uncordon node-2
+```
+
+Then the next node. Wait for each node to be back and ready before you move
+on, and do the council's nodes one at a time, so the others keep a majority.
+`relish drain` exits 1 if only blocked work is left: an app with a managed
+volume or a host path waits on the node through its reboot, as it would
+through any reboot, and comes back with it. Reboot anyway if a minute or two
+of downtime for those apps is fine, or stop them first.
 
 `relish fault node-drain` is a different thing: a [Smoker fault](05_chaos.md)
 that makes the node look unready for a while, to see how the cluster copes.
@@ -821,7 +848,40 @@ when you run `relish move cancel`, when the app gets a new spec, is stopped
 or is scaled in, when the target goes down or is cordoned or retired, when
 the source dies before it stopped the replica, or after ten minutes without
 progress (or after thirty minutes by the time the council recorded, when the
-leader keeps changing). After activation:
+leader keeps changing; a copy that keeps pace renews those thirty, and so
+does hashing that one leader has watched keep pace for ten minutes).
+
+A replica with a managed volume has two more ways to end cancelled, because
+carrying the volume has two stages. First the source hashes every file, so
+the target can check what it receives; then the target copies. Both can take
+long on a large volume, and neither has a time limit that depends on the
+volume's size. Each has to keep making progress:
+
+- **Hashing.** The source must keep reading. If it reads nothing more for
+  ten minutes, the leader cancels the move with `source node-1 was still
+  hashing default/db-0's volumes and hashed nothing more for 10 minutes
+  (5.0 GiB and 340 entries so far); the copy to node-3 hadn't started`. If it
+  reads, but slower than 64 KiB or one entry (a file, a directory or a link)
+  a second, averaged over ten minutes or more, the reason is `source node-1
+  hashed only 4.0 KiB and 1 entry of default/db-0's volumes in 11 minutes
+  (5.0 GiB and 341 entries so far), under the floor of 64 KiB or one entry a
+  second; the copy to node-3 hadn't started`. Look at the source's disk.
+- **Copying.** From its first byte, the target must write at least 64 KiB a
+  second, averaged over ten minutes or more. Under that, the reason is
+  `target node-3 wrote only 4.0 KiB of default/db-0's volumes in 11 minutes
+  (5.0 GiB so far), under the floor of 64 KiB a second`. Look at the network
+  between the two nodes and at the target's disk. The ten minutes the copy
+  is measured over never include the hashing.
+
+A stall at any other point of the transfer (the target never asked for the
+volume, or stopped writing altogether) reads `it stayed source-fenced within
+10 minutes`. In every case the replica starts again on its source, and you
+can move it again once you've found the cause. A working link and disk are
+far above the floor (100 Mbit carries about 180 times as much), and it stays
+the same for a volume of any size: at exactly 64 KiB a second a gibibyte
+takes about four and a half hours.
+
+After activation:
 
 - if the target doesn't confirm a start within ten minutes, or the replica
   doesn't turn healthy within fifteen, the move is marked
@@ -846,7 +906,9 @@ copy. A tombstone the node never recorded (it crashed straight after the
 rename) also stays until you remove it, and so does one whose move the node
 never saw complete (it was down while 50 later moves finished, so the
 council no longer lists it), or a released move's tombstone after a later
-move of the replica completed. `relish volumes` lists them all. Every kind of
+move of the replica completed. `relish volumes` lists them all, as
+`tombstone`, naming the move; `relish wtf` doesn't count them as orphaned
+volumes. Every kind of
 managed volume moves: a plain directory, a loop-ext4 volume or a Btrfs
 subvolume with a quota. The target gives the copy the kind a new volume of
 that size would get on it (so a loop volume moved onto a Btrfs node becomes

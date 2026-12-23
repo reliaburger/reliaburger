@@ -159,6 +159,41 @@ enum Command {
         #[arg(long, default_value = "64")]
         alloc_mib: usize,
     },
+    /// Remove this node's pinned eBPF hooks and maps, as part of taking
+    /// Reliaburger off the machine.
+    ///
+    /// Run it as root after stopping Bun and its workloads, and before
+    /// deleting the data directory. A stop keeps the pins on purpose, so
+    /// surviving workloads stay isolated and the next Bun adopts them; this
+    /// is the step that ends that. It refuses while a Bun runs on the data
+    /// directory. Afterwards no Bun starts on that data directory again:
+    /// delete it.
+    Retire {
+        /// The data directory to retire, instead of `[storage] data` from
+        /// `--config`. Without `--config`, the cgroup comes from the data
+        /// directory's own ownership record.
+        #[arg(long)]
+        data: Option<PathBuf>,
+    },
+    /// Find leftover pinned eBPF hooks on this host and remove the orphaned ones.
+    ///
+    /// Lists every /sys/fs/bpf/reliaburger-* directory with who owns it:
+    /// live (a running Bun), stopped (kept for the next start), orphaned
+    /// (its data directory is provably gone), unverifiable (its data
+    /// directory can't be seen, perhaps unmounted) or unrecorded. Removes
+    /// only the orphaned ones, after asking. Run it as root.
+    Cleanup {
+        /// Remove orphaned pins. Required: it's the only cleanup there is.
+        #[arg(long, required = true)]
+        orphans: bool,
+        /// Remove them without asking.
+        #[arg(long)]
+        yes: bool,
+        /// Look at this pin directory only. For tests, which must not sweep
+        /// other tests' pins.
+        #[arg(long, hide = true)]
+        pin_directory: Option<PathBuf>,
+    },
     /// Internal node-pressure worker. Not part of Bun's public CLI.
     #[command(name = "__node-pressure-helper", hide = true)]
     NodePressureHelper {
@@ -930,6 +965,35 @@ fn main() -> anyhow::Result<()> {
             return reliaburger::grill::process_owner::run_owner_generation(directory, generation)
                 .map_err(Into::into);
         }
+        // Operator steps on a stopped node: no runtime, no agent.
+        Some(Command::Retire { data }) => {
+            return retire_kernel_policy(
+                cli.config.as_deref(),
+                data.as_deref(),
+                &mut std::io::stdout(),
+            );
+        }
+        Some(Command::Cleanup {
+            orphans: _,
+            yes,
+            pin_directory,
+        }) => {
+            use reliaburger::onion::kernel_owners;
+            use std::io::IsTerminal;
+            let host = CleanupHost {
+                bpffs: std::path::Path::new(kernel_owners::BPFFS_ROOT),
+                prefix: kernel_owners::PIN_PREFIX,
+                records: std::path::Path::new(kernel_owners::RECORD_DIRECTORY),
+                only: pin_directory.as_deref(),
+                terminal: std::io::stdin().is_terminal(),
+            };
+            return cleanup_orphaned_pins(
+                &host,
+                *yes,
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout(),
+            );
+        }
         Some(Command::ProcessExecutionGate { directory }) => {
             return reliaburger::grill::process_owner::run_execution_gate(directory)
                 .map_err(Into::into);
@@ -1113,6 +1177,215 @@ async fn storage_directory(configured: &std::path::Path, label: &str) -> anyhow:
         .join("reliaburger")
         .join(label);
     prepare_storage_directory(configured, &fallback, label).await
+}
+
+/// `bun retire`: remove this node's pinned eBPF hooks and maps (#3033).
+///
+/// Claims `<data>/kernel-policy` (a running Bun holds it, so this refuses
+/// rather than pull hooks from under one), unpins every link and map through
+/// the same retirement the kernel tests cover, removes the owner record and
+/// the then-empty pin directory. Without `--config` the cgroup comes from
+/// the ownership manifest, so `--data` alone works on any node.
+fn retire_kernel_policy(
+    config: Option<&std::path::Path>,
+    data: Option<&std::path::Path>,
+    out: &mut dyn std::io::Write,
+) -> anyhow::Result<()> {
+    use reliaburger::onion::kernel_owners;
+    let loaded = match config {
+        Some(path) => Some(
+            NodeConfig::from_file(path)
+                .map_err(|e| anyhow::anyhow!("failed to load config: {e}"))?,
+        ),
+        None => None,
+    };
+    let configured_data = loaded
+        .as_ref()
+        .map(|config| config.storage.data.clone())
+        .unwrap_or_else(|| NodeConfig::default().storage.data);
+    let data = data.unwrap_or(&configured_data);
+    let state = data.join("kernel-policy");
+    if !state.try_exists()? {
+        writeln!(
+            out,
+            "bun: {} holds no kernel policy; nothing to retire",
+            data.display()
+        )?;
+        return Ok(());
+    }
+    let data = std::fs::canonicalize(data)
+        .with_context(|| format!("cannot resolve {}", data.display()))?;
+    let state = data.join("kernel-policy");
+    if kernel_owners::owner_lock_held(&state)
+        .with_context(|| format!("cannot check who holds {}", state.display()))?
+    {
+        anyhow::bail!(
+            "a running Bun holds {}; stop it first (systemctl stop reliaburger)",
+            data.display()
+        );
+    }
+    let cgroup = match &loaded {
+        Some(config) => config.ebpf.cgroup_path.clone(),
+        None => kernel_owners::recorded_cgroup(&state)
+            .with_context(|| format!("cannot read the cgroup from {}", state.display()))?,
+    };
+    let pins = kernel_owners::pin_directory_for(&data);
+    retire_pins(&cgroup, &state, &pins)?;
+    writeln!(
+        out,
+        "bun: retired the eBPF hooks and maps of {} ({}); delete the data directory next",
+        data.display(),
+        pins.display()
+    )?;
+    Ok(())
+}
+
+#[cfg(all(feature = "ebpf", target_os = "linux"))]
+fn retire_pins(
+    cgroup: &std::path::Path,
+    state: &std::path::Path,
+    pins: &std::path::Path,
+) -> anyhow::Result<()> {
+    use reliaburger::onion::ebpf::loader::OnionEbpf;
+    let retired = OnionEbpf::retire_owned_state(cgroup, state, pins).map_err(|error| {
+        anyhow::anyhow!(
+            "cannot retire the kernel policy in {}: {error}",
+            state.display()
+        )
+    });
+    finish_retirement(retired, state, pins)
+}
+
+/// Remove the empty pin directory once retirement has unpinned everything:
+/// when it succeeded, or when it failed only after the manifest said
+/// `Retired` (removing the owner record). Any other failure leaves it, so a
+/// Bun that started in between keeps the directory it's about to pin into
+/// (#3055).
+#[cfg_attr(not(all(feature = "ebpf", target_os = "linux")), allow(dead_code))]
+fn finish_retirement(
+    retired: anyhow::Result<()>,
+    state: &std::path::Path,
+    pins: &std::path::Path,
+) -> anyhow::Result<()> {
+    if retired.is_ok() || reliaburger::onion::kernel_owners::retirement_finished(state) {
+        let removed = match std::fs::remove_dir(pins) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        };
+        retired?;
+        return removed.with_context(|| format!("cannot remove {}", pins.display()));
+    }
+    retired
+}
+
+#[cfg(not(all(feature = "ebpf", target_os = "linux")))]
+fn retire_pins(
+    _cgroup: &std::path::Path,
+    state: &std::path::Path,
+    _pins: &std::path::Path,
+) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "{} holds kernel policy, and this bun has no Linux eBPF support to retire it",
+        state.display()
+    )
+}
+
+/// Where `bun cleanup` looks, and who answers its question.
+struct CleanupHost<'a> {
+    /// The BPF filesystem, and the prefix of Bun's pin directories in it.
+    bpffs: &'a std::path::Path,
+    prefix: &'a str,
+    /// The owner record directory.
+    records: &'a std::path::Path,
+    /// Only this pin directory (hidden `--pin-directory`): a test cleans up
+    /// its own pins without sweeping its neighbours'.
+    only: Option<&'a std::path::Path>,
+    /// Whether stdin is a terminal someone can answer on.
+    terminal: bool,
+}
+
+/// `bun cleanup --orphans`: list every Bun pin directory on this host with
+/// its owner, and remove the orphaned ones (#3033).
+fn cleanup_orphaned_pins(
+    host: &CleanupHost<'_>,
+    confirmed: bool,
+    input: &mut dyn std::io::BufRead,
+    out: &mut dyn std::io::Write,
+) -> anyhow::Result<()> {
+    use reliaburger::onion::kernel_owners::{self, PinOwner};
+    let directories = match host.only {
+        Some(directory) => vec![directory.to_path_buf()],
+        None => kernel_owners::list_pin_directories(host.bpffs, host.prefix)
+            .context("cannot list the eBPF pin directories")?,
+    };
+    let found = kernel_owners::survey_directories(host.records, directories);
+    if found.is_empty() {
+        writeln!(out, "bun: no Reliaburger eBPF pins on this host")?;
+        return Ok(());
+    }
+    for (directory, owner) in &found {
+        writeln!(out, "{}  {owner}", directory.display())?;
+        match owner {
+            PinOwner::Unrecorded => writeln!(
+                out,
+                "    if no Bun on this host made these, remove them with: sudo rm -r {}",
+                directory.display()
+            )?,
+            PinOwner::Unverifiable { data_directory } => writeln!(
+                out,
+                "    if {} is really gone, not just unmounted, remove these with: sudo rm -r {}",
+                data_directory.display(),
+                directory.display()
+            )?,
+            _ => {}
+        }
+    }
+    let orphans: Vec<_> = found
+        .iter()
+        .filter(|(_, owner)| matches!(owner, PinOwner::Orphaned { .. }))
+        .map(|(directory, _)| directory)
+        .collect();
+    if orphans.is_empty() {
+        writeln!(out, "bun: no orphaned pins to remove")?;
+        return Ok(());
+    }
+    if !confirmed {
+        if !host.terminal {
+            anyhow::bail!(
+                "{} orphaned pin directories; rerun with --yes to remove them",
+                orphans.len()
+            );
+        }
+        write!(
+            out,
+            "Remove {} orphaned pin directories? [y/N] ",
+            orphans.len()
+        )?;
+        out.flush()?;
+        let mut answer = String::new();
+        input.read_line(&mut answer)?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            writeln!(out, "bun: nothing removed")?;
+            return Ok(());
+        }
+    }
+    let mut failed = 0;
+    for directory in orphans {
+        // Checked again under the record's lock: a Bun may have started.
+        match kernel_owners::remove_orphan(host.records, directory) {
+            Ok(PinOwner::Orphaned { .. }) => writeln!(out, "removed {}", directory.display())?,
+            Ok(owner) => writeln!(out, "kept {}  {owner}", directory.display())?,
+            Err(error) => {
+                failed += 1;
+                writeln!(out, "cannot remove {}: {error}", directory.display())?;
+            }
+        }
+    }
+    if failed > 0 {
+        anyhow::bail!("{failed} orphaned pin directories could not be removed");
+    }
+    Ok(())
 }
 
 /// Count this boot against an in-flight self-upgrade, and exec the previous
@@ -1931,15 +2204,9 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         {
             use reliaburger::onion::ebpf::loader::OnionEbpf;
             let loaded = if durable_kernel {
-                use sha2::{Digest, Sha256};
                 // BLOCKING-OK: startup, before the agent loop or any workload runs
                 let directory = std::fs::canonicalize(&data_base)?;
-                let identity = Sha256::digest(directory.as_os_str().as_encoded_bytes());
-                let pins = PathBuf::from(format!(
-                    "/sys/fs/bpf/{}{}",
-                    reliaburger::onion::ebpf::loader::PIN_DIRECTORY_PREFIX,
-                    hex::encode(identity)
-                ));
+                let pins = reliaburger::onion::kernel_owners::pin_directory_for(&directory);
                 // BLOCKING-OK: startup, one directory listing on bpffs
                 warn_about_foreign_pins(&pins);
                 let cgroup = config.ebpf.cgroup_path.clone();
@@ -2233,7 +2500,8 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     }
 
     // Appliance OS updates (W6): on an appliance, the slot this node stages
-    // updates into, and the leader's rollout loop beside the orchestrator.
+    // updates into. The leader's rollout loop starts with the task-array
+    // service, below.
     match reliaburger::upgrade::keys::release_keys(&config.upgrades) {
         Ok(keys) => {
             if let Some(slot) = reliaburger::os::slot::OsSlot::detect(keys) {
@@ -2249,21 +2517,6 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             }
         }
         Err(error) => reliaburger::diag!("bun: OS updates disabled: {error}"),
-    }
-    if let (Some(council), Some(membership_rx)) =
-        (api_council.clone(), upgrade_membership_rx.clone())
-    {
-        let control = reliaburger::os::rollout::HttpOsControl::new(
-            cluster_http.clone(),
-            service_token.clone(),
-        );
-        tokio::spawn(reliaburger::os::rollout::run_rollout(
-            council,
-            control,
-            node_name.clone(),
-            membership_rx,
-            shutdown.clone(),
-        ));
     }
 
     // Rolling-upgrade orchestrator: dormant unless this node is the Raft
@@ -3572,6 +3825,32 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     }
     if let Some(node) = &task_arrays.node {
         job_capabilities_tx.send_replace(Some(node.job_capabilities()));
+    }
+    // The leader's OS rollout loop (W6), beside the orchestrator. It reads
+    // the task-array leader's live job-chunk counts, so it's spawned once
+    // that service exists (#661, #3098).
+    if let (Some(council), Some(membership_rx), Some(aggregated_rx), Some(known_members)) = (
+        api_council.clone(),
+        upgrade_membership_rx.clone(),
+        api_aggregated_rx.clone(),
+        api_known_members.clone(),
+    ) {
+        let control = reliaburger::os::rollout::HttpOsControl::new(
+            cluster_http.clone(),
+            service_token.clone(),
+        );
+        tokio::spawn(reliaburger::os::rollout::run_rollout(
+            council,
+            control,
+            node_name.clone(),
+            reliaburger::os::rollout::LeaderViews {
+                membership_rx,
+                aggregated_rx,
+                task_arrays: Arc::clone(&task_arrays),
+                known_members,
+            },
+            shutdown.clone(),
+        ));
     }
     // A job lease's cleanup stops and forgets its jobs in these arrays.
     let local_lease_reaper = reliaburger::testkit::lease::spawn_local_lease_reaper(
@@ -5134,6 +5413,276 @@ mod tests {
         );
         let source = error.root_cause().downcast_ref::<std::io::Error>().unwrap();
         assert_eq!(source.kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    #[test]
+    fn cleanup_needs_orphans_and_retire_takes_a_data_directory() {
+        let error = Cli::try_parse_from(["bun", "cleanup"]).err().unwrap();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        let cli = Cli::try_parse_from(["bun", "cleanup", "--orphans", "--yes"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cleanup {
+                orphans: true,
+                yes: true,
+                pin_directory: None
+            })
+        ));
+        let cli = Cli::try_parse_from(["bun", "retire", "--data", "/srv/rb"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Retire { data: Some(ref data) }) if data == std::path::Path::new("/srv/rb")
+        ));
+        let cli = Cli::try_parse_from(["bun", "--config", "/etc/n.toml", "retire"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Retire { data: None })));
+        assert_eq!(cli.config.unwrap(), PathBuf::from("/etc/n.toml"));
+    }
+
+    #[test]
+    fn retiring_a_data_directory_with_no_kernel_policy_does_nothing() {
+        let data = tempfile::tempdir().unwrap();
+        let mut out = Vec::new();
+        retire_kernel_policy(None, Some(data.path()), &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("nothing to retire"), "{out}");
+    }
+
+    /// A running Bun holds the ownership lock: retire says so, instead of a
+    /// claim error, and touches nothing.
+    #[test]
+    fn retire_refuses_while_a_bun_holds_the_data_directory() {
+        let data = tempfile::tempdir().unwrap();
+        let state = data.path().join("kernel-policy");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::write(state.join("owner.lock"), "").unwrap();
+        let _held = reliaburger::file_lock::FileLock::try_lock(
+            std::fs::File::open(state.join("owner.lock")).unwrap(),
+        )
+        .unwrap();
+        let error = retire_kernel_policy(None, Some(data.path()), &mut Vec::new())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("a running Bun holds"), "{error}");
+    }
+
+    /// Without `--config`, the cgroup comes from the manifest; with no
+    /// manifest to read, retire says so rather than guess a default.
+    #[test]
+    fn retire_without_config_needs_the_manifests_cgroup() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir(data.path().join("kernel-policy")).unwrap();
+        let error = format!(
+            "{:#}",
+            retire_kernel_policy(None, Some(data.path()), &mut Vec::new()).unwrap_err()
+        );
+        assert!(error.contains("cannot read the cgroup"), "{error}");
+        assert!(!error.contains("stop"), "{error}");
+    }
+
+    /// A host in a temporary directory with one orphaned pin directory and
+    /// one stopped one.
+    struct PinHost {
+        root: tempfile::TempDir,
+    }
+
+    impl PinHost {
+        fn new() -> Self {
+            use reliaburger::onion::kernel_owners::claim_record;
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(root.path().join("bpf")).unwrap();
+            for name in ["gone", "kept"] {
+                let pins = root.path().join("bpf").join(format!("reliaburger-{name}"));
+                std::fs::create_dir(&pins).unwrap();
+                std::fs::write(pins.join("onion_connect_link"), "pin").unwrap();
+                let state = root.path().join(name).join("kernel-policy");
+                std::fs::create_dir_all(&state).unwrap();
+                std::fs::write(
+                    state.join("owner.json"),
+                    serde_json::json!({ "pin_directory": pins }).to_string(),
+                )
+                .unwrap();
+                drop(claim_record(&root.path().join("records"), &pins, &state).unwrap());
+            }
+            std::fs::remove_dir_all(root.path().join("gone")).unwrap();
+            Self { root }
+        }
+
+        fn pins(&self, name: &str) -> PathBuf {
+            self.root
+                .path()
+                .join("bpf")
+                .join(format!("reliaburger-{name}"))
+        }
+
+        fn run(
+            &self,
+            confirmed: bool,
+            terminal: bool,
+            answer: &str,
+        ) -> (anyhow::Result<()>, String) {
+            self.run_only(None, confirmed, terminal, answer)
+        }
+
+        fn run_only(
+            &self,
+            only: Option<&std::path::Path>,
+            confirmed: bool,
+            terminal: bool,
+            answer: &str,
+        ) -> (anyhow::Result<()>, String) {
+            let bpffs = self.root.path().join("bpf");
+            let records = self.root.path().join("records");
+            let host = CleanupHost {
+                bpffs: &bpffs,
+                prefix: "reliaburger-",
+                records: &records,
+                only,
+                terminal,
+            };
+            let mut out = Vec::new();
+            let result = cleanup_orphaned_pins(&host, confirmed, &mut answer.as_bytes(), &mut out);
+            (result, String::from_utf8(out).unwrap())
+        }
+    }
+
+    #[test]
+    fn cleanup_with_no_terminal_and_no_yes_refuses_and_removes_nothing() {
+        let host = PinHost::new();
+        let (result, out) = host.run(false, false, "");
+        assert!(result.unwrap_err().to_string().contains("--yes"));
+        assert!(out.contains("orphaned") && out.contains("stopped"), "{out}");
+        assert!(host.pins("gone").exists());
+    }
+
+    #[test]
+    fn cleanup_asks_and_a_no_keeps_everything() {
+        let host = PinHost::new();
+        let (result, out) = host.run(false, true, "n\n");
+        result.unwrap();
+        assert!(
+            out.contains("Remove 1 orphaned pin directories? [y/N]"),
+            "{out}"
+        );
+        assert!(out.contains("nothing removed"), "{out}");
+        assert!(host.pins("gone").exists());
+    }
+
+    #[test]
+    fn cleanup_removes_only_the_orphan_on_a_yes() {
+        let host = PinHost::new();
+        let (result, out) = host.run(false, true, "y\n");
+        result.unwrap();
+        assert!(
+            out.contains(&format!("removed {}", host.pins("gone").display())),
+            "{out}"
+        );
+        assert!(!host.pins("gone").exists());
+        assert!(host.pins("kept").join("onion_connect_link").exists());
+    }
+
+    #[test]
+    fn cleanup_with_yes_removes_without_asking() {
+        let host = PinHost::new();
+        let (result, out) = host.run(true, false, "");
+        result.unwrap();
+        assert!(!out.contains("[y/N]"), "{out}");
+        assert!(!host.pins("gone").exists());
+    }
+
+    /// One orphan that can't be removed fails the command, after trying
+    /// the rest.
+    #[test]
+    fn cleanup_reports_a_removal_that_failed() {
+        let host = PinHost::new();
+        std::fs::create_dir(host.pins("gone").join("nested")).unwrap();
+        let (result, out) = host.run(true, false, "");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("1 orphaned pin directories could not be removed")
+        );
+        assert!(out.contains("cannot remove"), "{out}");
+    }
+
+    /// The hidden `--pin-directory` looks at that directory only.
+    #[test]
+    fn cleanup_of_one_pin_directory_leaves_the_others() {
+        let host = PinHost::new();
+        let (result, out) = host.run_only(Some(&host.pins("kept")), true, false, "");
+        result.unwrap();
+        assert!(!out.contains("reliaburger-gone"), "{out}");
+        assert!(out.contains("no orphaned pins"), "{out}");
+        assert!(host.pins("gone").exists());
+        let (result, out) = host.run_only(Some(&host.pins("gone")), true, false, "");
+        result.unwrap();
+        assert!(out.contains("removed"), "{out}");
+        assert!(!host.pins("gone").exists());
+    }
+
+    /// Pins whose data directory can't be seen are kept, with the way out
+    /// for when it really is gone (#3055).
+    #[test]
+    fn cleanup_says_how_to_remove_unverifiable_pins_by_hand() {
+        let host = PinHost::new();
+        let record = host.root.path().join("records/reliaburger-gone");
+        let mut written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        written["devices"] = serde_json::json!([1, 2, 2]);
+        std::fs::write(&record, serde_json::to_vec(&written).unwrap()).unwrap();
+        let (result, out) = host.run(true, false, "");
+        result.unwrap();
+        assert!(out.contains("unverifiable"), "{out}");
+        assert!(
+            out.contains(&format!(
+                "is really gone, not just unmounted, remove these with: sudo rm -r {}",
+                host.pins("gone").display()
+            )),
+            "{out}"
+        );
+        assert!(host.pins("gone").exists());
+    }
+
+    #[test]
+    fn a_finished_retirement_removes_the_empty_pin_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let pins = root.path().join("pins");
+        std::fs::create_dir(&pins).unwrap();
+        finish_retirement(Ok(()), &root.path().join("state"), &pins).unwrap();
+        assert!(!pins.exists());
+    }
+
+    /// A failure before the manifest says Retired leaves the pin directory:
+    /// a Bun starting in that moment is about to pin into it (#3055).
+    #[test]
+    fn a_failed_retirement_keeps_the_pin_directory_unless_retired() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("kernel-policy");
+        std::fs::create_dir(&state).unwrap();
+        let pins = root.path().join("pins");
+        std::fs::create_dir(&pins).unwrap();
+        let failed = || Err(anyhow::anyhow!("claim refused"));
+        std::fs::write(state.join("owner.json"), r#"{"phase":"Preparing"}"#).unwrap();
+        assert!(finish_retirement(failed(), &state, &pins).is_err());
+        assert!(pins.exists());
+        // Only the owner record was left: the pins are gone, so is the
+        // directory, and the error still says what failed.
+        std::fs::write(state.join("owner.json"), r#"{"phase":"Retired"}"#).unwrap();
+        let error = finish_retirement(failed(), &state, &pins).unwrap_err();
+        assert!(error.to_string().contains("claim refused"));
+        assert!(!pins.exists());
+    }
+
+    #[test]
+    fn cleanup_with_nothing_pinned_says_so() {
+        let host = PinHost::new();
+        std::fs::remove_dir_all(host.root.path().join("bpf")).unwrap();
+        let (result, out) = host.run(false, false, "");
+        result.unwrap();
+        assert!(out.contains("no Reliaburger eBPF pins"), "{out}");
     }
 
     /// A misspelt runtime is refused by clap, before Bun does any work.

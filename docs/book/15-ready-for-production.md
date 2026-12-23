@@ -15574,9 +15574,14 @@ and every script suite now run under `scripts/ci/tmp_leaks.py`, which gives
 the command a fresh, private `$TMPDIR` and fails the run if anything is
 left in it, listing what. A failed check still removes the directory, so a
 leak costs a red run and nothing else. The few things that must be shared
-between runs, such as the port leases that keep two agents' suites off each
-other's ports, go to `$RELIABURGER_SHARED_TMPDIR`, which the guard points at
-the real one. It is the same shape as `make check-ignored`: a property every
+between runs, such as the fixture scripts macOS assesses once, go to
+`$RELIABURGER_SHARED_TMPDIR`, which the guard points at the real one. The
+port leases that keep two agents' suites off each other's ports first went
+there too, and that was a bug: the gated suites give each run a private
+`$TMPDIR` without the guard, so two `make test-cluster` runs side by side
+leased from two directories, handed out the same ports, and a node failed
+to start with "Address already in use" (#3141). The leases now live in
+`/tmp/reliaburger-test-ports-<uid>`, which no run redirects. It is the same shape as `make check-ignored`: a property every
 test should have, checked by a script, so it stays true without anyone
 remembering it. At first only the portable suites ran under it, because they
 run on every change. But the gated suites leak in the same `$TMPDIR`, and

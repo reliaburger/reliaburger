@@ -381,6 +381,12 @@ pub struct WiredNode {
     /// the leader. A test degrades a subsystem here to drain the node, as
     /// `relish fault node-drain` does.
     pub readiness: reliaburger::bun::readiness::ReadinessTracker,
+    /// The node's task-array service, whose leader view holds each node's
+    /// live job-chunk count.
+    pub task_arrays: Arc<reliaburger::bun::task_array_leader::TaskArrayService>,
+    /// The roster the node's API keeps, live and down members, which says
+    /// whether a node has gone.
+    pub known_members: reliaburger::bun::api::KnownMembers,
     pub _runtime: runtime::ClusterRuntime,
     pub _tasks: TestTasks,
 }
@@ -696,6 +702,15 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         })),
         None => task_arrays,
     };
+    // Every API has a task-array service; a test that doesn't pass one gets
+    // the API's own default, made here so the test can read it too (the OS
+    // rollout reads its live job-chunk counts, #661).
+    let custom_task_arrays = task_arrays.is_some();
+    let task_arrays = task_arrays.unwrap_or_else(|| {
+        Arc::new(reliaburger::bun::task_array_leader::TaskArrayService::new(
+            None,
+        ))
+    });
     // The API answers status from the loop's published snapshot, and reads
     // the agent's event ring and deploy history, as Bun does.
     let status_reader = agent.status_reader();
@@ -879,9 +894,9 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             None,
             None,
             Some(status_reader.clone()),
-            task_arrays,
+            Some(Arc::clone(&task_arrays)),
         )
-    } else if task_arrays.is_some() {
+    } else if custom_task_arrays {
         api::router_with_upgrade(
             cmd_tx.clone(),
             None,
@@ -914,7 +929,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             None,
             None,
             None,
-            task_arrays,
+            Some(Arc::clone(&task_arrays)),
         )
     } else {
         api::router_with_upgrade(
@@ -951,13 +966,14 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             None,
             None,
             Some(status_reader),
-            None,
+            Some(Arc::clone(&task_arrays)),
         )
     };
     let app = match capacity_admission {
         Some(admission) => app.layer(axum::Extension(admission)),
         None => app,
     };
+    let known_members_handle = known_members.clone();
     let app = app.layer(axum::Extension(known_members));
     // These clusters are plaintext development clusters: they opt in to
     // moving volumes without node certificates, as `[security]
@@ -1016,6 +1032,8 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         shutdown: shutdown.clone(),
         agent_shutdown,
         readiness: node_readiness,
+        task_arrays,
+        known_members: known_members_handle,
         _runtime: cluster_runtime,
         _tasks: TestTasks::new(shutdown, tasks),
     })

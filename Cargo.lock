@@ -6065,6 +6065,7 @@ dependencies = [
  "rcgen",
  "redb",
  "regex",
+ "reliaburger",
  "reqwest",
  "ring",
  "rmcp",

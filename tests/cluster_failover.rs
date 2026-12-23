@@ -176,6 +176,7 @@ impl Fixture {
             labels: BTreeMap::from([("rack".to_string(), rack.to_string())]),
             membership: Some(MembershipSource::Gossip),
             test_operations: false,
+            task_arrays: false,
         };
         self.start_node_with(index, seeds, true, Some(operator), placement)
             .await
@@ -260,7 +261,9 @@ impl Fixture {
             fault_injection: placement.test_operations,
             labels: placement.labels.clone(),
             keep_data_dir: false,
-            task_arrays: None,
+            task_arrays: placement
+                .task_arrays
+                .then(|| task_array_service(&self.data.path().join(format!("fo{index}-tasks")))),
             task_arrays_on_agent_budget: None,
             process_only: false,
             council_size_cap: None,
@@ -277,6 +280,44 @@ struct NodePlacement {
     /// Serve the development test policy, which lets a client take test
     /// leases.
     test_operations: bool,
+    /// Run a task-array node, as every bun does, so the leader's task sync
+    /// gets an answer, and with it each node's live job-chunk count (the OS
+    /// rollout reads it, #661, #3098).
+    task_arrays: bool,
+}
+
+/// A task-array service with a node that runs fake tasks, under `data`.
+fn task_array_service(
+    data: &std::path::Path,
+) -> Arc<reliaburger::bun::task_array_leader::TaskArrayService> {
+    use reliaburger::bun::task_array_node::{NodeRunner, TaskArrayNode, TaskArrayNodeConfig};
+    let node = TaskArrayNode::new(
+        TaskArrayNodeConfig {
+            root: data.join("task-arrays"),
+            policy: reliaburger::config::process_workloads::ProcessWorkloadsConfig {
+                allowed_binaries: vec![std::path::PathBuf::from("/usr/local/bin/rb-task")],
+                mount_isolation: false,
+            },
+            default_concurrency: 4,
+            backoff: (Duration::from_millis(1), Duration::from_millis(5)),
+            group_commit: reliaburger::bun::task_ledger::GroupCommit {
+                interval: Duration::from_millis(20),
+                max_records: 4096,
+            },
+            audit_dir: None,
+        },
+        NodeRunner::Fake(reliaburger::bun::task_executor::FakeRunner::new(
+            Duration::from_micros(200),
+            |_| reliaburger::bun::task_executor::AttemptOutcome::Exited { code: 0 },
+        )),
+    );
+    Arc::new(
+        reliaburger::bun::task_array_leader::TaskArrayService::with_timings(
+            Some(Arc::new(node)),
+            Duration::from_millis(200),
+            Duration::from_secs(3),
+        ),
+    )
 }
 
 impl Drop for Fixture {
@@ -1221,6 +1262,13 @@ async fn restarts_of(node: &WiredNode, app: &str) -> Vec<u32> {
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_restart() {
     let port = bun_process::reserve_port_block(1);
+    // The test drops and binds this port again, and a port from `bind(0)`
+    // can be another process's in between (#3030).
+    // Leased before the cluster starts (#3141): a lease's free-port check
+    // binds the port, and on macOS a workload the nodes spawn meanwhile can
+    // inherit that socket and keep the port for its life (#2597), so the
+    // test's own bind fails with "Address already in use".
+    let check_port = bun_process::reserve_port_block(1);
     assert!(
         cluster_tests_enabled(),
         "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
@@ -1228,9 +1276,6 @@ async fn a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_rest
     let mut fixture = Fixture::new();
     let nodes = health_cluster(&mut fixture, 320).await;
     let all: Vec<usize> = (0..3).collect();
-    // Leased: the test drops and binds this port again, and a port from
-    // `bind(0)` can be another process's in between (#3030).
-    let check_port = bun_process::reserve_port_block(1);
     let listener = std::net::TcpListener::bind(("127.0.0.1", check_port)).unwrap();
 
     write_through_leader(
@@ -1286,6 +1331,12 @@ async fn a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_rest
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn a_blue_green_whose_green_is_never_ready_never_takes_traffic() {
     let port = bun_process::reserve_port_block(1);
+    // Leased, as every check port here, not from `bind(0)` (#3030).
+    // Leased before the cluster starts (#3141): a lease's free-port check
+    // binds the port, and on macOS a workload the nodes spawn meanwhile can
+    // inherit that socket and keep the port for its life (#2597), so the
+    // test's own bind fails with "Address already in use".
+    let check_port = bun_process::reserve_port_block(1);
     assert!(
         cluster_tests_enabled(),
         "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
@@ -1293,8 +1344,6 @@ async fn a_blue_green_whose_green_is_never_ready_never_takes_traffic() {
     let mut fixture = Fixture::new();
     let nodes = health_cluster(&mut fixture, 330).await;
     let all: Vec<usize> = (0..3).collect();
-    // Leased, as every check port here, not from `bind(0)` (#3030).
-    let check_port = bun_process::reserve_port_block(1);
     let listener = std::net::TcpListener::bind(("127.0.0.1", check_port)).unwrap();
     // A port nothing listens on, so green's check can never pass: port 1,
     // below every ephemeral range, where a released `bind(0)` port could be
@@ -1460,6 +1509,14 @@ async fn healthy_ports(nodes: &[WiredNode], app: &str) -> Vec<BTreeSet<u16>> {
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_stays() {
     let port = bun_process::reserve_port_block(1);
+    // The new version's check port: free now, opened 20 s into the rollout.
+    // Leased, so nobody else can take it, or answer on it, in those 20 s
+    // (#3030).
+    // Leased before the cluster starts (#3141): a lease's free-port check
+    // binds the port, and on macOS a workload the nodes spawn meanwhile can
+    // inherit that socket and keep the port for its life (#2597), so the
+    // test's own bind fails with "Address already in use".
+    let late_check = bun_process::reserve_port_block(1);
     assert!(
         cluster_tests_enabled(),
         "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
@@ -1469,10 +1526,6 @@ async fn a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_s
     let all: Vec<usize> = (0..3).collect();
     let old_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let old_check = old_listener.local_addr().unwrap().port();
-    // The new version's check port: free now, opened 20 s into the rollout.
-    // Leased, so nobody else can take it, or answer on it, in those 20 s
-    // (#3030).
-    let late_check = bun_process::reserve_port_block(1);
     let app_id = AppId::new("ready", "default");
 
     write_through_leader(
@@ -2993,6 +3046,12 @@ fn drain_budget_spec(check_port: u16) -> reliaburger::config::app::AppSpec {
 async fn a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves() {
     use reliaburger::cluster::drain::DrainPhase;
     assert!(cluster_tests_enabled());
+    // The test drops and binds this port again (#3030). Leased before the
+    // cluster starts (#3141): a lease's free-port check binds the port, and
+    // on macOS a workload the nodes spawn meanwhile can inherit that socket
+    // and keep the port for its life (#2597), so the test's own bind fails
+    // with "Address already in use".
+    let check_port = bun_process::reserve_port_block(1);
 
     let mut fixture = Fixture::new();
     let mut nodes = vec![fixture.start_node(350, vec![], true, None).await];
@@ -3013,8 +3072,6 @@ async fn a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement
     )
     .await;
 
-    // Leased: the test drops and binds this port again (#3030).
-    let check_port = bun_process::reserve_port_block(1);
     let listener = std::net::TcpListener::bind(("127.0.0.1", check_port)).unwrap();
     let web = AppId::new("web", "default");
     write_through_leader(
@@ -3424,6 +3481,249 @@ async fn a_drain_and_a_rolling_deploy_spend_one_availability_budget() {
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn a_leader_killed_mid_drain_and_rollout_does_not_spend_the_budget_twice() {
     drain_beside_a_slow_rollout(370, true).await;
+}
+
+const OS_FROM: &str = "2026.41.0";
+const OS_TARGET: &str = "2026.42.0";
+
+/// A fake appliance fleet for the OS rollout (#661): a node stages the
+/// target when told to and reports it straight away, healthy and blessed,
+/// as if its reboot took no time. The slot, sysupdate and the reboot itself
+/// are QEMU's to test (`image/tests/os-update.sh`); this drives the leader's
+/// drain, order and uncordon on a real cluster. Each node that stages
+/// records where the cluster had `web` placed at that moment.
+#[derive(Clone)]
+struct FakeOsFleet {
+    council: Arc<reliaburger::council::CouncilNode>,
+    staged: Arc<std::sync::Mutex<Vec<Staged>>>,
+}
+
+/// A node told to stage, and the nodes `web` was placed on then.
+type Staged = (String, Vec<String>);
+
+impl reliaburger::os::rollout::OsControl for FakeOsFleet {
+    async fn probe(&self, address: &str) -> Option<reliaburger::os::rollout::OsProbe> {
+        let staged = self
+            .staged
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(node, _)| node == address);
+        Some(reliaburger::os::rollout::OsProbe {
+            os_version: Some(if staged { OS_TARGET } else { OS_FROM }.to_string()),
+            healthy: true,
+            update: reliaburger::os::rollout::OsUpdateState::Idle,
+            trial: false,
+        })
+    }
+
+    async fn direct_stage(
+        &self,
+        address: &str,
+        _directive: &reliaburger::os::rollout::OsDirective,
+    ) -> Result<(), reliaburger::os::rollout::DirectiveError> {
+        let desired = self.council.desired_state().await;
+        let web: Vec<String> = desired
+            .scheduling
+            .get(&AppId::new("web", "default"))
+            .map(|placements| placements.iter().map(|p| p.node_id.0.clone()).collect())
+            .unwrap_or_default();
+        self.staged.lock().unwrap().push((address.to_string(), web));
+        Ok(())
+    }
+}
+
+/// #661: an OS rollout of three nodes drains each through the drain
+/// planner before it reboots it. Each node is drained under the rollout's
+/// own name, `web` never has fewer than its two committed replicas, no node
+/// is told to update while it still holds a `web` replica, and the nodes go
+/// one at a time, the leader last. Once each is back on the target, the
+/// rollout ends its drain and uncordons it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after() {
+    use reliaburger::os::rollout::{OsNodePhase, OsRolloutPhase};
+    assert!(cluster_tests_enabled());
+
+    let mut fixture = Fixture::new();
+    // Each runs a task-array node, as bun does: the rollout waits on the
+    // leader's live job-chunk count, and a node that never answers the
+    // task sync would stall it.
+    let with_tasks = || NodePlacement {
+        task_arrays: true,
+        ..NodePlacement::default()
+    };
+    let mut nodes = vec![
+        fixture
+            .start_node_with(360, vec![], true, None, with_tasks())
+            .await,
+    ];
+    for index in 361..363 {
+        let seed = fixture.gossip(360);
+        nodes.push(
+            fixture
+                .start_node_with(index, vec![seed], true, None, with_tasks())
+                .await,
+        );
+    }
+    let all = [0, 1, 2];
+    let (leader, _) = settled_roles(&nodes).await;
+    wait_until(
+        "all nodes reporting to the leader",
+        Duration::from_secs(60),
+        async || {
+            leader_state(&nodes, &all)
+                .await
+                .is_some_and(|state| state.reports.len() == 3)
+        },
+    )
+    .await;
+
+    let web: reliaburger::config::app::AppSpec = toml::from_str(
+        r#"
+        script = "exec sleep 600"
+        replicas = 2
+        "#,
+    )
+    .unwrap();
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::AppSpec {
+            app_id: AppId::new("web", "default"),
+            spec: Box::new(web),
+        },
+    )
+    .await;
+    wait_until(
+        "two web replicas running",
+        Duration::from_secs(90),
+        async || running_replicas(&nodes, &all, "web").await.len() == 2,
+    )
+    .await;
+
+    // Every node runs the leader's loop, as bun does; only the leader acts.
+    let staged = Arc::new(std::sync::Mutex::new(Vec::new()));
+    for node in &nodes {
+        tokio::spawn(reliaburger::os::rollout::run_rollout(
+            node.council.clone(),
+            FakeOsFleet {
+                council: node.council.clone(),
+                staged: staged.clone(),
+            },
+            node.name.clone(),
+            reliaburger::os::rollout::LeaderViews {
+                membership_rx: node.membership_rx.clone(),
+                aggregated_rx: node.aggregated_rx.clone(),
+                task_arrays: node.task_arrays.clone(),
+                known_members: node.known_members.clone(),
+            },
+            fixture.root.child_token(),
+        ));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let rollout = reliaburger::os::rollout::plan(
+        "os-test",
+        OS_TARGET,
+        "https://example/os-channel.json",
+        &nodes[leader].name,
+        nodes
+            .iter()
+            .map(|node| (node.name.clone(), node.name.clone(), true, OS_FROM.into()))
+            .collect(),
+        now,
+    );
+    let order: Vec<String> = rollout.nodes.iter().map(|n| n.node_id.clone()).collect();
+    assert_eq!(order[2], nodes[leader].name, "the leader goes last");
+    let response = write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout),
+            replaces: None,
+        },
+    )
+    .await;
+    assert!(
+        !matches!(response, CouncilResponse::Refused { .. }),
+        "{response:?}"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    let mut drained_by_rollout = BTreeSet::new();
+    loop {
+        let leader = wait_for_leader(&nodes, &all, Duration::from_secs(30)).await;
+        let desired = nodes[leader].council.desired_state().await;
+        let placements = desired
+            .scheduling
+            .get(&AppId::new("web", "default"))
+            .cloned()
+            .unwrap_or_default();
+        assert!(placements.len() >= 2, "below the budget: {placements:?}");
+        let Some(rollout) = &desired.os_rollout else {
+            break;
+        };
+        // A finished rollout stays in the slot until the leader clears it.
+        assert!(
+            matches!(
+                rollout.phase,
+                OsRolloutPhase::Running | OsRolloutPhase::Completed
+            ),
+            "{rollout:?}"
+        );
+        let held: Vec<&str> = rollout
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.phase, OsNodePhase::Draining | OsNodePhase::Updating))
+            .map(|n| n.node_id.as_str())
+            .collect();
+        assert!(held.len() <= 1, "one node at a time: {held:?}");
+        for node in held {
+            if let Some(record) = desired.drains.get(node) {
+                assert_eq!(record.set_by, "OS rollout os-test");
+                drained_by_rollout.insert(node.to_string());
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the rollout didn't finish: {rollout:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let leader = wait_for_leader(&nodes, &all, Duration::from_secs(30)).await;
+    let desired = nodes[leader].council.desired_state().await;
+    let ended = desired
+        .os_rollout_history
+        .last()
+        .expect("the rollout ended");
+    assert_eq!(ended.phase, OsRolloutPhase::Completed, "{ended:?}");
+    assert_eq!(
+        drained_by_rollout.len(),
+        3,
+        "every node was drained: {drained_by_rollout:?}"
+    );
+    let staged = staged.lock().unwrap().clone();
+    let staged_order: Vec<&str> = staged.iter().map(|(node, _)| node.as_str()).collect();
+    assert_eq!(staged_order, order, "one at a time, in the planned order");
+    for (node, web) in &staged {
+        assert!(
+            !web.contains(node),
+            "{node} was told to update while it held a web replica: {web:?}"
+        );
+    }
+    assert!(desired.drains.is_empty(), "{:?}", desired.drains);
+    assert!(desired.cordons.is_empty(), "every node uncordoned");
+    wait_until(
+        "two web replicas running after the rollout",
+        Duration::from_secs(90),
+        async || running_replicas(&nodes, &all, "web").await.len() == 2,
+    )
+    .await;
+    fixture.root.cancel();
 }
 
 /// The drain on `node` as `leader` answers it: from its desired state and
@@ -4232,6 +4532,11 @@ async fn check_once(
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn a_controller_fails_a_templated_database_pair_over_when_its_node_dies() {
     assert!(cluster_tests_enabled());
+    // The pair's port, leased before the cluster starts (#3141): a lease's
+    // free-port check binds the port, and on macOS a workload the nodes
+    // spawn meanwhile can inherit that socket and keep the port for its
+    // life (#2597).
+    let pair_port = bun_process::reserve_port_block(1);
     assert_stand_in_listens_promptly().await;
     let operator = admin_token("operator");
     let mut fixture = Fixture::new();
@@ -4279,7 +4584,7 @@ async fn a_controller_fails_a_templated_database_pair_over_when_its_node_dies() 
         ca_cert: None,
         name: "db-failover".to_string(),
         namespace: "pg".to_string(),
-        manifest: stand_in_pair(bun_process::reserve_port_block(1)),
+        manifest: stand_in_pair(pair_port),
         threshold: CHECK_THRESHOLD,
     };
     let api = controller::Api::new(settings.clone()).unwrap();

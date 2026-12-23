@@ -1434,11 +1434,85 @@ result it has just read. Dropping first makes "finished" imply "not live".
 The count rides in every sync answer, as `NodeSyncResponse::live_chunks`, and
 covers every run, listed in the call or not: a cancelled run's chunks count
 until they've stopped too. The leader keeps the latest in `LiveChunkCounts`,
-with one rule that took a second look to get right. A count stands only while
-it answers the *last* call sent to that node. A call may tell a node about
-chunks it hasn't started yet, so an older answer can be too low, and from the
-moment a call goes out the node's count is unknown until it answers. Unknown
-is `awaiting_report`, never zero. A leader with nothing to tell a node used
+with one rule that took four tries to get right. All four are worth
+showing, because the third one was wrong in a way that read as obviously
+correct.
+
+The first version kept the latest answer, full stop. That's wrong in one
+direction: a call may tell a node about chunks it hasn't started yet, so an
+answer from before that call can be too low.
+
+The second version overcorrected. It made a node's count unknown from the
+moment *any* call went out until the node answered it. That was safe, and it
+made `drained` blink. The leader calls every node on every sync round while
+any run is active, so for a millisecond or two per round a drained node's
+count was unknown, and a status read in that window said `draining`. On a
+quickstart cluster it showed once in fourteen reads, enough to fail a script
+that checks the phase right after `relish drain` exits 0.
+
+The third version reasoned like this: a node starts a chunk only when a call
+lists one it isn't running, so a call that names the *same* chunks as the
+one it last answered can't start anything, and the answer may stand while
+that call is out. We wrote that down as a safety argument, tested it, and
+shipped it to review. It's false. A node can be told about a chunk and not
+start it: it hasn't got the run's template yet, or it has no room, or the
+run's ledger won't open. It answers "running nothing", truthfully. The next
+call names the same chunk, this time with the template, and now the node
+starts it. If that call is slow, and the drain requeues the chunk in the
+meantime, the council holds nothing for the node, the standing answer says
+it runs nothing, and the status reads `drained` over a running chunk. That
+is the exact bug this section set out to remove. The reviewer found it by
+listing every place `sync` can return before it starts a held chunk. There
+are seven.
+
+The premise was "told a chunk" equals "running that chunk", and it isn't.
+What is true is narrower: a node told it holds *nothing* can start nothing.
+So the fourth version keeps the second's rule, with one exception:
+
+```rust
+pub fn asked(&mut self, node: &NodeId, held: &HeldSet) {
+    let count = self.nodes.entry(node.clone()).or_default();
+    let stands = held.is_empty()
+        && count
+            .answer
+            .as_ref()
+            .is_some_and(|(answered, _)| answered.is_empty());
+    if !stands {
+        count.answer = None;
+    }
+    count.told = held.clone();
+}
+```
+
+`Option::is_some_and` takes a closure and answers `true` only for a `Some`
+whose value passes it, which saves a `match` with a `None => false` arm. An
+answer stands through a call only when that call tells the node it holds
+nothing and the answer was to a call that said the same. Any call that names
+a chunk makes the count unknown until the node answers. And once an answer
+is dropped it stays dropped until a real one replaces it.
+
+That's enough for a drain. The node is drained when the council holds none
+of its work there and its count is a known zero; from then on every call
+tells it "nothing", and the zero stands. Unknown is still `awaiting_report`,
+never zero.
+
+The same review found two smaller holes in the bookkeeping. Answers belong
+to one leadership term: a leader that lost and regained leadership between
+two ticks (parked in a slow write, say) never ran a tick as a follower, so
+nothing cleared what it had heard, and another leader may have granted the
+node work in between. The counts now carry their Raft term, a new term
+starts empty, and a status read in a term the loop hasn't reached yet gets
+"unknown". And an answer from a node the leader had already forgotten
+(dropped from its targets while the call was out) used to be recorded
+against an empty "told nothing", which the exception above would then have
+trusted. It's now thrown away.
+
+What should you take from four tries? That "can't" in a safety argument
+wants the same treatment as an `unsafe` block: name the invariant, then go
+and find every line that could break it. We'd named the invariant and
+skipped the search.
+
+A leader with nothing to tell a node used
 to skip its call; now it keeps calling until the node says zero, or a chunk
 killed just as its run ended would hold a drain open for ever.
 
@@ -1647,6 +1721,213 @@ one for recovery after it. `wtf` reads the same constants through
 in its phase. If that's longer, the leader hasn't acted: it changed, and the
 new one started its clock again, or it can't write.
 
+## The OS rollout waits on the drain
+
+The drain was built for a person typing `relish drain`, but its first
+customer is the OS rollout (#661). Until 0.4.1 the rollout's drain was the
+one the Wyse lab measured: clear the node's readiness, let the scheduler
+move replicas the way it moves a dead node's, and wait until nothing movable
+was placed there, or five minutes, then reboot whatever was left. Now the
+rollout drains each node through the record above, and waits for the drain.
+
+Who writes the record? The rollout's leader loop could send `DrainStart`
+itself, as `relish drain` does. But then the rollout's state and the drain's
+would be two Raft entries apart, and a leader that dies between them leaves
+a node draining with no rollout to end it, or a rollout waiting on a drain
+nobody started. The cordon mark already had this problem, and the answer was
+to write it in the same entry ([Writing the marks in the same
+entry](#writing-the-marks-in-the-same-entry)). So the drain follows the same
+rule. Every entry that changes the rollout (`OsRolloutStart`, `Update`,
+`Clear`) ends with `sync_os_rollout_drains`, which makes the drain records
+match the nodes the rollout holds:
+
+```rust
+self.state.drains.retain(|node, record| {
+    !record.owned_by_os_rollout() || holders.contains_key(node)
+});
+for (node, since_ms) in holders {
+    if self
+        .state
+        .drains
+        .get(&node)
+        .is_some_and(|record| !record.owned_by_os_rollout())
+    {
+        continue;
+    }
+    self.state.drains.insert(node, DrainRecord {
+        set_by: os_rollout_setter(&rollout_id),
+        owner: DrainOwner::OsRollout { rollout_id: rollout_id.clone() },
+        started_at_unix_secs: since_ms / 1000,
+        timeout_secs: DRAIN_TIMEOUT.as_secs(),
+        force: false,
+        forced_stops: Vec::new(),
+    });
+}
+```
+
+`retain` keeps the map entries its closure says yes to, Rust's in-place
+filter; Python would build a new dict. Whose drain it is lives in its own
+field, `owner`, an enum with `Operator` and `OsRollout { rollout_id }`. The
+first version asked whether `set_by` started with `"OS rollout "`, and the
+review pointed out that `set_by` is an operator's principal, which for an
+OIDC login is whatever the identity provider says. A person whose id
+happened to start that way would have had their drain ended by the rollout.
+A field the operator can't write can't be spoofed by a name. The record's start time is the node's
+`since`, which the leader wrote into the rollout, because the state machine
+mustn't read a clock: every replica applies the same entry, maybe minutes
+apart after a restart, and must end up with the same state. The record
+keeps that start when the node moves on to updating: rewriting it would
+read, in the timeline, as a second drain of the same node. A resumed run
+has a new id, and its drain starts afresh. A drain an
+operator started on the node is theirs. The rollout waits on it but never
+rewrites it, and it outlives the rollout. The other way round, `relish
+uncordon` on a node the rollout is about to reboot ends the operator's own
+drain but not the rollout's; `relish os abort` is how you end that.
+
+The review found the gap in that first version. `sync_os_rollout_drains` ran
+only in the rollout's own entries, and a node that's draining makes the
+rollout's step change nothing, so nothing is written for up to half an
+hour. An operator who drained such a node and then ran `relish uncordon`
+removed the only drain record it had, and for that half hour its replicas
+moved the old way, no surge and no floor, which is the dip this chapter is
+about. So `DrainStart`, the operator's `Uncordon` (which ends a drain since
+the one-entry uncordon above) and `DecommissionNode` now end by calling the
+same sync. A rule that holds "after every entry that changes the rollout"
+has to hold after every entry that changes what the rule reads, too.
+
+Removing and re-adding had a cost of its own, which the next review found.
+The record that came back was timed from the node's current phase, so
+uncordoning a node mid-update gave its drain a new start: a second
+"started" in the timeline, and a fresh 30 minutes on the record. So the
+uncordon now leaves alone a drain the running rollout owns on a node it
+holds. Only an operator's drain there is removed, and the rollout's own
+takes its place in the same entry.
+
+The leader then reads each held node's drain with `drain::status`, the same
+function `relish drain status` calls, with what the node runs: its fresh
+report from the leader's aggregated state, and the task-array leader's live
+count of the job chunks it still runs (#3098). The count matters: a chunk
+taken back from a drained node goes back to the queue at once, but its
+process on the node takes its stop grace to end, and rebooting then would
+cut it short. A rollout that passed 0 would do exactly that; one that
+passed "don't know" would see every node awaiting its report and stall. So
+`run_rollout` holds the same `TaskArrayService` the API does, asks it for
+each held node's chunks by run, and builds what the node runs with the same
+`drain::node_activity` function as `relish drain status`, so the two can't
+disagree. When the drain waits on an answer, the pause names which one is
+missing, the node's report or its answer to the task-array sync, since they
+fail for different reasons and an operator should look in the right place. `left_on` turns the status into a list of what's left:
+replicas still moving, replicas the node still reports stopping, job chunks
+it holds or is still running, and a missing report. Empty means the node may reboot. Blocked work
+isn't on the list. A volume app keeps its data on the node, and it rides
+through the reboot as it did before drains existed; until cold moves (#657)
+land, that's every volume app.
+
+One cluster gets no list at all: a cluster with one live node. Its drain can
+never finish, because there's nowhere to put a replacement, so waiting on it
+would only stall every weekly update for half an hour and then pause. The
+leader counts live gossip members each tick, itself included, rather than
+the rollout's list of nodes: a node that joins after a one-node rollout
+starts is somewhere to move to.
+
+What if the list never empties? Five minutes and reboot anyway was the old
+answer, and it's the one the plan's question 15 rejected: the rollout should
+stay bounded and the operator should see which app is slow. So after 30
+minutes the rollout pauses, and the node gets a new phase:
+
+```rust
+pub enum OsNodePhase {
+    Pending,
+    Draining,
+    DrainStalled { reason: String },
+    Updating,
+    Done,
+    Skipped,
+    Failed { reason: String },
+}
+```
+
+Why a new variant rather than `Failed`? Because the two pauses want
+opposite things for the node. A failed node is on the old version, healthy,
+and should take work again while the operator looks. A stalled one is due a
+reboot, and putting work back onto it would only mean moving it off again.
+So `is_node_cordoned` holds a `DrainStalled` node while the rollout is
+paused, and only that one, and `resume` gives its drain a fresh timeout
+instead of starting the node over. Every `match` on `OsNodePhase` had to
+learn the variant, and the compiler found each one: `relish os status`
+prints `drain stalled, still cordoned (relish drain status node-2)`.
+
+The last piece is where the moved replicas land. The move plan asked the
+rollout to prefer nodes already on the new image, so most workloads move
+once, old to new, and only the first node's move between two old ones.
+`plan_pass` gives the scheduler's cache the nodes a running rollout has
+finished (`set_preferred_targets`), and the score gains a part for them,
+`updated`, at weight 10 beside fit's 50. The first version sorted them first
+right after the replica count, above the whole score, and the review asked
+what that does over a long rollout: every placement, a new deploy as well
+as a move, piles onto the first node to finish until it's full, then the
+second, so the cluster gets lopsided just while its nodes go down one by
+one. As a weight, it decides between nodes of about the same room and loses
+to a much emptier one. Outside a rollout every node scores 0 there, so
+nothing changes. Spread still comes first: a replica never doubles up on an
+updated node while an old one has none of the app.
+
+The last resort is the operator's. A drain that keeps stalling, an app
+with nowhere to go, would otherwise pause the rollout every 30 minutes for
+ever. `relish os resume --skip-drain node-2` sets `skip_drain` on that node's
+record, and the rollout reboots it without waiting, which is what every
+rollout did before drains. `resume` refuses a node whose drain hasn't
+stalled, so it can't be used to skip a drain pre-emptively, and the audit
+record names the node.
+
+None of this covers a volume app yet. It's blocked, the rollout doesn't wait
+for it, and it goes down with its node for the reboot, as before. That
+changes with cold moves (#657). Nor does it cover a replica whose host port
+collided with another app's on its node: the pass leaves that one out of the
+drain's surge, as #3090 did, so it moves the old way, stop then start.
+
+The rollout's loop is generic now, `run_rollout<C: OsControl>`, where it
+used to take the HTTP implementation by name. A generic function in Rust is
+compiled once per type it's used with (monomorphisation), so production pays
+nothing for it, and the cluster test can pass a fake fleet whose nodes
+"stage" the moment they're told to and come back on the target at once. It
+runs the real leader loop on three real nodes and checks that every node is
+drained under the rollout's own name, that `web` never has fewer than its two
+replicas, that no node is told to update while it still holds one, and that
+the nodes go one at a time with the leader last, uncordoned at the end.
+
+## A promise with a version number
+
+`relish test --profile full-runc` runs whatever the catalogue holds, and
+that's the right shape for acceptance: a new case just joins. A conformance
+claim needs the opposite shape. "This cluster moves workloads safely" means
+something only if two reports that both say it ran the same cases. So
+`--profile move` judges its run against a manifest, a list of required case
+names with a version, `move/1`, in `src/testkit/conformance.rs`:
+
+```rust
+pub const MOVE: Manifest = Manifest {
+    name: "move",
+    version: 1,
+    required: &[
+        "move_cold_volume_keeps_every_acknowledged_write",
+        "move_cold_runs_at_most_one_generation",
+        "move_cold_refuses_a_cordoned_target",
+        "move_cold_postgres_keeps_every_commit_across_a_to_b_to_a",
+    ],
+};
+```
+
+`&'static [&'static str]` reads as "a borrowed slice of borrowed strings,
+both living for the whole program": the list is baked into the binary, so a
+`const` can hold it without allocating. `judge` walks it and sorts each name
+into missing (no result), not passed (skipped, failed, unknown, or a pass
+with only inferred evidence) or fine, and a run narrowed with `--filter` is
+`Partial` whatever its cases did. The cases themselves come with cold moves
+(#657). Until then a move run names all four as missing, which is the honest
+answer, and a test pins that none of them exists yet so whoever adds the
+first one has to look at the manifest again.
+
 ## What we didn't do
 
 **The bun upgrade no longer drains.** Before this change its cordon cleared
@@ -1824,8 +2105,13 @@ a cancel ends them: a chunk taken back is stopped and counted until it has, so
 is a chunk of a run the leader no longer lists, and a finished chunk waiting
 to be retired isn't;
 `live_chunks_are_counted_by_run_and_a_run_with_none_is_not_listed` runs two
-runs and takes chunks back from each. `a_nodes_live_chunk_count_is_unknown_until_it_answers_the_last_call`
-pins the leader's rule, and a snapshot pins what `relish drain status` prints
+runs and takes chunks back from each. `a_nodes_live_chunk_count_is_unknown_until_it_answers_what_it_was_last_told`
+and `a_call_that_tells_a_node_it_holds_nothing_leaves_its_answer_standing` pin the
+leader's rule from both sides, `a_call_that_names_a_chunk_makes_the_count_unknown_though_the_last_named_it_too`
+walks the review's scenario, two more cover the term and the late answer, `a_drained_node_stays_drained_while_the_leader_keeps_calling_it`
+runs sync rounds over a drained node's status, the cluster test reads a
+drained node's status as fast as the API answers for three seconds and
+fails on anything but `drained`, and a snapshot pins what `relish drain status` prints
 for three runs. The state
 machine's tests write `DrainStart` and `Uncordon` and check the mark moves
 with them (one `Uncordon` clears the operator's mark and the drain together,
@@ -2429,6 +2715,276 @@ A second round of review found that the fixes had sharp edges of their own:
   minutes (`MoveChange::Progress`), and a test drives a 45-minute import
   through it.
 
+A third round found the hole those two fixes had left between them. "The
+clock starts again whenever the number grows" is true of a healthy copy, and
+just as true of a broken one that writes a few bytes every five minutes. The
+stall clock restarts, the record's clock stays fresh, and the replica sits
+stopped behind its fence for as long as the trickle lasts. Growth isn't
+progress. A deadline that only asks "did anything happen?" can be kept away
+by almost nothing happening.
+
+So the import got a floor: 64 KiB a second, averaged over ten minutes or
+more. The leader marks the byte count when it first hears of an import (a
+start we had to move later; see below). At each growth it looks at the stretch from the mark to that growth, and one
+small function says what the stretch means:
+
+```rust
+pub enum Course {
+    Measuring,
+    OnCourse,
+    TooSlow,
+}
+
+impl ImportPace {
+    pub fn course(self) -> Course {
+        if self.over_ms < IMPORT_WINDOW_MS {
+            Course::Measuring
+        } else if self.gained_bytes >= import_floor_bytes(self.over_ms) {
+            Course::OnCourse
+        } else {
+            Course::TooSlow
+        }
+    }
+}
+```
+
+An `enum` with three variants where a C programmer would return a `bool`,
+because there are three answers. "Too soon to say" isn't "fine": the caller
+that marks must not move its mark yet, and the caller that cancels must not
+cancel yet. With a `bool`, one of them would have had to guess what `false`
+meant. The leader's watch moves its mark on `OnCourse`, the planner cancels
+on `TooSlow`, and both ask the same function, so they can't disagree
+about where the line is.
+
+`ImportPace` is `Copy` (a derive, like `Clone`): it's three integers, so
+passing it by value copies it, and `course(self)` can take it whole without
+the caller losing its own. Go and C copy small structs like this without
+being asked; Rust asks you to say that a type is cheap enough to.
+
+Four decisions are in those few lines.
+
+- **A rate, not a cap.** The obvious design was a cap on the whole import:
+  a base, plus the volume's size over a minimum speed. It needs the size,
+  which only the source and target know (the leader never reads a
+  manifest), so the report and the record would both have grown a field.
+  And it reacts late. At 64 KiB a second a 30 GiB volume is allowed five
+  and a half days, and a trickle would hold the replica down for all of
+  them before the cap fired. A floor on every stretch bounds the same
+  total (bytes over the floor) with no size at all, and ends a trickle at
+  its first whole window.
+- **A low floor.** A 100 Mbit link carries about 180 times the floor, a
+  10 Mbit one 18 times. We'd rather wait for a slow copy than cancel a
+  healthy one, and the import syncs every file, so a volume of many small
+  files moves few bytes a second on a perfectly good node.
+- **The stretch ends at the last growth.** When the bytes are all in, the
+  target still syncs directories and writes its receipt. Nothing grows
+  then. Had we measured to "now", the last megabytes of every large volume
+  would have looked like a trickle. Measured to the last growth, a
+  finished copy is never judged, and the old stall clock covers the tail.
+- **A commit means "on course".** The leader used to write progress to the
+  record whenever the bytes had grown. Now it writes only when the bytes
+  gained since the last commit keep to the floor, so a clock read from the
+  record sees a trickle as stuck, whichever leader reads it.
+
+The arithmetic is exactly the kind proptest is for. Two properties, each
+over random imports: one that gains at least the floor's share in every
+step is never cancelled, and one that keeps growing but stays under it in
+every step is always cancelled, at the first whole window, with the
+record's clock untouched.
+
+Writing the tests turned up a cousin of the bug. The leader restarted a
+phase's clock for an `Importing` report in *any* phase, so a target that
+kept reporting growth after activation would have held off the start and
+health deadlines too. Now only a move whose volumes are copying listens.
+
+What we left alone: the count is bytes, so a healthy volume of files under
+about a kibibyte each could fall below the floor on a disk that syncs
+slowly. Counting files as well as bytes would fix it, and would add a
+second number to argue about; we wrote the limit down instead.
+
+The review of the floor found that both clocks started in the wrong place.
+Before the target can write a byte, the source has to hash the whole volume:
+the manifest carries every file's SHA-256, and the target checks all of it
+before it writes anything. That happened inside one HTTP request. A 150 GB
+volume read at 150 MB a second takes about 17 minutes to hash, and for all
+of them the target reported `Importing` with zero bytes. Zero isn't growth,
+so the stall clock ran from the fence and cancelled the move at minute ten.
+No volume that took more than ten minutes to hash could move at all. The
+floor made it worse. It marked at the leader's *first sight* of the import,
+so the first megabyte after a long hash read as "a megabyte in 17 minutes":
+a trickle.
+
+First sight was the wrong start because "the target says it's importing" and
+"bytes are moving" are different events, and we'd used the first to time the
+second. Two changes follow from that.
+
+**The copy's clocks start at its first byte.** `Importing` with zero bytes
+now starts nothing. The watch for an import doesn't exist until a byte has
+arrived:
+
+```rust
+pub fn progressed(&mut self, id: MoveId, phase: MovePhase, bytes: u64, now: Instant) {
+    if bytes == 0 {
+        return;
+    }
+    let count = Count { bytes, entries: 0 };
+    let grew = match self.imports.get_mut(&id) {
+        Some(import) => import.grew(count, now),
+        None => {
+            self.imports.insert(id, PaceWatch::starting(count, now));
+            true
+        }
+    };
+    if grew {
+        self.since.insert((id, phase), now);
+    }
+}
+```
+
+`match` is an expression here: each arm evaluates to a `bool`, and `grew`
+gets whichever arm ran. In the `Some(import)` arm, `import` is a `&mut
+PaceWatch` pointing into the map, so the watch is updated in place. In the
+`None` arm nothing is borrowed any more, so the map itself can be changed.
+The borrow checker works that out per arm: the mutable borrow `get_mut`
+took is alive only where `import` is used. A Go programmer would write the
+"comma ok" lookup and an `if`; the shape is the same, but here forgetting the
+`None` case doesn't compile.
+
+**The hashing gets a signal of its own.** The leader can't wait blind for 17
+minutes, or a source that hung would hold the replica down for as long as we
+dared to wait. So the source says how far it is: a new report, `Hashing`,
+with the bytes it has read, the entries it has described, and whether the
+manifests are built. The leader judges it by the rules it already had. Any
+growth restarts the stall clock, so only ten minutes of nothing cancels. And
+the same floor applies, because a hash that trickles is the same hole as a
+copy that trickles, and a disk that can't be read at 64 KiB a second can't
+feed a copy at 64 KiB a second either.
+
+There's no deadline that scales with the volume's size, for the reason there
+was none for the copy: the leader doesn't know the size, and a rate doesn't
+need it.
+
+One number did change. Remember the limit we wrote down, that counting bytes
+alone misjudges a volume of tiny files? Hashing such a volume is all opens
+and seeks, so we didn't repeat the mistake: each entry counts for a second's
+worth of bytes. The floor for hashing is 64 KiB or one entry a second, or
+any mix of the two.
+
+```rust
+pub const HASHING_ENTRY_BYTES: u64 = IMPORT_FLOOR_BYTES_PER_SECOND;
+
+pub fn course_over(gained_bytes: u64, gained_entries: u64, over_ms: u64) -> Course {
+    let gained = gained_bytes.saturating_add(gained_entries.saturating_mul(HASHING_ENTRY_BYTES));
+    if over_ms < IMPORT_WINDOW_MS {
+        Course::Measuring
+    } else if gained >= import_floor_bytes(over_ms) {
+        Course::OnCourse
+    } else {
+        Course::TooSlow
+    }
+}
+```
+
+`ImportPace::course`, the function shown earlier, now calls this with no
+entries, so the copy and the hashing can't disagree about the line either.
+
+`saturating_add` and `saturating_mul` stop at `u64::MAX` instead of wrapping
+round. In a debug build, Rust panics on integer overflow, and in a release
+build it wraps, like C's unsigned arithmetic; neither is what a leader should
+do with a number a node sent it. A count that large is on course anyway, so
+clamping is the right answer, and saying so in the method name means nobody
+has to work out whether the plain `+` was safe. (Our first version of the
+test helper for this used a plain `+` and panicked in the test. The compiler
+doesn't catch that one; the debug build does.)
+
+How does the source know how far it is? The walk that builds the manifest
+takes a callback, and tells it of every entry and every buffer of bytes:
+
+```rust
+pub enum Hashed {
+    Entry,
+    Bytes(u64),
+}
+
+pub fn build_manifest_watched(
+    root: &Path,
+    move_id: MoveId,
+    epoch: u64,
+    volume: &str,
+    watch: &mut dyn FnMut(Hashed) -> bool,
+) -> Result<VolumeManifest, TransferError> {
+```
+
+`&mut dyn FnMut(Hashed) -> bool` is a borrowed closure that may change what
+it captured (`FnMut`; a counter, say), called through a pointer (`dyn`)
+instead of being compiled into a copy of the walk for each caller. The walk
+is recursive and the callback is called once per 64 KiB, so the indirect call
+costs nothing we'd notice, and the recursion can pass the one reference down
+without a type parameter on every function. The `bool` it returns is "go
+on?". That is how a cancelled move stops a hash halfway through a 150 GB
+volume, the same `AtomicBool` idea the import uses, since a blocking thread
+has no `.await` to be cancelled at.
+
+The hashing also stopped living inside the request. It's now a job that
+belongs to the move: the target's first ask starts it, every later ask finds
+the same job, and an ask the job doesn't answer within two seconds gets
+`202 Accepted` and comes back. Before, a target that gave up waiting and
+asked again started a second hash of the same volume beside the first. In
+Rust terms the job is a `tokio::spawn`ed task that owns a `watch::Sender`,
+and every ask holds a clone of the `watch::Receiver`: a `watch` channel keeps
+the latest value, so an ask that arrives after the job has finished reads
+the manifests straight away, and one that arrives before waits with
+`wait_for`.
+
+We did consider the other design: stream the manifest, so the target sees
+entries arrive as the source hashes them. It sounds better, because the
+target would see progress first-hand and might even start copying early. It
+can't start early, though. The target checks the whole manifest (its digest,
+every path, every link) before it writes anything, and that check is the
+reason a hostile or broken source can't make it write outside the volume.
+Importing from a manifest it hasn't finished checking would give that up.
+What's left of streaming is a new wire framing, a digest in a trailer, a
+replay for the target that asks twice, and still a new report so the leader
+can tell hashing from copying. The source reporting its own counts needs
+only the report, and leaves the manifest and its checks exactly as they
+were.
+
+The cancel reason now says which stage failed, because the fix is different.
+`target node-3 wrote only ...` points at the network or the target's disk.
+`source node-1 was still hashing default/db-0's volumes and hashed nothing
+more for 10 minutes (5.0 GiB and 340 entries so far); the copy to node-3
+hadn't started` points at the source's disk.
+
+A change of leader is the easy part, because of a decision made much earlier:
+the marks live in the leader's memory, and nodes repeat their reports on
+every pass. A new leader hears `Hashing` at 40 GiB, marks there, and starts
+a fresh window. It can't cancel on a stretch it didn't watch.
+
+(That's true of the floor. A second clock watches a fenced move, the one in
+the council's record, and the hashing forgot to keep it fresh. "Loose ends
+from the review" below has that story.)
+
+The tests drive the leader's clock by hand, as before: a hash that grows for
+17 minutes and the copy after it, a hash that stops (cancelled at ten
+minutes from its last growth, with the hashing reason), a hash that
+trickles, and a volume of tiny files that keeps to the floor on entries
+alone. One test runs a real source and target in one process and holds the
+hash with a test-only gate, to see the source report its counts, the `202`,
+and the volume hashed once however often it's asked for.
+
+That gate must not ship. The usual Rust answer is `#[cfg(test)]`, which
+compiles code only into the crate's own unit tests, but this test lives in
+`tests/suite/`, a separate crate that links the library as any other user
+would, so it never sees `cfg(test)` items. The gate sits behind a cargo
+feature instead, `test-hooks`: `#[cfg(feature = "test-hooks")]` on the type,
+the field, the call and `serving::gate_hashing`. `Cargo.toml` lists the crate
+as its own dev-dependency with that feature on (and `default-features =
+false`, so it doesn't switch the default features back on in a build that
+asked for none). Cargo applies dev-dependencies only when it builds tests,
+examples and benches, so `cargo test` gets the gate, and `cargo build`,
+which is what a release runs, compiles a `HashProgress` with no gate field
+at all.
+
 ### Letting go of the old copy
 
 The source keeps its old copy as a tombstone so that, if anything is wrong
@@ -2503,6 +3059,25 @@ in the ledger, because an appliance that set a tombstone aside before its
 first time sync could see the wall clock jump forward by years and find
 every tombstone due at once.
 
+A tombstone is still a volume directory with a provisioning record, so
+`relish volumes` lists it, and at first it listed it badly. Its mount path,
+`/data.move-tombstone-m4-e2`, is one no app declares, so the listing called
+it orphaned ("prod/db no longer declares /data.move-tombstone-m4-e2") and
+`relish wtf` warned about it with the command to delete it: advice to throw
+away the copy kept in case the move went wrong. The listing runs in
+`relish`, which has no ledger to read, but the name is enough. A small
+`TombstoneName::parse` reads the volume, the move and the epoch back out of
+the path, and `classify` matches on the pair `(ownership, tombstone)`. A
+tuple pattern like `(_, Some(tombstone))` takes any ownership as long as the
+second half is a tombstone, and the arms after it say `None`, so the
+compiler still checks that every combination has an arm. A tombstone gets a
+state of its own, `tombstone`, with a line naming its move.
+Only the node knows whether that move completed, so the line says both
+outcomes and points at `relish move status`. `relish wtf` and `relish
+volumes --orphaned` take only orphaned and part-removed volumes now, through
+one `VolumeRow::is_unclaimed`, so the two can't disagree about which rows
+are unclaimed.
+
 The same review found three ways a backend could trip the move. An old copy
 of the app's volume, still loop-mounted at the target's live path from an
 earlier placement, made the switch's rename fail every time, so the switch
@@ -2563,6 +3138,116 @@ while its target copies, so the leader commits the copy's progress to the
 record at most every five minutes, and each commit moves the record's clock
 on. A copy that keeps going never looks stuck; one that stops does, and the
 cap cancels it like any other.
+
+That paragraph has a hole in it, and we found it by reading the two fixes
+side by side after they'd merged. The copy moves the record's clock. What
+moves it while the source *hashes*? Nothing did. The fence is the record's
+last change, the hashing commits no bytes because there are none, and the
+cap fires thirty minutes after the fence. A 300 GB volume at 150 MB a second
+hashes for 33 minutes. The leader watched it keep to the floor the whole
+way and cancelled it anyway, with the reason for a move nobody had heard
+from: `it stayed source-fenced within 10 minutes`. The retry hashes from
+zero, so that move could never finish. The second half was quieter. A
+commit of progress has to carry the floor's share of bytes since the record
+last changed, so a copy that began after a 25-minute hash owed 25 minutes of
+bytes it had no chance to write before it could move the clock at all.
+
+Each fix was right alone. The floor's tests ran the hashing with the wall
+clock standing still, because the floor doesn't read it, and the cap's tests
+had no hashing in them. Run both clocks through a 40-minute hash in one
+test, and the move is cancelled at minute 31.
+
+The obvious patch is a `Progress` with no new bytes. We didn't take it,
+because `Progress` means one thing, "the copy has got this far", and the
+council refuses one that brings no more bytes than the record holds. That
+refusal is what makes a repeated or late commit harmless. Loosen it and
+every reader of `imported_bytes` has to wonder whether a commit meant bytes
+or only a heartbeat. So the heartbeat is its own change:
+
+```rust
+Alive {
+    id: MoveId,
+    epoch: u64,
+    at_unix_ms: u64,
+},
+```
+
+It moves `changed_at` to `at_unix_ms` and touches nothing else. The council
+applies it only while the move at that epoch is `source-fenced`, and only
+when the time is later than the one the record holds, so the clock never
+goes back and a repeat changes nothing.
+
+When may the leader send one? The rule for the copy already says it: only
+for what it has measured on course. The leader's watch on the hashing keeps
+a mark, and moves it up each time a stretch of ten minutes or more kept to
+the floor. It now also remembers *when* it last did that, and when it saw
+the source go from hashing to done. The planner turns those two moments
+into the change:
+
+```rust
+let (ms_ago, newer_by) = if pace.done {
+    (pace.finished_ms_ago?, HASHED_COMMIT_MS)
+} else {
+    (pace.kept_pace_ms_ago?, PROGRESS_COMMIT_MS)
+};
+let at_unix_ms = context.now_unix_ms.checked_sub(ms_ago)?;
+(at_unix_ms.checked_sub(record.changed_at_unix_ms)? >= newer_by).then_some(MoveChange::Alive {
+    id: record.id,
+    epoch: record.epoch,
+    at_unix_ms,
+})
+```
+
+`if` is an expression in Rust, so it can produce the pair directly, and
+`let (a, b) = ...` takes the pair apart. Both fields are `Option<u64>`: the
+`?` returns `None` from the function when the leader has no such moment.
+`checked_sub` on an integer is `None` when the result would be negative,
+where a plain `-` would panic in a debug build and wrap in a release one.
+The planner is a pure function of what it's handed, so the watch gives it
+"how many milliseconds ago" and the planner takes that from the wall clock.
+
+While the source hashes, the leader commits the end of a stretch that kept
+pace, once that is five minutes newer than the record's clock. When it sees
+the hashing end, it commits that moment too, once it is a minute newer, so
+the copy's first `Progress` owes the floor's share from the end of the hash
+and not from some stretch before it. The change carries the moment the
+leader measured, not the moment it writes. That's what makes "once" cost
+nothing: applying it puts the record's clock *at* the moment, the moment is
+then no newer than the clock, and the rule stops being true. No flag
+remembers that the commit was sent. The minute is there because the moment
+is worked out from two clocks on every round, and they can differ by a
+millisecond; without a margin the leader would commit that millisecond.
+
+What about the leaders that change every few minutes, the case the cap was
+built for? A new leader starts with no marks. It has to watch a whole
+ten-minute window before it has a stretch to commit, and a leader whose
+first sight of the hashing is of one already finished never saw it end. So
+leaders that change faster than the window commit nothing, the record's
+clock stays where the last proof left it, and the cap ends the move thirty
+minutes later, as it did. That costs a healthy hash its move when no leader
+lasts ten minutes. A cluster in that state has worse problems, and the
+replica goes back to its source, which is the safe side to fail on. A
+trickle is never committed either, for the same reason it's never
+committed as `Progress`: its stretch didn't keep to the floor.
+
+The tests run a move through the real `Watch`, the planner and the
+council's `apply` together, with the wall clock moving. A hash that keeps
+pace for 45 minutes is committed at minutes 11, 21, 31 and 41 and never
+cancelled. A copy at 100 KiB a second after a 40-minute hash gets its first
+`Progress` at minute 45. A hash that stops is still cancelled as a stall
+ten minutes later. Leaders that change every nine minutes commit nothing
+and lose the move at minute 31, whether the source hashes or not. And a
+copy that never starts after the hash is committed alive exactly once, by
+one leader or by many.
+
+One limit stays. The end of the hash is the last moment the leader commits
+before bytes arrive, so a target that takes minutes to write its first byte
+starts its copy that far behind the floor. A copy at twice the floor makes
+it up as fast as it fell behind, and anything a working link does is far
+beyond that. But a target that waits nearly ten minutes and then copies at
+under one and a half times the floor is still behind when the cap comes
+round, and loses the move. We wrote it down in the design doc rather than
+add a third moment to commit.
 
 The third was the fence's idea of which council it belongs to. It was the
 root CA plus the recovery epoch, and a cluster with no credentials has no CA,
@@ -2627,7 +3312,8 @@ same review caught the record-clock cap fighting the volume import step 2
 adds: a big import sits in one phase for longer than thirty minutes on
 purpose. Step 2 now writes an import's progress into the record every few
 minutes while the bytes grow, which moves the record's clock on, so only
-an import that has really stopped is cancelled. The fit check also
+an import that has really stopped is cancelled. (The hashing before the
+copy needed the same, as the second loose end above tells.) The fit check also
 reserves the replicas already moving to a target, so two moves can't both
 claim the same last gigabyte.
 

@@ -4213,9 +4213,17 @@ impl BunClient {
         })
     }
 
-    /// Resume a paused OS rollout.
-    pub async fn os_rollout_resume(&self) -> Result<serde_json::Value, RelishError> {
-        self.post_json("/v1/os/rollout/resume", "{}".to_string())
+    /// Resume a paused OS rollout; `skip_drain` names a node whose stalled
+    /// drain it reboots without waiting on.
+    pub async fn os_rollout_resume(
+        &self,
+        skip_drain: Option<&str>,
+    ) -> Result<serde_json::Value, RelishError> {
+        let body = match skip_drain {
+            Some(node) => serde_json::json!({ "skip_drain": node }),
+            None => serde_json::json!({}),
+        };
+        self.post_json("/v1/os/rollout/resume", body.to_string())
             .await
     }
 

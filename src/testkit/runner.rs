@@ -701,6 +701,7 @@ fn profile_requires_case(
     use crate::bun::capabilities::Capability;
     match profile {
         TestProfile::Development => false,
+        TestProfile::Move => true,
         TestProfile::FullRunc => !requires.contains(&Capability::ProcessRuntime),
         TestProfile::FullApple => !requires.iter().any(|capability| {
             matches!(

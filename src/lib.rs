@@ -66,5 +66,6 @@ pub mod sesame;
 pub mod smoker;
 pub mod testkit;
 pub mod tls_provider;
+pub mod units;
 pub mod upgrade;
 pub mod wrapper;

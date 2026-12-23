@@ -512,8 +512,19 @@ async fn served_move(
     Ok((order, volumes_dir))
 }
 
+/// How long one `GET /v1/moves/{id}/volumes` waits for the hashing before
+/// it answers "not yet". Short, so no request is held open for the minutes
+/// a large volume takes to hash, and a target notices within it that its
+/// move was cancelled; a volume hashed sooner is answered at once.
+pub(crate) const MANIFEST_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// `GET /v1/moves/{id}/volumes` — the source's manifests of the replica's
 /// managed volumes, its frozen cut, for the move's target (#657).
+///
+/// The first ask starts the hashing, as a job that belongs to the move
+/// ([`crate::moves::serving::manifest_job`]). An ask the job doesn't answer
+/// within [`MANIFEST_WAIT`] gets `202 Accepted` with the counts so far, and
+/// the target asks again (#3138).
 pub(super) async fn move_volumes_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     peer: Option<axum::Extension<crate::sesame::renewal::TlsPeerCertificate>>,
@@ -533,63 +544,93 @@ pub(super) async fn move_volumes_handler(
             Err(response) => return response,
         };
     let node = state.node_name.clone().unwrap_or_default();
-    if let Some(manifests) = crate::moves::serving::manifests(&node, order.id) {
-        return Json(manifests.as_ref()).into_response();
-    }
     let id = order.id;
-    let built = tokio::task::spawn_blocking(move || {
-        order
-            .volumes
-            .iter()
-            .map(|volume| {
-                let live = crate::grill::volume::managed_host_path(
-                    &volumes_dir,
-                    &order.replica.app.namespace,
-                    &order.replica.app.name,
-                    std::path::Path::new(volume),
-                )
-                .map_err(|error| error.to_string())?;
-                // The record says what made the volume, and its size, which
-                // the target makes its copy with (#657 step 3); a loop
-                // volume must be mounted, or the walk would read the empty
-                // mountpoint beneath it.
-                let Some((backend, size_bytes)) =
-                    // One passing I/O error mustn't fail the source's answer
-                    // (#657 step 3 review re-check), as `vet` reads it.
-                    crate::cluster::move_guard::once_more_on_error(|| {
-                        crate::grill::volume::recorded_volume(&live)
-                    })
-                    .map_err(|e| e.to_string())?
-                else {
-                    return Err(format!(
-                        "volume {volume} has no provisioning record, so this node can't tell \
-                         what made it"
-                    ));
-                };
-                crate::grill::volume::VolumeManager::new(volumes_dir.clone())
-                    .prepare_move_source(&live)
-                    .map_err(|error| error.to_string())?;
-                crate::moves::volume::build_manifest(&live, order.id, order.epoch, volume)
-                    .map(|manifest| {
-                        manifest.shaped(
-                            size_bytes,
-                            backend == crate::grill::btrfs::VolumeBackend::LoopMount,
-                        )
-                    })
-                    .map_err(|error| error.to_string())
-            })
-            .collect::<Result<Vec<_>, String>>()
-    })
-    .await;
-    match built {
-        Ok(Ok(manifests)) => {
-            let manifests = std::sync::Arc::new(manifests);
-            crate::moves::serving::keep_manifests(&node, id, manifests.clone());
-            Json(manifests.as_ref()).into_response()
-        }
+    let job = crate::moves::serving::manifest_job(&node, id, move |progress| {
+        tokio::task::spawn_blocking(move || build_manifests(&volumes_dir, &order, &progress))
+    });
+    let Some(job) = job else {
+        return refuse(
+            StatusCode::NOT_FOUND,
+            format!("this node isn't the source of a move {id} it knows of"),
+        );
+    };
+    manifests_or_progress(job, MANIFEST_WAIT).await
+}
+
+/// The job's manifests if it ends within `wait`; otherwise `202 Accepted`
+/// and how far the hashing is.
+async fn manifests_or_progress(
+    job: crate::moves::serving::ManifestJob,
+    wait: std::time::Duration,
+) -> Response {
+    match tokio::time::timeout(wait, job.clone().built()).await {
+        Ok(Ok(manifests)) => Json(manifests.as_ref()).into_response(),
         Ok(Err(reason)) => refuse(StatusCode::CONFLICT, reason),
-        Err(error) => refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+        Err(_) => {
+            let (bytes, entries, _) = job.progress().counts();
+            (
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({ "hashing": { "bytes": bytes, "entries": entries } })),
+            )
+                .into_response()
+        }
     }
+}
+
+/// Build the manifest of every volume `order` carries, counting into
+/// `progress`. Blocking I/O: hashes every byte.
+fn build_manifests(
+    volumes_dir: &std::path::Path,
+    order: &crate::moves::node::MoveOrder,
+    progress: &crate::moves::serving::HashProgress,
+) -> Result<Vec<crate::moves::volume::VolumeManifest>, String> {
+    order
+        .volumes
+        .iter()
+        .map(|volume| {
+            let live = crate::grill::volume::managed_host_path(
+                volumes_dir,
+                &order.replica.app.namespace,
+                &order.replica.app.name,
+                std::path::Path::new(volume),
+            )
+            .map_err(|error| error.to_string())?;
+            // The record says what made the volume, and its size, which
+            // the target makes its copy with (#657 step 3); a loop
+            // volume must be mounted, or the walk would read the empty
+            // mountpoint beneath it.
+            let Some((backend, size_bytes)) =
+                // One passing I/O error mustn't fail the source's answer
+                // (#657 step 3 review re-check), as `vet` reads it.
+                crate::cluster::move_guard::once_more_on_error(|| {
+                    crate::grill::volume::recorded_volume(&live)
+                })
+                .map_err(|e| e.to_string())?
+            else {
+                return Err(format!(
+                    "volume {volume} has no provisioning record, so this node can't tell \
+                     what made it"
+                ));
+            };
+            crate::grill::volume::VolumeManager::new(volumes_dir.to_path_buf())
+                .prepare_move_source(&live)
+                .map_err(|error| error.to_string())?;
+            crate::moves::volume::build_manifest_watched(
+                &live,
+                order.id,
+                order.epoch,
+                volume,
+                &mut |hashed| progress.count(hashed),
+            )
+            .map(|manifest| {
+                manifest.shaped(
+                    size_bytes,
+                    backend == crate::grill::btrfs::VolumeBackend::LoopMount,
+                )
+            })
+            .map_err(|error| error.to_string())
+        })
+        .collect()
 }
 
 /// `GET /v1/moves/{id}/volumes/chunk` — one chunk of one file of the

@@ -554,7 +554,7 @@ means, the numbers that decide it and the line of code that does (see
 | `disk-high` | warning, critical | A filesystem is 85% full (critical at 95%) |
 | `export-failing` | warning | A node can't export its logs or metrics, so their caps and retention are on hold |
 | `image-collection-failing` | warning | A node's image collection keeps failing or being refused, so it removes no unpacked image; the finding says how many bytes the node's unpacked images take, counted as `du` counts them |
-| `volume-orphaned` | warning | A managed volume no app claims any more (its app was deleted, dropped it from its spec, or keeps its volume on another node) holds disk on its node; the finding names the node, the size and the `relish volumes delete` command that removes it |
+| `volume-orphaned` | warning | A managed volume no app claims any more (its app was deleted, dropped it from its spec, or keeps its volume on another node) holds disk on its node; the finding names the node, the size and the `relish volumes delete` command that removes it. A move's tombstone isn't one: `relish volumes` lists it as `tombstone` |
 | `move-fence-blocked` | critical, warning | A node's move fence keeps it from acting on placements: critical when `move-fence.json` can't be read, a warning while the leader's answers name a council the fence has left (the node follows that council after about a minute) ([remedy](12_operations.md#moving-a-replica-to-another-node)) |
 | `cert-expired` | critical | A certificate has expired |
 | `cert-expiring` | warning | A certificate expires within 14 days without healthy rotation |
@@ -585,12 +585,14 @@ means, the numbers that decide it and the line of code that does (see
 | `policy-would-deny` | warning | A committed app or job breaks a deny policy |
 | `policy-audit` | warning | A committed app or job breaks an audit policy |
 | `crashloop` | critical | An app restarted 3 times in 15 minutes |
+| `orphaned-workload-refused` | critical | A host app's process owner died and Bun refused to stop its workload, which runs unsupervised; the finding names the node, the reason and the process group to kill by hand |
 | `no-backends` | critical | A service has no healthy backend |
 | `never-ready` | warning | A node gave an instance up: it never passed its health check within its `startup_timeout` |
 | `health-flapping` | warning | An instance was withdrawn 4 times in an hour without a restart, so its traffic comes and goes |
 | `launch-failed` | critical | The runtime refused to launch an app |
 | `sidecar-refused` | warning | An app runs without a sidecar the node refused to start again |
 | `sidecar-crash-loop` | warning | An app runs, but a sidecar beside it is in backoff or restarting after 3 or more restarts |
+| `sidecar-down` | warning | An app runs, but a sidecar beside it is down short of a crash loop: `not-ready` (failing its own health check), or in backoff or restarting after fewer than 3 restarts |
 | `quota-blocked` | warning | A namespace quota keeps an app unplaced |
 | `volume-home-away` | critical | An app waits for the node holding its volume |
 | `replicas-unknown` | warning | An app's replicas are on a suspect or dead node: they may still run |
@@ -678,6 +680,7 @@ have no node.
 | `restart.never_healthy` | The instance never passed its health check within its `startup_timeout` (in the evidence as `startup_timeout_seconds`), so the node stopped it and marked it failed instead of restarting it. When the node couldn't run the probe at all, `probe_error` says why |
 | `restart.identity_missing` | The instance never passed its health check within its `startup_timeout` while it still had no workload identity, so the node restarted it instead of failing it |
 | `restart.sidecar_exited` | A sidecar exited and was restarted on its own |
+| `restart.sidecar_unhealthy` | A sidecar failed its own health check for `restart_after`, so the node killed it and it restarts on its own. The evidence names the probe and `restart_after_seconds` |
 | `health.not_ready` | A ready instance failed `threshold` health probes in a row, so the node withdrew it from traffic. It keeps running; it's restarted only if it stays not ready for `restart_after` |
 | `health.ready` | A not-ready instance passed `threshold_healthy` probes in a row, so the node put it back in service without a restart |
 | `health.flapping` | An instance was withdrawn 4 times in an hour without a restart. The node records the first three withdrawals and returns of each hour and this one, then stops, so a flapping app can't flood the event log; `relish wtf` raises `health-flapping` |
@@ -833,6 +836,16 @@ The full profiles
 timeouts and unconfirmed cleanup. The server must grant
 `provision_isolated_workloads`. Any failure exits non-zero. `--chaos` runs the
 destructive recovery catalogue instead; see `chaos`.
+
+`--profile move` is a conformance profile: it runs the `moves` cases and
+judges them against a versioned manifest (`move/1`) that names every case it
+requires. The report says `conformant` only when each required case ran and
+passed on observed evidence; a missing, skipped, failed or unknown case, or
+one that passed on inferred evidence alone, makes it `not conformant`, and a
+run narrowed with `--filter` is `partial`. Anything but `conformant` exits
+non-zero, and `-o json` carries the verdict in `conformance`. Until cold
+moves ship (#657) the catalogue has none of the manifest's cases, so every
+move run names them all as missing.
 
 From a laptop, `relish test` works against a `relish local` cluster with or
 without `--endpoint`. It reaches the other nodes through the node it's

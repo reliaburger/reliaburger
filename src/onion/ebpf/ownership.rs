@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{OnionEbpf, REQUIRED_MAPS, REQUIRED_PROGRAMS, check_prerequisites};
 use crate::file_lock::FileLock;
+use crate::onion::kernel_owners::{self, OwnerRecord};
 
 #[path = "ownership/kernel.rs"]
 mod kernel;
@@ -48,6 +49,9 @@ struct OwnedLink {
 // Pins keep kernel enforcement alive after the claim is released.
 pub(super) struct Ownership {
     _lock: FileLock,
+    // Says who owns the pins while they outlive us (#3033); held while we
+    // run, kept on a stop, removed on retirement.
+    record: Option<OwnerRecord>,
     manifest: Manifest,
     links: Vec<OwnedLink>,
 }
@@ -230,8 +234,18 @@ fn claim(
             "active kernel ownership inventory is incomplete",
         ));
     }
+    // Before anything is pinned: pins nobody can attribute are what #3033
+    // was, so a record that can't be written fails the claim. A retired
+    // owner takes it too, so retiring again removes a record an earlier
+    // retirement couldn't.
+    let record = kernel_owners::claim_record(
+        Path::new(kernel_owners::RECORD_DIRECTORY),
+        &manifest.pin_directory,
+        &manifest.state_directory,
+    )?;
     Ok(Ownership {
         _lock: lock,
+        record: Some(record),
         manifest,
         links: Vec::new(),
     })
@@ -297,7 +311,20 @@ impl Ownership {
             }
         }
         self.manifest.phase = Phase::Retired;
-        self.save()
+        self.save()?;
+        // The pins are gone; only the record is left. Retiring again
+        // claims and removes it.
+        if let Some(record) = self.record.take() {
+            let path = record.path().to_owned();
+            record.remove().map_err(|error| {
+                io::Error::other(format!(
+                    "kernel pins retired, but the owner record {} could not be removed: {error}; \
+                     retire again to remove it",
+                    path.display()
+                ))
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -319,6 +346,13 @@ pub(super) fn load(
     check_prerequisites().map_err(io::Error::other)?;
     let mut ownership = claim(cgroup_path, state_directory, pin_directory)?;
     if matches!(ownership.manifest.phase, Phase::Retiring | Phase::Retired) {
+        // A retired owner has no pins left to record; a retiring one keeps
+        // its record until retirement finishes.
+        if ownership.manifest.phase == Phase::Retired
+            && let Some(record) = ownership.record.take()
+        {
+            record.remove()?;
+        }
         return Err(io::Error::other("kernel ownership is retiring or retired"));
     }
     let mut loader = aya::EbpfLoader::new();

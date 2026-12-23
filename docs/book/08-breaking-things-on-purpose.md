@@ -1729,6 +1729,60 @@ it starts again through the normal path, and the journal says why:
 bun: default__web-0: process owner died while its workload still runs; stopping the workload through /sys/fs/cgroup/reliaburger/default/web/0
 ```
 
+A journal line is easy to miss, though: nobody reads a node's journal until
+something is already wrong, and `relish events` and `relish wtf` never saw
+it. So the kill is a cluster event too, of kind `orphaned-workload`
+([#3102](https://github.com/reliaburger/reliaburger/issues/3102)), naming the
+instance, the node, the process group, the cgroup, and the outcome: `killed`
+as a warning, or `refused`, with the reason, as critical.
+
+Getting it there took some plumbing, because of where the kill happens. It
+runs deep inside `finish_retirement`, on a blocking thread, during a state
+read that knows nothing about events. Passing the event store down into the
+runtime would tie the runtime to the agent. Instead the runtime keeps a note,
+and the agent collects it. Every `ProcessControl` clone shares one
+`Arc<std::sync::Mutex<OrphanReports>>`, and `kill_orphaned_workload` pushes an
+`OrphanStop` into it. A plain `std` mutex is fine here, and better than
+tokio's: it's only held for a push or a drain, never across an `.await`, and
+the pusher isn't async at all. The `Grill` trait gains one method with a
+default body,
+
+```rust
+fn take_orphan_stops(&self) -> Vec<OrphanStop> {
+    Vec::new()
+}
+```
+
+so runc, Apple and every test double inherit "nothing to report", and only the
+process runtime, and the enums that wrap it, override it. The agent calls it at
+the end of every loop turn and once after startup adoption, and turns each
+`OrphanStop` into an event. A refusal comes back on every state poll, every
+few seconds, so the notes remember which workloads they've already reported as
+refused, and say so once; the pending list is capped, so a runtime nobody
+drains can't grow without bound.
+
+A refused workload is the one that needs a person, so `relish wtf` turns its
+event into a critical finding, `orphaned-workload-refused`. It names the node,
+the instance and the refusal, and its suggestion is the remedy: check the
+process group is the workload's (`ps -o pid,args -g 4242`), then `sudo kill
+-TERM -- -4242`, and `-KILL` if anything is left. Once the group is empty, the
+next state read retires the launch and the instance starts again.
+
+The awkward part is knowing when the finding is over. The runtime reports a
+refusal once, so nothing repeats it while the workload runs, and nothing says
+"resolved" when someone kills it by hand either. So `collect_orphan_refusals`
+reads the node's ring as a history: a refusal stands until a later event on
+the same node names the instance again, an `orphaned-workload` kill or a
+`restart`. "Later" is the event's `sequence`, the node's own counter, not its
+timestamp, because a kill and the restart after it can share a second. The
+evidence carries the ring's caveat, as restarts do: the ring is bounded and
+lives in Bun's memory.
+
+One gap remains, and it's the case the event matters most for. When the
+refusal happens at startup, Bun doesn't start, and the event ring lives in
+that process's memory, so the event goes with it. There the journal line and
+Bun's exit error are still the whole record.
+
 We considered adopting the workload instead. It runs, after all, so why kill
 it? But with no owner, nothing can stop it later, run `relish exec` in it, or
 see it exit, and a new owner can't take it on, because it isn't that owner's
@@ -2577,6 +2631,52 @@ code of its own rather than sharing `not_found` with a missing instance. The tes
 file without its execute bit, for EACCES. A runc instance isn't covered:
 its gate `exec`s `runc exec`, which is always there, and runc reports the
 missing command as its own exit code.
+
+One gap stayed open until 0.4.1, and it took a loaded Mac Studio to show
+it: a missing program came back as exit `1` again, once, at load about 20
+(#3074). The owner writes `activate` to the gate and then sets a five-second
+read timeout on the channel, so that a gate stuck before its `exec` can't
+hold the owner forever. If the owner is descheduled between those two
+calls, the gate can read its activation, fail its `exec`, write its report
+and exit first. On Linux that's harmless. On macOS, `setsockopt` refuses a
+timeout on a socket whose peer has closed, with `EINVAL`, and the owner
+took that error for a gate that never answered: `Unanswered`, which isn't
+a start failure. A gate slower than the five seconds ended the same way.
+
+In both cases the answer wasn't lost, only unread: the gate writes its
+report before it exits, and its copy of the channel closes with it. So a
+refused timeout now reads the channel at once, and an owner that gave up
+waiting reads it again when it sees the gate's process exit. Both go
+through `settle_gate_report`, which never blocks:
+
+```rust
+fn settle_gate_report(report: GateReport, channel: &UnixStream) -> GateReport {
+    if report != GateReport::Unanswered {
+        return report;
+    }
+    let mut bytes = Vec::new();
+    let read = channel
+        .set_nonblocking(true)
+        .and_then(|()| channel.take(GATE_REPORT_LIMIT).read_to_end(&mut bytes));
+    match read {
+        Ok(_) => parse_gate_report(&bytes),
+        Err(_) => GateReport::Unanswered,
+    }
+}
+```
+
+`channel` is a shared reference, yet `take` and `read_to_end` read from it.
+That works because the standard library implements `Read` for
+`&UnixStream` as well as for `UnixStream`: reading a socket changes the
+kernel's state, not the Rust value, so a borrow is enough. Empty bytes
+mean the gate handed over to its command, and a report means it couldn't.
+A channel something still holds open gives `WouldBlock` and stays
+`Unanswered`. The gate also writes its report in one `write` now, so an
+owner that stops waiting mid-report never reads half of it. The unit tests
+drive a socket pair, so the race is the same every run:
+`a_gate_that_reported_and_exited_before_the_wait_is_still_heard` writes
+the report and closes the gate's end before the owner waits, and failed
+on the Mac before the fix.
 
 ### Sweeping up after a crash
 

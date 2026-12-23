@@ -1892,14 +1892,28 @@ async fn cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts() {
     until("the owner's exit", || !process_alive(owner)).await;
     assert!(process_alive(workload), "the workload died with its owner");
 
-    let adopted = recovery_agent(directory.path())
-        .adopt_recorded_instances()
-        .await;
+    let mut agent = recovery_agent(directory.path());
+    let events = std::sync::Arc::new(tokio::sync::RwLock::new(
+        reliaburger::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(std::sync::Arc::clone(&events));
+    let adopted = agent.adopt_recorded_instances().await;
     let workload_gone = !process_alive(workload);
 
     assert_eq!(adopted.unwrap(), 0, "Bun's startup refused");
     assert!(workload_gone, "the orphaned workload still runs");
     assert!(!cgroup.0.exists(), "the workload's cgroup was left behind");
+    // The kill is a cluster event, not only a journal line (#3102).
+    let recorded = events.read().await.recent(100, None, None);
+    let orphan = recorded
+        .iter()
+        .find(|event| event.kind == reliaburger::bun::events::EventKind::OrphanedWorkload)
+        .unwrap_or_else(|| panic!("no orphaned-workload event in {recorded:?}"));
+    assert_eq!(orphan.app.as_deref(), Some(app.as_str()));
+    assert_eq!(orphan.details["instance"], format!("default__{app}-0"));
+    assert_eq!(orphan.details["outcome"], "killed");
+    assert_eq!(orphan.details["stop"], "graceful");
+    assert_eq!(orphan.details["process_group"], workload.to_string());
     let owners: Vec<_> = std::fs::read_dir(directory.path().join("process-owners"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())

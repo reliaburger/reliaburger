@@ -457,6 +457,12 @@
   },
   {
     "source": "tests/cluster_failover.rs",
+    "function": "an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after",
+    "binary": "reliaburger::cluster_failover",
+    "test": "an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
     "function": "a_drain_and_a_rolling_deploy_spend_one_availability_budget",
     "binary": "reliaburger::cluster_failover",
     "test": "a_drain_and_a_rolling_deploy_spend_one_availability_budget"
@@ -1018,6 +1024,36 @@
     "function": "egress_policy_survives_actual_loader_process_death",
     "binary": "reliaburger::ebpf",
     "test": "egress_policy_survives_actual_loader_process_death"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "deleting_a_stopped_owners_data_leaves_no_hook_attached",
+    "binary": "reliaburger::ebpf",
+    "test": "deleting_a_stopped_owners_data_leaves_no_hook_attached"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "orphan_cleanup_keeps_a_live_or_stopped_owners_hooks",
+    "binary": "reliaburger::ebpf",
+    "test": "orphan_cleanup_keeps_a_live_or_stopped_owners_hooks"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "retiring_a_stopped_owner_removes_its_hooks_and_record",
+    "binary": "reliaburger::ebpf",
+    "test": "retiring_a_stopped_owner_removes_its_hooks_and_record"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "an_unmounted_same_filesystem_bind_mount_keeps_its_pins",
+    "binary": "reliaburger::ebpf",
+    "test": "an_unmounted_same_filesystem_bind_mount_keeps_its_pins"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "bun_retire_and_cleanup_remove_a_stopped_nodes_hooks",
+    "binary": "reliaburger::ebpf",
+    "test": "bun_retire_and_cleanup_remove_a_stopped_nodes_hooks"
   },
   {
     "source": "tests/ebpf.rs",

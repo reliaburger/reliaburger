@@ -75,8 +75,11 @@ pub const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DrainRecord {
     /// Who started it: the name of the operator's token
-    /// ([`crate::cluster::cordon::operator_setter`]).
+    /// ([`crate::cluster::cordon::operator_setter`]), or `OS rollout <id>`.
     pub set_by: String,
+    /// Whose drain it is: an operator's, or an OS rollout's (#661), which
+    /// the council writes and ends with the rollout.
+    pub owner: DrainOwner,
     /// When it started, on the clock of the node that took the request.
     pub started_at_unix_secs: u64,
     /// How long it may take before its status says it timed out.
@@ -111,7 +114,23 @@ impl DrainOptions {
     }
 }
 
+/// Whose a drain is. An enum, not a prefix of `set_by`: an operator's
+/// principal can be any text, an OIDC `sub` included (the review of #3106).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DrainOwner {
+    /// `relish drain`.
+    Operator,
+    /// The OS rollout `rollout_id`, which drains each node it holds.
+    OsRollout { rollout_id: String },
+}
+
 impl DrainRecord {
+    /// Whether an OS rollout, this one or an earlier run's, owns it.
+    pub fn owned_by_os_rollout(&self) -> bool {
+        matches!(self.owner, DrainOwner::OsRollout { .. })
+    }
+
     /// When its status turns to timed out.
     pub fn deadline_unix_secs(&self) -> u64 {
         self.started_at_unix_secs.saturating_add(self.timeout_secs)
@@ -1011,6 +1030,8 @@ pub struct DrainStatus {
     pub phase: DrainPhase,
     /// Who started it.
     pub set_by: String,
+    /// Whose drain it is: an operator's, or an OS rollout's (#661).
+    pub owner: DrainOwner,
     /// When it started.
     pub started_at_unix_secs: u64,
     /// When it times out.
@@ -1326,6 +1347,7 @@ pub fn status(
         node: node.to_string(),
         phase: DrainPhase::Draining,
         set_by: record.set_by.clone(),
+        owner: record.owner.clone(),
         started_at_unix_secs: record.started_at_unix_secs,
         deadline_unix_secs: record.deadline_unix_secs(),
         force: record.force,
@@ -1734,6 +1756,7 @@ mod tests {
             node.to_string(),
             DrainRecord {
                 set_by: "alice".into(),
+                owner: DrainOwner::Operator,
                 started_at_unix_secs: 100,
                 timeout_secs: 60,
                 force,
@@ -2423,6 +2446,34 @@ mod tests {
         assert_eq!(releasable(&leaving, 2, 3, 0), BTreeSet::from([1]));
     }
 
+    /// #3120's `wtf` tells an OS rollout's drain from an operator's, so
+    /// every status read carries whose drain it is, and the JSON says so.
+    #[test]
+    fn the_status_says_whose_drain_it_is() {
+        let mut desired = crate::council::types::DesiredState::default();
+        draining(&mut desired, "n1", false);
+        let read = status(&desired, "n1", 0, Some(NodeActivity::default())).unwrap();
+        assert_eq!(read.owner, DrainOwner::Operator);
+        assert_eq!(
+            serde_json::to_value(&read).unwrap()["owner"]["kind"],
+            "operator"
+        );
+
+        desired.drains.get_mut("n1").unwrap().owner = DrainOwner::OsRollout {
+            rollout_id: "os-1".into(),
+        };
+        let read = status(&desired, "n1", 0, Some(NodeActivity::default())).unwrap();
+        assert_eq!(
+            read.owner,
+            DrainOwner::OsRollout {
+                rollout_id: "os-1".into()
+            }
+        );
+        let json = serde_json::to_value(&read).unwrap();
+        assert_eq!(json["owner"]["kind"], "os_rollout");
+        assert_eq!(json["owner"]["rollout_id"], "os-1");
+    }
+
     #[test]
     fn status_sorts_the_node_into_moving_blocked_stays_and_jobs() {
         let mut desired = crate::council::types::DesiredState::default();
@@ -2765,6 +2816,57 @@ mod tests {
         }
     }
 
+    /// The integration check of #3134: once a node is drained, its status
+    /// stays `drained` while the leader keeps calling it, round after
+    /// round, with a call out or not. Before, every call made the node's
+    /// chunk count unknown until it answered, and the phase flapped to
+    /// `draining`. A requeue in between still makes it wait.
+    #[test]
+    fn a_drained_node_stays_drained_while_the_leader_keeps_calling_it() {
+        use crate::bun::task_array_leader::{HeldSet, LiveChunkCounts};
+        use crate::meat::task_array::ChunkId;
+        let node = NodeId::new("n1");
+        let mut reports = reports_with(&node);
+        reports.reports.get_mut(&node).unwrap().running_apps.clear();
+        let mut desired = crate::council::types::DesiredState::default();
+        draining(&mut desired, "n1", false);
+        let phase = |live: &LiveChunkCounts| {
+            let activity = node_activity(
+                &reports,
+                &node,
+                live.of(&node).cloned(),
+                NodePresence::Present,
+            );
+            status(&desired, "n1", 120, activity).unwrap().phase
+        };
+        let nothing = HeldSet::new();
+        let held: HeldSet = [(7, ChunkId(0), 1)].into_iter().collect();
+
+        let mut live = LiveChunkCounts::default();
+        assert_eq!(phase(&live), DrainPhase::Draining, "not heard from yet");
+        // The drain takes its chunk back, and the node stops it.
+        live.asked(&node, &held);
+        live.answered(&node, BTreeMap::from([(7, 1)]));
+        assert_eq!(phase(&live), DrainPhase::Draining);
+        // A call that names a chunk leaves the count unknown while it is
+        // out, even one naming the same chunk again (the review of #3153).
+        live.asked(&node, &held);
+        assert_eq!(phase(&live), DrainPhase::Draining);
+        live.answered(&node, BTreeMap::from([(7, 1)]));
+        live.asked(&node, &nothing);
+        assert_eq!(phase(&live), DrainPhase::Draining, "told, not answered");
+        live.answered(&node, BTreeMap::new());
+        assert_eq!(phase(&live), DrainPhase::Drained);
+
+        // Sync rounds go on, for the runs other nodes still work on.
+        for _round in 0..5 {
+            live.asked(&node, &nothing);
+            assert_eq!(phase(&live), DrainPhase::Drained, "a call is out");
+            live.answered(&node, BTreeMap::new());
+            assert_eq!(phase(&live), DrainPhase::Drained);
+        }
+    }
+
     /// #3098: a requeued chunk leaves the node in the council's state the
     /// moment it's requeued, while the node still runs its tasks. The node
     /// isn't drained until it says it runs no chunk.
@@ -2827,6 +2929,7 @@ mod tests {
     fn the_record_serialises_with_its_forced_stops() {
         let record = DrainRecord {
             set_by: "alice".into(),
+            owner: DrainOwner::Operator,
             started_at_unix_secs: 1,
             timeout_secs: 2,
             force: true,

@@ -4,8 +4,9 @@ use super::WTF_SCHEMA_VERSION;
 use super::model::{
     ApplicationEvidence, BuildObservation, ClusterEvidence, CordonObservation, CorrelatedEvent,
     CouncilObservation, CpuThrottleObservation, DeployObservation, Evidence, FaultObservation,
-    HealthObservation, LatencyObservation, LogObservation, ReplicaObservation, RestartObservation,
-    WtfFinding, WtfInputs, WtfOk, WtfReport, WtfSummary, WtfUnknown,
+    HealthObservation, LatencyObservation, LogObservation, OrphanRefusalObservation,
+    ReplicaObservation, RestartObservation, WtfFinding, WtfInputs, WtfOk, WtfReport, WtfSummary,
+    WtfUnknown,
 };
 
 // The thresholds live beside the finding ids they decide, so `relish agent
@@ -78,6 +79,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
         );
     }
     check_crashloops(inputs, &mut report);
+    check_orphaned_workloads(inputs, &mut report);
     check_services(inputs, &mut report);
     check_replicas(inputs, &mut report);
     check_health(inputs, &mut report);
@@ -233,6 +235,12 @@ fn record_application_unknowns(
         report,
     );
     record_unknown("recent_logs", &evidence.recent_logs, &resource, report);
+    record_unknown(
+        "orphan_refusals",
+        &evidence.orphan_refusals,
+        &resource,
+        report,
+    );
 }
 
 fn record_unknown<T>(source: &str, evidence: &Evidence<T>, resource: &str, report: &mut WtfReport) {
@@ -873,6 +881,76 @@ fn check_crashloops(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
+/// A host workload whose process owner died, and that Bun couldn't stop
+/// (#3102), still runs with nothing to supervise, stop or restart it.
+/// Only a person on the node can, so the finding says what to kill there.
+fn check_orphaned_workloads(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(refusals) = inputs.applications.orphan_refusals.value() else {
+        return;
+    };
+    let mut found = false;
+    for refusal in refusals
+        .iter()
+        .filter(|refusal| app_matches(inputs.app.as_deref(), &refusal.app))
+    {
+        found = true;
+        let OrphanRefusalObservation {
+            node,
+            app,
+            namespace,
+            instance,
+            process_group,
+            refusal: reason,
+            timestamp,
+        } = refusal;
+        let suggestion = match process_group {
+            Some(group) => format!(
+                "on node {node}, check process group {group} is {instance}'s workload \
+                 (`ps -o pid,args -g {group}`), then stop it by hand: `sudo kill -TERM -- \
+                 -{group}`, and `sudo kill -KILL -- -{group}` if anything is left; Bun \
+                 then retires the launch and starts the instance again"
+            ),
+            None => format!(
+                "on node {node}, find {instance}'s workload processes (`relish events \
+                 --app {app}` has the event) and stop them by hand; Bun then retires the \
+                 launch and starts the instance again"
+            ),
+        };
+        let group = process_group.map_or_else(|| "?".to_string(), |group| group.to_string());
+        report.critical.push(WtfFinding {
+            id: "orphaned-workload-refused".to_string(),
+            title: format!(
+                "instance {instance} on node {node} runs with no process owner, and Bun can't stop it"
+            ),
+            details: vec![
+                format!("Bun refused to stop it: {reason}"),
+                format!(
+                    "its process group {group} still runs, unsupervised: nothing restarts, \
+                     stops or limits it, and the instance can't start again until it's gone"
+                ),
+            ],
+            suggestion,
+            correlated_events: vec![CorrelatedEvent {
+                timestamp: *timestamp,
+                kind: "orphaned-workload".to_string(),
+                message: format!("{instance}: refused: {reason}"),
+            }],
+            affected_resource: app_resource(app, namespace),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+    if !found {
+        report.ok.push(WtfOk {
+            id: "orphaned-workloads".to_string(),
+            description: with_caveat(
+                "no node holds a host workload it couldn't stop after its owner died",
+                inputs.applications.orphan_refusals.caveat(),
+            ),
+        });
+    }
+}
+
 fn recent_deploy<'a>(
     inputs: &'a WtfInputs,
     app: &str,
@@ -1125,6 +1203,39 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
                     "check the sidecar's image, command and env with `relish apps {} --spec`, \
                      fix what makes it exit, and apply the app again",
                     app.app
+                ),
+                correlated_events: Vec::new(),
+                affected_resource: app_resource(&app.app, &app.namespace),
+                cause: None,
+                strands: Vec::new(),
+            });
+        }
+        // #1315: a sidecar that's down short of a crash loop, failing its
+        // own health check or restarting, which `relish status` warns
+        // about (maintainer, 19 Dec 2026).
+        if let Some(first) = app.down_sidecars.first() {
+            found = true;
+            report.warnings.push(WtfFinding {
+                id: "sidecar-down".to_string(),
+                title: format!(
+                    "app {}/{} runs with a sidecar that's down: {} is {}",
+                    app.app, app.namespace, first.sidecar, first.state
+                ),
+                details: app
+                    .down_sidecars
+                    .iter()
+                    .map(|sidecar| {
+                        format!(
+                            "{} on {}: {} after {} restarts",
+                            sidecar.sidecar, sidecar.node, sidecar.state, sidecar.restart_count
+                        )
+                    })
+                    .collect(),
+                suggestion: format!(
+                    "`relish apps {} --instances` lists each sidecar under its instance; a \
+                     not-ready one fails its own health check, and `relish logs {}` and \
+                     `relish apps {} --spec` show why",
+                    app.app, app.app, app.app
                 ),
                 correlated_events: Vec::new(),
                 affected_resource: app_resource(&app.app, &app.namespace),
@@ -1991,7 +2102,7 @@ fn check_orphan_volumes(inputs: &WtfInputs, report: &mut WtfReport) {
         return;
     };
     for volume in volumes {
-        let size = crate::relish::volumes_cmd::format_bytes(volume.disk_bytes);
+        let size = crate::units::format_bytes(volume.disk_bytes);
         let remove = format!(
             "relish volumes delete {} {} -n {} --node {}",
             volume.app, volume.path, volume.namespace, volume.node_id
@@ -4196,8 +4307,8 @@ pub(super) mod tests {
         ExportHoldObservation, FaultObservation, GitOpsObservation, HealthObservation,
         ImageCollectionObservation, IsolationObservation, LaunchFailureObservation, LogObservation,
         MoveFenceObservation, NodeGitOpsDifference, NodeIsolation, NodeObservation,
-        OrphanVolumeObservation, RegistryObservation, ReplicaObservation, RestartObservation,
-        ServiceObservation, TokenObservation, WtfCause,
+        OrphanRefusalObservation, OrphanVolumeObservation, RegistryObservation, ReplicaObservation,
+        RestartObservation, ServiceObservation, TokenObservation, WtfCause,
     };
 
     pub(in crate::relish::wtf) const NOW: u64 = 2_000_000;
@@ -4315,6 +4426,7 @@ pub(super) mod tests {
                     rollout_failed: None,
                     rollout_waiting_on: Vec::new(),
                     refused_sidecars: Vec::new(),
+                    down_sidecars: Vec::new(),
                     crashing_sidecars: Vec::new(),
                     health: Vec::new(),
                     never_ready: Vec::new(),
@@ -4324,6 +4436,7 @@ pub(super) mod tests {
                 alerts: available(Vec::new()),
                 cpu_throttling: available(Vec::new()),
                 recent_logs: available(Vec::new()),
+                orphan_refusals: available(Vec::new()),
             },
         }
     }
@@ -4369,8 +4482,111 @@ pub(super) mod tests {
                 alerts: gone(),
                 cpu_throttling: gone(),
                 recent_logs: gone(),
+                orphan_refusals: gone(),
             },
         }
+    }
+
+    fn refused_orphan(app: &str) -> OrphanRefusalObservation {
+        OrphanRefusalObservation {
+            node: "node-2".to_string(),
+            app: app.to_string(),
+            namespace: "payments".to_string(),
+            instance: format!("payments__{app}-0"),
+            process_group: Some(4242),
+            refusal: "it has no workload cgroup of its own to stop it by".to_string(),
+            timestamp: NOW - 120,
+        }
+    }
+
+    #[test]
+    fn a_refused_orphan_is_critical_naming_the_node_the_reason_and_what_to_kill() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.orphan_refusals = available(vec![refused_orphan("api")]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "orphaned-workload-refused")
+            .unwrap_or_else(|| panic!("no finding: {report:?}"));
+        assert_eq!(finding.affected_resource, "app.api/payments");
+        assert!(
+            finding.title.contains("payments__api-0") && finding.title.contains("node-2"),
+            "{}",
+            finding.title
+        );
+        assert!(
+            finding
+                .details
+                .iter()
+                .any(|line| line.contains("no workload cgroup")),
+            "{:?}",
+            finding.details
+        );
+        assert!(
+            finding.suggestion.contains("node-2")
+                && finding.suggestion.contains("kill -TERM -- -4242")
+                && finding.suggestion.contains("kill -KILL -- -4242"),
+            "{}",
+            finding.suggestion
+        );
+        assert_eq!(finding.correlated_events.len(), 1);
+        assert_eq!(finding.correlated_events[0].kind, "orphaned-workload");
+        assert!(
+            !report.ok.iter().any(|ok| ok.id == "orphaned-workloads"),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn no_refused_orphan_is_an_ok_row() {
+        let report = diagnose(&healthy_inputs());
+
+        assert!(
+            report.ok.iter().any(|ok| ok.id == "orphaned-workloads"),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_orphan_without_a_process_group_still_says_what_to_find() {
+        let mut inputs = healthy_inputs();
+        let mut refusal = refused_orphan("api");
+        refusal.process_group = None;
+        inputs.applications.orphan_refusals = available(vec![refusal]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "orphaned-workload-refused")
+            .unwrap();
+        assert!(
+            finding.suggestion.contains("payments__api-0"),
+            "{}",
+            finding.suggestion
+        );
+    }
+
+    #[test]
+    fn an_app_scoped_diagnosis_shows_only_its_own_refused_orphans() {
+        let mut inputs = healthy_inputs();
+        inputs.app = Some("api".to_string());
+        inputs.applications.orphan_refusals =
+            available(vec![refused_orphan("api"), refused_orphan("worker")]);
+
+        let report = diagnose(&inputs);
+
+        let resources: Vec<&str> = report
+            .critical
+            .iter()
+            .filter(|finding| finding.id == "orphaned-workload-refused")
+            .map(|finding| finding.affected_resource.as_str())
+            .collect();
+        assert_eq!(resources, ["app.api/payments"]);
     }
 
     fn available<T>(value: T) -> Evidence<T> {
@@ -4465,6 +4681,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -7085,6 +7302,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             launch_failures: Vec::new(),
             health,
@@ -7211,6 +7429,7 @@ pub(super) mod tests {
                 instance: "default__web-0__sidecar-proxy".to_string(),
                 reason: "restart of sidecar default__web-0__sidecar-proxy refused".to_string(),
             }],
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             launch_failures: Vec::new(),
             health: Vec::new(),
@@ -7264,6 +7483,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: vec![crate::relish::wtf::SidecarObservation {
                 node: "node-1".to_string(),
                 sidecar: "default__web-0__sidecar-logs".to_string(),
@@ -7294,6 +7514,56 @@ pub(super) mod tests {
         );
     }
 
+    /// #1315: a sidecar down short of a crash loop, here failing its own
+    /// health check, is a warning too: `relish status` reads DEGRADED while
+    /// it's down, and `wtf` says which.
+    #[test]
+    fn a_running_app_with_a_not_ready_sidecar_is_a_warning() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![ReplicaObservation {
+            app: "web".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 1,
+            placed: BTreeMap::from([("node-1".to_string(), 1)]),
+            running: BTreeMap::from([("node-1".to_string(), 1)]),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
+            refused_sidecars: Vec::new(),
+            down_sidecars: vec![crate::relish::wtf::SidecarObservation {
+                node: "node-1".to_string(),
+                sidecar: "default__web-0__sidecar-proxy".to_string(),
+                state: crate::bun::agent::SidecarState::NotReady,
+                restart_count: 1,
+            }],
+            crashing_sidecars: Vec::new(),
+            launch_failures: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
+            cpu_autoscale: None,
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "sidecar-down")
+            .expect("a not-ready sidecar is a warning");
+        assert_eq!(
+            finding.title,
+            "app web/default runs with a sidecar that's down: \
+             default__web-0__sidecar-proxy is not-ready"
+        );
+        assert_eq!(
+            finding.details,
+            ["default__web-0__sidecar-proxy on node-1: not-ready after 1 restarts"]
+        );
+    }
+
     #[test]
     fn a_refused_launch_is_critical_and_names_the_binary() {
         let mut inputs = healthy_inputs();
@@ -7310,6 +7580,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -7369,6 +7640,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -7406,6 +7678,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -7441,6 +7714,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -7497,6 +7771,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -7601,6 +7876,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -7668,6 +7944,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -7814,6 +8091,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -7881,6 +8159,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -7935,6 +8214,7 @@ pub(super) mod tests {
             }),
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -7981,6 +8261,7 @@ pub(super) mod tests {
                 reason: Default::default(),
             }],
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -8029,6 +8310,7 @@ pub(super) mod tests {
                 reason: crate::cluster::rollout::RolloutWaitReason::Drain,
             }],
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -8068,6 +8350,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -8118,6 +8401,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -8145,6 +8429,7 @@ pub(super) mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),

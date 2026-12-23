@@ -2149,6 +2149,16 @@ pub fn plan_pass_after(
     } = members;
 
     crate::meat::admission::reserve_commitments(cache, desired);
+    cache.set_preferred_targets(
+        desired
+            .os_rollout
+            .as_ref()
+            .map(crate::os::rollout::OsRollout::updated_nodes)
+            .unwrap_or_default()
+            .into_iter()
+            .map(NodeId::new)
+            .collect(),
+    );
 
     for node_id in cache.node_ids() {
         if desired
@@ -13666,6 +13676,7 @@ image = "web:v1"
             node.to_string(),
             crate::cluster::drain::DrainRecord {
                 set_by: "alice".into(),
+                owner: crate::cluster::drain::DrainOwner::Operator,
                 started_at_unix_secs: 0,
                 timeout_secs: 600,
                 force,
@@ -14199,6 +14210,63 @@ image = "web:v1"
         let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3"]);
         assert_eq!(decisions.len(), 1, "{decisions:?}");
         assert!(decisions[0].placements.is_empty());
+    }
+
+    /// #661: an OS rollout drains its node through the same planner, and
+    /// the replacement goes to a node the rollout has already updated, even
+    /// a fuller one, so it moves once per rollout.
+    #[test]
+    fn an_os_rollouts_drain_moves_a_replica_to_a_node_already_updated() {
+        use crate::os::rollout::OsNodePhase;
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), app_spec(100, 1));
+        desired.scheduling.insert(app.clone(), placed_on(&["n1"]));
+        let mut rollout = crate::os::rollout::plan(
+            "r1",
+            "2026.42.0",
+            "https://example/os-channel.json",
+            "n3",
+            ["n1", "n2", "n3"]
+                .into_iter()
+                .map(|node| {
+                    (
+                        node.to_string(),
+                        format!("{node}:9117"),
+                        false,
+                        "2026.41.0".to_string(),
+                    )
+                })
+                .collect(),
+            0,
+        );
+        for node in &mut rollout.nodes {
+            node.phase = match node.node_id.as_str() {
+                "n1" => OsNodePhase::Draining,
+                "n2" => OsNodePhase::Done,
+                _ => OsNodePhase::Pending,
+            };
+        }
+        desired.os_rollout = Some(rollout);
+        desired.cordons.set(
+            "n1",
+            crate::cluster::cordon::CordonReason::OsRollout,
+            "OS rollout r1",
+            1,
+        );
+        drain_node(&mut desired, "n1", false);
+
+        let mut cache = ClusterStateCache::new();
+        cache.set_node(sched_node("n1", 4000, BTreeMap::new()));
+        // n2 is smaller, so fit alone would pick n3.
+        cache.set_node(sched_node("n2", 1000, BTreeMap::new()));
+        cache.set_node(sched_node("n3", 4000, BTreeMap::new()));
+        cache.record_serving_instance(&NodeId::new("n1"), &app, 0);
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3"]);
+        let surged = placed_pairs(&decisions, &app);
+        assert_eq!(surged.len(), 2, "{surged:?}");
+        assert_eq!(surged[0].0, "n1", "the old replica keeps running");
+        assert_eq!(surged[1].0, "n2", "{surged:?}");
     }
 
     /// The budget is the app's replica count less `max_unavailable`: with

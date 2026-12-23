@@ -26,9 +26,9 @@ use super::{
     FaultObservation, GitOpsObservation, HealthObservation, ImageCollectionObservation,
     IsolationObservation, JobWaitObservation, LatencyObservation, LaunchFailureObservation,
     LogObservation, MoveFenceObservation, NodeGitOpsDifference, NodeGitOpsUnreadable,
-    NodeIsolation, NodeObservation, OrphanVolumeObservation, RegistryObservation,
-    ReplicaObservation, RestartObservation, ServiceObservation, SidecarObservation,
-    TokenObservation, WtfInputs,
+    NodeIsolation, NodeObservation, OrphanRefusalObservation, OrphanVolumeObservation,
+    RegistryObservation, ReplicaObservation, RestartObservation, ServiceObservation,
+    SidecarObservation, TokenObservation, WtfInputs,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -250,6 +250,7 @@ pub async fn collect_with_latency(
     let council =
         collect_council_evidence(cluster_enabled, &collected, council_result, collected_at);
     let restarts = collect_restarts(&collected, collected_at);
+    let orphan_refusals = collect_orphan_refusals(&collected, collected_at);
     let deploys = collect_deploys(&collected, collected_at);
     let isolation = collect_isolation(&desired_result, capabilities_result.as_ref(), collected_at);
     let orphan_volumes = collect_orphan_volumes(&desired_result, &collected, collected_at);
@@ -351,6 +352,7 @@ pub async fn collect_with_latency(
             alerts,
             cpu_throttling: local.cpu_throttling,
             recent_logs,
+            orphan_refusals,
         },
     };
     Ok((inputs, local.latency))
@@ -539,7 +541,7 @@ fn collect_orphan_volumes(
             Ok(volumes) => builder.values.extend(
                 crate::relish::volumes_cmd::classify(vec![volumes.clone()], desired)
                     .into_iter()
-                    .filter(|row| row.state != crate::relish::volumes_cmd::VolumeState::InUse)
+                    .filter(crate::relish::volumes_cmd::VolumeRow::is_unclaimed)
                     .map(|row| OrphanVolumeObservation {
                         node_id: row.node,
                         removing: row.state == crate::relish::volumes_cmd::VolumeState::Removing,
@@ -678,6 +680,65 @@ fn collect_restarts(
     builder.finish_with_caveat(
         observed_at,
         "restart history is held in node-local, bounded, non-durable event rings",
+    )
+}
+
+/// The orphaned host workloads each node refused to stop and that still
+/// stand (#3102). Bun reports a refusal once per workload, so the event
+/// stays the record until a later event on the same node names the
+/// instance again: an `orphaned-workload` kill, or a `restart`, which means
+/// its launch retired (someone killed the group by hand) and it started
+/// again. Events are compared by the node's sequence number, not their
+/// second.
+fn collect_orphan_refusals(
+    collected: &[NodeCollection],
+    observed_at: u64,
+) -> Evidence<Vec<OrphanRefusalObservation>> {
+    let mut builder = EvidenceBuilder::default();
+    for node in collected {
+        let events = match &node.events {
+            Ok(events) => events,
+            Err(error) => {
+                builder.unavailable(format!("node {}: {error}", node.node_id));
+                continue;
+            }
+        };
+        for refusal in events.iter().filter(|event| {
+            event.kind == EventKind::OrphanedWorkload
+                && event.details.get("outcome").map(String::as_str) == Some("refused")
+        }) {
+            let (Some(app), Some(instance)) = (&refusal.app, refusal.details.get("instance"))
+            else {
+                continue;
+            };
+            let settled = events.iter().any(|later| {
+                later.sequence > refusal.sequence
+                    && matches!(later.kind, EventKind::OrphanedWorkload | EventKind::Restart)
+                    && later.details.get("instance") == Some(instance)
+            });
+            if settled {
+                continue;
+            }
+            builder.values.push(OrphanRefusalObservation {
+                node: refusal.node.clone().unwrap_or_else(|| node.node_id.clone()),
+                app: app.clone(),
+                namespace: refusal
+                    .namespace
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string()),
+                instance: instance.clone(),
+                process_group: refusal
+                    .details
+                    .get("process_group")
+                    .and_then(|group| group.parse().ok()),
+                refusal: refusal.details.get("refusal").cloned().unwrap_or_default(),
+                timestamp: refusal.timestamp,
+            });
+        }
+    }
+    builder.finish_with_caveat(
+        observed_at,
+        "refusals are held in node-local, bounded, non-durable event rings",
     )
 }
 
@@ -834,6 +895,7 @@ fn collect_replicas(
             let mut launch_failures = Vec::new();
             let mut refused_sidecars = Vec::new();
             let mut crashing_sidecars = Vec::new();
+            let mut down_sidecars = Vec::new();
             let mut health = Vec::new();
             let mut never_ready = Vec::new();
             for node in collected {
@@ -902,25 +964,22 @@ fn collect_replicas(
                             })
                         }),
                 );
-                crashing_sidecars.extend(
-                    own()
-                        .filter(|instance| instance.has_live_process())
-                        .flat_map(|instance| &instance.sidecars)
-                        .filter(|sidecar| {
-                            matches!(
-                                sidecar.state,
-                                crate::bun::agent::SidecarState::Backoff
-                                    | crate::bun::agent::SidecarState::Restarting
-                            ) && sidecar.restart_count
-                                >= super::findings::SIDECAR_CRASH_LOOP_RESTARTS
-                        })
-                        .map(|sidecar| SidecarObservation {
-                            node: node.node_id.clone(),
-                            sidecar: sidecar.id.clone(),
-                            state: sidecar.state,
-                            restart_count: sidecar.restart_count,
-                        }),
-                );
+                for sidecar in own()
+                    .filter(|instance| instance.has_live_process())
+                    .flat_map(|instance| &instance.sidecars)
+                {
+                    let observed = || SidecarObservation {
+                        node: node.node_id.clone(),
+                        sidecar: sidecar.id.clone(),
+                        state: sidecar.state,
+                        restart_count: sidecar.restart_count,
+                    };
+                    match sidecar_trouble(sidecar) {
+                        Some(SidecarTrouble::CrashLoop) => crashing_sidecars.push(observed()),
+                        Some(SidecarTrouble::Down) => down_sidecars.push(observed()),
+                        None => {}
+                    }
+                }
                 launch_failures.extend(
                     instances
                         .iter()
@@ -966,6 +1025,7 @@ fn collect_replicas(
                 launch_failures,
                 refused_sidecars,
                 crashing_sidecars,
+                down_sidecars,
                 health,
                 never_ready,
                 cpu_autoscale: desired.cpu_autoscale,
@@ -1758,8 +1818,73 @@ fn unix_seconds() -> u64 {
         .as_secs()
 }
 
+/// Why `wtf` names a sidecar beside a running instance (#1315).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidecarTrouble {
+    /// In backoff or restarting after
+    /// [`super::findings::SIDECAR_CRASH_LOOP_RESTARTS`] restarts or more.
+    CrashLoop,
+    /// Down short of that: failing its health check, or in backoff or
+    /// restarting after fewer restarts. `relish status` counts it as down.
+    Down,
+}
+
+/// What's wrong with `sidecar`, if anything. A refused sidecar has a
+/// finding of its own (`sidecar-refused`).
+fn sidecar_trouble(sidecar: &crate::bun::agent::SidecarStatus) -> Option<SidecarTrouble> {
+    use crate::bun::agent::SidecarState;
+    match sidecar.state {
+        SidecarState::Backoff | SidecarState::Restarting
+            if sidecar.restart_count >= super::findings::SIDECAR_CRASH_LOOP_RESTARTS =>
+        {
+            Some(SidecarTrouble::CrashLoop)
+        }
+        SidecarState::Backoff | SidecarState::Restarting | SidecarState::NotReady => {
+            Some(SidecarTrouble::Down)
+        }
+        SidecarState::Starting | SidecarState::Running | SidecarState::Stopped => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// #1315: every sidecar `relish status` counts as down beside a running
+    /// instance is named by `wtf`: a crash loop from three restarts, the
+    /// rest as down. Running, starting and stopped ones aren't trouble.
+    #[test]
+    fn each_sidecar_status_counts_as_down_is_named() {
+        use crate::bun::agent::{SidecarState, SidecarStatus};
+        let sidecar = |state, restart_count| SidecarStatus {
+            name: "proxy".to_string(),
+            id: "default__web-0__sidecar-proxy".to_string(),
+            state,
+            restart_count,
+            refused: None,
+        };
+        let threshold = super::super::findings::SIDECAR_CRASH_LOOP_RESTARTS;
+        for state in [SidecarState::Backoff, SidecarState::Restarting] {
+            assert_eq!(
+                super::sidecar_trouble(&sidecar(state, threshold)),
+                Some(super::SidecarTrouble::CrashLoop)
+            );
+            assert_eq!(
+                super::sidecar_trouble(&sidecar(state, 0)),
+                Some(super::SidecarTrouble::Down)
+            );
+        }
+        assert_eq!(
+            super::sidecar_trouble(&sidecar(SidecarState::NotReady, 0)),
+            Some(super::SidecarTrouble::Down)
+        );
+        for state in [
+            SidecarState::Running,
+            SidecarState::Starting,
+            SidecarState::Stopped,
+        ] {
+            assert_eq!(super::sidecar_trouble(&sidecar(state, 9)), None);
+        }
+    }
+
     use super::*;
     use crate::bun::diagnostics::{
         CpuThrottleEvidence, DiagnosticSource, DiskUsageEvidence, PublicCertificateMetadata,
@@ -2321,7 +2446,8 @@ mod tests {
     }
 
     /// #2121: each node's volumes reach wtf, and only those no app claims
-    /// become evidence. A node that didn't list its volumes degrades it.
+    /// become evidence; a move's tombstone isn't one. A node that didn't
+    /// list its volumes degrades it.
     #[test]
     fn volumes_no_app_claims_reach_wtf_with_their_node_and_size() {
         use crate::bun::volume_retirement::NodeVolumes;
@@ -2353,7 +2479,14 @@ mod tests {
                 "node-1",
                 Ok(NodeVolumes {
                     node: "node-1".into(),
-                    volumes: vec![record("db"), record("gone")],
+                    volumes: vec![
+                        record("db"),
+                        record("gone"),
+                        ManagedVolumeRecord {
+                            path: "/data.move-tombstone-m4-e2".into(),
+                            ..record("db")
+                        },
+                    ],
                 }),
             ),
             node("node-2", Err("volumes: timed out".into())),
@@ -2543,6 +2676,104 @@ mod tests {
             council: Err("unused".into()),
             volumes: Err("unused".into()),
         }
+    }
+
+    /// An `orphaned-workload` event as the agent records it (#3102).
+    fn record_orphan(
+        store: &mut crate::bun::events::EventStore,
+        timestamp: u64,
+        instance: &str,
+        outcome: &str,
+    ) {
+        let mut details = BTreeMap::from([
+            ("instance".to_string(), instance.to_string()),
+            ("outcome".to_string(), outcome.to_string()),
+            ("process_group".to_string(), "4242".to_string()),
+            ("reason".to_string(), "owner_died".to_string()),
+            ("stop".to_string(), "graceful".to_string()),
+        ]);
+        if outcome == "refused" {
+            details.insert(
+                "refusal".to_string(),
+                "it has no workload cgroup of its own to stop it by".to_string(),
+            );
+        }
+        store.record_with_details(
+            timestamp,
+            EventKind::OrphanedWorkload,
+            crate::bun::events::EventSeverity::Critical,
+            Some("web".to_string()),
+            Some("default".to_string()),
+            Some("busy-1".to_string()),
+            format!("instance {instance}: orphaned"),
+            details,
+        );
+    }
+
+    #[test]
+    fn a_refused_orphan_is_collected_with_its_process_group_and_reason() {
+        let mut store = crate::bun::events::EventStore::new();
+        record_orphan(&mut store, 100, "default__web-0", "refused");
+        let collected = vec![node_with_events(store.recent(EVENT_LIMIT, None, None))];
+
+        let evidence = collect_orphan_refusals(&collected, 200);
+
+        assert_eq!(
+            evidence.value().unwrap(),
+            &[OrphanRefusalObservation {
+                node: "busy-1".into(),
+                app: "web".into(),
+                namespace: "default".into(),
+                instance: "default__web-0".into(),
+                process_group: Some(4242),
+                refusal: "it has no workload cgroup of its own to stop it by".into(),
+                timestamp: 100,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_refused_orphan_settles_once_a_later_event_names_its_instance_again() {
+        let mut store = crate::bun::events::EventStore::new();
+        record_orphan(&mut store, 100, "default__web-0", "refused");
+        record_orphan(&mut store, 100, "default__web-1", "refused");
+        record_orphan(&mut store, 100, "default__web-2", "refused");
+        record_orphan(&mut store, 100, "default__web-3", "killed");
+        // web-0's workload was killed by hand, so the instance started again.
+        store.record_with_details(
+            100,
+            EventKind::Restart,
+            crate::bun::events::EventSeverity::Warning,
+            Some("web".to_string()),
+            Some("default".to_string()),
+            None,
+            "instance default__web-0 restarted".to_string(),
+            BTreeMap::from([("instance".to_string(), "default__web-0".to_string())]),
+        );
+        // A later look at web-1 could stop it after all.
+        record_orphan(&mut store, 100, "default__web-1", "killed");
+        let collected = vec![node_with_events(store.recent(EVENT_LIMIT, None, None))];
+
+        let evidence = collect_orphan_refusals(&collected, 200);
+
+        let instances: Vec<&str> = evidence
+            .value()
+            .unwrap()
+            .iter()
+            .map(|refusal| refusal.instance.as_str())
+            .collect();
+        assert_eq!(instances, ["default__web-2"]);
+    }
+
+    #[test]
+    fn orphan_refusals_are_unknown_when_a_node_returned_no_events() {
+        let mut node = node_with_events(Vec::new());
+        node.events = Err("events: timed out".into());
+
+        let evidence = collect_orphan_refusals(&[node], 200);
+
+        assert!(evidence.value().is_none(), "{evidence:?}");
+        assert!(evidence.unknown_reason().unwrap().contains("busy-1"));
     }
 
     /// A busy node's ring: `filler` job completions at `filler_at`, then five

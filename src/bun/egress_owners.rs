@@ -201,24 +201,90 @@ impl EgressBinding {
     }
 }
 
-/// Whether `cgroup` is one of `candidates` (by `id_of`, a directory's
-/// cgroup id) and still holds a process (#1315): its `cgroup.procs` lists
-/// one, or can't be read. Egress state is deleted only for a cgroup that's
-/// gone or empty, so a slip in the bookkeeping that forgets a live sidecar
-/// denies more instead of letting it go anywhere.
+/// The cgroup directories among `candidates`, by their cgroup id now
+/// (`id_of`, which looks at each once), leaving out those that are gone
+/// (#3089). Built once per sweep or sync, outside the eBPF lock, so the
+/// questions [`populated_cgroup`] answers from it cost no syscalls each.
+#[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+pub(super) fn cgroup_directories(
+    candidates: impl IntoIterator<Item = std::path::PathBuf>,
+    id_of: impl Fn(&Path) -> Option<u64>,
+) -> HashMap<u64, Vec<std::path::PathBuf>> {
+    let mut directories: HashMap<u64, Vec<std::path::PathBuf>> = HashMap::new();
+    for path in candidates {
+        if let Some(cgroup) = id_of(&path) {
+            directories.entry(cgroup).or_default().push(path);
+        }
+    }
+    directories
+}
+
+/// Whether `cgroup` is one of `directories` and still holds a process
+/// (#1315): its `cgroup.events` says `populated 1`, which counts the
+/// processes of every cgroup below it too (#3089), or can't be read.
+/// Egress state is deleted only for a cgroup that's gone or empty, so a
+/// slip in the bookkeeping that forgets a live sidecar denies more instead
+/// of letting it go anywhere.
 #[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
 pub(super) fn populated_cgroup(
     cgroup: u64,
-    candidates: &[std::path::PathBuf],
-    id_of: impl Fn(&Path) -> Option<u64>,
+    directories: &HashMap<u64, Vec<std::path::PathBuf>>,
 ) -> bool {
-    candidates
-        .iter()
-        .filter(|path| id_of(path) == Some(cgroup))
-        .any(|path| {
-            std::fs::read_to_string(path.join("cgroup.procs"))
-                .map_or(true, |procs| !procs.trim().is_empty())
+    directories.get(&cgroup).is_some_and(|paths| {
+        paths.iter().any(|path| {
+            std::fs::read_to_string(path.join("cgroup.events")).map_or(true, |events| {
+                !events
+                    .lines()
+                    .any(|line| line.split_whitespace().eq(["populated", "0"]))
+            })
         })
+    })
+}
+
+/// What one sync does with an owner's recorded sidecar cgroups (#3089).
+#[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SidecarRecordPlan {
+    /// The cgroups the owner records after this sync.
+    pub record: BTreeSet<u64>,
+    /// Whether `record` differs from what's recorded, so the owner must be
+    /// checkpointed before any entry is written.
+    pub changed: bool,
+    /// Recorded cgroups that aren't live by the bookkeeping but still hold
+    /// a process: bound to their app's namespace like the live ones, so a
+    /// slip in the bookkeeping loses neither the allowlist nor the
+    /// namespace identity.
+    pub held: BTreeSet<u64>,
+    /// Cgroups that leave the record: their egress state goes.
+    pub departed: BTreeSet<u64>,
+}
+
+/// Plan an owner's sidecar record from what it `recorded`, its sidecars'
+/// `live` cgroups and the cgroups the kernel may hold entries for
+/// (`published`), by [`sidecar_cgroups_to_record`], keeping each recorded
+/// cgroup that `populated` says still holds a process (#3089). Only the
+/// recorded cgroups that aren't live are looked at.
+#[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+pub(super) fn plan_sidecar_record(
+    recorded: &BTreeSet<u64>,
+    live: &BTreeSet<u64>,
+    published: &std::collections::HashSet<u64>,
+    mut populated: impl FnMut(u64) -> bool,
+) -> SidecarRecordPlan {
+    let held: BTreeSet<u64> = recorded
+        .difference(live)
+        .copied()
+        .filter(|cgroup| populated(*cgroup))
+        .collect();
+    let mut record = sidecar_cgroups_to_record(recorded, live, published);
+    record.extend(held.iter().copied());
+    let departed = recorded.difference(&record).copied().collect();
+    SidecarRecordPlan {
+        changed: record != *recorded,
+        record,
+        held,
+        departed,
+    }
 }
 
 /// What a sidecar's launch gets from its instance's kernel policy (#1315).
@@ -582,32 +648,115 @@ mod tests {
     }
 
     /// #1315 (review, round 3): only a cgroup that's gone or empty may lose
-    /// its egress state.
+    /// its egress state. `cgroup.events` says whether the cgroup or any
+    /// cgroup below it holds a process (#3089); `cgroup.procs` lists only
+    /// the cgroup's own.
     #[test]
-    fn a_cgroup_with_a_process_in_it_counts_as_populated() {
+    fn a_cgroup_with_a_process_in_it_or_below_it_counts_as_populated() {
         let root = tempfile::tempdir().unwrap();
-        let (busy, empty, gone) = (
-            root.path().join("busy"),
-            root.path().join("empty"),
-            root.path().join("gone"),
-        );
-        std::fs::create_dir(&busy).unwrap();
-        std::fs::write(busy.join("cgroup.procs"), "4242\n").unwrap();
-        std::fs::create_dir(&empty).unwrap();
-        std::fs::write(empty.join("cgroup.procs"), "").unwrap();
-        let candidates = vec![busy.clone(), empty.clone(), gone.clone()];
-        let id_of = |path: &Path| {
-            if path == busy {
-                Some(1)
-            } else if path == empty {
-                Some(2)
-            } else {
-                None
+        let [busy, below, empty, unreadable, gone] =
+            ["busy", "below", "empty", "unreadable", "gone"].map(|name| root.path().join(name));
+        for (directory, events) in [
+            (&busy, Some("populated 1\nfrozen 0\n")),
+            // Its own process list is empty: the process is in a child.
+            (&below, Some("populated 1\nfrozen 0\n")),
+            (&empty, Some("populated 0\nfrozen 0\n")),
+            (&unreadable, None),
+        ] {
+            std::fs::create_dir(directory).unwrap();
+            std::fs::write(directory.join("cgroup.procs"), "").unwrap();
+            if let Some(events) = events {
+                std::fs::write(directory.join("cgroup.events"), events).unwrap();
             }
-        };
-        assert!(populated_cgroup(1, &candidates, id_of));
-        assert!(!populated_cgroup(2, &candidates, id_of));
-        assert!(!populated_cgroup(3, &candidates, id_of), "gone");
+        }
+        let ids = [(&busy, 1), (&below, 2), (&empty, 3), (&unreadable, 4)];
+        let directories = cgroup_directories(
+            [&busy, &below, &empty, &unreadable, &gone].map(|path| path.to_path_buf()),
+            |path: &Path| {
+                ids.iter()
+                    .find(|(candidate, _)| candidate.as_path() == path)
+                    .map(|(_, id)| *id)
+            },
+        );
+        assert!(populated_cgroup(1, &directories));
+        assert!(populated_cgroup(2, &directories), "a child's process");
+        assert!(!populated_cgroup(3, &directories));
+        assert!(populated_cgroup(4, &directories), "unreadable keeps it");
+        assert!(!populated_cgroup(5, &directories), "gone");
+    }
+
+    /// #3089: each candidate directory is looked at once, however many
+    /// cgroups are asked about.
+    #[test]
+    fn cgroup_directories_read_each_candidate_once() {
+        let reads = std::cell::Cell::new(0);
+        let directories = cgroup_directories(
+            ["/a", "/b", "/c"].map(std::path::PathBuf::from),
+            |path: &Path| {
+                reads.set(reads.get() + 1);
+                (path != Path::new("/c")).then_some(path.as_os_str().len() as u64)
+            },
+        );
+        for cgroup in 0..100 {
+            let _ = populated_cgroup(cgroup, &directories);
+        }
+        assert_eq!(reads.get(), 3);
+    }
+
+    fn set(cgroups: &[u64]) -> BTreeSet<u64> {
+        cgroups.iter().copied().collect()
+    }
+
+    /// #3089, items 1 and 2: a recorded sidecar cgroup that still holds a
+    /// process stays recorded and bound to its namespace, whatever the
+    /// bookkeeping says, and an unchanged record isn't written again.
+    #[test]
+    fn a_populated_recorded_cgroup_stays_recorded_and_bound_without_a_rewrite() {
+        // 7 dropped out of the bookkeeping, and its namespace entry with
+        // it, but still holds a process.
+        let plan = plan_sidecar_record(
+            &set(&[7, 8]),
+            &set(&[8]),
+            &std::collections::HashSet::from([8]),
+            |cgroup| cgroup == 7,
+        );
+        assert_eq!(plan.record, set(&[7, 8]));
+        assert!(!plan.changed, "nothing to checkpoint");
+        assert_eq!(plan.held, set(&[7]), "bound under its app's namespace");
+        assert!(plan.departed.is_empty());
+    }
+
+    /// #3089: an empty cgroup whose entries the kernel may still hold stays
+    /// recorded, unbound, until reconciliation has deleted them; then it
+    /// departs and the record shrinks.
+    #[test]
+    fn an_empty_recorded_cgroup_departs_once_its_entries_are_gone() {
+        let published = std::collections::HashSet::from([7, 8]);
+        let plan = plan_sidecar_record(&set(&[7, 8]), &set(&[8]), &published, |_| false);
+        assert_eq!(plan.record, set(&[7, 8]));
+        assert!(!plan.changed);
+        assert!(plan.held.is_empty());
+
+        let published = std::collections::HashSet::from([8]);
+        let plan = plan_sidecar_record(&set(&[7, 8]), &set(&[8]), &published, |_| false);
+        assert_eq!(plan.record, set(&[8]));
+        assert!(plan.changed);
+        assert_eq!(plan.departed, set(&[7]));
+    }
+
+    /// #3089: a new live cgroup is recorded, and only the leftovers are
+    /// looked at on cgroupfs.
+    #[test]
+    fn a_new_live_cgroup_is_recorded_and_live_ones_are_never_looked_at() {
+        let plan = plan_sidecar_record(
+            &set(&[8]),
+            &set(&[8, 9]),
+            &std::collections::HashSet::from([8]),
+            |cgroup| panic!("looked at live cgroup {cgroup}"),
+        );
+        assert_eq!(plan.record, set(&[8, 9]));
+        assert!(plan.changed);
+        assert!(plan.held.is_empty() && plan.departed.is_empty());
     }
 
     #[test]

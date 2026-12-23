@@ -714,6 +714,15 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     }
 
     pub async fn adopt_recorded_instances(&mut self) -> Result<usize, BunError> {
+        let adopted = self.adopt_recorded_instances_once().await;
+        // Adoption's state reads are where a host workload whose owner died
+        // with the last Bun is found and killed (#3102).
+        self.record_orphan_stops().await;
+        adopted
+    }
+
+    /// The adoption itself, before its orphan events are recorded.
+    async fn adopt_recorded_instances_once(&mut self) -> Result<usize, BunError> {
         let Some(dir) = self.records_dir.clone() else {
             return Ok(0);
         };

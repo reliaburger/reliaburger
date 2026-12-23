@@ -378,6 +378,9 @@ const BURGER_FILES: &[&str] = &[
     "patty-v3.toml",
     "render.go",
     "render_test.go",
+    "till.go",
+    "till.toml",
+    "till_test.go",
     "triple-patty.toml",
 ];
 
@@ -489,6 +492,35 @@ fn each_tour_change_file_changes_one_thing() {
             "the tour doesn't apply {file}"
         );
     }
+}
+
+/// The till is the burger image's stateful app, for the tour's cold move
+/// (#657): the published demo archive carries it. It must run the burger
+/// image's till with a managed volume (no host path, which a drain can't
+/// move, and no size, which needs root), behind its own ingress host.
+#[test]
+fn the_tour_moves_the_till_and_its_volume() {
+    let config = burger_config("till.toml");
+    let names: Vec<&String> = config.app.keys().collect();
+    assert_eq!(names, ["till"], "till.toml should hold the till alone");
+    assert!(config.build.is_empty() && config.job.is_empty());
+    let till = &config.app["till"];
+    assert_eq!(till.image.as_deref(), Some("burger:v1"));
+    assert_eq!(till.args, ["till"]);
+    assert_eq!(till.volumes.len(), 1);
+    let volume = &till.volumes[0];
+    assert_eq!(
+        volume.path,
+        Path::new("/data"),
+        "the till's journal lives in /data"
+    );
+    assert!(volume.source.is_none(), "a host path can't move");
+    assert!(volume.size.is_none(), "a sized volume needs root");
+    assert_eq!(
+        till.ingress.as_ref().map(|ingress| ingress.host.as_str()),
+        Some("till.localhost")
+    );
+    assert!(!burger_config("burger.toml").app.contains_key("till"));
 }
 
 /// Most tasks the tour's jobs step may submit. Fresh containers run at about

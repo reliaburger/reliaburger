@@ -451,6 +451,8 @@ impl Simulation {
                     target: health[index_of(&record.target)],
                     waited_ms: now - started,
                     now_unix_ms: now,
+                    import: None,
+                    hashing: None,
                 },
             ) {
                 changes.push((change, index_of(&record.target)));

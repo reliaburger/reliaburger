@@ -88,7 +88,16 @@ async fn run_with_client(
         testkit::chaos::select_scenarios(args.filter.as_deref())
             .map_err(|body| RelishError::ApiError { status: 0, body })?
     } else {
-        testkit::select(testkit::all_cases(), args.filter.as_deref().unwrap_or(""))
+        // A conformance profile runs its own group's cases; its manifest
+        // says which of them it requires.
+        let catalogue: Vec<testkit::TestCase> = match profile {
+            TestProfile::Move => testkit::all_cases()
+                .into_iter()
+                .filter(|case| case.group == TestGroup::Moves)
+                .collect(),
+            _ => testkit::all_cases(),
+        };
+        testkit::select(catalogue, args.filter.as_deref().unwrap_or(""))
             .map_err(|body| RelishError::ApiError { status: 0, body })?
     };
 
@@ -98,7 +107,7 @@ async fn run_with_client(
 
     let peer_route = testkit::context::PeerRoute::detect(client, &capabilities.node_id).await;
 
-    let report = testkit::run(
+    let mut report = testkit::run(
         cases,
         RunConfig {
             client: client.clone(),
@@ -116,6 +125,13 @@ async fn run_with_client(
     )
     .await
     .map_err(RelishError::TestRun)?;
+    if profile == TestProfile::Move && !args.chaos {
+        let filtered = args
+            .filter
+            .as_deref()
+            .is_some_and(|filter| !filter.trim().is_empty());
+        report.conformance = Some(testkit::conformance::MOVE.judge(&report.results, filtered));
+    }
 
     render(&report, args.output)?;
 
@@ -233,7 +249,30 @@ fn render_human(report: &TestReport) -> String {
         "\n{} {suite}: {} passed, {} failed, {} skipped, {} unknown  ({:.1}s)",
         report.total, report.passed, report.failed, report.skipped, report.unknown, seconds
     );
+    if let Some(conformance) = &report.conformance {
+        render_conformance(&mut out, conformance);
+    }
     out
+}
+
+/// The verdict against a conformance manifest, and every required case that
+/// stands in its way.
+fn render_conformance(out: &mut String, conformance: &testkit::conformance::Conformance) {
+    use crate::testkit::conformance::ConformanceVerdict;
+    use std::fmt::Write;
+
+    let verdict = match conformance.verdict {
+        ConformanceVerdict::Conformant => "conformant",
+        ConformanceVerdict::Partial => "partial: --filter narrowed the run, so it claims nothing",
+        ConformanceVerdict::NotConformant => "not conformant",
+    };
+    let _ = writeln!(out, "{}: {verdict}", conformance.manifest);
+    if !conformance.missing.is_empty() {
+        let _ = writeln!(out, "  missing: {}", conformance.missing.join(", "));
+    }
+    if !conformance.not_passed.is_empty() {
+        let _ = writeln!(out, "  not passed: {}", conformance.not_passed.join(", "));
+    }
 }
 
 /// How many instances and events a failing case shows in the plain-text
@@ -408,6 +447,44 @@ mod tests {
             false,
             TestProfile::Development,
         )
+    }
+
+    /// #661: a move run names its manifest, its verdict and every
+    /// required case in the way, and a run that isn't conformant fails
+    /// even when every case it ran passed.
+    #[test]
+    fn a_move_run_names_its_manifest_and_what_keeps_it_from_conforming() {
+        let mut report = TestReport::from_results(
+            Vec::new(),
+            "2026-12-19T12:00:00Z".to_string(),
+            10,
+            3,
+            false,
+            TestProfile::Move,
+        );
+        assert!(!report.failed_any());
+        report.conformance = Some(testkit::conformance::MOVE.judge(&report.results, false));
+        assert!(report.failed_any(), "nothing ran, so move/1 isn't met");
+        let human = render_human(&report);
+        assert!(human.contains("move/1: not conformant\n"), "{human}");
+        assert!(
+            human.contains("  missing: move_cold_volume_keeps_every_acknowledged_write, "),
+            "{human}"
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["profile"], "move");
+        assert_eq!(json["conformance"]["verdict"], "not-conformant");
+
+        report.conformance = Some(testkit::conformance::MOVE.judge(&report.results, true));
+        assert!(render_human(&report).contains("move/1: partial"));
+        assert!(report.failed_any(), "a filtered run claims nothing");
+    }
+
+    #[test]
+    fn other_profiles_carry_no_conformance() {
+        let json = serde_json::to_value(sample_report()).unwrap();
+        assert!(json.get("conformance").is_none(), "{json}");
+        assert!(!render_human(&sample_report()).contains("conformant"));
     }
 
     #[test]

@@ -128,6 +128,9 @@ pub enum EventKind {
     Autoscale,
     /// A node was cordoned for a reason, or a reason was cleared (#2106).
     Cordon,
+    /// A host workload's process owner died while the workload ran, and
+    /// Bun killed the workload through its cgroup, or couldn't (#3102).
+    OrphanedWorkload,
     /// A node's drain started, timed out, finished or ended (#659).
     Drain,
     /// A replica's move was requested, activated or ended (#659).
