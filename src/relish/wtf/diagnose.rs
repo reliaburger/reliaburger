@@ -6785,6 +6785,7 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
             down_sidecars: vec![crate::relish::wtf::SidecarObservation {
                 node: "node-1".to_string(),
@@ -7514,6 +7515,7 @@ pub(super) mod tests {
                 reason: Default::default(),
             }],
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -7562,6 +7564,7 @@ pub(super) mod tests {
                 reason: crate::cluster::rollout::RolloutWaitReason::Drain,
             }],
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
