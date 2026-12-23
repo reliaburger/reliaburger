@@ -49,7 +49,9 @@ exactly the instance's own leaf: Bun sends the stop signal once the freezer
 reports the cgroup frozen (grace capped at 3 s, none on a forced kill), kills what is left, waits until the process group is gone
 (or its leader is a live process in another cgroup, a recycled ID), and retires
 the launch with an unknown exit code, so the instance starts again (#3070,
-#3086). Without a workload cgroup (macOS, rootless, cgroup v1), for runtime
+#3086). The runtime notes each such kill or refusal, and the agent records it
+as an `orphaned-workload` cluster event once a loop turn and after startup
+adoption (#3102). Without a workload cgroup (macOS, rootless, cgroup v1), for runtime
 commands, and for processes that left the cgroup, a missing owner still
 retains uncertainty and refuses startup. Completed jobs preserve their exit code even without an
 agent PID record. C34 still tracks remaining runtime/discovery recovery and qualification.

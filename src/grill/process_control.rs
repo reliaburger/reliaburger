@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use ring::rand::{SecureRandom, SystemRandom};
 
-use super::InstanceId;
 use super::oci::OciSpec;
 use super::process_owner::{self, OwnerPhase, OwnerRecord, ProcessLaunch, remove_control_socket};
+use super::{InstanceId, OrphanOutcome, OrphanStop};
 use crate::durable::validate_directory;
 use crate::file_lock::{FileLock, FileLockError};
 
@@ -59,6 +59,41 @@ const ORPHAN_KILL_WAIT: Duration = Duration::from_secs(2);
 /// pool and file I/O.
 const ORPHAN_STOP_GRACE: Duration = Duration::from_secs(3);
 
+/// The most orphan stops kept for the agent to take (#3102). The agent
+/// takes them every loop turn; past this, the oldest go, and the journal
+/// still has their lines.
+const MAX_PENDING_ORPHAN_STOPS: usize = 256;
+
+/// What [`ProcessControl::kill_orphaned_workload`] did, kept until the agent
+/// takes it to record as a cluster event (#3102).
+#[derive(Debug, Default)]
+struct OrphanReports {
+    pending: std::collections::VecDeque<OrphanStop>,
+    /// Workloads whose refusal is already reported. Every later look at
+    /// such a launch refuses again; one event says so.
+    refused: std::collections::HashSet<(InstanceId, u32)>,
+}
+
+impl OrphanReports {
+    fn report(&mut self, stop: OrphanStop) {
+        let key = (stop.instance.clone(), stop.process_group);
+        match stop.outcome {
+            OrphanOutcome::Refused { .. } => {
+                if !self.refused.insert(key) {
+                    return;
+                }
+            }
+            OrphanOutcome::Killed { .. } => {
+                self.refused.remove(&key);
+            }
+        }
+        if self.pending.len() == MAX_PENDING_ORPHAN_STOPS {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(stop);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ProcessControl {
     root: PathBuf,
@@ -75,6 +110,11 @@ pub(crate) struct ProcessControl {
     /// standing in for procfs, for tests. `None`, as in Bun, finds workload
     /// cgroups where the owner's gate put them, and reads `/proc`.
     cgroup_mount: Option<PathBuf>,
+    /// Orphaned workloads stopped or refused, shared by every clone, until
+    /// the agent takes them (#3102). A `std` mutex: taken briefly, on the
+    /// blocking pool or in the agent's synchronous take, never across an
+    /// `.await`.
+    orphan_reports: Arc<std::sync::Mutex<OrphanReports>>,
 }
 
 /// Counts one blocking operation for as long as its closure exists, so a
@@ -103,6 +143,17 @@ impl ProcessControl {
             in_flight: Arc::new(AtomicUsize::new(0)),
             published: Arc::default(),
             cgroup_mount: None,
+            orphan_reports: Arc::default(),
+        }
+    }
+
+    /// Take the orphaned workloads stopped or refused since the last call
+    /// (#3102), oldest first.
+    pub(crate) fn take_orphan_stops(&self) -> Vec<OrphanStop> {
+        match self.orphan_reports.lock() {
+            Ok(mut reports) => reports.pending.drain(..).collect(),
+            // A panic mid-report leaves nothing worth reading.
+            Err(_) => Vec::new(),
         }
     }
 
@@ -156,6 +207,8 @@ impl ProcessControl {
     /// the old proof as well, an empty process group, unless the group's
     /// leader is now a stranger outside the cgroup. The caller holds the
     /// owner lock.
+    ///
+    /// Either way it's reported once for the agent's cluster event (#3102).
     fn kill_orphaned_workload(
         &self,
         id: &InstanceId,
@@ -163,15 +216,44 @@ impl ProcessControl {
         leader: u32,
         graceful: bool,
     ) -> io::Result<()> {
-        let refused = |detail: &str| {
+        let stopped = self.stop_orphaned_workload(id, record, leader, graceful);
+        let outcome = match &stopped {
+            Ok(cgroup) => OrphanOutcome::Killed {
+                cgroup: cgroup.clone(),
+            },
+            Err(reason) => OrphanOutcome::Refused {
+                reason: reason.clone(),
+            },
+        };
+        if let Ok(mut reports) = self.orphan_reports.lock() {
+            reports.report(OrphanStop {
+                instance: id.clone(),
+                process_group: leader,
+                graceful,
+                outcome,
+            });
+        }
+        stopped.map(|_| ()).map_err(|detail| {
             io::Error::other(format!(
                 "process owner died while its workload still runs (process group {leader}): {detail}"
             ))
-        };
+        })
+    }
+
+    /// [`Self::kill_orphaned_workload`]'s work: the cgroup it emptied, or
+    /// why it couldn't.
+    fn stop_orphaned_workload(
+        &self,
+        id: &InstanceId,
+        record: &OwnerRecord,
+        leader: u32,
+        graceful: bool,
+    ) -> Result<PathBuf, String> {
         let Some(cgroup) = self.workload_cgroup(id, &record.launch.spec) else {
-            return Err(refused(
-                "it has no workload cgroup of its own to stop it by; stop that group and ask again",
-            ));
+            return Err(
+                "it has no workload cgroup of its own to stop it by; stop that group and ask again"
+                    .to_string(),
+            );
         };
         crate::diag!(
             "bun: {id}: process owner died while its workload still runs; stopping the workload through {}",
@@ -191,12 +273,11 @@ impl ProcessControl {
         // operator's own `kill -TERM`, and a frozen leaf would freeze the
         // instance's next launch (#3086).
         thaw(&cgroup);
-        if stopped.is_ok() {
-            // Empty now, and nothing can use it until this launch retires:
-            // remove it, as the owner does on its own retirement.
-            let _ = std::fs::remove_dir(&cgroup);
-        }
-        stopped.map_err(|detail| refused(&detail))
+        stopped?;
+        // Empty now, and nothing can use it until this launch retires:
+        // remove it, as the owner does on its own retirement.
+        let _ = std::fs::remove_dir(&cgroup);
+        Ok(cgroup)
     }
 
     /// Kill what's left in `cgroup` until it's empty and `leader`'s group is
@@ -2019,6 +2100,89 @@ mod tests {
         let error = status.unwrap_err().to_string();
         assert!(error.contains("owner died"), "{error}");
         assert!(alive, "the workload was killed without a cgroup");
+    }
+
+    /// #3102: a killed orphan is reported once, naming the instance, its
+    /// process group, the cgroup it was stopped through and whether it got
+    /// its stop signal, for the agent to record as a cluster event.
+    #[tokio::test]
+    async fn a_killed_orphan_is_reported_once_for_its_event() {
+        let (control, _root, mount) = stand_in_control();
+        let id = InstanceId("default__reported-0".into());
+        let workload =
+            orphaned_launch(&control, &id, Some("/reliaburger/default/reported/0")).await;
+        let pid = workload.id();
+        let cgroup = stand_in_cgroup(mount.path(), "reliaburger/default/reported/0", pid);
+        let reaper = reap(workload);
+
+        let status = control.status(&id).await;
+        kill_group(pid);
+        reaper.join().unwrap();
+        status.unwrap();
+
+        assert_eq!(
+            control.take_orphan_stops(),
+            vec![OrphanStop {
+                instance: id.clone(),
+                process_group: pid,
+                graceful: true,
+                outcome: OrphanOutcome::Killed { cgroup },
+            }]
+        );
+        // The launch is retired: asking again stops nothing and reports
+        // nothing.
+        control.status(&id).await.unwrap();
+        assert!(control.take_orphan_stops().is_empty());
+    }
+
+    /// #3102: an orphan Bun can't stop is reported once, with the reason,
+    /// however many state reads refuse it after that; a poll every few
+    /// seconds would otherwise flood the event ring.
+    #[tokio::test]
+    async fn a_refused_orphan_is_reported_once_however_often_it_is_asked() {
+        let (control, _root, _mount) = stand_in_control();
+        let id = InstanceId("default__refused-0".into());
+        let mut workload = orphaned_launch(&control, &id, None).await;
+        let pid = workload.id();
+
+        let first = control.status(&id).await;
+        let second = control.signal(&id, true).await;
+        let _ = workload.kill();
+        let _ = workload.wait();
+        assert!(first.is_err() && second.is_err());
+
+        let stops = control.take_orphan_stops();
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        assert_eq!(stops[0].instance, id);
+        assert_eq!(stops[0].process_group, pid);
+        assert!(stops[0].graceful, "the first look was a graceful one");
+        let OrphanOutcome::Refused { reason } = &stops[0].outcome else {
+            panic!("{:?}", stops[0].outcome);
+        };
+        assert!(reason.contains("no workload cgroup"), "{reason}");
+        assert!(control.take_orphan_stops().is_empty());
+    }
+
+    /// Nobody may take the reports for a long time (a runtime with no
+    /// agent); the oldest go first, so memory stays bounded (#3102).
+    #[test]
+    fn orphan_reports_keep_only_the_newest() {
+        let mut reports = OrphanReports::default();
+        for index in 0..MAX_PENDING_ORPHAN_STOPS + 2 {
+            reports.report(OrphanStop {
+                instance: InstanceId(format!("default__many-{index}")),
+                process_group: 1,
+                graceful: false,
+                outcome: OrphanOutcome::Killed {
+                    cgroup: PathBuf::from("/x"),
+                },
+            });
+        }
+        assert_eq!(reports.pending.len(), MAX_PENDING_ORPHAN_STOPS);
+        assert_eq!(
+            reports.pending.front().unwrap().instance,
+            InstanceId("default__many-2".into())
+        );
     }
 
     /// The leaf Bun gives each kind of instance is the only cgroup its

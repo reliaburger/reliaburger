@@ -57,7 +57,9 @@ Bun leaves the app running. If the owner dies too (an OOM kill, or `systemctl
 kill -s KILL reliaburger`, which signals every process in Bun's unit), nothing
 is left to stop the app, so the next Bun stops it through its cgroup, logs
 `process owner died while its workload still runs; stopping the workload
-through ...`, and starts that instance again. The app gets its stop signal
+through ...`, records an `orphaned-workload` event (in `relish events`, at
+`warning`, with the instance, node and cgroup in its details), and starts that
+instance again. The app gets its stop signal
 first and up to its `stop_grace`, at most 3 s, before the kill; its
 `pre_stop` command doesn't run, since the owner that would run it is gone.
 Startup adopts instances one at a time, so each such instance can add up to
@@ -67,7 +69,10 @@ gives it. Elsewhere (macOS, a rootless node) Bun can't tell the app's
 processes from others that reused their IDs, so it doesn't start, and its
 error names the process group to stop by hand (`kill -TERM -PGID`). The same
 happens on a cgroup v2 node in rare cases: the app moved processes out of its
-cgroup, or the dead owner ran a runtime command rather than an app.
+cgroup, or the dead owner ran a runtime command rather than an app. When Bun
+is already running and a state read meets such a workload, it records a
+`critical` `orphaned-workload` event saying why it can't stop it, once per
+workload.
 
 Try it from a source checkout, with Bun started from the repository root:
 

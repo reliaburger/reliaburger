@@ -588,6 +588,15 @@ Each job run records one event on the leader when it ends (`job-completed`,
 (`job-unknown`) or when a cron occurrence is skipped for want of capacity
 (`job-skipped`), however many tasks it has.
 
+A node records `orphaned-workload` when a host app's process owner died while
+the app ran (an OOM kill of the owner, or `systemctl kill -s KILL
+reliaburger`). Its details name the `instance`, the `process_group`, how it
+was stopped (`stop`: `graceful` or `kill`) and the `outcome`: `killed`, a
+warning, with the `cgroup` it was killed through, after which the instance
+starts again; or `refused`, critical, with the `refusal` saying why Bun
+couldn't stop it, such as a node with no workload cgroup. See
+`deploy-an-app` for when that happens.
+
 Besides deploys, restarts, health, jobs, alerts and faults, the events record
 who changed trust: creating or revoking an API token (`token.created`,
 `token.revoked`), creating or revoking a join token (`join_token.created`, `join_token.revoked`), and rotating
