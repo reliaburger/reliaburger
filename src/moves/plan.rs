@@ -6,9 +6,12 @@
 //! duplicated or late report can only repeat a change already applied.
 //!
 //! Deadlines are measured from when *this* leader first saw the move in its
-//! phase ([`Context::waited_ms`]), never against a timestamp another
-//! leader's clock wrote: a new leader whose clock runs ahead mustn't cancel
-//! or hold a move the moment it takes over.
+//! phase ([`Context::waited_ms`]): a new leader whose clock runs ahead
+//! mustn't cancel or hold a move the moment it takes over. Before
+//! activation, the record's own `changed_at_unix_ms` caps that wait too,
+//! with [`RECORD_CLOCK_MARGIN`] to spare for clock skew, so a move stuck
+//! there still ends when leadership changes faster than its deadline
+//! (#3099).
 
 use std::collections::BTreeSet;
 
@@ -58,6 +61,14 @@ pub fn phase_deadline_ms(phase: MovePhase) -> Option<u64> {
         | MovePhase::Released => None,
     }
 }
+
+/// How much longer than a deadline a move must have sat in its phase by
+/// the record's clock (the time another leader wrote into it) before this
+/// leader acts on that clock alone. Three times leaves twice the deadline,
+/// twenty minutes before activation, for the two leaders' clocks to
+/// disagree. Used only before activation, where the step it forces, a
+/// cancel, is always safe.
+pub const RECORD_CLOCK_MARGIN: u64 = 3;
 
 /// How the leader sees a move's source or target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,7 +234,15 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
         if let Some(progress) = progress_due(record, &context) {
             return Some(progress);
         }
-        if waited > PREPARE_DEADLINE_MS {
+        // A leader that keeps changing restarts `waited` each time; the
+        // record's age, with a margin for skew, bounds it.
+        let record_age = context
+            .now_unix_ms
+            .saturating_sub(record.changed_at_unix_ms);
+        // Step 2 commits an import's progress to the record, which moves
+        // `changed_at` on: a long import that keeps progressing never
+        // reaches this.
+        if waited > PREPARE_DEADLINE_MS || record_age / RECORD_CLOCK_MARGIN > PREPARE_DEADLINE_MS {
             let why = match record.phase {
                 MovePhase::Requested => format!("target {} never said it was ready", record.target),
                 MovePhase::Prepared => format!(
@@ -783,14 +802,15 @@ mod tests {
 
     #[test]
     fn deadlines_run_from_this_leaders_own_watch_not_the_records_clock() {
-        // A record stamped far in the past by another leader's clock, but
-        // this leader has only just started watching it.
+        // A record stamped well in the past by another leader's clock (or
+        // this leader's clock runs ahead), but this leader has only just
+        // started watching it: within the margin, nothing happens.
         let none = BTreeSet::new();
         let mut old = record(MovePhase::Prepared);
         old.changed_at_unix_ms = 0;
         let fresh = Context {
             waited_ms: 10,
-            ..context(&none, 10 * PREPARE_DEADLINE_MS)
+            ..context(&none, RECORD_CLOCK_MARGIN * PREPARE_DEADLINE_MS)
         };
         assert_eq!(to(next(&old, fresh)), None);
     }
@@ -816,5 +836,28 @@ mod tests {
             to(next(&moving, context(&imported, 2_000))),
             Some(MovePhase::StateReady)
         );
+    }
+
+    /// #3099 (R2-4): leadership that changes faster than the deadline
+    /// restarts every leader's own clock, so the record's age caps it.
+    #[test]
+    fn a_stuck_move_cancels_by_the_records_clock_when_leaders_keep_changing() {
+        let none = BTreeSet::new();
+        let mut stuck = record(MovePhase::Prepared);
+        stuck.changed_at_unix_ms = 0;
+        let flapped = Context {
+            waited_ms: 60_000,
+            ..context(&none, RECORD_CLOCK_MARGIN * PREPARE_DEADLINE_MS + 3)
+        };
+        assert_eq!(to(next(&stuck, flapped)), Some(MovePhase::Cancelled));
+        // After activation the record's clock never forces a hold: the
+        // move ends there only on this leader's own watch.
+        let mut activated_long_ago = record(MovePhase::SourceIndependent);
+        activated_long_ago.changed_at_unix_ms = 0;
+        let flapped = Context {
+            waited_ms: 60_000,
+            ..activated(&none, 10 * RECORD_CLOCK_MARGIN * HEALTHY_DEADLINE_MS)
+        };
+        assert_eq!(to(next(&activated_long_ago, flapped)), None);
     }
 }

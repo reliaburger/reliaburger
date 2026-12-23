@@ -44,8 +44,10 @@ same night, ran 0.3.3 and 0.2.8 side by side on one Ubuntu 24.04 guest and
 found host jobs at the same rate and shared containers 0.7% faster. So the gap
 isn't in Reliaburger: these recordings run on the quickstart guest, which
 0.3.0 moved to Ubuntu 26.04 and Linux 7.0, and the baseline that runs no
-Reliaburger code fell with the rest. The guest is the likely cause, not yet a
-proven one.
+Reliaburger code fell with the rest. A later run settled it: on one 26.04
+guest, 0.2.8 and 0.3.1 run all four scenarios within 2.1% of each other, so
+the guest is the cause
+([same-guest record](../2026-12-22-v0.2.8-v0.3.1-same-guest-job-throughput/README.md)).
 
 ## Binaries
 

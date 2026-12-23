@@ -480,6 +480,7 @@ mod tests {
                 .map(|record| (record.id, record.clone()))
                 .collect(),
             epochs: BTreeMap::new(),
+            council_id: None,
         }
     }
 

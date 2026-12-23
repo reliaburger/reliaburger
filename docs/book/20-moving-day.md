@@ -850,7 +850,16 @@ other dead node's.
 With cold moves (#657), a volume app needn't wait. `relish drain NODE
 --move-volumes` adds a fourth answer, `AppDrain::ColdMoves`, and the leader's
 scheduler asks the council for a cold move of each such replica, one per
-app at a time, to the emptiest node its own filter admits. It's an opt-in,
+app at a time, to the emptiest node that can run it. "Can run it" is the
+same question an operator's `relish move` gets asked (the fit check from
+the review's loose ends, below): the leader builds the cluster's view once,
+reserves every committed placement and every move moving in, and asks
+`node_refusal` about each candidate in turn, reserving each move it
+requests before judging the next. A target that's full would take the
+move all the way to activation and then fail to start the replica, which
+ends `recovery-required` and needs an operator. A drain is meant to finish
+on its own, so with no node that fits, the replica waits, and the leader
+logs why, once each time the reason changes. It's an opt-in,
 not the default: a cold move stops the app while its volume travels, and
 that's a choice the operator makes, not one a drain makes for them. The
 move holds a step in the same per-app ledger a drain's and a rollout's
@@ -2410,6 +2419,122 @@ cancels a move at any point before activation, not only before the stop.
 And a cancelled staging that was a Btrfs subvolume left its qgroup behind
 when its directory was removed, so it now goes with `btrfs subvolume
 delete` and `btrfs qgroup destroy`.
+
+### Loose ends from the review
+
+The review left four smaller holes open, and they went into one issue
+([#3099](https://github.com/reliaburger/reliaburger/issues/3099)).
+
+The first was a move to a node that couldn't run the replica at all. Ask to
+move a replica that needs 2 GiB onto a node with 512 MiB free, or one that
+lacks the `zone=east` label the app requires, and the council admitted it.
+The target then failed to start it, the move ended `recovery-required`, and
+an operator had to run `relish move resolve`. Why didn't admission catch it?
+Because admission runs in the state machine, against desired state, and
+desired state doesn't know a node's labels or capacity. Gossip knows the
+labels, the nodes' reports know the capacity, and only one piece of the
+cluster puts the two together: the leader's scheduler. So the API asks it.
+The scheduling loop already took two kinds of question over a channel
+(capacity admission and a proposal's forecast), and a move adds a third,
+`SchedulerRequest::MoveFit`. The loop builds its view of the cluster as a
+pass would, reserves every committed placement, and judges the target with
+`filter::node_refusal`. That function walks the same constraints, in the
+same order, as the filter that picks nodes for any app, so a move and a
+placement can't disagree about what fits. What comes back names the reason:
+
+```text
+node b can't take a replica of shop/web: it has cpu=500m mem=7680Mi gpus=0 free, and one replica requests cpu=1000m mem=0Mi gpus=0
+```
+
+The API matches the answer with `error @ MoveFitError::Unavailable(_)`, the
+binding pattern from chapter 14, and answers 503 for a scheduler that can't
+judge yet (a new leader still learning what runs where) and 409 for a real
+refusal. Refusing when unsure is the cheap mistake here. It's a snapshot,
+not a reservation: a target that fills up afterwards still fails the start,
+and the old path (`recovery-required`, then `resolve`) catches it.
+
+The second hole was the deadlines. Each leader times a phase from when it
+first saw it, which protects a move from a leader whose clock runs ahead.
+But a leader that changes every few minutes restarts every clock, so a move
+stuck before activation never reached its ten minutes. Now the record's own
+timestamp caps the wait, with room to spare: once the record has sat in its
+phase three times the deadline by the time written into it, the leader
+cancels. That leaves twenty minutes for two clocks to disagree. We use it
+only before activation, where a cancel is always safe. After activation it
+would hold a healthy move for recovery because of a wrong clock, and that's
+not a trade worth making for a move that's merely slow to say it finished.
+A move that carries a volume can sit fenced far longer than ten minutes
+while its target copies, so the leader commits the copy's progress to the
+record at most every five minutes, and each commit moves the record's clock
+on. A copy that keeps going never looks stuck; one that stops does, and the
+cap cancels it like any other.
+
+The third was the fence's idea of which council it belongs to. It was the
+root CA plus the recovery epoch, and a cluster with no credentials has no CA,
+so every such cluster looked like every other: a data directory reused from
+one dev cluster kept its fence in the next. The council now takes a random
+id with its first move request. The API draws it and puts it in the entry,
+because a state machine must decide the same way on every node and so can't
+roll dice itself; the council keeps the first one it admits. The recovery id
+joined the generation too, so two recoveries that land on the same epoch
+don't look alike. And binding became one-way. `MoveFence::bind` now answers
+with an enum:
+
+```rust
+pub enum Binding {
+    Same,
+    Bound { dropped: usize },
+    Stale,
+}
+```
+
+`Bound { dropped }` is an enum variant with a named field, like a small
+struct inside the enum; C would need a tag and a union, Go an interface and a
+type switch. `Stale` means the poll named a council the fence has already
+left, so it came from older state, such as a deposed leader's last answer.
+The node doesn't act on that poll and keeps its fence, rather than emptying
+it twice.
+
+The last was the model. It now has gossip calling live nodes Suspect on and
+off, and the leader judging them with the real `Watch` from
+`src/bun/moves.rs` rather than a stand-in. It has nodes that fill up, so
+starts there fail; a move to one is refused, and one that fills up later
+leaves the move held until an operator resolves it. And it has leaders that
+change faster than the deadlines. Take the record's clock out of the plan
+and `a_stuck_move_cancels_though_leaders_change_faster_than_its_deadline`
+fails at once.
+
+Adding the full nodes taught us something less comfortable. When the
+scheduler re-places a replica from a live node that said it couldn't start
+it, nothing stops that node starting it from the assignment it last polled,
+if room frees up before its next poll. The model caught it within a few
+hundred steps. It isn't new and it isn't the move's doing: any app the
+scheduler re-places that way has the same window, about one poll. Epochs
+can't close it, because a fence only binds a node that gave the replica up.
+So the model now states it as its second assumption, beside the one about
+gossip, and the design doc says so too.
+
+The review of these fixes found the one-way binding was too one-way. A
+council the fence had left could never be followed again, and #694's
+double recovery can bring one back: two survivors recovered at the same
+epoch, and the node happened to hear the loser first. The node would then
+skip every answer from the council the cluster actually runs, forever, and
+act on nothing. Now thirty stale answers in a row, about a minute, count as
+the truth: the node follows that council and drops its fence, and until
+then `relish wtf` says why the node is idle (`move-fence-blocked`). But
+only when no order settles it. A second look found the hole in "a minute
+means it's real": a leader of the same council whose state machine has
+fallen behind serves an older generation of it, and following that would
+let it put a replica back where the fence had retired it. So the fence now
+reads the generation's parts, and an earlier state of the same council
+stays stale for good. The
+same review caught the record-clock cap fighting the volume import step 2
+adds: a big import sits in one phase for longer than thirty minutes on
+purpose. Step 2 now writes an import's progress into the record every few
+minutes while the bytes grow, which moves the record's clock on, so only
+an import that has really stopped is cancelled. The fit check also
+reserves the replicas already moving to a target, so two moves can't both
+claim the same last gigabyte.
 
 ### Moves in the timeline
 

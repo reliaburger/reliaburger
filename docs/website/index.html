@@ -1457,6 +1457,9 @@ relish setup --quickstart</code></pre>
             <span>Recorded on 0.3.6, the published binaries, in one 4-vCPU, 8 GiB VM on a Mac Studio
               (12 December 2026). Four real 60-second windows: 975,612 VM baseline exits, then
               638 fresh containers, 421,000 shared containers and 758,000 host jobs accepted.
+              These rates are below 0.2.8’s recording because of the guest image, not Reliaburger:
+              <a href="https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-22-v0.2.8-v0.3.1-same-guest-job-throughput/README.md">on one guest</a>,
+              0.2.8 and 0.3.1 run within 2% of each other.
               Chapter jumps and playback speed change only your view; preparation and cleanup
               stay visible.</span>
             <span class="recording-chapters" role="group" aria-label="Throughput recording chapters" hidden>

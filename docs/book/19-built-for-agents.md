@@ -10195,7 +10195,12 @@ so "I can't see one" is all we know.
 the audit log and an app's deploy history into one list, newest first so the
 byte budget drops the oldest. Each source reports `known`, `partial` or
 `unknown`, and an audited action that's both in the ring and in the log is
-shown once.
+shown once. Within one second, entries one node recorded keep the order it
+recorded them in, by their sequence number as a number: the first sort used
+the node an event was about and the `reference` string, so a drain could
+show before the move that finished just ahead of it, and `#10` sorted before
+`#9` (#3170). An event's `reference` names the node that recorded it, since
+that's whose sequence it is.
 
 The first draft of `collect` had a lesson in it. It wrapped each source's
 timeout in one closure:

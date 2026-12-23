@@ -16056,6 +16056,7 @@ mod tests {
             cause: crate::moves::MoveCause::Operator,
             transport: crate::moves::VolumeTransport::NodeCertificates,
             at_unix_ms: 1,
+            council_id: "c1".into(),
         }))
     }
 
