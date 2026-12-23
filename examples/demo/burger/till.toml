@@ -1,0 +1,38 @@
+# The tour's stateful app: a till that rings up a sale a second and keeps
+# every one in a journal on its volume. Its data lives on one node, so a
+# plain drain can't move it; `--move-volumes` moves it cold, volume and all.
+#
+#   relish apply burger/till.toml
+#   curl http://till.localhost:18080         # the sales, and which node rang each up
+#   NODE=$(curl -s http://till.localhost:18080/node)
+#   relish drain "$NODE" --move-volumes --no-wait
+#   relish drain status "$NODE"              # again, to watch the move's phases
+#   curl http://till.localhost:18080         # the same sales, on another node
+#   relish uncordon "$NODE"
+#   relish delete till                       # its volume stays: delete keeps data
+#
+# The same image as the burger, so it needs `relish build burger/burger.toml`
+# first.
+
+[app.till]
+image = "burger:v1"
+args = ["till"]
+port = 8080
+cpu = "10m-200m"
+memory = "8Mi-32Mi"
+metrics = {}
+
+# A managed volume: the node makes a directory for it and keeps it. No
+# `size`, so it's a plain directory, which needs no root and no quota. The
+# till syncs each sale to /data/journal before it counts it.
+[[app.till.volumes]]
+path = "/data"
+
+[app.till.health]
+path = "/healthz"
+interval = 2
+timeout = 1
+threshold_unhealthy = 2
+
+[app.till.ingress]
+host = "till.localhost"
