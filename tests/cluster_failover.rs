@@ -1262,6 +1262,13 @@ async fn restarts_of(node: &WiredNode, app: &str) -> Vec<u32> {
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_restart() {
     let port = bun_process::reserve_port_block(1);
+    // The test drops and binds this port again, and a port from `bind(0)`
+    // can be another process's in between (#3030).
+    // Leased before the cluster starts (#3141): a lease's free-port check
+    // binds the port, and on macOS a workload the nodes spawn meanwhile can
+    // inherit that socket and keep the port for its life (#2597), so the
+    // test's own bind fails with "Address already in use".
+    let check_port = bun_process::reserve_port_block(1);
     assert!(
         cluster_tests_enabled(),
         "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
@@ -1269,9 +1276,6 @@ async fn a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_rest
     let mut fixture = Fixture::new();
     let nodes = health_cluster(&mut fixture, 320).await;
     let all: Vec<usize> = (0..3).collect();
-    // Leased: the test drops and binds this port again, and a port from
-    // `bind(0)` can be another process's in between (#3030).
-    let check_port = bun_process::reserve_port_block(1);
     let listener = std::net::TcpListener::bind(("127.0.0.1", check_port)).unwrap();
 
     write_through_leader(
@@ -1327,6 +1331,12 @@ async fn a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_rest
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn a_blue_green_whose_green_is_never_ready_never_takes_traffic() {
     let port = bun_process::reserve_port_block(1);
+    // Leased, as every check port here, not from `bind(0)` (#3030).
+    // Leased before the cluster starts (#3141): a lease's free-port check
+    // binds the port, and on macOS a workload the nodes spawn meanwhile can
+    // inherit that socket and keep the port for its life (#2597), so the
+    // test's own bind fails with "Address already in use".
+    let check_port = bun_process::reserve_port_block(1);
     assert!(
         cluster_tests_enabled(),
         "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
@@ -1334,8 +1344,6 @@ async fn a_blue_green_whose_green_is_never_ready_never_takes_traffic() {
     let mut fixture = Fixture::new();
     let nodes = health_cluster(&mut fixture, 330).await;
     let all: Vec<usize> = (0..3).collect();
-    // Leased, as every check port here, not from `bind(0)` (#3030).
-    let check_port = bun_process::reserve_port_block(1);
     let listener = std::net::TcpListener::bind(("127.0.0.1", check_port)).unwrap();
     // A port nothing listens on, so green's check can never pass: port 1,
     // below every ephemeral range, where a released `bind(0)` port could be
@@ -1501,6 +1509,14 @@ async fn healthy_ports(nodes: &[WiredNode], app: &str) -> Vec<BTreeSet<u16>> {
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_stays() {
     let port = bun_process::reserve_port_block(1);
+    // The new version's check port: free now, opened 20 s into the rollout.
+    // Leased, so nobody else can take it, or answer on it, in those 20 s
+    // (#3030).
+    // Leased before the cluster starts (#3141): a lease's free-port check
+    // binds the port, and on macOS a workload the nodes spawn meanwhile can
+    // inherit that socket and keep the port for its life (#2597), so the
+    // test's own bind fails with "Address already in use".
+    let late_check = bun_process::reserve_port_block(1);
     assert!(
         cluster_tests_enabled(),
         "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
@@ -1510,10 +1526,6 @@ async fn a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_s
     let all: Vec<usize> = (0..3).collect();
     let old_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let old_check = old_listener.local_addr().unwrap().port();
-    // The new version's check port: free now, opened 20 s into the rollout.
-    // Leased, so nobody else can take it, or answer on it, in those 20 s
-    // (#3030).
-    let late_check = bun_process::reserve_port_block(1);
     let app_id = AppId::new("ready", "default");
 
     write_through_leader(
@@ -2669,6 +2681,12 @@ fn drain_budget_spec(check_port: u16) -> reliaburger::config::app::AppSpec {
 async fn a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves() {
     use reliaburger::cluster::drain::DrainPhase;
     assert!(cluster_tests_enabled());
+    // The test drops and binds this port again (#3030). Leased before the
+    // cluster starts (#3141): a lease's free-port check binds the port, and
+    // on macOS a workload the nodes spawn meanwhile can inherit that socket
+    // and keep the port for its life (#2597), so the test's own bind fails
+    // with "Address already in use".
+    let check_port = bun_process::reserve_port_block(1);
 
     let mut fixture = Fixture::new();
     let mut nodes = vec![fixture.start_node(350, vec![], true, None).await];
@@ -2689,8 +2707,6 @@ async fn a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement
     )
     .await;
 
-    // Leased: the test drops and binds this port again (#3030).
-    let check_port = bun_process::reserve_port_block(1);
     let listener = std::net::TcpListener::bind(("127.0.0.1", check_port)).unwrap();
     let web = AppId::new("web", "default");
     write_through_leader(
@@ -4125,6 +4141,11 @@ async fn check_once(
 #[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
 async fn a_controller_fails_a_templated_database_pair_over_when_its_node_dies() {
     assert!(cluster_tests_enabled());
+    // The pair's port, leased before the cluster starts (#3141): a lease's
+    // free-port check binds the port, and on macOS a workload the nodes
+    // spawn meanwhile can inherit that socket and keep the port for its
+    // life (#2597).
+    let pair_port = bun_process::reserve_port_block(1);
     assert_stand_in_listens_promptly().await;
     let operator = admin_token("operator");
     let mut fixture = Fixture::new();
@@ -4172,7 +4193,7 @@ async fn a_controller_fails_a_templated_database_pair_over_when_its_node_dies() 
         ca_cert: None,
         name: "db-failover".to_string(),
         namespace: "pg".to_string(),
-        manifest: stand_in_pair(bun_process::reserve_port_block(1)),
+        manifest: stand_in_pair(pair_port),
         threshold: CHECK_THRESHOLD,
     };
     let api = controller::Api::new(settings.clone()).unwrap();
