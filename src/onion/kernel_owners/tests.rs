@@ -109,6 +109,7 @@ fn a_claimed_record_names_its_pins_state_directory_and_devices() {
             pin_directory: pins,
             state_directory: host.state(),
             devices: [device; 3],
+            mounts: mounts_of(&host.state()).unwrap(),
         }
     );
     let mode = std::fs::metadata(host.records()).unwrap().mode() & 0o777;
@@ -271,6 +272,68 @@ fn deletion_is_proven_only_on_the_recorded_device_below_no_mount_point() {
     assert!(provably_deleted([1, 2, 2], 1, 2));
 }
 
+fn record_with(devices: [u64; 3], mounts: Option<[u64; 3]>) -> Record {
+    Record {
+        version: RECORD_VERSION,
+        pin_directory: PathBuf::from("/sys/fs/bpf/reliaburger-a"),
+        state_directory: PathBuf::from("/var/lib/reliaburger/data/kernel-policy"),
+        devices,
+        mounts,
+    }
+}
+
+/// A data directory bind-mounted from the same filesystem has its source's
+/// device, so only its mount ID shows it was a mount point (#3055).
+#[test]
+fn a_same_filesystem_bind_mount_proves_nothing_once_unmounted() {
+    // Devices alone say "deleted"; the mounts show data was its own mount.
+    let bind = record_with([1, 1, 1], Some([10, 11, 11]));
+    assert!(!deletion_proven(&bind, 0, 1, Some(10)));
+    assert!(
+        !deletion_proven(&bind, 1, 1, Some(10)),
+        "the empty mount point"
+    );
+    // No mount point anywhere: a plain `rm -r`.
+    let plain = record_with([1, 1, 1], Some([10, 10, 10]));
+    assert!(deletion_proven(&plain, 0, 1, Some(10)));
+    assert!(deletion_proven(&plain, 1, 1, Some(10)));
+    // The parent is on another mount than it was.
+    assert!(!deletion_proven(&plain, 0, 1, Some(12)));
+    // Mount IDs were recorded but can't be read now: no proof.
+    assert!(!deletion_proven(&plain, 0, 1, None));
+    // A kernel that never reported them: devices decide, as before.
+    let unknown = record_with([1, 1, 1], None);
+    assert!(deletion_proven(&unknown, 0, 1, None));
+    assert!(!deletion_proven(&record_with([1, 2, 2], None), 0, 1, None));
+}
+
+/// The same thing through the files: a record whose mounts say the data
+/// directory was a mount point keeps the pins once it's gone.
+#[test]
+fn a_missing_data_directory_recorded_as_its_own_mount_is_unverifiable() {
+    let host = Host::new();
+    let pins = host.stopped_owner("reliaburger-a");
+    host.edit_record("reliaburger-a", |record| {
+        record.mounts = Some([10, 11, 11]);
+    });
+    std::fs::remove_dir_all(host.data()).unwrap();
+    assert!(matches!(
+        remove_orphan(&host.records(), &pins).unwrap(),
+        PinOwner::Unverifiable { .. }
+    ));
+    assert!(pins.join("onion_connect_link").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mount_ids_tell_mounts_apart() {
+    let root = mount_id(Path::new("/")).expect("Linux 5.8+ reports mount IDs");
+    let proc = mount_id(Path::new("/proc")).expect("/proc is mounted");
+    assert_ne!(root, proc);
+    assert_eq!(mount_id(Path::new("/proc/self")), Some(proc));
+    assert_eq!(mount_id(Path::new("/no/such/path")), None);
+}
+
 #[test]
 fn a_missing_manifest_orphans_the_pins() {
     let host = Host::new();
@@ -384,7 +447,11 @@ fn a_hard_linked_record_is_refused_and_unrecorded() {
         classify(&host.records(), &pins).unwrap(),
         PinOwner::Unrecorded
     );
-    assert!(host.claim(&pins).is_err());
+    let error = host.claim(&pins).unwrap_err().to_string();
+    assert!(
+        error.contains(&host.record("reliaburger-a").display().to_string()),
+        "{error}"
+    );
     // The other name's contents were never truncated.
     assert!(
         !std::fs::read(host.root.path().join("another-name"))
@@ -562,6 +629,41 @@ fn one_unreadable_record_doesnt_hide_the_others() {
         matches!(found[1].1, PinOwner::Unreadable { .. }),
         "{found:?}"
     );
+}
+
+/// A pin directory replaced by a symlink is never followed: removing it
+/// would unlink the files the link points at (#3055).
+#[test]
+fn removing_pins_refuses_a_symlinked_pin_directory() {
+    let host = Host::new();
+    let target = host.root.path().join("precious");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("file"), "keep").unwrap();
+    let pins = host.pins("reliaburger-a");
+    std::os::unix::fs::symlink(&target, &pins).unwrap();
+    assert!(remove_pins(&pins).is_err());
+    assert!(target.join("file").exists());
+    // An orphan's record naming the symlink gets no further either.
+    std::fs::create_dir_all(host.state()).unwrap();
+    drop(host.claim(&pins).unwrap());
+    std::fs::remove_dir_all(host.data()).unwrap();
+    assert!(remove_orphan(&host.records(), &pins).is_err());
+    assert!(target.join("file").exists());
+}
+
+#[test]
+fn retirement_is_finished_only_when_the_manifest_says_retired() {
+    let host = Host::new();
+    host.stopped_owner("reliaburger-a");
+    assert!(!retirement_finished(&host.state()));
+    std::fs::write(
+        host.state().join("owner.json"),
+        serde_json::json!({ "phase": "Retired" }).to_string(),
+    )
+    .unwrap();
+    assert!(retirement_finished(&host.state()));
+    std::fs::remove_file(host.state().join("owner.json")).unwrap();
+    assert!(!retirement_finished(&host.state()));
 }
 
 #[test]

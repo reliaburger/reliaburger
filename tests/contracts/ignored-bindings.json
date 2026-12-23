@@ -1039,6 +1039,12 @@
   },
   {
     "source": "tests/ebpf.rs",
+    "function": "an_unmounted_same_filesystem_bind_mount_keeps_its_pins",
+    "binary": "reliaburger::ebpf",
+    "test": "an_unmounted_same_filesystem_bind_mount_keeps_its_pins"
+  },
+  {
+    "source": "tests/ebpf.rs",
     "function": "bun_retire_and_cleanup_remove_a_stopped_nodes_hooks",
     "binary": "reliaburger::ebpf",
     "test": "bun_retire_and_cleanup_remove_a_stopped_nodes_hooks"
