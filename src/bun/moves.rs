@@ -67,9 +67,20 @@ pub struct Watch {
     imports: HashMap<MoveId, PaceWatch>,
     /// Each source's hashing as this leader has followed it, and whether
     /// the source has said it's done.
-    hashes: HashMap<MoveId, (PaceWatch, bool)>,
+    hashes: HashMap<MoveId, HashWatch>,
     down_since: HashMap<NodeId, Instant>,
     down_after: Duration,
+}
+
+/// One source's hashing as this leader has followed it.
+#[derive(Debug, Clone, Copy)]
+struct HashWatch {
+    pace: PaceWatch,
+    /// Whether the source has said its manifests are built.
+    done: bool,
+    /// When this leader saw it go from hashing to done. `None` when its
+    /// first sight was of a finished hash: it can't say when that ended.
+    finished_at: Option<Instant>,
 }
 
 /// How far a node says it is: an import's bytes written (it counts no
@@ -92,6 +103,17 @@ struct PaceWatch {
     mark: Count,
     /// When the mark was made.
     mark_at: Instant,
+    /// When the mark last moved up because a stretch kept to the floor:
+    /// this leader's latest proof that the work is on course.
+    kept_pace_at: Option<Instant>,
+}
+
+/// From `then` to `now` in milliseconds.
+fn ms_since(then: Instant, now: Instant) -> u64 {
+    now.saturating_duration_since(then)
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
 }
 
 impl PaceWatch {
@@ -102,6 +124,7 @@ impl PaceWatch {
             grew_at: now,
             mark: count,
             mark_at: now,
+            kept_pace_at: None,
         }
     }
 
@@ -113,11 +136,7 @@ impl PaceWatch {
     }
 
     fn over_ms(&self) -> u64 {
-        self.grew_at
-            .saturating_duration_since(self.mark_at)
-            .as_millis()
-            .try_into()
-            .unwrap_or(u64::MAX)
+        ms_since(self.mark_at, self.grew_at)
     }
 
     /// Take in a report of `count`: whether it's further than before. A
@@ -139,6 +158,7 @@ impl PaceWatch {
         if plan::course_over(gained.bytes, gained.entries, self.over_ms()) == Course::OnCourse {
             self.mark = count;
             self.mark_at = now;
+            self.kept_pace_at = Some(now);
         }
         true
     }
@@ -221,8 +241,11 @@ impl Watch {
     /// the move's volumes, and whether its manifests are built. Growth
     /// starts the phase's clock again, as an import's does, and the pace is
     /// measured from this leader's first sight of the hashing
-    /// ([`HashingPace::course`]). Once the copy's first byte is in, the
-    /// hashing is over, and a report of it moves nothing.
+    /// ([`HashingPace::course`]). The watch also keeps when a stretch last
+    /// kept to the floor and when it saw the hashing end, for the planner
+    /// to commit to the record ([`crate::moves::MoveChange::Alive`]). Once
+    /// the copy's first byte is in, the hashing is over, and a report of it
+    /// moves nothing.
     pub fn hashed(
         &mut self,
         id: MoveId,
@@ -237,13 +260,20 @@ impl Watch {
         }
         let count = Count { bytes, entries };
         let grew = match self.hashes.get_mut(&id) {
-            Some((hashing, was_done)) => {
-                *was_done |= done;
-                hashing.grew(count, now)
+            Some(hashing) => {
+                if done && !hashing.done {
+                    hashing.done = true;
+                    hashing.finished_at = Some(now);
+                }
+                hashing.pace.grew(count, now)
             }
             None => {
-                self.hashes
-                    .insert(id, (PaceWatch::starting(count, now), done));
+                let hashing = HashWatch {
+                    pace: PaceWatch::starting(count, now),
+                    done,
+                    finished_at: None,
+                };
+                self.hashes.insert(id, hashing);
                 bytes > 0 || entries > 0
             }
         };
@@ -252,16 +282,18 @@ impl Watch {
         }
     }
 
-    /// The pace of the hashing of `id`'s volumes, once its source has
-    /// reported it.
-    pub fn hashing(&self, id: MoveId) -> Option<HashingPace> {
-        self.hashes.get(&id).map(|(hashing, done)| HashingPace {
-            bytes: hashing.seen.bytes,
-            entries: hashing.seen.entries,
-            gained_bytes: hashing.gained().bytes,
-            gained_entries: hashing.gained().entries,
-            over_ms: hashing.over_ms(),
-            done: *done,
+    /// The pace of the hashing of `id`'s volumes at `now`, once its source
+    /// has reported it.
+    pub fn hashing(&self, id: MoveId, now: Instant) -> Option<HashingPace> {
+        self.hashes.get(&id).map(|hashing| HashingPace {
+            bytes: hashing.pace.seen.bytes,
+            entries: hashing.pace.seen.entries,
+            gained_bytes: hashing.pace.gained().bytes,
+            gained_entries: hashing.pace.gained().entries,
+            over_ms: hashing.pace.over_ms(),
+            done: hashing.done,
+            kept_pace_ms_ago: hashing.pace.kept_pace_at.map(|at| ms_since(at, now)),
+            finished_ms_ago: hashing.finished_at.map(|at| ms_since(at, now)),
         })
     }
 
@@ -522,7 +554,7 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
                         waited_ms,
                         now_unix_ms: now_unix_ms(),
                         import: clocks.pace(record.id),
-                        hashing: clocks.hashing(record.id),
+                        hashing: clocks.hashing(record.id, now),
                     },
                 )
             })
@@ -554,6 +586,9 @@ fn describe(change: &crate::moves::MoveChange) -> String {
         } => format!("move {replica} to {target}"),
         MoveChange::Advance { id, to, .. } => format!("{id} is {to}"),
         MoveChange::Progress { id, bytes, .. } => format!("{id} imported {bytes} bytes so far"),
+        MoveChange::Alive { id, .. } => {
+            format!("{id} is alive: its source's hashing kept to the floor, or has ended")
+        }
         MoveChange::Cancel { id, reason, .. } => format!("{id} cancelled: {reason}"),
         MoveChange::RecoveryRequired { id, reason, .. } => {
             format!("{id} needs recovery: {reason}")
@@ -733,7 +768,7 @@ mod tests {
                 waited_ms,
                 now_unix_ms: unix_ms,
                 import: clocks.pace(moving.id),
-                hashing: clocks.hashing(moving.id),
+                hashing: clocks.hashing(moving.id, now),
             },
         )
     }
@@ -774,11 +809,14 @@ mod tests {
         for minute in 1..=17 {
             let reports = hashing(minute * (9 << 30), minute * 100, minute == 17);
             let now = start + MINUTE * minute as u32;
-            assert_eq!(
-                round_with(&mut clocks, &moving, &reports, now, 1 + minute * 60_000),
-                None,
-                "minute {minute} of the hashing"
-            );
+            match round_with(&mut clocks, &moving, &reports, now, 1 + minute * 60_000) {
+                None => {}
+                // A stretch that kept pace, and the end of the hashing.
+                Some(crate::moves::MoveChange::Alive { at_unix_ms, .. }) => {
+                    moving.changed_at_unix_ms = at_unix_ms;
+                }
+                Some(other) => panic!("minute {minute} of the hashing: {other:?}"),
+            }
             assert_eq!(clocks.pace(MoveId(1)), None, "no byte copied yet");
         }
         // The copy: its first megabyte, then a gibibyte a minute.
@@ -999,7 +1037,7 @@ mod tests {
             later,
         );
         assert_eq!(
-            clocks.hashing(MoveId(1)),
+            clocks.hashing(MoveId(1), later),
             Some(HashingPace {
                 bytes: 40 << 30,
                 entries: 900,
@@ -1007,6 +1045,8 @@ mod tests {
                 gained_entries: 0,
                 over_ms: 0,
                 done: false,
+                kept_pace_ms_ago: None,
+                finished_ms_ago: None,
             })
         );
         assert_eq!(
@@ -1015,7 +1055,7 @@ mod tests {
             "hashing under way is progress"
         );
         clocks.clear();
-        assert_eq!(clocks.hashing(MoveId(1)), None);
+        assert_eq!(clocks.hashing(MoveId(1), later), None);
     }
 
     /// Only a move whose volumes are copying listens to `Hashing`, and only
@@ -1048,7 +1088,7 @@ mod tests {
                 Duration::from_secs(300),
                 "{phase}"
             );
-            assert_eq!(clocks.hashing(MoveId(1)), None, "{phase}");
+            assert_eq!(clocks.hashing(MoveId(1), later), None, "{phase}");
         }
         // The hashing itself does.
         let mut clocks = Watch::default();
@@ -1100,6 +1140,353 @@ mod tests {
         moving.phase = MovePhase::SourceFenced;
         prune_reports(&mut reports, &[moving]);
         assert_eq!(reports, BTreeSet::from([report("a", 30, 3, true)]));
+    }
+
+    /// A fenced move as one leader after another follows it, with the
+    /// council's record: every change the planner returns is applied as the
+    /// council would apply it, and the wall clock runs with the leader's.
+    struct Followed {
+        clocks: Watch,
+        moving: MoveRecord,
+        start: Instant,
+        /// The second each `Alive` was committed in, and what it carried.
+        alive: Vec<(u64, u64)>,
+        /// The second each `Progress` was committed in.
+        progress: Vec<u64>,
+        /// The second the leader cancelled the move in, and why.
+        cancelled: Option<(u64, String)>,
+    }
+
+    impl Followed {
+        fn new() -> Self {
+            Self {
+                clocks: Watch::default(),
+                moving: importing_record(),
+                start: Instant::now(),
+                alive: Vec::new(),
+                progress: Vec::new(),
+                cancelled: None,
+            }
+        }
+
+        /// The wall clock `secs` after the fence (the record's
+        /// `changed_at` starts at 1).
+        fn unix_ms(secs: u64) -> u64 {
+            1 + secs * 1000
+        }
+
+        /// One leader round `secs` after the fence.
+        fn round(&mut self, secs: u64, reports: &BTreeSet<MoveReport>) {
+            use crate::moves::MoveChange;
+            if self.cancelled.is_some() {
+                return;
+            }
+            let now = self.start + Duration::from_secs(secs);
+            let change = round_with(
+                &mut self.clocks,
+                &self.moving,
+                reports,
+                now,
+                Self::unix_ms(secs),
+            );
+            let Some(change) = change else { return };
+            match &change {
+                MoveChange::Alive { at_unix_ms, .. } => self.alive.push((secs, *at_unix_ms)),
+                MoveChange::Progress { .. } => self.progress.push(secs),
+                MoveChange::Cancel { reason, .. } => {
+                    self.cancelled = Some((secs, reason.clone()));
+                    return;
+                }
+                other => panic!("second {secs}: {other:?}"),
+            }
+            // Only a request reads its admission.
+            let unread = crate::moves::Admission {
+                placed_on: None,
+                spec_fingerprint: None,
+                managed_volumes: false,
+                volume_sharers: false,
+                volumes: Vec::new(),
+                sized_volumes: false,
+                host_paths: false,
+                daemon_set: false,
+                target_retired: false,
+                target_cordoned: false,
+                rollout_in_flight: false,
+                max_unavailable: 1,
+                others_unavailable: 0,
+                step_held: false,
+            };
+            let mut moves = crate::moves::Moves::default();
+            moves.records.insert(self.moving.id, self.moving.clone());
+            assert_eq!(
+                moves.apply(&change, &unread),
+                Ok(crate::moves::Applied::Recorded(self.moving.id)),
+                "second {secs}: the planner asked for a change that changes nothing: {change:?}"
+            );
+            self.moving = moves.records[&self.moving.id].clone();
+        }
+
+        /// How long ago the record last changed, `secs` after the fence.
+        fn record_age_ms(&self, secs: u64) -> u64 {
+            Self::unix_ms(secs) - self.moving.changed_at_unix_ms
+        }
+
+        /// Another node takes the lead: it has measured nothing.
+        fn new_leader(&mut self) {
+            self.clocks.clear();
+        }
+    }
+
+    /// A healthy disk hashing: nine gibibytes and a hundred entries a
+    /// minute.
+    fn healthy_hash(minute: u64, done: bool) -> BTreeSet<MoveReport> {
+        hashing(minute * (9 << 30), minute * 100, done)
+    }
+
+    /// #3138, the collision with the record-clock cap (#3099): nothing was
+    /// committed while the source hashed, so the record's `changed_at`
+    /// stayed at the fence and the cap cancelled any hash longer than 30
+    /// minutes, whatever its pace. The leader now commits `Alive` each time
+    /// a stretch it measured kept to the floor.
+    #[test]
+    fn a_hash_that_keeps_pace_for_45_minutes_never_trips_the_records_cap() {
+        let mut followed = Followed::new();
+        followed.round(0, &importing(0));
+        for minute in 1..=45u64 {
+            followed.round(minute * 60, &healthy_hash(minute, false));
+            assert_eq!(followed.cancelled, None, "minute {minute}");
+            assert!(
+                followed.record_age_ms(minute * 60)
+                    <= plan::IMPORT_WINDOW_MS + plan::PROGRESS_COMMIT_MS,
+                "minute {minute}: the record last changed {} ms ago",
+                followed.record_age_ms(minute * 60)
+            );
+        }
+        // First seen at minute 1, so a whole window is up at minute 11, and
+        // each `Alive` carries the moment the stretch was measured.
+        let marks: Vec<(u64, u64)> = [11, 21, 31, 41]
+            .into_iter()
+            .map(|minute| (minute * 60, Followed::unix_ms(minute * 60)))
+            .collect();
+        assert_eq!(followed.alive, marks);
+        assert_eq!(followed.moving.imported_bytes, 0, "no byte was copied");
+        assert_eq!(followed.progress, Vec::<u64>::new());
+    }
+
+    /// The other half of the collision: the copy's first `Progress` must
+    /// carry the floor's share since the record last changed. Measured from
+    /// the fence, a copy that began after a 40-minute hash owed 40 minutes
+    /// of bytes before it could move the clock at all. The leader commits
+    /// one `Alive` when it sees the hashing end, so the copy owes only
+    /// what it could have written.
+    #[test]
+    fn a_copy_after_a_40_minute_hash_gets_its_first_progress_on_time() {
+        let mut followed = Followed::new();
+        followed.round(0, &importing(0));
+        for minute in 1..=40u64 {
+            followed.round(minute * 60, &healthy_hash(minute, minute == 40));
+        }
+        assert_eq!(followed.cancelled, None);
+        assert_eq!(
+            followed.alive.last(),
+            Some(&(40 * 60, Followed::unix_ms(40 * 60))),
+            "the end of the hashing is committed: {:?}",
+            followed.alive
+        );
+        // A slow link that works: 100 KiB a second, from minute 41.
+        for minute in 41..=90u64 {
+            let mut reports = healthy_hash(40, true);
+            reports.insert(MoveReport::Importing {
+                id: MoveId(1),
+                node: NodeId("b".into()),
+                bytes: (minute - 40) * 60 * 100 * 1024,
+            });
+            followed.round(minute * 60, &reports);
+            assert_eq!(followed.cancelled, None, "minute {minute}");
+        }
+        assert_eq!(
+            followed.progress.first(),
+            Some(&(45 * 60)),
+            "five minutes after the hash ended: {:?}",
+            followed.progress
+        );
+        assert!(followed.moving.imported_bytes > 200 << 20);
+    }
+
+    /// A stable leader still cancels a hash that stops, ten minutes after
+    /// its last growth and with the hashing's reason, however many times
+    /// it was committed alive before.
+    #[test]
+    fn a_hash_that_kept_pace_and_then_stops_is_still_cancelled_as_a_stall() {
+        let mut followed = Followed::new();
+        followed.round(0, &importing(0));
+        for minute in 1..=15u64 {
+            followed.round(minute * 60, &healthy_hash(minute, false));
+        }
+        assert_eq!(followed.alive.len(), 1, "{:?}", followed.alive);
+        for second in (15 * 60 + 1)..=(26 * 60) {
+            followed.round(second, &healthy_hash(15, false));
+        }
+        let (second, reason) = followed.cancelled.clone().expect("a stall must cancel");
+        assert_eq!(second, 25 * 60 + 1, "ten minutes after the last growth");
+        assert_eq!(
+            reason,
+            "source a was still hashing default/web-0's volumes and hashed nothing more for 10 \
+             minutes (135.0 GiB and 1500 entries so far); the copy to b hadn't started"
+        );
+        assert_eq!(followed.alive.len(), 1, "a stall is never committed alive");
+    }
+
+    /// The cap's own case (#3099): the leader changes every nine minutes,
+    /// so no leader's `waited` reaches the deadline, and none measures a
+    /// whole window. None of them commits `Alive`, whether the source
+    /// hashes or has stopped, and the record's clock ends the move thirty
+    /// minutes after the fence.
+    #[test]
+    fn leaders_that_never_measure_a_whole_window_commit_nothing_and_the_cap_ends_the_move() {
+        for stalled in [false, true] {
+            let mut followed = Followed::new();
+            followed.round(0, &importing(0));
+            for minute in 1..=60u64 {
+                if minute % 9 == 0 {
+                    followed.new_leader();
+                }
+                let counted = if stalled { 1 } else { minute };
+                followed.round(minute * 60, &healthy_hash(counted, false));
+            }
+            assert_eq!(followed.alive, Vec::new(), "stalled: {stalled}");
+            assert_eq!(
+                followed.cancelled,
+                Some((
+                    31 * 60,
+                    "it stayed source-fenced within 10 minutes".to_string()
+                )),
+                "stalled: {stalled}"
+            );
+        }
+    }
+
+    /// The end of the hashing is committed once: not on every round while
+    /// the target has yet to write its first byte, and not again by a new
+    /// leader, whose first sight of the hashing is of one already done. So
+    /// a copy that never starts is still ended, by the stall deadline under
+    /// one leader and by the record's cap under many.
+    #[test]
+    fn the_end_of_the_hashing_is_committed_once_and_a_copy_that_never_starts_still_ends() {
+        let hashed_for_14_minutes = || {
+            let mut followed = Followed::new();
+            followed.round(0, &importing(0));
+            for minute in 1..=14u64 {
+                followed.round(minute * 60, &healthy_hash(minute, minute == 14));
+            }
+            assert_eq!(
+                followed.alive,
+                vec![
+                    (11 * 60, Followed::unix_ms(11 * 60)),
+                    (14 * 60, Followed::unix_ms(14 * 60))
+                ]
+            );
+            followed
+        };
+        // One leader, a round a second: nothing more, then the stall.
+        let mut followed = hashed_for_14_minutes();
+        for second in (14 * 60 + 1)..=(25 * 60) {
+            followed.round(second, &healthy_hash(14, true));
+        }
+        assert_eq!(followed.alive.len(), 2, "{:?}", followed.alive);
+        assert_eq!(
+            followed.cancelled,
+            Some((
+                24 * 60 + 1,
+                "it stayed source-fenced within 10 minutes".to_string()
+            ))
+        );
+        // A new leader every nine minutes: none commits it again, and the
+        // cap runs from the end of the hashing.
+        let mut followed = hashed_for_14_minutes();
+        for minute in 15..=60u64 {
+            if minute % 9 == 0 {
+                followed.new_leader();
+            }
+            followed.round(minute * 60, &healthy_hash(14, true));
+        }
+        assert_eq!(followed.alive.len(), 2, "{:?}", followed.alive);
+        assert_eq!(
+            followed.cancelled,
+            Some((
+                45 * 60,
+                "it stayed source-fenced within 10 minutes".to_string()
+            ))
+        );
+    }
+
+    /// A hash under the floor never moves the record's clock: `Alive` is
+    /// committed only for a stretch that kept to the floor, as `Progress`
+    /// is. A hash that kept pace and then trickles gets no second one.
+    #[test]
+    fn a_trickling_hash_is_never_committed_alive() {
+        let mut followed = Followed::new();
+        for step in 0..=10u64 {
+            followed.round(step * 300, &hashing(7 * (step + 1), 1, false));
+        }
+        assert_eq!(followed.alive, Vec::new());
+        assert_eq!(followed.moving.changed_at_unix_ms, 1);
+        assert!(
+            matches!(&followed.cancelled, Some((600, reason)) if reason.contains("under the floor")),
+            "{:?}",
+            followed.cancelled
+        );
+
+        let mut followed = Followed::new();
+        followed.round(0, &importing(0));
+        for minute in 1..=11u64 {
+            followed.round(minute * 60, &healthy_hash(minute, false));
+        }
+        for step in 1..=10u64 {
+            let reports = hashing(11 * (9 << 30) + 7 * step, 1_100, false);
+            followed.round((11 + 5 * step) * 60, &reports);
+        }
+        assert_eq!(
+            followed.alive,
+            vec![(11 * 60, Followed::unix_ms(11 * 60))],
+            "only the stretch that kept pace"
+        );
+        assert!(
+            matches!(&followed.cancelled, Some((1_260, reason)) if reason.contains("under the floor")),
+            "{:?}",
+            followed.cancelled
+        );
+    }
+
+    /// What the planner is told about the hashing: when a stretch last
+    /// kept to the floor, and when this leader saw the hashing end. A
+    /// leader whose first sight is of a finished hash saw no end.
+    #[test]
+    fn the_watch_says_when_the_hashing_last_kept_pace_and_when_it_ended() {
+        let mut clocks = Watch::default();
+        let start = Instant::now();
+        let at = |minute: u32| start + MINUTE * minute;
+        let seen = |clocks: &Watch, minute: u32| {
+            let pace = clocks.hashing(MoveId(1), at(minute)).unwrap();
+            (pace.kept_pace_ms_ago, pace.finished_ms_ago)
+        };
+        let phase = MovePhase::SourceFenced;
+        clocks.hashed(MoveId(1), phase, 1 << 30, 10, false, at(0));
+        assert_eq!(seen(&clocks, 0), (None, None));
+        clocks.hashed(MoveId(1), phase, 9 << 30, 90, false, at(9));
+        assert_eq!(seen(&clocks, 9), (None, None), "not a whole window yet");
+        clocks.hashed(MoveId(1), phase, 10 << 30, 100, false, at(10));
+        assert_eq!(seen(&clocks, 10), (Some(0), None));
+        assert_eq!(seen(&clocks, 13), (Some(180_000), None));
+        clocks.hashed(MoveId(1), phase, 14 << 30, 140, true, at(14));
+        assert_eq!(seen(&clocks, 14), (Some(240_000), Some(0)));
+        // A repeat of the report doesn't move the end.
+        clocks.hashed(MoveId(1), phase, 14 << 30, 140, true, at(15));
+        assert_eq!(seen(&clocks, 16), (Some(360_000), Some(120_000)));
+
+        let mut late = Watch::default();
+        late.hashed(MoveId(1), phase, 14 << 30, 140, true, at(15));
+        assert_eq!(seen(&late, 16), (None, None), "it never saw it unfinished");
     }
 
     /// Drive an import that gains `gain(step)` bytes in each `step_secs`

@@ -11,7 +11,10 @@
 //! activation, the record's own `changed_at_unix_ms` caps that wait too,
 //! with [`RECORD_CLOCK_MARGIN`] to spare for clock skew, so a move stuck
 //! there still ends when leadership changes faster than its deadline
-//! (#3099).
+//! (#3099). A volume's transfer may take longer than that cap, so the leader
+//! commits what it has measured on course to the record, which moves the
+//! record's clock: [`MoveChange::Progress`] for the copy and
+//! [`MoveChange::Alive`] for the hashing before it (#3138).
 
 use std::collections::BTreeSet;
 
@@ -31,6 +34,14 @@ pub const PREPARE_DEADLINE_MS: u64 = 10 * 60 * 1000;
 /// sit before activation) sees an import that keeps copying as alive, not
 /// stuck (#657 step 2 review round 2, R2S-1).
 pub const PROGRESS_COMMIT_MS: u64 = 5 * 60 * 1000;
+
+/// How much newer than the record's clock the end of a source's hashing
+/// must be for the leader to commit it ([`MoveChange::Alive`]), in
+/// milliseconds. Shorter than [`PROGRESS_COMMIT_MS`], because the copy's
+/// first progress owes the floor's share of whatever this leaves; long
+/// next to the few milliseconds two readings of one moment can differ by,
+/// so the end is committed once and not on every round.
+pub const HASHED_COMMIT_MS: u64 = 60 * 1000;
 
 /// The slowest a volume import may run, in bytes a second, measured over
 /// [`IMPORT_WINDOW_MS`] or longer (#3138). The replica is stopped for as
@@ -138,6 +149,14 @@ pub struct HashingPace {
     pub over_ms: u64,
     /// Whether the source says its manifests are built.
     pub done: bool,
+    /// How long ago a stretch this leader measured last kept to the floor,
+    /// in milliseconds: when its mark last moved up. `None` until this
+    /// leader has measured a whole window on course.
+    pub kept_pace_ms_ago: Option<u64>,
+    /// How long ago this leader saw the source go from hashing to done, in
+    /// milliseconds. `None` while it hashes, and for a leader that never
+    /// saw it unfinished.
+    pub finished_ms_ago: Option<u64>,
 }
 
 impl HashingPace {
@@ -287,6 +306,49 @@ fn still_hashing(record: &MoveRecord, context: &Context<'_>) -> Option<HashingPa
         .filter(|pace| !imported && context.import.is_none() && !pace.done)
 }
 
+/// The moment to commit as proof that a move whose source hashes is alive
+/// (#3138). Nothing else moves the record's clock before the copy's first
+/// byte, and the cap on a move's time before activation reads that clock,
+/// so without this a healthy hash longer than the cap was cancelled.
+///
+/// Two moments count, and only ones this leader measured itself:
+///
+/// - while the source hashes, when a stretch last kept to the floor, once
+///   that is [`PROGRESS_COMMIT_MS`] newer than the record's clock;
+/// - when the leader saw the hashing end, until the target writes its
+///   first byte, once that is [`HASHED_COMMIT_MS`] newer. The copy's first
+///   [`MoveChange::Progress`] then owes the floor's share from the end of
+///   the hashing, not from the last stretch.
+///
+/// The change carries the moment, not now, so applying it puts the record's
+/// clock at the moment and the same proof is never due twice. A leader that
+/// has yet to measure a whole window has no moment: leaders that change
+/// faster than that commit nothing, and the cap still ends the move.
+fn alive_due(record: &MoveRecord, context: &Context<'_>) -> Option<MoveChange> {
+    if record.phase != MovePhase::SourceFenced || !record.carries_volumes {
+        return None;
+    }
+    let imported = context.reports.contains(&MoveReport::Imported {
+        id: record.id,
+        epoch: record.epoch,
+        node: record.target.clone(),
+    });
+    let pace = context
+        .hashing
+        .filter(|_| !imported && context.import.is_none())?;
+    let (ms_ago, newer_by) = if pace.done {
+        (pace.finished_ms_ago?, HASHED_COMMIT_MS)
+    } else {
+        (pace.kept_pace_ms_ago?, PROGRESS_COMMIT_MS)
+    };
+    let at_unix_ms = context.now_unix_ms.checked_sub(ms_ago)?;
+    (at_unix_ms.checked_sub(record.changed_at_unix_ms)? >= newer_by).then_some(MoveChange::Alive {
+        id: record.id,
+        epoch: record.epoch,
+        at_unix_ms,
+    })
+}
+
 /// "1 entry", "340 entries".
 fn entries(count: u64) -> String {
     if count == 1 {
@@ -422,14 +484,21 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
                 record.target
             )));
         }
+        // After the stall, so nothing that stopped is committed alive;
+        // before the cap, which is for a move no leader has proof of.
+        if waited <= PREPARE_DEADLINE_MS
+            && let Some(alive) = alive_due(record, &context)
+        {
+            return Some(alive);
+        }
         // A leader that keeps changing restarts `waited` each time; the
         // record's age, with a margin for skew, bounds it.
         let record_age = context
             .now_unix_ms
             .saturating_sub(record.changed_at_unix_ms);
-        // Step 2 commits an import's progress to the record, which moves
-        // `changed_at` on: a long import that keeps progressing never
-        // reaches this.
+        // Step 2 commits an import's progress to the record, and #3138 a
+        // hashing that keeps pace; both move `changed_at` on, so a long
+        // transfer that keeps to the floor never reaches this.
         if waited > PREPARE_DEADLINE_MS || record_age / RECORD_CLOCK_MARGIN > PREPARE_DEADLINE_MS {
             let why = match record.phase {
                 MovePhase::Requested => format!("target {} never said it was ready", record.target),
@@ -601,7 +670,9 @@ mod tests {
             MoveChange::Cancel { .. } => Some(MovePhase::Cancelled),
             MoveChange::RecoveryRequired { .. } => Some(MovePhase::RecoveryRequired),
             MoveChange::Resolve { .. } => Some(MovePhase::Released),
-            MoveChange::Request { .. } | MoveChange::Progress { .. } => None,
+            MoveChange::Request { .. } | MoveChange::Progress { .. } | MoveChange::Alive { .. } => {
+                None
+            }
         }
     }
 
@@ -870,6 +941,8 @@ mod tests {
             gained_entries,
             over_ms,
             done: false,
+            kept_pace_ms_ago: None,
+            finished_ms_ago: None,
         }
     }
 
@@ -1057,6 +1130,219 @@ mod tests {
             plain,
             "the copy had begun"
         );
+    }
+
+    /// #3138: the record-clock cap (#3099) reads `changed_at`, and nothing
+    /// moved it while the source hashed. The leader commits `Alive` for a
+    /// stretch of hashing it measured on course, carrying the moment the
+    /// stretch ended; never for one it hasn't measured, never twice for the
+    /// same stretch, and never once the hashing is over.
+    #[test]
+    fn a_hash_measured_on_course_is_committed_alive_once_for_each_stretch() {
+        let reports = importing(0);
+        let moving = carrying(MovePhase::SourceFenced);
+        let now = 1_000 + 11 * 60_000;
+        let kept = |ms_ago| HashingPace {
+            kept_pace_ms_ago: ms_ago,
+            ..hashing_pace(0, 0, 0)
+        };
+        let planned = |moving: &MoveRecord, pace: HashingPace, now: u64| {
+            next(
+                moving,
+                Context {
+                    waited_ms: 1_000,
+                    hashing: Some(pace),
+                    ..context(&reports, now)
+                },
+            )
+        };
+        assert_eq!(planned(&moving, kept(None), now), None, "nothing measured");
+        assert_eq!(
+            planned(&moving, kept(Some(0)), now),
+            Some(MoveChange::Alive {
+                id: MoveId(1),
+                epoch: 4,
+                at_unix_ms: now,
+            })
+        );
+        assert_eq!(
+            planned(&moving, kept(Some(60_000)), now),
+            Some(MoveChange::Alive {
+                id: MoveId(1),
+                epoch: 4,
+                at_unix_ms: now - 60_000,
+            }),
+            "the moment the stretch ended, not the moment of the commit"
+        );
+        // The stretch must have ended a commit interval after the record
+        // last changed: the same stretch is never committed twice, and a
+        // millisecond of drift between two clocks commits nothing.
+        let mut noted = moving.clone();
+        noted.changed_at_unix_ms = now;
+        assert_eq!(planned(&noted, kept(Some(0)), now), None);
+        assert_eq!(planned(&noted, kept(Some(1_000)), now + 1_003), None);
+        assert_eq!(
+            planned(
+                &noted,
+                kept(Some(PROGRESS_COMMIT_MS)),
+                now + 2 * PROGRESS_COMMIT_MS - 1
+            ),
+            None,
+            "a millisecond short of the interval"
+        );
+        assert_eq!(
+            planned(&noted, kept(Some(0)), now + PROGRESS_COMMIT_MS),
+            Some(MoveChange::Alive {
+                id: MoveId(1),
+                epoch: 4,
+                at_unix_ms: now + PROGRESS_COMMIT_MS,
+            })
+        );
+        // A stretch from before the record's clock proves nothing new, and
+        // one longer ago than the clock reaches back doesn't underflow.
+        assert_eq!(planned(&noted, kept(Some(5 * 60_000)), now), None);
+        assert_eq!(planned(&moving, kept(Some(u64::MAX)), now), None);
+        // The copy has begun: its bytes move the clock, as `Progress`.
+        let copying = Context {
+            waited_ms: 1_000,
+            hashing: Some(kept(Some(0))),
+            import: Some(ImportPace {
+                bytes: 1 << 20,
+                gained_bytes: 0,
+                over_ms: 0,
+            }),
+            ..context(&reports, now)
+        };
+        assert_eq!(next(&moving, copying), None);
+        // Under the floor is a cancel, whatever kept pace before.
+        let slow = HashingPace {
+            kept_pace_ms_ago: Some(0),
+            ..hashing_pace(10, 1, 2 * IMPORT_WINDOW_MS)
+        };
+        assert_eq!(
+            to(planned(&moving, slow, now)),
+            Some(MovePhase::Cancelled),
+            "a trickle"
+        );
+        // A stall is a cancel too: nothing grew for the whole deadline.
+        let stalled = Context {
+            waited_ms: PREPARE_DEADLINE_MS + 1,
+            hashing: Some(kept(Some(0))),
+            ..context(&reports, now)
+        };
+        assert_eq!(to(next(&moving, stalled)), Some(MovePhase::Cancelled));
+        // And only a move whose volumes are copying.
+        for phase in [
+            MovePhase::Requested,
+            MovePhase::Prepared,
+            MovePhase::StateReady,
+        ] {
+            let change = planned(&carrying(phase), kept(Some(0)), now);
+            assert!(
+                !matches!(change, Some(MoveChange::Alive { .. })),
+                "{phase}: {change:?}"
+            );
+        }
+        let change = planned(&record(MovePhase::SourceFenced), kept(Some(0)), now);
+        assert_eq!(to(change), Some(MovePhase::StateReady), "no volume");
+    }
+
+    /// #3138: when this leader sees the hashing end, it commits `Alive`
+    /// once more, so the copy's first `Progress` owes the floor's share
+    /// from the end of the hashing, not from the last stretch (or the
+    /// fence). Once: the commit moves the record's clock to that moment,
+    /// and a leader that never saw the hashing unfinished has no moment.
+    #[test]
+    fn the_end_of_the_hashing_is_committed_alive_once() {
+        let reports = importing(0);
+        // The last stretch of a 40-minute hash was committed ten minutes
+        // before it ended.
+        let now = 1_000 + 40 * 60_000;
+        let mut moving = carrying(MovePhase::SourceFenced);
+        moving.changed_at_unix_ms = now - 10 * 60_000;
+        let ended = |ms_ago| HashingPace {
+            done: true,
+            finished_ms_ago: ms_ago,
+            ..hashing_pace(0, 0, 0)
+        };
+        let planned = |moving: &MoveRecord, pace: HashingPace, now: u64| {
+            next(
+                moving,
+                Context {
+                    waited_ms: 1_000,
+                    hashing: Some(pace),
+                    ..context(&reports, now)
+                },
+            )
+        };
+        assert_eq!(
+            planned(&moving, ended(Some(0)), now),
+            Some(MoveChange::Alive {
+                id: MoveId(1),
+                epoch: 4,
+                at_unix_ms: now,
+            })
+        );
+        assert_eq!(
+            planned(&moving, ended(None), now),
+            None,
+            "a new leader, whose first sight was of a finished hash"
+        );
+        // Applied, the same end is never committed again, whatever the
+        // two clocks' rounding does on the next rounds.
+        let mut noted = moving.clone();
+        noted.changed_at_unix_ms = now;
+        for (ms_ago, later) in [(0, 0), (1_000, 1_000), (1_000, 1_007), (59_000, 60_000)] {
+            assert_eq!(
+                planned(&noted, ended(Some(ms_ago)), now + later),
+                None,
+                "{ms_ago} ms ago at +{later} ms"
+            );
+        }
+        // An end within the interval of the record's last change adds
+        // nothing worth a Raft entry; one just past it does.
+        let mut recent = moving.clone();
+        recent.changed_at_unix_ms = now - HASHED_COMMIT_MS + 1;
+        assert_eq!(planned(&recent, ended(Some(0)), now), None);
+        recent.changed_at_unix_ms = now - HASHED_COMMIT_MS;
+        assert!(planned(&recent, ended(Some(0)), now).is_some());
+        // Not once the target has written a byte, and not on a stall.
+        let copying = Context {
+            waited_ms: 1_000,
+            hashing: Some(ended(Some(0))),
+            import: Some(ImportPace {
+                bytes: 1 << 20,
+                gained_bytes: 0,
+                over_ms: 0,
+            }),
+            ..context(&reports, now)
+        };
+        assert_eq!(next(&moving, copying), None);
+        let stalled = Context {
+            waited_ms: PREPARE_DEADLINE_MS + 1,
+            hashing: Some(ended(Some(0))),
+            ..context(&reports, now)
+        };
+        assert_eq!(to(next(&moving, stalled)), Some(MovePhase::Cancelled));
+    }
+
+    /// The cap still ends a hash no leader has measured for a whole window
+    /// (#3099): a leader that keeps changing has nothing to commit.
+    #[test]
+    fn a_hash_no_leader_measured_is_still_ended_by_the_records_clock() {
+        let reports = importing(0);
+        let moving = carrying(MovePhase::SourceFenced);
+        let flapped = |now| Context {
+            waited_ms: 60_000,
+            hashing: Some(hashing_pace(1 << 30, 100, 60_000)),
+            ..context(&reports, now)
+        };
+        let cap = 1_000 + RECORD_CLOCK_MARGIN * PREPARE_DEADLINE_MS;
+        assert_eq!(next(&moving, flapped(cap + 2)), None);
+        let Some(MoveChange::Cancel { reason, .. }) = next(&moving, flapped(cap + 3)) else {
+            panic!("the cap must end it");
+        };
+        assert_eq!(reason, "it stayed source-fenced within 10 minutes");
     }
 
     /// #3138: the record's clock is what a new leader (and any cap read

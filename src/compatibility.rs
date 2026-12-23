@@ -535,7 +535,8 @@ pub struct Compatibility {
 /// move (`MoveChange::Request`, `MoveRecord`, each `moving_cold` entry):
 /// an operator, or a drain of a node.
 /// The import floor's review (#3138) adds the source's `Hashing` report and
-/// a `202 Accepted` answer from `GET /v1/moves/{id}/volumes`.
+/// a `202 Accepted` answer from `GET /v1/moves/{id}/volumes`, and
+/// `MoveChange::Alive`, which moves a record's clock while its source hashes.
 ///
 /// The cordon record (#2106): `DesiredState::cordons` (no serde default),
 /// each mark with its `set_by` and `set_at_unix_ms`, `RaftRequest::Cordon`

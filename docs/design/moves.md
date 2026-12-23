@@ -83,8 +83,9 @@ would cost an operator a `resolve`.
 The cap reads only `changed_at_unix_ms`, so anything that commits progress
 to the record moves it on. Step 2 commits a volume import's progress there
 (`MoveChange::Progress`, at most every five minutes while the bytes grow),
-so a big import that keeps progressing is never capped, however long it
-takes in all.
+and the hashing before it commits `MoveChange::Alive` (#3138, below), so a
+big transfer that keeps to the floor is never capped, however long it takes
+in all.
 
 ## Ownership epochs and the node fence
 
@@ -275,8 +276,40 @@ progress to it (`MoveChange::Progress`), which moves the record's
 when the bytes gained since the last commit keep to the floor over the time
 since. So a clock read from the record, such as a cap on how long a move may
 wait before activation, sees a healthy import as alive and a trickle as
-stuck. The hashing commits nothing: no record field counts it, and nothing
-reads the record's clock for a deadline today.
+stuck.
+
+The hashing has no bytes to commit, and the cap above reads the record's
+clock, so a hash longer than the cap was cancelled whatever its pace. The
+leader commits `MoveChange::Alive { id, epoch, at_unix_ms }` for it instead
+of a `Progress` with no bytes: `Progress` keeps its one meaning, and the
+council goes on refusing one that brings no more bytes. `Alive` moves only
+`changed_at`, only forward, and only while the move at that epoch is
+`SourceFenced`. The planner (`plan::alive_due`) commits two moments, both
+ones this leader measured, and the change carries the moment, not the time
+of the commit:
+
+- while the source hashes, the end of the last stretch that kept to the
+  floor (when the watch's mark last moved up, `HashingPace::
+  kept_pace_ms_ago`), once that is `PROGRESS_COMMIT_MS` newer than the
+  record's clock;
+- when this leader saw the hashing go from running to done
+  (`HashingPace::finished_ms_ago`), until the target's first byte, once
+  that is `HASHED_COMMIT_MS` (a minute) newer. The copy's first `Progress`
+  then owes the floor's share from the end of the hashing.
+
+Applying the change puts the record's clock at the moment, so the same
+moment is never due again; no flag records that it was sent. The margins
+keep a millisecond of drift between the leader's two clocks from being
+committed. A stalled move is never committed alive: the stall deadline is
+checked first.
+
+A new leader has measured nothing. It needs a whole window
+(`IMPORT_WINDOW_MS`) before it has a stretch, and one whose first sight of
+the hashing is of a finished one never saw it end. So leaders that change
+faster than the window commit nothing, and the cap ends the move
+`RECORD_CLOCK_MARGIN` deadlines after the last proof, as it did before. A
+healthy hash loses its move in that case; the replica goes back to its
+source.
 
 Only a move in `SourceFenced` that carries volumes listens to `Importing`
 or `Hashing`. A node that kept reporting growth in another phase would
@@ -318,10 +351,14 @@ count, so nothing grows until the new attempt passes the old one
 ([#3175](https://github.com/reliaburger/reliaburger/issues/3175)). The
 hashing has the same limit: a hashing that failed, or a source whose Bun
 restarted, hashes again from zero. And the record's commit rule still
-measures from the record's last change, which is the fence, not the first
-byte: after a long hash, a copy only just above the floor is committed to
-the record late, so `relish move status` shows no imported bytes for a
-while. Nothing is cancelled on it.
+measures from the record's last change, which is now the end of the
+hashing (or the last stretch a leader measured, when no leader saw it end),
+not the first byte. A target that writes its first byte `d` minutes after
+that starts `d` minutes of the floor behind, and a copy at `r` times the
+floor is first committed `d × r / (r − 1)` minutes after it. Past thirty,
+the cap cancels the move: with the ten minutes a stall allows before the
+first byte, that is a copy under about one and a half times the floor.
+Until that first commit, `relish move status` shows no imported bytes.
 
 Each node checks, before the source stops anything, that it can carry the
 move (`MoveGuard::vet`, before `admit` in every pass): a source serves only

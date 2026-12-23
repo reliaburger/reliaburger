@@ -2184,6 +2184,10 @@ the marks live in the leader's memory, and nodes repeat their reports on
 every pass. A new leader hears `Hashing` at 40 GiB, marks there, and starts
 a fresh window. It can't cancel on a stretch it didn't watch.
 
+(That's true of the floor. A second clock watches a fenced move, the one in
+the council's record, and the hashing forgot to keep it fresh. "Loose ends
+from the review" below has that story.)
+
 The tests drive the leader's clock by hand, as before: a hash that grows for
 17 minutes and the copy after it, a hash that stops (cancelled at ten
 minutes from its last growth, with the hashing reason), a hash that
@@ -2330,6 +2334,116 @@ record at most every five minutes, and each commit moves the record's clock
 on. A copy that keeps going never looks stuck; one that stops does, and the
 cap cancels it like any other.
 
+That paragraph has a hole in it, and we found it by reading the two fixes
+side by side after they'd merged. The copy moves the record's clock. What
+moves it while the source *hashes*? Nothing did. The fence is the record's
+last change, the hashing commits no bytes because there are none, and the
+cap fires thirty minutes after the fence. A 300 GB volume at 150 MB a second
+hashes for 33 minutes. The leader watched it keep to the floor the whole
+way and cancelled it anyway, with the reason for a move nobody had heard
+from: `it stayed source-fenced within 10 minutes`. The retry hashes from
+zero, so that move could never finish. The second half was quieter. A
+commit of progress has to carry the floor's share of bytes since the record
+last changed, so a copy that began after a 25-minute hash owed 25 minutes of
+bytes it had no chance to write before it could move the clock at all.
+
+Each fix was right alone. The floor's tests ran the hashing with the wall
+clock standing still, because the floor doesn't read it, and the cap's tests
+had no hashing in them. Run both clocks through a 40-minute hash in one
+test, and the move is cancelled at minute 31.
+
+The obvious patch is a `Progress` with no new bytes. We didn't take it,
+because `Progress` means one thing, "the copy has got this far", and the
+council refuses one that brings no more bytes than the record holds. That
+refusal is what makes a repeated or late commit harmless. Loosen it and
+every reader of `imported_bytes` has to wonder whether a commit meant bytes
+or only a heartbeat. So the heartbeat is its own change:
+
+```rust
+Alive {
+    id: MoveId,
+    epoch: u64,
+    at_unix_ms: u64,
+},
+```
+
+It moves `changed_at` to `at_unix_ms` and touches nothing else. The council
+applies it only while the move at that epoch is `source-fenced`, and only
+when the time is later than the one the record holds, so the clock never
+goes back and a repeat changes nothing.
+
+When may the leader send one? The rule for the copy already says it: only
+for what it has measured on course. The leader's watch on the hashing keeps
+a mark, and moves it up each time a stretch of ten minutes or more kept to
+the floor. It now also remembers *when* it last did that, and when it saw
+the source go from hashing to done. The planner turns those two moments
+into the change:
+
+```rust
+let (ms_ago, newer_by) = if pace.done {
+    (pace.finished_ms_ago?, HASHED_COMMIT_MS)
+} else {
+    (pace.kept_pace_ms_ago?, PROGRESS_COMMIT_MS)
+};
+let at_unix_ms = context.now_unix_ms.checked_sub(ms_ago)?;
+(at_unix_ms.checked_sub(record.changed_at_unix_ms)? >= newer_by).then_some(MoveChange::Alive {
+    id: record.id,
+    epoch: record.epoch,
+    at_unix_ms,
+})
+```
+
+`if` is an expression in Rust, so it can produce the pair directly, and
+`let (a, b) = ...` takes the pair apart. Both fields are `Option<u64>`: the
+`?` returns `None` from the function when the leader has no such moment.
+`checked_sub` on an integer is `None` when the result would be negative,
+where a plain `-` would panic in a debug build and wrap in a release one.
+The planner is a pure function of what it's handed, so the watch gives it
+"how many milliseconds ago" and the planner takes that from the wall clock.
+
+While the source hashes, the leader commits the end of a stretch that kept
+pace, once that is five minutes newer than the record's clock. When it sees
+the hashing end, it commits that moment too, once it is a minute newer, so
+the copy's first `Progress` owes the floor's share from the end of the hash
+and not from some stretch before it. The change carries the moment the
+leader measured, not the moment it writes. That's what makes "once" cost
+nothing: applying it puts the record's clock *at* the moment, the moment is
+then no newer than the clock, and the rule stops being true. No flag
+remembers that the commit was sent. The minute is there because the moment
+is worked out from two clocks on every round, and they can differ by a
+millisecond; without a margin the leader would commit that millisecond.
+
+What about the leaders that change every few minutes, the case the cap was
+built for? A new leader starts with no marks. It has to watch a whole
+ten-minute window before it has a stretch to commit, and a leader whose
+first sight of the hashing is of one already finished never saw it end. So
+leaders that change faster than the window commit nothing, the record's
+clock stays where the last proof left it, and the cap ends the move thirty
+minutes later, as it did. That costs a healthy hash its move when no leader
+lasts ten minutes. A cluster in that state has worse problems, and the
+replica goes back to its source, which is the safe side to fail on. A
+trickle is never committed either, for the same reason it's never
+committed as `Progress`: its stretch didn't keep to the floor.
+
+The tests run a move through the real `Watch`, the planner and the
+council's `apply` together, with the wall clock moving. A hash that keeps
+pace for 45 minutes is committed at minutes 11, 21, 31 and 41 and never
+cancelled. A copy at 100 KiB a second after a 40-minute hash gets its first
+`Progress` at minute 45. A hash that stops is still cancelled as a stall
+ten minutes later. Leaders that change every nine minutes commit nothing
+and lose the move at minute 31, whether the source hashes or not. And a
+copy that never starts after the hash is committed alive exactly once, by
+one leader or by many.
+
+One limit stays. The end of the hash is the last moment the leader commits
+before bytes arrive, so a target that takes minutes to write its first byte
+starts its copy that far behind the floor. A copy at twice the floor makes
+it up as fast as it fell behind, and anything a working link does is far
+beyond that. But a target that waits nearly ten minutes and then copies at
+under one and a half times the floor is still behind when the cap comes
+round, and loses the move. We wrote it down in the design doc rather than
+add a third moment to commit.
+
 The third was the fence's idea of which council it belongs to. It was the
 root CA plus the recovery epoch, and a cluster with no credentials has no CA,
 so every such cluster looked like every other: a data directory reused from
@@ -2393,6 +2507,7 @@ same review caught the record-clock cap fighting the volume import step 2
 adds: a big import sits in one phase for longer than thirty minutes on
 purpose. Step 2 now writes an import's progress into the record every few
 minutes while the bytes grow, which moves the record's clock on, so only
-an import that has really stopped is cancelled. The fit check also
+an import that has really stopped is cancelled. (The hashing before the
+copy needed the same, as the second loose end above tells.) The fit check also
 reserves the replicas already moving to a target, so two moves can't both
 claim the same last gigabyte.

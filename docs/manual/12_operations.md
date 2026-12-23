@@ -685,7 +685,8 @@ when you run `relish move cancel`, when the app gets a new spec, is stopped
 or is scaled in, when the target goes down or is cordoned or retired, when
 the source dies before it stopped the replica, or after ten minutes without
 progress (or after thirty minutes by the time the council recorded, when the
-leader keeps changing).
+leader keeps changing; a copy that keeps pace renews those thirty, and so
+does hashing that one leader has watched keep pace for ten minutes).
 
 A replica with a managed volume has two more ways to end cancelled, because
 carrying the volume has two stages. First the source hashes every file, so

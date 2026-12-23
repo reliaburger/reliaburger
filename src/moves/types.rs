@@ -378,6 +378,19 @@ pub enum MoveChange {
         /// When.
         at_unix_ms: u64,
     },
+    /// Note that the move was alive at `at_unix_ms` though no byte was
+    /// copied: its source was hashing the volumes at the floor's pace or
+    /// better, or had just finished (#3138). It only moves `changed_at`,
+    /// and only forward, while the move at `epoch` is `SourceFenced`.
+    /// [`MoveChange::Progress`] keeps its one meaning, that the copy grew.
+    Alive {
+        /// The move.
+        id: MoveId,
+        /// The epoch the leader saw it at.
+        epoch: u64,
+        /// When the leader last had proof of it.
+        at_unix_ms: u64,
+    },
     /// Take a move one phase further, on evidence the leader holds. Applies
     /// only to the move at `epoch`, and only from the phase before `to`;
     /// a repeat of a change already applied changes nothing.
@@ -751,6 +764,21 @@ impl Moves {
                 }
                 record.imported_bytes = *bytes;
                 record.changed_at_unix_ms = record.changed_at_unix_ms.max(*at_unix_ms);
+                Ok(Applied::Recorded(*id))
+            }
+            MoveChange::Alive {
+                id,
+                epoch,
+                at_unix_ms,
+            } => {
+                let record = self.records.get_mut(id).ok_or(MoveRefusal::NoMove(*id))?;
+                if record.epoch != *epoch
+                    || record.phase != MovePhase::SourceFenced
+                    || *at_unix_ms <= record.changed_at_unix_ms
+                {
+                    return Ok(Applied::Unchanged);
+                }
+                record.changed_at_unix_ms = *at_unix_ms;
                 Ok(Applied::Recorded(*id))
             }
             MoveChange::Resolve {
@@ -1149,6 +1177,104 @@ mod tests {
             moves.apply(&stale_epoch, &admission()),
             Ok(Applied::Unchanged)
         );
+    }
+
+    /// #3138: `Alive` says the move was alive at a moment though no byte
+    /// was copied (its source was hashing). It moves the record's clock and
+    /// nothing else, only forward, and only for the move the leader saw.
+    #[test]
+    fn alive_moves_only_the_records_clock_and_only_forward_while_source_fenced() {
+        let mut moves = Moves::default();
+        moves.apply(&request(0, "b"), &admission()).unwrap();
+        let id = MoveId(1);
+        let alive = |epoch, at| MoveChange::Alive {
+            id,
+            epoch,
+            at_unix_ms: at,
+        };
+        assert_eq!(
+            moves.apply(&alive(0, 50), &admission()),
+            Ok(Applied::Unchanged),
+            "not before the source has fenced"
+        );
+        advance(&mut moves, id, MovePhase::Prepared).unwrap();
+        advance(&mut moves, id, MovePhase::SourceFenced).unwrap();
+        moves
+            .apply(
+                &MoveChange::Progress {
+                    id,
+                    epoch: 0,
+                    bytes: 10,
+                    at_unix_ms: 40,
+                },
+                &admission(),
+            )
+            .unwrap();
+        assert_eq!(
+            moves.apply(&alive(9, 50), &admission()),
+            Ok(Applied::Unchanged),
+            "another epoch"
+        );
+        assert_eq!(
+            moves.apply(&alive(0, 40), &admission()),
+            Ok(Applied::Unchanged),
+            "no newer than the record's clock"
+        );
+        assert_eq!(
+            moves.apply(&alive(0, 39), &admission()),
+            Ok(Applied::Unchanged),
+            "older than the record's clock"
+        );
+        assert_eq!(moves.records[&id].changed_at_unix_ms, 40);
+        let before = moves.records[&id].clone();
+        assert_eq!(
+            moves.apply(&alive(0, 50), &admission()),
+            Ok(Applied::Recorded(id))
+        );
+        assert_eq!(
+            moves.records[&id],
+            MoveRecord {
+                changed_at_unix_ms: 50,
+                ..before
+            },
+            "the clock moves, and nothing else: the bytes stay"
+        );
+        assert_eq!(moves.records[&id].imported_bytes, 10);
+        assert_eq!(
+            moves.apply(&alive(0, 50), &admission()),
+            Ok(Applied::Unchanged),
+            "a repeat changes nothing"
+        );
+        advance(&mut moves, id, MovePhase::StateReady).unwrap();
+        assert_eq!(
+            moves.apply(&alive(0, 90), &admission()),
+            Ok(Applied::Unchanged),
+            "not once the copy is in"
+        );
+        assert_eq!(
+            moves.apply(
+                &MoveChange::Alive {
+                    id: MoveId(7),
+                    epoch: 0,
+                    at_unix_ms: 90
+                },
+                &admission()
+            ),
+            Err(MoveRefusal::NoMove(MoveId(7)))
+        );
+    }
+
+    /// The change is a Raft entry: its wire form is part of the protocol.
+    #[test]
+    fn alive_serialises_with_its_tag() {
+        let alive = MoveChange::Alive {
+            id: MoveId(3),
+            epoch: 2,
+            at_unix_ms: 77,
+        };
+        let json = serde_json::to_string(&alive).unwrap();
+        assert!(json.contains(r#""change":"alive""#), "{json}");
+        assert_eq!(serde_json::from_str::<MoveChange>(&json).unwrap(), alive);
     }
 
     /// #657 step 2 review, S2-4: a volume is pulled by the target over the

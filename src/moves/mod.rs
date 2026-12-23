@@ -178,6 +178,7 @@ pub fn admission(
         } => (replica.clone(), Some(target.clone())),
         crate::moves::MoveChange::Advance { id, .. }
         | crate::moves::MoveChange::Progress { id, .. }
+        | crate::moves::MoveChange::Alive { id, .. }
         | crate::moves::MoveChange::Cancel { id, .. }
         | crate::moves::MoveChange::Resolve { id, .. }
         | crate::moves::MoveChange::RecoveryRequired { id, .. } => {
