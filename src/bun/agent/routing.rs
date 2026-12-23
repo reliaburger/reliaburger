@@ -521,8 +521,23 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 .map(|(id, _)| id.clone()),
         );
         let mut pending = false;
+        // The cgroup directories a leftover is looked for in, read at most
+        // once a sync (#3089).
+        let mut directories: Option<std::collections::HashMap<u64, Vec<std::path::PathBuf>>> = None;
         for parent in parents {
-            let (key, sidecars) = live.remove(&parent).unwrap_or_default();
+            let (key, sidecars) = match live.remove(&parent) {
+                Some(live) => live,
+                None => {
+                    let Some(instance) = self.supervisor.get_instance(&parent) else {
+                        // Nothing to bind it under: its record stays.
+                        continue;
+                    };
+                    (
+                        (instance.namespace.clone(), instance.app_name.clone()),
+                        std::collections::BTreeSet::new(),
+                    )
+                }
+            };
             let Some(mut owner) = self
                 .egress_bindings
                 .get(&parent)
@@ -534,32 +549,33 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 cgroup_ids.entry(key).or_default().extend(sidecars);
                 continue;
             };
-            let record = crate::bun::egress_owners::sidecar_cgroups_to_record(
+            // One that still holds a process stays recorded and bound,
+            // whatever the bookkeeping says: its allowlist and namespace
+            // identity go only once it's gone or empty (#1315, #3089).
+            let plan = crate::bun::egress_owners::plan_sidecar_record(
                 &owner.sidecar_cgroups,
                 &sidecars,
                 &self.cgroup_ns_bpf_keys,
-            );
-            pending |= !record.is_subset(&sidecars);
-            if record != owner.sidecar_cgroups {
-                // One that still holds a process stays recorded, whatever
-                // the bookkeeping says: its allowlist goes only once it's
-                // gone or empty (#1315).
-                let candidates = self.egress_cgroup_candidates();
-                let (populated, departed): (Vec<u64>, Vec<u64>) = owner
-                    .sidecar_cgroups
-                    .difference(&record)
-                    .copied()
-                    .partition(|cgroup| {
-                        // BLOCKING-OK: cgroupfs reads, in-memory kernel interface
-                        crate::bun::egress_owners::populated_cgroup(
-                            *cgroup,
-                            &candidates,
+                |cgroup| {
+                    let directories = directories.get_or_insert_with(|| {
+                        // BLOCKING-OK: cgroupfs stats, an in-memory kernel interface
+                        crate::bun::egress_owners::cgroup_directories(
+                            self.egress_cgroup_candidates(),
                             crate::sesame::egress::cgroup_id_of_path,
                         )
                     });
-                let mut record = record;
-                record.extend(populated);
-                owner.sidecar_cgroups = record;
+                    // BLOCKING-OK: cgroupfs reads, an in-memory kernel interface
+                    crate::bun::egress_owners::populated_cgroup(cgroup, directories)
+                },
+            );
+            // A held cgroup is looked at again by the next sync, whenever
+            // that is; it doesn't keep every tick syncing.
+            pending |= !plan
+                .record
+                .iter()
+                .all(|cgroup| sidecars.contains(cgroup) || plan.held.contains(cgroup));
+            if plan.changed {
+                owner.sidecar_cgroups = plan.record;
                 let landing = self
                     .checkpoint_egress_owner(&parent, Some(owner), Some(deadline))
                     .await?;
@@ -567,7 +583,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 // A departed sidecar's allowlist goes once no owner answers
                 // for its cgroup (#1315). One left behind by a crash
                 // denies more, not less, and the sweep scrubs it.
-                for cgroup in departed {
+                for cgroup in plan.departed {
                     if let Err(error) = self.reprogram_cgroup_egress(cgroup, None).await {
                         crate::diag!(
                             "sesame: egress state of departed sidecar cgroup {cgroup} kept: {error}"
@@ -580,7 +596,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 .get(&parent)
                 .map(|owner| owner.sidecar_cgroups.clone())
                 .unwrap_or_default();
-            for cgroup in sidecars {
+            for cgroup in sidecars.into_iter().chain(plan.held) {
                 if recorded.contains(&cgroup) {
                     cgroup_ids.entry(key.clone()).or_default().push(cgroup);
                 } else {

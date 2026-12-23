@@ -39,6 +39,10 @@ pub(super) enum FollowUp {
     NodePressure(super::node_pressure_work::PressureDone),
     /// A crashed sidecar was started again on its own, or wasn't (#1120).
     SidecarRelaunched(super::sidecars::Relaunched),
+    /// A sidecar's health probe ended (#1315).
+    SidecarProbed(super::sidecar_health::SidecarProbed),
+    /// The kill of a sidecar that failed its health check ended (#1315).
+    SidecarHealthKilled(super::sidecar_health::SidecarHealthKilled),
     /// A verified upgrade's commit that outlived its turn has landed (#1381).
     UpgradeCommitted(UpgradeCommit),
     /// The egress allowlists were re-resolved.
@@ -152,6 +156,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             }
             Ok((_, FollowUp::SidecarRelaunched(relaunched))) => {
                 self.finish_sidecar_relaunch(relaunched).await;
+            }
+            Ok((_, FollowUp::SidecarProbed(probed))) => {
+                self.finish_sidecar_probe(probed).await;
+            }
+            Ok((_, FollowUp::SidecarHealthKilled(killed))) => {
+                self.finish_sidecar_health_kill(killed);
             }
             Ok((_, FollowUp::UpgradeCommitted(commit))) => finish_upgrade_commit(commit),
             #[cfg(all(feature = "ebpf", target_os = "linux"))]
