@@ -349,9 +349,6 @@ pub fn spawn_leader_scheduler(
         // Each drain as this leader last saw it, for the timeline (#659).
         let mut seen_drains = crate::cluster::drain_events::DrainObserver::default();
         let mut seen_moves = crate::cluster::move_events::MoveObserver::default();
-        // How many replicas each app wanted at this leader's last settled
-        // pass, which tells a scale-in from a drain's move (#659).
-        let mut wanted_before: HashMap<crate::meat::types::AppId, usize> = HashMap::new();
         let mut backlog_warning: Option<String> = None;
         if let Some(readiness) = &readiness {
             readiness
@@ -396,7 +393,6 @@ pub fn spawn_leader_scheduler(
                 seen_cordons = None;
                 seen_drains.forget();
                 seen_moves.forget();
-                wanted_before.clear();
                 // Only the leader judges the replicated ledger.
                 withdrawal_ledger_gauge().clear();
                 if backlog_warning.take().is_some()
@@ -754,16 +750,14 @@ pub fn spawn_leader_scheduler(
                     unschedulable,
                     provenance,
                     drain_moves,
-                    wanted,
                     cordoned_out,
                     deferred,
-                } = plan_pass_after(
+                } = plan_pass(
                     &mut cache,
                     &desired,
                     &pass_members,
                     &mut quotas,
                     dns_required,
-                    &wanted_before,
                 );
 
                 if let Some(request) = admit {
@@ -829,11 +823,6 @@ pub fn spawn_leader_scheduler(
                     .filter(|m| matches!(m.state, NodeState::Alive | NodeState::Suspect))
                     .map(|m| m.node_id.clone())
                     .collect();
-                // The pass is settled when it had nothing to commit or its
-                // commit was acknowledged. One that wasn't is planned again
-                // from the same counts, so a scale-in it carried is still
-                // seen as one.
-                let mut settled = decisions.is_empty();
                 if !decisions.is_empty()
                     && decisions.iter().all(|decision| {
                         decision
@@ -870,14 +859,9 @@ pub fn spawn_leader_scheduler(
                         // Committed: say why each app's new replicas went where
                         // they did, once, where the decision was made.
                         Ok(Ok(_)) => {
-                            settled = true;
                             record_pass_events(provenance, drain_moves, events.as_ref()).await
                         }
                     }
-                }
-                if settled {
-                    wanted_before.extend(wanted);
-                    wanted_before.retain(|app_id, _| desired.apps.contains_key(app_id));
                 }
                 break (quota_blocked, unschedulable, cordoned_out);
             };
@@ -1166,12 +1150,6 @@ pub struct PassPlan {
     /// The replicas each decision stops because a drain moved them off
     /// their node (#659), recorded with the placements like `provenance`.
     pub drain_moves: BTreeMap<crate::meat::types::AppId, DrainMoved>,
-    /// How many replicas each app the pass looked at wants. The leader
-    /// hands it to its next pass ([`plan_pass_after`]), which tells a
-    /// scale-in from a drain's move by it. An app the pass put off isn't
-    /// here, so the leader keeps the count from the pass that last
-    /// looked at it.
-    pub wanted: HashMap<crate::meat::types::AppId, usize>,
     /// For each app the pass left short, the cordoned nodes that could
     /// otherwise have run it, as [`cordoned_evidence`] words them; an app
     /// no cordon held back isn't here (#659).
@@ -1755,21 +1733,16 @@ impl DrainMoved {
 /// moving off their node (#659): those of `leaving` this pass doesn't keep
 /// in `retained`. `None` when it stops none, or when the app wants no
 /// replicas at all, which is a stop, not a move.
-///
-/// `scale_in` is how many of them the app's own scale-in drops in this
-/// pass (the review of #3169): nothing replaced those, so they aren't
-/// moves. They're the highest ordinals, the ones a scale-in retires first.
 fn drain_move_provenance(
     app_id: &crate::meat::types::AppId,
     want: usize,
-    scale_in: usize,
     leaving: &[crate::meat::types::Placement],
     retained: &[crate::meat::types::Placement],
 ) -> Option<DrainMoved> {
     if want == 0 {
         return None;
     }
-    let mut stopped: Vec<&crate::meat::types::Placement> = leaving
+    let stopped: Vec<&crate::meat::types::Placement> = leaving
         .iter()
         .filter(|placement| {
             !retained
@@ -1777,8 +1750,6 @@ fn drain_move_provenance(
                 .any(|kept| kept.ordinal == placement.ordinal)
         })
         .collect();
-    stopped.sort_by_key(|placement| placement.ordinal);
-    stopped.truncate(stopped.len().saturating_sub(scale_in));
     if stopped.is_empty() {
         return None;
     }
@@ -2116,35 +2087,6 @@ pub fn plan_pass(
     quotas: &mut crate::meat::quota::QuotaLedger,
     dns_required: bool,
 ) -> PassPlan {
-    plan_pass_after(
-        cache,
-        desired,
-        members,
-        quotas,
-        dns_required,
-        &HashMap::new(),
-    )
-}
-
-/// [`plan_pass`] for a leader that remembers its last pass: `wanted_before`
-/// is how many replicas each app wanted then ([`PassPlan::wanted`]).
-///
-/// The pass needs it for one thing, the timeline (#659). A replica on a
-/// draining node that the pass stops is recorded as moved off the node. If
-/// the app was scaled in since the last pass, the scale-in may be why it
-/// stops, and the committed state can't tell the two apart: a surged app
-/// and an app that has just been asked for one replica fewer hold the same
-/// placements. So the pass compares the counts. With no count for an app
-/// (a new leader's first pass, or `plan_pass`) it takes the stop for a
-/// move, which is what it nearly always is.
-pub fn plan_pass_after(
-    cache: &mut ClusterStateCache,
-    desired: &crate::council::types::DesiredState,
-    members: &PassMembers,
-    quotas: &mut crate::meat::quota::QuotaLedger,
-    dns_required: bool,
-    wanted_before: &HashMap<crate::meat::types::AppId, usize>,
-) -> PassPlan {
     use crate::meat::scheduler::{Placed, Scheduler};
 
     let PassMembers {
@@ -2213,7 +2155,6 @@ pub fn plan_pass_after(
     let mut unschedulable = BTreeMap::new();
     let mut provenance = BTreeMap::new();
     let mut drain_moves = BTreeMap::new();
-    let mut wanted = HashMap::new();
     let mut cordoned_out = BTreeMap::new();
     // What this pass will commit, held under the council's admission limits
     // (#2366). The pass is one Raft entry, refused whole when it's over
@@ -2322,7 +2263,6 @@ pub fn plan_pass_after(
     } in planned
     {
         if converged {
-            wanted.insert(app_id.clone(), want);
             continue;
         }
 
@@ -2408,9 +2348,6 @@ pub fn plan_pass_after(
             }
             _ => Vec::new(),
         };
-        // How many replicas that stay where they are this pass retires for
-        // being more than the app wants.
-        let mut surplus_staying = 0usize;
         let mut kept: Vec<crate::meat::types::Placement> = match effective_spec.replicas {
             Replicas::Fixed(_) => {
                 let mut holding: Vec<_> = previous
@@ -2438,7 +2375,6 @@ pub fn plan_pass_after(
                 // shouldn't retire a healthy replica to keep a failing one.
                 holding
                     .sort_by_key(|p| (!cache.is_serving(&p.node_id, app_id, p.ordinal), p.ordinal));
-                surplus_staying = holding.len().saturating_sub(want);
                 holding.truncate(want);
                 holding.sort_by_key(|p| p.ordinal);
                 holding
@@ -2569,15 +2505,7 @@ pub fn plan_pass_after(
             stranded.truncate(unplaced.missing as usize);
             kept.extend(stranded);
         }
-        // A scale-in since the last pass retires the surplus that stays
-        // first, as the rule above has it; what's left of it is taken from
-        // the replicas leaving a draining node.
-        let scale_in = wanted_before
-            .get(app_id)
-            .map_or(0, |before| before.saturating_sub(want))
-            .saturating_sub(surplus_staying);
-        wanted.insert(app_id.clone(), want);
-        let drain_move = drain_move_provenance(app_id, want, scale_in, &leaving, &retained);
+        let drain_move = drain_move_provenance(app_id, want, &leaving, &retained);
         kept.extend(retained);
         let kept_count = kept.len() - from_home.len().min(kept.len());
         let added_nodes: Vec<NodeId> = decision
@@ -2621,7 +2549,6 @@ pub fn plan_pass_after(
         unschedulable,
         provenance,
         drain_moves,
-        wanted,
         cordoned_out,
         deferred,
     }
@@ -13114,195 +13041,6 @@ image = "web:v1"
         );
     }
 
-    /// L4 of the review of #3169: a replica on a draining node that the
-    /// pass drops because the app was scaled in is not a move. Nothing
-    /// replaced it, so "moved off n3" would be untrue. The committed state
-    /// can't tell the two apart, so the leader compares the count the app
-    /// wanted at its last pass.
-    #[test]
-    fn a_replica_dropped_for_a_scale_in_on_a_draining_node_is_not_a_move() {
-        let app = AppId::new("web", "default");
-        let mut desired = DesiredState::default();
-        desired.apps.insert(app.clone(), app_spec(100, 3));
-        desired
-            .scheduling
-            .insert(app.clone(), placed_on(&["n1", "n2", "n3"]));
-        let members = PassMembers {
-            alive: HashSet::from(["n1", "n2", "n3"].map(NodeId::new)),
-            ..PassMembers::default()
-        };
-        let fresh = |desired: &DesiredState| {
-            let mut cache = three_nodes();
-            crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
-            for (node, ordinal) in [("n1", 0), ("n2", 1), ("n3", 2)] {
-                cache.record_serving_instance(&NodeId::new(node), &app, ordinal);
-            }
-            cache
-        };
-        let pass = |desired: &DesiredState,
-                    cache: &mut ClusterStateCache,
-                    before: &HashMap<AppId, usize>| {
-            plan_pass_after(
-                cache,
-                desired,
-                &members,
-                &mut QuotaLedger::default(),
-                false,
-                before,
-            )
-        };
-
-        // The leader's last pass: three wanted, three placed, nothing to do.
-        let settled = pass(&desired, &mut fresh(&desired), &HashMap::new());
-        assert!(settled.decisions.is_empty(), "{:?}", settled.decisions);
-        assert_eq!(settled.wanted[&app], 3);
-
-        // Before its next one, n3 starts draining and the app is scaled in
-        // to two. The replica on n3 is the one the scale-in drops.
-        drain_node(&mut desired, "n3", false);
-        desired.apps.insert(app.clone(), app_spec(100, 2));
-        let mut cache = fresh(&desired);
-        assert_eq!(grant_drain_steps(&mut desired, &cache), 1);
-        let plan = pass(&desired, &mut cache, &settled.wanted);
-        assert_eq!(
-            placed_pairs(&plan.decisions, &app),
-            [("n1".to_string(), 0), ("n2".to_string(), 1)]
-        );
-        assert!(
-            plan.drain_moves.is_empty(),
-            "a scale-in, not a move: {:?}",
-            plan.drain_moves
-        );
-        assert_eq!(plan.wanted[&app], 2);
-
-        // A leader that has no count for the app (its first pass) takes
-        // the stop for a move: it can't know the app was ever bigger.
-        let plan = pass(&desired, &mut fresh(&desired), &HashMap::new());
-        assert_eq!(plan.drain_moves.len(), 1);
-    }
-
-    /// L4: a scale-in takes only as many of the leaving replicas as it
-    /// drops. The other still moves, and is recorded when it stops.
-    #[test]
-    fn a_scale_in_takes_one_leaving_replica_and_the_drain_moves_the_other() {
-        let app = AppId::new("web", "default");
-        let spec = app_spec(100, 3);
-        let mut desired = DesiredState::default();
-        desired.scheduling.insert(
-            app.clone(),
-            placed_as(&spec, &[("n1", 0), ("n2", 1), ("n3", 2), ("n3", 3)]),
-        );
-        desired.apps.insert(app.clone(), spec);
-        drain_node(&mut desired, "n3", false);
-        let members = PassMembers {
-            alive: HashSet::from(["n1", "n2", "n3"].map(NodeId::new)),
-            ..PassMembers::default()
-        };
-        let fresh = |desired: &DesiredState, serving: &[(&str, u32)]| {
-            let mut cache = three_nodes();
-            crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
-            for (node, ordinal) in serving {
-                cache.record_serving_instance(&NodeId::new(*node), &app, *ordinal);
-            }
-            cache
-        };
-        // The app wanted four at the leader's last pass, and three now.
-        let before = HashMap::from([(app.clone(), 4)]);
-        let all = [("n1", 0), ("n2", 1), ("n3", 2), ("n3", 3)];
-        let mut cache = fresh(&desired, &all);
-        assert_eq!(grant_drain_steps(&mut desired, &cache), 1);
-        let plan = plan_pass_after(
-            &mut cache,
-            &desired,
-            &members,
-            &mut QuotaLedger::default(),
-            false,
-            &before,
-        );
-        // The highest ordinal goes, for the scale-in; the other waits for
-        // the replacement this pass places.
-        let placed = placed_pairs(&plan.decisions, &app);
-        assert_eq!(placed.len(), 4, "{placed:?}");
-        assert!(placed.contains(&("n3".to_string(), 2)), "{placed:?}");
-        assert!(!placed.contains(&("n3".to_string(), 3)), "{placed:?}");
-        assert!(
-            plan.drain_moves.is_empty(),
-            "the scale-in's: {:?}",
-            plan.drain_moves
-        );
-
-        // Committed, and the replacement serves: replica 2 stops, moved.
-        desired
-            .scheduling
-            .insert(app.clone(), plan.decisions[0].placements.clone());
-        let serving: Vec<(&str, u32)> = desired.scheduling[&app]
-            .iter()
-            .map(|p| (p.node_id.0.as_str(), p.ordinal))
-            .collect();
-        let mut cache = fresh(&desired, &serving);
-        let mut granted = desired.clone();
-        assert_eq!(grant_drain_steps(&mut granted, &cache), 1);
-        let plan = plan_pass_after(
-            &mut cache,
-            &granted,
-            &members,
-            &mut QuotaLedger::default(),
-            false,
-            &plan.wanted,
-        );
-        let events = drain_move_events(plan.drain_moves);
-        assert_eq!(events.len(), 1);
-        assert_eq!(
-            events[0].message,
-            "moved default/web off n3, which is draining: stopped default__web-2 there, which \
-             the app can spare"
-        );
-    }
-
-    /// L4: why the rule isn't "an ordinal at or above the count is the
-    /// scale-in's". A replacement takes the lowest free ordinal, so after
-    /// one drain an app's ordinals have a gap, and a replica the next drain
-    /// moves can hold an ordinal at or above the count.
-    #[test]
-    fn a_moved_replica_whose_ordinal_is_above_the_count_is_still_a_move() {
-        let app = AppId::new("web", "default");
-        let spec = app_spec(100, 2);
-        let mut desired = DesiredState::default();
-        // Replica 2 replaced an earlier replica 1; now its node drains, and
-        // its own replacement took the free ordinal 1.
-        desired.scheduling.insert(
-            app.clone(),
-            placed_as(&spec, &[("n2", 0), ("n3", 1), ("n1", 2)]),
-        );
-        desired.apps.insert(app.clone(), spec);
-        drain_node(&mut desired, "n1", false);
-        let mut cache = three_nodes();
-        crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
-        for (node, ordinal) in [("n2", 0), ("n3", 1), ("n1", 2)] {
-            cache.record_serving_instance(&NodeId::new(node), &app, ordinal);
-        }
-        assert_eq!(grant_drain_steps(&mut desired, &cache), 1);
-        let members = PassMembers {
-            alive: HashSet::from(["n1", "n2", "n3"].map(NodeId::new)),
-            ..PassMembers::default()
-        };
-        let plan = plan_pass_after(
-            &mut cache,
-            &desired,
-            &members,
-            &mut QuotaLedger::default(),
-            false,
-            &HashMap::from([(app.clone(), 2)]),
-        );
-        let events = drain_move_events(plan.drain_moves);
-        assert_eq!(events.len(), 1);
-        assert_eq!(
-            events[0].message,
-            "moved default/web off n1, which is draining: stopped default__web-2 there, which \
-             the app can spare"
-        );
-    }
-
     /// L3 of the review of #3169: the sentence is written from the
     /// placements, not from the decision's evidence, which is cut at 200
     /// bytes. With many replicas it used to end in half a name and never
@@ -13313,7 +13051,7 @@ image = "web:v1"
         let spec = app_spec(100, 300);
         let on_n1: Vec<(&str, u32)> = (0..300).map(|ordinal| ("n1", ordinal)).collect();
         let leaving = placed_as(&spec, &on_n1);
-        let moved = drain_move_provenance(&app, 300, 0, &leaving, &[]).expect("a move");
+        let moved = drain_move_provenance(&app, 300, &leaving, &[]).expect("a move");
         let details = moved.clone().into_details();
         assert!(details["stopped"].ends_with('…'), "{}", details["stopped"]);
         let events = drain_move_events(BTreeMap::from([(app.clone(), moved)]));
@@ -13326,7 +13064,7 @@ image = "web:v1"
         );
 
         // Twelve are all named, in the sentence a small move has always had.
-        let moved = drain_move_provenance(&app, 300, 0, &leaving[..12], &[]).expect("a move");
+        let moved = drain_move_provenance(&app, 300, &leaving[..12], &[]).expect("a move");
         let events = drain_move_events(BTreeMap::from([(app, moved)]));
         assert_eq!(
             events[0].message,
