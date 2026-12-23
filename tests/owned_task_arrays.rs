@@ -4083,6 +4083,8 @@ const LEADER_LOSS_TASKS: u64 = 3000;
 /// network namespaces with their host veths, and executor cgroups. A run
 /// that fails before its executors retire must still release them, or the
 /// next runc test on the host meets `RTNETLINK answers: File exists` (#786).
+/// Once they're released, the fixture's root goes too, mounts and all
+/// (#3151): the residue owns the directory its test made.
 struct ExecutorResidue {
     root: std::path::PathBuf,
 }
@@ -4199,6 +4201,12 @@ impl ExecutorResidue {
 impl Drop for ExecutorResidue {
     fn drop(&mut self) {
         self.release();
+        if let Err(error) = cluster_support::clear_fixture_dir(&self.root) {
+            eprintln!(
+                "test cleanup: cannot remove {}: {error}",
+                self.root.display()
+            );
+        }
     }
 }
 
@@ -4324,8 +4332,7 @@ async fn leader_loss_mid_array(template: serde_json::Value) {
                     vec![cluster_support::local(gossip_port(0))]
                 },
                 shutdown: shutdown.child_token(),
-                data_dir_prefix: "rb-leader-loss",
-                data_root: Some(root.clone()),
+                data_root: root.clone(),
                 stale_report_timeout_secs: 10,
                 stale_node_grace: None,
                 metrics_rollup: None,

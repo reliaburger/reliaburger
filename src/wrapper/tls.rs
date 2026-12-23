@@ -280,7 +280,8 @@ pub fn build_tls_config(
     // Ensure the ring crypto provider is installed (idempotent)
     let _ = crate::tls_provider::ring().install_default();
 
-    let mut config = ServerConfig::builder()
+    let mut config = crate::tls_provider::server_config_builder()
+        .map_err(|e| TlsError::ConfigFailed(e.to_string()))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| TlsError::ConfigFailed(e.to_string()))?;
@@ -308,7 +309,8 @@ pub fn build_tls_config_with_resolver(
     resolver: Arc<dyn rustls::server::ResolvesServerCert>,
 ) -> Result<Arc<ServerConfig>, TlsError> {
     let _ = crate::tls_provider::ring().install_default();
-    let mut config = ServerConfig::builder()
+    let mut config = crate::tls_provider::server_config_builder()
+        .map_err(|e| TlsError::ConfigFailed(e.to_string()))?
         .with_no_client_auth()
         .with_cert_resolver(resolver);
     // A resumed session skips certificate resolution and validity checks.
@@ -1078,7 +1080,8 @@ mod tests {
     /// The leaf a listener with `config` presents to one fresh client.
     async fn presented_leaf(config: Arc<ServerConfig>) -> Vec<u8> {
         let provider = Arc::new(crate::tls_provider::ring());
-        let client = rustls::ClientConfig::builder()
+        let client = crate::tls_provider::client_config_builder()
+            .unwrap()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyServer(provider)))
             .with_no_client_auth();

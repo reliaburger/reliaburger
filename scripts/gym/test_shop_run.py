@@ -19,9 +19,12 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
 sys.path.insert(0, str(Path(__file__).resolve().parent / "rb-lab"))
+# Its servers bind without a reverse lookup of their address (#3051).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
 
 import cluster
 import fake_shop  # noqa: E402
+import no_lookup_http  # noqa: E402
 import gym
 import k8s_cluster
 import push_image  # noqa: E402
@@ -29,6 +32,10 @@ import scenario
 import shim
 import shop_run
 import solvers
+
+# The module's tests share one temporary directory, removed when they
+# finish (#3039).
+from module_tmp import setUpModule, tearDownModule  # noqa: E402,F401
 
 GYM_DIR = Path(__file__).resolve().parent
 FAKE = GYM_DIR / "fixtures" / "fake_shop.py"
@@ -631,7 +638,7 @@ class PushImage(unittest.TestCase):
     def test_an_oci_archive_is_pushed_blob_by_blob_then_its_manifest(self):
         archive = Path(tempfile.mkdtemp()) / "gym-shop.tar"
         manifest, layer, config = oci_archive(archive)
-        server = http.server.HTTPServer(("127.0.0.1", 0), RegistryHandler)
+        server = no_lookup_http.HTTPServer(("127.0.0.1", 0), RegistryHandler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             registry = f"http://127.0.0.1:{server.server_port}"

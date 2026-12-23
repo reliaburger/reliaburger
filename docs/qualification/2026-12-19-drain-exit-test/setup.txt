@@ -1,0 +1,74 @@
+... check host
+... install Lima 2.2.1
+[ ok ] check host                       0.0s
+development guest image selected explicitly; this run does not qualify a release image
+development binaries selected explicitly; this run does not qualify a published release
+... use local guest image
+... use development binaries
+[ ok ] use development binaries         0.0s
+[ ok ] use local guest image            0.7s
+... boot VM 1
+[ ok ] install Lima 2.2.1               1.5s  36.6 MiB / 36.6 MiB  25.0 MiB/s
+... boot VM 2
+... boot VM 3
+[ ok ] boot VM 1                       28.4s
+[ ok ] boot VM 2                       29.7s
+... install files on node 1
+[ ok ] boot VM 3                       34.8s
+[ ok ] install files on node 1          3.2s
+... start node 1
+... install files on node 2
+[ ok ] start node 1                     1.0s
+... install files on node 3
+... enrol node 3
+[ ok ] install files on node 2          4.7s
+[ ok ] install files on node 3          4.7s
+... enrol node 2
+[ ok ] enrol node 3                     0.5s
+... start node 3
+... start node 2
+[ ok ] enrol node 2                     0.6s
+... form council quorum
+[ ok ] start node 3                     5.9s
+[ ok ] start node 2                     5.9s
+... run hello through ingress
+[ ok ] form council quorum              3.0s
+  app hello: committed to the cluster
+[ ok ] run hello through ingress       13.8s
+where the time went (69.1s in total):
+  host checks          0.0s
+  downloads            1.5s  36.6 MiB at 25.0 MiB/s
+  VM boot             35.3s
+  node setup          15.4s
+  cluster checks      16.8s
+
+every step (duration, start offset):
+      0.0s +   0.0s  check host                   Done
+      1.5s +   0.0s  install Lima 2.2.1           Done
+      0.7s +   0.0s  use local guest image        Done
+      0.0s +   0.0s  use development binaries     Done
+     28.4s +   1.6s  boot VM 1                    Done
+     29.7s +   2.1s  boot VM 2                    Done
+     34.8s +   2.1s  boot VM 3                    Done
+      3.2s +  36.9s  install files on node 1      Done
+      1.0s +  40.1s  start node 1                 Done
+      4.7s +  41.1s  install files on node 2      Done
+      4.7s +  41.1s  install files on node 3      Done
+      0.5s +  45.8s  enrol node 3                 Done
+      0.6s +  45.8s  enrol node 2                 Done
+      5.9s +  46.4s  start node 3                 Done
+      5.9s +  46.4s  start node 2                 Done
+      3.0s +  52.3s  form council quorum          Done
+     13.8s +  55.3s  run hello through ingress    Done
+
+timings saved to $RELIABURGER_HOME/clusters/laptop/timings.json
+cluster laptop ready in 69.1s
+  app: http://localhost:18080
+  next: relish manual tour (the five-minute tour of this cluster)
+  next: relish status (every app and node)
+  next: relish logs hello (the demo app's logs)
+  next: relish local status --name laptop (each VM and its API)
+  remove it: relish local destroy --name laptop --yes
+  root CA: only in $RELIABURGER_HOME/clusters/laptop/security/root-ca-backup.age, which $RELIABURGER_HOME/root-backup-keys/root-eab20a1aed74189b.age-identity opens; move both offline, apart from each other
+  (on a laptop cluster the root is offline only in name: this machine is both the operator and the nodes)
+exit=0

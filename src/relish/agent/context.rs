@@ -1027,7 +1027,7 @@ pub(crate) fn finding_step(id: &str, resource: &str) -> Option<NextStep> {
             format!("relish metrics {app} --by-load{namespace_flag}"),
             "p50 and p99 per request-rate band: the rate at which latency takes off",
         ),
-        "rollout-failed" | "deploy-stuck" => (
+        "rollout-failed" | "rollout-waiting" | "rollout-waiting-for-drain" | "deploy-stuck" => (
             format!("relish agent timeline --app {app}{namespace_flag}"),
             "the deploys and events that led here",
         ),
@@ -1470,7 +1470,9 @@ mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -1537,6 +1539,8 @@ mod tests {
                 },
                 export_holds: available(Vec::new()),
                 image_collection: available(Vec::new()),
+                orphan_volumes: available(Vec::new()),
+                move_fence: available(Vec::new()),
                 certificates: available(Vec::new()),
                 registry: available(Vec::new()),
                 tokens: available(Vec::new()),
@@ -1642,6 +1646,7 @@ mod tests {
                 running: 3,
                 desired: 6,
                 not_running: 0,
+                ..Default::default()
             }),
             jobs: SummarySection::complete(JobsSection::default()),
             logs: SummarySection::missing(not_read()),
@@ -1694,6 +1699,7 @@ mod tests {
             app: Some("web".to_string()),
             namespace: Some("default".to_string()),
             node: Some("node-1".to_string()),
+            recorder: None,
             action: None,
             principal: None,
             source_address: None,
@@ -2898,7 +2904,9 @@ mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
@@ -2958,6 +2966,7 @@ mod tests {
         inputs.cluster.disks = unknown_on_gym_3("diagnostics");
         inputs.cluster.export_holds = unknown_on_gym_3("diagnostics");
         inputs.cluster.image_collection = unknown_on_gym_3("diagnostics");
+        inputs.cluster.move_fence = unknown_on_gym_3("diagnostics");
         inputs.cluster.backups = unknown_on_gym_3("diagnostics");
         inputs.cluster.gitops = unknown_on_gym_3("gitops status");
         inputs.cluster.certificates = Evidence::Unavailable {

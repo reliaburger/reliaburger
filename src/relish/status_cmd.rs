@@ -418,6 +418,7 @@ mod tests {
                 running: 9,
                 desired: 9,
                 not_running: 0,
+                ..Default::default()
             }),
             jobs: Section::complete(JobsSection {
                 succeeded_last_hour: 12,
@@ -640,6 +641,35 @@ mod tests {
         insta::assert_snapshot!(render(&data, false));
     }
 
+    /// #1315: sidecars show on the instances line, and one that's down
+    /// beside a running instance is a note naming where they're listed.
+    #[test]
+    fn a_sidecar_down_beside_its_instance_is_a_note_naming_the_instance_list() {
+        let mut summary = healthy();
+        let instances = summary.instances.value.as_mut().unwrap();
+        instances.sidecars_running = 8;
+        let line = |data: &StatusData| {
+            data.lines
+                .iter()
+                .find(|line| line.section == "instances")
+                .cloned()
+                .unwrap()
+        };
+        let quiet = line(&status_data(summary.clone(), checked(0, 0)));
+        assert_eq!(quiet.text, "9 of 9 running; 8 sidecars running");
+        assert_eq!(quiet.mark, Mark::Quiet);
+
+        let instances = summary.instances.value.as_mut().unwrap();
+        instances.sidecars_running = 7;
+        instances.sidecars_down = 1;
+        let data = status_data(summary, checked(0, 0));
+        let noted = line(&data);
+        assert_eq!(noted.text, "9 of 9 running; 7 sidecars running, 1 down");
+        assert_eq!(noted.mark, Mark::Note);
+        assert_eq!(noted.next.as_deref(), Some(verdict::INSTANCES_HINT));
+        assert_eq!(data.verdict, Verdict::Healthy, "a note isn't a problem");
+    }
+
     #[test]
     fn an_upgrade_in_progress_is_a_note_not_a_problem() {
         let mut summary = healthy();
@@ -680,6 +710,20 @@ mod tests {
             json["summary"]["nodes"]["value"]["cordoned_by_os_rollout"],
             1
         );
+    }
+
+    /// #2106: an operator's cordon and a node-drain fault's are each named,
+    /// a node holding both counted under both.
+    #[test]
+    fn every_cordon_reason_is_named() {
+        let mut summary = healthy();
+        let nodes = summary.nodes.value.as_mut().unwrap();
+        nodes.cordoned = 1;
+        nodes.cordoned_by_operator = 1;
+        nodes.cordoned_by_fault = 1;
+        let data = status_data(summary, checked(0, 0));
+        assert_eq!(data.verdict, Verdict::Healthy);
+        insta::assert_snapshot!(render(&data, false));
     }
 
     #[test]

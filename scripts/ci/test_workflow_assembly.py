@@ -159,6 +159,63 @@ class WorkflowAssembly(unittest.TestCase):
             '--extract-to', '.', '--extract-overwrite', '--workspace-remap', '.',
             '--list-type', 'binaries-only', '--message-format', 'json'])
 
+    def test_the_temporary_directory_guard_wraps_the_run_without_changing_it(self):
+        # `$(TMP_GUARD)` runs the command with a private $TMPDIR and fails
+        # on leftovers (#3039). Make still runs it around the intercepted
+        # NEXTEST, so the selection is the plain recipe's.
+        self.root.joinpath('Makefile').write_text(
+            'test-macos:\n\t$(TMP_GUARD) $(NEXTEST) --lib -E \'test(/^relish::/)\'\n')
+        selectors, environment = self.w.make_selection(self.root, 'test-macos')
+        self.assertEqual(selectors, ['--profile', 'ci', '--lib', '-E', 'test(/^relish::/)'])
+        self.assertEqual(environment, {})
+
+    def test_the_guard_only_wraps_the_whole_command_once(self):
+        for line in ('$(TMP_GUARD) $(TMP_GUARD) $(NEXTEST) --lib',
+                     '$(NEXTEST) --lib $(TMP_GUARD)',
+                     'RELIABURGER_X=1 $(TMP_GUARD) $(NEXTEST) --lib'):
+            with self.subTest(line=line):
+                self.root.joinpath('Makefile').write_text(f'test-macos:\n\t{line}\n')
+                with self.assertRaises(c.Invalid):
+                    self.w.make_selection(self.root, 'test-macos')
+
+    def test_the_real_macos_owner_still_has_a_reviewed_selection(self):
+        # The portable macOS job refused the guarded recipe as an unknown
+        # Make expansion until the adapter knew it (#3039).
+        selectors, environment = self.w.make_selection(REPO, 'test-macos')
+        self.assertEqual(selectors[:3], ['--profile', 'ci', '--lib'])
+        self.assertEqual(environment, {})
+
+    def test_the_real_linux_owner_exports_its_test_profile_to_cargo(self):
+        # `make test-linux` exports CARGO_PROFILE_TEST_DEBUG=0 to everything
+        # it runs, nextest included; the owner has to expect it in the
+        # child's compiler context, or it refuses the run (#3039).
+        self.assertEqual(self.w.make_exports(REPO, 'test-linux'), {'CARGO_PROFILE_TEST_DEBUG': '0'})
+        # test-rootless-runc builds the same tests first in the same CI job,
+        # so it exports the same setting (#3171).
+        self.assertEqual(self.w.make_exports(REPO, 'test-rootless-runc'), {'CARGO_PROFILE_TEST_DEBUG': '0'})
+        self.assertEqual(self.w.make_exports(REPO, 'test-cluster'), {})
+
+    def test_a_goal_conditional_export_applies_only_to_its_goals(self):
+        self.root.joinpath('Makefile').write_text(
+            'ifneq ($(filter test-linux test-slow,$(MAKECMDGOALS)),)\n'
+            'UNEXPORTED ?= /var/tmp\n'
+            'CARGO_PROFILE_TEST_DEBUG ?= 0\n'
+            'export CARGO_PROFILE_TEST_DEBUG\n'
+            'endif\n' + MAKEFILE)
+        for target in ('test-linux', 'test-slow'):
+            self.assertEqual(self.w.make_exports(self.root, target), {'CARGO_PROFILE_TEST_DEBUG': '0'})
+        self.assertEqual(self.w.make_exports(self.root, 'test-cluster'), {})
+
+    def test_an_export_the_owner_cannot_read_refuses(self):
+        for block in ('export CARGO_PROFILE_TEST_DEBUG\n',
+                      'export CARGO_PROFILE_TEST_DEBUG = 0\n',
+                      'CARGO_PROFILE_TEST_DEBUG ?= 0\nexport CARGO_PROFILE_TEST_DEBUG\nifdef X\nendif\n'):
+            with self.subTest(block=block):
+                self.root.joinpath('Makefile').write_text(
+                    'ifneq ($(filter test-linux,$(MAKECMDGOALS)),)\n' + block + 'endif\n' + MAKEFILE)
+                with self.assertRaises(c.Invalid):
+                    self.w.make_exports(self.root, 'test-linux')
+
     def test_linux_preserves_ebpf_exclusion_and_image_environment(self):
         selectors, environment = self.w.make_selection(self.root, 'test-linux')
         self.assertEqual(selectors[-1], '(binary(owned_runc) | binary(test_storage)) & not binary(owned_runc) & not binary(owned_network)')
@@ -182,6 +239,28 @@ class WorkflowAssembly(unittest.TestCase):
             else:
                 os.environ['CARGO_TARGET_DIR'] = saved
         self.assertEqual(environment['RELIABURGER_BUN_BINARY'], str(self.root.resolve() / 'target/debug/bun'))
+
+    def test_the_leftover_process_check_around_nextest_changes_no_selection(self):
+        # #3017: an owner runs nextest with a TMPDIR of its own and checks
+        # for processes the run left behind, as `make test` does.
+        self.root.joinpath('Makefile').write_text(
+            'test-cluster:\n\t$(RUN_STARTED)\n'
+            "\tRELIABURGER_CLUSTER_TESTS=1 $(TMP_GUARD_RUN) $(NEXTEST) --run-ignored=only "
+            "-E 'binary(cluster_gossip)' || { $(LEFTOVER_CHECK); exit 1; }\n"
+            '\t$(LEFTOVER_CHECK)\n')
+        selectors, environment = self.w.make_selection(self.root, 'test-cluster')
+        self.assertEqual(selectors, ['--profile', 'ci', '--run-ignored=only', '-E',
+                                     'binary(cluster_gossip)'])
+        self.assertEqual(environment, {'RELIABURGER_CLUSTER_TESTS': '1'})
+
+    def test_half_a_leftover_process_check_refuses(self):
+        for line in ("$(TMP_GUARD_RUN) $(NEXTEST) -E 'binary(a)'",
+                     "$(NEXTEST) -E 'binary(a)' || { $(LEFTOVER_CHECK); exit 1; }",
+                     "$(TMP_GUARD_RUN) $(TMP_GUARD_RUN) $(NEXTEST) -E 'binary(a)' || { $(LEFTOVER_CHECK); exit 1; }",
+                     "$(TMP_GUARD_RUN) RELIABURGER_A=1 $(NEXTEST) -E 'binary(a)' || { $(LEFTOVER_CHECK); exit 1; }"):
+            self.root.joinpath('Makefile').write_text(f'test:\n\t{line}\n')
+            with self.assertRaises(c.Invalid):
+                self.w.make_selection(self.root, 'test')
 
     def test_portable_implicit_selection_not_broadened(self):
         selectors, environment = self.w.make_selection(self.root, 'test')
@@ -246,6 +325,20 @@ class WorkflowAssembly(unittest.TestCase):
         self.assertEqual(entry['selector_context'], {'profile': 'ci', 'ignored': 'default', 'default_filter': 'honor'})
         self.assertNotIn('--ignore-default-filter', run)
         self.assertNotIn('--test-threads=2', run)
+
+    def test_a_make_owner_run_logs_every_finished_test_as_it_goes(self):
+        # The ci profile prints only leaks, failures and slow tests. A step
+        # killed at its limit then left four lines in execution.log and no
+        # JUnit, so nothing said what had run or for how long (#3171). A
+        # PASS line per test, with its time, lands in the log as it happens.
+        self.root.joinpath('.config').mkdir()
+        self.root.joinpath('.config/nextest.toml').write_text('synthetic expected config')
+        manifest = {'gates': {'portable-darwin': {'command': ['make', 'test-macos'], 'hosts': ['darwin']}},
+                    'contracts': [{'cases': [{'requires': ['portable-darwin'], 'sources': ['src/contract.rs']}]}]}
+        entry = self.w.entry_from_make(self.root, manifest, 'portable-darwin', 'darwin')
+        run, listed = self.w.gates.commands(entry)
+        self.assertIn('--status-level=pass', run)
+        self.assertNotIn('--status-level=pass', listed)
 
     def test_coverage_and_oci_cannot_be_replaced_by_plain_nextest_entry(self):
         for gate in ['portable-linux', 'oci-interruptions']:

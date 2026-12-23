@@ -12,6 +12,8 @@ import re
 import shlex
 import subprocess
 import sys
+import os
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -179,8 +181,72 @@ class PrebuildChecker(unittest.TestCase):
         self.assertEqual(prebuild_problems(text), [])
 
 
+def recipe_nextest_line(lines):
+    """The one recipe line that runs nextest: the leftover-process check
+    (#3017) puts lines before and after it."""
+    [line] = [line for line in lines if "$(NEXTEST)" in line]
+    return line
+
+
 class MakefilePrebuilds(unittest.TestCase):
     """The real Makefile and demo scripts compile nothing twice."""
+
+    def settings_for(self, goal, **env):
+        """What a recipe of `make GOAL` sees: the test profile's debug info
+        in its environment and the run directory's parent."""
+        environment = {k: v for k, v in os.environ.items()
+                       if k not in ("CARGO_PROFILE_TEST_DEBUG", "RUN_TMP_PARENT", "MAKEFLAGS")}
+        environment.update(env)
+        # A makefile of our own that includes the real one: macOS's make
+        # 3.81 has no --eval.
+        with tempfile.TemporaryDirectory() as directory:
+            probe = Path(directory) / "probe.mk"
+            probe.write_text(f"include {ROOT / 'Makefile'}\n"
+                             'rb-probe:\n\t@echo "[$$CARGO_PROFILE_TEST_DEBUG] $(RUN_TMP_PARENT)"\n')
+            result = subprocess.run(["make", "-s", "-C", str(ROOT), "-f", str(probe), "rb-probe",
+                                     f"MAKECMDGOALS={goal}"],
+                                    env=environment, capture_output=True, text=True, check=True)
+        return result.stdout.strip()
+
+    def test_test_linux_builds_its_tests_with_no_debug_info_before_and_in_nextest(self):
+        # The lib tests' rustc took about 15.5 GiB with full debug info and
+        # was OOM-killed in a 16 GiB VM. The setting is in the environment,
+        # so the --no-run prebuild and nextest build the same thing.
+        self.assertEqual(self.settings_for("test-linux"), "[0] /var/tmp")
+        self.assertEqual(self.settings_for("test-linux", CARGO_PROFILE_TEST_DEBUG="2"), "[2] /var/tmp")
+        self.assertEqual(self.settings_for("test-linux", RUN_TMP_PARENT="/scratch"), "[0] /scratch")
+
+    def test_test_rootless_runc_builds_the_tests_test_linux_runs(self):
+        # CI's 24.04 privileged job runs test-rootless-runc, then test-linux,
+        # on one target directory. With debug info in one and not the other,
+        # test-linux compiled every crate again, about 17 minutes inside its
+        # 20-minute step (#3171). The run directory stays in /tmp: only the
+        # disk-io test, which test-linux runs, needs /var/tmp.
+        self.assertEqual(self.settings_for("test-rootless-runc"), "[0] /tmp")
+
+    def test_targets_that_prebuild_alike_export_the_same_compiler_settings(self):
+        # Two recipes with the same `cargo test --no-run` lines build the same
+        # test binaries only if Make hands them the same compiler settings
+        # too; otherwise the second rebuilds everything the first built.
+        text = (ROOT / "Makefile").read_text()
+        groups = {}
+        for target in targets(text):
+            lines = workflow_assembly.recipe(text, target)
+            prebuild = tuple(line for line in lines if line.startswith("$(CARGO) test --no-run"))
+            if prebuild:
+                groups.setdefault(prebuild, []).append(target)
+        shared = [names for names in groups.values() if len(names) > 1]
+        self.assertIn(["test-linux", "test-rootless-runc"], shared)
+        for names in shared:
+            with self.subTest(targets=names):
+                exports = {name: workflow_assembly.make_exports(ROOT, name) for name in names}
+                self.assertEqual(len({tuple(sorted(e.items())) for e in exports.values()}), 1, exports)
+
+    def test_other_targets_keep_the_defaults(self):
+        # Ubuntu 26.04's /tmp is a tmpfs, where the disk-io throttle test
+        # finds no block device; only test-linux moves off it.
+        self.assertEqual(self.settings_for("test"), "[] /tmp")
+        self.assertEqual(self.settings_for("test-cluster"), "[] /tmp")
 
     def test_no_make_recipe_builds_before_its_tests_with_other_features(self):
         self.assertEqual(prebuild_problems((ROOT / "Makefile").read_text()), [])
@@ -193,7 +259,7 @@ class MakefilePrebuilds(unittest.TestCase):
         lines = workflow_assembly.recipe((ROOT / "Makefile").read_text(), "test-linux")
         self.assertEqual(lines[:2], ["$(CARGO) test --no-run --features ebpf --lib",
                                      "$(CARGO) test --no-run --features ebpf"])
-        self.assertIn("--features ebpf", lines[2].split("$(NEXTEST)", 1)[1])
+        self.assertIn("--features ebpf", recipe_nextest_line(lines).split("$(NEXTEST)", 1)[1])
 
     def test_test_rootless_runc_builds_the_lib_tests_on_their_own_first(self):
         # It is the 24.04 privileged job's first, cold build. On 15 and 20
@@ -205,7 +271,7 @@ class MakefilePrebuilds(unittest.TestCase):
         lines = workflow_assembly.recipe((ROOT / "Makefile").read_text(), "test-rootless-runc")
         self.assertEqual(lines[:2], ["$(CARGO) test --no-run --features ebpf --lib",
                                      "$(CARGO) test --no-run --features ebpf"])
-        self.assertIn("--features ebpf", lines[2].split("$(NEXTEST)", 1)[1])
+        self.assertIn("--features ebpf", recipe_nextest_line(lines).split("$(NEXTEST)", 1)[1])
 
     def test_test_macos_builds_the_lib_tests_on_their_own_first(self):
         # The macos-15 runner has 7 GB. One build of the lib tests beside the
@@ -237,7 +303,7 @@ class MakefilePrebuilds(unittest.TestCase):
         text = (ROOT / "Makefile").read_text()
         self.assertIn("TARGET_DIR = $(or $(CARGO_TARGET_DIR),$(CURDIR)/target)", text.splitlines())
         lines = workflow_assembly.recipe(text, "test-linux")
-        self.assertIn('RELIABURGER_BUN_BINARY="$(TARGET_DIR)/debug/bun"', lines[-1])
+        self.assertIn('RELIABURGER_BUN_BINARY="$(TARGET_DIR)/debug/bun"', recipe_nextest_line(lines))
         self.assertFalse([line for line in text.splitlines() if "$(CURDIR)/target/" in line])
 
     def test_no_script_names_a_binary_in_the_checkouts_target_directory(self):

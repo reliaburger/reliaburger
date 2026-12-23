@@ -13,9 +13,8 @@ use super::apps_cmd::ask_each_node;
 use super::client::BunClient;
 use super::{OutputFormat, RelishError};
 use crate::bun::agent::NodeStatus;
-use crate::bun::summary::{
-    ClusterCapacity, Cordon, DISK_PRESSURE_PERCENT, NodeCapacity, NodeSummary,
-};
+use crate::bun::summary::{ClusterCapacity, DISK_PRESSURE_PERCENT, NodeCapacity, NodeSummary};
+use crate::cluster::cordon::NodeCordon;
 
 /// One node, as `relish nodes` lists it.
 #[derive(Debug, Clone, Serialize)]
@@ -33,10 +32,10 @@ pub struct NodeRow {
     pub disk_percent: Option<f64>,
     /// What the scheduler has committed on it, when the leader said.
     pub allocated: Option<NodeCapacity>,
-    /// Whether a bun upgrade or an OS rollout has cordoned it.
+    /// Whether the cordon record holds it, for any reason (#2106).
     pub cordoned: bool,
-    /// Which of the two cordoned it, when one has.
-    pub cordoned_by: Option<Cordon>,
+    /// Every reason it's cordoned for, with who set each.
+    pub cordoned_by: Vec<NodeCordon>,
     /// Whether a data path is at or above the disk-pressure threshold.
     pub disk_pressure: bool,
     /// Why the node's own answer is missing, when it is.
@@ -160,7 +159,10 @@ pub fn node_rows(
                     .and_then(|u| ratio(u.memory_used_bytes, u.memory_total_bytes)),
                 disk_percent,
                 cordoned: allocated.as_ref().is_some_and(|a| a.cordoned),
-                cordoned_by: allocated.as_ref().and_then(|a| a.cordoned_by),
+                cordoned_by: allocated
+                    .as_ref()
+                    .map(|a| a.cordoned_by.clone())
+                    .unwrap_or_default(),
                 disk_pressure: disk_percent.is_some_and(|p| p >= DISK_PRESSURE_PERCENT),
                 allocated,
                 unanswered,
@@ -281,18 +283,14 @@ pub fn render_nodes(rows: &[NodeRow]) -> String {
     for row in rows {
         let _ = writeln!(out, "{}", format_line(&row_cells(row)));
     }
-    let cordons: Vec<(&NodeRow, Cordon)> = rows
-        .iter()
-        .filter_map(|row| row.cordoned_by.map(|cordon| (row, cordon)))
-        .collect();
-    if !cordons.is_empty() {
+    let cordoned: Vec<&NodeRow> = rows.iter().filter(|r| !r.cordoned_by.is_empty()).collect();
+    if !cordoned.is_empty() {
         out.push('\n');
-        for (row, cordon) in cordons {
-            let (what, more) = cordon.describe();
+        for row in cordoned {
             let _ = writeln!(
                 out,
-                "{} is cordoned by {what}: it takes no new work ({more})",
-                row.status.node_id
+                "{}",
+                cordon_line(&row.status.node_id, &row.cordoned_by)
             );
         }
     }
@@ -311,10 +309,32 @@ pub fn render_nodes(rows: &[NodeRow]) -> String {
     out
 }
 
+/// One line for a cordoned node: every reason, who set each and when, and
+/// the commands that say more.
+pub(crate) fn cordon_line(node: &str, marks: &[NodeCordon]) -> String {
+    let reasons: Vec<String> = marks
+        .iter()
+        .map(|mark| {
+            let (what, _) = mark.reason.describe();
+            let seconds = mark.set_at_unix_ms / 1000;
+            let when = super::commands::rfc3339(seconds).unwrap_or_else(|| seconds.to_string());
+            format!("{what} (set by {} at {when})", mark.set_by)
+        })
+        .collect();
+    let mut commands: Vec<&str> = marks.iter().map(|mark| mark.reason.describe().1).collect();
+    commands.dedup();
+    format!(
+        "{node} is cordoned by {}: it takes no new work ({})",
+        reasons.join(" and by "),
+        commands.join(", ")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bun::summary::{NodeCouncilView, NodeUsage};
+    use crate::cluster::cordon::CordonReason;
 
     fn member(name: &str, state: &str, leader: bool) -> NodeStatus {
         NodeStatus {
@@ -353,7 +373,35 @@ mod tests {
         }
     }
 
-    fn capacity(name: &str, cordoned_by: Option<Cordon>) -> NodeCapacity {
+    fn mark(reason: CordonReason, set_by: &str) -> NodeCordon {
+        NodeCordon {
+            reason,
+            set_by: set_by.to_string(),
+            // 19 December 2026, 10:00 UTC.
+            set_at_unix_ms: 1_797_674_400_000,
+        }
+    }
+
+    /// #2106: a node cordoned for two reasons names both, with who set
+    /// each, on one line.
+    #[test]
+    fn a_node_cordoned_for_two_reasons_names_both() {
+        let line = cordon_line(
+            "node-2",
+            &[
+                mark(CordonReason::Operator, "alice"),
+                mark(CordonReason::Fault, "node-drain fault 3"),
+            ],
+        );
+        assert_eq!(
+            line,
+            "node-2 is cordoned by an operator (set by alice at 2026-12-19T10:00:00Z) and by \
+             a node-drain fault (set by node-drain fault 3 at 2026-12-19T10:00:00Z): it takes no \
+             new work (relish nodes, relish fault list)"
+        );
+    }
+
+    fn capacity(name: &str, cordoned_by: Vec<NodeCordon>) -> NodeCapacity {
         NodeCapacity {
             node: name.to_string(),
             cpu_allocated_millicores: 3_000,
@@ -362,7 +410,7 @@ mod tests {
             memory_total_mb: 8_192,
             gpu_allocated: 0,
             gpu_total: 0,
-            cordoned: cordoned_by.is_some(),
+            cordoned: !cordoned_by.is_empty(),
             cordoned_by,
         }
     }
@@ -383,9 +431,9 @@ mod tests {
             &[("node-3".to_string(), "no answer in 3 s".to_string())],
             Some(&ClusterCapacity {
                 nodes: vec![
-                    capacity("node-1", None),
-                    capacity("node-2", None),
-                    capacity("node-4", Some(Cordon::Upgrade)),
+                    capacity("node-1", Vec::new()),
+                    capacity("node-2", Vec::new()),
+                    capacity("node-4", vec![mark(CordonReason::Upgrade, "upgrade up-1")]),
                 ],
                 not_reporting: vec!["node-3".to_string()],
             }),
@@ -434,8 +482,11 @@ mod tests {
             &[],
             Some(&ClusterCapacity {
                 nodes: vec![
-                    capacity("node-1", None),
-                    capacity("node-2", Some(Cordon::OsRollout)),
+                    capacity("node-1", Vec::new()),
+                    capacity(
+                        "node-2",
+                        vec![mark(CordonReason::OsRollout, "OS rollout os-1")],
+                    ),
                 ],
                 not_reporting: Vec::new(),
             }),
@@ -446,7 +497,10 @@ mod tests {
     fn a_node_the_os_rollout_cordoned_says_so() {
         let rows = os_rollout_fixture();
         assert!(rows[0].is_unhealthy(), "a cordoned node needs looking at");
-        assert_eq!(rows[0].cordoned_by, Some(Cordon::OsRollout));
+        assert_eq!(
+            rows[0].cordoned_by,
+            [mark(CordonReason::OsRollout, "OS rollout os-1")]
+        );
         insta::assert_snapshot!(render_nodes(&rows));
     }
 
@@ -456,9 +510,14 @@ mod tests {
         let value = serde_json::to_value(&rows).unwrap();
         assert_eq!(value[0]["node_id"], "node-2");
         assert_eq!(value[0]["cordoned"], true);
-        assert_eq!(value[0]["cordoned_by"], "os_rollout");
-        assert_eq!(value[0]["allocated"]["cordoned_by"], "os_rollout");
-        assert_eq!(value[1]["cordoned_by"], serde_json::Value::Null);
+        let marks = serde_json::json!([{
+            "reason": "os_rollout",
+            "set_by": "OS rollout os-1",
+            "set_at_unix_ms": 1_797_674_400_000_u64,
+        }]);
+        assert_eq!(value[0]["cordoned_by"], marks);
+        assert_eq!(value[0]["allocated"]["cordoned_by"], marks);
+        assert_eq!(value[1]["cordoned_by"], serde_json::json!([]));
         insta::assert_snapshot!(yaml_serde::to_string(&rows).unwrap());
     }
 

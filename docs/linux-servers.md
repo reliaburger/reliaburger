@@ -366,8 +366,11 @@ sudo systemctl status reliaburger.service
 ### 3.4 Mint the administrator token
 
 `/etc/reliaburger/` is readable by root only (`0700`), so first copy the public
-root CA certificate somewhere your own user can read it. Then mint the first
-admin token and save it straight into a private file:
+root CA certificate somewhere your own user can read it. `systemctl` calls Bun
+active a few seconds before its API listens, so wait until the API answers;
+`relish token create` doesn't retry, and fails with a connection error if you
+run it too soon. Then mint the first admin token and save it straight into a
+private file:
 
 ```sh
 # The public Root CA certificate, for non-root CLI use
@@ -377,6 +380,12 @@ sudo install -m 0644 -o "$(id -u)" -g "$(id -g)" \
 
 export RELIABURGER_CA_CERT="$HOME/.reliaburger/root-ca.crt"
 export RELIABURGER_ENDPOINT="https://127.0.0.1:9117"
+
+# Wait up to two minutes for Bun's API to answer
+for attempt in $(seq 60); do
+  curl -s --cacert "$RELIABURGER_CA_CERT" -o /dev/null https://127.0.0.1:9117/v1/health && break
+  sleep 2
+done
 
 # relish prints the token once, on stdout; keep it owner-only
 relish token create --name admin --role admin \

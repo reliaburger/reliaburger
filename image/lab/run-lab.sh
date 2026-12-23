@@ -293,11 +293,25 @@ step_install(){ L=results/00-laptop.log
     log "marked installed: from now on start-netboot-install.sh refuses to run"
     ask "Stop start-netboot-install.sh (Ctrl-C) and run  $D/start-netboot.sh  in its place (no wipe)" || return 1; }
 
+# operator_key: the lab's operator key for bun upgrades (#3101), made on the
+# first claim and kept in <lab-dir>/operator-key; prints its public half. The
+# claim puts that in every node's [upgrades] external_signing_key, and
+# countersign-bun.sh signs a bun with the private half for
+# `relish upgrade start --binary`. It never leaves this Mac: no image, CI run
+# or release trusts it.
+operator_key(){
+    if [ ! -s "$D/operator-key/release.pub" ]; then
+        ./relish dev keygen --out "$D/operator-key" >> "$L" 2>&1 || { log "relish dev keygen failed"; return 1; }
+    fi
+    cat "$D/operator-key/release.pub"
+}
+
 step_claim(){ L=results/02-claim.log
-    local out rc n
-    log "claim with --trust-lan (isolated lab)"
+    local out rc n key
+    key=$(operator_key) && [ -n "$key" ] || return 1
+    log "claim with --trust-lan (isolated lab); bun upgrades countersigned with the operator key $key"
     out=$(./relish machines claim "$D/cluster" --create --name "$LAB_NAME" --faults --operator "$LAB_ROUTER" --network "$LAB_NETWORK" \
-        --ssh-key "$LAB_SSH_KEY" --trust-lan --yes "${IPS[@]}" 2>&1); rc=$?
+        --ssh-key "$LAB_SSH_KEY" --external-signing-key "$key" --trust-lan --yes "${IPS[@]}" 2>&1); rc=$?
     echo "$out" >> "$L"; tail -20 <<<"$out"
     [ $rc = 0 ] || { verdict fail "relish machines claim exited $rc"; return 1; }
     sleep 20; log "post-claim checks"

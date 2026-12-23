@@ -402,10 +402,18 @@ and adoption records. If any step fails, Bun reports the error and keeps
 ownership, so the cleanup can be retried; it never reports Stopped for a
 workload it can't prove has stopped. Rolling and blue-green deployments keep
 both generations when the old one's exit is uncertain, and a rollout that fails
-never ends with fewer replicas than it started with. In a cluster a spec change
-reaches one node at a time, and a spec whose rollout fails is marked
-`RolloutFailed` instead of being retried. A failed final kernel
+never ends with fewer replicas than it started with. In a cluster the leader
+rolls a spec change out within one surge and unavailable budget for the whole
+app, held in Raft, and a spec whose rollout fails is marked `RolloutFailed`
+instead of being retried. A failed final kernel
 backend publication is a deployment error, and the running workload stays owned.
+
+On the 0.4.1 train, `relish move NAMESPACE/APP --to NODE` moves one replica
+with no managed volume to another node, cold: the source writes a fence to
+its disk and stops the replica before the target may start it, so it never
+runs twice, and it keeps its name, service and DNS. `relish move status` and
+`relish move cancel` follow and stop moves; carrying volumes comes next
+([manual](manual/12_operations.md#moving-a-replica-to-another-node), #657).
 
 Each runtime confirmation step (accepting a stop request, accepting a
 force-kill, and reporting exit after the kill) has its own deadline, separate
@@ -1162,7 +1170,17 @@ refused and 5 for anything else, in every output format. `-o json` prints the ag
 envelope. The lists live in `relish apps` (one row per app, problems first;
 `relish apps NAME` or `--instances` for instances, and `relish apps NAME
 --spec` for an app's spec with its secrets left out) and `relish nodes`
-(version, usage and allocation per node); both filter with `--unhealthy`.
+(version, usage and allocation per node, and every reason a node is cordoned
+with who set it, from the council's one cordon record); both filter with
+`--unhealthy`.
+
+`relish cordon NODE` keeps new work off a node, and `relish drain NODE`
+empties it for maintenance: each replica's replacement starts on another node
+before the old one stops, so no app drops below its replica count less its
+`max_unavailable` (counted in one ledger with the app's rolling deploys), while
+an app whose data lives on the node blocks the drain by name (`--force` stops it and leaves its data). `relish drain status NODE`
+says what's moving, blocked or stopped, and `relish uncordon NODE` puts the
+node back. A timed-out drain leaves the node cordoned and stops nothing.
 
 `relish agent` is the family for LLM agents: every command prints one
 `relish.agent/v2` JSON envelope within a byte budget, never prompts, and exits
@@ -1709,6 +1727,8 @@ In a cluster the scheduler places every replica that fits, spreading an app's re
 
 A managed volume stays on its node, and so does its app: restarting Bun, rebooting or losing the node from gossip never moves it to a node with an empty volume. While its node is away the app waits, `relish apps` and `relish inspect` name the node, and `relish wtf` reports it as critical. `relish decommission-node <node> --workloads-stopped --reason <why>` (or new `placement.required` labels) is the explicit way to move it, onto a new, empty volume.
 
+`relish stop` and `relish delete` keep an app's managed volumes. `relish volumes` lists every managed volume on every node with its size and whether an app still claims it, and `relish wtf` warns about each one no app owns (`volume-orphaned`). `relish volumes delete <app> <mount-path> -n <ns> --node <node>` removes one, for good, after asking (`--yes` skips the question, and is needed with `-o json` or without a terminal): only a volume Bun made, named exactly, that no app is placed with, waits for room with or declares without a recorded home, and only by a Deployer in its namespace. A stopped app's volume may be removed too; the app then starts on an empty volume. Each removal is audited as `volume.removed`.
+
 An app that serves Prometheus metrics declares where, and every node scrapes its own instances of it (no Prometheus install needed):
 
 ```toml
@@ -2027,7 +2047,8 @@ Node-level faults have a separate privilege boundary. The caller must be an
 Admin, `[testing].allowed_operations` must contain `"alter_node_state"`, and
 the command must include `--acknowledge` and a non-zero duration. `node-drain`
 publishes not-ready evidence so the scheduler moves placements while cluster
-traffic stays live. `node-kill` closes gossip, Raft and reporting traffic;
+traffic stays live, and cordons the node in the council's cordon record until
+the fault is released. `node-kill` closes gossip, Raft and reporting traffic;
 `--containers` also kills local workloads. Both reverse on expiry. A manual
 clear needs the owning node because fault IDs are node-local:
 `relish fault clear <id> --node <node>`. Once peers have removed

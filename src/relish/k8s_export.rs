@@ -706,14 +706,23 @@ fn export_namespace(
 /// (#1121). `None` when it sets neither, so the pod keeps Kubernetes'
 /// defaults, which are the same as Reliaburger's.
 fn stop_lifecycle(app: &AppSpec) -> Option<Lifecycle> {
-    if app.stop_signal.is_none() && app.pre_stop.is_empty() {
+    lifecycle_of(app.stop_signal, &app.pre_stop)
+}
+
+/// A stop signal and pre-stop command as a container lifecycle: an app's
+/// or a sidecar's own (#1315). `None` when neither is set.
+fn lifecycle_of(
+    stop_signal: Option<crate::grill::stop::StopSignal>,
+    pre_stop: &[String],
+) -> Option<Lifecycle> {
+    if stop_signal.is_none() && pre_stop.is_empty() {
         return None;
     }
     Some(Lifecycle {
-        stop_signal: app.stop_signal.map(String::from),
-        pre_stop: (!app.pre_stop.is_empty()).then(|| LifecycleHandler {
+        stop_signal: stop_signal.map(String::from),
+        pre_stop: (!pre_stop.is_empty()).then(|| LifecycleHandler {
             exec: Some(ExecAction {
-                command: Some(app.pre_stop.clone()),
+                command: Some(pre_stop.to_vec()),
             }),
             ..LifecycleHandler::default()
         }),
@@ -863,6 +872,23 @@ fn sidecar_container(
 ) -> Container {
     let mut env = app.env.clone();
     env.extend(sidecar.env.clone());
+    // Kubernetes has one grace per pod and bounds preStop by it, so a
+    // sidecar's own grace and pre-stop bound have nowhere to go (#1315).
+    let path = format!("app.{app_name}.sidecar.{}", sidecar.name);
+    if let Some(grace) = sidecar.stop_grace {
+        report.unsupported.push(format!(
+            "[{path}] stop_grace = \"{}\" — Kubernetes has one terminationGracePeriodSeconds \
+             for the whole pod",
+            String::from(grace)
+        ));
+    }
+    if let Some(timeout) = sidecar.pre_stop_timeout {
+        report.unsupported.push(format!(
+            "[{path}] pre_stop_timeout = \"{}\" — Kubernetes bounds preStop by \
+             terminationGracePeriodSeconds instead",
+            String::from(timeout)
+        ));
+    }
     Container {
         name: sidecar.name.clone(),
         image: sidecar.image.clone().or_else(|| app.image.clone()),
@@ -875,6 +901,7 @@ fn sidecar_container(
         ),
         resources: resource_requirements(sidecar.memory.as_ref(), sidecar.cpu.as_ref(), None),
         restart_policy: Some("Always".to_string()),
+        lifecycle: lifecycle_of(sidecar.stop_signal, &sidecar.pre_stop),
         ..Container::default()
     }
 }

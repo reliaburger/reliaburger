@@ -464,6 +464,21 @@ impl StateMachineInner {
                 reason: "placement targets a retired node identity".into(),
             });
         }
+        // A replica a move holds stays where the move has it (#657): a pass
+        // may drop it (a stop or a scale-in), never place it elsewhere.
+        for replica in self.state.moves.held_of(&decision.app_id) {
+            let placed = decision
+                .placements
+                .iter()
+                .find(|placement| placement.ordinal == replica.ordinal);
+            if let Some(placement) = placed
+                && self.placed_on(replica).as_ref() != Some(&placement.node_id)
+            {
+                return Some(CouncilResponse::Refused {
+                    reason: format!("{replica} is held by a move; it stays where the move has it"),
+                });
+            }
+        }
         // An instance is named after its ordinal, so two placements
         // sharing one would give two replicas the same id (#398).
         let mut ordinals = std::collections::HashSet::new();
@@ -515,6 +530,134 @@ impl StateMachineInner {
                 });
             }
             lease.placements = owners;
+        }
+        None
+    }
+
+    /// What desired state says about a move's app, for its admission.
+    fn move_admission(&self, change: &crate::moves::MoveChange) -> crate::moves::Admission {
+        let (replica, target) = match change {
+            crate::moves::MoveChange::Request {
+                replica, target, ..
+            } => (replica.clone(), Some(target.clone())),
+            crate::moves::MoveChange::Advance { id, .. }
+            | crate::moves::MoveChange::Cancel { id, .. }
+            | crate::moves::MoveChange::Resolve { id, .. }
+            | crate::moves::MoveChange::RecoveryRequired { id, .. } => {
+                match self.state.moves.records.get(id) {
+                    Some(record) => (record.replica.clone(), Some(record.target.clone())),
+                    None => (
+                        crate::moves::Replica {
+                            app: crate::meat::types::AppId::new("", ""),
+                            ordinal: 0,
+                        },
+                        None,
+                    ),
+                }
+            }
+        };
+        let spec = self.state.apps.get(&replica.app);
+        crate::moves::Admission {
+            placed_on: self.placed_on(&replica),
+            spec_fingerprint: spec.map(crate::meat::deploy_types::rollout_fingerprint),
+            managed_volumes: spec
+                .is_some_and(|spec| spec.volumes.iter().any(|volume| volume.source.is_none())),
+            host_paths: spec.is_some_and(crate::cluster::orchestrate::has_host_path_volume),
+            daemon_set: spec
+                .is_some_and(|spec| matches!(spec.replicas, crate::config::Replicas::DaemonSet)),
+            target_retired: target.as_ref().is_some_and(|target| {
+                self.state
+                    .security_state
+                    .crl
+                    .retired_nodes
+                    .contains_key(&target.0)
+            }),
+            target_cordoned: target
+                .as_ref()
+                .is_some_and(|target| self.state.cordons.is_cordoned(&target.0)),
+            rollout_in_flight: crate::moves::rollout_in_flight(&self.state, &replica.app),
+            max_unavailable: spec.map_or(1, |spec| {
+                crate::meat::deploy_types::DeployConfig::for_app(spec).max_unavailable
+            }),
+        }
+    }
+
+    /// The node a replica's ordinal is placed on, if it is.
+    fn placed_on(&self, replica: &crate::moves::Replica) -> Option<crate::meat::NodeId> {
+        self.state
+            .scheduling
+            .get(&replica.app)?
+            .iter()
+            .find(|placement| placement.ordinal == replica.ordinal)
+            .map(|placement| placement.node_id.clone())
+    }
+
+    /// Apply a move change (#657). Activation places the replica on its
+    /// target in the same entry, and only while the replica is still placed
+    /// on its source: a stop or scale-in that took it away first leaves
+    /// nothing to activate.
+    fn apply_move(&mut self, change: &crate::moves::MoveChange) -> Option<CouncilResponse> {
+        if let crate::moves::MoveChange::Advance {
+            id,
+            to: crate::moves::MovePhase::ActivationAuthorised,
+            ..
+        } = change
+            && let Some(record) = self.state.moves.records.get(id)
+            && record.phase == crate::moves::MovePhase::StateReady
+        {
+            let replica = record.replica.clone();
+            let source = record.source.clone();
+            if self.placed_on(&replica).as_ref() != Some(&source) {
+                return Some(CouncilResponse::Refused {
+                    reason: format!(
+                        "{replica} is no longer placed on {source}, so move {id} can't activate"
+                    ),
+                });
+            }
+            // Never place a replica on a node that can't take it (#657
+            // review, H3): a retired target would also make every later
+            // placement pass of the app refused whole.
+            let target = record.target.clone();
+            if self
+                .state
+                .security_state
+                .crl
+                .retired_nodes
+                .contains_key(&target.0)
+                || self.state.cordons.is_cordoned(&target.0)
+            {
+                return Some(CouncilResponse::Refused {
+                    reason: format!(
+                        "target {target} is retired or cordoned, so move {id} can't activate"
+                    ),
+                });
+            }
+        }
+        let admission = self.move_admission(change);
+        let applied = match self.state.moves.apply(change, &admission) {
+            Ok(applied) => applied,
+            Err(refusal) => {
+                return Some(CouncilResponse::Refused {
+                    reason: refusal.to_string(),
+                });
+            }
+        };
+        if let crate::moves::Applied::Activated { replica, target } = applied {
+            let mut placements = self
+                .state
+                .scheduling
+                .get(&replica.app)
+                .cloned()
+                .unwrap_or_default();
+            for placement in &mut placements {
+                if placement.ordinal == replica.ordinal {
+                    placement.node_id = target.clone();
+                }
+            }
+            self.write_scheduling_decision(&crate::meat::SchedulingDecision {
+                app_id: replica.app.clone(),
+                placements,
+            });
         }
         None
     }
@@ -627,6 +770,268 @@ impl StateMachineInner {
             .then(|| format!("OS rollout {} has already run", start.rollout_id))
     }
 
+    /// Write the bun upgrade's marks in the cordon record (#2106): the nodes
+    /// the active run is swapping, or none. Called in every entry that
+    /// changes the run, so the marks move with it.
+    fn sync_upgrade_cordons(&mut self) {
+        let (holders, set_by) = match &self.state.active_upgrade {
+            Some(upgrade) => (
+                self.without_retired(upgrade.cordoned_nodes()),
+                crate::cluster::cordon::upgrade_setter(&upgrade.upgrade_id),
+            ),
+            None => Default::default(),
+        };
+        self.state.cordons.sync_reason(
+            crate::cluster::cordon::CordonReason::Upgrade,
+            &holders,
+            &set_by,
+        );
+    }
+
+    /// Write the OS rollout's marks, the same way: the nodes a running
+    /// rollout is draining or updating.
+    fn sync_os_rollout_cordons(&mut self) {
+        let (holders, set_by) = match &self.state.os_rollout {
+            Some(rollout) => (
+                self.without_retired(rollout.cordoned_nodes()),
+                crate::cluster::cordon::os_rollout_setter(&rollout.rollout_id),
+            ),
+            None => Default::default(),
+        };
+        self.state.cordons.sync_reason(
+            crate::cluster::cordon::CordonReason::OsRollout,
+            &holders,
+            &set_by,
+        );
+    }
+
+    /// Write the node-drain fault's mark: the target of the reserved
+    /// node-drain fault, if one holds the cluster's node-chaos slot. The
+    /// mark lasts until the leader releases the slot, after the node has
+    /// reversed the fault.
+    fn sync_fault_cordons(&mut self) {
+        let drain = self
+            .state
+            .node_fault_reservations
+            .active
+            .as_ref()
+            .filter(|grant| {
+                matches!(
+                    grant.request.fault_type,
+                    crate::smoker::types::FaultType::NodeDrain
+                )
+            });
+        let (holders, set_by) = match drain {
+            Some(grant) => {
+                // The grant carries when it ends, stamped by the leader that
+                // granted it; less its duration, that's when it started.
+                let duration_ms =
+                    u64::try_from(grant.request.duration.as_millis()).unwrap_or(u64::MAX);
+                let started_unix_ms = grant.cleanup_after_unix_ms.saturating_sub(duration_ms);
+                (
+                    self.without_retired(
+                        grant
+                            .request
+                            .target_node
+                            .iter()
+                            .map(|node| (node.clone(), started_unix_ms))
+                            .collect(),
+                    ),
+                    crate::cluster::cordon::fault_setter(grant.sequence),
+                )
+            }
+            None => Default::default(),
+        };
+        self.state.cordons.sync_reason(
+            crate::cluster::cordon::CordonReason::Fault,
+            &holders,
+            &set_by,
+        );
+    }
+
+    /// Make the cordon record's drain marks match the drain records: each
+    /// draining node cordoned for `Drain`, set by whoever started its
+    /// drain, and no other node (#656).
+    fn sync_drain_cordons(&mut self) {
+        use crate::cluster::cordon::CordonReason;
+        let released: Vec<String> = self
+            .state
+            .cordons
+            .holding(CordonReason::Drain)
+            .filter(|node| !self.state.drains.contains_key(*node))
+            .map(str::to_string)
+            .collect();
+        for node in released {
+            self.state.cordons.clear(&node, CordonReason::Drain);
+        }
+        for (node, record) in &self.state.drains {
+            self.state.cordons.set(
+                node,
+                CordonReason::Drain,
+                &record.set_by,
+                record.started_at_unix_secs.saturating_mul(1000),
+            );
+        }
+        self.drop_ended_drain_steps();
+    }
+
+    /// Drop the replica steps of drains that have ended (#3098), so a step
+    /// never outlives its drain and no leader has to release it. Called
+    /// with the cordon marks, whenever the drain records change.
+    fn drop_ended_drain_steps(&mut self) {
+        use crate::meat::deploy_types::StepHolder;
+        let drains = &self.state.drains;
+        // Look before writing: the rollout records are shared with every
+        // reader's copy of the state, and a write copies them.
+        let ended: Vec<crate::meat::types::AppId> = self
+            .state
+            .rollouts
+            .iter()
+            .filter(|(_, rollouts)| {
+                rollouts.relocating.iter().any(|step| {
+                    step.holder == StepHolder::Drain && !drains.contains_key(&step.from)
+                })
+            })
+            .map(|(app_id, _)| app_id.clone())
+            .collect();
+        for app_id in ended {
+            if let Some(rollouts) = self.state.rollouts.get_mut(&app_id) {
+                rollouts.drop_ended_drains(|node| drains.contains_key(node));
+            }
+        }
+    }
+
+    /// Why `advance`'s drain steps can't be granted, if they can't: each
+    /// names a replica committed on a node that is being drained. The
+    /// leader planned from a state that may have moved on since: the drain
+    /// ended, or a pass moved the replica.
+    fn refuse_drain_steps(
+        &self,
+        advance: &crate::meat::deploy_types::RolloutAdvance,
+    ) -> Option<String> {
+        use crate::meat::deploy_types::StepHolder;
+        let placements = self.state.scheduling.get(&advance.app_id);
+        for step in &advance.relocate {
+            if step.holder != StepHolder::Drain {
+                continue;
+            }
+            if !self.state.drains.contains_key(&step.from) {
+                return Some(format!("node {} is not being drained", step.from));
+            }
+            let placed = placements.is_some_and(|placements| {
+                placements
+                    .iter()
+                    .any(|p| p.ordinal == step.ordinal && p.node_id.0 == step.from)
+            });
+            if !placed {
+                return Some(format!(
+                    "replica {} is not on node {}",
+                    step.ordinal, step.from
+                ));
+            }
+        }
+        None
+    }
+
+    /// Why a mark naming `node_id`, set by `set_by` at `set_at_unix_ms`,
+    /// can't be written: the checks an operator's cordon and a drain share.
+    /// `set_by` is printed in `relish nodes` and the timeline, so a control
+    /// character in it could rewrite the operator's terminal.
+    fn refuse_mark(&self, node_id: &str, set_by: &str, set_at_unix_ms: u64) -> Option<String> {
+        use crate::cluster::cordon::{MAX_CORDONED_NODES, MAX_SET_BY_BYTES};
+        if let Err(refusal) = crate::cluster::retirement::validate_node_id(node_id) {
+            return Some(refusal.into());
+        }
+        if set_by.is_empty()
+            || set_by.len() > MAX_SET_BY_BYTES
+            || set_by.chars().any(char::is_control)
+        {
+            return Some(format!(
+                "a cordon names who set it, in at most {MAX_SET_BY_BYTES} bytes \
+                 with no control characters"
+            ));
+        }
+        if set_at_unix_ms == 0 {
+            return Some("a cordon says when it was set".into());
+        }
+        if !self.state.cordons.is_cordoned(node_id)
+            && self.state.cordons.len() >= MAX_CORDONED_NODES
+        {
+            return Some(format!(
+                "the cordon record holds {MAX_CORDONED_NODES} nodes"
+            ));
+        }
+        if self
+            .state
+            .security_state
+            .crl
+            .retired_nodes
+            .contains_key(node_id)
+        {
+            return Some(format!("node {node_id} is retired"));
+        }
+        None
+    }
+
+    /// Why a drain can't start, if it can't: the checks every mark gets,
+    /// and a timeout within bounds.
+    fn refuse_drain_start(
+        &self,
+        node_id: &str,
+        set_by: &str,
+        started_at_unix_secs: u64,
+        timeout_secs: u64,
+    ) -> Option<String> {
+        if let Some(refusal) =
+            self.refuse_mark(node_id, set_by, started_at_unix_secs.saturating_mul(1000))
+        {
+            return Some(refusal);
+        }
+        if timeout_secs == 0 || timeout_secs > crate::cluster::drain::MAX_TIMEOUT_SECS {
+            return Some(format!(
+                "a drain's timeout is between 1 second and {} seconds",
+                crate::cluster::drain::MAX_TIMEOUT_SECS
+            ));
+        }
+        None
+    }
+
+    /// `holders` less any retired node. A decommissioned node takes no work
+    /// at all, and its marks went with it; a run that still lists it mustn't
+    /// put them back on its next step.
+    fn without_retired(
+        &self,
+        mut holders: std::collections::BTreeMap<String, u64>,
+    ) -> std::collections::BTreeMap<String, u64> {
+        holders.retain(|node, _| {
+            !self
+                .state
+                .security_state
+                .crl
+                .retired_nodes
+                .contains_key(node)
+        });
+        holders
+    }
+
+    /// Why a direct cordon write is refused, if it is.
+    fn refuse_cordon_write(
+        &self,
+        node_id: &str,
+        reason: crate::cluster::cordon::CordonReason,
+    ) -> Option<String> {
+        if let Err(refusal) = crate::cluster::retirement::validate_node_id(node_id) {
+            return Some(refusal.into());
+        }
+        if !reason.set_directly() {
+            let (owner, command) = reason.describe();
+            return Some(format!(
+                "the {reason} cordon belongs to {owner}, which sets and clears it ({command})"
+            ));
+        }
+        None
+    }
+
     fn apply_request_at(
         &mut self,
         request: &RaftRequest,
@@ -733,11 +1138,81 @@ impl StateMachineInner {
                 if let Err(reason) = self.state.node_fault_reservations.reserve(reservation) {
                     return Some(CouncilResponse::Refused { reason });
                 }
+                self.sync_fault_cordons();
             }
             RaftRequest::ReleaseNodeFault { sequence } => {
                 if let Err(reason) = self.state.node_fault_reservations.release(*sequence) {
                     return Some(CouncilResponse::Refused { reason });
                 }
+                self.sync_fault_cordons();
+            }
+            RaftRequest::Cordon {
+                node_id,
+                reason,
+                set_by,
+                set_at_unix_ms,
+            } => {
+                if let Some(refusal) = self
+                    .refuse_cordon_write(node_id, *reason)
+                    .or_else(|| self.refuse_mark(node_id, set_by, *set_at_unix_ms))
+                {
+                    return Some(CouncilResponse::Refused { reason: refusal });
+                }
+                self.state
+                    .cordons
+                    .set(node_id, *reason, set_by, *set_at_unix_ms);
+            }
+            RaftRequest::Uncordon { node_id, reason } => {
+                if let Some(refusal) = self.refuse_cordon_write(node_id, *reason) {
+                    return Some(CouncilResponse::Refused { reason: refusal });
+                }
+                self.state.cordons.clear(node_id, *reason);
+                // The operator's uncordon puts the node back into service,
+                // so it ends the node's drain in the same entry.
+                if *reason == crate::cluster::cordon::CordonReason::Operator
+                    && self.state.drains.remove(node_id).is_some()
+                {
+                    self.sync_drain_cordons();
+                }
+            }
+            RaftRequest::DrainStart {
+                node_id,
+                set_by,
+                started_at_unix_secs,
+                timeout_secs,
+                force,
+            } => {
+                if let Some(refusal) =
+                    self.refuse_drain_start(node_id, set_by, *started_at_unix_secs, *timeout_secs)
+                {
+                    return Some(CouncilResponse::Refused { reason: refusal });
+                }
+                // A replica a forced drain stopped stays stopped until the
+                // drain ends, even if the drain is started again unforced.
+                let mut forced_stops = self
+                    .state
+                    .drains
+                    .get(node_id)
+                    .map(|record| record.forced_stops.clone())
+                    .unwrap_or_default();
+                if *force {
+                    for stop in crate::cluster::drain::forced_stops(&self.state, node_id) {
+                        if !forced_stops.contains(&stop) {
+                            forced_stops.push(stop);
+                        }
+                    }
+                }
+                self.state.drains.insert(
+                    node_id.clone(),
+                    crate::cluster::drain::DrainRecord {
+                        set_by: set_by.clone(),
+                        started_at_unix_secs: *started_at_unix_secs,
+                        timeout_secs: *timeout_secs,
+                        force: *force,
+                        forced_stops,
+                    },
+                );
+                self.sync_drain_cordons();
             }
             RaftRequest::AppSpec { app_id, spec } => {
                 if self
@@ -1583,6 +2058,41 @@ impl StateMachineInner {
                 }
                 rollouts.release(spec);
             }
+            RaftRequest::RolloutsAdvanced { advances } => {
+                let mut refused = Vec::new();
+                for advance in advances {
+                    let current = self
+                        .state
+                        .apps
+                        .get(&advance.app_id)
+                        .map(crate::meat::deploy_types::rollout_fingerprint);
+                    let Some(current) = current else {
+                        refused.push(format!("{}: no such app", advance.app_id));
+                        continue;
+                    };
+                    if let Some(refusal) = self.refuse_drain_steps(advance) {
+                        refused.push(format!("{}: {refusal}", advance.app_id));
+                        continue;
+                    }
+                    let mut rollouts = self
+                        .state
+                        .rollouts
+                        .get(&advance.app_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    match rollouts.advance(advance, &current) {
+                        Ok(()) => {
+                            self.state.rollouts.insert(advance.app_id.clone(), rollouts);
+                        }
+                        Err(error) => refused.push(format!("{}: {error}", advance.app_id)),
+                    }
+                }
+                if !refused.is_empty() {
+                    return Some(CouncilResponse::Refused {
+                        reason: format!("rollout advances refused: {}", refused.join("; ")),
+                    });
+                }
+            }
             RaftRequest::QuotaBlocked { blocked } => {
                 // Only apps still in desired state: a delete committed after
                 // the leader planned must not leave a ghost reason behind.
@@ -1616,6 +2126,7 @@ impl StateMachineInner {
                     }
                 }
                 self.state.active_upgrade = Some(*state.clone());
+                self.sync_upgrade_cordons();
             }
             RaftRequest::UpgradeUpdate { state } => {
                 // Progress only: the run must still be the active one. The
@@ -1637,6 +2148,7 @@ impl StateMachineInner {
                     });
                 }
                 self.state.active_upgrade = Some(*state.clone());
+                self.sync_upgrade_cordons();
             }
             RaftRequest::UpgradeClear { upgrade_id } => {
                 if let Some(active) = self.state.active_upgrade.take() {
@@ -1650,6 +2162,7 @@ impl StateMachineInner {
                         self.state.active_upgrade = Some(active);
                     }
                 }
+                self.sync_upgrade_cordons();
             }
             RaftRequest::OsRolloutStart { rollout, replaces } => {
                 if let Some(reason) = self.refuse_os_rollout_start(rollout, replaces.as_ref()) {
@@ -1667,6 +2180,7 @@ impl StateMachineInner {
                     }
                 }
                 self.state.os_rollout = Some(*rollout.clone());
+                self.sync_os_rollout_cordons();
             }
             RaftRequest::OsRolloutUpdate { rollout } => {
                 // Progress only, as for a bun upgrade: the leader's loop
@@ -1682,6 +2196,7 @@ impl StateMachineInner {
                     });
                 }
                 self.state.os_rollout = Some(*rollout.clone());
+                self.sync_os_rollout_cordons();
             }
             RaftRequest::CouncilSize { voters } => {
                 self.state.council_size = Some(*voters);
@@ -1697,6 +2212,7 @@ impl StateMachineInner {
                         self.state.os_rollout = Some(active);
                     }
                 }
+                self.sync_os_rollout_cordons();
             }
             RaftRequest::TaskArray(write) => {
                 use crate::meat::task_array_store::TaskArrayWrite;
@@ -2863,6 +3379,17 @@ impl StateMachineInner {
                     .active
                     .take()
                     .map(|active| active.sequence);
+                self.sync_fault_cordons();
+                // A retired node takes no work at all, so no cordon on it
+                // says anything more: every reason goes. `Cordon` refuses a
+                // new one, and the upgrade and the OS rollout skip a retired
+                // node when they write theirs.
+                self.state.cordons.clear_node(node_id);
+                // Nor does a drain: nothing will run there again. The
+                // re-sync drops its replica steps in this entry (#3098);
+                // `clear_node` above already took its mark.
+                self.state.drains.remove(node_id);
+                self.sync_drain_cordons();
                 let released_endpoint_consumer = self.state.endpoint_consumers.remove(node_id);
                 let retirement = NodeRetirement {
                     node_id: node_id.clone(),
@@ -3168,6 +3695,11 @@ impl StateMachineInner {
                     return Some(CouncilResponse::Refused {
                         reason: refusal.to_string(),
                     });
+                }
+            }
+            RaftRequest::Move(change) => {
+                if let Some(refusal) = self.apply_move(change) {
+                    return Some(refusal);
                 }
             }
             RaftRequest::Address(change) => {
@@ -4737,6 +5269,104 @@ mod tests {
             app_id: app_id.clone(),
         });
         assert!(!inner.state.rollouts.contains_key(&app_id));
+    }
+
+    /// #1776: the leader's rollout advances apply all or nothing, only to
+    /// the record they were planned from and only for the current spec;
+    /// a refusal for one app leaves another's advance applied.
+    #[test]
+    fn rollout_advances_apply_only_to_the_record_they_were_planned_from() {
+        use crate::meat::deploy_types::{
+            ClusterRollout, NodeStep, RolloutAdvance, RolloutBudget, RolloutKind,
+            rollout_fingerprint,
+        };
+        let mut inner = StateMachineInner::default();
+        let web = AppId::new("web", "default");
+        let api = AppId::new("api", "default");
+        for app_id in [&web, &api] {
+            inner.apply_request(&RaftRequest::AppSpec {
+                app_id: app_id.clone(),
+                spec: web_spec("web:v2"),
+            });
+        }
+        let fingerprint = rollout_fingerprint(&web_spec("web:v2"));
+        let step = |node: &str| NodeStep {
+            node: node.into(),
+            fingerprint: fingerprint.clone(),
+            surge: 1,
+            unavailable: 0,
+            granted_at_unix_ms: 10,
+            finished_at_unix_ms: None,
+        };
+        let start = |app_id: &AppId, steps: Vec<NodeStep>| RolloutAdvance {
+            app_id: app_id.clone(),
+            generation: 0,
+            at_unix_ms: 10,
+            start: Some(ClusterRollout {
+                id: 1,
+                fingerprint: fingerprint.clone(),
+                image: Some("web:v2".into()),
+                kind: RolloutKind::Deploy,
+                budget: RolloutBudget {
+                    max_surge: 1,
+                    max_unavailable: 0,
+                },
+                started_at_unix_ms: 10,
+                steps: Vec::new(),
+                steps_dropped: 0,
+                outcome: None,
+                finished_at_unix_ms: None,
+            }),
+            finish: Vec::new(),
+            grant: steps,
+            complete: false,
+            relocate: Vec::new(),
+            relocated: Vec::new(),
+        };
+        // web's advance is within budget; api's grants two steps of one
+        // surge each against a budget of one, and is refused whole.
+        let response = inner.apply_request(&RaftRequest::RolloutsAdvanced {
+            advances: vec![
+                start(&web, vec![step("node-1")]),
+                start(&api, vec![step("node-1"), step("node-2")]),
+            ],
+        });
+        assert!(matches!(response, Some(CouncilResponse::Refused { .. })));
+        let active = inner.state.rollouts[&web].active.clone().unwrap();
+        assert_eq!(active.in_flight().count(), 1);
+        assert_eq!(inner.state.rollouts[&web].generation, 1);
+        assert!(!inner.state.rollouts.contains_key(&api));
+        // The same advance again, planned from generation 0, is stale.
+        let response = inner.apply_request(&RaftRequest::RolloutsAdvanced {
+            advances: vec![start(&web, vec![step("node-2")])],
+        });
+        assert!(matches!(response, Some(CouncilResponse::Refused { .. })));
+        assert_eq!(inner.state.rollouts[&web].generation, 1);
+        // A newer spec makes the record's rollout stale too: an advance
+        // that doesn't start one for the new spec is refused.
+        inner.apply_request(&RaftRequest::AppSpec {
+            app_id: web.clone(),
+            spec: web_spec("web:v3"),
+        });
+        let response = inner.apply_request(&RaftRequest::RolloutsAdvanced {
+            advances: vec![RolloutAdvance {
+                app_id: web.clone(),
+                generation: 1,
+                at_unix_ms: 20,
+                start: None,
+                finish: vec!["node-1".into()],
+                grant: Vec::new(),
+                complete: false,
+                relocate: Vec::new(),
+                relocated: Vec::new(),
+            }],
+        });
+        assert!(matches!(response, Some(CouncilResponse::Refused { .. })));
+        // A deleted app takes its rollout record with it.
+        inner.apply_request(&RaftRequest::AppDelete {
+            app_id: web.clone(),
+        });
+        assert!(!inner.state.rollouts.contains_key(&web));
     }
 
     fn log_id(term: u64, index: u64) -> LogId<u64> {
@@ -9839,6 +10469,902 @@ mod tests {
         assert!(inner.state.os_rollout.is_none());
     }
 
+    // ---- the cordon record (#2106) ----
+
+    use crate::cluster::cordon::CordonReason;
+
+    fn cordon(node: &str, reason: CordonReason, set_by: &str) -> RaftRequest {
+        cordon_at(node, reason, set_by, 1_000)
+    }
+
+    fn cordon_at(node: &str, reason: CordonReason, set_by: &str, at: u64) -> RaftRequest {
+        RaftRequest::Cordon {
+            node_id: node.into(),
+            reason,
+            set_by: set_by.into(),
+            set_at_unix_ms: at,
+        }
+    }
+
+    fn uncordon(node: &str, reason: CordonReason) -> RaftRequest {
+        RaftRequest::Uncordon {
+            node_id: node.into(),
+            reason,
+        }
+    }
+
+    #[test]
+    fn an_operator_cordon_records_who_set_it_until_it_is_cleared() {
+        let mut inner = StateMachineInner::default();
+        assert_eq!(
+            inner.apply_request(&cordon("n1", CordonReason::Operator, "alice")),
+            None
+        );
+        let marks = inner.state.cordons.of_node("n1");
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].reason, CordonReason::Operator);
+        assert_eq!(marks[0].set_by, "alice");
+        assert_eq!(marks[0].set_at_unix_ms, 1_000, "the entry's time");
+        assert_eq!(
+            inner.apply_request(&uncordon("n1", CordonReason::Operator)),
+            None
+        );
+        assert!(!inner.state.cordons.is_cordoned("n1"));
+        // Clearing again is a no-op, not a refusal: a retried uncordon lands.
+        assert_eq!(
+            inner.apply_request(&uncordon("n1", CordonReason::Operator)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_direct_write_never_sets_or_clears_a_subsystems_reason() {
+        let mut inner = StateMachineInner::default();
+        for reason in [
+            CordonReason::Drain,
+            CordonReason::Upgrade,
+            CordonReason::OsRollout,
+            CordonReason::Fault,
+        ] {
+            assert!(is_refused(
+                inner.apply_request(&cordon("n1", reason, "mallory"))
+            ));
+        }
+        assert!(!inner.state.cordons.is_cordoned("n1"));
+
+        let mut rollout = os_rollout("os-1");
+        rollout.nodes[0].phase = crate::os::rollout::OsNodePhase::Draining;
+        inner.apply_request(&RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout),
+            replaces: None,
+        });
+        assert!(is_refused(
+            inner.apply_request(&uncordon("n1", CordonReason::OsRollout))
+        ));
+        assert!(inner.state.cordons.holds("n1", CordonReason::OsRollout));
+    }
+
+    #[test]
+    fn a_cordon_needs_a_node_and_a_setter_and_refuses_a_retired_node() {
+        let mut inner = StateMachineInner::default();
+        assert!(is_refused(inner.apply_request(&cordon(
+            "",
+            CordonReason::Operator,
+            "alice"
+        ))));
+        assert!(is_refused(inner.apply_request(&cordon(
+            "n1",
+            CordonReason::Operator,
+            ""
+        ))));
+        let long = "x".repeat(crate::cluster::cordon::MAX_SET_BY_BYTES + 1);
+        assert!(is_refused(inner.apply_request(&cordon(
+            "n1",
+            CordonReason::Operator,
+            &long
+        ))));
+        inner.state.security_state.crl.retired_nodes.insert(
+            "gone".into(),
+            crate::cluster::retirement::NodeRetirement {
+                node_id: "gone".into(),
+                retired_by: "operator".into(),
+                reason: "powered off".into(),
+                retired_at_unix_ms: 1,
+                released_placements: Default::default(),
+                released_registry_writers: Default::default(),
+                released_node_fault: None,
+                released_endpoint_consumer: false,
+            },
+        );
+        assert!(is_refused(inner.apply_request(&cordon(
+            "gone",
+            CordonReason::Operator,
+            "alice"
+        ))));
+        assert!(inner.state.cordons.is_empty());
+    }
+
+    #[test]
+    fn a_second_operator_cordon_replaces_the_first_and_anyone_s_uncordon_clears_it() {
+        let mut inner = StateMachineInner::default();
+        inner.apply_request(&cordon_at("n1", CordonReason::Operator, "alice", 1_000));
+        assert_eq!(
+            inner.apply_request(&cordon_at("n1", CordonReason::Operator, "bob", 2_000)),
+            None
+        );
+        let marks = inner.state.cordons.of_node("n1");
+        assert_eq!(marks.len(), 1, "one operator mark per node: {marks:?}");
+        assert_eq!(
+            (marks[0].set_by.as_str(), marks[0].set_at_unix_ms),
+            ("bob", 2_000)
+        );
+        // An uncordon names no setter: whoever sends it clears the mark.
+        assert_eq!(
+            inner.apply_request(&uncordon("n1", CordonReason::Operator)),
+            None
+        );
+        assert!(!inner.state.cordons.is_cordoned("n1"));
+    }
+
+    #[test]
+    fn a_cordon_refuses_a_name_that_is_not_a_node_and_a_setter_with_control_characters() {
+        let mut inner = StateMachineInner::default();
+        for node in ["Node-1", "n1.example", "n 1", &"n".repeat(64)] {
+            assert!(
+                is_refused(inner.apply_request(&cordon(node, CordonReason::Operator, "alice"))),
+                "{node:?}"
+            );
+        }
+        for set_by in ["alice\u{1b}[2J", "alice\nbob", "alice\u{7f}"] {
+            assert!(
+                is_refused(inner.apply_request(&cordon("n1", CordonReason::Operator, set_by))),
+                "{set_by:?}"
+            );
+        }
+        assert!(is_refused(inner.apply_request(&cordon_at(
+            "n1",
+            CordonReason::Operator,
+            "alice",
+            0
+        ))));
+        assert!(inner.state.cordons.is_empty());
+        assert!(is_refused(
+            inner.apply_request(&uncordon("N1", CordonReason::Operator))
+        ));
+    }
+
+    #[test]
+    fn the_record_refuses_a_new_node_once_full_but_takes_a_node_it_holds() {
+        use crate::cluster::cordon::MAX_CORDONED_NODES;
+        let mut inner = StateMachineInner::default();
+        for index in 0..MAX_CORDONED_NODES {
+            inner
+                .state
+                .cordons
+                .set(&format!("n{index}"), CordonReason::Operator, "alice", 1);
+        }
+        assert!(is_refused(inner.apply_request(&cordon(
+            "extra",
+            CordonReason::Operator,
+            "alice"
+        ))));
+        assert!(!inner.state.cordons.is_cordoned("extra"));
+        assert_eq!(
+            inner.apply_request(&cordon("n7", CordonReason::Operator, "bob")),
+            None,
+            "a node already held may be cordoned again"
+        );
+    }
+
+    #[test]
+    fn decommissioning_a_node_clears_every_cordon_and_no_run_puts_one_back() {
+        use crate::os::rollout::OsNodePhase;
+        use crate::upgrade::types::NodeUpgradePhase;
+        let mut inner = StateMachineInner::default();
+        inner.apply_request(&cordon("n1", CordonReason::Operator, "alice"));
+        let mut rollout = os_rollout("os-1");
+        rollout.nodes[0].phase = OsNodePhase::Draining;
+        inner.apply_request(&RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout.clone()),
+            replaces: None,
+        });
+        assert_eq!(inner.state.cordons.of_node("n1").len(), 2);
+        assert!(matches!(
+            inner.apply_request(&RaftRequest::DecommissionNode {
+                node_id: "n1".into(),
+                retired_by: "operator".into(),
+                reason: "powered off".into(),
+                retired_at_unix_ms: 20,
+                membership_log_id: None,
+            }),
+            Some(CouncilResponse::NodeDecommissioned { .. })
+        ));
+        assert!(!inner.state.cordons.is_cordoned("n1"));
+
+        // The rollout's next step still lists n1 as draining: the retired
+        // node stays out of the record.
+        inner.apply_request(&RaftRequest::OsRolloutUpdate {
+            rollout: Box::new(rollout),
+        });
+        assert!(!inner.state.cordons.is_cordoned("n1"));
+        inner.apply_request(&RaftRequest::OsRolloutClear {
+            rollout_id: "os-1".into(),
+        });
+        inner.apply_request(&RaftRequest::UpgradeStart {
+            state: Box::new(upgrading("up-1", &[("n1", NodeUpgradePhase::Directed)])),
+            replaces: None,
+        });
+        assert!(inner.state.cordons.is_empty());
+    }
+
+    fn upgrading(
+        upgrade_id: &str,
+        phases: &[(&str, crate::upgrade::types::NodeUpgradePhase)],
+    ) -> crate::upgrade::types::ClusterUpgradeState {
+        let mut state = upgrade_state(upgrade_id);
+        state.phase = crate::upgrade::types::ClusterUpgradePhase::UpgradingWorkers;
+        state.nodes = phases
+            .iter()
+            .map(|(node, phase)| crate::upgrade::types::NodeUpgradeRecord {
+                node_id: (*node).into(),
+                address: format!("{node}:9117"),
+                role: crate::upgrade::types::NodeRole::Worker,
+                platform: None,
+                from_version: None,
+                phase: phase.clone(),
+                since: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(5)),
+                directive_retry: None,
+            })
+            .collect();
+        state
+    }
+
+    #[test]
+    fn a_bun_upgrade_writes_its_cordon_in_the_entry_that_moves_a_node() {
+        use crate::upgrade::types::NodeUpgradePhase;
+        let mut inner = StateMachineInner::default();
+        inner.apply_request(&RaftRequest::UpgradeStart {
+            state: Box::new(upgrading(
+                "up-1",
+                &[
+                    ("w1", NodeUpgradePhase::Directed),
+                    ("w2", NodeUpgradePhase::Pending),
+                ],
+            )),
+            replaces: None,
+        });
+        assert_eq!(
+            inner.state.cordons.nodes().collect::<Vec<_>>(),
+            vec!["w1"],
+            "only the node swapping its binary is cordoned"
+        );
+        assert_eq!(inner.state.cordons.of_node("w1")[0].set_by, "upgrade up-1");
+        assert_eq!(
+            inner.state.cordons.of_node("w1")[0].set_at_unix_ms,
+            5_000,
+            "when the run directed the node"
+        );
+
+        // w1 is done and w2's turn comes: the same entry moves the mark.
+        inner.apply_request(&RaftRequest::UpgradeUpdate {
+            state: Box::new(upgrading(
+                "up-1",
+                &[
+                    ("w1", NodeUpgradePhase::Healthy),
+                    ("w2", NodeUpgradePhase::Verifying),
+                ],
+            )),
+        });
+        assert_eq!(inner.state.cordons.nodes().collect::<Vec<_>>(), vec!["w2"]);
+
+        inner.apply_request(&RaftRequest::UpgradeClear {
+            upgrade_id: "up-1".into(),
+        });
+        assert!(
+            inner.state.cordons.is_empty(),
+            "a cleared upgrade holds nothing"
+        );
+    }
+
+    #[test]
+    fn a_superseded_upgrade_hands_its_cordon_to_the_new_one() {
+        use crate::upgrade::types::NodeUpgradePhase;
+        let mut inner = StateMachineInner::default();
+        let mut paused = upgrading("up-1", &[("w1", NodeUpgradePhase::Directed)]);
+        paused.phase = crate::upgrade::types::ClusterUpgradePhase::Paused {
+            reason: "w1 failed".into(),
+        };
+        inner.apply_request(&RaftRequest::UpgradeStart {
+            state: Box::new(paused),
+            replaces: None,
+        });
+        let response = inner.apply_request(&RaftRequest::UpgradeStart {
+            state: Box::new(upgrading("up-2", &[("w2", NodeUpgradePhase::Directed)])),
+            replaces: Some(ReplacesPaused::Supersede {
+                id: "up-1".into(),
+                reason: "operator started another".into(),
+            }),
+        });
+        assert!(!is_refused(response.clone()), "{response:?}");
+        assert!(!inner.state.cordons.is_cordoned("w1"));
+        assert_eq!(inner.state.cordons.of_node("w2")[0].set_by, "upgrade up-2");
+    }
+
+    /// A paused run keeps holding a node it directed (its swap may still be
+    /// under way); `abort` refuses until no node is swapping, so an aborted
+    /// run holds nothing.
+    #[test]
+    fn a_paused_upgrade_holds_its_swapping_node_and_an_aborted_one_holds_none() {
+        use crate::upgrade::types::{ClusterUpgradePhase, NodeUpgradePhase};
+        let mut inner = StateMachineInner::default();
+        let mut run = upgrading(
+            "up-1",
+            &[
+                ("w1", NodeUpgradePhase::Directed),
+                (
+                    "w2",
+                    NodeUpgradePhase::Failed {
+                        reason: "w2 did not verify".into(),
+                    },
+                ),
+            ],
+        );
+        run.phase = ClusterUpgradePhase::Paused {
+            reason: "w2 failed".into(),
+        };
+        inner.apply_request(&RaftRequest::UpgradeStart {
+            state: Box::new(run.clone()),
+            replaces: None,
+        });
+        assert!(inner.state.cordons.holds("w1", CordonReason::Upgrade));
+        assert!(
+            crate::upgrade::orchestrator::abort(run.clone(), "operator").is_err(),
+            "abort waits for w1"
+        );
+
+        run.nodes[0].phase = NodeUpgradePhase::Failed {
+            reason: "w1 reverted".into(),
+        };
+        let aborted = crate::upgrade::orchestrator::abort(run, "operator").unwrap();
+        inner.apply_request(&RaftRequest::UpgradeUpdate {
+            state: Box::new(aborted),
+        });
+        assert!(inner.state.cordons.is_empty());
+    }
+
+    #[test]
+    fn an_os_rollout_writes_its_cordon_and_ending_it_releases_the_node() {
+        use crate::os::rollout::{OsNodePhase, OsRolloutPhase};
+        let mut inner = StateMachineInner::default();
+        let mut rollout = os_rollout("os-1");
+        inner.apply_request(&RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout.clone()),
+            replaces: None,
+        });
+        assert!(inner.state.cordons.is_empty(), "a pending node isn't held");
+
+        rollout.nodes[0].phase = OsNodePhase::Draining;
+        inner.apply_request(&RaftRequest::OsRolloutUpdate {
+            rollout: Box::new(rollout.clone()),
+        });
+        let marks = inner.state.cordons.of_node("n1");
+        assert_eq!(marks[0].reason, CordonReason::OsRollout);
+        assert_eq!(marks[0].set_by, "OS rollout os-1");
+
+        // A paused rollout cordons nothing.
+        rollout.phase = OsRolloutPhase::Paused {
+            reason: "n1 failed".into(),
+        };
+        inner.apply_request(&RaftRequest::OsRolloutUpdate {
+            rollout: Box::new(rollout.clone()),
+        });
+        assert!(inner.state.cordons.is_empty());
+
+        rollout.phase = OsRolloutPhase::Running;
+        inner.apply_request(&RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout),
+            replaces: Some(ReplacesPaused::Resume { id: "os-1".into() }),
+        });
+        assert!(inner.state.cordons.holds("n1", CordonReason::OsRollout));
+        inner.apply_request(&RaftRequest::OsRolloutClear {
+            rollout_id: "os-1".into(),
+        });
+        assert!(inner.state.cordons.is_empty());
+    }
+
+    #[test]
+    fn two_reasons_with_one_cleared_leave_the_node_cordoned() {
+        use crate::os::rollout::OsNodePhase;
+        let mut inner = StateMachineInner::default();
+        inner.apply_request(&cordon("n1", CordonReason::Operator, "alice"));
+        let mut rollout = os_rollout("os-1");
+        rollout.nodes[0].phase = OsNodePhase::Updating;
+        inner.apply_request(&RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout),
+            replaces: None,
+        });
+        assert_eq!(inner.state.cordons.of_node("n1").len(), 2);
+
+        // The rollout finishes: the operator's cordon still holds the node.
+        inner.apply_request(&RaftRequest::OsRolloutClear {
+            rollout_id: "os-1".into(),
+        });
+        assert!(inner.state.cordons.is_cordoned("n1"));
+        assert!(inner.state.cordons.holds("n1", CordonReason::Operator));
+
+        // And the other way round: the operator uncordons mid-rollout.
+        let mut rollout = os_rollout("os-2");
+        rollout.nodes[0].phase = OsNodePhase::Draining;
+        inner.apply_request(&RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout),
+            replaces: None,
+        });
+        inner.apply_request(&uncordon("n1", CordonReason::Operator));
+        assert!(inner.state.cordons.is_cordoned("n1"));
+        assert!(inner.state.cordons.holds("n1", CordonReason::OsRollout));
+    }
+
+    #[tokio::test]
+    async fn a_node_drain_fault_cordons_its_target_until_it_is_released() {
+        use crate::smoker::reservation::NodeFaultReservation;
+        use crate::smoker::types::{FaultRequest, FaultType};
+        let mut sm = CouncilStateMachine::new();
+        sm.apply_fixture(vec![openraft::Entry {
+            log_id: log_id(1, 1),
+            payload: EntryPayload::Membership(Membership::new(
+                vec![std::collections::BTreeSet::from([1, 2, 3])],
+                None::<std::collections::BTreeSet<u64>>,
+            )),
+        }])
+        .await
+        .unwrap();
+        let grant = |sequence: u64, fault_type: FaultType| NodeFaultReservation {
+            sequence,
+            boot_id: "boot-a".into(),
+            cleanup_after_unix_ms: 1,
+            request: FaultRequest {
+                workload: Default::default(),
+                task_index: None,
+                fault_type,
+                target_node: Some("node-a".into()),
+                target_service: String::new(),
+                target_instance: None,
+                namespace: None,
+                duration: std::time::Duration::from_secs(1),
+                injected_by: "operator".into(),
+                reason: None,
+                include_leader: true,
+                override_safety: true,
+                acknowledged: true,
+                author: None,
+            },
+        };
+        let reserve = |reservation: NodeFaultReservation| RaftRequest::ReserveNodeFault {
+            reservation: Box::new(reservation),
+            membership_log_id: Some(log_id(1, 1)),
+            unavailable_voters: Default::default(),
+        };
+        sm.apply_fixture(vec![normal_entry(
+            1,
+            2,
+            reserve(grant(1, FaultType::NodeDrain)),
+        )])
+        .await
+        .unwrap();
+        let cordons = sm.desired_state().await.cordons;
+        assert!(cordons.holds("node-a", CordonReason::Fault));
+        assert_eq!(cordons.of_node("node-a")[0].set_by, "node-drain fault 1");
+
+        sm.apply_fixture(vec![normal_entry(
+            1,
+            3,
+            RaftRequest::ReleaseNodeFault { sequence: 1 },
+        )])
+        .await
+        .unwrap();
+        assert!(sm.desired_state().await.cordons.is_empty());
+
+        // A kill isn't a cordon: the node is going away, not staying idle.
+        sm.apply_fixture(vec![normal_entry(
+            1,
+            4,
+            reserve(grant(
+                2,
+                FaultType::NodeKill {
+                    kill_containers: false,
+                },
+            )),
+        )])
+        .await
+        .unwrap();
+        assert!(sm.desired_state().await.cordons.is_empty());
+    }
+
+    #[test]
+    fn the_cordon_record_survives_a_snapshot() {
+        let mut inner = StateMachineInner::default();
+        inner.apply_request(&cordon("n1", CordonReason::Operator, "alice"));
+        let json = serde_json::to_vec(&inner.state).unwrap();
+        let restored: DesiredState = serde_json::from_slice(&json).unwrap();
+        assert_eq!(restored.cordons, inner.state.cordons);
+    }
+
+    // ---- drains (#656) ----
+
+    fn drain_start(node: &str, set_by: &str, timeout_secs: u64, force: bool) -> RaftRequest {
+        RaftRequest::DrainStart {
+            node_id: node.into(),
+            set_by: set_by.into(),
+            started_at_unix_secs: 1_000,
+            timeout_secs,
+            force,
+        }
+    }
+
+    /// A volume app placed on `node`, for a forced drain to stop.
+    fn volume_app_on(inner: &mut StateMachineInner, node: &str) -> crate::meat::types::AppId {
+        let app = crate::meat::types::AppId::new("db", "default");
+        let mut spec: crate::config::AppSpec = toml::from_str(r#"image = "db:1""#).unwrap();
+        spec.volumes.push(crate::config::types::VolumeSpec {
+            path: "/data".into(),
+            source: None,
+            size: None,
+        });
+        inner.state.apps.insert(app.clone(), spec);
+        inner.state.scheduling.insert(
+            app.clone(),
+            vec![crate::meat::types::Placement {
+                node_id: crate::meat::types::NodeId::new(node),
+                resources: Default::default(),
+                ordinal: 0,
+            }],
+        );
+        app
+    }
+
+    #[test]
+    fn a_drain_cordons_its_node_in_the_same_entry_until_it_ends() {
+        let mut inner = StateMachineInner::default();
+        inner.apply_request(&cordon("n1", CordonReason::Operator, "alice"));
+        assert_eq!(
+            inner.apply_request(&drain_start("n1", "bob", 600, false)),
+            None
+        );
+        let record = &inner.state.drains["n1"];
+        assert_eq!(record.set_by, "bob");
+        assert_eq!(record.deadline_unix_secs(), 1_600);
+        assert!(inner.state.cordons.holds("n1", CordonReason::Drain));
+        assert_eq!(
+            inner
+                .state
+                .cordons
+                .of_node("n1")
+                .iter()
+                .find(|mark| mark.reason == CordonReason::Drain)
+                .map(|mark| mark.set_by.as_str()),
+            Some("bob")
+        );
+
+        // #3098: one entry ends the drain and clears the operator's cordon.
+        assert_eq!(
+            inner.apply_request(&uncordon("n1", CordonReason::Operator)),
+            None
+        );
+        assert!(inner.state.drains.is_empty());
+        assert!(
+            inner.state.cordons.is_empty(),
+            "the drain mark and the operator's went in the same entry"
+        );
+        // Uncordoning again changes nothing: a retried uncordon lands.
+        assert_eq!(
+            inner.apply_request(&uncordon("n1", CordonReason::Operator)),
+            None
+        );
+    }
+
+    /// #3098: `relish drain` with no `relish cordon` before it leaves no
+    /// operator mark, and uncordon still ends the drain. Another
+    /// subsystem's mark is not the operator's to clear, and stays.
+    #[test]
+    fn uncordon_ends_a_drain_with_no_operator_cordon_and_leaves_other_marks() {
+        let mut inner = StateMachineInner::default();
+        inner
+            .state
+            .cordons
+            .set("n1", CordonReason::Upgrade, "upgrade up-1", 1);
+        inner.apply_request(&drain_start("n1", "bob", 600, true));
+        inner.apply_request(&drain_start("n2", "bob", 600, false));
+
+        assert_eq!(
+            inner.apply_request(&uncordon("n1", CordonReason::Operator)),
+            None
+        );
+        assert!(!inner.state.drains.contains_key("n1"));
+        assert!(!inner.state.cordons.holds("n1", CordonReason::Drain));
+        assert!(inner.state.cordons.holds("n1", CordonReason::Upgrade));
+        assert!(
+            inner.state.cordons.holds("n2", CordonReason::Drain),
+            "another node's drain is untouched"
+        );
+        // The drain's own mark still can't be cleared directly: that would
+        // leave its record behind.
+        assert!(is_refused(
+            inner.apply_request(&uncordon("n2", CordonReason::Drain))
+        ));
+        assert!(inner.state.drains.contains_key("n2"));
+    }
+
+    #[test]
+    fn a_drain_needs_a_node_a_setter_and_a_sane_timeout() {
+        let mut inner = StateMachineInner::default();
+        for request in [
+            drain_start("", "bob", 600, false),
+            drain_start("n1", "", 600, false),
+            drain_start("n1", &"x".repeat(257), 600, false),
+            drain_start("n1", "bob", 0, false),
+            drain_start(
+                "n1",
+                "bob",
+                crate::cluster::drain::MAX_TIMEOUT_SECS + 1,
+                false,
+            ),
+        ] {
+            assert!(is_refused(inner.apply_request(&request)), "{request:?}");
+        }
+        assert!(inner.state.drains.is_empty());
+        assert!(inner.state.cordons.is_empty());
+    }
+
+    /// A forced drain records what it stopped, in the entry that forced
+    /// it, and those stay stopped if the drain is started again unforced.
+    #[test]
+    fn a_forced_drain_records_what_it_stops() {
+        let mut inner = StateMachineInner::default();
+        let db = volume_app_on(&mut inner, "n1");
+        inner.apply_request(&drain_start("n1", "bob", 600, false));
+        assert!(inner.state.drains["n1"].forced_stops.is_empty());
+
+        inner.apply_request(&drain_start("n1", "bob", 600, true));
+        let stops = inner.state.drains["n1"].forced_stops.clone();
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0].app, db);
+        assert_eq!(
+            stops[0].blocker,
+            crate::cluster::drain::Blocker::ManagedVolume
+        );
+
+        inner.apply_request(&drain_start("n1", "bob", 900, false));
+        assert_eq!(inner.state.drains["n1"].forced_stops, stops);
+        assert_eq!(inner.state.drains["n1"].timeout_secs, 900);
+    }
+
+    /// A stateless app with one replica on each of `nodes`, ordinals from 0.
+    fn web_on(inner: &mut StateMachineInner, nodes: &[&str]) -> crate::meat::types::AppId {
+        let app = crate::meat::types::AppId::new("web", "default");
+        inner.state.apps.insert(app.clone(), *web_spec("web:v1"));
+        inner.state.scheduling.insert(
+            app.clone(),
+            nodes
+                .iter()
+                .enumerate()
+                .map(|(ordinal, node)| crate::meat::types::Placement {
+                    node_id: crate::meat::types::NodeId::new(*node),
+                    resources: Default::default(),
+                    ordinal: ordinal as u32,
+                })
+                .collect(),
+        );
+        app
+    }
+
+    /// An advance of `app`'s record at `generation` that grants `steps`.
+    fn relocate(
+        app: &crate::meat::types::AppId,
+        generation: u64,
+        steps: Vec<crate::meat::deploy_types::ReplicaStep>,
+    ) -> RaftRequest {
+        RaftRequest::RolloutsAdvanced {
+            advances: vec![crate::meat::deploy_types::RolloutAdvance {
+                relocate: steps,
+                ..crate::meat::deploy_types::RolloutAdvance::new(app.clone(), generation, 5)
+            }],
+        }
+    }
+
+    fn replica_step(
+        ordinal: u32,
+        from: &str,
+        holder: crate::meat::deploy_types::StepHolder,
+    ) -> crate::meat::deploy_types::ReplicaStep {
+        crate::meat::deploy_types::ReplicaStep {
+            ordinal,
+            from: from.into(),
+            holder,
+            unavailable: 1,
+            surge: 1,
+            granted_at_unix_ms: 5,
+        }
+    }
+
+    /// #3098: a drain's step is granted with no rollout in flight, only
+    /// for a replica committed on a node that is being drained.
+    #[test]
+    fn a_drain_step_names_a_replica_on_a_draining_node() {
+        use crate::meat::deploy_types::StepHolder;
+        let mut inner = StateMachineInner::default();
+        let web = web_on(&mut inner, &["n1", "n2"]);
+        // n1 isn't draining yet.
+        assert!(is_refused(inner.apply_request(&relocate(
+            &web,
+            0,
+            vec![replica_step(0, "n1", StepHolder::Drain)]
+        ))));
+        inner.apply_request(&drain_start("n1", "bob", 600, false));
+        // Replica 1 is on n2, not n1.
+        assert!(is_refused(inner.apply_request(&relocate(
+            &web,
+            0,
+            vec![replica_step(1, "n1", StepHolder::Drain)]
+        ))));
+        assert!(!inner.state.rollouts.contains_key(&web));
+
+        assert_eq!(
+            inner.apply_request(&relocate(
+                &web,
+                0,
+                vec![replica_step(0, "n1", StepHolder::Drain)]
+            )),
+            None
+        );
+        let rollouts = &inner.state.rollouts[&web];
+        assert_eq!(rollouts.relocating.len(), 1);
+        assert_eq!(rollouts.active, None);
+        assert_eq!(rollouts.generation, 1);
+        // A move's step is its own planner's to check.
+        assert_eq!(
+            inner.apply_request(&relocate(
+                &web,
+                1,
+                vec![replica_step(1, "n2", StepHolder::Move { id: 9 })]
+            )),
+            None
+        );
+        // The steps are in a snapshot, so a new leader reads them.
+        let json = serde_json::to_vec(&inner.state).unwrap();
+        let restored: DesiredState = serde_json::from_slice(&json).unwrap();
+        assert_eq!(restored.rollouts[&web], inner.state.rollouts[&web]);
+    }
+
+    /// A drain that ends (the operator's `Uncordon`) takes its steps with
+    /// it, in the same entry, and leaves another drain's and a move's alone. An advance the leader
+    /// planned while it ran is then stale.
+    #[test]
+    fn a_drain_that_ends_takes_its_steps_with_it() {
+        use crate::meat::deploy_types::StepHolder;
+        let mut inner = StateMachineInner::default();
+        let web = web_on(&mut inner, &["n1", "n2", "n3"]);
+        inner.apply_request(&drain_start("n1", "bob", 600, false));
+        inner.apply_request(&drain_start("n2", "bob", 600, false));
+        assert_eq!(
+            inner.apply_request(&relocate(
+                &web,
+                0,
+                vec![
+                    replica_step(0, "n1", StepHolder::Drain),
+                    replica_step(1, "n2", StepHolder::Drain),
+                    replica_step(2, "n1", StepHolder::Move { id: 9 }),
+                ]
+            )),
+            None
+        );
+        assert_eq!(
+            inner.apply_request(&uncordon("n1", CordonReason::Operator)),
+            None
+        );
+        let left: Vec<(u32, StepHolder)> = inner.state.rollouts[&web]
+            .relocating
+            .iter()
+            .map(|step| (step.ordinal, step.holder))
+            .collect();
+        assert_eq!(
+            left,
+            [(1, StepHolder::Drain), (2, StepHolder::Move { id: 9 })]
+        );
+        assert_eq!(inner.state.rollouts[&web].generation, 2);
+        assert!(is_refused(inner.apply_request(&relocate(&web, 1, vec![]))));
+
+        // A drain started again keeps the other drain's step; ending the
+        // last one leaves only the move's.
+        inner.apply_request(&drain_start("n1", "bob", 600, false));
+        assert_eq!(inner.state.rollouts[&web].relocating.len(), 2);
+        assert_eq!(
+            inner.apply_request(&uncordon("n2", CordonReason::Operator)),
+            None
+        );
+        assert_eq!(inner.state.rollouts[&web].relocating.len(), 1);
+    }
+
+    /// Decommissioning a draining node ends its drain, so the drain's
+    /// steps go in that same entry; another drain's stay.
+    #[test]
+    fn a_decommissioned_node_takes_its_drains_steps_with_it() {
+        use crate::meat::deploy_types::StepHolder;
+        let mut inner = StateMachineInner::default();
+        let web = web_on(&mut inner, &["n1", "n2", "n3"]);
+        inner.apply_request(&drain_start("n1", "bob", 600, false));
+        inner.apply_request(&drain_start("n2", "bob", 600, false));
+        assert_eq!(
+            inner.apply_request(&relocate(
+                &web,
+                0,
+                vec![
+                    replica_step(0, "n1", StepHolder::Drain),
+                    replica_step(1, "n2", StepHolder::Drain),
+                ]
+            )),
+            None
+        );
+        assert!(matches!(
+            inner.apply_request(&RaftRequest::DecommissionNode {
+                node_id: "n1".into(),
+                retired_by: "operator".into(),
+                reason: "powered off".into(),
+                retired_at_unix_ms: 20,
+                membership_log_id: None,
+            }),
+            Some(CouncilResponse::NodeDecommissioned { .. })
+        ));
+        assert!(!inner.state.drains.contains_key("n1"));
+        assert!(
+            !inner.state.cordons.is_cordoned("n1"),
+            "its drain mark went too"
+        );
+        assert!(inner.state.cordons.holds("n2", CordonReason::Drain));
+        let left: Vec<u32> = inner.state.rollouts[&web]
+            .relocating
+            .iter()
+            .map(|step| step.ordinal)
+            .collect();
+        assert_eq!(left, [1]);
+        assert_eq!(inner.state.rollouts[&web].generation, 2);
+    }
+
+    /// A deleted app takes its replica steps with its rollout record.
+    #[test]
+    fn a_deleted_app_takes_its_replica_steps_with_it() {
+        use crate::meat::deploy_types::StepHolder;
+        let mut inner = StateMachineInner::default();
+        let web = web_on(&mut inner, &["n1"]);
+        inner.apply_request(&drain_start("n1", "bob", 600, false));
+        inner.apply_request(&relocate(
+            &web,
+            0,
+            vec![replica_step(0, "n1", StepHolder::Drain)],
+        ));
+        assert_eq!(inner.state.rollouts[&web].relocating.len(), 1);
+        assert_eq!(
+            inner.apply_request(&RaftRequest::AppDelete {
+                app_id: web.clone()
+            }),
+            None
+        );
+        assert!(!inner.state.rollouts.contains_key(&web));
+        // Applied again, the app starts with no step.
+        let web = web_on(&mut inner, &["n1"]);
+        assert!(!inner.state.rollouts.contains_key(&web));
+    }
+
+    #[test]
+    fn drains_survive_a_snapshot() {
+        let mut inner = StateMachineInner::default();
+        volume_app_on(&mut inner, "n1");
+        inner.apply_request(&drain_start("n1", "bob", 600, true));
+        let json = serde_json::to_vec(&inner.state).unwrap();
+        let restored: DesiredState = serde_json::from_slice(&json).unwrap();
+        assert_eq!(restored.drains, inner.state.drains);
+        assert_eq!(restored.cordons, inner.state.cordons);
+    }
+
     #[test]
     fn the_council_size_is_cluster_state_that_survives_a_snapshot() {
         let mut inner = StateMachineInner::default();
@@ -10871,6 +12397,7 @@ mod tests {
             allocated: crate::meat::Resources::default(),
             labels: Default::default(),
             ready: true,
+            cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
             app_replicas: Default::default(),
             uptime_secs: 0,
@@ -14434,5 +15961,274 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(std::ptr::from_ref(&*inner.state.manifest_catalog), before);
+    }
+
+    // --- Cold moves (#657) -------------------------------------------------
+
+    fn placed_web(inner: &mut StateMachineInner, spec: Box<AppSpec>, nodes: &[&str]) -> AppId {
+        let app_id = AppId::new("web", "default");
+        assert!(
+            inner
+                .apply_request(&RaftRequest::AppSpec {
+                    app_id: app_id.clone(),
+                    spec,
+                })
+                .is_none()
+        );
+        let placements = nodes
+            .iter()
+            .enumerate()
+            .map(|(ordinal, node)| Placement {
+                node_id: NodeId::new(*node),
+                resources: Resources::new(100, 0, 0),
+                ordinal: ordinal as u32,
+            })
+            .collect();
+        assert!(
+            inner
+                .apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
+                    app_id: app_id.clone(),
+                    placements,
+                }))
+                .is_none()
+        );
+        app_id
+    }
+
+    fn move_request(app_id: &AppId, ordinal: u32, source: &str, target: &str) -> RaftRequest {
+        RaftRequest::Move(Box::new(crate::moves::MoveChange::Request {
+            replica: crate::moves::Replica {
+                app: app_id.clone(),
+                ordinal,
+            },
+            source: NodeId::new(source),
+            target: NodeId::new(target),
+            mode: crate::moves::MoveMode::Cold,
+            requested_by: "alice".into(),
+            at_unix_ms: 1,
+            council_id: "c1".into(),
+        }))
+    }
+
+    fn move_advance(id: u64, epoch: u64, to: crate::moves::MovePhase) -> RaftRequest {
+        RaftRequest::Move(Box::new(crate::moves::MoveChange::Advance {
+            id: crate::moves::MoveId(id),
+            epoch,
+            to,
+            at_unix_ms: 2,
+        }))
+    }
+
+    fn refusal(response: Option<CouncilResponse>) -> String {
+        match response {
+            Some(CouncilResponse::Refused { reason }) => reason,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    fn node_of(inner: &StateMachineInner, app_id: &AppId, ordinal: u32) -> String {
+        inner.state.scheduling[app_id]
+            .iter()
+            .find(|placement| placement.ordinal == ordinal)
+            .map(|placement| placement.node_id.0.clone())
+            .unwrap()
+    }
+
+    #[test]
+    fn a_move_activates_by_placing_the_replica_on_its_target() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b", "c"]);
+        assert!(
+            inner
+                .apply_request(&move_request(&app_id, 1, "b", "d"))
+                .is_none()
+        );
+        for phase in [Prepared, SourceFenced, StateReady] {
+            assert!(inner.apply_request(&move_advance(1, 0, phase)).is_none());
+            assert_eq!(
+                node_of(&inner, &app_id, 1),
+                "b",
+                "still the source's at {phase}"
+            );
+        }
+        assert!(
+            inner
+                .apply_request(&move_advance(1, 0, ActivationAuthorised))
+                .is_none()
+        );
+        assert_eq!(node_of(&inner, &app_id, 1), "d");
+        assert_eq!(node_of(&inner, &app_id, 0), "a", "other replicas stay");
+        assert_eq!(
+            inner.state.last_placed_nodes[&app_id],
+            vec![NodeId::new("a"), NodeId::new("d"), NodeId::new("c")]
+        );
+        let replica = crate::moves::Replica {
+            app: app_id.clone(),
+            ordinal: 1,
+        };
+        assert_eq!(inner.state.moves.epoch(&replica), 1);
+    }
+
+    #[test]
+    fn a_move_request_is_admitted_against_desired_state() {
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b", "c"]);
+        let reason = refusal(inner.apply_request(&move_request(&app_id, 1, "a", "d")));
+        assert!(reason.contains("runs on b, not a"), "{reason}");
+        let reason = refusal(inner.apply_request(&move_request(&app_id, 7, "a", "d")));
+        assert!(reason.contains("nowhere"), "{reason}");
+        let ghost = AppId::new("ghost", "default");
+        let reason = refusal(inner.apply_request(&move_request(&ghost, 0, "a", "d")));
+        assert!(reason.contains("doesn't exist"), "{reason}");
+
+        let mut volumes = StateMachineInner::default();
+        let spec: Box<AppSpec> = Box::new(
+            toml::from_str("image = \"db:v1\"\nreplicas = 1\n[[volumes]]\npath = \"/data\"\n")
+                .unwrap(),
+        );
+        let db = placed_web(&mut volumes, spec, &["a"]);
+        let reason = refusal(volumes.apply_request(&move_request(&db, 0, "a", "b")));
+        assert!(reason.contains("managed volume"), "{reason}");
+    }
+
+    #[test]
+    fn a_move_waits_for_the_apps_rollout_to_end() {
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b"]);
+        let rollouts = crate::meat::deploy_types::AppRollouts {
+            active: Some(crate::meat::deploy_types::ClusterRollout {
+                id: 1,
+                fingerprint: "v2".into(),
+                image: None,
+                kind: crate::meat::deploy_types::RolloutKind::Deploy,
+                budget: crate::meat::deploy_types::RolloutBudget {
+                    max_surge: 1,
+                    max_unavailable: 0,
+                },
+                started_at_unix_ms: 1,
+                steps: Vec::new(),
+                steps_dropped: 0,
+                outcome: None,
+                finished_at_unix_ms: None,
+            }),
+            ..Default::default()
+        };
+        inner.state.rollouts.insert(app_id.clone(), rollouts);
+        let reason = refusal(inner.apply_request(&move_request(&app_id, 1, "b", "d")));
+        assert!(reason.contains("rolling out"), "{reason}");
+    }
+
+    #[test]
+    fn a_placement_pass_cannot_take_a_moving_replica_elsewhere() {
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b", "c"]);
+        assert!(
+            inner
+                .apply_request(&move_request(&app_id, 1, "b", "d"))
+                .is_none()
+        );
+        let elsewhere = SchedulingDecision {
+            app_id: app_id.clone(),
+            placements: ["a", "e", "c"]
+                .iter()
+                .enumerate()
+                .map(|(ordinal, node)| Placement {
+                    node_id: NodeId::new(*node),
+                    resources: Resources::new(100, 0, 0),
+                    ordinal: ordinal as u32,
+                })
+                .collect(),
+        };
+        let reason = refusal(inner.apply_request(&RaftRequest::SchedulingDecision(elsewhere)));
+        assert!(reason.contains("held by a move"), "{reason}");
+        assert_eq!(node_of(&inner, &app_id, 1), "b");
+        // A scale-in may drop it.
+        let scaled_in = SchedulingDecision {
+            app_id: app_id.clone(),
+            placements: vec![Placement {
+                node_id: NodeId::new("a"),
+                resources: Resources::new(100, 0, 0),
+                ordinal: 0,
+            }],
+        };
+        assert!(
+            inner
+                .apply_request(&RaftRequest::SchedulingDecision(scaled_in))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_move_cannot_activate_onto_a_cordoned_target() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b"]);
+        assert!(
+            inner
+                .apply_request(&move_request(&app_id, 1, "b", "d"))
+                .is_none()
+        );
+        for phase in [Prepared, SourceFenced, StateReady] {
+            assert!(inner.apply_request(&move_advance(1, 0, phase)).is_none());
+        }
+        assert!(
+            inner
+                .apply_request(&RaftRequest::Cordon {
+                    node_id: "d".into(),
+                    reason: crate::cluster::cordon::CordonReason::Operator,
+                    set_by: "alice".into(),
+                    set_at_unix_ms: 1,
+                })
+                .is_none()
+        );
+        let reason = refusal(inner.apply_request(&move_advance(1, 0, ActivationAuthorised)));
+        assert!(reason.contains("retired or cordoned"), "{reason}");
+        assert_eq!(node_of(&inner, &app_id, 1), "b");
+    }
+
+    #[test]
+    fn a_move_whose_replica_left_its_source_cannot_activate() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b"]);
+        assert!(
+            inner
+                .apply_request(&move_request(&app_id, 1, "b", "d"))
+                .is_none()
+        );
+        for phase in [Prepared, SourceFenced, StateReady] {
+            assert!(inner.apply_request(&move_advance(1, 0, phase)).is_none());
+        }
+        // The app is scaled in to one replica before activation.
+        assert!(
+            inner
+                .apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
+                    app_id: app_id.clone(),
+                    placements: vec![Placement {
+                        node_id: NodeId::new("a"),
+                        resources: Resources::new(100, 0, 0),
+                        ordinal: 0,
+                    }],
+                }))
+                .is_none()
+        );
+        let reason = refusal(inner.apply_request(&move_advance(1, 0, ActivationAuthorised)));
+        assert!(reason.contains("no longer placed on b"), "{reason}");
+        assert_eq!(inner.state.scheduling[&app_id].len(), 1);
+    }
+
+    #[test]
+    fn moves_survive_a_snapshot() {
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b"]);
+        assert!(
+            inner
+                .apply_request(&move_request(&app_id, 1, "b", "d"))
+                .is_none()
+        );
+        let json = serde_json::to_vec(&inner.state).unwrap();
+        let back: DesiredState = serde_json::from_slice(&json).unwrap();
+        assert_eq!(back.moves, inner.state.moves);
     }
 }

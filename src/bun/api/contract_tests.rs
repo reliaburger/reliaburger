@@ -92,7 +92,10 @@ fn desired_apps() {
         volume_home_away: None,
         unschedulable: None,
         volume_homes: Vec::new(),
+        managed_volumes: Vec::new(),
+        stopped: false,
         rollout_failed: None,
+        rollout_waiting_on: Vec::new(),
         owner: Some("db-failover".into()),
         cpu_autoscale: None,
     }];
@@ -165,6 +168,7 @@ fn events() {
             app: Some("db-a".into()),
             namespace: Some("pg".into()),
             node: Some("node-2".into()),
+            recorder: None,
             action: None,
             principal: None,
             source_address: None,
@@ -198,6 +202,7 @@ fn event_kinds_and_severities() {
         EventKind::Refusal,
         EventKind::Placement,
         EventKind::Autoscale,
+        EventKind::Cordon,
     ];
     let severities = [
         EventSeverity::Info,

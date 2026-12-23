@@ -718,6 +718,19 @@ async fn reserve_api_socket(listen: &str) -> anyhow::Result<tokio::net::TcpSocke
     Err(last_error).with_context(|| format!("failed to bind Bun API on {listen}"))
 }
 
+/// Bind Pickle's registry listener.
+///
+/// A taken port must say which listener and address it was: a bare
+/// "Address already in use" left a failed upgrade boot with nothing to go on
+/// (#3080).
+async fn bind_registry_listener(
+    address: std::net::SocketAddr,
+) -> anyhow::Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(address)
+        .await
+        .with_context(|| format!("failed to bind the Pickle registry on {address}"))
+}
+
 /// Keep the public listener closed while a joining node receives Raft credentials.
 async fn await_api_credentials(
     store: &reliaburger::sesame::auth::TokenStore,
@@ -2440,6 +2453,12 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     reliaburger::meat::NodeId(node_name.clone()),
                     shutdown.clone(),
                 ));
+                // Cold moves (#657): every node runs the leader's loop.
+                tokio::spawn(reliaburger::bun::moves::run_move_leader(
+                    Arc::clone(council),
+                    membership_rx.clone(),
+                    shutdown.clone(),
+                ));
             }
             address_link = Some(reliaburger::bun::addresses::HttpLeaderLink::new(
                 cluster_http.clone().with_bearer(service_token.clone()),
@@ -3843,7 +3862,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         registry_cluster_advertise,
     )
     .map_err(|error| anyhow::anyhow!("invalid Pickle registry listener: {error}"))?;
-    let pickle_listener = tokio::net::TcpListener::bind(registry_bind.listen_addr).await?;
+    let pickle_listener = bind_registry_listener(registry_bind.listen_addr).await?;
     registry_bind.listen_addr = pickle_listener.local_addr()?;
     let registry_addr = registry_bind.listen_addr;
     service_endpoints.registry = Some(format!("{registry_scheme}://{registry_addr}"));
@@ -5340,6 +5359,19 @@ mod tests {
             .await
             .unwrap();
         assert!(socket.reuseaddr().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_taken_registry_port_names_the_registry_and_its_address() {
+        let holder = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = holder.local_addr().unwrap();
+        let error = bind_registry_listener(address).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("failed to bind the Pickle registry on {address}")
+        );
+        let source = error.root_cause().downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(source.kind(), std::io::ErrorKind::AddrInUse);
     }
 
     #[test]

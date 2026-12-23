@@ -490,6 +490,29 @@ async fn unsetting_a_key_that_isnt_set_succeeds() {
     );
 }
 
+/// An env change that changes nothing leaves the stored spec as it was,
+/// for an app whose file names no namespace too, so the retry it allows
+/// restarts nothing.
+#[tokio::test]
+async fn a_change_that_changes_nothing_keeps_the_stored_spec() {
+    let cluster = cluster("env-no-change").await;
+    cluster
+        .apply("[app.ctl]\nimage = \"ctl:1\"\n[app.ctl.env]\nDEBUG = \"1\"\n")
+        .await;
+    let ctl = AppId::new("ctl", "default");
+    let before = cluster.council.desired_state().await.apps[&ctl].clone();
+    let (status, body) = cluster
+        .set_env(
+            &cluster.deployer,
+            "/v1/env/ctl/default",
+            r#"{"unset":["NOT_THERE"]}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let after = cluster.council.desired_state().await.apps[&ctl].clone();
+    assert_eq!(after, before);
+}
+
 /// A key longer than [`crate::config::env_change::MAX_KEY_BYTES`], or more keys in one
 /// change than [`crate::config::env_change::MAX_KEYS`], is refused.
 #[tokio::test]

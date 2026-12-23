@@ -163,6 +163,12 @@
   },
   {
     "source": "src/grill/runc.rs",
+    "function": "runc_sidecar_keeps_its_apps_network_until_it_exits",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_sidecar_keeps_its_apps_network_until_it_exits"
+  },
+  {
+    "source": "src/grill/runc.rs",
     "function": "runc_a_container_cannot_use_a_network_capability_or_make_device_nodes",
     "binary": "reliaburger",
     "test": "grill::runc::tests::runc_a_container_cannot_use_a_network_capability_or_make_device_nodes"
@@ -258,6 +264,12 @@
     "test": "grill::volume::tests::btrfs_quota_blocks_writes_beyond_limit"
   },
   {
+    "source": "src/grill/volume/retire.rs",
+    "function": "removing_a_loop_volume_unmounts_it_and_deletes_its_image",
+    "binary": "reliaburger",
+    "test": "grill::volume::retire::tests::removing_a_loop_volume_unmounts_it_and_deletes_its_image"
+  },
+  {
     "source": "src/bun/resident_code.rs",
     "function": "every_page_of_the_code_is_locked_from_the_start",
     "binary": "reliaburger",
@@ -328,6 +340,12 @@
     "function": "runc_autoscaler_scales_up_on_real_memory_growth",
     "binary": "reliaburger::autoscale_memory",
     "test": "runc_autoscaler_scales_up_on_real_memory_growth"
+  },
+  {
+    "source": "tests/runc_cron.rs",
+    "function": "runc_a_one_node_clusters_minute_cron_job_succeeds",
+    "binary": "reliaburger::runc_cron",
+    "test": "runc_a_one_node_clusters_minute_cron_job_succeeds"
   },
   {
     "source": "tests/build.rs",
@@ -412,6 +430,36 @@
     "function": "decommissioned_worker_releases_cleanup_and_stays_retired_after_leader_change",
     "binary": "reliaburger::cluster_failover",
     "test": "decommissioned_worker_releases_cleanup_and_stays_retired_after_leader_change"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "an_operator_cordon_survives_a_leader_change_and_outlasts_one_of_two_reasons",
+    "binary": "reliaburger::cluster_failover",
+    "test": "an_operator_cordon_survives_a_leader_change_and_outlasts_one_of_two_reasons"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again",
+    "binary": "reliaburger::cluster_failover",
+    "test": "draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "a_drain_and_a_rolling_deploy_spend_one_availability_budget",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_drain_and_a_rolling_deploy_spend_one_availability_budget"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "a_leader_killed_mid_drain_and_rollout_does_not_spend_the_budget_twice",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_leader_killed_mid_drain_and_rollout_does_not_spend_the_budget_twice"
   },
   {
     "source": "tests/cluster_failover.rs",
@@ -844,6 +892,24 @@
     "function": "a_sidecar_is_held_to_its_apps_namespace",
     "binary": "reliaburger::ebpf",
     "test": "a_sidecar_is_held_to_its_apps_namespace"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "a_sidecar_is_held_to_its_apps_egress_allowlist",
+    "binary": "reliaburger::ebpf",
+    "test": "a_sidecar_is_held_to_its_apps_egress_allowlist"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup",
+    "binary": "reliaburger::ebpf",
+    "test": "a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere",
+    "binary": "reliaburger::ebpf",
+    "test": "no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere"
   },
   {
     "source": "tests/ebpf.rs",
@@ -1741,6 +1807,12 @@
   },
   {
     "source": "tests/placement.rs",
+    "function": "a_scale_leaves_the_running_replicas_alone",
+    "binary": "reliaburger::placement",
+    "test": "a_scale_leaves_the_running_replicas_alone"
+  },
+  {
+    "source": "tests/placement.rs",
     "function": "apply_wait_returns_once_the_apps_run_and_names_what_never_does",
     "binary": "reliaburger::placement",
     "test": "apply_wait_returns_once_the_apps_run_and_names_what_never_does"
@@ -1942,6 +2014,24 @@
     "function": "three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy",
     "binary": "reliaburger::placement",
     "test": "three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_rollout_finishes_once_through_a_leader_kill",
+    "binary": "reliaburger::placement",
+    "test": "a_rollout_finishes_once_through_a_leader_kill"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_superseding_deploy_mid_rollout_ends_at_the_newer_version",
+    "binary": "reliaburger::placement",
+    "test": "a_superseding_deploy_mid_rollout_ends_at_the_newer_version"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place",
+    "binary": "reliaburger::placement",
+    "test": "a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place"
   },
   {
     "source": "tests/placement.rs",
@@ -2496,6 +2586,12 @@
     "test": "killing_attempts_mid_array_still_completes_every_task"
   },
   {
+    "source": "tests/cluster_task_arrays.rs",
+    "function": "a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_back",
+    "binary": "reliaburger::cluster_task_arrays",
+    "test": "a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_back"
+  },
+  {
     "source": "tests/owned_task_arrays.rs",
     "function": "runc_array_attempt_can_be_paused_and_resumed",
     "binary": "reliaburger::owned_task_arrays",
@@ -2584,5 +2680,17 @@
     "function": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss",
     "binary": "reliaburger::cluster_failover",
     "test": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss"
+  },
+  {
+    "source": "tests/process_recovery.rs",
+    "function": "cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts",
+    "binary": "reliaburger::process_recovery",
+    "test": "cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_cold_move_carries_a_replica_to_another_node",
+    "binary": "reliaburger::placement",
+    "test": "a_cold_move_carries_a_replica_to_another_node"
   }
 ]

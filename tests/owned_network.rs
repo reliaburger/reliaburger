@@ -11,7 +11,7 @@ use reliaburger::grill::{InstanceId, OciSpec};
 
 #[path = "support/runc_residue.rs"]
 mod runc_residue;
-use runc_residue::TestNamespaces;
+use runc_residue::{TestNamespaces, link_exists};
 
 const NODE_INDEX: u16 = 32_766;
 const CONTAINER_INDEX: u16 = 500;
@@ -188,22 +188,6 @@ fn ip_output(args: &[&str]) -> String {
 /// keeps it beside its bundles.
 fn batch_directory(root: &Path) -> std::path::PathBuf {
     root.join(".ip-batch")
-}
-
-/// Whether a link named `name` exists in this process's network namespace.
-///
-/// `/sys/class/net` lists the links of the namespace that mounted sysfs, not
-/// the caller's: under `unshare --net`, as qualify-oci-interruptions.sh runs
-/// this binary, a veth made in the new namespace is missing there and a
-/// deleted one is never seen.
-fn link_exists(name: &str) -> bool {
-    std::process::Command::new("ip")
-        .args(["link", "show", "dev", name])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap()
-        .success()
 }
 
 /// A batch that fails part way leaves its prefix, as a sequence of single

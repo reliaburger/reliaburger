@@ -768,18 +768,28 @@ pub(crate) fn remove_control_socket(record: &OwnerRecord) -> io::Result<()> {
 /// start another helper. A helper that still holds its own lock, or whose command
 /// still runs, keeps its directory.
 pub(crate) fn remove_leftovers(directory: &Path) -> io::Result<()> {
-    crate::sesame::identity::remove_abandoned_atomic_writes(directory)?;
+    // One entry that fails mustn't keep the rest (#3065): every entry is
+    // tried, and the first error is still returned.
+    let mut first_error = crate::sesame::identity::remove_abandoned_atomic_writes(directory).err();
     for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        let helper = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with("exec-"));
-        // `file_type` doesn't follow a symlink, so only a real directory
-        // is ever removed.
-        if helper && entry.file_type()?.is_dir() {
-            remove_finished_helper(&entry.path())?;
+        if let Err(error) = remove_leftover_entry(entry) {
+            first_error.get_or_insert(error);
         }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Remove one entry of a launch's directory if it's a finished helper's.
+fn remove_leftover_entry(entry: io::Result<std::fs::DirEntry>) -> io::Result<()> {
+    let entry = entry?;
+    let helper = entry
+        .file_name()
+        .to_str()
+        .is_some_and(|name| name.starts_with("exec-"));
+    // `file_type` doesn't follow a symlink, so only a real directory
+    // is ever removed.
+    if helper && entry.file_type()?.is_dir() {
+        remove_finished_helper(&entry.path())?;
     }
     Ok(())
 }
@@ -859,7 +869,7 @@ pub(crate) fn remove_socket(path: &Path) -> io::Result<()> {
 /// Reliaburger's own hierarchy, on rootful cgroup v2 Linux. The agent binds
 /// that cgroup to the workload's namespace before start, which is how
 /// namespace isolation holds host commands too. `None` elsewhere.
-fn workload_cgroup(spec: &super::oci::OciSpec) -> Option<PathBuf> {
+pub(crate) fn workload_cgroup(spec: &super::oci::OciSpec) -> Option<PathBuf> {
     if !cfg!(target_os = "linux")
         || !nix::unistd::geteuid().is_root()
         || !Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
@@ -1955,6 +1965,50 @@ mod tests {
         remove_leftovers(&launch).unwrap();
 
         assert_eq!(entries(&launch), ["owner.json"]);
+    }
+
+    /// One helper directory that can't be removed doesn't stop the sweep:
+    /// the rest still go, and the error is still reported (#3065). The
+    /// sweep used to stop at its first failing entry and leave every
+    /// entry after it.
+    #[test]
+    fn one_stuck_helper_does_not_keep_the_other_leftovers() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            // Root ignores the directory mode that makes the helper stick.
+            return;
+        }
+        let parent = tempfile::tempdir().unwrap();
+        let launch = owner_directory(
+            parent.path(),
+            "launch",
+            &unique_record(OwnerPhase::Retired { exit_code: Some(0) }),
+        );
+        let stuck = owner_directory(
+            &launch,
+            "exec-stuck",
+            &unique_record(OwnerPhase::Retired { exit_code: Some(0) }),
+        );
+        let locked = stuck.join("output");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("log"), b"x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // read_dir's order is the filesystem's, so enough finished helpers
+        // that some come after the stuck one.
+        for n in 0..20 {
+            owner_directory(
+                &launch,
+                &format!("exec-finished-{n}"),
+                &unique_record(OwnerPhase::Retired { exit_code: Some(0) }),
+            );
+        }
+        leave_crash_leftovers(&launch);
+
+        let result = remove_leftovers(&launch);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(result.is_err(), "the stuck helper's error was lost");
+        assert_eq!(entries(&launch), ["exec-stuck", "owner.json"]);
     }
 
     /// A helper whose owner still holds its lock, or whose command still

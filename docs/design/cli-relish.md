@@ -655,6 +655,10 @@ relish token rotate <name> [--grace-hours 24]          # New secret; old one wor
 relish token revoke <name>          # Revoke a token by name
 relish join-token create --node-id <id> [--ttl 15m]   # One single-use node-enrolment token
 
+# Managed volumes (#2121)
+relish volumes [-n <ns>] [--orphaned]
+relish volumes delete <app> <mount-path> [-n <ns>] [--node <node>] [--yes]  # Asks first; --yes with -o json or no terminal
+
 # Volume snapshots (Btrfs-backed)
 relish snapshot create <app> [--volume <path>] [--name <name>] [-n <ns>]
 relish snapshot list <app> [-n <ns>]
@@ -913,16 +917,39 @@ One row per node: `NODE ADDRESS STATE COUNCIL LEADER VERSION CPU MEM DISK
 ALLOCATED`, problems first. `STATE` is the gossip state, with `cordoned` or
 `disk` (disk pressure, 85% or more) added, as in `alive,cordoned`.
 `ALLOCATED` is what the scheduler has placed there (`cpu 75% mem 25%`). Under
-the table, a line names each cordoned node and what cordoned it (the bun
-upgrade or the OS rollout, with the command that shows its progress), and a
+the table, a line names each cordoned node, every reason it's cordoned for
+(an operator, the bun upgrade, the OS rollout or a node-drain fault), who set
+each and when, and the commands that say more, and a
 line names each node that didn't answer and why. `--unhealthy` keeps nodes
 that aren't alive, are cordoned, are under disk pressure or didn't answer.
 `-o json` adds `version`, `cpu_percent`, `memory_percent`, `disk_percent`,
-`allocated`, `cordoned`, `cordoned_by` (`upgrade`, `os_rollout` or null),
-`disk_pressure` and `unanswered` to each node's record. `relish status`
-counts cordons on its `nodes` line by owner (`1 cordoned by the OS
-rollout`), and its JSON carries `cordoned_by_upgrade` and
-`cordoned_by_os_rollout` beside the `cordoned` total.
+`allocated`, `cordoned`, `cordoned_by` (a list of `reason`, `set_by` and `set_at_unix_ms`,
+empty when it isn't cordoned), `disk_pressure` and `unanswered` to each
+node's record. `relish status` counts cordons on its `nodes` line by reason
+(`1 cordoned by the OS rollout`), a node held for two reasons counted under
+both, and its JSON carries `cordoned_by_operator`, `cordoned_by_upgrade`,
+`cordoned_by_os_rollout` and `cordoned_by_fault` beside the `cordoned`
+total. All of it reads the council's one cordon record (#2106).
+
+**`relish cordon <node>`, `relish drain <node>`, `relish drain status <node>`, `relish uncordon <node>`**
+
+The maintenance verbs (#656), all through the leader and all needing an
+unscoped admin. Each takes the node's name as `relish nodes` lists it; a
+name no live node has is refused with the live nodes' names (the `node-N`
+that `relish local` accepts is its own shorthand for its VMs, not a cluster
+name). `cordon` writes the operator's cordon. `drain` cordons the
+node and moves what can move, surging each replica's replacement before it
+stops the old one; `--timeout` (default `30m`) sets when its status turns
+`timed_out`, `--force` stops what can't move and leaves its data, and
+`--no-wait` returns at once. Otherwise it prints a progress line whenever the
+status changes and stops when the node is drained (exit 0), times out, or has
+only blocked work left (both exit 1, the node still cordoned). `drain status`
+lists the replicas moving, blocked (with why), stopped by `--force`, the
+daemon copies that stay, the job runs still holding chunks there, and each
+run whose requeued chunks the node is still stopping, by run id and job
+name. The progress line names those runs too.
+`uncordon` ends the drain and clears the operator's cordon, and says which
+other reason still holds the node, if one does.
 
 **`relish apply <path>`**
 
@@ -1141,7 +1168,10 @@ There is no `--instance` flag and no `--no-follow` (following is opt-in).
 
 Lists the newest events across the cluster, oldest first (D36): the node relish
 talks to merges its own in-memory events with every live member's, through
-`GET /v1/events`, and names any member that didn't answer on stderr. `--app`
+`GET /v1/events`, and names any member that didn't answer on stderr. Each
+event names the node it's about (`node`) and the node that recorded it
+(`recorder`); events in one second sort by recorder, then sequence, so one
+node's keep their order (#3170). `--app`
 and `--severity` (at least `info`, `warning` or `critical`) filter on each
 node, and `--limit` (default 100) counts matching events. `-o json` prints the
 API's answer. It needs an unscoped token. There's no `--follow`; the TUI's
