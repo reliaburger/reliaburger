@@ -847,6 +847,27 @@ stays where it is, gained one rule: a placement on a drained node stays if
 its app doesn't move, unless the node has gone, when it's lost like any
 other dead node's.
 
+With cold moves (#657), a volume app needn't wait. `relish drain NODE
+--move-volumes` adds a fourth answer, `AppDrain::ColdMoves`, and the leader's
+scheduler asks the council for a cold move of each such replica, one per
+app at a time, to the emptiest node that can run it. "Can run it" is the
+same question an operator's `relish move` gets asked (the fit check from
+the review's loose ends, below): the leader builds the cluster's view once,
+reserves every committed placement and every move moving in, and asks
+`node_refusal` about each candidate in turn, reserving each move it
+requests before judging the next. A target that's full would take the
+move all the way to activation and then fail to start the replica, which
+ends `recovery-required` and needs an operator. A drain is meant to finish
+on its own, so with no node that fits, the replica waits, and the leader
+logs why, once each time the reason changes. It's an opt-in,
+not the default: a cold move stops the app while its volume travels, and
+that's a choice the operator makes, not one a drain makes for them. The
+move holds a step in the same per-app ledger a drain's and a rollout's
+steps spend, so a drain never moves more of an app at once than its
+`max_unavailable`. And the drain isn't done until each move has completed,
+because a move that activated and then failed leaves the replica somewhere
+the operator needs to look.
+
 `--force` changes that for the blocked ones. A forced replica fails `keeps`,
 and the app's replica target drops by one for every forced stop recorded
 against it (`forced_stop_count`). Without that second part, the pass would
@@ -1239,6 +1260,213 @@ the council's refusal, "a cordon names who set it", read like the operator's
 mistake. The routes now refuse such a request themselves, with a 401 that
 says there are no API tokens yet. `GET /v1/nodes/{node}/drain` reads, but it
 names every app on the node, so it refuses a scoped token.
+
+## The OS rollout waits on the drain
+
+The drain was built for a person typing `relish drain`, but its first
+customer is the OS rollout (#661). Until 0.4.1 the rollout's drain was the
+one the Wyse lab measured: clear the node's readiness, let the scheduler
+move replicas the way it moves a dead node's, and wait until nothing movable
+was placed there, or five minutes, then reboot whatever was left. Now the
+rollout drains each node through the record above, and waits for the drain.
+
+Who writes the record? The rollout's leader loop could send `DrainStart`
+itself, as `relish drain` does. But then the rollout's state and the drain's
+would be two Raft entries apart, and a leader that dies between them leaves
+a node draining with no rollout to end it, or a rollout waiting on a drain
+nobody started. The cordon mark already had this problem, and the answer was
+to write it in the same entry ([Writing the marks in the same
+entry](#writing-the-marks-in-the-same-entry)). So the drain follows the same
+rule. Every entry that changes the rollout (`OsRolloutStart`, `Update`,
+`Clear`) ends with `sync_os_rollout_drains`, which makes the drain records
+match the nodes the rollout holds:
+
+```rust
+self.state.drains.retain(|node, record| {
+    !record.owned_by_os_rollout() || holders.contains_key(node)
+});
+for (node, since_ms) in holders {
+    if self
+        .state
+        .drains
+        .get(&node)
+        .is_some_and(|record| !record.owned_by_os_rollout())
+    {
+        continue;
+    }
+    self.state.drains.insert(node, DrainRecord {
+        set_by: os_rollout_setter(&rollout_id),
+        owner: DrainOwner::OsRollout { rollout_id: rollout_id.clone() },
+        started_at_unix_secs: since_ms / 1000,
+        timeout_secs: DRAIN_TIMEOUT.as_secs(),
+        force: false,
+        forced_stops: Vec::new(),
+    });
+}
+```
+
+`retain` keeps the map entries its closure says yes to, Rust's in-place
+filter; Python would build a new dict. Whose drain it is lives in its own
+field, `owner`, an enum with `Operator` and `OsRollout { rollout_id }`. The
+first version asked whether `set_by` started with `"OS rollout "`, and the
+review pointed out that `set_by` is an operator's principal, which for an
+OIDC login is whatever the identity provider says. A person whose id
+happened to start that way would have had their drain ended by the rollout.
+A field the operator can't write can't be spoofed by a name. The record's start time is the node's
+`since`, which the leader wrote into the rollout, because the state machine
+mustn't read a clock: every replica applies the same entry, maybe minutes
+apart after a restart, and must end up with the same state. The record
+keeps that start when the node moves on to updating: rewriting it would
+read, in the timeline, as a second drain of the same node. A resumed run
+has a new id, and its drain starts afresh. A drain an
+operator started on the node is theirs. The rollout waits on it but never
+rewrites it, and it outlives the rollout. The other way round, `relish
+uncordon` on a node the rollout is about to reboot ends the operator's own
+drain but not the rollout's; `relish os abort` is how you end that.
+
+The review found the gap in that first version. `sync_os_rollout_drains` ran
+only in the rollout's own entries, and a node that's draining makes the
+rollout's step change nothing, so nothing is written for up to half an
+hour. An operator who drained such a node and then ran `relish uncordon`
+removed the only drain record it had, and for that half hour its replicas
+moved the old way, no surge and no floor, which is the dip this chapter is
+about. So `DrainStart`, the operator's `Uncordon` (which ends a drain since
+the one-entry uncordon above) and `DecommissionNode` now end by calling the
+same sync. A rule that holds "after every entry that changes the rollout"
+has to hold after every entry that changes what the rule reads, too.
+
+Removing and re-adding had a cost of its own, which the next review found.
+The record that came back was timed from the node's current phase, so
+uncordoning a node mid-update gave its drain a new start: a second
+"started" in the timeline, and a fresh 30 minutes on the record. So the
+uncordon now leaves alone a drain the running rollout owns on a node it
+holds. Only an operator's drain there is removed, and the rollout's own
+takes its place in the same entry.
+
+The leader then reads each held node's drain with `drain::status`, the same
+function `relish drain status` calls, with what the node runs: its fresh
+report from the leader's aggregated state, and the task-array leader's live
+count of the job chunks it still runs (#3098). The count matters: a chunk
+taken back from a drained node goes back to the queue at once, but its
+process on the node takes its stop grace to end, and rebooting then would
+cut it short. A rollout that passed 0 would do exactly that; one that
+passed "don't know" would see every node awaiting its report and stall. So
+`run_rollout` holds the same `TaskArrayService` the API does, asks it for
+each held node's chunks by run, and builds what the node runs with the same
+`drain::node_activity` function as `relish drain status`, so the two can't
+disagree. When the drain waits on an answer, the pause names which one is
+missing, the node's report or its answer to the task-array sync, since they
+fail for different reasons and an operator should look in the right place. `left_on` turns the status into a list of what's left:
+replicas still moving, replicas the node still reports stopping, job chunks
+it holds or is still running, and a missing report. Empty means the node may reboot. Blocked work
+isn't on the list. A volume app keeps its data on the node, and it rides
+through the reboot as it did before drains existed; until cold moves (#657)
+land, that's every volume app.
+
+One cluster gets no list at all: a cluster with one live node. Its drain can
+never finish, because there's nowhere to put a replacement, so waiting on it
+would only stall every weekly update for half an hour and then pause. The
+leader counts live gossip members each tick, itself included, rather than
+the rollout's list of nodes: a node that joins after a one-node rollout
+starts is somewhere to move to.
+
+What if the list never empties? Five minutes and reboot anyway was the old
+answer, and it's the one the plan's question 15 rejected: the rollout should
+stay bounded and the operator should see which app is slow. So after 30
+minutes the rollout pauses, and the node gets a new phase:
+
+```rust
+pub enum OsNodePhase {
+    Pending,
+    Draining,
+    DrainStalled { reason: String },
+    Updating,
+    Done,
+    Skipped,
+    Failed { reason: String },
+}
+```
+
+Why a new variant rather than `Failed`? Because the two pauses want
+opposite things for the node. A failed node is on the old version, healthy,
+and should take work again while the operator looks. A stalled one is due a
+reboot, and putting work back onto it would only mean moving it off again.
+So `is_node_cordoned` holds a `DrainStalled` node while the rollout is
+paused, and only that one, and `resume` gives its drain a fresh timeout
+instead of starting the node over. Every `match` on `OsNodePhase` had to
+learn the variant, and the compiler found each one: `relish os status`
+prints `drain stalled, still cordoned (relish drain status node-2)`.
+
+The last piece is where the moved replicas land. The move plan asked the
+rollout to prefer nodes already on the new image, so most workloads move
+once, old to new, and only the first node's move between two old ones.
+`plan_pass` gives the scheduler's cache the nodes a running rollout has
+finished (`set_preferred_targets`), and the score gains a part for them,
+`updated`, at weight 10 beside fit's 50. The first version sorted them first
+right after the replica count, above the whole score, and the review asked
+what that does over a long rollout: every placement, a new deploy as well
+as a move, piles onto the first node to finish until it's full, then the
+second, so the cluster gets lopsided just while its nodes go down one by
+one. As a weight, it decides between nodes of about the same room and loses
+to a much emptier one. Outside a rollout every node scores 0 there, so
+nothing changes. Spread still comes first: a replica never doubles up on an
+updated node while an old one has none of the app.
+
+The last resort is the operator's. A drain that keeps stalling, an app
+with nowhere to go, would otherwise pause the rollout every 30 minutes for
+ever. `relish os resume --skip-drain node-2` sets `skip_drain` on that node's
+record, and the rollout reboots it without waiting, which is what every
+rollout did before drains. `resume` refuses a node whose drain hasn't
+stalled, so it can't be used to skip a drain pre-emptively, and the audit
+record names the node.
+
+None of this covers a volume app yet. It's blocked, the rollout doesn't wait
+for it, and it goes down with its node for the reboot, as before. That
+changes with cold moves (#657). Nor does it cover a replica whose host port
+collided with another app's on its node: the pass leaves that one out of the
+drain's surge, as #3090 did, so it moves the old way, stop then start.
+
+The rollout's loop is generic now, `run_rollout<C: OsControl>`, where it
+used to take the HTTP implementation by name. A generic function in Rust is
+compiled once per type it's used with (monomorphisation), so production pays
+nothing for it, and the cluster test can pass a fake fleet whose nodes
+"stage" the moment they're told to and come back on the target at once. It
+runs the real leader loop on three real nodes and checks that every node is
+drained under the rollout's own name, that `web` never has fewer than its two
+replicas, that no node is told to update while it still holds one, and that
+the nodes go one at a time with the leader last, uncordoned at the end.
+
+## A promise with a version number
+
+`relish test --profile full-runc` runs whatever the catalogue holds, and
+that's the right shape for acceptance: a new case just joins. A conformance
+claim needs the opposite shape. "This cluster moves workloads safely" means
+something only if two reports that both say it ran the same cases. So
+`--profile move` judges its run against a manifest, a list of required case
+names with a version, `move/1`, in `src/testkit/conformance.rs`:
+
+```rust
+pub const MOVE: Manifest = Manifest {
+    name: "move",
+    version: 1,
+    required: &[
+        "move_cold_volume_keeps_every_acknowledged_write",
+        "move_cold_runs_at_most_one_generation",
+        "move_cold_refuses_a_cordoned_target",
+        "move_cold_postgres_keeps_every_commit_across_a_to_b_to_a",
+    ],
+};
+```
+
+`&'static [&'static str]` reads as "a borrowed slice of borrowed strings,
+both living for the whole program": the list is baked into the binary, so a
+`const` can hold it without allocating. `judge` walks it and sorts each name
+into missing (no result), not passed (skipped, failed, unknown, or a pass
+with only inferred evidence) or fine, and a run narrowed with `--filter` is
+`Partial` whatever its cases did. The cases themselves come with cold moves
+(#657). Until then a move run names all four as missing, which is the honest
+answer, and a test pins that none of them exists yet so whoever adds the
+first one has to look at the manifest again.
 
 ## What we didn't do
 
@@ -1996,6 +2224,92 @@ A second round of review found that the fixes had sharp edges of their own:
   long copy. So the leader now commits progress to the record every few
   minutes (`MoveChange::Progress`), and a test drives a 45-minute import
   through it.
+
+### Letting go of the old copy
+
+The source keeps its old copy as a tombstone so that, if anything is wrong
+with the moved one, the data is still there. Keeping it for ever would leak
+a volume's worth of disk on every move, so a day later the node removes it.
+
+The first draft counted that day from the council's record of the move.
+That's the obvious clock, and it's wrong: the council keeps only the last
+50 finished moves, and a drain can finish 50 moves in an afternoon. Once a
+move's record is gone, nothing would ever remove its tombstone. So the
+source writes its own ledger, `move-tombstones.json`, beside its move fence,
+when it renames the copy aside. Each entry is the replica, the move, the
+volume and the time. The removal reads only the ledger and the node's
+latest poll: a move the poll still lists as waiting for recovery keeps its
+tombstone however old it is, and anything else goes once its day is up.
+
+The same bound bit the drain's status. A drain lists each released move off
+its node, because that move's tombstone may be the replica's last good copy,
+and it read the list from the council's record. A big drain finished its 50
+moves, the released one fell off the end, and the status said the node was
+drained and ready for its maintenance. Now the council never forgets a
+released move that carried volumes while it's still its replica's latest
+move. A later move of the replica supersedes it, and only then does it age
+out like any other. That keeps at most one extra record per replica, so the
+bound still bounds something.
+
+It goes through the agent's `VolumeRemove`, the command behind `relish
+volumes delete`, rather than a `remove_dir_all` of its own. That command
+already knows to refuse while an instance of the app runs on the node, to
+hold the app's volumes against a deploy while it works, and to finish a
+removal a crash interrupted. A second way to delete a volume would have to
+learn all of that again.
+
+### Every kind of volume
+
+Step 2 moved only plain directories. A volume with a `size` is a loop-ext4
+image mounted at the volume's path, or a Btrfs subvolume under a quota, and
+it seemed to need a transfer of its own: copy the image, send the
+subvolume. We didn't do that. The data still travels as the same verified
+file tree; only the two ends change.
+
+At the target, the staging is made the way a deploy on that node would make
+a new volume of that size. `select_backend` picks a plain directory, a
+subvolume or a loop image, and the import fills that root instead of making
+its own. That one decision buys a lot: a volume can change backend as it
+moves, and it always ends up as the kind that node would have given it, so
+the next deploy, which reads the record, sees nothing unusual.
+
+At the source, the work is about mounts. A loop volume is only its data
+while its image is mounted, and after a reboot nothing has mounted it yet.
+Walking it then would read the empty mountpoint and send an empty volume,
+with every digest checking out, because the digests describe what was
+walked. So the source mounts the image before it builds the manifest. It
+also has to unmount before it can rename the volume to its tombstone: Linux
+won't rename a mountpoint. The image, `<volume>.img`, travels beside the
+directory in every rename, at the switch and into the tombstone.
+
+The size itself goes in the manifest, under its digest, and in the receipt,
+so the switch can record it. And an ext4 filesystem's root has a
+`lost+found` the target's own filesystem already has, so a loop volume's
+manifest leaves it out.
+
+Review then found that "a day after it was set aside" was the wrong day.
+The source renames its copy at activation, but a move can still fail after
+that: if the target dies, the leader releases the move, and the copy on the
+dead node is no use to anyone. The tombstone is then the last good copy, and
+deleting it a day later would be deleting the data the whole design exists
+to protect. So the day now starts when the move *completes*, and a move that
+never completes keeps its tombstone until an operator decides. The clock
+changed too: it's now monotonic time the node has kept the tombstone, saved
+in the ledger, because an appliance that set a tombstone aside before its
+first time sync could see the wall clock jump forward by years and find
+every tombstone due at once.
+
+The same review found three ways a backend could trip the move. An old copy
+of the app's volume, still loop-mounted at the target's live path from an
+earlier placement, made the switch's rename fail every time, so the switch
+now unmounts it first, and only while the switch is still to do: after it,
+that path is the moved copy a replica may be using. A Btrfs volume that is
+compressed holds more bytes than its quota, so no target could take it; the
+target now says so as soon as it reads the manifest, and a target's refusal
+cancels a move at any point before activation, not only before the stop.
+And a cancelled staging that was a Btrfs subvolume left its qgroup behind
+when its directory was removed, so it now goes with `btrfs subvolume
+delete` and `btrfs qgroup destroy`.
 
 ### Loose ends from the review
 

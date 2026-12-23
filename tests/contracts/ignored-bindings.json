@@ -451,6 +451,12 @@
   },
   {
     "source": "tests/cluster_failover.rs",
+    "function": "an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after",
+    "binary": "reliaburger::cluster_failover",
+    "test": "an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
     "function": "a_drain_and_a_rolling_deploy_spend_one_availability_budget",
     "binary": "reliaburger::cluster_failover",
     "test": "a_drain_and_a_rolling_deploy_spend_one_availability_budget"
@@ -1012,6 +1018,36 @@
     "function": "egress_policy_survives_actual_loader_process_death",
     "binary": "reliaburger::ebpf",
     "test": "egress_policy_survives_actual_loader_process_death"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "deleting_a_stopped_owners_data_leaves_no_hook_attached",
+    "binary": "reliaburger::ebpf",
+    "test": "deleting_a_stopped_owners_data_leaves_no_hook_attached"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "orphan_cleanup_keeps_a_live_or_stopped_owners_hooks",
+    "binary": "reliaburger::ebpf",
+    "test": "orphan_cleanup_keeps_a_live_or_stopped_owners_hooks"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "retiring_a_stopped_owner_removes_its_hooks_and_record",
+    "binary": "reliaburger::ebpf",
+    "test": "retiring_a_stopped_owner_removes_its_hooks_and_record"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "an_unmounted_same_filesystem_bind_mount_keeps_its_pins",
+    "binary": "reliaburger::ebpf",
+    "test": "an_unmounted_same_filesystem_bind_mount_keeps_its_pins"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "bun_retire_and_cleanup_remove_a_stopped_nodes_hooks",
+    "binary": "reliaburger::ebpf",
+    "test": "bun_retire_and_cleanup_remove_a_stopped_nodes_hooks"
   },
   {
     "source": "tests/ebpf.rs",
@@ -2668,5 +2704,65 @@
     "function": "a_switched_in_copy_keeps_its_data_as_root",
     "binary": "reliaburger",
     "test": "grill::volume::tests::a_switched_in_copy_keeps_its_data_as_root"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "a_moved_loop_volume_is_mounted_by_the_next_deploy_with_its_data",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::a_moved_loop_volume_is_mounted_by_the_next_deploy_with_its_data"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "a_switch_moves_aside_an_old_copy_still_mounted_at_the_live_path",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::a_switch_moves_aside_an_old_copy_still_mounted_at_the_live_path"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "a_same_size_same_mtime_change_is_caught_on_a_loop_volume",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::a_same_size_same_mtime_change_is_caught_on_a_loop_volume"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "btrfs_a_same_size_same_mtime_change_is_caught_on_a_subvolume",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::btrfs_a_same_size_same_mtime_change_is_caught_on_a_subvolume"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_cold_move_carries_a_volume_and_its_data_to_another_node",
+    "binary": "reliaburger::placement",
+    "test": "a_cold_move_carries_a_volume_and_its_data_to_another_node"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_seatless_source_carries_a_volume_to_another_node",
+    "binary": "reliaburger::placement",
+    "test": "a_seatless_source_carries_a_volume_to_another_node"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "draining_with_move_volumes_carries_every_acknowledged_write",
+    "binary": "reliaburger::placement",
+    "test": "draining_with_move_volumes_carries_every_acknowledged_write"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "drain_exit_on_a_loop_volume_carries_every_acknowledged_write",
+    "binary": "reliaburger::placement",
+    "test": "drain_exit_on_a_loop_volume_carries_every_acknowledged_write"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "btrfs_drain_exit_carries_every_acknowledged_write",
+    "binary": "reliaburger::placement",
+    "test": "btrfs_drain_exit_carries_every_acknowledged_write"
   }
 ]

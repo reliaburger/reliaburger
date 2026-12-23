@@ -28,6 +28,7 @@ pub mod fence;
 pub mod node;
 pub mod plan;
 pub mod serving;
+pub mod tombstones;
 pub mod types;
 pub mod volume;
 
@@ -35,8 +36,8 @@ pub mod volume;
 mod model_tests;
 
 pub use types::{
-    Admission, Applied, MoveChange, MoveCommand, MoveId, MoveListing, MoveMode, MovePhase,
-    MoveRecord, MoveRefusal, Moves, Replica, VolumeTransport,
+    Admission, Applied, MoveCause, MoveChange, MoveCommand, MoveId, MoveListing, MoveMode,
+    MovePhase, MoveRecord, MoveRefusal, Moves, Replica, VolumeTransport,
 };
 
 /// What the council tells `node` about moves with its placements: the
@@ -75,13 +76,19 @@ pub fn node_view(
             phase: record.phase,
             volumes: volumes(),
             peer: Some(peer.clone()),
+            sized: record.sized_volumes,
         };
         let live = !record.phase.is_finished();
         // A source also hears of a move that has just ended, so it labels
         // its old copy as a tombstone even when the move finished between
         // two of its polls.
+        // ... and of one waiting for an operator's recovery, whose old copy
+        // it must keep however old its tombstone is.
         let handed_on = record.carries_volumes
-            && matches!(record.phase, MovePhase::Completed | MovePhase::Released);
+            && matches!(
+                record.phase,
+                MovePhase::Completed | MovePhase::Released | MovePhase::RecoveryRequired
+            );
         if &record.source == node && (live || handed_on) {
             moves.outgoing.push(order(&record.target));
         }
@@ -156,6 +163,180 @@ pub fn rollout_in_flight(
         .rollouts
         .get(app)
         .is_some_and(|rollouts| rollouts.active.is_some())
+}
+
+/// What the council knows about a move's app when it admits `change`, read
+/// from `state` alone, so every node admits the same way, and the leader
+/// can ask before it writes a request the council would refuse (#657).
+pub fn admission(
+    state: &crate::council::types::DesiredState,
+    change: &crate::moves::MoveChange,
+) -> crate::moves::Admission {
+    let (replica, target) = match change {
+        crate::moves::MoveChange::Request {
+            replica, target, ..
+        } => (replica.clone(), Some(target.clone())),
+        crate::moves::MoveChange::Advance { id, .. }
+        | crate::moves::MoveChange::Progress { id, .. }
+        | crate::moves::MoveChange::Cancel { id, .. }
+        | crate::moves::MoveChange::Resolve { id, .. }
+        | crate::moves::MoveChange::RecoveryRequired { id, .. } => {
+            match state.moves.records.get(id) {
+                Some(record) => (record.replica.clone(), Some(record.target.clone())),
+                None => (
+                    crate::moves::Replica {
+                        app: crate::meat::types::AppId::new("", ""),
+                        ordinal: 0,
+                    },
+                    None,
+                ),
+            }
+        }
+    };
+    let spec = state.apps.get(&replica.app);
+    let source = placed_on(state, &replica);
+    let volume_sharers = state
+        .scheduling
+        .get(&replica.app)
+        .is_some_and(|placements| {
+            placements.iter().any(|placement| {
+                placement.ordinal != replica.ordinal
+                    && (Some(&placement.node_id) == source.as_ref()
+                        || Some(&placement.node_id) == target.as_ref())
+            })
+        });
+    crate::moves::Admission {
+        volume_sharers,
+        volumes: spec
+            .map(crate::bun::volume_retirement::declared_managed_volumes)
+            .unwrap_or_default(),
+        sized_volumes: spec.is_some_and(|spec| {
+            spec.volumes
+                .iter()
+                .any(|volume| volume.source.is_none() && volume.size.is_some())
+        }),
+        placed_on: placed_on(state, &replica),
+        spec_fingerprint: spec.map(crate::meat::deploy_types::rollout_fingerprint),
+        managed_volumes: spec
+            .is_some_and(|spec| spec.volumes.iter().any(|volume| volume.source.is_none())),
+        host_paths: spec.is_some_and(crate::cluster::orchestrate::has_host_path_volume),
+        daemon_set: spec
+            .is_some_and(|spec| matches!(spec.replicas, crate::config::Replicas::DaemonSet)),
+        target_retired: target.as_ref().is_some_and(|target| {
+            state
+                .security_state
+                .crl
+                .retired_nodes
+                .contains_key(&target.0)
+        }),
+        target_cordoned: target
+            .as_ref()
+            .is_some_and(|target| state.cordons.is_cordoned(&target.0)),
+        rollout_in_flight: crate::moves::rollout_in_flight(state, &replica.app),
+        max_unavailable: spec.map_or(1, |spec| {
+            crate::meat::deploy_types::DeployConfig::for_app(spec).max_unavailable
+        }),
+        others_unavailable: others_unavailable(state, &replica.app),
+        step_held: state
+            .rollouts
+            .get(&replica.app)
+            .and_then(|rollouts| rollouts.replica_step(replica.ordinal))
+            .is_some_and(|step| {
+                !matches!(
+                    step.holder,
+                    crate::meat::deploy_types::StepHolder::Move { .. }
+                )
+            }),
+    }
+}
+
+/// The node a replica's ordinal is placed on, if it is.
+fn placed_on(
+    state: &crate::council::types::DesiredState,
+    replica: &crate::moves::Replica,
+) -> Option<crate::meat::NodeId> {
+    state
+        .scheduling
+        .get(&replica.app)?
+        .iter()
+        .find(|placement| placement.ordinal == replica.ordinal)
+        .map(|placement| placement.node_id.clone())
+}
+
+/// What the app's steps other than its moves' spend of its
+/// `max_unavailable`: a rollout's and a drain's. Moves are counted by the
+/// moves record itself.
+fn others_unavailable(
+    state: &crate::council::types::DesiredState,
+    app: &crate::meat::types::AppId,
+) -> u32 {
+    state.rollouts.get(app).map_or(0, |rollouts| {
+        let moves: u32 = rollouts
+            .relocating
+            .iter()
+            .filter(|step| {
+                matches!(
+                    step.holder,
+                    crate::meat::deploy_types::StepHolder::Move { .. }
+                )
+            })
+            .map(|step| step.unavailable)
+            .sum();
+        rollouts.unavailable_in_flight().saturating_sub(moves)
+    })
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+    use crate::meat::NodeId;
+    use crate::meat::types::AppId;
+
+    fn with_move(phase: MovePhase) -> crate::council::types::DesiredState {
+        let mut state = crate::council::types::DesiredState::default();
+        let record = MoveRecord {
+            id: MoveId(4),
+            replica: Replica {
+                app: AppId::new("db", "default"),
+                ordinal: 0,
+            },
+            source: NodeId("a".into()),
+            target: NodeId("b".into()),
+            mode: MoveMode::Cold,
+            epoch: 2,
+            spec_fingerprint: "v1".into(),
+            phase,
+            carries_volumes: true,
+            volumes: vec!["/data".into()],
+            requested_by: "alice".into(),
+            cause: crate::moves::MoveCause::Operator,
+            requested_at_unix_ms: 1,
+            changed_at_unix_ms: 1,
+            imported_bytes: 0,
+            sized_volumes: false,
+            reason: None,
+            stopped_in: None,
+        };
+        state.moves.records.insert(record.id, record);
+        state
+    }
+
+    /// #657 step 3: a source keeps its tombstone while the move waits for an
+    /// operator's recovery, so it must hear of that move, and of one that has
+    /// just ended (to label its old copy), but not of one long cancelled.
+    #[test]
+    fn a_source_hears_of_a_volume_move_that_needs_recovery_or_has_just_ended() {
+        let source = NodeId("a".into());
+        for (phase, heard) in [
+            (MovePhase::RecoveryRequired, true),
+            (MovePhase::Completed, true),
+            (MovePhase::Released, true),
+            (MovePhase::Cancelled, false),
+        ] {
+            let (_, moves) = node_view(&with_move(phase), &source);
+            assert_eq!(!moves.outgoing.is_empty(), heard, "{phase}");
+        }
+    }
 }
 
 #[cfg(test)]

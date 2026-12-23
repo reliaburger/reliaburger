@@ -564,7 +564,29 @@ rolls with at least 1. A few things follow:
 Some work can't move, and the drain names it instead of breaking it:
 
 - An app with a managed volume or a host path keeps its data on the node, so
-  it **blocks** the drain. Moving a volume app is #657's cold move.
+  it **blocks** the drain. With `relish drain NODE --move-volumes`, an app
+  with a managed volume **moves cold** instead: the leader requests a cold
+  move for each replica, one per app at a time, to a node the scheduler
+  would place it on that holds no replica of the app. The leader checks the
+  node has room for it, as it does for `relish move`, so a drain never sends
+  a replica somewhere it can't start. With no such node the replica waits:
+  `relish drain status` shows it as moving cold with no move yet, and the
+  leader's Bun log says why ("no node can take it: ..."). The
+  replica stops, its volume travels, and it starts there (see "Moving a
+  replica" above). Its
+  move is in `relish move status`, requested by `drain NODE`, and `relish
+  drain status` lists it as moving cold, with its move and phase, until the
+  move completes. Any move off the node that has activated holds the drain
+  the same way, whoever asked for it, with or without `--move-volumes`. A
+  move that needs recovery holds the drain until you resolve it; a released
+  one doesn't, but `relish drain status` names it first: don't wipe the
+  node until that replica runs healthy elsewhere, since its last good copy
+  may be the tombstone the move left there, which the status names.
+  A replica a drain or a rollout is already relocating can't be moved as
+  well. `--move-volumes` is your choice to stop a stateful app for the
+  move; a host path still blocks. With `--force` as well, a replica whose
+  move hasn't activated is stopped in place instead, its move cancelled; an
+  activated move is never interrupted.
 - A daemon set's copy **stays**: it runs on every node by design.
 - Job work isn't moved. The node takes no new grants. Chunks of a run that
   replays at least once (a task array, or a job with `replay_unknown`) go back
@@ -631,6 +653,27 @@ OS rollout or a fault also holds stays cordoned until that clears too, and the
 command says which. All three verbs need an unscoped admin token, like
 `relish decommission-node`.
 
+### Rebooting nodes that aren't appliances
+
+An [appliance](17_appliance.md) cluster updates its own OS with
+`relish os upgrade`, which drains each node before its reboot. On a cluster
+of Ubuntu (or other) nodes you patch the OS yourself, and the same three
+commands do the drain. One node at a time:
+
+```bash
+relish drain node-2            # waits until the node is drained (exit 0)
+ssh node-2 'sudo apt-get update && sudo apt-get -y full-upgrade && sudo reboot'
+relish nodes                   # wait until node-2 is back and ready
+relish uncordon node-2
+```
+
+Then the next node. Wait for each node to be back and ready before you move
+on, and do the council's nodes one at a time, so the others keep a majority.
+`relish drain` exits 1 if only blocked work is left: an app with a managed
+volume or a host path waits on the node through its reboot, as it would
+through any reboot, and comes back with it. Reboot anyway if a minute or two
+of downtime for those apps is fine, or stop them first.
+
 `relish fault node-drain` is a different thing: a [Smoker fault](05_chaos.md)
 that makes the node look unready for a while, to see how the cluster copes.
 The leader treats it like a failing node and replaces its work there and
@@ -685,10 +728,21 @@ A replica with a managed volume carries it: once the source has stopped,
 the target copies the volume from the source over the cluster's node
 certificates, checks every file against the source's digest, and only then
 lets the move activate; the source keeps its old copy as
-`<volume>.move-tombstone-<id>-e<epoch>` beside the volume, which
-`relish volumes` lists and `relish volumes delete` removes. On this train only
-plain-directory volumes move: an app whose managed volume has a `size` is
-refused, and so is a target whose volumes directory is on Btrfs. A moved
+`<volume>.move-tombstone-<id>-e<epoch>` beside the volume until a day after
+the move completed, then removes it (sooner with `relish volumes delete`,
+and not while an instance of the app runs on that node). A move that didn't
+complete (released because its target was lost, or waiting for you to
+resolve it) keeps its tombstone until you remove it: it may be the only good
+copy. A tombstone the node never recorded (it crashed straight after the
+rename) also stays until you remove it, and so does one whose move the node
+never saw complete (it was down while 50 later moves finished, so the
+council no longer lists it), or a released move's tombstone after a later
+move of the replica completed. `relish volumes` lists them all. Every kind of
+managed volume moves: a plain directory, a loop-ext4 volume or a Btrfs
+subvolume with a quota. The target gives the copy the kind a new volume of
+that size would get on it (so a loop volume moved onto a Btrfs node becomes
+a subvolume with the same quota), and refuses a sized volume it can't
+enforce (a node without root), before anything stops. A moved
 file never keeps its setuid or setgid bits; sockets and FIFOs stay behind
 (the app makes them again), and extended attributes, ACLs and modification
 times aren't carried yet. Without node certificates a cluster can't tell

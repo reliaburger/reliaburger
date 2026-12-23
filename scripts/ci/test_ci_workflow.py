@@ -1536,7 +1536,7 @@ class ArtifactDownloadTests(unittest.TestCase):
 
     def test_the_jobs_that_download_the_test_archive_keep_their_own_limits(self):
         ci = self.workflows["ci.yml"]
-        for name, minutes in (("cluster", 30), ("acceptance", 40), ("ignored-evidence", 10)):
+        for name, minutes in (("cluster", 40), ("acceptance", 40), ("ignored-evidence", 10)):
             with self.subTest(job=name):
                 self.assertIn(f"\n    timeout-minutes: {minutes}\n", ci[name])
 

@@ -8,7 +8,7 @@
 use super::*;
 
 use crate::moves::node::NodeReports;
-use crate::moves::{MoveChange, MoveCommand, MoveId, MoveListing, MoveRecord, Replica};
+use crate::moves::{MoveCause, MoveChange, MoveCommand, MoveId, MoveListing, MoveRecord, Replica};
 
 fn refuse(status: StatusCode, error: impl Into<String>) -> Response {
     (status, Json(serde_json::json!({ "error": error.into() }))).into_response()
@@ -146,6 +146,7 @@ pub(super) async fn move_request_handler(
         target,
         mode: command.mode,
         requested_by,
+        cause: MoveCause::Operator,
         // The leader's own view: a cluster with node certificates, or this
         // node's development opt-in (#657 step 2 review, S2-4).
         transport: crate::moves::serving::VolumeTransferPolicy::transport(
@@ -548,18 +549,33 @@ pub(super) async fn move_volumes_handler(
                     std::path::Path::new(volume),
                 )
                 .map_err(|error| error.to_string())?;
-                // Only plain-directory volumes move until step 3: a loop or
-                // Btrfs volume would be copied as files and lose its quota.
-                let backend =
-                    crate::grill::volume::recorded_backend(&live).map_err(|e| e.to_string())?;
-                if let Some(other) =
-                    backend.filter(|b| *b != crate::grill::btrfs::VolumeBackend::Plain)
-                {
+                // The record says what made the volume, and its size, which
+                // the target makes its copy with (#657 step 3); a loop
+                // volume must be mounted, or the walk would read the empty
+                // mountpoint beneath it.
+                let Some((backend, size_bytes)) =
+                    // One passing I/O error mustn't fail the source's answer
+                    // (#657 step 3 review re-check), as `vet` reads it.
+                    crate::cluster::move_guard::once_more_on_error(|| {
+                        crate::grill::volume::recorded_volume(&live)
+                    })
+                    .map_err(|e| e.to_string())?
+                else {
                     return Err(format!(
-                        "volume {volume} is {other:?}; moves carry only plain-directory volumes so far"
+                        "volume {volume} has no provisioning record, so this node can't tell \
+                         what made it"
                     ));
-                }
+                };
+                crate::grill::volume::VolumeManager::new(volumes_dir.clone())
+                    .prepare_move_source(&live)
+                    .map_err(|error| error.to_string())?;
                 crate::moves::volume::build_manifest(&live, order.id, order.epoch, volume)
+                    .map(|manifest| {
+                        manifest.shaped(
+                            size_bytes,
+                            backend == crate::grill::btrfs::VolumeBackend::LoopMount,
+                        )
+                    })
                     .map_err(|error| error.to_string())
             })
             .collect::<Result<Vec<_>, String>>()

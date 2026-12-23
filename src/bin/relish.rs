@@ -314,7 +314,7 @@ struct TestOptions {
     /// Confirm real fault injection without granting server authority.
     #[arg(long, requires = "chaos")]
     yes: bool,
-    /// Acceptance profile: development, full-runc, full-apple, process-grill.
+    /// Acceptance profile: development, full-runc, full-apple, process-grill, or move (conformance).
     #[arg(long, default_value = "development")]
     profile: String,
     /// Readable rbtest-* prefix; each case receives a unique suffix.
@@ -1011,7 +1011,9 @@ enum Command {
     /// volume or a host path) blocks the drain by name; `--force` stops it
     /// and leaves its data where it is. Waits until the node is drained,
     /// the timeout passes or only blocked work is left; only a drained
-    /// node exits 0. The node stays cordoned until `relish uncordon`.
+    /// node exits 0. The node stays cordoned until `relish uncordon`. With
+    /// `--move-volumes`, apps with a managed volume move cold instead of
+    /// blocking it.
     #[command(args_conflicts_with_subcommands = true, arg_required_else_help = true)]
     Drain {
         #[command(subcommand)]
@@ -1030,6 +1032,11 @@ enum Command {
         /// Start the drain and return without following it.
         #[arg(long)]
         no_wait: bool,
+        /// Move apps with a managed volume cold: each stops, its volume
+        /// travels to another node, and it starts there (#657). Without it
+        /// they block the drain. A host path still blocks it.
+        #[arg(long)]
+        move_volumes: bool,
     },
     /// Put a node back into service: end its drain and clear your cordon.
     Uncordon {
@@ -1963,7 +1970,12 @@ enum OsAction {
         set: Option<PathBuf>,
     },
     /// Carry on with a paused rollout, retrying the node that stopped it.
-    Resume,
+    Resume {
+        /// Reboot this node without waiting on its stalled drain any more:
+        /// what still runs there goes down with the node. Audited.
+        #[arg(long, value_name = "NODE")]
+        skip_drain: Option<String>,
+    },
     /// Stop the rollout; nodes keep the version they're on.
     Abort,
     /// Where each appliance sends its kernel and boot logs over UDP, or
@@ -3316,6 +3328,7 @@ async fn main() -> ExitCode {
             timeout,
             force,
             no_wait,
+            move_volumes,
         } => match (node, reliaburger::relish::fault::parse_duration(&timeout)) {
             (None, _) => Err(reliaburger::relish::RelishError::InvalidArgument {
                 argument: "node".into(),
@@ -3327,6 +3340,7 @@ async fn main() -> ExitCode {
                     timeout,
                     force,
                     no_wait,
+                    move_volumes,
                 };
                 reliaburger::relish::drain_cmd::drain(&node, &options, cli.output).await
             }
@@ -4386,7 +4400,9 @@ async fn main() -> ExitCode {
             OsAction::Settings { set: Some(path) } => {
                 reliaburger::relish::os::set_settings(&path, cli.output).await
             }
-            OsAction::Resume => reliaburger::relish::os::resume(cli.output).await,
+            OsAction::Resume { skip_drain } => {
+                reliaburger::relish::os::resume(skip_drain.as_deref(), cli.output).await
+            }
             OsAction::Abort => reliaburger::relish::os::abort(cli.output).await,
             OsAction::BootLogs { to, off, nodes } => {
                 reliaburger::relish::os::boot_logs(
@@ -6039,7 +6055,20 @@ mod tests {
                 ref timeout,
                 force: true,
                 no_wait: false,
+                move_volumes: false,
             }) if node == "node-2" && timeout == "5m"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["relish", "drain", "node-2", "--move-volumes"])
+                .unwrap()
+                .command,
+            Some(Command::Drain {
+                action: None,
+                node: Some(ref node),
+                move_volumes: true,
+                force: false,
+                ..
+            }) if node == "node-2"
         ));
         assert!(matches!(
             Cli::try_parse_from(["relish", "drain", "status", "node-2"])

@@ -28,6 +28,9 @@ pub enum TestProfile {
     FullApple,
     /// Host-process behaviour, kept separate from OCI acceptance.
     ProcessGrill,
+    /// Move conformance (#661): the move manifest's cases, every one
+    /// required ([`crate::testkit::conformance::MOVE`]).
+    Move,
 }
 
 impl std::str::FromStr for TestProfile {
@@ -39,8 +42,9 @@ impl std::str::FromStr for TestProfile {
             "full-runc" => Ok(Self::FullRunc),
             "full-apple" => Ok(Self::FullApple),
             "process-grill" => Ok(Self::ProcessGrill),
+            "move" => Ok(Self::Move),
             other => Err(format!(
-                "unknown test profile {other:?}; valid profiles: development, full-runc, full-apple, process-grill"
+                "unknown test profile {other:?}; valid profiles: development, full-runc, full-apple, process-grill, move"
             )),
         }
     }
@@ -53,6 +57,7 @@ impl std::fmt::Display for TestProfile {
             Self::FullRunc => "full-runc",
             Self::FullApple => "full-apple",
             Self::ProcessGrill => "process-grill",
+            Self::Move => "move",
         })
     }
 }
@@ -74,6 +79,9 @@ pub enum TestGroup {
     Jobs,
     ImageRegistry,
     ClusterCoordination,
+    /// Moving workloads between nodes (#657, #661): what `--profile move`
+    /// runs.
+    Moves,
     /// The chaos scenarios, selected by `--chaos` rather than by name.
     Chaos,
 }
@@ -94,6 +102,7 @@ impl TestGroup {
         TestGroup::Jobs,
         TestGroup::ImageRegistry,
         TestGroup::ClusterCoordination,
+        TestGroup::Moves,
         TestGroup::Chaos,
     ];
 
@@ -113,6 +122,7 @@ impl TestGroup {
             TestGroup::Jobs => "jobs",
             TestGroup::ImageRegistry => "image-registry",
             TestGroup::ClusterCoordination => "cluster-coordination",
+            TestGroup::Moves => "moves",
             TestGroup::Chaos => "chaos",
         }
     }
@@ -467,6 +477,10 @@ pub struct TestReport {
     pub skipped: u32,
     pub unknown: u32,
     pub results: Vec<TestCaseResult>,
+    /// What the run proves against a conformance profile's manifest
+    /// (`--profile move`); absent for the other profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conformance: Option<crate::testkit::conformance::Conformance>,
 }
 
 impl TestReport {
@@ -512,6 +526,7 @@ impl TestReport {
             skipped,
             unknown,
             results,
+            conformance: None,
         }
     }
 
@@ -531,6 +546,8 @@ impl TestReport {
                         .evidence
                         .iter()
                         .any(|evidence| evidence.kind == EvidenceKind::Observed))
+        }) || self.conformance.as_ref().is_some_and(|conformance| {
+            conformance.verdict != crate::testkit::conformance::ConformanceVerdict::Conformant
         })
     }
 }

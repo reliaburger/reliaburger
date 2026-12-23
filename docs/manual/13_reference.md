@@ -85,7 +85,7 @@ Changing it:
 | `council recover`, `council re-enrol` | what was restored or removed, and the epochs |
 | `decommission-node` | the retirement record |
 | `cordon`, `uncordon` | the `node`, whether it's still `cordoned`, and `cordoned_by`, as `nodes` prints it |
-| `drain`, `drain status` | the drain: `node`, `phase` (`draining`, `drained`, `timed_out`), `set_by`, `started_at_unix_secs`, `deadline_unix_secs`, `force`, and the replicas it's `moving`, the `blocked` ones with their `blocker` (`managed_volume`, `host_path`), the ones it `stopped`, the daemon copies that `stays`, the `jobs` still holding work there, the replicas the node is still `stopping` after they moved or were forced, `job_chunks_running` (the job chunks the node says it still runs, held ones and requeued ones it's still stopping, as a list with one entry per run: `batch_id`, `job` (the job's name, or null for a bare task array) and `chunks`; empty when it runs none), and `awaiting_report` when there's no fresh report or task-sync answer from the node yet; `drain` prints it when it stops following |
+| `drain`, `drain status` | the drain: `node`, `phase` (`draining`, `drained`, `timed_out`), `set_by`, `owner` (`{"kind": "operator"}`, or `{"kind": "os_rollout", "rollout_id": ...}` for a node an OS rollout is draining), `started_at_unix_secs`, `deadline_unix_secs`, `force`, and the replicas it's `moving`, the `blocked` ones with their `blocker` (`managed_volume`, `host_path`), the ones it `stopped`, the daemon copies that `stays`, the `jobs` still holding work there, the replicas the node is still `stopping` after they moved or were forced, `job_chunks_running` (the job chunks the node says it still runs, held ones and requeued ones it's still stopping, as a list with one entry per run: `batch_id`, `job` (the job's name, or null for a bare task array) and `chunks`; empty when it runs none), and `awaiting_report` when there's no fresh report or task-sync answer from the node yet; `drain` prints it when it stops following |
 
 On your machine:
 
@@ -211,6 +211,17 @@ systemd service (`relish manual appliance`):
 |---------|------|
 | `bun appliance prepare` | prepare the node from its seed: install a create seed's files, or enrol and fetch the master key, then write `node.toml`. With no seed, wait to be claimed |
 | `bun appliance console` | the node's read-only dashboard on its terminal (tty1 on an appliance): status and the claim key while it's unclaimed, then metrics, workloads, the cluster, versions and logs |
+
+Two more are for an operator on a stopped node, as root. A stop keeps
+Bun's eBPF hooks pinned in `/sys/fs/bpf/reliaburger-<hash>`, so its workloads
+stay isolated until the next Bun adopts them; these are how they go away
+(the [Linux servers guide](https://github.com/reliaburger/reliaburger/blob/main/docs/linux-servers.md#10-removing-reliaburger-from-a-server)
+has the whole removal):
+
+| Command | What |
+|---------|------|
+| `bun retire` | remove this node's pinned eBPF hooks and maps, before deleting its data directory. Takes `--config`, or `--data DIR` for the data directory (then the cgroup comes from the data directory's own ownership record). Refuses while Bun runs on it; afterwards Bun won't start on that data directory again. `relish setup --ssh --remove` runs it |
+| `bun cleanup --orphans` | list every Bun pin directory on the host as live, stopped, orphaned (its data directory is provably gone), unverifiable (it can't be seen, for example because its disk is unmounted) or unrecorded, and remove only the orphaned ones, after asking; `--yes` doesn't ask. Each owner's record is in `/run/reliaburger/kernel-owners` |
 
 Host workloads require an explicit allowlist and `mount_isolation = false`;
 CPU/memory limits and container egress enforcement remain unavailable to them.

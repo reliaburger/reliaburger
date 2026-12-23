@@ -5407,6 +5407,61 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-ebpf-deleting_a_stopped_owners_data_leaves_no_hook_attached",
+          "binary": "reliaburger::ebpf",
+          "test": "deleting_a_stopped_owners_data_leaves_no_hook_attached",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-orphan_cleanup_keeps_a_live_or_stopped_owners_hooks",
+          "binary": "reliaburger::ebpf",
+          "test": "orphan_cleanup_keeps_a_live_or_stopped_owners_hooks",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-retiring_a_stopped_owner_removes_its_hooks_and_record",
+          "binary": "reliaburger::ebpf",
+          "test": "retiring_a_stopped_owner_removes_its_hooks_and_record",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-an_unmounted_same_filesystem_bind_mount_keeps_its_pins",
+          "binary": "reliaburger::ebpf",
+          "test": "an_unmounted_same_filesystem_bind_mount_keeps_its_pins",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-bun_retire_and_cleanup_remove_a_stopped_nodes_hooks",
+          "binary": "reliaburger::ebpf",
+          "test": "bun_retire_and_cleanup_remove_a_stopped_nodes_hooks",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-ebpf-persistent_policy_refuses_conflicting_owners_and_retired_state",
           "binary": "reliaburger::ebpf",
           "test": "persistent_policy_refuses_conflicting_owners_and_retired_state",
@@ -9876,6 +9931,37 @@
       ]
     },
     {
+      "id": "issue-661-os-rollout-drains-before-reboot",
+      "issue": 661,
+      "promise": "An OS rollout drains each node through the drain planner before it tells the node to update: the node is drained under the rollout's own name, an app never has fewer committed replicas than it wants, no node is told to update while it still holds a replica that can move, the nodes go one at a time with the leader last, and once each is back on the target the rollout ends its drain and uncordons it.",
+      "supported_paths": [
+        "In-process clusters on the real cluster runtime, with process apps, the leader's real rollout loop on every node, and a fake OS fleet whose nodes stage and come back on the target at once"
+      ],
+      "cases": [
+        {
+          "id": "issue-661-an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after",
+          "binary": "reliaburger::cluster_failover",
+          "test": "an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/os/rollout.rs",
+            "src/council/state_machine.rs",
+            "src/cluster/drain.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A drain that doesn't finish within 30 minutes pauses the rollout with the node still cordoned, naming what's left; the unit tests in src/os/rollout.rs pin it."
+      ],
+      "boundaries": [
+        "The slot, sysupdate and the reboot are faked: image/tests/os-update.sh runs them in QEMU, and the Wyse exit test on hardware.",
+        "Volume apps can't move until cold moves (#657); process apps can't have volumes, so the unit tests cover them."
+      ]
+    },
+    {
       "id": "issue-3098-drain-waits-for-requeued-chunks",
       "issue": 3098,
       "promise": "A drain takes a bulk run's chunks back from the drained node, the node stops their processes, and the drain's status reports the node drained only once it has: every process the node ran for those chunks is gone by then. Job tasks never appear in the node's state report, so the status reads the node's own count of live chunks, and names the run while the node still runs its chunks. Uncordoning the node gives it the run's queued chunks again.",
@@ -10529,6 +10615,124 @@
             "tests/placement.rs",
             "tests/support/cluster.rs"
           ]
+        },
+        {
+          "id": "issue-657-a_moved_loop_volume_is_mounted_by_the_next_deploy_with_its_data",
+          "binary": "reliaburger",
+          "test": "grill::volume::tests::a_moved_loop_volume_is_mounted_by_the_next_deploy_with_its_data",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume.rs"
+          ]
+        },
+        {
+          "id": "issue-657-btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota",
+          "binary": "reliaburger",
+          "test": "grill::volume::tests::btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume.rs"
+          ]
+        },
+        {
+          "id": "issue-657-a_switch_moves_aside_an_old_copy_still_mounted_at_the_live_path",
+          "binary": "reliaburger",
+          "test": "grill::volume::tests::a_switch_moves_aside_an_old_copy_still_mounted_at_the_live_path",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume.rs"
+          ]
+        },
+        {
+          "id": "issue-657-a_same_size_same_mtime_change_is_caught_on_a_loop_volume",
+          "binary": "reliaburger",
+          "test": "grill::volume::tests::a_same_size_same_mtime_change_is_caught_on_a_loop_volume",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume.rs"
+          ]
+        },
+        {
+          "id": "issue-657-btrfs_a_same_size_same_mtime_change_is_caught_on_a_subvolume",
+          "binary": "reliaburger",
+          "test": "grill::volume::tests::btrfs_a_same_size_same_mtime_change_is_caught_on_a_subvolume",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume.rs"
+          ]
+        },
+        {
+          "id": "issue-657-a_cold_move_carries_a_volume_and_its_data_to_another_node",
+          "binary": "reliaburger::placement",
+          "test": "a_cold_move_carries_a_volume_and_its_data_to_another_node",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        },
+        {
+          "id": "issue-657-a_seatless_source_carries_a_volume_to_another_node",
+          "binary": "reliaburger::placement",
+          "test": "a_seatless_source_carries_a_volume_to_another_node",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        },
+        {
+          "id": "issue-657-draining_with_move_volumes_carries_every_acknowledged_write",
+          "binary": "reliaburger::placement",
+          "test": "draining_with_move_volumes_carries_every_acknowledged_write",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs",
+            "src/cluster/drain.rs"
+          ]
+        },
+        {
+          "id": "issue-657-drain_exit_on_a_loop_volume_carries_every_acknowledged_write",
+          "binary": "reliaburger::placement",
+          "test": "drain_exit_on_a_loop_volume_carries_every_acknowledged_write",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs",
+            "src/cluster/drain.rs"
+          ]
+        },
+        {
+          "id": "issue-657-btrfs_drain_exit_carries_every_acknowledged_write",
+          "binary": "reliaburger::placement",
+          "test": "btrfs_drain_exit_carries_every_acknowledged_write",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs",
+            "src/cluster/drain.rs"
+          ]
         }
       ],
       "refused_paths": [
@@ -10536,7 +10740,7 @@
       ],
       "boundaries": [
         "At most one generation running, no stale replay and activation only after the source's fence are a unit property test (spike S12) over the real record, plans, node decisions and fence; the cluster test covers one move with nothing going wrong.",
-        "Volumes don't move yet: that is step 2 of #657."
+        "Volume moves and a drain with --move-volumes are cluster-tested on the wired harness (plain directories, the test as the app writing to its volume); a real journaling app in runc across several Buns is a later harness."
       ]
     }
   ]

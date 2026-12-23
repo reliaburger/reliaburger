@@ -47,6 +47,14 @@ pub struct MoveGuard {
     /// lives in memory only.
     path: Option<PathBuf>,
     fence: MoveFence,
+    /// The volumes this node set aside as a source, and when; saved at
+    /// `tombstones_path` when the node has a state directory.
+    tombstones: crate::moves::tombstones::TombstoneLedger,
+    tombstones_path: Option<PathBuf>,
+    /// When this node last counted time against its tombstones, and last
+    /// saved the ledger for that alone (monotonic).
+    tombstone_tick: Option<std::time::Instant>,
+    tombstones_saved: Option<std::time::Instant>,
     /// The node whose fence problems `relish wtf` hears of, once set.
     node: Option<String>,
     /// Answers in a row that named a council the fence has left.
@@ -63,9 +71,26 @@ impl MoveGuard {
             Some(path) => fence::load(path)?,
             None => MoveFence::default(),
         };
+        let tombstones_path = state_dir.map(crate::moves::tombstones::path);
+        // An unreadable ledger only means old tombstones wait for an
+        // operator: nothing runs or is lost because of it, so the node
+        // starts.
+        let tombstones = match &tombstones_path {
+            Some(path) => crate::moves::tombstones::load(path).unwrap_or_else(|error| {
+                crate::diag!(
+                    "moves: can't read the tombstone ledger {}: {error}; old tombstones stay \
+                     until `relish volumes delete`",
+                    path.display()
+                );
+                Default::default()
+            }),
+            None => Default::default(),
+        };
         Ok(Self {
             path,
             fence,
+            tombstones,
+            tombstones_path,
             ..Self::default()
         })
     }
@@ -220,7 +245,7 @@ impl MoveGuard {
             self.refuse(&order, reason);
         }
         for order in incoming {
-            let reason = target_refusal(&volumes_dir).await;
+            let reason = target_refusal(&volumes_dir, order.sized).await;
             self.refuse(&order, reason);
         }
     }
@@ -301,7 +326,8 @@ impl MoveGuard {
             .chain(&assignments.moves.outgoing)
         {
             if let Some(reason) = self.refusals.get(&order.id)
-                && matches!(order.phase, MovePhase::Requested | MovePhase::Prepared)
+                && !order.phase.activated()
+                && !order.phase.is_finished()
             {
                 reports.push(MoveReport::Refused {
                     id: order.id,
@@ -321,7 +347,27 @@ impl MoveGuard {
     }
 }
 
-type ImportTask = tokio::task::JoinHandle<Result<(), String>>;
+type ImportTask = tokio::task::JoinHandle<Result<(), ImportFailure>>;
+
+/// Why an import didn't finish.
+#[derive(Debug)]
+enum ImportFailure {
+    /// Worth another try on the next pass (the source didn't answer, a
+    /// chunk failed its digest, the disk was briefly full).
+    Retry(String),
+    /// It can never succeed on this node: the target refuses the move, and
+    /// the leader cancels it before activation (#657 step 3 review, T5).
+    Refuse(String),
+}
+
+impl From<String> for ImportFailure {
+    fn from(reason: String) -> Self {
+        ImportFailure::Retry(reason)
+    }
+}
+
+/// How often the tombstone ledger is saved for its ageing alone.
+const TOMBSTONE_SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// How long a target waits for a source's manifests: the source hashes the
 /// whole volume the first time it's asked.
@@ -371,6 +417,14 @@ impl MoveGuard {
             links.node_name,
             crate::moves::serving::switches_owed_by(&assignments.moves.incoming),
         );
+        if !self.tombstones.is_empty() {
+            self.keep_tombstone_time(&assignments.moves.outgoing).await;
+            if let Some(volumes_dir) = self.volumes_dir(links).await {
+                let outgoing = assignments.moves.outgoing.clone();
+                self.remove_due_tombstones(links, &volumes_dir, &outgoing)
+                    .await;
+            }
+        }
         let carrying = assignments
             .moves
             .incoming
@@ -440,17 +494,148 @@ impl MoveGuard {
                 stop.store(true, Ordering::Relaxed);
             }
         }
-        for order in assignments.moves.outgoing.iter().filter(|order| {
-            !order.volumes.is_empty()
-                && (order.phase.activated()
-                    || matches!(order.phase, MovePhase::Completed | MovePhase::Released))
-        }) {
-            if let Err(reason) = tombstone_source(&volumes_dir, order).await {
-                crate::diag!(
+        for order in assignments
+            .moves
+            .outgoing
+            .iter()
+            .filter(|order| !order.volumes.is_empty() && order.phase.past_activation())
+        {
+            match tombstone_source(&volumes_dir, order).await {
+                Ok(()) => self.note_tombstones(order).await,
+                Err(reason) => crate::diag!(
                     "moves: can't label {}'s old volume: {reason}",
                     order.replica
-                );
+                ),
             }
+        }
+    }
+
+    /// Note a move's tombstones in the ledger, durably, the first time this
+    /// node sees them set aside.
+    async fn note_tombstones(&mut self, order: &MoveOrder) {
+        let mut changed = false;
+        for volume in &order.volumes {
+            changed |= self
+                .tombstones
+                .note(crate::moves::tombstones::Tombstone::set_aside(
+                    order.replica.clone(),
+                    order.id,
+                    order.epoch,
+                    volume.clone(),
+                ));
+        }
+        if order.phase == MovePhase::Completed {
+            changed |= self.tombstones.complete(order.id);
+        }
+        if changed {
+            self.save_tombstones().await;
+        }
+    }
+
+    /// Start the day of each tombstone whose move the leader now lists as
+    /// completed, and count the monotonic time since the last pass against
+    /// those already started (#657 step 3 review, T1 and T2). Saved at most
+    /// every [`TOMBSTONE_SAVE_EVERY`] for the ageing alone, so a restart
+    /// loses at most that much of a tombstone's age (and only delays it).
+    async fn keep_tombstone_time(&mut self, outgoing: &[MoveOrder]) {
+        let now = std::time::Instant::now();
+        let elapsed = self
+            .tombstone_tick
+            .map(|then| now.saturating_duration_since(then))
+            .unwrap_or_default();
+        self.tombstone_tick = Some(now);
+        self.age_tombstones(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+        let mut changed = false;
+        for order in outgoing
+            .iter()
+            .filter(|order| order.phase == MovePhase::Completed)
+        {
+            changed |= self.tombstones.complete(order.id);
+        }
+        let stale = self
+            .tombstones_saved
+            .is_none_or(|saved| now.saturating_duration_since(saved) >= TOMBSTONE_SAVE_EVERY);
+        if changed || stale {
+            self.save_tombstones().await;
+            self.tombstones_saved = Some(now);
+        }
+    }
+
+    /// Count `elapsed_ms` against every tombstone whose move completed.
+    pub fn age_tombstones(&mut self, elapsed_ms: u64) {
+        self.tombstones.age(elapsed_ms);
+    }
+
+    async fn save_tombstones(&self) {
+        let Some(path) = self.tombstones_path.clone() else {
+            return;
+        };
+        let ledger = self.tombstones.clone();
+        let saved =
+            tokio::task::spawn_blocking(move || crate::moves::tombstones::save(&path, &ledger))
+                .await;
+        if !matches!(saved, Ok(Ok(()))) {
+            crate::diag!("moves: can't save the tombstone ledger: {saved:?}");
+        }
+    }
+
+    /// Remove the tombstones kept a day since their move completed,
+    /// through the same path `relish volumes delete` takes (#2121): the
+    /// agent refuses while an instance of the app runs here, and the next
+    /// pass asks again. A move that never completed keeps its tombstones,
+    /// and so does one the leader still lists as anything but completed.
+    pub async fn remove_due_tombstones(
+        &mut self,
+        links: &VolumeLinks<'_>,
+        volumes_dir: &Path,
+        outgoing: &[MoveOrder],
+    ) {
+        let held = |id| {
+            outgoing
+                .iter()
+                .any(|order| order.id == id && order.phase != MovePhase::Completed)
+        };
+        let due = self.tombstones.due(held);
+        let mut changed = false;
+        for tombstone in due {
+            let mount = tombstone.mount_path();
+            if !tombstone_on_disk(volumes_dir, &tombstone) {
+                // Gone already: an operator removed it, or a removal
+                // finished just before a crash.
+                changed |= self.tombstones.forget(&tombstone);
+                continue;
+            }
+            let (response, answer) = tokio::sync::oneshot::channel();
+            let asked = links
+                .cmd_tx
+                .send(crate::bun::agent::AgentCommand::VolumeRemove {
+                    namespace: tombstone.replica.app.namespace.clone(),
+                    app_name: tombstone.replica.app.name.clone(),
+                    path: mount.clone(),
+                    node: links.node_name.to_string(),
+                    response,
+                })
+                .await;
+            if asked.is_err() {
+                break;
+            }
+            match tokio::time::timeout(std::time::Duration::from_secs(60), answer).await {
+                Ok(Ok(Ok(_))) => {
+                    crate::diag!(
+                        "moves: removed {}'s tombstone {mount}: its day passed",
+                        tombstone.replica
+                    );
+                    changed |= self.tombstones.forget(&tombstone);
+                }
+                Ok(Ok(Err(error))) => crate::diag!(
+                    "moves: can't remove {}'s tombstone {mount} yet: {error}",
+                    tombstone.replica
+                ),
+                _ => {}
+            }
+        }
+        if changed {
+            self.save_tombstones().await;
         }
     }
 
@@ -489,8 +674,12 @@ impl MoveGuard {
                     crate::diag!("moves: {id}'s volumes are here, verified and durable");
                     self.imported.insert(id);
                 }
-                Ok(Err(reason)) => {
+                Ok(Err(ImportFailure::Retry(reason))) => {
                     crate::diag!("moves: importing {id}'s volumes failed: {reason}; trying again")
+                }
+                Ok(Err(ImportFailure::Refuse(reason))) => {
+                    crate::diag!("moves: this node can't take {id}'s volumes: {reason}");
+                    self.refusals.insert(id, reason);
                 }
                 Err(error) => {
                     crate::diag!("moves: importing {id}'s volumes stopped: {error}; trying again")
@@ -546,7 +735,7 @@ async fn import_volumes(
     order: MoveOrder,
     written: std::sync::Arc<std::sync::atomic::AtomicU64>,
     stop: Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Result<(), ImportFailure> {
     let get = move |url: String| {
         let mut request = client.get(url);
         if let Some(token) = &token {
@@ -578,47 +767,50 @@ async fn import_volumes(
     })
     .await
     .map_err(|_| "the source didn't send its manifests in time".to_string())??;
-    // Until step 3, only plain-directory volumes move: a volumes directory
-    // on Btrfs would make the switched-in copy a subvolume's place.
-    if crate::grill::btrfs::is_btrfs(&volumes_dir) {
-        return Err(
-            "this node's volumes directory is on Btrfs, and moves carry only plain-directory \
-             volumes so far"
-                .into(),
-        );
+    // A sized volume reserves its whole size here (a loop image is
+    // allocated in full); an unsized one needs its files.
+    for manifest in &manifests {
+        files_fit(manifest).map_err(ImportFailure::Refuse)?;
     }
     let needed: u64 = manifests
         .iter()
-        .flat_map(|manifest| &manifest.entries)
-        .map(|entry| match &entry.kind {
-            crate::moves::volume::EntryKind::File {
-                size,
-                link_of: None,
-                ..
-            } => *size,
-            _ => 0,
+        .map(|manifest| {
+            let files: u64 = manifest
+                .entries
+                .iter()
+                .map(|entry| match &entry.kind {
+                    crate::moves::volume::EntryKind::File {
+                        size,
+                        link_of: None,
+                        ..
+                    } => *size,
+                    _ => 0,
+                })
+                .sum();
+            files.max(manifest.size_bytes.unwrap_or(0))
         })
         .sum();
-    // The statvfs field types differ between platforms, so the casts are
-    // needed on some and not on others.
-    #[allow(clippy::unnecessary_cast)]
-    let available = nix::sys::statvfs::statvfs(&volumes_dir)
-        .map(|stats| (stats.blocks_available() as u64).saturating_mul(stats.fragment_size() as u64))
-        .map_err(|error| format!("free space on {}: {error}", volumes_dir.display()))?;
+    let available = {
+        let volumes_dir = volumes_dir.clone();
+        tokio::task::spawn_blocking(move || free_bytes(&volumes_dir))
+            .await
+            .map_err(|error| error.to_string())??
+    };
     // Keep a tenth of what's needed spare, for the logs and Raft beside it.
     if available < needed.saturating_add(needed / 10) {
         return Err(format!(
             "the volumes need {needed} bytes and {} has {available} free",
             volumes_dir.display()
-        ));
+        )
+        .into());
     }
     let handle = tokio::runtime::Handle::current();
     for manifest in manifests {
         if !order.volumes.contains(&manifest.volume) {
-            return Err(format!(
+            return Err(ImportFailure::Refuse(format!(
                 "the source sent volume {} the move doesn't carry",
                 manifest.volume
-            ));
+            )));
         }
         let live = crate::grill::volume::managed_host_path(
             &volumes_dir,
@@ -634,6 +826,7 @@ async fn import_volumes(
         let (id, epoch, volume) = (order.id, order.epoch, manifest.volume.clone());
         let written = written.clone();
         let stop = stop.clone();
+        let staging_dir = volumes_dir.clone();
         tokio::task::spawn_blocking(move || {
             let fetch = |path: &str, offset: u64, len: u64| -> std::io::Result<Vec<u8>> {
                 if stop.load(Ordering::Relaxed) {
@@ -660,6 +853,16 @@ async fn import_volumes(
                 })
             };
             let cancelled = |_| stop.load(Ordering::Relaxed);
+            // The staging root, made as this node would make the volume: a
+            // plain directory, a Btrfs subvolume, or a mounted loop image
+            // (#657 step 3).
+            crate::grill::volume::VolumeManager::new(staging_dir)
+                .prepare_move_staging(
+                    &paths.staged,
+                    Path::new(&manifest.volume),
+                    manifest.size_bytes,
+                )
+                .map_err(|error| format!("staging {}: {error}", manifest.volume))?;
             crate::moves::volume::import(&manifest, id, epoch, &paths, fetch, cancelled)
                 .map(|_| ())
                 .map_err(|error| error.to_string())
@@ -684,19 +887,42 @@ async fn switch_in(volumes_dir: &Path, order: &MoveOrder) -> Result<(), String> 
                 Path::new(volume),
             )
             .map_err(|error| error.to_string())?;
-            let paths = crate::moves::volume::MovePaths::of(&live, order.id);
-            if !crate::moves::volume::switch(&paths, order.id).map_err(|error| error.to_string())? {
+            if !switch_volume(&live, order.id)? {
                 return Err(format!("no imported copy of {volume} for {}", order.id));
             }
-            // So the next deploy takes it as provisioned, not as a new
-            // volume to make over it (#657 step 2 review, S2-1).
-            crate::grill::volume::record_moved_plain_volume(&live)
-                .map_err(|error| error.to_string())?;
         }
         Ok(())
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// Make move `id`'s imported copy of the volume at `live` the live one and
+/// record it; `false` when there's no imported copy. Runs again after a
+/// crash at any point. Blocking.
+pub(crate) fn switch_volume(live: &Path, id: crate::moves::MoveId) -> Result<bool, String> {
+    let paths = crate::moves::volume::MovePaths::of(live, id);
+    let size_bytes = crate::moves::volume::read_receipt(&paths.receipt)
+        .map_err(|error| error.to_string())?
+        .and_then(|receipt| receipt.size_bytes);
+    if paths.staged.is_dir() {
+        // A mountpoint can't be renamed: neither a loop staging nor an old
+        // loop-mounted copy at the live path, which the switch moves aside
+        // (#657 step 3 review, T3). Only while the switch is still to do:
+        // after it, the live path is the moved copy a replica may use.
+        crate::grill::volume::release_move_staging(&paths.staged)
+            .map_err(|error| error.to_string())?;
+        crate::grill::volume::release_move_staging(live).map_err(|error| error.to_string())?;
+    }
+    if !crate::moves::volume::switch(&paths, id).map_err(|error| error.to_string())? {
+        return Ok(false);
+    }
+    // So the next deploy takes it as provisioned, as the backend this node
+    // made it with, not as a new volume to make over it (#657 step 2
+    // review, S2-1; step 3).
+    crate::grill::volume::record_moved_volume(live, size_bytes)
+        .map_err(|error| error.to_string())?;
+    Ok(true)
 }
 
 /// Remove what a cancelled move staged here: its staged copies and their
@@ -714,9 +940,8 @@ async fn clear_staging(volumes_dir: &Path, order: &MoveOrder) -> Result<(), Stri
             )
             .map_err(|error| error.to_string())?;
             let paths = crate::moves::volume::MovePaths::of(&live, order.id);
-            if paths.staged.exists() {
-                std::fs::remove_dir_all(&paths.staged).map_err(|error| error.to_string())?;
-            }
+            crate::grill::volume::discard_move_staging(&paths.staged)
+                .map_err(|error| error.to_string())?;
             match std::fs::remove_file(&paths.receipt) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                     return Err(error.to_string());
@@ -744,6 +969,9 @@ async fn tombstone_source(volumes_dir: &Path, order: &MoveOrder) -> Result<(), S
                 Path::new(volume),
             )
             .map_err(|error| error.to_string())?;
+            // A mounted loop volume can't be renamed; the replica has
+            // stopped here, so nothing uses it.
+            crate::grill::volume::release_moved_source(&live).map_err(|error| error.to_string())?;
             if let Some(tomb) = crate::moves::volume::tombstone(&live, order.id, order.epoch)
                 .map_err(|error| error.to_string())?
                 && !tomb.exists()
@@ -755,6 +983,22 @@ async fn tombstone_source(volumes_dir: &Path, order: &MoveOrder) -> Result<(), S
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// Whether a tombstone, or the record of one half removed, is still on
+/// disk.
+fn tombstone_on_disk(volumes_dir: &Path, tombstone: &crate::moves::tombstones::Tombstone) -> bool {
+    let Ok(path) = crate::grill::volume::managed_host_path(
+        volumes_dir,
+        &tombstone.replica.app.namespace,
+        &tombstone.replica.app.name,
+        Path::new(&tombstone.mount_path()),
+    ) else {
+        return false;
+    };
+    let mut record = path.clone().into_os_string();
+    record.push(".volume.json");
+    path.exists() || Path::new(&record).exists()
 }
 
 /// Why this node, as a source, can't serve a move's volumes, if it can't.
@@ -793,13 +1037,7 @@ async fn source_refusal(
             // before refusing (#657 step 2 review round 3).
             let recorded = once_more_on_error(|| crate::grill::volume::recorded_backend(&live));
             match recorded {
-                Ok(Some(crate::grill::btrfs::VolumeBackend::Plain)) => {}
-                Ok(Some(backend)) => {
-                    return Some(format!(
-                        "volume {volume} is a {backend:?} volume, and moves carry only plain \
-                         directories so far"
-                    ));
-                }
+                Ok(Some(_)) => {}
                 Ok(None) => {
                     return Some(format!(
                         "volume {volume} has no provisioning record, so this node can't tell \
@@ -817,7 +1055,7 @@ async fn source_refusal(
 
 /// Run `read`, and once more after a short pause if it fails: a check
 /// that cancels a move mustn't do so on one passing I/O error. Blocking.
-fn once_more_on_error<T, E>(mut read: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+pub(crate) fn once_more_on_error<T, E>(mut read: impl FnMut() -> Result<T, E>) -> Result<T, E> {
     read().or_else(|_| {
         std::thread::sleep(std::time::Duration::from_millis(200));
         read()
@@ -825,16 +1063,72 @@ fn once_more_on_error<T, E>(mut read: impl FnMut() -> Result<T, E>) -> Result<T,
 }
 
 /// Why this node, as a target, can't import a move's volumes, if it can't.
-async fn target_refusal(volumes_dir: &Path) -> Option<String> {
+async fn target_refusal(volumes_dir: &Path, sized: bool) -> Option<String> {
     let volumes_dir = volumes_dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        crate::grill::btrfs::is_btrfs(&volumes_dir).then(|| {
-            "its volumes directory is on Btrfs, and moves carry only plain directories so far"
-                .to_string()
-        })
+        unenforceable_size(
+            sized,
+            crate::grill::btrfs::is_btrfs(&volumes_dir),
+            cfg!(target_os = "linux") && nix::unistd::geteuid().is_root(),
+        )
     })
     .await
     .unwrap_or_else(|error| Some(format!("checking the volumes directory failed: {error}")))
+}
+
+/// The bytes free on the filesystem of `volumes_dir`, which a node that
+/// has never held a volume hasn't made yet: it's made here, as the import
+/// would (#657 step 4: a fresh target's import otherwise never started).
+/// Blocking.
+fn free_bytes(volumes_dir: &Path) -> Result<u64, String> {
+    std::fs::create_dir_all(volumes_dir)
+        .map_err(|error| format!("create {}: {error}", volumes_dir.display()))?;
+    // The statvfs field types differ between platforms, so the casts are
+    // needed on some and not on others.
+    #[allow(clippy::unnecessary_cast)]
+    nix::sys::statvfs::statvfs(volumes_dir)
+        .map(|stats| (stats.blocks_available() as u64).saturating_mul(stats.fragment_size() as u64))
+        .map_err(|error| format!("free space on {}: {error}", volumes_dir.display()))
+}
+
+/// Whether a volume's files can fit the size it moves with: a compressed or
+/// reflinked Btrfs volume can hold more bytes than its quota, and then no
+/// target could take it (#657 step 3 review, T5).
+fn files_fit(manifest: &crate::moves::volume::VolumeManifest) -> Result<(), String> {
+    let Some(size) = manifest.size_bytes else {
+        return Ok(());
+    };
+    let files: u64 = manifest
+        .entries
+        .iter()
+        .map(|entry| match &entry.kind {
+            crate::moves::volume::EntryKind::File {
+                allocated,
+                link_of: None,
+                ..
+            } => *allocated,
+            _ => 0,
+        })
+        .sum();
+    if files > size {
+        return Err(format!(
+            "volume {} holds {files} bytes of files on disk, more than its size of {size} bytes",
+            manifest.volume
+        ));
+    }
+    Ok(())
+}
+
+/// Why a target can't take a move with a sized volume, if it can't: the
+/// backend a fresh sized volume would get here is a plain directory, which
+/// has no limit (#657 step 3; a deploy is refused the same way).
+fn unenforceable_size(sized: bool, on_btrfs: bool, linux_root: bool) -> Option<String> {
+    let backend = crate::grill::btrfs::select_backend(on_btrfs, linux_root, sized);
+    (sized && backend == crate::grill::btrfs::VolumeBackend::Plain).then(|| {
+        "a volume of this move has a size, and this node can't enforce one (it needs root for a \
+         loop-ext4 volume or a Btrfs quota)"
+            .to_string()
+    })
 }
 
 /// Leave one replica out of the assignment.
@@ -926,6 +1220,71 @@ fn observed(statuses: &[InstanceStatus], moves: &NodeMoves) -> Vec<Observed> {
 mod tests {
     use super::*;
 
+    /// #657 step 3 review, T5: a sized volume whose files can't fit its size
+    /// on the target (a compressed or reflinked Btrfs volume holds more than
+    /// its quota) is refused at once, not after an import fills the disk.
+    #[test]
+    fn a_volume_whose_files_cant_fit_its_size_is_refused_at_once() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("a"), vec![1u8; 4096]).unwrap();
+        std::fs::write(source.path().join("b"), vec![2u8; 4096]).unwrap();
+        let manifest = |size| {
+            crate::moves::volume::build_manifest(source.path(), MoveId(4), 1, "/data")
+                .unwrap()
+                .shaped(size, false)
+        };
+        assert!(files_fit(&manifest(None)).is_ok(), "unsized");
+        assert!(files_fit(&manifest(Some(8192))).is_ok());
+        let error = files_fit(&manifest(Some(8191))).unwrap_err();
+        assert!(error.contains("8192") && error.contains("8191"), "{error}");
+    }
+
+    /// Review re-check: what a file takes on disk is its allocated blocks,
+    /// not its length. A sparse file the import writes with its holes fits
+    /// a size far below its length.
+    #[test]
+    fn a_sparse_file_counts_its_allocated_blocks_not_its_length() {
+        let source = tempfile::tempdir().unwrap();
+        let sparse = std::fs::File::create(source.path().join("sparse")).unwrap();
+        sparse.set_len(1 << 30).unwrap();
+        let manifest = crate::moves::volume::build_manifest(source.path(), MoveId(4), 1, "/data")
+            .unwrap()
+            .shaped(Some(64 << 20), false);
+        assert!(files_fit(&manifest).is_ok(), "{manifest:?}");
+    }
+
+    /// #657 step 3: a target takes a sized volume only where a fresh one of
+    /// that size could be enforced: as root, on a loop image or under a
+    /// Btrfs quota.
+    #[test]
+    fn a_target_refuses_a_size_it_cant_enforce_before_anything_stops() {
+        assert!(unenforceable_size(false, false, false).is_none());
+        assert!(
+            unenforceable_size(true, false, true).is_none(),
+            "a loop image"
+        );
+        assert!(
+            unenforceable_size(true, true, true).is_none(),
+            "a Btrfs quota"
+        );
+        assert!(unenforceable_size(true, false, false).is_some(), "no root");
+        assert!(
+            unenforceable_size(true, true, false).is_some(),
+            "Btrfs without root"
+        );
+    }
+
+    /// #657 step 4: a target that has never held a volume has no volumes
+    /// directory yet; its free space is read after making it, so its first
+    /// import starts (the cluster tests found it stuck on ENOENT).
+    #[test]
+    fn the_free_space_of_a_volumes_directory_not_made_yet_is_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let volumes = dir.path().join("node/volumes");
+        assert!(free_bytes(&volumes).unwrap() > 0);
+        assert!(volumes.is_dir());
+    }
+
     #[test]
     fn a_check_reads_once_more_before_it_gives_up() {
         let mut calls = 0;
@@ -949,6 +1308,183 @@ mod tests {
     use crate::meat::types::AppId;
     use crate::moves::node::{MoveOrder, NodeMoves, ReplicaGrant};
     use crate::moves::{MoveId, MovePhase};
+
+    /// A tombstone of move `id` on disk under `volumes_dir`, with the
+    /// record a move's rename carries; `kept_ms` since its move completed,
+    /// or never completed.
+    fn tombstone_aged(
+        volumes_dir: &Path,
+        id: u64,
+        completed: bool,
+        kept_ms: u64,
+    ) -> crate::moves::tombstones::Tombstone {
+        let manager = crate::grill::volume::VolumeManager::new(volumes_dir.to_path_buf());
+        let live = manager
+            .create_managed_volume("default", "web", Path::new("/data"), None)
+            .unwrap();
+        std::fs::write(live.join("ledger"), b"old\n").unwrap();
+        crate::moves::volume::tombstone(&live, MoveId(id), 2)
+            .unwrap()
+            .unwrap();
+        let mut tombstone =
+            crate::moves::tombstones::Tombstone::set_aside(web(0), MoveId(id), 2, "/data".into());
+        tombstone.completed = completed;
+        tombstone.retained_ms = kept_ms;
+        tombstone
+    }
+
+    /// An agent that answers `VolumeRemove` as the real one does, through
+    /// `retire_managed_volume`, and counts the removals it was asked for.
+    fn remover(
+        volumes_dir: PathBuf,
+    ) -> (
+        tokio::sync::mpsc::Sender<crate::bun::agent::AgentCommand>,
+        Arc<std::sync::atomic::AtomicU64>,
+    ) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let asked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = asked.clone();
+        tokio::spawn(async move {
+            while let Some(command) = rx.recv().await {
+                if let crate::bun::agent::AgentCommand::VolumeRemove {
+                    namespace,
+                    app_name,
+                    path,
+                    response,
+                    ..
+                } = command
+                {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    let manager = crate::grill::volume::VolumeManager::new(volumes_dir.clone());
+                    let _ = response.send(
+                        manager
+                            .retire_managed_volume(&namespace, &app_name, &path)
+                            .map_err(Into::into),
+                    );
+                }
+            }
+        });
+        (tx, asked)
+    }
+
+    fn order(id: u64, phase: MovePhase) -> MoveOrder {
+        MoveOrder {
+            id: MoveId(id),
+            replica: web(0),
+            epoch: 2,
+            phase,
+            volumes: vec!["/data".into()],
+            peer: Some(crate::meat::NodeId("b".into())),
+            sized: false,
+        }
+    }
+
+    /// #657 step 3: a source's tombstone goes a day after its move
+    /// completed, through the same removal `relish volumes delete` uses. A
+    /// younger one stays, and so does one whose move the leader lists as
+    /// waiting for recovery. Review T1: a move released after its target
+    /// was lost never completed, and its tombstone, perhaps the last good
+    /// copy, stays however long.
+    #[tokio::test]
+    async fn a_tombstone_goes_a_day_after_its_move_completed_and_never_if_it_didnt() {
+        let day = crate::moves::tombstones::RETENTION_MS;
+        let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+        let due = tombstone_aged(dirs[0].path(), 4, true, day);
+        let young = tombstone_aged(dirs[1].path(), 5, true, day - 1);
+        let held = tombstone_aged(dirs[2].path(), 6, true, 2 * day);
+        let released = tombstone_aged(dirs[3].path(), 7, false, 0);
+        let outgoing = vec![
+            order(6, MovePhase::RecoveryRequired),
+            order(7, MovePhase::Released),
+        ];
+        let http = crate::cluster::ClusterHttp::plaintext();
+        let (_directory_tx, directory) =
+            tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory::default());
+        for (dir, tombstone, removed) in [
+            (&dirs[0], &due, true),
+            (&dirs[1], &young, false),
+            (&dirs[2], &held, false),
+            (&dirs[3], &released, false),
+        ] {
+            let mut guard = MoveGuard::default();
+            guard.tombstones.note(tombstone.clone());
+            let (cmd_tx, asked) = remover(dir.path().to_path_buf());
+            let links = VolumeLinks {
+                cmd_tx: &cmd_tx,
+                cluster_http: &http,
+                service_token: &None,
+                directory: &directory,
+                node_name: "a",
+                policy: Default::default(),
+            };
+            // A released move: whatever time passes, it never completes.
+            guard.keep_tombstone_time(&outgoing).await;
+            guard.age_tombstones(if tombstone.completed { 0 } else { 30 * day });
+            guard
+                .remove_due_tombstones(&links, dir.path(), &outgoing)
+                .await;
+            let on_disk = dir
+                .path()
+                .join("default/web")
+                .join(tombstone.mount_path().trim_start_matches('/'));
+            assert_eq!(!on_disk.exists(), removed, "{}", tombstone.id);
+            assert_eq!(guard.tombstones.is_empty(), removed, "{}", tombstone.id);
+            assert_eq!(asked.load(Ordering::Relaxed), u64::from(removed));
+        }
+    }
+
+    /// The day starts when the leader lists the move as completed, and is
+    /// counted in monotonic time, not read off the wall clock (review T2).
+    #[tokio::test]
+    async fn a_tombstones_day_starts_when_its_move_is_listed_completed() {
+        let day = crate::moves::tombstones::RETENTION_MS;
+        let mut guard = MoveGuard::default();
+        guard
+            .tombstones
+            .note(crate::moves::tombstones::Tombstone::set_aside(
+                web(0),
+                MoveId(4),
+                2,
+                "/data".into(),
+            ));
+        guard.age_tombstones(2 * day);
+        assert!(
+            guard.tombstones.due(|_| false).is_empty(),
+            "not completed yet"
+        );
+        guard
+            .keep_tombstone_time(&[order(4, MovePhase::Completed)])
+            .await;
+        guard.age_tombstones(day);
+        assert_eq!(guard.tombstones.due(|_| false).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_tombstone_already_gone_is_forgotten_without_asking() {
+        let day = crate::moves::tombstones::RETENTION_MS;
+        let dir = tempfile::tempdir().unwrap();
+        let mut guard = MoveGuard::default();
+        let mut gone =
+            crate::moves::tombstones::Tombstone::set_aside(web(0), MoveId(4), 2, "/data".into());
+        gone.completed = true;
+        gone.retained_ms = 2 * day;
+        guard.tombstones.note(gone);
+        let (cmd_tx, asked) = remover(dir.path().to_path_buf());
+        let http = crate::cluster::ClusterHttp::plaintext();
+        let (_directory_tx, directory) =
+            tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory::default());
+        let links = VolumeLinks {
+            cmd_tx: &cmd_tx,
+            cluster_http: &http,
+            service_token: &None,
+            directory: &directory,
+            node_name: "a",
+            policy: Default::default(),
+        };
+        guard.remove_due_tombstones(&links, dir.path(), &[]).await;
+        assert!(guard.tombstones.is_empty());
+        assert_eq!(asked.load(Ordering::Relaxed), 0);
+    }
 
     fn web(ordinal: u32) -> Replica {
         Replica {
@@ -974,6 +1510,7 @@ mod tests {
                         id: MoveId(1),
                         volumes: Vec::new(),
                         peer: None,
+                        sized: false,
                         replica: web(1),
                         epoch: 0,
                         phase,

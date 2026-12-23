@@ -72,7 +72,8 @@ happens on a cgroup v2 node in rare cases: the app moved processes out of its
 cgroup, or the dead owner ran a runtime command rather than an app. When Bun
 is already running and a state read meets such a workload, it records a
 `critical` `orphaned-workload` event saying why it can't stop it, once per
-workload.
+workload, and `relish wtf` shows it as `orphaned-workload-refused`, naming the
+node and the process group to stop by hand, until the instance starts again.
 
 Try it from a source checkout, with Bun started from the repository root:
 

@@ -258,6 +258,47 @@ async fn the_removal_takes_away_everything_setup_put_there_and_nothing_else() {
     );
 }
 
+/// Bun's eBPF hooks stay pinned when it stops, so removal retires them with
+/// `bun retire` while the data directory that records them is still there
+/// (#3033).
+#[tokio::test]
+async fn the_removal_retires_the_ebpf_hooks_before_it_deletes_the_data() {
+    let machines = Machines::new();
+    machines.built("a");
+    let root = machines.root("a");
+    std::fs::remove_file(root.join("usr/local/bin/bun-0.3.5")).unwrap();
+    stub(
+        &root.join("usr/local/bin"),
+        "bun-0.3.5",
+        r#"data=gone; [ -d "$STUB/../var/lib/reliaburger" ] && data=present
+echo "bun $* data=$data" >> "$STUB/log""#,
+    );
+    machines.script("a", "remove").await.unwrap();
+    let log = machines.stub_log("a");
+    let expected = format!(
+        "bun --config {root}/etc/reliaburger/node.toml retire data=present\n",
+        root = root.display()
+    );
+    assert!(log.contains(&expected), "{log}");
+    let stop = log.find("systemctl disable --now").unwrap();
+    assert!(stop < log.find(&expected).unwrap(), "{log}");
+    assert!(!root.join("var/lib/reliaburger").exists());
+}
+
+/// A failed retirement doesn't stop the removal: the pin directories are
+/// still removed directly.
+#[tokio::test]
+async fn a_failed_retirement_still_removes_the_pins() {
+    let machines = Machines::new();
+    machines.built("a");
+    let root = machines.root("a");
+    std::fs::remove_file(root.join("usr/local/bin/bun-0.3.5")).unwrap();
+    stub(&root.join("usr/local/bin"), "bun-0.3.5", "exit 1");
+    machines.script("a", "remove").await.unwrap();
+    assert!(!root.join("sys/fs/bpf/reliaburger-0123").exists());
+    assert!(!root.join("var/lib/reliaburger").exists());
+}
+
 /// Run twice, the second run finds nothing and still succeeds: an agent can
 /// rerun a removal that stopped halfway.
 #[tokio::test]

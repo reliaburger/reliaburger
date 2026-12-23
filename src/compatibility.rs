@@ -522,6 +522,18 @@ pub struct Compatibility {
 /// each order's `volumes` and `peer`, and the node-to-node
 /// `GET /v1/moves/{id}/volumes[/chunk]` a target fetches a source's frozen
 /// copy over.
+/// Step 3 adds the source's tombstone ledger, `move-tombstones.json` in a
+/// node's state directory (schema 1).
+/// It also adds each file entry's `allocated` bytes and `size_bytes` to a
+/// volume manifest (under its digest), `size_bytes` to the import receipt,
+/// `MoveRecord::sized_volumes` and `MoveOrder::sized`, and drops the
+/// `SizedVolume` refusal: every backend moves. Step 4 adds
+/// `DrainRecord::move_volumes` and `RaftRequest::DrainStart::move_volumes`
+/// (`relish drain --move-volumes`), `DrainStatus::moving_cold`, and a
+/// `StepHolder::Move` step in an app's `rollouts.relocating` for every cold
+/// move, `DrainStatus::released` and `move_volumes`, and the `cause` of a
+/// move (`MoveChange::Request`, `MoveRecord`, each `moving_cold` entry):
+/// an operator, or a drain of a node.
 ///
 /// The cordon record (#2106): `DesiredState::cordons` (no serde default),
 /// each mark with its `set_by` and `set_at_unix_ms`, `RaftRequest::Cordon`
@@ -558,6 +570,12 @@ pub struct Compatibility {
 /// cluster-wide `GET /v1/events` answers and the live event stream, which
 /// order and deduplicate one node's events by it. A peer's own answer
 /// leaves it out, so an older peer's answer still merges.
+/// The OS rollout drains through drain records (#661): `OsNodePhase`
+/// gains `DrainStalled` and `OsNodeRecord` a required `skip_drain`, in
+/// `DesiredState::os_rollout` and `GET /v1/os/rollout`; `DrainRecord` a
+/// required `owner` (`DrainOwner`), which `DrainStatus` carries too, in
+/// `GET /v1/nodes/{node}/drain` (relayed from the leader) and `relish
+/// drain status -o json`. An older node can't read them.
 /// A sidecar's own health check (#1315, #3089): `health` on `SidecarSpec`,
 /// in every applied config the council stores and every app spec nodes
 /// exchange, and `not_ready`, a new `SidecarState` in `/v1/status`

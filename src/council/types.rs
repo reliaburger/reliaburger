@@ -464,6 +464,9 @@ pub enum RaftRequest {
         started_at_unix_secs: u64,
         timeout_secs: u64,
         force: bool,
+        /// Move volume apps cold (`--move-volumes`, #657).
+        #[serde(default)]
+        move_volumes: bool,
     },
     /// Set how many voters the council grows to, cluster-wide. The node
     /// that bootstraps an appliance cluster commits it straight after the

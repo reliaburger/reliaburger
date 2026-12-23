@@ -370,9 +370,11 @@ mod tests {
             carries_volumes: false,
             volumes: Vec::new(),
             requested_by: "alice".into(),
+            cause: crate::moves::MoveCause::Operator,
             requested_at_unix_ms: 1,
             changed_at_unix_ms: 1,
             imported_bytes: 0,
+            sized_volumes: false,
             reason: None,
             stopped_in: None,
         }

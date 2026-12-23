@@ -253,6 +253,8 @@ impl Simulation {
             target_cordoned: false,
             rollout_in_flight: false,
             max_unavailable: 1,
+            others_unavailable: 0,
+            step_held: false,
         }
     }
 
@@ -315,6 +317,7 @@ impl Simulation {
                 phase: record.phase,
                 volumes: Vec::new(),
                 peer: None,
+                sized: false,
             };
             if record.source == me {
                 moves.outgoing.push(order.clone());
@@ -692,6 +695,7 @@ impl Simulation {
                             target: node_id(target),
                             mode: MoveMode::Cold,
                             requested_by: "operator".into(),
+                            cause: crate::moves::MoveCause::Operator,
                             transport: crate::moves::VolumeTransport::NodeCertificates,
                             at_unix_ms: self.now_ms,
                             council_id: "model".into(),
@@ -913,6 +917,7 @@ fn start_move(simulation: &mut Simulation, target: usize) {
                 target: node_id(target),
                 mode: MoveMode::Cold,
                 requested_by: "operator".into(),
+                cause: crate::moves::MoveCause::Operator,
                 transport: crate::moves::VolumeTransport::NodeCertificates,
                 at_unix_ms: at,
                 council_id: "model".into(),

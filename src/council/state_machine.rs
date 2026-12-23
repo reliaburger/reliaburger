@@ -536,71 +536,71 @@ impl StateMachineInner {
 
     /// What desired state says about a move's app, for its admission.
     fn move_admission(&self, change: &crate::moves::MoveChange) -> crate::moves::Admission {
-        let (replica, target) = match change {
-            crate::moves::MoveChange::Request {
-                replica, target, ..
-            } => (replica.clone(), Some(target.clone())),
-            crate::moves::MoveChange::Advance { id, .. }
-            | crate::moves::MoveChange::Progress { id, .. }
-            | crate::moves::MoveChange::Cancel { id, .. }
-            | crate::moves::MoveChange::Resolve { id, .. }
-            | crate::moves::MoveChange::RecoveryRequired { id, .. } => {
-                match self.state.moves.records.get(id) {
-                    Some(record) => (record.replica.clone(), Some(record.target.clone())),
-                    None => (
-                        crate::moves::Replica {
-                            app: crate::meat::types::AppId::new("", ""),
-                            ordinal: 0,
-                        },
-                        None,
-                    ),
-                }
-            }
+        crate::moves::admission(&self.state, change)
+    }
+
+    /// Cancel the live move of `stop`'s replica from `node`, if it hasn't
+    /// activated: a forced drain stops the replica in place instead.
+    fn cancel_unactivated_move(
+        &mut self,
+        stop: &crate::cluster::drain::ForcedStop,
+        node: &str,
+        at_unix_secs: u64,
+    ) {
+        let replica = crate::moves::Replica {
+            app: stop.app.clone(),
+            ordinal: stop.ordinal,
         };
-        let spec = self.state.apps.get(&replica.app);
-        let source = self.placed_on(&replica);
-        let volume_sharers = self
+        let Some(id) = self
             .state
-            .scheduling
-            .get(&replica.app)
-            .is_some_and(|placements| {
-                placements.iter().any(|placement| {
-                    placement.ordinal != replica.ordinal
-                        && (Some(&placement.node_id) == source.as_ref()
-                            || Some(&placement.node_id) == target.as_ref())
-                })
-            });
-        crate::moves::Admission {
-            volume_sharers,
-            volumes: spec
-                .map(crate::bun::volume_retirement::declared_managed_volumes)
-                .unwrap_or_default(),
-            sized_volumes: spec.is_some_and(|spec| {
-                spec.volumes
-                    .iter()
-                    .any(|volume| volume.source.is_none() && volume.size.is_some())
-            }),
-            placed_on: self.placed_on(&replica),
-            spec_fingerprint: spec.map(crate::meat::deploy_types::rollout_fingerprint),
-            managed_volumes: spec
-                .is_some_and(|spec| spec.volumes.iter().any(|volume| volume.source.is_none())),
-            host_paths: spec.is_some_and(crate::cluster::orchestrate::has_host_path_volume),
-            daemon_set: spec
-                .is_some_and(|spec| matches!(spec.replicas, crate::config::Replicas::DaemonSet)),
-            target_retired: target.as_ref().is_some_and(|target| {
-                self.state
-                    .security_state
-                    .crl
-                    .retired_nodes
-                    .contains_key(&target.0)
-            }),
-            target_cordoned: target
-                .as_ref()
-                .is_some_and(|target| self.state.cordons.is_cordoned(&target.0)),
-            rollout_in_flight: crate::moves::rollout_in_flight(&self.state, &replica.app),
-            max_unavailable: spec.map_or(1, |spec| {
-                crate::meat::deploy_types::DeployConfig::for_app(spec).max_unavailable
-            }),
+            .moves
+            .live_for(&replica)
+            .filter(|record| record.source.0 == node && !record.phase.activated())
+            .map(|record| record.id)
+        else {
+            return;
+        };
+        let cancel = crate::moves::MoveChange::Cancel {
+            id,
+            reason: format!("the drain of {node} was forced: the replica stops in place"),
+            at_unix_ms: at_unix_secs.saturating_mul(1000),
+        };
+        let admission = self.move_admission(&cancel);
+        if self.state.moves.apply(&cancel, &admission).is_ok() {
+            self.release_move_step(&replica.app, id);
+        }
+    }
+
+    /// Hold `id`'s replica step in its app's budget (#657, #3124): a cold
+    /// move takes its replica down from the stop until the target starts
+    /// it, so it spends one of the app's `max_unavailable`, as a drain's or
+    /// a rollout's step does.
+    fn hold_move_step(&mut self, record: &crate::moves::MoveRecord) {
+        let step = crate::meat::deploy_types::ReplicaStep {
+            ordinal: record.replica.ordinal,
+            from: record.source.0.clone(),
+            holder: crate::meat::deploy_types::StepHolder::Move { id: record.id.0 },
+            unavailable: 1,
+            surge: 0,
+            granted_at_unix_ms: record.requested_at_unix_ms,
+        };
+        self.state
+            .rollouts
+            .entry(record.replica.app.clone())
+            .or_default()
+            .hold_move(step);
+    }
+
+    /// Release `id`'s replica step, once the move has ended.
+    fn release_move_step(&mut self, app: &crate::meat::types::AppId, id: crate::moves::MoveId) {
+        let held = self.state.rollouts.get(app).is_some_and(|rollouts| {
+            rollouts
+                .relocating
+                .iter()
+                .any(|step| step.holder == crate::meat::deploy_types::StepHolder::Move { id: id.0 })
+        });
+        if held && let Some(rollouts) = self.state.rollouts.get_mut(app) {
+            rollouts.release_move(id.0);
         }
     }
 
@@ -664,6 +664,22 @@ impl StateMachineInner {
                 });
             }
         };
+        // The move's step in its app's budget: held from the request,
+        // released once the move has ended (#657, #3124). Recovery keeps it:
+        // the replica may still be down.
+        if let crate::moves::Applied::Recorded(id) = &applied
+            && let Some(record) = self.state.moves.records.get(id).cloned()
+        {
+            match record.phase {
+                crate::moves::MovePhase::Requested => self.hold_move_step(&record),
+                crate::moves::MovePhase::Completed
+                | crate::moves::MovePhase::Cancelled
+                | crate::moves::MovePhase::Released => {
+                    self.release_move_step(&record.replica.app, record.id);
+                }
+                _ => {}
+            }
+        }
         if let crate::moves::Applied::Activated { replica, target } = applied {
             let mut placements = self
                 .state
@@ -825,6 +841,57 @@ impl StateMachineInner {
             &holders,
             &set_by,
         );
+    }
+
+    /// Write the OS rollout's drains (#661): every node it holds is drained
+    /// through the same record `relish drain` writes, timed from when this
+    /// run first drained the node, so the drain planner moves its work. The
+    /// rollout's own records for nodes it no longer holds go. An operator's
+    /// drain on a node is theirs: the rollout leaves it alone, and it
+    /// outlives the rollout.
+    fn sync_os_rollout_drains(&mut self) {
+        let (holders, rollout_id) = match &self.state.os_rollout {
+            Some(rollout) => (
+                self.without_retired(rollout.cordoned_nodes()),
+                rollout.rollout_id.clone(),
+            ),
+            None => Default::default(),
+        };
+        self.state
+            .drains
+            .retain(|node, record| !record.owned_by_os_rollout() || holders.contains_key(node));
+        for (node, since_ms) in holders {
+            // An operator's drain is theirs. One this run already holds
+            // keeps its start, so moving from draining to updating isn't a
+            // second drain in the timeline (the review of #3131); a resumed
+            // run has a new id, so its drain starts afresh.
+            let current = crate::cluster::drain::DrainOwner::OsRollout {
+                rollout_id: rollout_id.clone(),
+            };
+            if self
+                .state
+                .drains
+                .get(&node)
+                .is_some_and(|record| !record.owned_by_os_rollout() || record.owner == current)
+            {
+                continue;
+            }
+            self.state.drains.insert(
+                node,
+                crate::cluster::drain::DrainRecord {
+                    set_by: crate::cluster::cordon::os_rollout_setter(&rollout_id),
+                    owner: crate::cluster::drain::DrainOwner::OsRollout {
+                        rollout_id: rollout_id.clone(),
+                    },
+                    started_at_unix_secs: since_ms / 1000,
+                    timeout_secs: crate::os::rollout::DRAIN_TIMEOUT.as_secs(),
+                    force: false,
+                    forced_stops: Vec::new(),
+                    move_volumes: false,
+                },
+            );
+        }
+        self.sync_drain_cordons();
     }
 
     /// Write the node-drain fault's mark: the target of the reserved
@@ -1190,11 +1257,27 @@ impl StateMachineInner {
                 }
                 self.state.cordons.clear(node_id, *reason);
                 // The operator's uncordon puts the node back into service,
-                // so it ends the node's drain in the same entry.
+                // so it ends the node's drain in the same entry. But not the
+                // drain of a node a running OS rollout holds: it's about to
+                // reboot, so its work keeps moving the drain's way, surge
+                // first, and the record stays as it is, start included, so
+                // the timeline sees one drain (#661, the reviews of #3106).
+                // An operator's drain there ends, and the rollout's own comes
+                // back in this same entry. `relish os abort` ends the
+                // rollout's.
+                let rollouts = self.state.drains.get(node_id).is_some_and(|record| {
+                    record.owned_by_os_rollout()
+                        && self
+                            .state
+                            .os_rollout
+                            .as_ref()
+                            .is_some_and(|rollout| rollout.is_node_cordoned(node_id))
+                });
                 if *reason == crate::cluster::cordon::CordonReason::Operator
+                    && !rollouts
                     && self.state.drains.remove(node_id).is_some()
                 {
-                    self.sync_drain_cordons();
+                    self.sync_os_rollout_drains();
                 }
             }
             RaftRequest::DrainStart {
@@ -1203,6 +1286,7 @@ impl StateMachineInner {
                 started_at_unix_secs,
                 timeout_secs,
                 force,
+                move_volumes,
             } => {
                 if let Some(refusal) =
                     self.refuse_drain_start(node_id, set_by, *started_at_unix_secs, *timeout_secs)
@@ -1217,8 +1301,15 @@ impl StateMachineInner {
                     .get(node_id)
                     .map(|record| record.forced_stops.clone())
                     .unwrap_or_default();
+                let options = crate::cluster::drain::DrainOptions {
+                    move_volumes: *move_volumes,
+                };
                 if *force {
-                    for stop in crate::cluster::drain::forced_stops(&self.state, node_id) {
+                    for stop in crate::cluster::drain::forced_stops(&self.state, node_id, options) {
+                        // A cold move of a replica the drain now stops in
+                        // place, not yet activated, is cancelled in the
+                        // same entry (#657): the replica's data stays here.
+                        self.cancel_unactivated_move(&stop, node_id, *started_at_unix_secs);
                         if !forced_stops.contains(&stop) {
                             forced_stops.push(stop);
                         }
@@ -1228,13 +1319,15 @@ impl StateMachineInner {
                     node_id.clone(),
                     crate::cluster::drain::DrainRecord {
                         set_by: set_by.clone(),
+                        owner: crate::cluster::drain::DrainOwner::Operator,
                         started_at_unix_secs: *started_at_unix_secs,
                         timeout_secs: *timeout_secs,
                         force: *force,
                         forced_stops,
+                        move_volumes: *move_volumes,
                     },
                 );
-                self.sync_drain_cordons();
+                self.sync_os_rollout_drains();
             }
             RaftRequest::AppSpec { app_id, spec } => {
                 if self
@@ -2203,6 +2296,7 @@ impl StateMachineInner {
                 }
                 self.state.os_rollout = Some(*rollout.clone());
                 self.sync_os_rollout_cordons();
+                self.sync_os_rollout_drains();
             }
             RaftRequest::OsRolloutUpdate { rollout } => {
                 // Progress only, as for a bun upgrade: the leader's loop
@@ -2219,6 +2313,7 @@ impl StateMachineInner {
                 }
                 self.state.os_rollout = Some(*rollout.clone());
                 self.sync_os_rollout_cordons();
+                self.sync_os_rollout_drains();
             }
             RaftRequest::CouncilSize { voters } => {
                 self.state.council_size = Some(*voters);
@@ -2235,6 +2330,7 @@ impl StateMachineInner {
                     }
                 }
                 self.sync_os_rollout_cordons();
+                self.sync_os_rollout_drains();
             }
             RaftRequest::TaskArray(write) => {
                 use crate::meat::task_array_store::TaskArrayWrite;
@@ -3431,6 +3527,8 @@ impl StateMachineInner {
                 self.state.security_state.crl.version += 1;
                 self.state.security_state.crl.updated_at = std::time::SystemTime::UNIX_EPOCH
                     + std::time::Duration::from_millis(*retired_at_unix_ms);
+                // Retired now, so the rollout's drains leave it out.
+                self.sync_os_rollout_drains();
                 return Some(CouncilResponse::NodeDecommissioned {
                     retirement: Box::new(retirement),
                 });
@@ -10398,7 +10496,7 @@ mod tests {
         });
         assert_eq!(
             inner.apply_request(&RaftRequest::OsRolloutStart {
-                rollout: Box::new(crate::os::rollout::resume(paused, 10)),
+                rollout: Box::new(crate::os::rollout::resume(paused, 10, None).unwrap()),
                 replaces: Some(ReplacesPaused::Resume { id: "os-1".into() }),
             }),
             None
@@ -10690,7 +10788,8 @@ mod tests {
             rollout: Box::new(rollout.clone()),
             replaces: None,
         });
-        assert_eq!(inner.state.cordons.of_node("n1").len(), 2);
+        // The operator's, the rollout's and its drain's (#661).
+        assert_eq!(inner.state.cordons.of_node("n1").len(), 3);
         assert!(matches!(
             inner.apply_request(&RaftRequest::DecommissionNode {
                 node_id: "n1".into(),
@@ -10709,6 +10808,7 @@ mod tests {
             rollout: Box::new(rollout),
         });
         assert!(!inner.state.cordons.is_cordoned("n1"));
+        assert!(inner.state.drains.is_empty(), "nor a drain for it");
         inner.apply_request(&RaftRequest::OsRolloutClear {
             rollout_id: "os-1".into(),
         });
@@ -10870,8 +10970,11 @@ mod tests {
             rollout: Box::new(rollout.clone()),
         });
         let marks = inner.state.cordons.of_node("n1");
-        assert_eq!(marks[0].reason, CordonReason::OsRollout);
-        assert_eq!(marks[0].set_by, "OS rollout os-1");
+        let mark = marks
+            .iter()
+            .find(|mark| mark.reason == CordonReason::OsRollout)
+            .expect("the rollout's mark");
+        assert_eq!(mark.set_by, "OS rollout os-1");
 
         // A paused rollout cordons nothing.
         rollout.phase = OsRolloutPhase::Paused {
@@ -10894,6 +10997,245 @@ mod tests {
         assert!(inner.state.cordons.is_empty());
     }
 
+    /// #661: the OS rollout drains each node through the same drain
+    /// `relish drain` starts. The council writes the node's drain record in
+    /// the entry that moves the node to draining, timed from the node's
+    /// phase, and removes it in the entry that marks the node done.
+    #[test]
+    fn an_os_rollout_drains_each_node_it_holds_and_ends_the_drain_when_done() {
+        use crate::os::rollout::OsNodePhase;
+        let mut inner = StateMachineInner::default();
+        let mut rollout = os_rollout("os-1");
+        inner.apply_request(&RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout.clone()),
+            replaces: None,
+        });
+        assert!(
+            inner.state.drains.is_empty(),
+            "a pending node isn't drained"
+        );
+
+        rollout.nodes[0].phase = OsNodePhase::Draining;
+        rollout.nodes[0].since = 1_000;
+        inner.apply_request(&RaftRequest::OsRolloutUpdate {
+            rollout: Box::new(rollout.clone()),
+        });
+        let record = inner.state.drains.get("n1").expect("n1 is drained");
+        assert_eq!(record.set_by, "OS rollout os-1");
+        assert_eq!(record.started_at_unix_secs, 1_000);
+        assert_eq!(
+            record.timeout_secs,
+            crate::os::rollout::DRAIN_TIMEOUT.as_secs()
+        );
+        assert!(!record.force, "a rollout never forces a drain");
+        assert!(inner.state.cordons.holds("n1", CordonReason::Drain));
+
+        // Rebooting: still drained, so nothing moves back on.
+        rollout.nodes[0].phase = OsNodePhase::Updating;
+        rollout.nodes[0].since = 1_400;
+        inner.apply_request(&RaftRequest::OsRolloutUpdate {
+            rollout: Box::new(rollout.clone()),
+        });
+        // The same drain, started when the node started draining: a new
+        // start time would read as a second drain of the node in the
+        // timeline (the review of #3131).
+        assert_eq!(inner.state.drains["n1"].started_at_unix_secs, 1_000);
+
+        rollout.nodes[0].phase = OsNodePhase::Done;
+        inner.apply_request(&RaftRequest::OsRolloutUpdate {
+            rollout: Box::new(rollout),
+        });
+        assert!(inner.state.drains.is_empty());
+        assert!(
+            !inner.state.cordons.is_cordoned("n1"),
+            "uncordoned once done"
+        );
+    }
+
+    /// A stalled drain pauses the rollout and keeps the node drained and
+    /// cordoned; an abort releases it.
+    #[test]
+    fn a_rollout_paused_on_a_stalled_drain_keeps_the_node_drained_until_it_ends() {
+        use crate::os::rollout::{OsNodePhase, OsRolloutPhase};
+        let mut inner = StateMachineInner::default();
+        let mut rollout = os_rollout("os-1");
+        rollout.nodes[0].phase = OsNodePhase::Draining;
+        inner.apply_request(&RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout.clone()),
+            replaces: None,
+        });
+        rollout.nodes[0].phase = OsNodePhase::DrainStalled {
+            reason: "n1: its drain didn't finish".into(),
+        };
+        rollout.phase = OsRolloutPhase::Paused {
+            reason: "n1: its drain didn't finish".into(),
+        };
+        inner.apply_request(&RaftRequest::OsRolloutUpdate {
+            rollout: Box::new(rollout.clone()),
+        });
+        assert!(inner.state.drains.contains_key("n1"));
+        assert!(inner.state.cordons.holds("n1", CordonReason::Drain));
+        assert!(inner.state.cordons.holds("n1", CordonReason::OsRollout));
+
+        rollout.phase = OsRolloutPhase::Aborted {
+            reason: "operator".into(),
+        };
+        inner.apply_request(&RaftRequest::OsRolloutUpdate {
+            rollout: Box::new(rollout),
+        });
+        inner.apply_request(&RaftRequest::OsRolloutClear {
+            rollout_id: "os-1".into(),
+        });
+        assert!(inner.state.drains.is_empty());
+        assert!(inner.state.cordons.is_empty());
+    }
+
+    fn operator_drain(node: &str) -> RaftRequest {
+        RaftRequest::DrainStart {
+            node_id: node.into(),
+            set_by: "alice".into(),
+            started_at_unix_secs: 50,
+            timeout_secs: 600,
+            force: false,
+            move_volumes: false,
+        }
+    }
+
+    /// An operator's own drain is theirs: the rollout waits on it but
+    /// never rewrites or ends it, so it outlives the rollout.
+    #[test]
+    fn an_operators_drain_outlives_the_os_rollout() {
+        use crate::os::rollout::OsNodePhase;
+        let mut inner = StateMachineInner::default();
+        inner.apply_request(&operator_drain("n1"));
+        let mut rollout = os_rollout("os-1");
+        rollout.nodes[0].phase = OsNodePhase::Draining;
+        inner.apply_request(&RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout.clone()),
+            replaces: None,
+        });
+        assert_eq!(inner.state.drains["n1"].set_by, "alice");
+        rollout.nodes[0].phase = OsNodePhase::Done;
+        inner.apply_request(&RaftRequest::OsRolloutUpdate {
+            rollout: Box::new(rollout),
+        });
+        inner.apply_request(&RaftRequest::OsRolloutClear {
+            rollout_id: "os-1".into(),
+        });
+        assert_eq!(inner.state.drains["n1"].set_by, "alice");
+        assert!(inner.state.cordons.holds("n1", CordonReason::Drain));
+    }
+
+    /// The review of #3106 (R1): an operator's drain on a node the rollout
+    /// holds, then `relish uncordon`. The operator's drain ends, and the
+    /// rollout's own drain is back in the same entry, so the node never
+    /// sits drained by nobody, its replicas moved without a surge.
+    #[test]
+    fn uncordoning_an_operators_drain_on_a_node_the_rollout_holds_puts_the_rollouts_back() {
+        use crate::cluster::drain::DrainOwner;
+        use crate::os::rollout::OsNodePhase;
+        let mut inner = StateMachineInner::default();
+        let mut rollout = os_rollout("os-1");
+        rollout.nodes[0].phase = OsNodePhase::Draining;
+        rollout.nodes[0].since = 700;
+        inner.apply_request(&RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout),
+            replaces: None,
+        });
+        inner.apply_request(&operator_drain("n1"));
+        assert_eq!(inner.state.drains["n1"].owner, DrainOwner::Operator);
+        inner.apply_request(&uncordon("n1", CordonReason::Operator));
+        let record = inner
+            .state
+            .drains
+            .get("n1")
+            .expect("the rollout's drain is back");
+        assert_eq!(
+            record.owner,
+            DrainOwner::OsRollout {
+                rollout_id: "os-1".into()
+            }
+        );
+        assert_eq!(record.started_at_unix_secs, 700);
+        assert!(inner.state.cordons.holds("n1", CordonReason::Drain));
+    }
+
+    /// The review of #3106 (M1): who owns a drain is a field, not a
+    /// prefix of `set_by`. A principal whose name starts like a rollout's
+    /// still owns an operator's drain, which the rollout leaves alone.
+    #[test]
+    fn a_principal_named_like_a_rollout_still_owns_an_operators_drain() {
+        use crate::cluster::drain::DrainOwner;
+        let mut inner = StateMachineInner::default();
+        inner.apply_request(&RaftRequest::DrainStart {
+            node_id: "n1".into(),
+            set_by: "OS rollout os-9".into(),
+            started_at_unix_secs: 50,
+            timeout_secs: 600,
+            force: false,
+            move_volumes: false,
+        });
+        inner.apply_request(&RaftRequest::OsRolloutStart {
+            rollout: Box::new(os_rollout("os-1")),
+            replaces: None,
+        });
+        inner.apply_request(&RaftRequest::OsRolloutClear {
+            rollout_id: "os-1".into(),
+        });
+        assert_eq!(inner.state.drains["n1"].owner, DrainOwner::Operator);
+    }
+
+    /// `relish uncordon` (`Uncordon` of the operator's reason, #3098) ends a
+    /// drain, but not the one a running rollout holds: the node is about to
+    /// reboot, so the rollout's drain is back in the same entry. `relish os
+    /// abort` ends that.
+    #[test]
+    fn uncordon_leaves_the_drain_a_running_os_rollout_holds() {
+        use crate::os::rollout::OsNodePhase;
+        let mut inner = StateMachineInner::default();
+        let mut rollout = os_rollout("os-1");
+        rollout.nodes[0].phase = OsNodePhase::Draining;
+        inner.apply_request(&RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout),
+            replaces: None,
+        });
+        inner.apply_request(&uncordon("n1", CordonReason::Operator));
+        assert_eq!(inner.state.drains["n1"].set_by, "OS rollout os-1");
+        assert!(inner.state.cordons.holds("n1", CordonReason::Drain));
+
+        // An operator's drain on another node still ends.
+        inner.apply_request(&operator_drain("n2"));
+        inner.apply_request(&uncordon("n2", CordonReason::Operator));
+        assert!(!inner.state.drains.contains_key("n2"));
+    }
+
+    /// The review of #3106 round 4 (R4-1): uncordoning a node the rollout
+    /// is updating leaves the rollout's drain exactly as it was, start time
+    /// included, so the timeline sees one drain and its timeout doesn't
+    /// start again.
+    #[test]
+    fn uncordoning_a_node_the_rollout_is_updating_leaves_its_drain_untouched() {
+        use crate::os::rollout::OsNodePhase;
+        let mut inner = StateMachineInner::default();
+        let mut rollout = os_rollout("os-1");
+        rollout.nodes[0].phase = OsNodePhase::Draining;
+        rollout.nodes[0].since = 1_000;
+        inner.apply_request(&RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout.clone()),
+            replaces: None,
+        });
+        rollout.nodes[0].phase = OsNodePhase::Updating;
+        rollout.nodes[0].since = 1_400;
+        inner.apply_request(&RaftRequest::OsRolloutUpdate {
+            rollout: Box::new(rollout),
+        });
+        let before = inner.state.drains["n1"].clone();
+        assert_eq!(before.started_at_unix_secs, 1_000);
+        inner.apply_request(&uncordon("n1", CordonReason::Operator));
+        assert_eq!(inner.state.drains["n1"], before);
+        assert!(inner.state.cordons.holds("n1", CordonReason::Drain));
+    }
+
     #[test]
     fn two_reasons_with_one_cleared_leave_the_node_cordoned() {
         use crate::os::rollout::OsNodePhase;
@@ -10905,7 +11247,8 @@ mod tests {
             rollout: Box::new(rollout),
             replaces: None,
         });
-        assert_eq!(inner.state.cordons.of_node("n1").len(), 2);
+        // The operator's, the rollout's and its drain's (#661).
+        assert_eq!(inner.state.cordons.of_node("n1").len(), 3);
 
         // The rollout finishes: the operator's cordon still holds the node.
         inner.apply_request(&RaftRequest::OsRolloutClear {
@@ -11020,6 +11363,7 @@ mod tests {
             started_at_unix_secs: 1_000,
             timeout_secs,
             force,
+            move_volumes: false,
         }
     }
 
@@ -16027,6 +16371,7 @@ mod tests {
             target: NodeId::new(target),
             mode: crate::moves::MoveMode::Cold,
             requested_by: "alice".into(),
+            cause: crate::moves::MoveCause::Operator,
             transport: crate::moves::VolumeTransport::NodeCertificates,
             at_unix_ms: 1,
             council_id: "c1".into(),
@@ -16091,6 +16436,154 @@ mod tests {
             ordinal: 1,
         };
         assert_eq!(inner.state.moves.epoch(&replica), 1);
+    }
+
+    fn move_steps(inner: &StateMachineInner, app_id: &AppId) -> Vec<(u32, u64)> {
+        inner
+            .state
+            .rollouts
+            .get(app_id)
+            .map(|rollouts| {
+                rollouts
+                    .relocating
+                    .iter()
+                    .filter_map(|step| match step.holder {
+                        crate::meat::deploy_types::StepHolder::Move { id } => {
+                            Some((step.ordinal, id))
+                        }
+                        crate::meat::deploy_types::StepHolder::Drain => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// #657 step 4 (#3124's shared budget): a cold move holds a step of its
+    /// app's `max_unavailable` from its request until it ends, so a second
+    /// move of the app waits for it, and a drain's step counts against it
+    /// too.
+    #[test]
+    fn a_cold_move_holds_a_step_of_its_apps_budget_until_it_ends() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b", "c"]);
+        assert!(
+            inner
+                .apply_request(&move_request(&app_id, 1, "b", "d"))
+                .is_none()
+        );
+        assert_eq!(move_steps(&inner, &app_id), vec![(1, 1)]);
+        let reason = refusal(inner.apply_request(&move_request(&app_id, 2, "c", "e")));
+        assert!(reason.contains("may have 1 down at once"), "{reason}");
+
+        // Cancelled: its step goes, and the next move may start.
+        assert!(
+            inner
+                .apply_request(&RaftRequest::Move(Box::new(
+                    crate::moves::MoveChange::Cancel {
+                        id: crate::moves::MoveId(1),
+                        reason: "test".into(),
+                        at_unix_ms: 3,
+                    }
+                )))
+                .is_none()
+        );
+        assert!(move_steps(&inner, &app_id).is_empty());
+        assert!(
+            inner
+                .apply_request(&move_request(&app_id, 2, "c", "e"))
+                .is_none()
+        );
+        // Completed: its step goes too.
+        for phase in [
+            Prepared,
+            SourceFenced,
+            StateReady,
+            ActivationAuthorised,
+            Active,
+            SourceIndependent,
+        ] {
+            assert!(inner.apply_request(&move_advance(2, 0, phase)).is_none());
+            assert_eq!(move_steps(&inner, &app_id), vec![(2, 2)], "{phase}");
+        }
+        assert!(
+            inner
+                .apply_request(&move_advance(2, 0, Completed))
+                .is_none()
+        );
+        assert!(move_steps(&inner, &app_id).is_empty());
+
+        // A drain's step spends the same budget.
+        inner
+            .state
+            .rollouts
+            .get_mut(&app_id)
+            .unwrap()
+            .relocating
+            .push(crate::meat::deploy_types::ReplicaStep {
+                ordinal: 0,
+                from: "a".into(),
+                holder: crate::meat::deploy_types::StepHolder::Drain,
+                unavailable: 1,
+                surge: 0,
+                granted_at_unix_ms: 1,
+            });
+        let reason = refusal(inner.apply_request(&move_request(&app_id, 1, "b", "d")));
+        assert!(reason.contains("may have 1 down at once"), "{reason}");
+    }
+
+    /// #657 step 4 review, D2: a replica a drain is already surging off its
+    /// node (it holds a drain step) can't be moved too; the move would hold
+    /// no step of its own and spend the app's budget once for two.
+    #[test]
+    fn a_replica_a_drain_is_relocating_cannot_be_moved_as_well() {
+        let mut inner = StateMachineInner::default();
+        let app_id = placed_web(&mut inner, web_spec("web:v1"), &["a", "b", "c"]);
+        inner
+            .state
+            .rollouts
+            .entry(app_id.clone())
+            .or_default()
+            .relocating
+            .push(crate::meat::deploy_types::ReplicaStep {
+                ordinal: 1,
+                from: "b".into(),
+                holder: crate::meat::deploy_types::StepHolder::Drain,
+                unavailable: 0,
+                surge: 1,
+                granted_at_unix_ms: 1,
+            });
+        let reason = refusal(inner.apply_request(&move_request(&app_id, 1, "b", "d")));
+        assert!(reason.contains("already being relocated"), "{reason}");
+    }
+
+    /// A forced drain that moves volumes stops a volume replica in place:
+    /// its move, not yet activated, is cancelled in the same entry, and its
+    /// step released.
+    #[test]
+    fn a_forced_drain_cancels_a_cold_move_that_has_not_activated() {
+        let mut inner = StateMachineInner::default();
+        let db = volume_app_on(&mut inner, "n1");
+        assert!(
+            inner
+                .apply_request(&move_request(&db, 0, "n1", "n2"))
+                .is_none()
+        );
+        assert_eq!(move_steps(&inner, &db).len(), 1);
+        let forced = RaftRequest::DrainStart {
+            node_id: "n1".into(),
+            set_by: "bob".into(),
+            started_at_unix_secs: 1_000,
+            timeout_secs: 600,
+            force: true,
+            move_volumes: true,
+        };
+        assert_eq!(inner.apply_request(&forced), None);
+        let record = inner.state.moves.records.values().next().unwrap();
+        assert_eq!(record.phase, crate::moves::MovePhase::Cancelled);
+        assert!(move_steps(&inner, &db).is_empty());
+        assert_eq!(inner.state.drains["n1"].forced_stops.len(), 1);
+        assert!(inner.state.drains["n1"].move_volumes);
     }
 
     #[test]

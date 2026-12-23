@@ -1,6 +1,6 @@
 # Moves: carrying a replica to another node
 
-**Status:** Partly shipped: being built for 0.4.1 ([#657](https://github.com/reliaburger/reliaburger/issues/657)): step 1's record and fences are in the code; the orchestration, volume transfer (step 2) and the loop-ext4 and Btrfs backends (step 3) are not yet.
+**Status:** Partly shipped: being built for 0.4.1 ([#657](https://github.com/reliaburger/reliaburger/issues/657)): step 1's record and fences are in the code; the orchestration, volume transfer (step 2) and the loop-ext4 and Btrfs backends (step 3) are on their review branches.
 **Reconciled against:** not reconciled
 **Sketches:** the `relish move` commands, volume transfer and everything under "Open seams"
 
@@ -141,14 +141,37 @@ with the volume transfer in step 2.
 
 A volume app may move unless another of its replicas uses the app's volume
 on the source or the target (a managed volume is per app per node;
-`SharedVolume`), or one of its managed volumes has a `size` (`SizedVolume`:
-loop-ext4 and Btrfs quota volumes are step 3). Its record says it
-`carries_volumes` and which, and the leader then takes `SourceFenced` to
-`StateReady` only on the target's `Imported` report. The source refuses to
-serve a volume whose record names another backend than a plain directory,
-and the target refuses to import onto a volumes directory on Btrfs, so a
-copy never lands where a later deploy would make a different volume over
-it.
+`SharedVolume`). Its record says it `carries_volumes`, which, and whether
+one has a size (`sized_volumes`), and the leader then takes `SourceFenced`
+to `StateReady` only on the target's `Imported` report.
+
+Every backend moves (step 3). The data always travels as the verified file
+tree; what changes is how each end holds it. The source's manifest carries
+the volume's recorded size, under the digest, and for a loop-ext4 volume
+leaves out the filesystem's own `lost+found`. The source mounts a loop
+volume's image before it walks it (after a reboot nothing has, and the walk
+would read the empty mountpoint), and unmounts it before it renames it to
+its tombstone, image and record with it. The target makes its staging with
+the backend a fresh volume of that size would get on that node
+(`VolumeManager::prepare_move_staging`, through the same `select_backend` a
+deploy uses): a plain directory, a Btrfs subvolume with the quota, or a
+loop image of the size mounted at the staging path. The import fills that
+root rather than replacing it. At the switch the target unmounts a loop
+staging, renames the image with the directory, and records the volume with
+the backend it made and the moved size, so the next deploy takes it as
+provisioned (and remounts a loop image as it would after a reboot). Before
+it moves an older copy at the live path aside, the switch unmounts it too:
+loop mounts outlive their app, so a node may still hold one from an earlier
+placement, and Linux won't rename a mountpoint. A sized volume whose files
+add up to more than its size (a compressed or reflinked Btrfs volume can)
+fits no target: the target refuses it as soon as it reads the manifest, and
+since a refusal cancels any move before activation, the source runs the
+replica again within a pass instead of after the import's deadline. A
+cancelled staging that is a Btrfs subvolume goes with `btrfs subvolume
+delete`, and its qgroup with it. So a
+volume can change backend as it moves, a loop volume onto a Btrfs node
+becoming a subvolume with the same quota, and always gets the one that node
+would have given it.
 
 The import deadline measures a stall, not the volume's size: the target
 reports `Importing` with the bytes it has written, and every bit of progress
@@ -160,8 +183,9 @@ before activation, sees an import that keeps copying as alive.
 
 Each node checks, before the source stops anything, that it can carry the
 move (`MoveGuard::vet`, before `admit` in every pass): a source serves only
-volumes recorded as plain directories, and on a cluster without node
-certificates only with its own opt-in; a target can't import onto Btrfs. A
+volumes with a provisioning record, and on a cluster without node
+certificates only with its own opt-in; a target refuses a sized volume it
+can't enforce (no root, so neither a loop image nor a Btrfs quota). A
 node that can't says so (`MoveReport::Refused`); a refusing source never
 fences, a refusing target never reports `Prepared`, and the leader cancels
 the move in `Requested` or `Prepared`, so the replica never stops for a move
@@ -246,7 +270,23 @@ aren't carried yet either.
    the leader keeps telling the source about for a while), the source renames
    its copy, record and all, to `<volume>.move-tombstone-<id>-e<epoch>`.
    Nothing mounts it again. It shows in `relish volumes` as a volume no app
-   declares, so `relish volumes delete` can remove it.
+   declares, so `relish volumes delete` can remove it sooner; otherwise the
+   source removes it itself a day after the move **completed**
+   (`moves::tombstones::RETENTION_MS`), through the same removal. A move
+   that never completed keeps its tombstone until an operator removes it:
+   one released because its target was lost after activation leaves the
+   tombstone as perhaps the last good copy, and one waiting for recovery
+   (which the source hears of for as long as it waits) needs it. The day is
+   counted in the source's own ledger (`move-tombstones.json` in its state
+   directory, written when it renames the copy), in monotonic time since it
+   saw the move complete, saved at least every five minutes: not from the
+   council's record, which keeps only the last 50 finished moves, and not
+   from the wall clock, which an appliance may move forwards by years at
+   its first time sync. A crash between the rename and the ledger's save
+   leaves a tombstone the ledger never heard of: it is never removed on its
+   own, and `relish volumes` lists it for an operator. The removal is refused, and tried again on
+   the next pass, while an instance of the app runs on the node, as
+   `relish volumes delete` is.
 5. **Claims.** While a move holds its replica, `relish volumes delete` and
    `relish wtf` treat both copies as claimed (`VolumeClaim::Moving`).
 
@@ -255,9 +295,8 @@ directory sync, receipt write and receipt rename, and check that exactly one
 copy is authoritative: before the receipt the source's; from it on the
 target's, which the switch completes.
 
-Not yet: loop-ext4 and Btrfs backends (step 3), xattrs and ACLs, the
-tombstone's retention and removal, pulling the image while the move is
-prepared, and a resumable transfer (an interrupted import starts again).
+Not yet: xattrs and ACLs, pulling the image while the move is prepared
+([#3142](https://github.com/reliaburger/reliaburger/issues/3142)), and a resumable transfer (an interrupted import starts again).
 
 ## Activation is a one-way door
 
@@ -441,13 +480,57 @@ app.
 rely on, and grows by one entry per replica ever moved, including replicas
 of apps since deleted.
 
+## Drains that move volumes (step 4)
+
+`relish drain NODE --move-volumes` (`DrainRecord::move_volumes`) makes
+`drain::classify` sort a volume app into `AppDrain::ColdMoves` instead of
+`Blocked(ManagedVolume)`; a host path still blocks. The drain's planner
+grants such a replica no drain step: it stays placed on the node, and the
+leader's scheduler requests a cold move for it each pass
+(`drain::cold_move_requests`), one per app at a time, to a node that
+gossip calls alive, isn't draining or retired and holds no replica of the
+app, and that #3099's fit check admits (`orchestrate::reserved_move_fit`,
+the `node_refusal` an operator's move gets: readiness, cordons, labels and
+room, against one cache that reserves every committed placement, every
+move moving in, and each move this pass requests); the one with the fewest
+placements, and one that refused this replica's move during the drain (a
+cancelled move to it) only when it's the only one left. With none that
+fits, the replica waits with every candidate's refusal ("no node can take
+it: node n2 can't take a replica of ..."), so a drain never requests a move
+that would end `recovery-required` for want of room. The move's `cause` is `Drain {
+node }` (an operator's is `Operator`), and `requested_by` says `drain NODE`
+for people. The leader asks the council's own admission first and logs why
+a replica waits only when the reason changes. `DrainStatus::moving_cold` lists each such replica with its move id,
+phase, target and when the phase began, until the move completes, including
+after activation. The drain knows a move off its node by the move's source,
+never by comparing the leader's clock with the drain's: every activated,
+uncompleted move from the node holds the drain, whoever asked for it. One
+waiting for recovery keeps it from finishing (the council never forgets
+such a move); a released one doesn't, as the source's copy is set aside,
+but `DrainStatus::released` names it, with its tombstones, while it is
+still the replica's latest move: wiping the node would lose what may be
+the replica's last good copy. The council keeps such a record past its
+bound of 50 finished moves until a later move of the replica supersedes it
+(#3169 review H1), so a drain that finishes many moves still names it. The leader asks the council's own admission
+(`moves::admission`, `Moves::admissible`) before it writes a drain's move,
+so a request it would refuse costs no Raft entry.
+The node a replica's last move was cancelled to sits out one request,
+unless it's the only one that can take it. A move of a replica that already
+holds a drain's or a rollout's step is refused (`Relocating`). A forced drain stops a replica in place and cancels its move
+in the same entry, unless the move has activated, which is never
+interrupted.
+
 ## Open seams
 
 - **The rollout budget** ([#1776](https://github.com/reliaburger/reliaburger/issues/1776)):
   a move is refused while the app has a rollout in flight
   (`AppRollouts::active`), and the leader cancels a move whose app gets a
-  new spec before activation. A move doesn't yet hold a step of its own in
-  the rollout's per-app budget; a drain (#656) that moves replicas will.
+  new spec before activation. Every move holds a step of its own in the
+  app's ledger (#3124's `rollouts.relocating`, `StepHolder::Move { id }`,
+  one unavailable) from its request until it completes, is cancelled or is
+  released, and the admission counts the app's other steps (a drain's)
+  against `max_unavailable`, so a move and a drain never spend the same
+  unit.
   A rollout that starts after activation isn't refused: the target's
   replica may still be starting while the rollout spends `max_unavailable`.
   That shared spending is #656's to settle.

@@ -420,8 +420,9 @@ mod tests {
     async fn a_rebuild_renders_only_the_ports_inside_the_range() {
         let allocator = allocator();
         let (published, _) = enabled(&allocator);
-        let inside = allocator.allocate().await.unwrap();
+        // Share 20050 first, so the random allocation can't pick it (#3073).
         allocator.share(20050, &host_app("web")).await.unwrap();
+        let inside = allocator.allocate().await.unwrap();
         allocator.share(8080, &host_app("api")).await.unwrap();
         allocator.reserve(40000).await.unwrap();
         // The range's end is exclusive, as the allocator's is.
