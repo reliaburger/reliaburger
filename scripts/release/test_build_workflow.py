@@ -129,6 +129,16 @@ class ProfilingBuildTests(unittest.TestCase):
                       self.job)
         self.assertIn(f"runs-on: {shipped['runner']}", self.job)
 
+    def test_it_gets_swap_before_it_builds(self):
+        # Its release build with line tables outgrew the arm runner's memory
+        # on the 0.4.1 train: the runner shut down 22 minutes into the
+        # crate's compile, twice on 23 Dec 2026 (#3192), and a failed
+        # job fails the run, which stage.yml then refuses to stage.
+        swap = self.job.index("scripts/ci/give-swap 8388608 /")
+        build = self.job.index("cargo build --locked --release")
+        self.assertLess(swap, build)
+        self.assertIn("swapon --show", self.job)
+
     def test_its_artefact_is_one_staging_and_promotion_never_collect(self):
         upload = step_named(self.job, "Upload the profiling build, never shipped")
         name = re.search(r"^\s+name: (.+)$", upload, re.M).group(1)

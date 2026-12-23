@@ -272,6 +272,15 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang llvm libbpf-dev
+      - name: Give the build swap
+        # Line tables, no strip and frame pointers raise rustc's peak above
+        # the shipped build's: on the 0.4.1 train the arm runner shut down
+        # 22 minutes into the crate's compile, twice on 23 December
+        # 2026, and a failed job fails the run, which stage.yml refuses
+        # (#3192). give-swap uses zram on a device-mapper root.
+        run: |
+          scripts/ci/give-swap 8388608 /
+          swapon --show
       - name: Build the profiling binaries
         run: cargo build --locked --release --target aarch64-unknown-linux-gnu --features ebpf --bin bun --bin relish
       - name: Smoke test and package the profiling binaries
