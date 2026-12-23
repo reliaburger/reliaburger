@@ -441,8 +441,11 @@ pub fn spawn_leader_scheduler(
                 .collect();
             let mut drain_activities = BTreeMap::new();
             for node in &drain_nodes {
+                // Read live, right before the call: an answer heard in
+                // another term isn't this leader's to vouch for (#3153).
+                let term = council.current_term();
                 let activity = drain_view
-                    .activity(&desired, &reports, &live_members, &NodeId::new(node))
+                    .activity(&desired, &reports, &live_members, &NodeId::new(node), term)
                     .await;
                 drain_activities.insert(node.clone(), activity);
             }
@@ -1868,20 +1871,22 @@ impl DrainView {
     /// so the timeline and `relish drain status` can't disagree about when
     /// a node is drained. `live` is the members this loop's gossip watch
     /// lists as alive or suspect, which decides presence until the view is
-    /// set.
+    /// set. `term` is the council's current term, which the task-array
+    /// service needs to vouch for its chunk counts.
     async fn activity(
         &self,
         desired: &crate::council::types::DesiredState,
         reports: &AggregatedState,
         live: &HashSet<NodeId>,
         node: &NodeId,
+        term: u64,
     ) -> Option<crate::cluster::drain::NodeActivity> {
         use crate::cluster::drain::NodePresence;
         let (presence, job_chunks) = match self.0.get() {
             Some(parts) => {
                 let presence = parts.known.presence(desired, node).await;
                 let job_chunks = match &parts.task_arrays {
-                    Some(task_arrays) => task_arrays.live_chunks_on(node).await,
+                    Some(task_arrays) => task_arrays.live_chunks_on(node, term).await,
                     None => Some(BTreeMap::new()),
                 };
                 (presence, job_chunks)
@@ -1940,6 +1945,7 @@ fn ended_drain_statuses(
             (*node).clone(),
             crate::cluster::drain::DrainRecord {
                 set_by: last.set_by.clone(),
+                owner: last.owner.clone(),
                 started_at_unix_secs: last.started_at_unix_secs,
                 timeout_secs: last
                     .deadline_unix_secs

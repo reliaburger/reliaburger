@@ -1069,6 +1069,7 @@ mod tests {
             node: node.to_string(),
             phase: DrainPhase::Draining,
             set_by: "alice".to_string(),
+            owner: crate::cluster::drain::DrainOwner::Operator,
             started_at_unix_secs: 1_000,
             deadline_unix_secs: 1_000 + 1_800,
             force: false,
