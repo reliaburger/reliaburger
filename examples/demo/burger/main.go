@@ -9,6 +9,7 @@
 //	burger                           the counter: GET / stacks the layers it finds
 //	burger diner                     orders from the counter twice a second
 //	burger batch small|large INDEX   cooks a patty for a batch task
+//	burger till                      rings up a sale a second into its volume
 //
 // Every part answers GET /healthz and serves Prometheus metrics at /metrics.
 package main
@@ -65,8 +66,11 @@ func main() {
 		case "diner":
 			dine()
 			return
+		case "till":
+			runTill()
+			return
 		default:
-			log.Fatalf("unknown command %q; want batch or diner, or none to serve", os.Args[1])
+			log.Fatalf("unknown command %q; want batch, diner or till, or none to serve", os.Args[1])
 		}
 	}
 	hostname, err := os.Hostname()
@@ -92,6 +96,29 @@ func main() {
 		log.Printf("counter on %s #%s, asking for %s", node, instance, strings.Join(layerOrder, ", "))
 	}
 	serve(":"+port, handler)
+}
+
+// runTill serves the till and rings up a sale a second until the
+// orchestrator stops it.
+func runTill() {
+	hostname, err := os.Hostname()
+	if err != nil {
+		hostname = "unknown"
+	}
+	dir := env("TILL_DIR", "/data")
+	t, err := openTill(dir, nodeName(hostname), newInstanceID())
+	if err != nil {
+		log.Fatal(err)
+	}
+	stop, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer cancel()
+	go func() {
+		if err := t.keepRinging(stop); err != nil {
+			log.Fatal(err)
+		}
+	}()
+	log.Printf("till on %s #%s, %d sales in %s", t.node, t.instance, len(t.sales), dir)
+	serve(":"+env("PORT", "8080"), t.routes())
 }
 
 func serve(address string, handler http.Handler) {
