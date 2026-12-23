@@ -564,6 +564,12 @@ pub struct Compatibility {
 /// cluster-wide `GET /v1/events` answers and the live event stream, which
 /// order and deduplicate one node's events by it. A peer's own answer
 /// leaves it out, so an older peer's answer still merges.
+/// The OS rollout drains through drain records (#661): `OsNodePhase`
+/// gains `DrainStalled` and `OsNodeRecord` a required `skip_drain`, in
+/// `DesiredState::os_rollout` and `GET /v1/os/rollout`; `DrainRecord` a
+/// required `owner` (`DrainOwner`), which `DrainStatus` carries too, in
+/// `GET /v1/nodes/{node}/drain` (relayed from the leader) and `relish
+/// drain status -o json`. An older node can't read them.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

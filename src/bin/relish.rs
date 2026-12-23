@@ -314,7 +314,7 @@ struct TestOptions {
     /// Confirm real fault injection without granting server authority.
     #[arg(long, requires = "chaos")]
     yes: bool,
-    /// Acceptance profile: development, full-runc, full-apple, process-grill.
+    /// Acceptance profile: development, full-runc, full-apple, process-grill, or move (conformance).
     #[arg(long, default_value = "development")]
     profile: String,
     /// Readable rbtest-* prefix; each case receives a unique suffix.
@@ -1963,7 +1963,12 @@ enum OsAction {
         set: Option<PathBuf>,
     },
     /// Carry on with a paused rollout, retrying the node that stopped it.
-    Resume,
+    Resume {
+        /// Reboot this node without waiting on its stalled drain any more:
+        /// what still runs there goes down with the node. Audited.
+        #[arg(long, value_name = "NODE")]
+        skip_drain: Option<String>,
+    },
     /// Stop the rollout; nodes keep the version they're on.
     Abort,
     /// Where each appliance sends its kernel and boot logs over UDP, or
@@ -4386,7 +4391,9 @@ async fn main() -> ExitCode {
             OsAction::Settings { set: Some(path) } => {
                 reliaburger::relish::os::set_settings(&path, cli.output).await
             }
-            OsAction::Resume => reliaburger::relish::os::resume(cli.output).await,
+            OsAction::Resume { skip_drain } => {
+                reliaburger::relish::os::resume(skip_drain.as_deref(), cli.output).await
+            }
             OsAction::Abort => reliaburger::relish::os::abort(cli.output).await,
             OsAction::BootLogs { to, off, nodes } => {
                 reliaburger::relish::os::boot_logs(

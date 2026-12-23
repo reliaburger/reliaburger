@@ -1050,11 +1050,85 @@ result it has just read. Dropping first makes "finished" imply "not live".
 The count rides in every sync answer, as `NodeSyncResponse::live_chunks`, and
 covers every run, listed in the call or not: a cancelled run's chunks count
 until they've stopped too. The leader keeps the latest in `LiveChunkCounts`,
-with one rule that took a second look to get right. A count stands only while
-it answers the *last* call sent to that node. A call may tell a node about
-chunks it hasn't started yet, so an older answer can be too low, and from the
-moment a call goes out the node's count is unknown until it answers. Unknown
-is `awaiting_report`, never zero. A leader with nothing to tell a node used
+with one rule that took four tries to get right. All four are worth
+showing, because the third one was wrong in a way that read as obviously
+correct.
+
+The first version kept the latest answer, full stop. That's wrong in one
+direction: a call may tell a node about chunks it hasn't started yet, so an
+answer from before that call can be too low.
+
+The second version overcorrected. It made a node's count unknown from the
+moment *any* call went out until the node answered it. That was safe, and it
+made `drained` blink. The leader calls every node on every sync round while
+any run is active, so for a millisecond or two per round a drained node's
+count was unknown, and a status read in that window said `draining`. On a
+quickstart cluster it showed once in fourteen reads, enough to fail a script
+that checks the phase right after `relish drain` exits 0.
+
+The third version reasoned like this: a node starts a chunk only when a call
+lists one it isn't running, so a call that names the *same* chunks as the
+one it last answered can't start anything, and the answer may stand while
+that call is out. We wrote that down as a safety argument, tested it, and
+shipped it to review. It's false. A node can be told about a chunk and not
+start it: it hasn't got the run's template yet, or it has no room, or the
+run's ledger won't open. It answers "running nothing", truthfully. The next
+call names the same chunk, this time with the template, and now the node
+starts it. If that call is slow, and the drain requeues the chunk in the
+meantime, the council holds nothing for the node, the standing answer says
+it runs nothing, and the status reads `drained` over a running chunk. That
+is the exact bug this section set out to remove. The reviewer found it by
+listing every place `sync` can return before it starts a held chunk. There
+are seven.
+
+The premise was "told a chunk" equals "running that chunk", and it isn't.
+What is true is narrower: a node told it holds *nothing* can start nothing.
+So the fourth version keeps the second's rule, with one exception:
+
+```rust
+pub fn asked(&mut self, node: &NodeId, held: &HeldSet) {
+    let count = self.nodes.entry(node.clone()).or_default();
+    let stands = held.is_empty()
+        && count
+            .answer
+            .as_ref()
+            .is_some_and(|(answered, _)| answered.is_empty());
+    if !stands {
+        count.answer = None;
+    }
+    count.told = held.clone();
+}
+```
+
+`Option::is_some_and` takes a closure and answers `true` only for a `Some`
+whose value passes it, which saves a `match` with a `None => false` arm. An
+answer stands through a call only when that call tells the node it holds
+nothing and the answer was to a call that said the same. Any call that names
+a chunk makes the count unknown until the node answers. And once an answer
+is dropped it stays dropped until a real one replaces it.
+
+That's enough for a drain. The node is drained when the council holds none
+of its work there and its count is a known zero; from then on every call
+tells it "nothing", and the zero stands. Unknown is still `awaiting_report`,
+never zero.
+
+The same review found two smaller holes in the bookkeeping. Answers belong
+to one leadership term: a leader that lost and regained leadership between
+two ticks (parked in a slow write, say) never ran a tick as a follower, so
+nothing cleared what it had heard, and another leader may have granted the
+node work in between. The counts now carry their Raft term, a new term
+starts empty, and a status read in a term the loop hasn't reached yet gets
+"unknown". And an answer from a node the leader had already forgotten
+(dropped from its targets while the call was out) used to be recorded
+against an empty "told nothing", which the exception above would then have
+trusted. It's now thrown away.
+
+What should you take from four tries? That "can't" in a safety argument
+wants the same treatment as an `unsafe` block: name the invariant, then go
+and find every line that could break it. We'd named the invariant and
+skipped the search.
+
+A leader with nothing to tell a node used
 to skip its call; now it keeps calling until the node says zero, or a chunk
 killed just as its run ended would hold a drain open for ever.
 
@@ -1165,6 +1239,213 @@ the council's refusal, "a cordon names who set it", read like the operator's
 mistake. The routes now refuse such a request themselves, with a 401 that
 says there are no API tokens yet. `GET /v1/nodes/{node}/drain` reads, but it
 names every app on the node, so it refuses a scoped token.
+
+## The OS rollout waits on the drain
+
+The drain was built for a person typing `relish drain`, but its first
+customer is the OS rollout (#661). Until 0.4.1 the rollout's drain was the
+one the Wyse lab measured: clear the node's readiness, let the scheduler
+move replicas the way it moves a dead node's, and wait until nothing movable
+was placed there, or five minutes, then reboot whatever was left. Now the
+rollout drains each node through the record above, and waits for the drain.
+
+Who writes the record? The rollout's leader loop could send `DrainStart`
+itself, as `relish drain` does. But then the rollout's state and the drain's
+would be two Raft entries apart, and a leader that dies between them leaves
+a node draining with no rollout to end it, or a rollout waiting on a drain
+nobody started. The cordon mark already had this problem, and the answer was
+to write it in the same entry ([Writing the marks in the same
+entry](#writing-the-marks-in-the-same-entry)). So the drain follows the same
+rule. Every entry that changes the rollout (`OsRolloutStart`, `Update`,
+`Clear`) ends with `sync_os_rollout_drains`, which makes the drain records
+match the nodes the rollout holds:
+
+```rust
+self.state.drains.retain(|node, record| {
+    !record.owned_by_os_rollout() || holders.contains_key(node)
+});
+for (node, since_ms) in holders {
+    if self
+        .state
+        .drains
+        .get(&node)
+        .is_some_and(|record| !record.owned_by_os_rollout())
+    {
+        continue;
+    }
+    self.state.drains.insert(node, DrainRecord {
+        set_by: os_rollout_setter(&rollout_id),
+        owner: DrainOwner::OsRollout { rollout_id: rollout_id.clone() },
+        started_at_unix_secs: since_ms / 1000,
+        timeout_secs: DRAIN_TIMEOUT.as_secs(),
+        force: false,
+        forced_stops: Vec::new(),
+    });
+}
+```
+
+`retain` keeps the map entries its closure says yes to, Rust's in-place
+filter; Python would build a new dict. Whose drain it is lives in its own
+field, `owner`, an enum with `Operator` and `OsRollout { rollout_id }`. The
+first version asked whether `set_by` started with `"OS rollout "`, and the
+review pointed out that `set_by` is an operator's principal, which for an
+OIDC login is whatever the identity provider says. A person whose id
+happened to start that way would have had their drain ended by the rollout.
+A field the operator can't write can't be spoofed by a name. The record's start time is the node's
+`since`, which the leader wrote into the rollout, because the state machine
+mustn't read a clock: every replica applies the same entry, maybe minutes
+apart after a restart, and must end up with the same state. The record
+keeps that start when the node moves on to updating: rewriting it would
+read, in the timeline, as a second drain of the same node. A resumed run
+has a new id, and its drain starts afresh. A drain an
+operator started on the node is theirs. The rollout waits on it but never
+rewrites it, and it outlives the rollout. The other way round, `relish
+uncordon` on a node the rollout is about to reboot ends the operator's own
+drain but not the rollout's; `relish os abort` is how you end that.
+
+The review found the gap in that first version. `sync_os_rollout_drains` ran
+only in the rollout's own entries, and a node that's draining makes the
+rollout's step change nothing, so nothing is written for up to half an
+hour. An operator who drained such a node and then ran `relish uncordon`
+removed the only drain record it had, and for that half hour its replicas
+moved the old way, no surge and no floor, which is the dip this chapter is
+about. So `DrainStart`, the operator's `Uncordon` (which ends a drain since
+the one-entry uncordon above) and `DecommissionNode` now end by calling the
+same sync. A rule that holds "after every entry that changes the rollout"
+has to hold after every entry that changes what the rule reads, too.
+
+Removing and re-adding had a cost of its own, which the next review found.
+The record that came back was timed from the node's current phase, so
+uncordoning a node mid-update gave its drain a new start: a second
+"started" in the timeline, and a fresh 30 minutes on the record. So the
+uncordon now leaves alone a drain the running rollout owns on a node it
+holds. Only an operator's drain there is removed, and the rollout's own
+takes its place in the same entry.
+
+The leader then reads each held node's drain with `drain::status`, the same
+function `relish drain status` calls, with what the node runs: its fresh
+report from the leader's aggregated state, and the task-array leader's live
+count of the job chunks it still runs (#3098). The count matters: a chunk
+taken back from a drained node goes back to the queue at once, but its
+process on the node takes its stop grace to end, and rebooting then would
+cut it short. A rollout that passed 0 would do exactly that; one that
+passed "don't know" would see every node awaiting its report and stall. So
+`run_rollout` holds the same `TaskArrayService` the API does, asks it for
+each held node's chunks by run, and builds what the node runs with the same
+`drain::node_activity` function as `relish drain status`, so the two can't
+disagree. When the drain waits on an answer, the pause names which one is
+missing, the node's report or its answer to the task-array sync, since they
+fail for different reasons and an operator should look in the right place. `left_on` turns the status into a list of what's left:
+replicas still moving, replicas the node still reports stopping, job chunks
+it holds or is still running, and a missing report. Empty means the node may reboot. Blocked work
+isn't on the list. A volume app keeps its data on the node, and it rides
+through the reboot as it did before drains existed; until cold moves (#657)
+land, that's every volume app.
+
+One cluster gets no list at all: a cluster with one live node. Its drain can
+never finish, because there's nowhere to put a replacement, so waiting on it
+would only stall every weekly update for half an hour and then pause. The
+leader counts live gossip members each tick, itself included, rather than
+the rollout's list of nodes: a node that joins after a one-node rollout
+starts is somewhere to move to.
+
+What if the list never empties? Five minutes and reboot anyway was the old
+answer, and it's the one the plan's question 15 rejected: the rollout should
+stay bounded and the operator should see which app is slow. So after 30
+minutes the rollout pauses, and the node gets a new phase:
+
+```rust
+pub enum OsNodePhase {
+    Pending,
+    Draining,
+    DrainStalled { reason: String },
+    Updating,
+    Done,
+    Skipped,
+    Failed { reason: String },
+}
+```
+
+Why a new variant rather than `Failed`? Because the two pauses want
+opposite things for the node. A failed node is on the old version, healthy,
+and should take work again while the operator looks. A stalled one is due a
+reboot, and putting work back onto it would only mean moving it off again.
+So `is_node_cordoned` holds a `DrainStalled` node while the rollout is
+paused, and only that one, and `resume` gives its drain a fresh timeout
+instead of starting the node over. Every `match` on `OsNodePhase` had to
+learn the variant, and the compiler found each one: `relish os status`
+prints `drain stalled, still cordoned (relish drain status node-2)`.
+
+The last piece is where the moved replicas land. The move plan asked the
+rollout to prefer nodes already on the new image, so most workloads move
+once, old to new, and only the first node's move between two old ones.
+`plan_pass` gives the scheduler's cache the nodes a running rollout has
+finished (`set_preferred_targets`), and the score gains a part for them,
+`updated`, at weight 10 beside fit's 50. The first version sorted them first
+right after the replica count, above the whole score, and the review asked
+what that does over a long rollout: every placement, a new deploy as well
+as a move, piles onto the first node to finish until it's full, then the
+second, so the cluster gets lopsided just while its nodes go down one by
+one. As a weight, it decides between nodes of about the same room and loses
+to a much emptier one. Outside a rollout every node scores 0 there, so
+nothing changes. Spread still comes first: a replica never doubles up on an
+updated node while an old one has none of the app.
+
+The last resort is the operator's. A drain that keeps stalling, an app
+with nowhere to go, would otherwise pause the rollout every 30 minutes for
+ever. `relish os resume --skip-drain node-2` sets `skip_drain` on that node's
+record, and the rollout reboots it without waiting, which is what every
+rollout did before drains. `resume` refuses a node whose drain hasn't
+stalled, so it can't be used to skip a drain pre-emptively, and the audit
+record names the node.
+
+None of this covers a volume app yet. It's blocked, the rollout doesn't wait
+for it, and it goes down with its node for the reboot, as before. That
+changes with cold moves (#657). Nor does it cover a replica whose host port
+collided with another app's on its node: the pass leaves that one out of the
+drain's surge, as #3090 did, so it moves the old way, stop then start.
+
+The rollout's loop is generic now, `run_rollout<C: OsControl>`, where it
+used to take the HTTP implementation by name. A generic function in Rust is
+compiled once per type it's used with (monomorphisation), so production pays
+nothing for it, and the cluster test can pass a fake fleet whose nodes
+"stage" the moment they're told to and come back on the target at once. It
+runs the real leader loop on three real nodes and checks that every node is
+drained under the rollout's own name, that `web` never has fewer than its two
+replicas, that no node is told to update while it still holds one, and that
+the nodes go one at a time with the leader last, uncordoned at the end.
+
+## A promise with a version number
+
+`relish test --profile full-runc` runs whatever the catalogue holds, and
+that's the right shape for acceptance: a new case just joins. A conformance
+claim needs the opposite shape. "This cluster moves workloads safely" means
+something only if two reports that both say it ran the same cases. So
+`--profile move` judges its run against a manifest, a list of required case
+names with a version, `move/1`, in `src/testkit/conformance.rs`:
+
+```rust
+pub const MOVE: Manifest = Manifest {
+    name: "move",
+    version: 1,
+    required: &[
+        "move_cold_volume_keeps_every_acknowledged_write",
+        "move_cold_runs_at_most_one_generation",
+        "move_cold_refuses_a_cordoned_target",
+        "move_cold_postgres_keeps_every_commit_across_a_to_b_to_a",
+    ],
+};
+```
+
+`&'static [&'static str]` reads as "a borrowed slice of borrowed strings,
+both living for the whole program": the list is baked into the binary, so a
+`const` can hold it without allocating. `judge` walks it and sorts each name
+into missing (no result), not passed (skipped, failed, unknown, or a pass
+with only inferred evidence) or fine, and a run narrowed with `--filter` is
+`Partial` whatever its cases did. The cases themselves come with cold moves
+(#657). Until then a move run names all four as missing, which is the honest
+answer, and a test pins that none of them exists yet so whoever adds the
+first one has to look at the manifest again.
 
 ## What we didn't do
 
@@ -1329,8 +1610,13 @@ a cancel ends them: a chunk taken back is stopped and counted until it has, so
 is a chunk of a run the leader no longer lists, and a finished chunk waiting
 to be retired isn't;
 `live_chunks_are_counted_by_run_and_a_run_with_none_is_not_listed` runs two
-runs and takes chunks back from each. `a_nodes_live_chunk_count_is_unknown_until_it_answers_the_last_call`
-pins the leader's rule, and a snapshot pins what `relish drain status` prints
+runs and takes chunks back from each. `a_nodes_live_chunk_count_is_unknown_until_it_answers_what_it_was_last_told`
+and `a_call_that_tells_a_node_it_holds_nothing_leaves_its_answer_standing` pin the
+leader's rule from both sides, `a_call_that_names_a_chunk_makes_the_count_unknown_though_the_last_named_it_too`
+walks the review's scenario, two more cover the term and the late answer, `a_drained_node_stays_drained_while_the_leader_keeps_calling_it`
+runs sync rounds over a drained node's status, the cluster test reads a
+drained node's status as fast as the API answers for three seconds and
+fails on anything but `drained`, and a snapshot pins what `relish drain status` prints
 for three runs. The state
 machine's tests write `DrainStart` and `Uncordon` and check the mark moves
 with them (one `Uncordon` clears the operator's mark and the drain together,

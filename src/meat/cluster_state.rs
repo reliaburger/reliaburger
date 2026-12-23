@@ -168,6 +168,9 @@ pub struct ClusterStateCache {
     /// The instances each node reports running and healthy, by app and
     /// ordinal. A drain reads it to know when a replacement serves (#656).
     serving: HashSet<(NodeId, AppId, u32)>,
+    /// Nodes a running OS rollout has already put on its target. The
+    /// scheduler places on them first, after spread (#661).
+    preferred_targets: HashSet<NodeId>,
 }
 
 impl ClusterStateCache {
@@ -183,6 +186,7 @@ impl ClusterStateCache {
             nominal_topup: HashMap::new(),
             nominal_counted: HashSet::new(),
             serving: HashSet::new(),
+            preferred_targets: HashSet::new(),
         }
     }
 
@@ -191,6 +195,18 @@ impl ClusterStateCache {
     pub fn record_serving_instance(&mut self, node_id: &NodeId, app_id: &AppId, ordinal: u32) {
         self.serving
             .insert((node_id.clone(), app_id.clone(), ordinal));
+    }
+
+    /// Set the nodes placements go to first, after spread: those a running
+    /// OS rollout has already updated, so most workloads it moves move
+    /// once, from an old image to a new one (#661).
+    pub fn set_preferred_targets(&mut self, nodes: HashSet<NodeId>) {
+        self.preferred_targets = nodes;
+    }
+
+    /// Whether placements prefer `node_id` (see `set_preferred_targets`).
+    pub fn is_preferred_target(&self, node_id: &NodeId) -> bool {
+        self.preferred_targets.contains(node_id)
     }
 
     /// Whether `node_id` reports `app_id`'s replica `ordinal` serving.

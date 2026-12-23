@@ -581,7 +581,7 @@ publishes a channel,
 | `relish os list [--channel URL] [--key PEM]` | the newest version on the channel, and each node's |
 | `relish os upgrade [VERSION] [--channel URL] [--key PEM] [--allow-downgrade]` | start a rollout, to the newest version by default, once the image's bun formats match the cluster's |
 | `relish os status` | the active rollout, and the last one |
-| `relish os resume` | restart a paused rollout |
+| `relish os resume [--skip-drain NODE]` | restart a paused rollout; with `--skip-drain`, reboot a node whose drain stalled without waiting on it |
 | `relish os abort` | stop a rollout |
 | `relish os boot-logs [--to ADDRESS[:PORT] \| --off] [--node NODE]…` | where each node streams its boot logs (#2149), or change it |
 
@@ -626,15 +626,39 @@ already on the target is skipped.
 **Each node.** The leader ticks every 5 seconds and makes at most one node
 transition per tick:
 
-1. **Pending → Draining.** The node is cordoned: the entry that moves it
-   writes the OS rollout's mark in the council's cordon record (#2106), and
-   that reason moves work, so the scheduler moves its replicas. A council member moves only
+1. **Pending → Draining.** The node is drained (#661): the entry that moves
+   it writes the OS rollout's mark in the council's cordon record (#2106)
+   and a drain record (`DesiredState::drains`, set by `OS rollout <id>`,
+   timed from the node's `since` when this run first drains it and kept
+   through `Updating`, 30-minute timeout, never forced), so the
+   drain planner moves its work as `relish drain` does (scheduler §7.7):
+   surge first, never below an app's budget. An operator's own drain on the
+   node is left alone and outlives the rollout. A council member moves only
    when the council can lose it and keep a majority.
-2. **Draining → Updating.** Once its workloads have moved, or after 5
-   minutes, the leader sends the stage directive. Apps with a managed volume
-   or a host-path mount aren't waited for: the scheduler keeps their
-   replicas on the node through the drain and the reboot (#2120).
-3. **Updating → Done.** The node reports the target version and is healthy.
+2. **Draining → Updating.** Once the drain has nothing left that moves
+   (`left_on`: no replica moving or still stopping, no job chunks held, and a
+   fresh report from the node), the leader sends the stage directive. What's
+   blocked (an app with a managed volume or a host-path mount) isn't waited
+   for: the scheduler keeps it on the node through the drain and the reboot
+   (#2120). Until cold moves (#657) that's every volume app, which goes down
+   with the node for the reboot. A cluster with one live gossip member (the
+   leader counts itself) doesn't wait on the drain at all: there's nowhere
+   to move to. Nor does a node `relish os resume --skip-drain NODE` named,
+   which must have stalled (audited, `skip_drain`). While a rollout runs,
+   the score weighs nodes already on the target at 10 of 100 (`updated`,
+   `ClusterStateCache::set_preferred_targets`), so most workloads move once
+   without piling onto the first node done.
+3. **Updating → Done.** The node reports the target version, healthy, on a
+   blessed boot. The same entry removes the node's drain record and both
+   marks: the node is uncordoned.
+
+A node's drain record is the rollout's (`DrainOwner::OsRollout`) while the
+rollout holds the node. `DrainStart`, `Uncordon` of the operator's reason
+(which ends a drain, #3098) and `DecommissionNode` end with the same sync as
+the rollout's entries, so `relish uncordon` ends an operator's drain there
+and the rollout's is back in the same entry. The uncordon leaves a drain the
+running rollout owns on a node it holds untouched, start time included;
+`relish os abort` ends the rollout's.
 
 **Pauses.** The rollout pauses, marking the node Failed, when:
 - the node refuses the directive;
@@ -642,8 +666,14 @@ transition per tick:
 - the node reports `Failed` for this target;
 - it isn't back on the target within 45 minutes.
 
-**Resume and abort.** `resume` resets Failed nodes to Pending under a new
-rollout id. `abort` clears the rollout: nodes keep whatever version they're
+It also pauses when a node's drain hasn't finished 30 minutes after it
+started, marking the node `DrainStalled` with what's left. Unlike a failed
+node, a stalled one stays cordoned and drained while the rollout is paused,
+so its moves carry on and nothing comes back onto a node that's still due a
+reboot (plan question 15: the rollout stays bounded and names the slow app).
+
+**Resume and abort.** `resume` resets Failed nodes to Pending and stalled
+ones to Draining with a fresh timeout, under a new rollout id. `abort` clears the rollout: nodes keep whatever version they're
 on, and one mid-update finishes its reboot.
 
 **Two Raft writes.** `OsRolloutStart` (start and resume) applies only when

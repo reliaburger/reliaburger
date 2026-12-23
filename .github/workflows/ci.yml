@@ -942,7 +942,10 @@ jobs:
     needs: [changes, build-tests]
     if: needs.changes.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # 28 to 29 minutes in the merge queue's passing runs on 22 Dec 2026, and
+    # 0.4.1's OS-rollout and cold-move cluster tests add a few more; 30 left
+    # no room and cancelled #3106's queue run.
+    timeout-minutes: 40
     # actions: read lets the archive fetch list this run's artefacts.
     permissions:
       contents: read

@@ -9876,6 +9876,37 @@
       ]
     },
     {
+      "id": "issue-661-os-rollout-drains-before-reboot",
+      "issue": 661,
+      "promise": "An OS rollout drains each node through the drain planner before it tells the node to update: the node is drained under the rollout's own name, an app never has fewer committed replicas than it wants, no node is told to update while it still holds a replica that can move, the nodes go one at a time with the leader last, and once each is back on the target the rollout ends its drain and uncordons it.",
+      "supported_paths": [
+        "In-process clusters on the real cluster runtime, with process apps, the leader's real rollout loop on every node, and a fake OS fleet whose nodes stage and come back on the target at once"
+      ],
+      "cases": [
+        {
+          "id": "issue-661-an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after",
+          "binary": "reliaburger::cluster_failover",
+          "test": "an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/os/rollout.rs",
+            "src/council/state_machine.rs",
+            "src/cluster/drain.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A drain that doesn't finish within 30 minutes pauses the rollout with the node still cordoned, naming what's left; the unit tests in src/os/rollout.rs pin it."
+      ],
+      "boundaries": [
+        "The slot, sysupdate and the reboot are faked: image/tests/os-update.sh runs them in QEMU, and the Wyse exit test on hardware.",
+        "Volume apps can't move until cold moves (#657); process apps can't have volumes, so the unit tests cover them."
+      ]
+    },
+    {
       "id": "issue-3098-drain-waits-for-requeued-chunks",
       "issue": 3098,
       "promise": "A drain takes a bulk run's chunks back from the drained node, the node stops their processes, and the drain's status reports the node drained only once it has: every process the node ran for those chunks is gone by then. Job tasks never appear in the node's state report, so the status reads the node's own count of live chunks, and names the run while the node still runs its chunks. Uncordoning the node gives it the run's queued chunks again.",

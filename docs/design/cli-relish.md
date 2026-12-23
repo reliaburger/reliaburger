@@ -735,7 +735,7 @@ relish test --filter <groups>               # Run specific test groups
 relish test --parallel <n>                  # Set concurrency level
 relish test --chaos                         # Run chaos suite (interactive confirmation)
 relish test --chaos --yes                   # Non-interactive consent for CI
-relish test --profile <profile>             # development/full-runc/full-apple/process-grill
+relish test --profile <profile>             # development/full-runc/full-apple/process-grill/move
 relish test --timeout <duration>            # Set test timeout
 relish test --output json                   # Machine-readable results
 relish test --namespace <rbtest-name>        # Prefix each case's reserved namespace
@@ -1739,7 +1739,12 @@ Subsystems tested: scheduling, service discovery, deployments, health checks, se
 `--parallel <n>` controls concurrency. `--filter <groups>` selects specific
 subsystems. `--profile` selects `development`, `full-runc`, `full-apple` or
 `process-grill`; full profiles reject a missing required capability, timeout,
-unknown evidence or unconfirmed cleanup. `--output json` emits the
+unknown evidence or unconfirmed cleanup. `move` (#661) is a conformance
+profile: it runs the `moves` group and judges the run against a versioned
+manifest of required cases (`testkit::conformance::MOVE`, `move/1`), which
+the report's `conformance` section records as `conformant`, `partial` (a
+filtered run) or `not-conformant` with the cases missing or not passed;
+only `conformant` exits zero. `--output json` emits the
 schema-versioned report for CI. `--timeout <duration>` sets one inherited
 deadline per case.
 

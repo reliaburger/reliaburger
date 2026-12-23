@@ -433,6 +433,7 @@ mod tests {
             node: "node-2".into(),
             phase: DrainPhase::Draining,
             set_by: "alice".into(),
+            owner: crate::cluster::drain::DrainOwner::Operator,
             started_at_unix_secs: 1_000,
             deadline_unix_secs: 2_800,
             force: false,
