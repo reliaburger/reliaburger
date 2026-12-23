@@ -997,9 +997,16 @@ pub(crate) fn finding_step(id: &str, resource: &str) -> Option<NextStep> {
         });
     }
     // #656: the drain's own status names every workload it waits for.
+    // #659: so it does every cold move it waits on, and every released
+    // move that left a copy on the node.
     if matches!(
         id,
-        "drain-blocked" | "drain-timed-out" | "drain-forced-stops"
+        "drain-blocked"
+            | "drain-timed-out"
+            | "drain-forced-stops"
+            | "drain-move-unfinished"
+            | "drain-move-released"
+            | "drain-move-stuck"
     ) {
         return Some(super::diagnose::drain_step(resource));
     }
@@ -1209,8 +1216,14 @@ fn rank(id: &str) -> Rank {
         "no-backends" | "under-replicated" | "alerts-firing" | "cpu-throttling"
         | "latency-knee" => Rank::AppSymptom,
         // A drain is the node's doing, and the cause of what it stopped (#656).
-        "node-dead" | "unreachable-nodes" | "drain-blocked" | "drain-timed-out"
-        | "drain-forced-stops" => Rank::Node,
+        "node-dead"
+        | "unreachable-nodes"
+        | "drain-blocked"
+        | "drain-timed-out"
+        | "drain-forced-stops"
+        | "drain-move-unfinished"
+        | "drain-move-released"
+        | "drain-move-stuck" => Rank::Node,
         "namespace-isolation"
         | "registry-needs-mtls"
         | "registry-redundancy"
@@ -2419,12 +2432,21 @@ mod tests {
         );
         assert_eq!(step("registry-needs-mtls", "registry"), None);
         // #656: a drain's finding is answered by the drain's own status.
-        for id in ["drain-blocked", "drain-timed-out", "drain-forced-stops"] {
+        // #659: and so are the findings about the cold moves it waits on.
+        for id in [
+            "drain-blocked",
+            "drain-timed-out",
+            "drain-forced-stops",
+            "drain-move-unfinished",
+            "drain-move-released",
+            "drain-move-stuck",
+        ] {
             assert_eq!(
                 step(id, "node.node-3").as_deref(),
                 Some("relish drain status node-3"),
                 "{id}"
             );
+            assert_eq!(rank(id), Rank::Node, "{id}");
         }
     }
 
