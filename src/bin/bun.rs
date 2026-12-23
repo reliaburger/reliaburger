@@ -2199,6 +2199,13 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 directory_rx.clone(),
                 api_port as i32 - config.cluster.raft_port as i32,
             ));
+            // The reconciler checks it before a source stops anything (#657).
+            reliaburger::moves::serving::set_transfer_policy(
+                &node_name,
+                reliaburger::moves::serving::VolumeTransferPolicy {
+                    allow_insecure: config.security.allow_insecure_volume_transfer,
+                },
+            );
             reliaburger::cluster::orchestrate::spawn_placement_reconciler(
                 node_name.clone(),
                 metrics_rx,
@@ -3781,6 +3788,12 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         Some(status_reader),
         Some(Arc::clone(&task_arrays)),
     );
+    // Whether this node moves volumes without node certificates (#657, S2-4),
+    // as source and leader (the reconciler reads the same value).
+    let transfer_policy = reliaburger::moves::serving::VolumeTransferPolicy {
+        allow_insecure: config.security.allow_insecure_volume_transfer,
+    };
+    let app = app.layer(axum::Extension(transfer_policy));
     let app = match &registry_forwarder {
         Some(forwarder) => app.layer(axum::Extension(
             reliaburger::pickle::authority::RegistryReadAuthority {

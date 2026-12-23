@@ -2662,5 +2662,29 @@
     "function": "a_cold_move_carries_a_replica_to_another_node",
     "binary": "reliaburger::placement",
     "test": "a_cold_move_carries_a_replica_to_another_node"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "a_switched_in_copy_keeps_its_data_as_root",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::a_switched_in_copy_keeps_its_data_as_root"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "a_moved_loop_volume_is_mounted_by_the_next_deploy_with_its_data",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::a_moved_loop_volume_is_mounted_by_the_next_deploy_with_its_data"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "a_switch_moves_aside_an_old_copy_still_mounted_at_the_live_path",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::a_switch_moves_aside_an_old_copy_still_mounted_at_the_live_path"
   }
 ]

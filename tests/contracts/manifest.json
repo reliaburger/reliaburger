@@ -9655,6 +9655,17 @@
             "tests/placement.rs",
             "tests/support/cluster.rs"
           ]
+        },
+        {
+          "id": "issue-657-a_switched_in_copy_keeps_its_data_as_root",
+          "binary": "reliaburger",
+          "test": "grill::volume::tests::a_switched_in_copy_keeps_its_data_as_root",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume.rs"
+          ]
         }
       ],
       "refused_paths": [
@@ -10518,6 +10529,39 @@
             "tests/placement.rs",
             "tests/support/cluster.rs"
           ]
+        },
+        {
+          "id": "issue-657-a_moved_loop_volume_is_mounted_by_the_next_deploy_with_its_data",
+          "binary": "reliaburger",
+          "test": "grill::volume::tests::a_moved_loop_volume_is_mounted_by_the_next_deploy_with_its_data",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume.rs"
+          ]
+        },
+        {
+          "id": "issue-657-btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota",
+          "binary": "reliaburger",
+          "test": "grill::volume::tests::btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume.rs"
+          ]
+        },
+        {
+          "id": "issue-657-a_switch_moves_aside_an_old_copy_still_mounted_at_the_live_path",
+          "binary": "reliaburger",
+          "test": "grill::volume::tests::a_switch_moves_aside_an_old_copy_still_mounted_at_the_live_path",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume.rs"
+          ]
         }
       ],
       "refused_paths": [
@@ -10525,7 +10569,7 @@
       ],
       "boundaries": [
         "At most one generation running, no stale replay and activation only after the source's fence are a unit property test (spike S12) over the real record, plans, node decisions and fence; the cluster test covers one move with nothing going wrong.",
-        "Volumes don't move yet: that is step 2 of #657."
+        "A volume move is tested end to end over HTTP on one host (the suite) and as root for a loop volume (make test-linux); no cluster test moves a volume app, because ProcessGrill refuses volume apps."
       ]
     }
   ]

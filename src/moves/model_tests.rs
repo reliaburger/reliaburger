@@ -244,6 +244,9 @@ impl Simulation {
             placed_on: Some(node_id(self.council.placed_on)),
             spec_fingerprint: Some(self.council.spec.to_string()),
             managed_volumes: false,
+            volume_sharers: false,
+            volumes: Vec::new(),
+            sized_volumes: false,
             host_paths: false,
             daemon_set: false,
             target_retired: self.nodes[target].dead,
@@ -310,6 +313,9 @@ impl Simulation {
                 replica: record.replica.clone(),
                 epoch: record.epoch,
                 phase: record.phase,
+                volumes: Vec::new(),
+                peer: None,
+                sized: false,
             };
             if record.source == me {
                 moves.outgoing.push(order.clone());
@@ -687,6 +693,7 @@ impl Simulation {
                             target: node_id(target),
                             mode: MoveMode::Cold,
                             requested_by: "operator".into(),
+                            transport: crate::moves::VolumeTransport::NodeCertificates,
                             at_unix_ms: self.now_ms,
                             council_id: "model".into(),
                         },
@@ -907,6 +914,7 @@ fn start_move(simulation: &mut Simulation, target: usize) {
                 target: node_id(target),
                 mode: MoveMode::Cold,
                 requested_by: "operator".into(),
+                transport: crate::moves::VolumeTransport::NodeCertificates,
                 at_unix_ms: at,
                 council_id: "model".into(),
             },

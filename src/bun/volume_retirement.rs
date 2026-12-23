@@ -25,6 +25,9 @@ pub enum VolumeClaim {
     /// waiting for room, or for the scheduler), and starts there again on
     /// the volume once it's placed.
     KeptForRestart { node: String },
+    /// A cold move holds this copy (#657): it's the move's source, kept
+    /// until the move ends, or its target, being imported or about to start.
+    Moving { node: String },
     /// The app declares the volume, but the cluster records no node for it
     /// (a standalone node, a daemon set, or an app not placed yet), so this
     /// copy may be the one it uses.
@@ -69,10 +72,11 @@ pub enum VolumeOwnership {
 /// the drained node, so its copy is claimed, and one a forced drain stops
 /// reads as stopped, which only an explicit removal clears. Cordoning a node
 /// changes no placement, so it changes no answer here.
-// TODO(#657): a cold move must claim both of its copies here until it's
-// done with them: the source until the move commits and its retention
-// passes, the target until the app is placed there. The move's record in
-// the desired state is what says so.
+///
+/// A cold move (#657) claims both of its copies, the source's and the
+/// target's, for as long as it holds the replica: the source's until the
+/// move ends (it then becomes a labelled tombstone, cleared once its
+/// retention passes), the target's until the app runs there.
 pub fn volume_ownership(
     apps: &[DesiredAppEvidence],
     node: &str,
@@ -92,6 +96,11 @@ pub fn volume_ownership(
         .any(|declared| declared == path)
     {
         return VolumeOwnership::Unclaimed(Unclaimed::NotDeclared);
+    }
+    if desired.moving_copies.iter().any(|copy| copy == node) {
+        return VolumeOwnership::Claimed(VolumeClaim::Moving {
+            node: node.to_string(),
+        });
     }
     if !desired.volume_homes.is_empty() && !desired.volume_homes.iter().any(|home| home == node) {
         return VolumeOwnership::Unclaimed(Unclaimed::LeftBehind {
@@ -129,6 +138,10 @@ impl VolumeClaim {
                  volume there and starts on it once placed; stop the app \
                  (`relish stop {app} -n {namespace}`) or delete it first if you mean to remove \
                  its data"
+            ),
+            VolumeClaim::Moving { node } => format!(
+                "{what}: a move of {namespace}/{app} holds the copy on {node}; wait for it to \
+                 end (`relish move status`) or cancel it before it activates"
             ),
             VolumeClaim::Declared => format!(
                 "{what}: {namespace}/{app} declares it, and the cluster records no node for \
@@ -256,6 +269,7 @@ mod tests {
         homes: &[&str],
     ) -> DesiredAppEvidence {
         DesiredAppEvidence {
+            moving_copies: Vec::new(),
             app: app.to_string(),
             namespace: namespace.to_string(),
             desired_replicas: placed.len() as u32,
@@ -302,6 +316,41 @@ mod tests {
             refusal.contains("prod/web is placed on node-2"),
             "{refusal}"
         );
+    }
+
+    /// #657 with #2121: a cold move claims both of its copies while it holds
+    /// the replica, so neither the source's nor the target's is removable,
+    /// though one of them is no longer where the app is placed.
+    #[test]
+    fn a_move_claims_both_of_its_copies() {
+        let mut moving = desired("prod", "db", &["/data"], &["node-2"], &["node-2"]);
+        moving.moving_copies = vec!["node-1".into(), "node-2".into()];
+        let apps = [moving];
+        for node in ["node-1", "node-2"] {
+            let ownership = volume_ownership(&apps, node, "prod", "db", "/data");
+            assert_eq!(
+                ownership,
+                VolumeOwnership::Claimed(VolumeClaim::Moving { node: node.into() }),
+                "{node}"
+            );
+        }
+        let VolumeOwnership::Claimed(claim) =
+            volume_ownership(&apps, "node-1", "prod", "db", "/data")
+        else {
+            unreachable!()
+        };
+        assert!(
+            claim
+                .refusal("prod", "db", "/data")
+                .contains("a move of prod/db")
+        );
+        // The move ends: node-1's copy is left behind, as before.
+        let mut ended = apps[0].clone();
+        ended.moving_copies.clear();
+        assert!(matches!(
+            volume_ownership(&[ended], "node-1", "prod", "db", "/data"),
+            VolumeOwnership::Unclaimed(Unclaimed::LeftBehind { .. })
+        ));
     }
 
     fn stopped(mut app: DesiredAppEvidence) -> DesiredAppEvidence {

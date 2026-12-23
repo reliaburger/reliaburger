@@ -708,6 +708,7 @@ mod tests {
 
     fn evidence(app: &str, replicas: u32) -> DesiredAppEvidence {
         DesiredAppEvidence {
+            moving_copies: Vec::new(),
             owner: None,
             app: app.to_string(),
             namespace: "prod".to_string(),

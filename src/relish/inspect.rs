@@ -467,6 +467,7 @@ mod tests {
 
     fn desired(replicas: u32, placements: &[(&str, u32)]) -> DesiredAppEvidence {
         DesiredAppEvidence {
+            moving_copies: Vec::new(),
             owner: None,
             app: "hello".to_string(),
             namespace: "default".to_string(),

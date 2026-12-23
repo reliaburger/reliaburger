@@ -150,7 +150,7 @@ use metrics::{
 };
 use moves::{
     move_cancel_handler, move_report_handler, move_request_handler, move_resolve_handler,
-    moves_handler,
+    move_volume_chunk_handler, move_volumes_handler, moves_handler,
 };
 use node_info::{
     DesiredAppsSource, app_spec_handler, capabilities_handler, cluster_capabilities_handler,
@@ -1043,6 +1043,11 @@ pub fn router_with_upgrade(
         .route("/v1/moves/report", post(move_report_handler))
         .route("/v1/moves/{id}/cancel", post(move_cancel_handler))
         .route("/v1/moves/{id}/resolve", post(move_resolve_handler))
+        .route("/v1/moves/{id}/volumes", get(move_volumes_handler))
+        .route(
+            "/v1/moves/{id}/volumes/chunk",
+            get(move_volume_chunk_handler),
+        )
         .route("/v1/acme", get(acme_status_handler))
         .route("/v1/acme/settings", post(acme_settings_handler))
         .route("/v1/gitops", get(gitops_status_handler))
