@@ -207,6 +207,17 @@ Two have issues, for 0.4.2.
   went in, dnsmasq was restarted, the maintainer power-cycled the units,
   and the claim at 21:10:59 worked. That's why each node was on its second
   boot since the install when the run started (`20-node-*.txt`).
+
+  The cause was the command dnsmasq was started with. The laptop session
+  took it from the header comment of `image/lab/mac/dnsmasq.conf`, which
+  named `--keep-in-foreground` and no reservations. The lab's README was
+  right: it starts dnsmasq with `--no-daemon` and one `--dhcp-host` per
+  Wyse, which is presumably how earlier labs got their addresses with
+  the reservations still commented out in the file (nothing on the laptop
+  records how they were started). `--keep-in-foreground`
+  also ignores Ctrl-C, so the restart needed a `kill`. The header comment
+  now matches the README (branch `0-4-2/lab-dnsmasq-ctrl-c`), and the
+  lab's own copy of the file carries the three reservations.
 - **The wait loop misread `complete`.** Once a rollout ends, `relish os
   status` opens with "No OS rollout in progress", and the loop waiting
   for the end didn't match it. T1 comes from the watcher's log instead.
