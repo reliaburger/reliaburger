@@ -1498,6 +1498,17 @@ check that everything acknowledged is still there.
 | Log and metrics exporters, council backups, lease stores, volume snapshots on Btrfs | [`tests/power_cut.rs`](../tests/power_cut.rs), [`qualify-storage-power-cut.sh`](../scripts/release/qualify-storage-power-cut.sh) | [2026-10-16](qualification/2026-10-16-power-cut-reboot.md) (first run: [2026-09-25](qualification/2026-09-25-v02-power-cut.md); volume snapshots: [2026-11-23](qualification/2026-11-23-power-cut-volumes.md)) |
 | Container and network ownership across a reboot | [`qualify-oci-reboot.sh`](../scripts/release/qualify-oci-reboot.sh), [`qualify-discovery-reboot.sh`](../scripts/release/qualify-discovery-reboot.sh) | same |
 
+The discovery lane copies Bun's `discovery.json` while Bun runs, cuts the
+power, and after the boot compares the file with its copy before Bun starts
+again. It compares the obligations: every service with its address and
+phase, every backend and every held reference. It leaves out each backend's
+`healthy`, the last health check's result, which Bun may record between the
+copy and the cut
+([#3200](https://github.com/reliaburger/reliaburger/issues/3200)). The
+comparison is `durable_obligations` in
+[`tests/support/discovery_obligations.rs`](../tests/support/discovery_obligations.rs),
+and the portable suite tests it, since the lane itself runs only at the gate.
+
 The first run of these found two real data-loss bugs, both now fixed. They need
 a VM that can lose power, so no workflow runs them; they are step 5 of the
 [release gate](releasing.md#staging-a-candidate) instead. One command runs all
