@@ -2742,6 +2742,151 @@ async fn exec_workload_is_held_to_its_namespace() {
     );
 }
 
+/// Kills whatever still runs in an app's first instance cgroup when the
+/// test ends, pass or fail, before [`AppCgroups`] removes the directories.
+struct KillInstanceCgroup(std::path::PathBuf);
+
+impl Drop for KillInstanceCgroup {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.0.join("cgroup.kill"), "1");
+        for _ in 0..200 {
+            let populated = std::fs::read_to_string(self.0.join("cgroup.procs"))
+                .is_ok_and(|members| !members.trim().is_empty());
+            if !populated {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// #3202: a host app on a rootful cgroup v2 node with eBPF runs in its own
+/// cgroup, which the agent binds to its namespace before start. A Bun
+/// restart then refused that binding, because the process runtime reported
+/// no workload cgroup to match it ("original runtime cgroup identity is
+/// unavailable"): adoption killed the app and Bun exited. The V02 soak hit
+/// it on every Bun restart of the node running its controller lane. This
+/// runs the runtime pair production runs, with a real owned host process:
+/// the restarted agent adopts the app and its process lives on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn a_restarted_agent_adopts_a_live_host_app_bound_to_its_namespace() {
+    use reliaburger::bun::agent::{AgentCommand, ApplyEvent};
+    use reliaburger::config::Config;
+    use reliaburger::grill::mixed::MixedGrill;
+    use reliaburger::grill::mock::MockGrill;
+    use reliaburger::grill::port::PortAllocator;
+    use reliaburger::grill::process::ProcessGrill;
+    use reliaburger::grill::records::RuntimeKind;
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, mpsc};
+
+    let ebpf = Arc::new(Mutex::new(load_ebpf()));
+    let root = tempfile::tempdir().unwrap();
+    let instances = root.path().join("instances");
+    std::fs::create_dir(&instances).unwrap();
+    let volumes = TestVolumes::new();
+    let name = root_app_name("hostrestart", volumes.path());
+    let _cgroups = AppCgroups::new("default", &name);
+    let _workload =
+        KillInstanceCgroup(reliaburger::grill::cgroup::cgroup_path("default", &name, 0));
+    // The pair `bun` builds on a rootful node: runc for images, the owned
+    // process runtime for host apps, and the routes between them.
+    let runtime = || async {
+        let image = MockGrill::new();
+        image.set_runtime_kind(RuntimeKind::Runc);
+        image.set_launch_inventory(vec![]).await;
+        MixedGrill::new(
+            image,
+            ProcessGrill::with_owner(instances.clone(), env!("CARGO_BIN_EXE_bun").into()),
+            instances.join("runtime-routes"),
+        )
+    };
+    let (commands, receiver) = mpsc::channel(64);
+    let mut agent = test_agent(
+        runtime().await,
+        PortAllocator::new(43600, 43700),
+        receiver,
+        CancellationToken::new(),
+        volumes.path(),
+    );
+    agent.set_records_dir(instances.clone());
+    agent.set_onion_ebpf(Arc::clone(&ebpf)).await;
+    let task = tokio::spawn(async move { agent.run().await });
+
+    let pid_file = root.path().join("pid");
+    let config = Config::parse(&format!(
+        "[app.{name}]\nscript = \"echo $$ > {}; exec sleep 600\"\n",
+        pid_file.display()
+    ))
+    .unwrap();
+    let (events, mut results) = mpsc::channel(64);
+    commands
+        .send(AgentCommand::Deploy { config, events })
+        .await
+        .unwrap();
+    while let Some(event) = results.recv().await {
+        assert!(!matches!(event, ApplyEvent::Error { .. }), "{event:?}");
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let pid: i32 = loop {
+        let text = std::fs::read_to_string(&pid_file).unwrap_or_default();
+        if text.ends_with('\n') {
+            break text.trim().parse().unwrap();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the host app never started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let alive = |pid: i32| nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+    // The binding adoption has to match was recorded.
+    let bound = instances.join("egress-owners.checkpoint").exists();
+
+    // Bun goes away without stopping its workloads, as a crash, a SIGKILL
+    // or an in-place upgrade leaves them.
+    task.abort();
+    let _ = task.await;
+    let shutdown = CancellationToken::new();
+    let (commands, receiver) = mpsc::channel(64);
+    let mut restored = test_agent(
+        runtime().await,
+        PortAllocator::new(43600, 43700),
+        receiver,
+        shutdown.clone(),
+        volumes.path(),
+    );
+    restored.set_records_dir(instances.clone());
+    restored.set_onion_ebpf(Arc::clone(&ebpf)).await;
+    let adopted = restored.adopt_recorded_instances().await;
+    let survived = alive(pid);
+
+    // Stop the app through the restored agent, so no owned process
+    // outlives the test.
+    let task = tokio::spawn(async move { restored.run().await });
+    let _tasks = TestTasks::new(shutdown.clone(), vec![task]);
+    let (response, stopped) = tokio::sync::oneshot::channel();
+    commands
+        .send(AgentCommand::Stop {
+            app_name: name.clone(),
+            namespace: "default".into(),
+            response,
+        })
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(30), stopped).await;
+    shutdown.cancel();
+
+    assert!(bound, "the host app's namespace binding was never recorded");
+    assert_eq!(
+        adopted.map_err(|error| error.to_string()),
+        Ok(1),
+        "the restarted agent refused the live host app"
+    );
+    assert!(survived, "adoption killed the host app");
+}
+
 /// #1426: a sidecar runs in a cgroup of its own, beside its app's. The agent
 /// binds it to the app's namespace and grants it the app's `allow_from`, so
 /// a sidecar is refused another namespace, and reaches what its app may.

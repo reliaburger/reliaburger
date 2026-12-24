@@ -2092,7 +2092,15 @@ async fn runc_mixed_runtimes_run_host_and_container_jobs_and_recover_both_origin
     );
     assert_eq!(live.container_ip(&host).await, None);
     assert!(live.container_ip(&container).await.is_some());
-    assert!(live.workload_cgroup(&host).await.unwrap().is_none());
+    // A host job runs in its own cgroup on rootful cgroup v2, and reports
+    // that cgroup's inode as a container does (#3202).
+    let host_cgroup = std::fs::metadata("/sys/fs/cgroup/reliaburger/rbtest-mixed/host/0")
+        .map(|metadata| std::os::unix::fs::MetadataExt::ino(&metadata))
+        .unwrap();
+    assert_eq!(
+        live.workload_cgroup(&host).await.unwrap(),
+        Some(host_cgroup)
+    );
     assert!(live.workload_cgroup(&container).await.unwrap().is_some());
     let original = live.launch_inventory().await.unwrap().unwrap();
     assert_eq!(original.len(), 2);

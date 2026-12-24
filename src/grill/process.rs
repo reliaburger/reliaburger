@@ -1363,6 +1363,31 @@ impl super::Grill for ProcessGrill {
         }))
     }
 
+    /// An owned host workload's cgroup v2 identity, where the owner's gate
+    /// placed it in its instance's own cgroup (#3202). A Bun restart matches
+    /// it against the namespace binding recorded at launch before it adopts
+    /// the app. `None` without owners, off rootful cgroup v2, for a launch
+    /// that isn't running, and while its gate hasn't reported joining the
+    /// cgroup.
+    async fn workload_cgroup(&self, instance: &InstanceId) -> Result<Option<u64>, GrillError> {
+        let Some(control) = &self.control else {
+            return Ok(None);
+        };
+        // The owner answers for a live launch, so its pid is the workload's.
+        let record = control
+            .status_if_present(instance)
+            .await
+            .map_err(|error| owner_error(instance, error))?
+            .ok_or_else(|| GrillError::NotFound {
+                instance: instance.clone(),
+            })?;
+        let control = control.clone();
+        tokio::task::spawn_blocking(move || control.workload_cgroup_id(&record))
+            .await
+            .map_err(|error| owner_error(instance, error))?
+            .map_err(|error| owner_error(instance, error))
+    }
+
     async fn log_stem(&self, instance: &InstanceId) -> Option<PathBuf> {
         if let Some(control) = &self.control {
             return control.log_stem(instance).ok();
@@ -1719,7 +1744,7 @@ fn owner_signal_error(instance: &InstanceId, error: std::io::Error) -> GrillErro
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::grill::Grill;
     use crate::grill::oci::{OciLinux, OciProcess, OciRoot, OciSpec, OciUser};
@@ -4171,5 +4196,102 @@ mod tests {
         let problem = refused_launch(grill.create(&id, &spec).await.unwrap_err());
         assert_eq!(problem, super::super::LaunchProblem::NoCommand);
         assert_eq!(problem.to_string(), "no command to run");
+    }
+
+    /// A runtime without owners places no host process in a cgroup, so it
+    /// has no workload cgroup to report.
+    #[tokio::test]
+    async fn an_unowned_runtime_reports_no_workload_cgroup() {
+        let grill = ProcessGrill::new();
+        let id = InstanceId("default__web-0".to_string());
+        grill.create(&id, &sleep_spec("60")).await.unwrap();
+        grill.start(&id).await.unwrap();
+
+        let reported = grill.workload_cgroup(&id).await;
+        grill.kill(&id).await.unwrap();
+
+        assert_eq!(reported.unwrap(), None);
+    }
+
+    /// An instance no owner holds is unknown, as runc answers for a
+    /// container it never created (#3202).
+    #[tokio::test]
+    async fn the_workload_cgroup_of_an_instance_never_created_is_not_found() {
+        let root = tempfile::tempdir().unwrap();
+        let grill = ProcessGrill::with_owner(root.path().join("owners"), "/bin/false".into());
+        let id = InstanceId("default__never-created-0".to_string());
+
+        let reported = grill.workload_cgroup(&id).await;
+
+        assert!(
+            matches!(reported, Err(GrillError::NotFound { .. })),
+            "{reported:?}"
+        );
+    }
+
+    /// Kills what's left in a test's workload cgroup and removes it, and
+    /// its app's directory, when the test ends, pass or fail.
+    #[cfg(target_os = "linux")]
+    pub(crate) struct TestWorkloadCgroup(pub(crate) PathBuf);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for TestWorkloadCgroup {
+        fn drop(&mut self) {
+            let _ = std::fs::write(self.0.join("cgroup.kill"), "1");
+            for _ in 0..200 {
+                if std::fs::remove_dir(&self.0).is_ok() || !self.0.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if let Some(app) = self.0.parent() {
+                let _ = std::fs::remove_dir(app);
+            }
+        }
+    }
+
+    /// An owned host workload's spec that joins its instance's own cgroup
+    /// under `app`, and that cgroup's guard.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn owned_cgroup_spec(app: &str) -> (OciSpec, TestWorkloadCgroup) {
+        let mut spec = spec_with_args(vec!["/bin/sleep".into(), "600".into()]);
+        spec.linux.cgroups_path = Some(format!("/reliaburger/default/{app}/0"));
+        let cgroup = PathBuf::from(format!("/sys/fs/cgroup/reliaburger/default/{app}/0"));
+        (spec, TestWorkloadCgroup(cgroup))
+    }
+
+    /// #3202, on a real cgroup v2 tree as root. A Bun restart adopts a host
+    /// app only when the runtime reports the cgroup its namespace binding
+    /// names. The process runtime reported none, so every restart on such a
+    /// node killed its host apps and exited once. Now a running owned host
+    /// workload reports its own cgroup's inode, and a stopped one none.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Linux root and cgroup v2 (RELIABURGER_CGROUP_TESTS=1); run with make test-linux"]
+    async fn an_owned_host_workload_reports_its_own_cgroup_inode() {
+        use std::os::unix::fs::MetadataExt;
+        assert!(
+            std::env::var("RELIABURGER_CGROUP_TESTS").is_ok(),
+            "run via `make test-linux` (needs RELIABURGER_CGROUP_TESTS=1)"
+        );
+        let root = tempfile::tempdir().unwrap();
+        let owner =
+            crate::testkit::bun_binary::bun_binary().unwrap_or_else(|error| panic!("{error}"));
+        let grill = ProcessGrill::with_owner(root.path().join("owners"), owner);
+        assert!(grill.places_host_processes(), "needs rootful cgroup v2");
+        let app = format!("cgroupid{}", std::process::id());
+        let id = InstanceId(format!("default__{app}-0"));
+        let (spec, cgroup) = owned_cgroup_spec(&app);
+        grill.create(&id, &spec).await.unwrap();
+        grill.start(&id).await.unwrap();
+
+        let running = grill.workload_cgroup(&id).await;
+        let expected = std::fs::metadata(&cgroup.0).map(|metadata| metadata.ino());
+        grill.stop(&id).await.unwrap();
+        wait_for_state(&grill, &id, ContainerState::Stopped).await;
+        let stopped = grill.workload_cgroup(&id).await;
+
+        assert_eq!(running.unwrap(), Some(expected.unwrap()));
+        assert_eq!(stopped.unwrap(), None);
     }
 }
