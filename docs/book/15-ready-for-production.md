@@ -13419,6 +13419,26 @@ lanes in order, stops at the first failure, writes the record and deletes the
 VM. Its tests run it against a fake `limactl` that logs every call, and one
 of them checks that the development VM's name never appears in that log.
 
+The swap bought about two months. The crate kept growing, and during 0.4.1's
+rehearsal the kernel killed GNU ld anyway, while it linked `bun` in a guest
+with 6 GiB of memory and 6 GiB of swap. We could have given the VM more
+memory, but then it would stop behaving like a small node, and the next
+growth spurt would bring the same failure back. A linker that needs less was
+the better fix. rustup ships one: `rust-lld`, LLVM's linker, sits inside the
+toolchain next to a wrapper directory called `gcc-ld`. Rust on Linux doesn't
+call the linker itself. It calls the C compiler driver, `cc`, and lets that
+find a linker, so two `-C link-arg` flags do the switch: `-B<dir>` tells `cc`
+to look for its tools in the toolchain's `gcc-ld` directory first, and
+`-fuse-ld=lld` tells it to pick the one named `ld.lld` there. If you know
+`CFLAGS` and `LDFLAGS` from C, these are arguments Rust passes through to the
+link step unchanged. The lanes set them through
+`CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS`, cargo's environment
+variable for "compiler flags for this one target", from a small snippet,
+`scripts/release/guest-rust-lld.sh`, which all three lane scripts source
+inside the guest. `make test-linux` already linked this way on arm64 Linux,
+for a different reason: there GNU ld couldn't reach across a test binary with
+more than 128 MiB of code.
+
 Could an ordinary test have caught this? Not honestly. Every file was fine
 until the kernel went away, and no amount of killing processes reproduces
 that. The snapshot uploader still needs its own fixture: it needs Btrfs

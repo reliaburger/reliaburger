@@ -2969,9 +2969,13 @@ the real `curl … | sh` install against it on every host we advertise.
    candidate's. It makes a clean detached checkout of the commit, creates a disposable
    Lima VM `rb-pcut-<short sha>` from
    [`power-cut-vm.yaml`](../scripts/release/power-cut-vm.yaml) (4 vCPUs,
-   6 GiB of memory, 6 GiB of swap so the linker isn't killed, and only that
+   6 GiB of memory, 6 GiB of swap, and only that
    checkout mounted, read-only), and checks all of that from inside the guest
-   before any lane runs. Then it runs the three storage fixtures
+   before any lane runs. Each lane builds its test binary in the guest and
+   links it with rustup's rust-lld
+   ([`guest-rust-lld.sh`](../scripts/release/guest-rust-lld.sh)): GNU ld
+   needs more memory to link `bun` than this guest has, swap included
+   ([#3198](https://github.com/reliaburger/reliaburger/issues/3198)). Then it runs the three storage fixtures
    (`qualify-storage-power-cut.sh --fixture exporter|leases|backups`) and
    the OCI and discovery reboot lanes (`qualify-oci-reboot.sh`,
    `qualify-discovery-reboot.sh`) `N` times each, in that order, and stops at

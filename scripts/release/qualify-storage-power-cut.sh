@@ -60,6 +60,8 @@ limactl shell "$vm" bash -s -- "$repository" "$build" > "$evidence/build.log" 2>
 set -euo pipefail
 source "$HOME/.cargo/env"
 cd "$1"
+# GNU ld runs out of memory linking bun in this guest; link with rust-lld (#3198).
+source scripts/release/guest-rust-lld.sh
 build=$2
 export CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=line-tables-only
 export CARGO_TARGET_DIR="${RELIABURGER_QUALIFICATION_TARGET:-$HOME/reliaburger-release-target}"
