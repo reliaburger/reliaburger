@@ -212,6 +212,11 @@ the workload's processes on each node.
 
 ## What happened on the way
 
+- **The evening's first claim failed, before either run.** It failed because dnsmasq had been started from the
+  header comment of `image/lab/mac/dnsmasq.conf`, which lacked the address
+  reservations, and not from the lab's README, which has them. The
+  [OS rollout record](2026-12-24-wyse-3040-os-rollout-drain.md#what-happened-on-the-way)
+  has the whole of it. Nothing in this run depended on it.
 - **m1's sampler started late.** It began 10 s after the move was
   requested and missed `requested` and `prepared`. For m2 it started 4 s
   before the request.
