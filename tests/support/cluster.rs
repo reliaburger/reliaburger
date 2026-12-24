@@ -803,6 +803,10 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
                     // the API's default, which nothing syncs: no node runs
                     // job chunks, and the view is told so, or the default
                     // could never vouch for a count and no drain would end.
+                    // The API's own drain route still reads that default, so
+                    // in such a test `relish drain status` over the API never
+                    // says drained while the timeline does. `bun` gives both
+                    // the one synced service.
                     let view = reliaburger::cluster::orchestrate::DrainView::default();
                     view.set(
                         known_members.clone(),

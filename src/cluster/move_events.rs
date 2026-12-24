@@ -45,7 +45,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::drain::{ColdMoveWait, TargetChoice};
-use super::drain_events::{CHANGE_KEY, capped, count, duration_words, instance, list_words};
+use super::drain_events::{CHANGE_KEY, capped, capped_words, count, duration_words, instance};
 use crate::bun::decisions::Decision;
 use crate::bun::events::{EventKind, EventSeverity};
 use crate::meat::types::AppId;
@@ -403,7 +403,7 @@ pub fn target_chosen_event(choice: &TargetChoice, id: Option<MoveId>) -> MoveEve
     } else {
         format!(
             ", {} sitting out after the last move to it was cancelled",
-            list_words(&capped(sat_out))
+            capped_words(sat_out)
         )
     };
     let named = id.map(|id| format!(" (move {id})")).unwrap_or_default();
@@ -833,7 +833,7 @@ mod tests {
         let event = target_chosen_event(&crowded, Some(MoveId(4)));
         assert!(
             event.message.ends_with(
-                "n10, n11 and +288 more sitting out after the last move to it was cancelled \
+                "n10, n11 and 288 more sitting out after the last move to it was cancelled \
                  (move m4)"
             ),
             "{}",

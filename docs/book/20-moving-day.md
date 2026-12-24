@@ -1106,11 +1106,13 @@ and here "twelve or fewer" is the common case.
 
 Twelve names and then `+288 more` is how `details.workloads` already listed
 apps, so every list in a drain's and a move's own events now reads the same
-way, the stalled drain's sentence included. Nothing is lost, because the
+way. Where a list is part of a sentence, as in the stalled drain's, the
+count drops its plus sign and reads as prose does ("and 288 more"); that is
+`capped_words`, the same cut followed by `list_words`. Nothing is lost, because the
 sentence beside each list counts all of them ("300 replicas still to move")
 and `relish drain status` names every one. The released moves get a smaller
 number. Each is a whole warning sentence about a copy someone mustn't wipe,
-so the event writes out the first three and then says ``+297 more released
+so the event writes out the first three and then says ``297 more released
 moves (see `relish drain status`)``.
 
 #### Decisions, with rules

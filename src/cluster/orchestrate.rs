@@ -1733,6 +1733,8 @@ impl DrainMoved {
 /// moving off their node (#659): those of `leaving` this pass doesn't keep
 /// in `retained`. `None` when it stops none, or when the app wants no
 /// replicas at all, which is a stop, not a move.
+// TODO(#3194): a replica dropped for a scale-in in the same pass is recorded
+// as moved too; the committed state can't tell the two apart.
 fn drain_move_provenance(
     app_id: &crate::meat::types::AppId,
     want: usize,

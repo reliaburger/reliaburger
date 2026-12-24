@@ -356,7 +356,7 @@ fn released_words(status: &DrainStatus, details: &mut BTreeMap<String, String>) 
     let more = status.released.len().saturating_sub(RELEASED_SAID);
     if more > 0 {
         words.push_str(&format!(
-            "; +{} (see `relish drain status`)",
+            "; {} (see `relish drain status`)",
             count(more, "more released move", "more released moves")
         ));
     }
@@ -438,6 +438,18 @@ pub(super) fn capped(mut names: Vec<String>) -> Vec<String> {
         names.push(format!("+{more} more"));
     }
     names
+}
+
+/// [`capped`] for a sentence: the first [`NAMES_LISTED`] of `names`, then
+/// `N more`, with no plus sign, as prose elsewhere counts what it leaves out
+/// ("a, b and 288 more").
+pub(super) fn capped_words(mut names: Vec<String>) -> String {
+    let more = names.len().saturating_sub(NAMES_LISTED);
+    names.truncate(NAMES_LISTED);
+    if more > 0 {
+        names.push(format!("{more} more"));
+    }
+    list_words(&names)
 }
 
 /// The first [`REPLICAS_LISTED`] of `names`, then `N more` for the rest.
@@ -847,7 +859,7 @@ fn stalled_event(
     let message = format!(
         "drain of {} can't finish by itself: {} ({look})",
         status.node,
-        list_words(&capped(moves))
+        capped_words(moves)
     );
     let mut details = life_details("stalled", status, apps);
     let named: Vec<String> = stalled
@@ -2103,7 +2115,7 @@ mod tests {
         assert!(
             stalled
                 .message
-                .ends_with("is recovery-required and +288 more (relish move status)"),
+                .ends_with("is recovery-required and 288 more (relish move status)"),
             "{}",
             stalled.message
         );
@@ -2140,7 +2152,7 @@ mod tests {
             assert!(
                 event
                     .message
-                    .ends_with("; +297 more released moves (see `relish drain status`)"),
+                    .ends_with("; 297 more released moves (see `relish drain status`)"),
                 "{}",
                 event.message
             );
@@ -2150,7 +2162,7 @@ mod tests {
         // Three are all said; a fourth is counted, as one move.
         for (released, tail) in [
             (3, "`relish volumes` lists it if it's still there"),
-            (4, "; +1 more released move (see `relish drain status`)"),
+            (4, "; 1 more released move (see `relish drain status`)"),
         ] {
             let mut observer = leading();
             let mut draining = status("n1");
