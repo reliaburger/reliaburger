@@ -1,0 +1,24 @@
+  app xt-ledger: committed to the cluster
+  app xt-web: committed to the cluster
+applied 2 app(s); waiting up to 10m for them to run
+[   0s] xt-ledger: 0/1 running; not placed yet
+[   0s] xt-web: 0/6 running; not placed yet
+[   2s] xt-ledger: 0/1 running; placed on wyse-1
+[   2s] xt-web: 0/6 running; 2 waiting to start on wyse-2, wyse-3; 2 pulling public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028 on wyse-2, wyse-3
+[   3s] xt-web: 0/6 running; 4 waiting to start on wyse-1, wyse-2, wyse-3; 2 pulling public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028 on wyse-2, wyse-3
+[   4s] xt-web: 0/6 running; 3 waiting to start on wyse-1, wyse-2, wyse-3; 3 pulling public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028 on wyse-1, wyse-2, wyse-3
+[   8s] xt-web: 0/6 running; 3 waiting to start on wyse-1, wyse-2, wyse-3; 3 starting on wyse-1, wyse-2, wyse-3
+[   9s] xt-web: 0/6 running; 3 pulling public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028 on wyse-1, wyse-2, wyse-3; 3 starting (1s of 5m) on wyse-1, wyse-2, wyse-3
+[  11s] xt-web: 3/6 running; 3 starting on wyse-1, wyse-2, wyse-3; not routed yet from wyse-1, wyse-2, wyse-3
+[  13s] xt-ledger: 0/1 running; 1 starting on wyse-1
+[  13s] xt-web: 6/6 running; finishing the rollout; not routed yet from wyse-1, wyse-2, wyse-3
+[  14s] xt-ledger: 1/1 running; finishing the rollout
+[  16s] xt-ledger: ready, 1/1 running on wyse-1
+[  18s] xt-web: 6/6 running; not routed yet from wyse-1
+[  19s] xt-web: ready, 6/6 running on wyse-1, wyse-2, wyse-3
+2 app(s) ready in 19s
+NAMESPACE      APP                  STATE      READY   RESTARTS NODES                    AGE
+default        xt-ledger            running    1/1     0        wyse-1                   8s
+default        xt-web               running    6/6     0        wyse-1,wyse-2,wyse-3     17s
+  operation <hex>
+applied 0 app(s); the scheduler places them now (watch with `relish apps`)
