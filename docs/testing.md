@@ -1517,6 +1517,20 @@ and a rule-of-three summary, and deletes the VM. It never touches
 `reliaburger-test`. [`test_power_cut_reboot.py`](../scripts/release/test_power_cut_reboot.py)
 (in `make test-ci-scripts`) checks its decisions against a fake `limactl`.
 
+Each lane builds its test binary inside the guest, which has 6 GiB of memory
+and 6 GiB of swap. That stopped being enough for GNU ld in 0.4.1: the kernel
+killed it while it linked `bun`, before the first power cut
+([#3198](https://github.com/reliaburger/reliaburger/issues/3198)). So the
+three lane scripts source
+[`guest-rust-lld.sh`](../scripts/release/guest-rust-lld.sh) from the checkout
+before they build. On arm64 Linux it links the build with rustup's bundled
+rust-lld, the linker [`make test-linux`](#make-test-linux-in-an-arm64-lima-vm)
+uses there, and prints the linker's path and version into the lane's build
+log. It leaves the default linker on any other host, when the toolchain has no
+rust-lld, and when `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS` is
+already set. The same test file runs the snippet with a fake `uname` and
+`rustc` to check each of those cases.
+
 ### What a forced-off VM loses
 
 A hypervisor cut isn't the harshest power cut, and the

@@ -2188,7 +2188,8 @@ machines.
   --record-dir DIR` is release gate step 5 in one command. It makes a clean
   checkout of `SHA`, creates a disposable Lima VM from
   `scripts/release/power-cut-vm.yaml` with only that checkout mounted
-  read-only and 6 GiB of swap, checks both from inside the guest, runs the
+  read-only and 6 GiB of swap, checks both from inside the guest, links the
+  guest builds with rust-lld on arm64 (`scripts/release/guest-rust-lld.sh`), runs the
   three storage fixtures and both reboot lanes below `N` times each, stops at
   the first failure, writes the records and a rule-of-three summary
   (`DIR.md`), and deletes the VM and checkout (`--keep` keeps them). It
