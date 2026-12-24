@@ -1,0 +1,44 @@
+{
+  "bun_categories": {
+    "Bun: API server": 15.0,
+    "Bun: GitOps loop": 1.0,
+    "Bun: Raft core and log": 3.0,
+    "Bun: agent loop and supervisor": 12.0,
+    "Bun: async runtime (scheduler, timers, parking)": 17.0,
+    "Bun: containers (Grill)": 31.0,
+    "Bun: gossip (Mustard)": 1.0,
+    "Bun: metrics (Mayo)": 13.0,
+    "Bun: other Reliaburger code": 7.0,
+    "Bun: pool path, rest of ReusablePool::run (slots lock, timers, logs)": 1.0,
+    "Bun: service discovery (Onion)": 1.0,
+    "Bun: uncategorised (extend the map)": 1.0
+  },
+  "bun_total": 103.0,
+  "categories": {
+    "Bun: API server": 15.0,
+    "Bun: GitOps loop": 1.0,
+    "Bun: Raft core and log": 3.0,
+    "Bun: agent loop and supervisor": 12.0,
+    "Bun: async runtime (scheduler, timers, parking)": 17.0,
+    "Bun: containers (Grill)": 31.0,
+    "Bun: gossip (Mustard)": 1.0,
+    "Bun: metrics (Mayo)": 13.0,
+    "Bun: other Reliaburger code": 7.0,
+    "Bun: pool path, rest of ReusablePool::run (slots lock, timers, logs)": 1.0,
+    "Bun: service discovery (Onion)": 1.0,
+    "Bun: uncategorised (extend the map)": 1.0,
+    "idle (no runnable work)": 39779.0,
+    "other processes and kernel threads": 38.0
+  },
+  "other_by_command": {
+    "containerd": 6.0,
+    "containerd-star": 1.0,
+    "exe": 10.0,
+    "kworker/0:3-mm_": 1.0,
+    "lima-guestagent": 17.0,
+    "vmstat": 3.0
+  },
+  "rate": 0.0,
+  "total": 39920.0,
+  "uncategorised_share": 0.009708737864077669
+}

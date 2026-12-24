@@ -1,0 +1,63 @@
+## clock
+1797618518.256941314
+## proc_stat
+cpu  7374 0 29642 37319 96 0 145 0 0 0
+## bun_stat
+1471 1584 2 5
+## bun_status
+hwm_kb 127544
+rss_kb 127544
+threads 59
+ctxt 1245172
+## cgroups
+/sys/fs/cgroup/sys-fs-fuse-connections.mount 1285
+/sys/fs/cgroup/sys-kernel-config.mount 1356
+/sys/fs/cgroup 371636000
+/sys/fs/cgroup/sys-kernel-debug.mount 1667
+/sys/fs/cgroup/dev-mqueue.mount 1504
+/sys/fs/cgroup/user.slice/user-501.slice 215467034
+/sys/fs/cgroup/user.slice/user-501.slice/user@501.service 325906
+/sys/fs/cgroup/user.slice/user-501.slice/session-4.scope 214993568
+/sys/fs/cgroup/user.slice 215469228
+/sys/fs/cgroup/sys-kernel-tracing.mount 833
+/sys/fs/cgroup/init.scope 656248
+/sys/fs/cgroup/system.slice/system-systemd\x2dfsck.slice 8324
+/sys/fs/cgroup/system.slice/systemd-networkd.service 20352
+/sys/fs/cgroup/system.slice/systemd-udevd.service 308212
+/sys/fs/cgroup/system.slice/systemd-udevd.service/udev 308212
+/sys/fs/cgroup/system.slice/cron.service 1786
+/sys/fs/cgroup/system.slice/lxd-installer.socket 308
+/sys/fs/cgroup/system.slice/system-serial\x2dgetty.slice 2715
+/sys/fs/cgroup/system.slice/system-serial\x2dgetty.slice/serial-getty@hvc0.service 2715
+/sys/fs/cgroup/system.slice/lima-guestagent.service 823598
+/sys/fs/cgroup/system.slice/boot.mount 4015
+/sys/fs/cgroup/system.slice/ssh.socket 278
+/sys/fs/cgroup/system.slice/polkit.service 16934
+/sys/fs/cgroup/system.slice 38328913
+/sys/fs/cgroup/system.slice/multipathd.service 19687
+/sys/fs/cgroup/system.slice/system-modprobe.slice 7197
+/sys/fs/cgroup/system.slice/ModemManager.service 23136
+/sys/fs/cgroup/system.slice/systemd-journald.service 51984
+/sys/fs/cgroup/system.slice/ssh.service 48240
+/sys/fs/cgroup/system.slice/rsyslog.service 37680
+/sys/fs/cgroup/system.slice/boot-efi.mount 543
+/sys/fs/cgroup/system.slice/snapd.socket 148
+/sys/fs/cgroup/system.slice/rb-bun.service 32583851
+/sys/fs/cgroup/system.slice/systemd-resolved.service 39425
+/sys/fs/cgroup/system.slice/udisks2.service 16868
+/sys/fs/cgroup/system.slice/dbus.service 59673
+/sys/fs/cgroup/system.slice/systemd-timesyncd.service 21339
+/sys/fs/cgroup/system.slice/system-getty.slice 2073
+/sys/fs/cgroup/system.slice/system-getty.slice/getty@tty1.service 2073
+/sys/fs/cgroup/system.slice/systemd-logind.service 29916
+/sys/fs/cgroup/proc-sys-fs-binfmt_misc.mount 1678
+/sys/fs/cgroup/reliaburger 105141956
+/sys/fs/cgroup/reliaburger/default 105141956
+/sys/fs/cgroup/reliaburger/default/web 3008
+/sys/fs/cgroup/dev-hugepages.mount 1686
+## ctxt
+ctxt 22277564
+processes 3187361
+## psi_cpu
+some avg10=22.62 avg60=41.37 avg300=19.39 total=73979170
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
