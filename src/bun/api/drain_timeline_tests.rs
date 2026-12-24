@@ -80,21 +80,40 @@ struct Leader {
     cordons: Option<crate::cluster::cordon::Cordons>,
     drains: DrainObserver,
     moves: MoveObserver,
+    /// What the ticks count from: the start the drain handler stamped on
+    /// the newest drain's record, once there is one.
+    epoch: Option<u64>,
+}
+
+/// The real clock's time, in whole seconds.
+fn wall_clock_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
 impl Leader {
     /// One tick of the leader's loop, as far as the timeline goes, at
-    /// `seconds_from_now` on its clock: the cordon record, the moves, the
+    /// `seconds_from_start` on its clock: the cordon record, the moves, the
     /// drains, the cold moves a drain asks for, then a scheduling pass over
     /// three nodes that report every placed replica as serving.
-    async fn tick(&mut self, seconds_from_now: u64) {
+    ///
+    /// The clock counts from the start the handler stamped on the drain's
+    /// record, so the handler's real clock is the only one: `tick(620)` is
+    /// 620 seconds into the drain, to the second. Reading the real clock
+    /// here too made that 621 whenever a second began between the request
+    /// and the tick (#3204). Before any drain it counts from the real clock.
+    async fn tick(&mut self, seconds_from_start: u64) {
         let desired = self.council.desired_state().await;
         let changes = cordon_changes_since(&mut self.cordons, &desired.cordons);
         record_cordon_events(&changes, Some(&self.events)).await;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let newest = desired
+            .drains
+            .values()
+            .map(|drain| drain.started_at_unix_secs);
+        self.epoch = newest.max().or(self.epoch);
+        let now = self.epoch.unwrap_or_else(wall_clock_secs) + seconds_from_start;
         // Every draining node reports that it runs nothing, replicas or job
         // chunks, so what's left is what the council still places on it.
         let idle = desired
@@ -106,26 +125,11 @@ impl Leader {
                 (node.clone(), Some(activity))
             })
             .collect();
-        record_move_changes(
-            &mut self.moves,
-            &desired.moves,
-            now + seconds_from_now,
-            Some(&self.events),
-        )
-        .await;
-        record_drain_changes(
-            &mut self.drains,
-            &desired,
-            &idle,
-            now + seconds_from_now,
-            Some(&self.events),
-        )
-        .await;
+        record_move_changes(&mut self.moves, &desired.moves, now, Some(&self.events)).await;
+        record_drain_changes(&mut self.drains, &desired, &idle, now, Some(&self.events)).await;
 
         let desired = self.grant_drain_steps(desired).await;
-        let desired = self
-            .request_cold_moves(desired, now + seconds_from_now)
-            .await;
+        let desired = self.request_cold_moves(desired, now).await;
 
         let mut cache = ClusterStateCache::new();
         for name in NODES {
@@ -299,14 +303,81 @@ impl Leader {
     }
 }
 
+/// `POST /v1/nodes/node-2/drain` with `body`. With `then_a_second_passes`,
+/// it then waits until the real clock shows a later second than the one the
+/// handler stamped on the drain's record. Whatever reads the real clock
+/// after that, the leader's tick or the handler of the next request, reads
+/// a later second than the record's, on every run (#3204).
+async fn drain_node_2(
+    app: &Router,
+    council: &crate::council::CouncilNode,
+    bearer: &str,
+    body: &str,
+    then_a_second_passes: bool,
+) {
+    call(app, "POST", "/v1/nodes/node-2/drain", bearer, body).await;
+    if !then_a_second_passes {
+        return;
+    }
+    let started = council
+        .read_desired(|desired| desired.drains["node-2"].started_at_unix_secs)
+        .await;
+    while wall_clock_secs() <= started {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// A drain with one app that moves and one that blocks it: it times out,
 /// is forced, drains and is uncordoned. The timeline tells the whole story:
 /// who asked for what (the audited requests), what the scheduler decided,
 /// and what became of the drain.
 #[tokio::test]
 async fn a_drain_through_the_api_reads_back_as_a_timeline() {
+    let data = forced_drain_timeline("drain-timeline", false).await;
+    insta::assert_snapshot!(timeline::render_table(&data));
+
+    // The decisions among them name their rule, newest first, and each has
+    // an `explain` to ask.
+    let rules: Vec<&str> = data
+        .entries
+        .iter()
+        .filter_map(|entry| entry.rule.as_deref())
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            "placement.volume_home",
+            "placement.drain_forced",
+            "placement.drain_moved",
+            "placement.scored",
+            "placement.drain_blocked",
+        ]
+    );
+    for rule in rules {
+        assert!(crate::bun::decisions::rule(rule).is_some(), "{rule}");
+    }
+}
+
+/// The same story when a second of the real clock begins between the forced
+/// request and the leader's next tick: the timeline reads the same, to the
+/// second. The handler stamps the drain's start from the real clock, and
+/// when the ticks read the real clock too, in whole seconds like the
+/// handler, the node was "drained after 10m21s" on such a run (#3204).
+#[tokio::test]
+async fn the_drain_timeline_reads_the_same_when_a_second_begins_after_the_forced_request() {
+    let data = forced_drain_timeline("drain-timeline-second", true).await;
+    insta::assert_snapshot!(
+        "a_drain_through_the_api_reads_back_as_a_timeline",
+        timeline::render_table(&data)
+    );
+}
+
+/// The story of [`a_drain_through_the_api_reads_back_as_a_timeline`], as
+/// `relish timeline` merges it. `a_second_after_forcing` is
+/// [`drain_node_2`]'s `then_a_second_passes` for the forced request.
+async fn forced_drain_timeline(tag: &str, a_second_after_forcing: bool) -> timeline::TimelineData {
     let (admin, alice) = named_user_token("alice", ApiRole::Admin);
-    let council = seeded_council("drain-timeline").await;
+    let council = seeded_council(tag).await;
     let events = Arc::new(RwLock::new(EventStore::new()));
     let (app, shutdown) = setup_with_auth_leases_events_and_council(
         vec![admin],
@@ -324,6 +395,7 @@ async fn a_drain_through_the_api_reads_back_as_a_timeline() {
         cordons: None,
         drains: DrainObserver::default(),
         moves: MoveObserver::default(),
+        epoch: None,
     };
     // Only node-2 takes work while the apps are placed, so both land on it.
     for node in ["node-1", "node-3"] {
@@ -364,14 +436,12 @@ async fn a_drain_through_the_api_reads_back_as_a_timeline() {
     let before = events.read().await.recent(1_000, None, None).len();
 
     // alice drains node-2 with ten minutes to do it.
-    call(
-        &app,
-        "POST",
-        "/v1/nodes/node-2/drain",
-        &alice,
-        r#"{"timeout_secs": 600}"#,
-    )
-    .await;
+    // The forced request below starts the drain again, and a drain started
+    // again in a later second sets its cordon again, which the timeline
+    // shows. Two requests ten minutes apart never share a second, so these
+    // two mustn't either: a second passes after this one on every run.
+    let request = r#"{"timeout_secs": 600}"#;
+    drain_node_2(&app, &council, &alice, request, true).await;
     // web's replacement is placed, then serves, and the old replica stops.
     // db can't move.
     leader.tick(1).await;
@@ -380,14 +450,8 @@ async fn a_drain_through_the_api_reads_back_as_a_timeline() {
     // Ten minutes pass.
     leader.tick(601).await;
     // alice forces it, and the leader's next pass drops db's placement.
-    call(
-        &app,
-        "POST",
-        "/v1/nodes/node-2/drain",
-        &alice,
-        r#"{"timeout_secs": 3600, "force": true}"#,
-    )
-    .await;
+    let request = r#"{"timeout_secs": 3600, "force": true}"#;
+    drain_node_2(&app, &council, &alice, request, a_second_after_forcing).await;
     leader.tick(610).await;
     leader.tick(620).await;
     // The maintenance is done.
@@ -426,31 +490,10 @@ async fn a_drain_through_the_api_reads_back_as_a_timeline() {
     };
     let data = timeline::timeline(inputs, &scope).data;
     assert_eq!(data.entries.len(), count);
-    insta::assert_snapshot!(timeline::render_table(&data));
-
-    // The decisions among them name their rule, newest first, and each has
-    // an `explain` to ask.
-    let rules: Vec<&str> = data
-        .entries
-        .iter()
-        .filter_map(|entry| entry.rule.as_deref())
-        .collect();
-    assert_eq!(
-        rules,
-        [
-            "placement.volume_home",
-            "placement.drain_forced",
-            "placement.drain_moved",
-            "placement.scored",
-            "placement.drain_blocked",
-        ]
-    );
-    for rule in rules {
-        assert!(crate::bun::decisions::rule(rule).is_some(), "{rule}");
-    }
 
     shutdown.cancel();
     council.shutdown().await.unwrap();
+    data
 }
 
 /// `message` with the duration after its first ` after ` replaced by `took`:
@@ -506,6 +549,7 @@ async fn a_drain_that_moves_volumes_reads_back_as_a_timeline() {
         cordons: None,
         drains: DrainObserver::default(),
         moves: MoveObserver::default(),
+        epoch: None,
     };
     // Only node-2 takes work while the apps are placed, so both land on it.
     for node in ["node-1", "node-3"] {
@@ -645,10 +689,12 @@ async fn a_drain_that_moves_volumes_reads_back_as_a_timeline() {
     const START: u64 = 1_800_000_000;
     for (index, event) in view.events.iter_mut().enumerate() {
         event.timestamp = START + 10 * index as u64;
-        // How long the move and the drain took is measured on the real
-        // clock, here a few milliseconds: the snapshot wants one answer on
-        // every run.
-        if event.details.contains_key("duration_secs") {
+        // How long the move took is measured on the real clock, by the
+        // move round, here a few milliseconds: the snapshot wants one
+        // answer on every run. The drain's 42 seconds are the tick's.
+        if event.kind == crate::bun::events::EventKind::Move
+            && event.details.contains_key("duration_secs")
+        {
             event.message = with_duration(&event.message, "42s");
         }
     }

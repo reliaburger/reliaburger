@@ -1365,6 +1365,34 @@ passed before the pass had dropped the placement said it "timed out with :",
 because the replica was neither blocked any more nor gone. It's "still
 stopping", and now the sentence says so.
 
+That test also taught us something about clocks, the hard way. Its first
+version failed on CI, on a pull request that had nothing to do with drains:
+"drained after 10m21s" where the snapshot said "10m20s" (#3204). The handler
+stamps the drain's start with the real clock, in whole seconds. The test's
+ticks are synthetic:
+`tick(620)` means "620 seconds later". Later than what, though? Each tick
+read the real clock for itself and added its offset. Two readings of a
+whole-second clock, a few milliseconds apart, differ by 0 on most runs and
+by 1 when a second begins between them. So the duration was 620 seconds
+plus a coin that almost always landed on 0.
+
+The fix is one clock. A tick now counts from the start the handler stamped on
+the drain's record, so `tick(620)` is 620 seconds into that drain, whatever
+the real clock says by then. Looking for the same weakness elsewhere, we
+found one more. The forced request starts the drain again, and a drain
+started again in a later second sets its cordon again, which is one more
+line in the timeline. Both requests ran in the same real second on almost
+every run, so the snapshot showed a timeline that two requests ten minutes
+apart could never produce. Now the test waits for the real clock's next
+second before it forces the drain, and the snapshot has the line. A second
+test waits for one more second after the forced request, which the old
+ticks turned into "10m21s" every time, and checks the same snapshot.
+
+The lesson is older than this project: a test that mixes a real clock with
+a made-up one has two clocks, and sooner or later they disagree. Truncation
+makes it worse. Two timestamps a millisecond apart can still be a whole
+second apart once each has lost its fraction.
+
 Neither of those runs the loop itself, so
 `the_leaders_loop_records_a_drain_starting_and_the_node_drained` in
 `tests/suite/drain_timeline.rs` does: `spawn_leader_scheduler` on a one-voter
