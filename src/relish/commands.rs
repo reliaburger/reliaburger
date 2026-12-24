@@ -2593,6 +2593,9 @@ struct HistoryOutput<'a> {
 /// One line per node a rollout waits on, naming the remedy: a step held
 /// by a node out of the cluster (#3082), or a node a drain is emptying
 /// (#3098). Empty when there's none.
+// TODO(#661): `relish uncordon` doesn't end a drain an OS rollout owns.
+// `RolloutWait` names the node and not the drain's owner, so this line
+// can't tell; `relish wtf` looks the drain up in the cordons it has read.
 fn render_rollout_waits(waits: &[crate::cluster::rollout::RolloutWait]) -> String {
     use crate::cluster::rollout::RolloutWaitReason;
     waits

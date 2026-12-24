@@ -323,9 +323,9 @@ const CAUSED_BY_A_FORCED_DRAIN: &[&str] = &["no-backends", "under-replicated"];
 /// finding a dead node or a fault already causes keeps that cause. With
 /// `wtf --app` the node's own finding is out of scope, and the app's
 /// findings still name it, as they name a dead node.
-// TODO(#661): a drain an OS rollout owns isn't the operator's to end, so
-// its stops shouldn't point at `relish uncordon` but at `relish os status`.
-// `DrainStatus` doesn't say who owns a drain yet.
+///
+/// An OS rollout's drain never gets here (#661): it's never forced, so it
+/// stops nothing, and `relish uncordon` is advice for an operator's only.
 pub(super) fn relate_to_forced_drains(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(cordons) = inputs.cluster.cordons.value() else {
         return;

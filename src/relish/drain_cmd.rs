@@ -460,9 +460,52 @@ pub fn render_status(status: &DrainStatus) -> String {
     text
 }
 
-/// What the operator does next.
+/// What happens next to a drain OS rollout `rollout_id` owns, which is the
+/// rollout's doing, not the operator's (#661): it reboots the node once
+/// nothing is left that it waits for, pauses if that takes longer than the
+/// drain's timeout, and stops holding the node after the reboot
+/// (`os::rollout::step`). `relish wtf` says it in the same words.
+pub(crate) fn rollout_way_on(status: &DrainStatus, rollout_id: &str) -> String {
+    let node = &status.node;
+    let waits = crate::os::rollout::waits_on(status);
+    match status.phase {
+        DrainPhase::Drained => format!(
+            "OS rollout {rollout_id} updates and reboots {node}, and uncordons it after \
+             (`relish os status`)"
+        ),
+        DrainPhase::TimedOut if waits => format!(
+            "OS rollout {rollout_id} pauses on a node whose drain doesn't finish in time, and \
+             the drain carries on: `relish os status` shows the rollout; `relish os resume` \
+             gives the drain a fresh timeout, `relish os resume --skip-drain {node}` reboots \
+             the node without waiting for it (what still runs there goes down with the \
+             node), and `relish os abort` ends the rollout and its hold on the node"
+        ),
+        DrainPhase::Draining | DrainPhase::TimedOut => format!(
+            "OS rollout {rollout_id} reboots {node} once everything that can move is off \
+             it,{} and uncordons it after (`relish os status`)",
+            if status.blocked.is_empty() {
+                ""
+            } else {
+                " with what can't move still on it,"
+            }
+        ),
+    }
+}
+
+/// What the operator does next, or for an OS rollout's drain, what the
+/// rollout does.
 fn next_step(status: &DrainStatus) -> String {
     let node = &status.node;
+    if let Some(rollout_id) = status.os_rollout_id() {
+        let way_on = rollout_way_on(status, rollout_id);
+        return match status.phase {
+            DrainPhase::Drained => format!("{node} is drained: {way_on}"),
+            DrainPhase::TimedOut if crate::os::rollout::waits_on(status) => {
+                format!("the timeout passed with work left; {node} stays cordoned. {way_on}")
+            }
+            DrainPhase::Draining | DrainPhase::TimedOut => way_on,
+        };
+    }
     match status.phase {
         DrainPhase::Drained => format!(
             "{node} is drained and stays cordoned: do the maintenance, then `relish uncordon {node}`"
@@ -712,6 +755,89 @@ mod tests {
         status.blocked.clear();
         status.phase = DrainPhase::Drained;
         assert!(waiting_is_over(&status));
+    }
+
+    // A drain an OS rollout owns (#661): `relish uncordon` doesn't end it
+    // and nothing forces it, so the next step is the rollout's.
+
+    /// `draining()` as OS rollout `os-3` would have started it.
+    fn rollouts() -> DrainStatus {
+        let mut status = draining();
+        status.set_by = "OS rollout os-3".into();
+        status.owner = crate::cluster::drain::DrainOwner::OsRollout {
+            rollout_id: "os-3".into(),
+        };
+        status
+    }
+
+    fn last_line(status: &DrainStatus) -> String {
+        let text = render_status(status);
+        for advice in ["relish uncordon", "--force"] {
+            assert!(!text.contains(advice), "{text}");
+        }
+        text.lines().last().unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn a_rollouts_drain_says_whose_it_is_and_what_the_rollout_does_next() {
+        let status = rollouts();
+        let text = render_status(&status);
+        assert!(
+            text.starts_with("node-2: draining (started by OS rollout os-3, times out "),
+            "{text}"
+        );
+        assert_eq!(
+            last_line(&status),
+            "OS rollout os-3 reboots node-2 once everything that can move is off it, with what \
+             can't move still on it, and uncordons it after (`relish os status`)"
+        );
+
+        let mut nothing_blocked = rollouts();
+        nothing_blocked.blocked.clear();
+        assert_eq!(
+            last_line(&nothing_blocked),
+            "OS rollout os-3 reboots node-2 once everything that can move is off it, and \
+             uncordons it after (`relish os status`)"
+        );
+    }
+
+    #[test]
+    fn a_node_drained_for_a_rollout_is_not_the_operators_to_uncordon() {
+        let mut status = rollouts();
+        status.phase = DrainPhase::Drained;
+        status.moving.clear();
+        status.blocked.clear();
+        status.jobs.clear();
+        assert_eq!(
+            last_line(&status),
+            "node-2 is drained: OS rollout os-3 updates and reboots node-2, and uncordons it \
+             after (`relish os status`)"
+        );
+    }
+
+    /// The rollout pauses on a drain that runs out of time with work it
+    /// waits for; with only blocked work left it doesn't wait at all.
+    #[test]
+    fn a_rollouts_timed_out_drain_gives_the_rollouts_ways_on() {
+        let mut status = rollouts();
+        status.phase = DrainPhase::TimedOut;
+        assert_eq!(
+            last_line(&status),
+            "the timeout passed with work left; node-2 stays cordoned. OS rollout os-3 pauses \
+             on a node whose drain doesn't finish in time, and the drain carries on: `relish \
+             os status` shows the rollout; `relish os resume` gives the drain a fresh timeout, \
+             `relish os resume --skip-drain node-2` reboots the node without waiting for it \
+             (what still runs there goes down with the node), and `relish os abort` ends the \
+             rollout and its hold on the node"
+        );
+
+        status.moving.clear();
+        status.jobs.clear();
+        assert_eq!(
+            last_line(&status),
+            "OS rollout os-3 reboots node-2 once everything that can move is off it, with what \
+             can't move still on it, and uncordons it after (`relish os status`)"
+        );
     }
 
     #[test]
