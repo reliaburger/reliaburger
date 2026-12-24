@@ -1,0 +1,7 @@
+NODE    NAMESPACE  APP        VOLUME  DISK      STATE
+wyse-1  default    mv-plain   /data   8.0 KiB   in use
+wyse-1  default    xt-ledger  /data   32.0 KiB  orphaned
+wyse-2  default    mv-sized   /data   8.0 KiB   in use
+
+default/xt-ledger /data on wyse-1: default/xt-ledger was deleted
+remove one with `relish volumes delete APP VOLUME -n NAMESPACE --node NODE`; the data is gone for good

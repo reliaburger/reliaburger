@@ -1,0 +1,4 @@
+m2 default/mv-plain-0: wyse-1 -> wyse-2, moved
+  phase:        completed
+  epoch:        0
+  requested by: bare-metal-admin

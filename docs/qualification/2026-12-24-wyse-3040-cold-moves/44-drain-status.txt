@@ -1,0 +1,2 @@
+wyse-3: drained (started by bare-metal-admin)
+wyse-3 is drained and stays cordoned: do the maintenance, then `relish uncordon wyse-3`
