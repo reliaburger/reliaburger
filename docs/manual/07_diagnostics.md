@@ -400,9 +400,15 @@ about what the rollout does next, because that drain isn't yours to force
 or to end with `relish uncordon`:
 
 ```text
-cordons  ok  node node-3 is draining (started by OS rollout os-3 at 2026-12-19T21:28:45Z, times out 2026-12-19T21:58:45Z): 1 replica still moving, 1 workload that can't move; OS rollout os-3 reboots node-3 once everything that can move is off it, with what can't move still on it, and uncordons it after (`relish os status`)
+cordons  ok  node node-3 is draining (started by OS rollout os-3 at 2026-12-19T21:28:45Z, times out 2026-12-19T21:58:45Z): 1 replica still moving, 1 workload that can't move; OS rollout os-3 reboots node-3 once everything it waits for is off it, with what can't move still on it, and uncordons it after (`relish os status`)
 cordons  ok  node node-3 is drained (started by OS rollout os-3 at 2026-12-19T21:28:45Z): OS rollout os-3 updates and reboots node-3, and uncordons it after (`relish os status`)
+cordons  ok  node node-3 is draining (started by OS rollout os-3 at 2026-12-19T21:28:45Z, timed out 2026-12-19T21:58:45Z): no fresh report from node-3 yet; OS rollout os-3 is updating node-3, and uncordons it once it's back (`relish os status`)
 ```
+
+The last row is a node in the middle of its update: it has stopped
+reporting, and its reboot may outlast the drain's timeout. That's the
+rollout running, so it's no warning. After `relish os resume --skip-drain`
+the row says the rollout `was told not to wait on this drain`.
 
 A drain counts the replicas moving cold off its node: the ones it moves
 itself (`--move-volumes`), and any move of yours off the node that has
@@ -427,8 +433,11 @@ A drain becomes a warning when it needs you to decide something:
   For an OS rollout's drain it means the rollout has paused on the node,
   and the next step is the rollout's: `relish os status`, then `relish os
   resume` for a fresh timeout, `relish os resume --skip-drain NODE` to
-  reboot without waiting, or `relish os abort`. If only workloads that
-  can't move are left, the rollout isn't waiting, and there's no warning.
+  reboot without waiting, or `relish os abort`. The rollout stays paused
+  until you do one of them, so the warning stays too, even after the work
+  the drain timed out on has moved and the node reads as drained. A timeout
+  that passes while the rollout is updating the node, or with only
+  workloads that can't move left, pauses nothing, and there's no warning.
 - `drain-forced-stops`: `relish drain --force` stopped the workloads that
   couldn't move, and holds them stopped until you uncordon the node. While
   the node is still stopping one, its line says `stopping: ... forced, its
@@ -566,7 +575,7 @@ means, the numbers that decide it and the line of code that does (see
 | `active-faults` | warning | Smoker faults are active; `strands` names the apps they act on |
 | `fault-on-app` | warning | A Smoker fault acts on this app or its calls: what, who, when and for how long |
 | `drain-blocked` | warning | A node is draining and workloads on it can't move (a managed volume or a host path); the drain can't finish by itself ([draining](12_operations.md#taking-a-node-out-of-service)). Never raised for an OS rollout's drain, which doesn't wait for them |
-| `drain-timed-out` | warning | A drain's timeout passed with work left; nothing was stopped and the node stays cordoned. For an OS rollout's drain, the rollout has paused on the node (`relish os status`) |
+| `drain-timed-out` | warning | A drain's timeout passed with work left; nothing was stopped and the node stays cordoned. For an OS rollout's drain, raised while the rollout is paused on the node, until `relish os resume` or `relish os abort` |
 | `drain-forced-stops` | warning | A forced drain holds replicas stopped until the node is uncordoned; `strands` names their apps |
 | `drain-move-unfinished` | warning | A move off a draining node is `recovery-required`; it holds the drain, whoever asked for it, until `relish move resolve` |
 | `drain-move-released` | warning | A move off a draining or drained node was `released` and is still its replica's latest move; it doesn't hold the drain, but the copy it set aside on the node may be the replica's last good one, so don't wipe the node yet |
