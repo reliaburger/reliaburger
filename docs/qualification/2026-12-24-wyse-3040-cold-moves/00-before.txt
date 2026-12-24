@@ -1,0 +1,53 @@
+relish 0.4.0 (c674a95)
+NODE                 ADDRESS                STATE            COUNCIL  LEADER  VERSION      CPU   MEM  DISK  ALLOCATED
+wyse-1               10.77.0.11:9443        alive            yes      -       v0.4.0        3%   33%    5%  cpu 0% mem 0%
+wyse-2               10.77.0.12:9443        alive            yes      -       v0.4.0       22%   37%    5%  cpu 0% mem 0%
+wyse-3               10.77.0.13:9443        alive            yes      yes     v0.4.0        7%   34%    5%  cpu 0% mem 0%
+Epoch:   0
+Leader:  wyse-3
+Quorum:  3/3 voters, quorum ok
+Size:    up to 5 voters
+Retired: 0 of 65536 node identities
+
+NODE    ROLE       EPOCH        TERM   APPLIED       LOG  MEMBER   REACHABLE
+wyse-1  follower   0               2       248       248  voter    yes
+wyse-2  follower   0               2       248       248  voter    yes
+wyse-3  leader     0               2       248       248  voter    yes
+Reliaburger diagnosis: wyse (3 nodes)
+collected at unix 1798148155
+
+CHECK                STATUS    SUMMARY
+volumes              warning   volume /data of default/xt-ledger on node wyse-1 belongs to no app (32.0 KiB)
+nodes                ok
+builds               ok
+os                   ok
+council              ok
+faults               ok
+disks                ok
+certificates         ok
+registry             ok
+tokens               ok
+environment          ok
+namespace-isolation  ok
+backups              ok
+crashloops           ok
+orphaned-workloads   ok
+services             ok
+replicas             ok
+deploys              ok
+alerts               ok
+cpu-throttling       ok
+
+Summary: 0 critical, 1 warning, 0 unknown, 19 OK
+NODE    NAMESPACE  APP        VOLUME  DISK      STATE
+wyse-1  default    xt-ledger  /data   32.0 KiB  orphaned
+
+default/xt-ledger /data on wyse-1: default/xt-ledger was deleted
+remove one with `relish volumes delete APP VOLUME -n NAMESPACE --node NODE`; the data is gone for good
+no moves
+wyse-1 IMAGE_VERSION="2026.52.860"
+btrfs /dev/mmcblk1p4 /
+wyse-2 IMAGE_VERSION="2026.52.860"
+btrfs /dev/mmcblk0p4 /
+wyse-3 IMAGE_VERSION="2026.52.860"
+btrfs /dev/mmcblk0p4 /

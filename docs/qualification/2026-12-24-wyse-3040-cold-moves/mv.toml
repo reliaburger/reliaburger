@@ -1,0 +1,69 @@
+# Wyse cold-moves workloads (draft of 22 Dec 2026, never run; see
+# plans/moves-wyse-steps.md). Derived from xt.toml.
+#
+# mv-web: three stateless replicas, so a drain has something to move the
+# ordinary way beside the volume apps.
+[app.mv-web]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", '''echo "start $(hostname) $(date -u +%FT%TZ)"; trap 'echo "signal $(hostname) $(date -u +%FT%TZ)"; kill $p; exit 0' TERM; httpd -f -p 8080 -h /www & p=$!; wait $p''']
+port = 8080
+replicas = 3
+cpu = "50m-200m"
+memory = "16Mi-48Mi"
+stop_grace = "10s"
+pre_stop = ["/bin/sh", "-c", 'echo "pre_stop $(hostname) $(date -u +%FT%TZ)" > /proc/1/fd/1']
+pre_stop_timeout = "5s"
+
+[app.mv-web.health]
+path = "/"
+interval = 1
+timeout = 1
+threshold_healthy = 1
+
+[app.mv-web.env]
+PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+[[app.mv-web.config_file]]
+path = "/www/index.html"
+content = "mv-web\n"
+
+[app.mv-web.ingress]
+host = "mv-web.localhost"
+
+# mv-sized: the journaling writer on a volume WITH a size (on the appliance's
+# Btrfs data partition: a subvolume with a quota). It appends a numbered
+# line, syncs, and only then prints "ack N".
+[app.mv-sized]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", '''n=$(wc -l < /data/ledger 2>/dev/null || echo 0); echo "start $(hostname) $(date -u +%FT%TZ) have $n"; echo "$(hostname) $(date -u +%FT%TZ) have $n" >> /data/starts; trap 'echo "signal $(hostname) $(date -u +%FT%TZ) at $n"; exit 0' TERM; while :; do n=$((n+1)); echo "$n $(date -u +%FT%TZ)" >> /data/ledger && sync /data/ledger && echo "ack $n"; sleep 1; done''']
+replicas = 1
+cpu = "50m-200m"
+memory = "16Mi-48Mi"
+stop_grace = "10s"
+pre_stop = ["/bin/sh", "-c", 'echo "pre_stop $(hostname) $(date -u +%FT%TZ)" > /proc/1/fd/1']
+pre_stop_timeout = "5s"
+
+[app.mv-sized.env]
+PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+[[app.mv-sized.volumes]]
+path = "/data"
+size = "100Mi"
+
+# mv-plain: the same writer on a volume with NO size: whatever the appliance
+# gives a volume out of the box.
+[app.mv-plain]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", '''n=$(wc -l < /data/ledger 2>/dev/null || echo 0); echo "start $(hostname) $(date -u +%FT%TZ) have $n"; echo "$(hostname) $(date -u +%FT%TZ) have $n" >> /data/starts; trap 'echo "signal $(hostname) $(date -u +%FT%TZ) at $n"; exit 0' TERM; while :; do n=$((n+1)); echo "$n $(date -u +%FT%TZ)" >> /data/ledger && sync /data/ledger && echo "ack $n"; sleep 1; done''']
+replicas = 1
+cpu = "50m-200m"
+memory = "16Mi-48Mi"
+stop_grace = "10s"
+pre_stop = ["/bin/sh", "-c", 'echo "pre_stop $(hostname) $(date -u +%FT%TZ)" > /proc/1/fd/1']
+pre_stop_timeout = "5s"
+
+[app.mv-plain.env]
+PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+[[app.mv-plain.volumes]]
+path = "/data"

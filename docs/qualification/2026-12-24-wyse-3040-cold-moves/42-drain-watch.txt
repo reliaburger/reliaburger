@@ -1,0 +1,124 @@
+21:42:04
+wyse-3: draining (started by bare-metal-admin, times out 2026-12-24T21:52:04Z)
+  moving   default/mv-web replica 0: its replacement starts elsewhere first
+  cold     default/mv-sized replica 0: no move yet: the leader is finding a node to move it to
+follow it with `relish drain status wyse-3`
+ID    REPLICA                        FROM -> TO            PHASE
+m2    default/mv-plain-0             wyse-1 -> wyse-2      completed
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+NAMESPACE      APP                  STATE      READY   RESTARTS NODES                    AGE
+default        mv-plain             running    1/1     0        wyse-2                   1m
+default        mv-sized             running    1/1     0        wyse-3                   3m
+default        mv-web               running    3/3     0        wyse-1,wyse-2,wyse-3     6m
+21:42:06
+wyse-3: draining (started by bare-metal-admin, times out 2026-12-24T21:52:04Z)
+  moving   default/mv-web replica 0: its replacement starts elsewhere first
+  cold     default/mv-sized replica 0: move m3 to wyse-1 is requested
+follow it with `relish drain status wyse-3`
+ID    REPLICA                        FROM -> TO            PHASE
+m3    default/mv-sized-0             wyse-3 -> wyse-1      requested
+m2    default/mv-plain-0             wyse-1 -> wyse-2      completed
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+NAMESPACE      APP                  STATE      READY   RESTARTS NODES                    AGE
+default        mv-plain             running    1/1     0        wyse-2                   1m
+default        mv-sized             running    1/1     0        wyse-3                   3m
+default        mv-web               running    3/3     0        wyse-1,wyse-2,wyse-3     6m
+21:42:09
+wyse-3: draining (started by bare-metal-admin, times out 2026-12-24T21:52:04Z)
+  moving   default/mv-web replica 0: its replacement starts elsewhere first
+  cold     default/mv-sized replica 0: move m3 to wyse-1 is prepared
+follow it with `relish drain status wyse-3`
+ID    REPLICA                        FROM -> TO            PHASE
+m3    default/mv-sized-0             wyse-3 -> wyse-1      prepared
+m2    default/mv-plain-0             wyse-1 -> wyse-2      completed
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+NAMESPACE      APP                  STATE      READY   RESTARTS NODES                    AGE
+default        mv-sized             down       0/1     0        wyse-3                   3m
+default        mv-plain             running    1/1     0        wyse-2                   1m
+default        mv-web               running    3/3     0        wyse-1,wyse-2,wyse-3     6m
+21:42:11
+wyse-3: draining (started by bare-metal-admin, times out 2026-12-24T21:52:04Z)
+  moving   default/mv-web replica 0: its replacement starts elsewhere first
+  cold     default/mv-sized replica 0: move m3 to wyse-1 is source-fenced
+follow it with `relish drain status wyse-3`
+ID    REPLICA                        FROM -> TO            PHASE
+m3    default/mv-sized-0             wyse-3 -> wyse-1      source-fenced
+m2    default/mv-plain-0             wyse-1 -> wyse-2      completed
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+NAMESPACE      APP                  STATE      READY   RESTARTS NODES                    AGE
+default        mv-sized             down       0/1     0        -                        -
+default        mv-plain             running    1/1     0        wyse-2                   1m
+default        mv-web               running    4/3     0        wyse-1,wyse-2,wyse-3     6m
+21:42:14
+wyse-3: draining (started by bare-metal-admin, times out 2026-12-24T21:52:04Z)
+  moving   default/mv-web replica 0: its replacement starts elsewhere first
+  cold     default/mv-sized replica 0: move m3 to wyse-1 is source-fenced
+follow it with `relish drain status wyse-3`
+ID    REPLICA                        FROM -> TO            PHASE
+m3    default/mv-sized-0             wyse-3 -> wyse-1      source-fenced
+m2    default/mv-plain-0             wyse-1 -> wyse-2      completed
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+NAMESPACE      APP                  STATE      READY   RESTARTS NODES                    AGE
+default        mv-sized             down       0/1     0        -                        -
+default        mv-plain             running    1/1     0        wyse-2                   1m
+default        mv-web               running    4/3     0        wyse-1,wyse-2,wyse-3     6m
+21:42:16
+wyse-3: draining (started by bare-metal-admin, times out 2026-12-24T21:52:04Z)
+  cold     default/mv-sized replica 0: move m3 to wyse-1 is activation-authorised
+  stopping default/mv-web replica 0: moved off, and wyse-3 is still stopping it
+follow it with `relish drain status wyse-3`
+ID    REPLICA                        FROM -> TO            PHASE
+m3    default/mv-sized-0             wyse-3 -> wyse-1      activation-authorised
+m2    default/mv-plain-0             wyse-1 -> wyse-2      completed
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+NAMESPACE      APP                  STATE      READY   RESTARTS NODES                    AGE
+default        mv-sized             down       0/1     0        wyse-1                   0s
+default        mv-plain             running    1/1     0        wyse-2                   1m
+default        mv-web               running    4/3     0        wyse-1,wyse-2,wyse-3     6m
+21:42:18
+wyse-3: draining (started by bare-metal-admin, times out 2026-12-24T21:52:04Z)
+  cold     default/mv-sized replica 0: move m3 to wyse-1 is activation-authorised
+  stopping default/mv-web replica 0: moved off, and wyse-3 is still stopping it
+follow it with `relish drain status wyse-3`
+ID    REPLICA                        FROM -> TO            PHASE
+m3    default/mv-sized-0             wyse-3 -> wyse-1      activation-authorised
+m2    default/mv-plain-0             wyse-1 -> wyse-2      completed
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+NAMESPACE      APP                  STATE      READY   RESTARTS NODES                    AGE
+default        mv-plain             running    1/1     0        wyse-2                   1m
+default        mv-sized             running    1/1     0        wyse-1                   2s
+default        mv-web               running    3/3     0        wyse-1,wyse-2,wyse-3     6m
+21:42:21
+wyse-3: draining (started by bare-metal-admin, times out 2026-12-24T21:52:04Z)
+  stopping default/mv-web replica 0: moved off, and wyse-3 is still stopping it
+follow it with `relish drain status wyse-3`
+ID    REPLICA                        FROM -> TO            PHASE
+m3    default/mv-sized-0             wyse-3 -> wyse-1      completed
+m2    default/mv-plain-0             wyse-1 -> wyse-2      completed
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+NAMESPACE      APP                  STATE      READY   RESTARTS NODES                    AGE
+default        mv-plain             running    1/1     0        wyse-2                   1m
+default        mv-sized             running    1/1     0        wyse-1                   4s
+default        mv-web               running    3/3     0        wyse-1,wyse-2,wyse-3     6m
+21:42:23
+wyse-3: drained (started by bare-metal-admin)
+wyse-3 is drained and stays cordoned: do the maintenance, then `relish uncordon wyse-3`
+ID    REPLICA                        FROM -> TO            PHASE
+m3    default/mv-sized-0             wyse-3 -> wyse-1      completed
+m2    default/mv-plain-0             wyse-1 -> wyse-2      completed
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+NAMESPACE      APP                  STATE      READY   RESTARTS NODES                    AGE
+default        mv-plain             running    1/1     0        wyse-2                   1m
+default        mv-sized             running    1/1     0        wyse-1                   6s
+default        mv-web               running    3/3     0        wyse-1,wyse-2,wyse-3     6m
+21:42:26
+wyse-3: drained (started by bare-metal-admin)
+wyse-3 is drained and stays cordoned: do the maintenance, then `relish uncordon wyse-3`
+ID    REPLICA                        FROM -> TO            PHASE
+m3    default/mv-sized-0             wyse-3 -> wyse-1      completed
+m2    default/mv-plain-0             wyse-1 -> wyse-2      completed
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+NAMESPACE      APP                  STATE      READY   RESTARTS NODES                    AGE
+default        mv-plain             running    1/1     0        wyse-2                   1m
+default        mv-sized             running    1/1     0        wyse-1                   9s
+default        mv-web               running    3/3     0        wyse-1,wyse-2            6m
