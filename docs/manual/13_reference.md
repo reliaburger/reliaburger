@@ -361,8 +361,7 @@ is a field the node can't honour; nothing is silently dropped.
 
 An `[address.NAME]` table declares a failover address (see `networking`, "An
 address that moves"). The name is a lowercase DNS label; a cluster may declare
-up to eight, no two with the same IP. `relish addresses` shows who holds each
-*(0.4.0, not in 0.3.6)*.
+up to eight, no two with the same IP. `relish addresses` shows who holds each.
 
 | Field | Meaning |
 |-------|---------|
@@ -654,19 +653,19 @@ See [getting started](00_getting-started.md) and [cluster basics](02_cluster-bas
   - `relish join-token list`: List join tokens: node id, expiry and whether each has been used
   - `relish join-token revoke <NODE_ID>`: Revoke every unused join token for a node id
 - `relish nodes`: List cluster nodes: gossip state, version, usage and what's allocated
-- `relish move [TARGET]`: Move one replica of an app, and its volumes, to another node (admin only): it stops on its node and starts fresh on the target, keeping its name, service and DNS. `move status` follows moves, `move cancel` stops one before it activates *(0.4.0, not in 0.3.6)*
-  - `relish move status [ID]`: One move, or every move the cluster keeps, newest first. Leads with the outcome: source, target, phase and what's unresolved *(0.4.0, not in 0.3.6)*
-  - `relish move cancel <ID>`: Cancel a move before it activates (admin only): the replica stays on its source. After activation the target's copy is the current one, and the council refuses *(0.4.0, not in 0.3.6)*
-  - `relish move resolve <ID>`: Release a move's hold on its replica after it activated (admin only): one that needs recovery, or one waiting on its target. The replica stays where it's placed and is scheduled as usual from then on *(0.4.0, not in 0.3.6)*
+- `relish move [TARGET]`: Move one replica of an app, and its volumes, to another node (admin only): it stops on its node and starts fresh on the target, keeping its name, service and DNS. `move status` follows moves, `move cancel` stops one before it activates *(0.4.1, not in 0.4.0)*
+  - `relish move status [ID]`: One move, or every move the cluster keeps, newest first. Leads with the outcome: source, target, phase and what's unresolved *(0.4.1, not in 0.4.0)*
+  - `relish move cancel <ID>`: Cancel a move before it activates (admin only): the replica stays on its source. After activation the target's copy is the current one, and the council refuses *(0.4.1, not in 0.4.0)*
+  - `relish move resolve <ID>`: Release a move's hold on its replica after it activated (admin only): one that needs recovery, or one waiting on its target. The replica stays where it's placed and is scheduled as usual from then on *(0.4.1, not in 0.4.0)*
 - `relish council`: Show the council (Raft) on every node, or recover from full loss
   - `relish council status`: Show every node's view of the council (the default)
   - `relish council recover --data-dir <DATA_DIR>`: Recover a cluster whose entire council was lost
   - `relish council backups --from <FROM>`: List the sealed council backups at an object-store URL
   - `relish council re-enrol --data-dir <DATA_DIR>`: Re-enrol a voter fenced out by `council recover`
-- `relish cordon <NODE>`: Keep new work off a node; what it already runs stays *(0.4.0, not in 0.3.6)*
-- `relish drain [NODE]`: Empty a node for maintenance: cordon it, move what can restart elsewhere, and name what can't *(0.4.0, not in 0.3.6)*
-  - `relish drain status <NODE>`: Where a node's drain stands: what's moving, what blocks it, what a forced drain stopped, and the job work it waits for *(0.4.0, not in 0.3.6)*
-- `relish uncordon <NODE>`: Put a node back into service: end its drain and clear your cordon *(0.4.0, not in 0.3.6)*
+- `relish cordon <NODE>`: Keep new work off a node; what it already runs stays *(0.4.1, not in 0.4.0)*
+- `relish drain [NODE]`: Empty a node for maintenance: cordon it, move what can restart elsewhere, and name what can't *(0.4.1, not in 0.4.0)*
+  - `relish drain status <NODE>`: Where a node's drain stands: what's moving, what blocks it, what a forced drain stopped, and the job work it waits for *(0.4.1, not in 0.4.0)*
+- `relish uncordon <NODE>`: Put a node back into service: end its drain and clear your cordon *(0.4.1, not in 0.4.0)*
 - `relish decommission-node --workloads-stopped --reason <REASON> <NODE_ID>`: Permanently retire a stopped or fenced node; return requires fresh enrolment
 - `relish uninstall`: Remove the CLI, its PATH link, the managed Lima tools and the image cache
 
@@ -718,10 +717,10 @@ See [networking and ingress](03_networking.md).
 - `relish resolve <NAME>`: Resolve a service name to its VIP and backends
 - `relish routes`: Show the ingress routing table as the answering node serves it, with each route's request body limit there
 - `relish port-forward <TARGET> <PORTS>`: Forward a local port to a port of one running instance, tunnelled over the API connection. TCP only; it runs until Ctrl-C, or until the instance stops or is replaced
-- `relish acme`: Show the cluster's ACME directory, contact and account, and each `tls = "acme"` host's certificate dates and last failure (no keys), or change the settings: with --set, replace them from a TOML file's `[ingress]` section (admin only) *(0.4.0, not in 0.3.6)*
-- `relish addresses`: The cluster's failover addresses: who holds each, and moving or removing one *(0.4.0, not in 0.3.6)*
-  - `relish addresses move <NAME>`: Hand an address over to another node (admin only), gracefully: the holder drains, gives it up, and the leader grants it on *(0.4.0, not in 0.3.6)*
-  - `relish addresses remove <NAME>`: Remove an address (admin only). Its holder gives it up first *(0.4.0, not in 0.3.6)*
+- `relish acme`: Show the cluster's ACME directory, contact and account, and each `tls = "acme"` host's certificate dates and last failure (no keys), or change the settings: with --set, replace them from a TOML file's `[ingress]` section (admin only)
+- `relish addresses`: The cluster's failover addresses: who holds each, and moving or removing one
+  - `relish addresses move <NAME>`: Hand an address over to another node (admin only), gracefully: the holder drains, gives it up, and the leader grants it on
+  - `relish addresses remove <NAME>`: Remove an address (admin only). Its holder gives it up first
 
 ### Watch what's running
 
@@ -769,10 +768,10 @@ See [working with an AI agent](16_working-with-an-ai-agent.md).
   - `relish agent diagnose`: Every finding with its evidence, read-only next steps, and pointers into the manual and the source
   - `relish agent explain [ID]`: What a finding means and where it's decided, or why the cluster made a decision: --restart, --placement, --refusal
   - `relish agent timeline`: What changed in a window: events, audit and deploys, newest first
-  - `relish agent fault`: Smoker faults: list them; inject and clear them with a --faults agent token *(0.4.0, not in 0.3.6)*
-    - `relish agent fault list`: Every active fault you may see, on every node, soonest to expire first *(0.4.0, not in 0.3.6)*
-    - `relish agent fault inject --namespace <NAMESPACE> --reason <REASON> <delay|drop|dns|kill|pause|cpu|memory> <APP>`: Inject a workload fault (a --faults agent token, under a lease) *(0.4.0, not in 0.3.6)*
-    - `relish agent fault clear [ID]`: Clear a fault, or every one in a namespace *(0.4.0, not in 0.3.6)*
+  - `relish agent fault`: Smoker faults: list them; inject and clear them with a --faults agent token
+    - `relish agent fault list`: Every active fault you may see, on every node, soonest to expire first
+    - `relish agent fault inject --namespace <NAMESPACE> --reason <REASON> <delay|drop|dns|kill|pause|cpu|memory> <APP>`: Inject a workload fault (a --faults agent token, under a lease) *(0.4.1, not in 0.4.0)*
+    - `relish agent fault clear [ID]`: Clear a fault, or every one in a namespace *(0.4.1, not in 0.4.0)*
   - `relish agent upgrade-check`: Whether the cluster can take the latest release: `ready`, `up_to_date`, `needs_fresh_cluster`, `blocked` or `unknown`
   - `relish agent verify`: Whether the cluster runs the published release, byte for byte: `verified`, `mismatch` or `unknown`
   - `relish agent report --title <TITLE> --what-happened <WHAT_HAPPENED> --expected <EXPECTED> --not-tested <NOT_TESTED> --caught-by <CAUGHT_BY> --out <OUT>`: Draft a redacted bug report for a human to post. Never posts
@@ -869,8 +868,8 @@ See [images and volumes](11_images-and-volumes.md).
 - `relish images`: List images in the Pickle registry, or delete a tag
   - `relish images delete <REFERENCE>`: Delete a tag (`repository:tag`). The image stays pullable by digest until it has been untagged for `[images] gc_retain_days`; then it expires, unless an app or job pins it, and GC reclaims its layers
 - `relish build <PATH>`: Build an OCI image and push to Pickle
-- `relish volumes`: List the managed volumes on every node and whether an app still claims each, or remove one that no app does *(0.4.0, not in 0.3.6)*
-  - `relish volumes delete <APP> <VOLUME>`: Remove one managed volume, and its data, for good, after asking. Refused while an app is placed with it or waits to start on it; a stopped app's volume may go, and the app then starts on an empty one *(0.4.0, not in 0.3.6)*
+- `relish volumes`: List the managed volumes on every node and whether an app still claims each, or remove one that no app does *(0.4.1, not in 0.4.0)*
+  - `relish volumes delete <APP> <VOLUME>`: Remove one managed volume, and its data, for good, after asking. Refused while an app is placed with it or waits to start on it; a stopped app's volume may go, and the app then starts on an empty one *(0.4.1, not in 0.4.0)*
 - `relish snapshot`: Manage volume snapshots (Btrfs-backed volumes only)
   - `relish snapshot create <APP>`: Snapshot an app's managed volumes
   - `relish snapshot list <APP>`: List an app's snapshots, newest first

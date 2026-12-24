@@ -11,7 +11,7 @@ The whole container platform in one binary, designed for AI agents to install,
 operate, debug and improve. The platform team you need, in a box.
 <!-- hero:end -->
 
-**Status:** 0.3.6 was released on 12 December 2026, with interactive `relish exec`, port-forwarding to an instance, Compose import and a configuration export that crosses a format bump. 0.4.0, in progress, adds ACME certificates and an ingress address that fails over between nodes ([roadmap](docs/roadmap.md)). Until 1.0.0, Reliaburger is good enough for home labs and dev clusters, not for production ([what 1.0.0 requires](docs/1.0.md)).
+**Status:** 0.4.0 was released on 18 December 2026: "The front door", with ACME certificates for the ingress, an ingress address that fails over between nodes without a load balancer, and TCP and exec health checks that tell starting, readiness and restart apart. 0.4.1, in progress, adds planned maintenance: cordon, drain and moves that carry volumes ([roadmap](docs/roadmap.md)). Until 1.0.0, Reliaburger is good enough for home labs and dev clusters, not for production ([what 1.0.0 requires](docs/1.0.md)).
 
 ## Five minutes, zero to cluster
 
@@ -108,7 +108,7 @@ a read-only token of its own, so an agent never holds admin credentials.
 - **Docker Compose:** `relish import` turns a `compose.yaml` into TOML and names every key it couldn't carry over.
 - **Clustering without etcd:** SWIM gossip finds nodes, and a Raft council inside the agent holds the state.
 - **Service discovery in the kernel:** a virtual IP and `.internal` name per app, routed by an eBPF connect hook.
-- **Ingress with TLS:** host-based routing, WebSockets, streaming and connection draining, and (coming in 0.4.0) a LAN address that fails over between ingress nodes without a load balancer.
+- **Ingress with TLS:** host-based routing, WebSockets, streaming and connection draining, and a LAN address that fails over between ingress nodes without a load balancer.
 - **Security on by default:** mTLS between nodes, join tokens, encrypted secrets, scoped API tokens and signed images.
 - **Tenants kept apart:** namespaces can't reach each other unless you let them, and egress has allowlists.
 - **A way in for operators:** `relish exec` runs a command in an instance, and `relish port-forward` tunnels a local port to one instance's port over the API, with exec's authorisation and an audit record.
@@ -121,14 +121,14 @@ a read-only token of its own, so an agent never holds admin credentials.
 - **Your own controllers:** an ordinary app with a scoped token, no operator SDK.
 - **Chaos as a command:** `relish fault` injects latency, partitions, kills and pressure, and cleans up after itself. A server install opts in first (a laptop cluster from `relish setup --quickstart` comes opted in), and every fault needs `--acknowledge`.
 - **Bare metal in an hour ([Beta](https://reliaburger.com/features#cluster-bare-metal-in-an-hour), built for the Dell Wyse 3040):** `relish netboot` installs our appliance OS on blank machines over the network, `relish machines claim` brings them into a cluster, and `relish os` rolls an OS update across it one node at a time, with automatic fallback. Each machine's monitor shows a read-only dashboard of the node and its cluster, with a hidden invaders game whose hits kill real instances through Smoker once a cluster admin turns kill mode on (`relish os settings --set`).
-- **Maintenance without a dip *(0.4.0, not in 0.3.6)*:** `relish drain` empties a node by starting each replica's replacement elsewhere before it stops the old one, names what can't move (an app whose data lives on the node), and leaves the node cordoned until `relish uncordon`. `relish wtf` says what a drain waits for and which apps a forced one stopped.
+- **Maintenance without a dip *(0.4.1, not in 0.4.0)*:** `relish drain` empties a node by starting each replica's replacement elsewhere before it stops the old one, names what can't move (an app whose data lives on the node), and leaves the node cordoned until `relish uncordon`. `relish wtf` says what a drain waits for and which apps a forced one stopped.
 - **Self-upgrade:** `relish upgrade` rolls a signed `bun` across the cluster without restarting workloads, and `relish verify` checks every node runs the published release, byte for byte. When a release changes the cluster formats, `relish cluster export` and `relish cluster import` carry your apps, jobs, namespaces, policies and sealed secrets to a fresh cluster.
 - **Diagnostics for incidents:** `relish wtf` and `relish path` say what's wrong and where. `relish status` sums up the whole cluster on one screen, `relish apps` lists the apps, and `relish timeline` shows what changed before a failure, with the rule and evidence behind each decision. `relish exec -it web -- sh` opens a shell in an instance, and every session is in the audit log.
 - **Built for agents:** `relish agent` answers in bounded JSON, and `relish mcp` serves it over MCP. An agent proposes a change, a person or a policy approves it with `relish proposal approve` or the buttons on the dashboard's Proposals page, signed in on the leader, `relish undo` puts it back, `relish lease` keeps two of them off the same app, and `relish gym run` tests your own agent on your own cluster. Proposals are new in 0.2.8, so their shape may still change, and the gym is [Beta](https://reliaburger.com/features#agents-agent-gym).
 - **A terminal UI and a web dashboard:** run `relish` with no arguments, or `relish dashboard`. Scale an app with `+` and `-` on its Instances tab, or `relish scale web --replicas 3`; the next apply of its file puts back the file's count.
 - **The manual and the source in the binary:** `relish manual` and `relish source` work offline.
 
-[Everything 0.3.6 does](docs/README.md#whats-in-the-binary), what you
+[Everything 0.4.0 does](docs/README.md#whats-in-the-binary), what you
 don't have to install, and its [limits](docs/README.md#scope-and-limits) are
 in the documentation. The
 [feature status page](https://reliaburger.com/features) rates every

@@ -1,0 +1,44 @@
+{
+  "bun_categories": {
+    "Bun: API server": 10.0,
+    "Bun: GitOps loop": 1.0,
+    "Bun: Raft core and log": 14.0,
+    "Bun: agent loop and supervisor": 10.0,
+    "Bun: async runtime (scheduler, timers, parking)": 17.0,
+    "Bun: containers (Grill)": 38.0,
+    "Bun: metrics (Mayo)": 13.0,
+    "Bun: other Reliaburger code": 18.0,
+    "Bun: pool path, rest of ReusablePool::run (slots lock, timers, logs)": 1.0
+  },
+  "bun_total": 122.0,
+  "categories": {
+    "Bun: API server": 10.0,
+    "Bun: GitOps loop": 1.0,
+    "Bun: Raft core and log": 14.0,
+    "Bun: agent loop and supervisor": 10.0,
+    "Bun: async runtime (scheduler, timers, parking)": 17.0,
+    "Bun: containers (Grill)": 38.0,
+    "Bun: metrics (Mayo)": 13.0,
+    "Bun: other Reliaburger code": 18.0,
+    "Bun: pool path, rest of ReusablePool::run (slots lock, timers, logs)": 1.0,
+    "idle (no runnable work)": 39749.0,
+    "other processes and kernel threads": 49.0
+  },
+  "other_by_command": {
+    "buildkitd": 2.0,
+    "containerd": 6.0,
+    "containerd-star": 1.0,
+    "exe": 16.0,
+    "gmain": 1.0,
+    "khungtaskd": 1.0,
+    "kworker/u8:4-ev": 2.0,
+    "kworker/u8:6-ev": 1.0,
+    "lima-guestagent": 14.0,
+    "multipathd": 2.0,
+    "rcu_preempt": 1.0,
+    "vmstat": 2.0
+  },
+  "rate": 0.0,
+  "total": 39920.0,
+  "uncategorised_share": 0.0
+}

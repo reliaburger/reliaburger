@@ -1,0 +1,81 @@
+total 103
+100.00% incl   8.74% self  [libc.so.6]
+100.00% incl   0.00% self  <std::sys::thread::unix::Thread>::new::thread_start
+ 86.41% incl   0.00% self  <std::thread::lifecycle::spawn_unchecked<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure}, ()>::{closure} as core::ops::function::FnOnce<()>>:
+ 86.41% incl   0.97% self  std::sys::backtrace::__rust_begin_short_backtrace<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure}, ()>
+ 56.31% incl   0.00% self  tokio-rt-worker
+ 56.31% incl   0.00% self  tokio::runtime::scheduler::multi_thread::worker::run
+ 56.31% incl   0.00% self  tokio::runtime::task::raw::poll<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::maybe_move_runtime::{closure}::{cl
+ 48.54% incl   0.00% self  <tokio::runtime::scheduler::multi_thread::worker::Context>::run_task
+ 39.81% incl   0.00% self  el0t_64_sync
+ 39.81% incl   1.94% self  el0_svc
+ 39.81% incl   0.00% self  el0t_64_sync_handler
+ 36.89% incl   0.00% self  do_el0_svc
+ 36.89% incl   0.00% self  invoke_syscall
+ 36.89% incl   0.00% self  el0_svc_common.constprop.0
+ 30.10% incl   0.00% self  tokio-blocking
+ 15.53% incl   0.00% self  tokio::runtime::task::raw::poll<tokio::runtime::blocking::task::BlockingTask<<reliaburger::grill::process_control::ProcessControl>::run<reliaburger::grill::proc
+ 14.56% incl   0.97% self  syscall
+ 14.56% incl   0.00% self  reliaburger::sesame::connection::serve_http_connection_with_drain<reliaburger::sesame::connection::LifetimeLimitedIo<tokio_rustls::server::TlsStream<tokio::net:
+ 14.56% incl   0.00% self  <hyper_util::server::conn::auto::UpgradeableConnection<hyper_util::rt::tokio::TokioIo<reliaburger::sesame::connection::StallGuardedIo<reliaburger::sesame::conne
+ 14.56% incl   0.00% self  <core::pin::Pin<alloc::boxed::Box<reliaburger::sesame::connection::serve_router_over_tls_with_clock<<std::time::SystemTime>::now>::{closure}::{closure}>> as cor
+ 14.56% incl   0.00% self  tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<reliaburger::sesame::connection::serve_router_over_tls_with_clock<<std::time::SystemTime>::now>
+ 13.59% incl   0.00% self  <rayon_core::registry::WorkerThread>::wait_until_cold
+ 13.59% incl   0.00% self  rb-bun
+ 13.59% incl   0.00% self  <std::thread::lifecycle::spawn_unchecked<<rayon_core::registry::DefaultSpawn as rayon_core::registry::ThreadSpawn>::spawn::{closure}, ()>::{closure} as core::op
+ 13.59% incl   0.00% self  <rayon_core::registry::ThreadBuilder>::run
+ 13.59% incl   0.00% self  std::sys::backtrace::__rust_begin_short_backtrace<<rayon_core::registry::DefaultSpawn as rayon_core::registry::ThreadSpawn>::spawn::{closure}, ()>
+ 13.59% incl   0.00% self  <reliaburger::grill::process_control::ProcessControl>::inspect_status
+ 13.59% incl   0.00% self  <hyper::proto::h1::dispatch::Dispatcher<hyper::proto::h1::dispatch::Server<hyper_util::service::glue::TowerToHyperService<axum::routing::Router>, hyper::body::i
+ 13.59% incl   0.00% self  <hyper::proto::h1::dispatch::Server<hyper_util::service::glue::TowerToHyperService<axum::routing::Router>, hyper::body::incoming::Incoming> as hyper::proto::h1:
+ 13.59% incl   0.00% self  <hyper_util::service::glue::TowerToHyperServiceFuture<axum::routing::Router, http::request::Request<hyper::body::incoming::Incoming>> as core::future::future::F
+ 11.65% incl   0.00% self  <axum::routing::route::RouteFuture<core::convert::Infallible> as core::future::future::Future>::poll
+ 10.68% incl   0.00% self  rayon::iter::plumbing::bridge_unindexed_producer_consumer<&rayon::iter::par_bridge::IterParallelProducer<alloc::boxed::Box<dyn core::iter::traits::iterator::Ite
+ 10.68% incl   0.00% self  do_futex
+ 10.68% incl   0.00% self  __arm64_sys_futex
+ 10.68% incl   0.00% self  <axum::util::MapIntoResponseFuture<tower::util::map_err::MapErrFuture<axum::routing::route::RouteFuture<core::convert::Infallible>, <core::convert::Infallible a
+  9.71% incl   0.00% self  sysinfo::unix::linux::process::refresh_procs::{closure}
+  9.71% incl   0.97% self  rayon::iter::plumbing::bridge_producer_consumer::helper<rayon::vec::DrainProducer<sysinfo::unix::linux::process::ProcAndTasks>, rayon::iter::filter_map::FilterM
+  9.71% incl   0.00% self  <&rayon::iter::par_bridge::IterParallelProducer<alloc::boxed::Box<dyn core::iter::traits::iterator::Iterator + core::marker::Send>> as rayon::iter::plumbing::Un
+  9.71% incl   0.00% self  <axum::util::MapIntoResponseFuture<tower::util::map_err::MapErrFuture<axum::middleware::from_fn::ResponseFuture, <core::convert::Infallible as core::convert::In
+  9.71% incl   0.00% self  <axum::middleware::map_response::ResponseFuture as core::future::future::Future>::poll
+  9.71% incl   0.00% self  <axum::middleware::from_fn::FromFn<reliaburger::bun::api::internal::refuse_stale_tls_peer, reliaburger::bun::api::ApiState, axum::routing::route::Route, (axum::
+  8.74% incl   0.00% self  <reliaburger::grill::process_control::ProcessControl>::load
+  8.74% incl   0.00% self  <axum::middleware::from_fn::Next>::run::{closure}
+  8.74% incl   0.00% self  <axum::util::MapIntoResponseFuture<axum::handler::future::IntoServiceFuture<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future + core::marker::Se
+  8.74% incl   0.00% self  <axum::middleware::from_fn::FromFn<reliaburger::bun::api::keep_node_routes_node_only, (), axum::routing::route::Route, (http::request::Request<axum_core::body::
+  8.74% incl   0.00% self  <axum::middleware::from_fn::FromFn<reliaburger::bun::api::audit::refusal_layer, reliaburger::bun::api::ApiState, axum::routing::route::Route, (axum::extract::st
+  8.74% incl   0.00% self  reliaburger::bun::audit::scope_request<<axum::middleware::from_fn::Next>::run::{closure}>::{closure}
+  8.74% incl   0.00% self  <axum::util::MapIntoResponseFuture<axum::routing::route::RouteFuture<core::convert::Infallible>> as core::future::future::Future>::poll
+  8.74% incl   0.00% self  <axum::middleware::map_response::MapResponse<reliaburger::bun::api::ui::forbid_framing, (), axum::routing::route::Route, ()> as tower_service::Service<http::req
+  8.74% incl   0.00% self  <axum::middleware::from_fn::FromFn<reliaburger::bun::api::audit::audit_layer, reliaburger::bun::api::ApiState, axum::routing::route::Route, (axum::extract::stat
+  8.74% incl   0.00% self  <axum::util::MapIntoResponseFuture<tower::util::map_err::MapErrFuture<axum::middleware::map_response::ResponseFuture, <core::convert::Infallible as core::conver
+  8.74% incl   0.00% self  <axum::middleware::from_fn::FromFn<reliaburger::sesame::auth::auth_middleware, reliaburger::sesame::auth::AuthState, axum::routing::route::Route, (axum::extract
+  8.74% incl   0.00% self  <reliaburger::sesame::trust::TrustSet>::validate_node_leaf
+  7.77% incl   0.00% self  sysinfo::unix::linux::process::update_proc_info
+  7.77% incl   0.00% self  <rayon_core::job::StackJob<rayon_core::latch::SpinLatch, rayon_core::join::join_context::call_b<alloc::collections::linked_list::LinkedList<alloc::vec::Vec<sysi
+  7.77% incl   0.00% self  <reliaburger::grill::process_control::ProcessControl>::finish_retirement
+  7.77% incl   0.00% self  x509_parser::verify::verify_signature
+  7.77% incl   0.00% self  reliaburger::sesame::renewal::validate_peer_leaf
+  7.77% incl   0.00% self  <ring::ec::suite_b::ecdsa::verification::EcdsaVerificationAlgorithm as ring::signature::VerificationAlgorithm>::verify
+  7.77% incl   0.00% self  reliaburger::sesame::cert::verify_signature
+  6.80% incl   0.00% self  rayon_core::join::join_context<rayon::iter::plumbing::bridge_producer_consumer::helper<rayon::vec::DrainProducer<sysinfo::unix::linux::process::ProcAndTasks>, r
+  6.80% incl   0.00% self  <parking_lot::condvar::Condvar>::wait_until_internal
+  6.80% incl   0.00% self  tokio::runtime::task::raw::poll<tokio::runtime::blocking::task::BlockingTask<<reliaburger::grill::process_control::ProcessControl>::inventory::{closure}::{closu
+  6.80% incl   0.97% self  futex_wake
+  6.80% incl   0.00% self  <tokio::runtime::scheduler::multi_thread::worker::Context>::park_internal
+  5.83% incl   0.00% self  reliaburger::grill::process_owner::load
+  5.83% incl   5.83% self  try_to_wake_up
+  5.83% incl   0.00% self  wake_up_q
+  5.83% incl   0.00% self  <reliaburger::bun::agent::BunAgent<reliaburger::grill::AnyGrill>>::run_loop::{closure}
+  5.83% incl   0.00% self  <core::pin::Pin<alloc::boxed::Box<reliaburger::bun::readiness::spawn_owner<bun::run_agent::{closure}::{closure}, bun::run_agent::{closure}::{closure}::{closure}
+  5.83% incl   0.00% self  tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<reliaburger::bun::readiness::spawn_owner<bun::run_agent::{closure}::{closure}, bun::run_agent::
+  5.83% incl   0.00% self  reliaburger::sesame::cert::validate_chain
+  5.83% incl   0.00% self  <reliaburger::bun::api::registry::registry_query_handler as axum::handler::Handler<(axum_core::extract::private::ViaRequest, core::option::Option<axum::extensio
+  5.83% incl   0.00% self  <axum::middleware::from_fn::FromFn<reliaburger::bun::api::registry::registry_proposal_deadline, (), axum::routing::route::Route, (http::request::Request<axum_co
+  4.85% incl   0.00% self  <&std::fs::File as std::io::Read>::read_to_string
+  4.85% incl   0.00% self  <std::fs::File as std::io::Read>::read_to_string
+  4.85% incl   1.94% self  read
+  4.85% incl   0.00% self  <reliaburger::grill::process_control::ProcessControl>::load_enumerated
+  4.85% incl   0.97% self  reliaburger::grill::process_control::request
+  4.85% incl   0.00% self  <parking_lot::condvar::Condvar>::notify_one_slow

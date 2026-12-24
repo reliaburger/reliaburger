@@ -6,6 +6,7 @@ date: 2026-11-02
 kind: workshop
 event: SREday Amsterdam
 speaker: Miko Pawlikowski
+youtube: https://youtu.be/VgMly97JUNg
 ---
 @layout title
 @section Workshop
