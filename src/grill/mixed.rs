@@ -1580,6 +1580,15 @@ mod tests {
         let reported = runtime.workload_cgroup(&id).await;
         let expected = std::fs::metadata(&cgroup.0).map(|metadata| metadata.ino());
         runtime.kill(&id).await.unwrap();
+        // Wait for the owner to retire the launch, so it writes nothing
+        // into the temporary directory while that's being removed.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while runtime.state(&id).await.unwrap() != ContainerState::Stopped {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the killed host workload never stopped");
 
         assert_eq!(reported.unwrap(), Some(expected.unwrap()));
     }
