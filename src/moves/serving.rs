@@ -36,16 +36,15 @@ pub struct HashProgress {
     entries: AtomicU64,
     done: AtomicBool,
     stop: AtomicBool,
-    #[cfg(feature = "test-hooks")]
+    #[cfg(test)]
     gate: Option<HashGate>,
 }
 
 /// A test's hook into a node's hashing: called on the hashing thread after
-/// each count, with the bytes and entries so far. Only with the
-/// `test-hooks` feature, which the crate's own tests turn on and no shipped
-/// binary does.
-#[cfg(feature = "test-hooks")]
-pub type HashGate = Arc<dyn Fn(u64, u64) + Send + Sync>;
+/// each count, with the bytes and entries so far. `cfg(test)` only: the
+/// crate's unit tests have it and no built binary does.
+#[cfg(test)]
+pub(crate) type HashGate = Arc<dyn Fn(u64, u64) + Send + Sync>;
 
 impl HashProgress {
     /// Count what the hashing just did. `false` once the move no longer
@@ -55,7 +54,7 @@ impl HashProgress {
             Hashed::Entry => self.entries.fetch_add(1, Ordering::Relaxed),
             Hashed::Bytes(read) => self.bytes.fetch_add(read, Ordering::Relaxed),
         };
-        #[cfg(feature = "test-hooks")]
+        #[cfg(test)]
         if let Some(gate) = &self.gate {
             gate(
                 self.bytes.load(Ordering::Relaxed),
@@ -124,15 +123,15 @@ fn served() -> std::sync::MutexGuard<'static, BTreeMap<(String, MoveId), Served>
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-#[cfg(feature = "test-hooks")]
+#[cfg(test)]
 static GATES: LazyLock<Mutex<BTreeMap<String, HashGate>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 /// Test hook: call `gate` on `node`'s hashing thread after every count of
 /// every hashing job the node starts from now on (`None` takes it away).
 /// A test slows or holds a hash with it; nothing else sets one.
-#[cfg(feature = "test-hooks")]
-pub fn gate_hashing(node: &str, gate: Option<HashGate>) {
+#[cfg(test)]
+pub(crate) fn gate_hashing(node: &str, gate: Option<HashGate>) {
     // A short synchronous critical section, as for `SERVED`.
     let mut gates = GATES
         .lock()
@@ -199,7 +198,7 @@ pub fn manifest_job(
     if let Some(job) = &entry.job {
         return Some(job.clone());
     }
-    #[cfg(feature = "test-hooks")]
+    #[cfg(test)]
     let progress = Arc::new(HashProgress {
         gate: GATES
             .lock()
@@ -208,7 +207,7 @@ pub fn manifest_job(
             .cloned(),
         ..HashProgress::default()
     });
-    #[cfg(not(feature = "test-hooks"))]
+    #[cfg(not(test))]
     let progress = Arc::new(HashProgress::default());
     let (tx, built) = watch::channel(None);
     let job = ManifestJob {
