@@ -404,6 +404,14 @@ fn left_on(
     left
 }
 
+/// Whether a rollout waits on `drain` before it reboots the node: whether
+/// [`left_on`] lists anything. What's only blocked doesn't hold it. The
+/// drain's readers (the timeline, `relish wtf`, `relish drain status`) ask
+/// this, so what they say a rollout waits for is what [`step`] waits for.
+pub fn waits_on(drain: &DrainStatus) -> bool {
+    !left_on(&drain.node, Some(drain), None).is_empty()
+}
+
 fn enter(node: &mut OsNodeRecord, phase: OsNodePhase, now: u64) {
     node.phase = phase;
     node.since = now;

@@ -57,6 +57,14 @@
 //! released one doesn't, but the node may hold its replica's last good
 //! copy, so `drained` and `ended` say so, as warnings.
 //!
+//! The details key `owner` says whose drain it is (#661). An operator's
+//! drain ends with `relish uncordon` and can be forced. An OS rollout's
+//! can't: the rollout pauses on a drain that runs out of time with work it
+//! waits for, never waits for what's blocked, and stops holding the node
+//! itself after the reboot (`os::rollout::step`). So every sentence here is
+//! worded by owner, and a rollout's never sends the operator to `relish
+//! uncordon` or `--force`.
+//!
 //! The details of a drain's own life are built here by hand, not through
 //! [`Decision`], so nothing clips them but this module: every list names
 //! its first [`NAMES_LISTED`] and counts the rest ([`capped`]).
@@ -64,7 +72,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::drain::{
-    BlockedWorkload, Blocker, ColdMoveWorkload, DrainPhase, DrainStatus, DrainWorkload, ForcedStop,
+    BlockedWorkload, Blocker, ColdMoveWorkload, DrainOwner, DrainPhase, DrainStatus, DrainWorkload,
+    ForcedStop,
 };
 use crate::bun::decisions::Decision;
 use crate::bun::events::{EventKind, EventSeverity};
@@ -73,6 +82,10 @@ use crate::moves::{MoveId, MovePhase};
 
 /// The `details` key that says which change a `drain` event records.
 pub const CHANGE_KEY: &str = "change";
+
+/// The `details` key that says whose drain it is: `operator`, or
+/// `os_rollout` with the rollout's id under `rollout_id` (#661).
+pub const OWNER_KEY: &str = "owner";
 
 /// How many names an event lists under one `details` key, or in a sentence
 /// that names everything it's about, before it counts the rest as `+N
@@ -215,7 +228,13 @@ impl DrainObserver {
             };
             let mut apps = before.apps.clone();
             apps.extend(apps_of(last_look));
-            if last_look.phase == DrainPhase::Drained && !before.said_drained {
+            // A rollout's drain ends after the reboot its `drained` event
+            // announces, so a late one would announce a reboot that has
+            // happened; its end says the node was drained.
+            if last_look.phase == DrainPhase::Drained
+                && !before.said_drained
+                && last_look.os_rollout_id().is_none()
+            {
                 events.push(drained_event(last_look, now_unix_secs, &apps));
             }
             events.push(ended_event(last_look, &apps));
@@ -256,7 +275,7 @@ impl DrainObserver {
                     &next.apps,
                 ));
             }
-            events.extend(blocked_events(node, &newly_blocked));
+            events.extend(blocked_events(status, &newly_blocked));
             events.extend(forced_stop_events(node, &newly_stopped));
             let newly_stalled: Vec<&ColdMoveWorkload> = needing_someone(status)
                 .filter(|cold| cold.move_id.is_some_and(|id| next.said_stalled.insert(id)))
@@ -282,12 +301,12 @@ impl DrainObserver {
 }
 
 /// Whether two statuses are of the same drain record, not of a drain
-/// started again on the same node.
-// TODO(#661): key a drain on its owner and its start, once a drain carries
-// a `DrainOwner`: an OS rollout's drain and an operator's on the same node
-// are two drains even when they start in the same second.
+/// started again on the same node. The owner is part of the key (#661): an
+/// OS rollout's drain and an operator's on the same node are two drains
+/// even when they start in the same second under the same name.
 fn same_drain(before: &DrainStatus, now: &DrainStatus) -> bool {
-    before.started_at_unix_secs == now.started_at_unix_secs
+    before.owner == now.owner
+        && before.started_at_unix_secs == now.started_at_unix_secs
         && before.deadline_unix_secs == now.deadline_unix_secs
         && before.force == now.force
         && before.set_by == now.set_by
@@ -507,6 +526,19 @@ fn workloads(apps: &BTreeSet<AppId>) -> String {
     listed.join(",")
 }
 
+/// The drain as its sentences name it: `drain of n1`, or `drain of n1 for
+/// OS rollout os-3` when a rollout owns it. `match` on an enum reaches into
+/// the variant that matched: `OsRollout { rollout_id }` binds the field to
+/// a name for that arm, which is the only way to read it.
+fn drain_of(status: &DrainStatus) -> String {
+    match &status.owner {
+        DrainOwner::Operator => format!("drain of {}", status.node),
+        DrainOwner::OsRollout { rollout_id } => {
+            format!("drain of {} for OS rollout {rollout_id}", status.node)
+        }
+    }
+}
+
 /// The details every event of a drain's own life carries.
 fn life_details(
     change: &str,
@@ -524,7 +556,18 @@ fn life_details(
                 .to_string(),
         ),
         ("force".to_string(), status.force.to_string()),
+        (
+            OWNER_KEY.to_string(),
+            match status.owner {
+                DrainOwner::Operator => "operator",
+                DrainOwner::OsRollout { .. } => "os_rollout",
+            }
+            .to_string(),
+        ),
     ]);
+    if let Some(rollout_id) = status.os_rollout_id() {
+        details.insert("rollout_id".to_string(), rollout_id.to_string());
+    }
     if !apps.is_empty() {
         details.insert("workloads".to_string(), workloads(apps));
     }
@@ -600,8 +643,8 @@ fn started_event(
         found.push("nothing to move".to_string());
     }
     let message = format!(
-        "drain of {} started{}{}: {}",
-        status.node,
+        "{} started{}{}: {}",
+        drain_of(status),
         if again { " again" } else { "" },
         if status.force { ", forced" } else { "" },
         found.join(", ")
@@ -816,13 +859,36 @@ fn timed_out_event(status: &DrainStatus, apps: &BTreeSet<AppId>) -> DrainEvent {
     let timeout = status
         .deadline_unix_secs
         .saturating_sub(status.started_at_unix_secs);
-    let message = format!(
-        "drain of {} timed out after {} with {left}: the node stays cordoned, the moves carry \
-         on and nothing blocked was stopped",
-        status.node,
-        duration_words(timeout)
-    );
-    life_event(status, EventSeverity::Warning, message, details)
+    let after = duration_words(timeout);
+    let drain = drain_of(status);
+    // What a rollout does about its own drain's timeout is decided in
+    // `os::rollout::step`: it pauses when the drain still has work it
+    // waits for, and it never waits for what's blocked.
+    let (severity, message) = match status.os_rollout_id() {
+        None => (
+            EventSeverity::Warning,
+            format!(
+                "{drain} timed out after {after} with {left}: the node stays cordoned, the \
+                 moves carry on and nothing blocked was stopped"
+            ),
+        ),
+        Some(_) if crate::os::rollout::waits_on(status) => (
+            EventSeverity::Warning,
+            format!(
+                "{drain} timed out after {after} with {left}: the node stays cordoned and its \
+                 drain carries on, and the rollout pauses on it unless it was told not to \
+                 wait (relish os status)"
+            ),
+        ),
+        Some(_) => (
+            EventSeverity::Info,
+            format!(
+                "{drain} timed out after {after} with {left}: the rollout doesn't wait for \
+                 what's blocked, which stays on the node through the reboot (relish os status)"
+            ),
+        ),
+    };
+    life_event(status, severity, message, details)
 }
 
 /// A move the drain waits on that needs recovery: it won't complete by
@@ -857,8 +923,8 @@ fn stalled_event(
         _ => "relish move status".to_string(),
     };
     let message = format!(
-        "drain of {} can't finish by itself: {} ({look})",
-        status.node,
+        "{} can't finish by itself: {} ({look})",
+        drain_of(status),
         capped_words(moves)
     );
     let mut details = life_details("stalled", status, apps);
@@ -904,12 +970,21 @@ fn drained_event(status: &DrainStatus, now_unix_secs: u64, apps: &BTreeSet<AppId
     };
     let mut details = life_details("drained", status, apps);
     let released = released_words(status, &mut details);
-    let message = format!(
-        "{node} is drained after {}: {forced}it stays cordoned until relish uncordon \
-         {node}{released}",
-        duration_words(took),
-        node = status.node
-    );
+    let node = &status.node;
+    let took_words = duration_words(took);
+    let message = match status.os_rollout_id() {
+        None => format!(
+            "{node} is drained after {took_words}: {forced}it stays cordoned until relish \
+             uncordon {node}{released}"
+        ),
+        // The rollout stages the update on a node whose drain has nothing
+        // left, and stops holding the node once it's back
+        // (`os::rollout::step`): `relish uncordon` isn't the way on.
+        Some(rollout_id) => format!(
+            "{node} is drained after {took_words} for OS rollout {rollout_id}: the rollout \
+             updates and reboots it, and uncordons it after (relish os status){released}"
+        ),
+    };
     details.insert("duration_secs".to_string(), took.to_string());
     details.insert("forced_stops".to_string(), stopped.to_string());
     details.insert("stays".to_string(), status.stays.len().to_string());
@@ -932,7 +1007,7 @@ fn ended_event(status: &DrainStatus, apps: &BTreeSet<AppId>) -> DrainEvent {
         .to_string(),
     );
     let mut message = if status.phase == DrainPhase::Drained {
-        format!("drain of {} ended: the node was drained", status.node)
+        format!("{} ended: the node was drained", drain_of(status))
     } else {
         let left = work_left(status, &mut details);
         let mut after = Vec::new();
@@ -960,16 +1035,19 @@ fn ended_event(status: &DrainStatus, apps: &BTreeSet<AppId>) -> DrainEvent {
         };
         if left.total() == 0 {
             format!(
-                "drain of {} ended before the node reported it had stopped everything",
-                status.node
+                "{} ended before the node reported it had stopped everything",
+                drain_of(status)
             )
         } else {
-            format!(
-                "drain of {} ended with {}: {after}",
-                status.node, left.words
-            )
+            format!("{} ended with {}: {after}", drain_of(status), left.words)
         }
     };
+    // A rollout's drain ends when the rollout stops holding the node: it
+    // updated, failed its update, or the rollout was aborted. Which, the
+    // rollout's own status says.
+    if status.os_rollout_id().is_some() {
+        message.push_str("; the rollout no longer holds the node (relish os status)");
+    }
     let stopped = status.stopped.len();
     if stopped > 0 {
         details.insert("forced_stops".to_string(), stopped.to_string());
@@ -985,8 +1063,12 @@ fn ended_event(status: &DrainStatus, apps: &BTreeSet<AppId>) -> DrainEvent {
     life_event(status, released_severity(status), message, details)
 }
 
-/// One decision per app whose replicas newly block the drain of `node`.
-fn blocked_events(node: &str, blocked: &[&BlockedWorkload]) -> Vec<DrainEvent> {
+/// One decision per app whose replicas newly block `status`' drain. For an
+/// OS rollout's drain it isn't a warning and offers no way on: the rollout
+/// never moves a volume app and doesn't wait for one, so the replica stays
+/// on the node through its reboot (`os::rollout`).
+fn blocked_events(status: &DrainStatus, blocked: &[&BlockedWorkload]) -> Vec<DrainEvent> {
+    let node = status.node.as_str();
     let mut by_app: BTreeMap<&AppId, Vec<&BlockedWorkload>> = BTreeMap::new();
     for workload in blocked {
         by_app.entry(&workload.app).or_default().push(workload);
@@ -1010,19 +1092,34 @@ fn blocked_events(node: &str, blocked: &[&BlockedWorkload]) -> Vec<DrainEvent> {
             if names.len() > REPLICAS_LISTED {
                 decision = decision.with("more", names.len() - REPLICAS_LISTED);
             }
+            let named = list_words(&listed(&names));
+            let keeps = if one { "keeps its" } else { "keep their" };
+            let home = data_home(blocker);
+            let (severity, message) = match status.os_rollout_id() {
+                None => (
+                    EventSeverity::Warning,
+                    format!(
+                        "{app} blocks the drain of {node}: {named} {keeps} data in {home} \
+                         there, and {} until --force or uncordon",
+                        if one { "stays" } else { "stay" },
+                    ),
+                ),
+                Some(rollout_id) => (
+                    EventSeverity::Info,
+                    format!(
+                        "{app} stays on {node} through the reboot of OS rollout {rollout_id}: \
+                         {named} {keeps} data in {home} there, so the drain doesn't move \
+                         {them} and the rollout doesn't wait for {them}",
+                        them = if one { "it" } else { "them" },
+                    ),
+                ),
+            };
             Some(DrainEvent {
                 kind: EventKind::Placement,
                 node: node.to_string(),
                 app: Some(app.clone()),
-                severity: EventSeverity::Warning,
-                message: format!(
-                    "{app} blocks the drain of {node}: {} {} data in {} there, and {} until \
-                     --force or uncordon",
-                    list_words(&listed(&names)),
-                    if one { "keeps its" } else { "keep their" },
-                    data_home(blocker),
-                    if one { "stays" } else { "stay" },
-                ),
+                severity,
+                message,
                 details: decision.into_details(),
             })
         })
@@ -2183,5 +2280,223 @@ mod tests {
                 events[0].message
             );
         }
+    }
+
+    // A drain an OS rollout owns (#661). The operator didn't start it and
+    // `relish uncordon` doesn't end it, so none of its sentences may send
+    // them there.
+
+    /// The drain of `node` that OS rollout `os-3` started, with the
+    /// rollout's own half-hour timeout.
+    fn rollouts(node: &str) -> DrainStatus {
+        let mut status = status(node);
+        status.set_by = "OS rollout os-3".to_string();
+        status.owner = crate::cluster::drain::DrainOwner::OsRollout {
+            rollout_id: "os-3".to_string(),
+        };
+        status
+    }
+
+    /// What an operator would do about their own drain, which is wrong
+    /// for a rollout's.
+    fn assert_no_operator_advice(events: &[DrainEvent]) {
+        for event in events {
+            for advice in ["uncordon", "--force"] {
+                assert!(!event.message.contains(advice), "{}", event.message);
+            }
+        }
+    }
+
+    #[test]
+    fn every_drain_event_says_whose_drain_it_is() {
+        let mut observer = leading();
+        let started = observer.observe(&one(status("n1")), 1_001);
+        assert_eq!(started[0].details["owner"], "operator");
+        assert!(!started[0].details.contains_key("rollout_id"));
+
+        let mut observer = leading();
+        let mut draining = rollouts("n1");
+        draining.moving = vec![workload("web", 0)];
+        let started = observer.observe(&one(draining.clone()), 1_001);
+        draining.phase = DrainPhase::TimedOut;
+        let timed_out = observer.observe(&one(draining), 2_800);
+        let ended = observer.observe(&BTreeMap::new(), 2_900);
+        for event in [&started[0], &timed_out[0], &ended[0]] {
+            assert_eq!(event.details["owner"], "os_rollout", "{}", event.message);
+            assert_eq!(event.details["rollout_id"], "os-3");
+            assert_eq!(event.details["set_by"], "OS rollout os-3");
+        }
+    }
+
+    #[test]
+    fn a_rollouts_drain_says_which_rollout_started_it() {
+        let mut observer = leading();
+        let mut draining = rollouts("n1");
+        draining.moving = vec![workload("web", 0), workload("web", 2)];
+        draining.blocked = vec![blocked("db", 0, Blocker::ManagedVolume)];
+        let events = observer.observe(&one(draining), 1_001);
+        assert_eq!(changes(&events), ["started", "placement.drain_blocked"]);
+        assert_eq!(
+            events[0].message,
+            "drain of n1 for OS rollout os-3 started: 2 replicas to move, 1 replica blocked"
+        );
+        assert_no_operator_advice(&events);
+    }
+
+    /// A rollout never moves a volume app and never waits for one
+    /// (`os::rollout`): the replica rides the reboot. Its decision says
+    /// that, not "until --force or uncordon".
+    #[test]
+    fn a_replica_a_rollouts_drain_cannot_move_stays_through_the_reboot() {
+        let mut observer = leading();
+        let mut draining = rollouts("n1");
+        draining.blocked = vec![
+            blocked("db", 0, Blocker::ManagedVolume),
+            blocked("db", 1, Blocker::ManagedVolume),
+        ];
+        let events = observer.observe(&one(draining), 1_001);
+        let decision = &events[1];
+        assert_eq!(decision.details["rule"], "placement.drain_blocked");
+        assert_eq!(decision.severity, EventSeverity::Info);
+        assert_eq!(
+            decision.message,
+            "default/db stays on n1 through the reboot of OS rollout os-3: default__db-0 and \
+             default__db-1 keep their data in a managed volume there, so the drain doesn't \
+             move them and the rollout doesn't wait for them"
+        );
+        assert_no_operator_advice(&events);
+    }
+
+    #[test]
+    fn a_node_drained_for_a_rollout_says_the_rollout_reboots_and_uncordons_it() {
+        let mut observer = leading();
+        let mut draining = rollouts("n1");
+        draining.moving = vec![workload("web", 0)];
+        observer.observe(&one(draining.clone()), 1_001);
+        draining.moving.clear();
+        draining.phase = DrainPhase::Drained;
+        let events = observer.observe(&one(draining), 1_120);
+        assert_eq!(changes(&events), ["drained"]);
+        assert_eq!(
+            events[0].message,
+            "n1 is drained after 2m for OS rollout os-3: the rollout updates and reboots it, \
+             and uncordons it after (relish os status)"
+        );
+        assert!(!events[0].message.contains("relish uncordon"));
+        assert_eq!(events[0].severity, EventSeverity::Info);
+    }
+
+    /// The rollout pauses on a node whose drain runs out of time with work
+    /// it waits for, and the node stays cordoned (`os::rollout::step`).
+    #[test]
+    fn a_rollouts_drain_that_times_out_says_the_rollout_pauses() {
+        let mut observer = leading();
+        let mut draining = rollouts("n1");
+        draining.moving = vec![workload("web", 0)];
+        observer.observe(&one(draining.clone()), 1_001);
+        draining.phase = DrainPhase::TimedOut;
+        let events = observer.observe(&one(draining), 2_800);
+        assert_eq!(changes(&events), ["timed_out"]);
+        assert_eq!(events[0].severity, EventSeverity::Warning);
+        assert_eq!(
+            events[0].message,
+            "drain of n1 for OS rollout os-3 timed out after 30m with 1 replica still to move: \
+             the node stays cordoned and its drain carries on, and the rollout pauses on it \
+             unless it was told not to wait (relish os status)"
+        );
+        assert_no_operator_advice(&events);
+    }
+
+    /// What's blocked doesn't hold a rollout, so a timeout that passes
+    /// with only that left isn't a warning: the node is rebooting, or
+    /// about to.
+    #[test]
+    fn a_rollouts_drain_that_times_out_with_only_blocked_work_is_no_warning() {
+        let mut observer = leading();
+        let mut draining = rollouts("n1");
+        draining.blocked = vec![blocked("db", 0, Blocker::ManagedVolume)];
+        observer.observe(&one(draining.clone()), 1_001);
+        draining.phase = DrainPhase::TimedOut;
+        let events = observer.observe(&one(draining), 2_800);
+        assert_eq!(changes(&events), ["timed_out"]);
+        assert_eq!(events[0].severity, EventSeverity::Info);
+        assert_eq!(
+            events[0].message,
+            "drain of n1 for OS rollout os-3 timed out after 30m with 1 replica blocked: the \
+             rollout doesn't wait for what's blocked, which stays on the node through the \
+             reboot (relish os status)"
+        );
+    }
+
+    #[test]
+    fn a_rollouts_drain_that_ends_says_the_rollout_let_go_of_the_node() {
+        let mut observer = leading();
+        let mut draining = rollouts("n1");
+        draining.blocked = vec![blocked("db", 0, Blocker::ManagedVolume)];
+        observer.observe(&one(draining), 1_001);
+        let ended = observer.observe(&BTreeMap::new(), 1_300);
+        assert_eq!(changes(&ended), ["ended"]);
+        assert_eq!(
+            ended[0].message,
+            "drain of n1 for OS rollout os-3 ended with 1 replica blocked: what hadn't moved \
+             stays where it is; the rollout no longer holds the node (relish os status)"
+        );
+
+        let mut observer = leading();
+        let mut drained = rollouts("n1");
+        drained.phase = DrainPhase::Drained;
+        observer.observe(&one(drained), 1_001);
+        let ended = observer.observe(&BTreeMap::new(), 1_300);
+        assert_eq!(
+            ended[0].message,
+            "drain of n1 for OS rollout os-3 ended: the node was drained; the rollout no \
+             longer holds the node (relish os status)"
+        );
+        assert_no_operator_advice(&ended);
+    }
+
+    /// A rollout's drain ends after the node's reboot. A last look that
+    /// finds the node empty then mustn't say the rollout "reboots it": the
+    /// end says the node was drained.
+    #[test]
+    fn a_rollouts_drain_found_drained_only_at_its_end_is_not_announced_late() {
+        let mut observer = leading();
+        let mut draining = rollouts("n1");
+        draining.moving = vec![workload("web", 0)];
+        observer.observe(&one(draining.clone()), 1_001);
+        draining.moving.clear();
+        draining.phase = DrainPhase::Drained;
+        let events = observer.observe_with_ends(&BTreeMap::new(), &one(draining), 1_300);
+        assert_eq!(changes(&events), ["ended"]);
+        assert!(
+            events[0].message.contains("the node was drained"),
+            "{}",
+            events[0].message
+        );
+    }
+
+    /// `relish drain` on a node a rollout is draining makes the drain the
+    /// operator's, and a rollout takes a node whose operator drain ended.
+    /// Either way it's another drain, even with the same start, timeout
+    /// and name: an operator's principal can be any text.
+    #[test]
+    fn an_operators_drain_and_a_rollouts_on_one_node_are_two_drains() {
+        let mut observer = leading();
+        let rollout = rollouts("n1");
+        observer.observe(&one(rollout.clone()), 1_001);
+        let mut operator = rollout.clone();
+        operator.owner = crate::cluster::drain::DrainOwner::Operator;
+        let events = observer.observe(&one(operator), 1_002);
+        assert_eq!(changes(&events), ["started"]);
+        assert_eq!(
+            events[0].message,
+            "drain of n1 started again: nothing to move"
+        );
+        assert_eq!(events[0].details["owner"], "operator");
+
+        // The same rollout's drain, seen again, is one drain.
+        let mut observer = leading();
+        observer.observe(&one(rollout.clone()), 1_001);
+        assert!(observer.observe(&one(rollout), 1_002).is_empty());
     }
 }

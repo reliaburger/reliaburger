@@ -3717,6 +3717,36 @@ async fn an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after
     }
     assert!(desired.drains.is_empty(), "{:?}", desired.drains);
     assert!(desired.cordons.is_empty(), "every node uncordoned");
+    // #661: the timeline says whose drains these were, and never sends the
+    // operator to `relish uncordon`, which doesn't end a rollout's drain.
+    wait_until(
+        "the rollout's drains in the timeline",
+        Duration::from_secs(60),
+        async || {
+            let entries = cluster_timeline(&nodes[leader], None).await;
+            entries.iter().any(|entry| {
+                entry.kind == "drain"
+                    && entry.details.get("change").map(String::as_str) == Some("ended")
+            })
+        },
+    )
+    .await;
+    let entries = cluster_timeline(&nodes[leader], None).await;
+    for entry in entries.iter().filter(|entry| entry.kind == "drain") {
+        let message = entry.message.lines().join(" ");
+        assert_eq!(
+            entry.details.get("owner").map(String::as_str),
+            Some("os_rollout"),
+            "{message}"
+        );
+        assert_eq!(
+            entry.details.get("rollout_id").map(String::as_str),
+            Some("os-test"),
+            "{message}"
+        );
+        assert!(message.contains("OS rollout os-test"), "{message}");
+        assert!(!message.contains("relish uncordon"), "{message}");
+    }
     wait_until(
         "two web replicas running after the rollout",
         Duration::from_secs(90),

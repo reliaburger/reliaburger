@@ -1195,6 +1195,17 @@ impl DrainStatus {
             || !self.job_chunks_running.is_empty()
             || self.awaiting_report
     }
+
+    /// The id of the OS rollout that owns this drain, or `None` for an
+    /// operator's. Every reader that words a drain asks this first: the
+    /// operator's ways on (`--force`, `relish uncordon`) aren't a
+    /// rollout's.
+    pub fn os_rollout_id(&self) -> Option<&str> {
+        match &self.owner {
+            DrainOwner::Operator => None,
+            DrainOwner::OsRollout { rollout_id } => Some(rollout_id),
+        }
+    }
 }
 
 /// The drain on `node` as the council's desired state has it at `now`, or
