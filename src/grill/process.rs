@@ -1366,8 +1366,9 @@ impl super::Grill for ProcessGrill {
     /// An owned host workload's cgroup v2 identity, where the owner's gate
     /// placed it in its instance's own cgroup (#3202). A Bun restart matches
     /// it against the namespace binding recorded at launch before it adopts
-    /// the app. `None` without owners, off rootful cgroup v2, and for a
-    /// launch that isn't running.
+    /// the app. `None` without owners, off rootful cgroup v2, for a launch
+    /// that isn't running, and while its gate hasn't reported joining the
+    /// cgroup.
     async fn workload_cgroup(&self, instance: &InstanceId) -> Result<Option<u64>, GrillError> {
         let Some(control) = &self.control else {
             return Ok(None);
@@ -1380,17 +1381,11 @@ impl super::Grill for ProcessGrill {
             .ok_or_else(|| GrillError::NotFound {
                 instance: instance.clone(),
             })?;
-        let OwnerPhase::Running { pid } = record.phase else {
-            return Ok(None);
-        };
         let control = control.clone();
-        let id = instance.clone();
-        tokio::task::spawn_blocking(move || {
-            control.workload_cgroup_id(&id, &record.launch.spec, pid)
-        })
-        .await
-        .map_err(|error| owner_error(instance, error))?
-        .map_err(|error| owner_error(instance, error))
+        tokio::task::spawn_blocking(move || control.workload_cgroup_id(&record))
+            .await
+            .map_err(|error| owner_error(instance, error))?
+            .map_err(|error| owner_error(instance, error))
     }
 
     async fn log_stem(&self, instance: &InstanceId) -> Option<PathBuf> {
