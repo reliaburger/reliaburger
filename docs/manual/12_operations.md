@@ -549,7 +549,10 @@ rolls with at least 1. A few things follow:
 - A node the drain is emptying isn't rolled in place. Its replicas reach the
   new version by moving: each replacement starts the new version on its new
   node. `relish history APP` and `relish wtf` say "waits for the drain of
-  NODE" while the rollout waits for that.
+  NODE" while the rollout waits for that. If an OS rollout owns the drain,
+  both name it, as that rollout ends the drain and `relish uncordon`
+  doesn't: the drain ends when the rollout lets go of the node, after its
+  reboot, if its update fails, or with `relish os abort`.
 - A replica that isn't moving is rolled where it is: one with no room
   anywhere else, or one on a node whose drain has timed out. The rollout
   doesn't wait for a drain that's stuck.
@@ -665,6 +668,31 @@ and that `relish uncordon` brings it back
 OS rollout or a fault also holds stays cordoned until that clears too, and the
 command says which. All three verbs need an unscoped admin token, like
 `relish decommission-node`.
+
+A drain an [OS rollout](17_appliance.md) started is the rollout's, not
+yours. `relish drain status` names it and ends with what the rollout does
+next, and `relish uncordon` doesn't end it:
+
+```text
+node-2: draining (started by OS rollout os-3, times out 2027-01-15T08:30:00Z)
+  moving   default/web replica 1: its replacement starts elsewhere first
+  blocked  default/db replica 0: keeps its data in a managed volume on this node
+OS rollout os-3 reboots node-2 once everything it waits for is off it, with what can't move still on it, and uncordons it after (`relish os status`)
+```
+
+If the drain runs out of time with work the rollout waits for, the rollout
+pauses, and it stays paused until you resume or abort it, even if the work
+moves a minute later. The last line then gives its ways on:
+
+```text
+OS rollout os-3 paused on node-2 when its drain ran out of time, and stays paused until you resume or abort it: `relish os status` shows the rollout; `relish os resume` carries on and gives the drain a fresh timeout, `relish os resume --skip-drain node-2` reboots the node without waiting on the drain (what still runs there goes down with the node), and `relish os abort` ends the rollout and its hold on the node
+```
+
+While the node updates, the line is `OS rollout os-3 is updating node-2,
+and uncordons it once it's back`, whatever the drain's own timeout says. In
+`-o json` the status carries `rollout_hold`, whose `state` is `draining`
+(with `waits`, false after `--skip-drain`), `stalled` or `updating`
+([updating the OS](17_appliance.md)).
 
 ### Rebooting nodes that aren't appliances
 
@@ -802,6 +830,33 @@ listed with its phase, and who asked for it when that wasn't the drain
 (`default__web-0 to node-1, active, requested by alice`). A drain that ends
 with a cold move under way says the move carries on: uncordoning a node
 doesn't cancel a move.
+
+An OS rollout's drains read back the same way, and each line says whose
+drain it is. None of them tells you to uncordon, because the rollout does
+that itself after the reboot:
+
+```text
+drain of node-2 for OS rollout os-3 started: 1 replica to move, 1 replica blocked
+default/db stays on node-2 through the reboot of OS rollout os-3: default__db-0 keeps its data in a managed volume there, so the drain doesn't move it and the rollout doesn't wait for it
+node-2 is drained after 2m for OS rollout os-3: the rollout updates and reboots it, and uncordons it after (relish os status)
+drain of node-2 for OS rollout os-3 ended: the node was drained; the rollout no longer holds the node (relish os status)
+```
+
+A node with a blocked replica never reads `drained`: the rollout reboots it
+with the replica in place, and the drain's end says `ended with 1 replica
+blocked: what hadn't moved stays where it is`. If the rollout pauses on
+the drain's timeout, the line is a warning: `drain of node-2 for OS rollout
+os-3 timed out after 30m with 1 replica still to move: the rollout paused
+on it; the node stays cordoned and its drain carries on (relish os
+status)`. If the node drains after that, its `drained` line is a warning
+too, and says the rollout `paused on it when its drain timed out and stays
+paused: relish os resume carries on with the update`. A timeout that passes
+while the node updates is an info line (`the rollout is updating the node
+and no longer waits on its drain`), and so is one after `--skip-drain`.
+`relish os resume` records no end for the old drain: the new run's reads
+`started again`. In `-o json` every `drain` event's details carry `owner`
+(`operator` or `os_rollout`) and, for a rollout's, `rollout_id` and
+`rollout_hold` (`draining`, `stalled` or `updating`).
 
 A released move doesn't hold the drain, so the node can read `drained` with
 one. The `drained` line is then a warning, and so is the drain's end, and

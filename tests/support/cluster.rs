@@ -921,7 +921,9 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             None,
             None,
             api_port,
-            None,
+            // The node's own ring, so a test can read the timeline back
+            // through the API (#661).
+            Some(Arc::clone(&event_store)),
             None,
             // The leader reads rollout progress from these (#692).
             Some(aggregated_rx.clone()),

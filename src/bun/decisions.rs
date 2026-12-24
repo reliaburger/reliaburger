@@ -205,7 +205,9 @@ pub const RULES: &[DecisionRule] = &[
         kind: DecisionKind::Placement,
         meaning: "the app keeps its data on a draining node, in a managed volume or a host \
                   path, so the drain doesn't move its replica: it stays and blocks the drain \
-                  until `relish drain --force` stops it or `relish uncordon` ends the drain",
+                  until `relish drain --force` stops it or `relish uncordon` ends the drain. \
+                  Under an OS rollout's drain it's an info line, not a warning: the replica \
+                  stays on the node through the reboot and the rollout doesn't wait for it",
         evidence: &[
             (
                 "<instance>",

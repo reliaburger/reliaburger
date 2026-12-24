@@ -269,13 +269,13 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "drain-blocked",
         severities: WARNING,
-        meaning: "a node is draining (`relish drain`) and workloads on it can't move: each keeps its data in a managed volume or a host path on the node. A drain never stops them by itself, so it can't finish until someone forces it or gives it up. It lists each blocked workload with its reason (`managed_volume`, `host_path`) and what else is left",
+        meaning: "a node is draining (`relish drain`) and workloads on it can't move: each keeps its data in a managed volume or a host path on the node. A drain never stops them by itself, so it can't finish until someone forces it or gives it up. It lists each blocked workload with its reason (`managed_volume`, `host_path`) and what else is left. An OS rollout's drain never raises it: the rollout doesn't wait for such a workload, which stays on the node through the reboot",
         thresholds: &[],
     },
     FindingKind {
         id: "drain-timed-out",
         severities: WARNING,
-        meaning: "a drain's timeout passed with work left on the node. The timeout stops nothing: the node stays cordoned, what can move carries on, and the finding lists what's left",
+        meaning: "a drain's timeout passed with work left on the node. The timeout stops nothing: the node stays cordoned, what can move carries on, and the finding lists what's left. For an OS rollout's drain it's raised while the rollout is paused on the node, which it stays until someone resumes or aborts it, even after the work it timed out on has gone: the next step is `relish os resume`, `relish os resume --skip-drain NODE` or `relish os abort`, never `relish uncordon`. A timeout that passes while the rollout is updating the node, or with only workloads that can't move left, raises nothing",
         thresholds: &[],
     },
     FindingKind {
@@ -299,7 +299,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "drain-move-stuck",
         severities: WARNING,
-        meaning: "a cold move a drain waits on has sat in one phase for longer than the leader allows before it cancels the move (before activation) or holds it for recovery (after). The leader times a move from when it first saw it, so a change of leader starts the clock again",
+        meaning: "a cold move a drain waits on has had no progress recorded for longer than the leader allows its phase before it cancels the move (before activation) or holds it for recovery (after). A move's clock restarts when its phase changes and when the leader records progress (a volume's copy, or the hashing before it), and a change of leader starts the leader's own count again",
         thresholds: &[
             Threshold {
                 constant: "PREPARE_DEADLINE_MS",
