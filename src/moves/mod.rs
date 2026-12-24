@@ -33,6 +33,8 @@ pub mod types;
 pub mod volume;
 
 #[cfg(test)]
+mod hashing_tests;
+#[cfg(test)]
 mod model_tests;
 
 pub use types::{

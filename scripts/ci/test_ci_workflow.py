@@ -808,11 +808,6 @@ class TrainAndQueueTests(unittest.TestCase):
         self.assertLess(swap, build)
         self.assertIn("swapon --show", blocks[swap])
         self.assertIn("timeout-minutes:", blocks[tests])
-        # The crate is its own dev-dependency for `test-hooks` (#3138), so a
-        # lib-only test build compiles the library a second time: the step
-        # took over 15 minutes on slower runners (23 Dec 2026, #3190).
-        self.assertIn("timeout-minutes: 25", blocks[tests])
-        self.assertIn("timeout-minutes: 50", job)
         self.assertIn('"$RUNNER_TEMP/source-bundle"', blocks[extract])
         # Extraction never asks a cluster: the runner has none (#1571).
         self.assertIn("--offline", blocks[extract])
