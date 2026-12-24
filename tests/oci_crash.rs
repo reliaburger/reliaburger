@@ -11,6 +11,10 @@ use reliaburger::relish::client::BunClient;
 
 #[path = "support/bun_process.rs"]
 mod bun_process;
+// What the host-reboot case compares; the portable suite tests it (#3200).
+#[cfg(feature = "ebpf")]
+#[path = "support/discovery_obligations.rs"]
+mod discovery_obligations;
 #[path = "support/fixture_dir.rs"]
 mod fixture_dir;
 // `bun_process` includes `root_processes.rs` itself (#3017).
@@ -2063,12 +2067,16 @@ async fn actual_bun_kernel_discovery_host_reboot() {
             let reference: reliaburger::grill::runc_intent::NetworkReference =
                 serde_json::from_value(proof["reference"].clone()).unwrap();
             assert!(!reliaburger::grill::netns::namespace_path(&reference.instance_id).exists());
+            // Bun isn't running yet, so this is the file as the power cut
+            // left it. Prepare's copy raced the first health probe, whose
+            // result isn't an obligation (#3200).
+            let after_cut: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(root.join("data/discovery/discovery.json")).unwrap(),
+            )
+            .unwrap();
             assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(
-                    &std::fs::read(root.join("data/discovery/discovery.json")).unwrap()
-                )
-                .unwrap(),
-                proof["discovery"],
+                discovery_obligations::durable_obligations(&after_cut),
+                discovery_obligations::durable_obligations(&proof["discovery"]),
                 "reboot erased durable discovery obligations"
             );
             let mut node = Node::start(root).await;

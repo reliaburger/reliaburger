@@ -29,6 +29,10 @@ use cluster_support::task_harness;
 // Hollow nodes for the fleet harness; `tests/hollow_nodes.rs` runs fleets.
 #[path = "../support/hollow.rs"]
 mod hollow;
+// The reboot lane's comparison, which only a rebootable VM runs (#3200); its
+// own tests run here.
+#[path = "../support/discovery_obligations.rs"]
+mod discovery_obligations;
 // Seeds whole-pass admission entries the way a planner commits them.
 mod admission_fixture;
 // Judges what requests wrote, apart from the leader loop's cron clock (#1331).
