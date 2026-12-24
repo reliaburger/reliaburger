@@ -2592,10 +2592,8 @@ struct HistoryOutput<'a> {
 
 /// One line per node a rollout waits on, naming the remedy: a step held
 /// by a node out of the cluster (#3082), or a node a drain is emptying
-/// (#3098). Empty when there's none.
-// TODO(#661): `relish uncordon` doesn't end a drain an OS rollout owns.
-// `RolloutWait` names the node and not the drain's owner, so this line
-// can't tell; `relish wtf` looks the drain up in the cordons it has read.
+/// (#3098). Empty when there's none. A drain an OS rollout owns isn't
+/// ended by `relish uncordon` (#661), so its line points at the rollout.
 fn render_rollout_waits(waits: &[crate::cluster::rollout::RolloutWait]) -> String {
     use crate::cluster::rollout::RolloutWaitReason;
     waits
@@ -2603,11 +2601,20 @@ fn render_rollout_waits(waits: &[crate::cluster::rollout::RolloutWait]) -> Strin
         .map(|wait| {
             let node = &wait.node;
             if wait.reason == RolloutWaitReason::Drain {
+                let way_on = match &wait.os_rollout {
+                    None => format!(
+                        "says what's left, and `relish uncordon {node}` rolls them where \
+                         they are"
+                    ),
+                    Some(rollout_id) => format!(
+                        "says what's left and what OS rollout {rollout_id}, whose drain it \
+                         is, does next (`relish os status`)"
+                    ),
+                };
                 return format!(
                     "rollout {} waits for the drain of {node} (started {}): its replicas \
                      reach the new version by moving off it; `relish drain status {node}` \
-                     says what's left, and `relish uncordon {node}` rolls them where they \
-                     are\n",
+                     {way_on}\n",
                     wait.rollout,
                     rfc3339(wait.granted_at_unix_ms / 1000).unwrap_or_else(|| "-".to_string())
                 );
@@ -6169,6 +6176,7 @@ mod tests {
             rollout: 4,
             granted_at_unix_ms: 0,
             reason: Default::default(),
+            os_rollout: None,
         }]);
         assert!(text.starts_with("rollout 4 waits on node-2, which is out of the cluster"));
         assert!(text.contains("relish decommission-node node-2"));
@@ -6179,12 +6187,31 @@ mod tests {
             rollout: 4,
             granted_at_unix_ms: 0,
             reason: crate::cluster::rollout::RolloutWaitReason::Drain,
+            os_rollout: None,
         }]);
         assert!(
             text.starts_with("rollout 4 waits for the drain of node-3"),
             "{text}"
         );
         assert!(text.contains("relish drain status node-3"));
+        assert!(text.contains("`relish uncordon node-3` rolls them where they are"));
+        // #661: `relish uncordon` doesn't end an OS rollout's drain.
+        let text = super::render_rollout_waits(&[crate::cluster::rollout::RolloutWait {
+            node: "node-3".into(),
+            rollout: 4,
+            granted_at_unix_ms: 0,
+            reason: crate::cluster::rollout::RolloutWaitReason::Drain,
+            os_rollout: Some("os-3".into()),
+        }]);
+        assert!(
+            text.ends_with(
+                "its replicas reach the new version by moving off it; `relish drain status \
+                 node-3` says what's left and what OS rollout os-3, whose drain it is, does \
+                 next (`relish os status`)\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("uncordon"), "{text}");
     }
 
     #[test]

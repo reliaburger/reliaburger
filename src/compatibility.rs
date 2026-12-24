@@ -584,6 +584,12 @@ pub struct Compatibility {
 /// required `owner` (`DrainOwner`), which `DrainStatus` carries too, in
 /// `GET /v1/nodes/{node}/drain` (relayed from the leader) and `relish
 /// drain status -o json`. An older node can't read them.
+/// What a rollout is doing with a node it drains (#661, the review of
+/// #3196): `DrainStatus` gains `rollout_hold` (`RolloutHold`), in the same
+/// relayed `GET /v1/nodes/{node}/drain`, and `RolloutWait` gains
+/// `os_rollout`, in the app views and deploy history a leader answers.
+/// Both are computed on demand and never stored, and both are left out
+/// when there's nothing to say, so an operator's drain reads as before.
 /// A sidecar's own health check (#1315, #3089): `health` on `SidecarSpec`,
 /// in every applied config the council stores and every app spec nodes
 /// exchange, and `not_ready`, a new `SidecarState` in `/v1/status`

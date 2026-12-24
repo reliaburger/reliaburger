@@ -65,6 +65,16 @@
 //! worded by owner, and a rollout's never sends the operator to `relish
 //! uncordon` or `--force`.
 //!
+//! What the rollout is doing with the node isn't something a drain's own
+//! fields can say: its pause is latched in the rollout's record and
+//! outlives the work that caused it, and a node that's rebooting reads, to
+//! its drain, as one that stopped reporting. So the status carries the
+//! rollout's hold ([`RolloutHold`]: draining, stalled, updating), and a
+//! rollout's `timed_out` and `drained` are worded by it. A `timed_out` is
+//! held back while the rollout still reads as waiting
+//! ([`rollout_still_deciding`]); the details key `rollout_hold` says which
+//! hold an event was worded by.
+//!
 //! The details of a drain's own life are built here by hand, not through
 //! [`Decision`], so nothing clips them but this module: every list names
 //! its first [`NAMES_LISTED`] and counts the rest ([`capped`]).
@@ -79,6 +89,7 @@ use crate::bun::decisions::Decision;
 use crate::bun::events::{EventKind, EventSeverity};
 use crate::meat::types::AppId;
 use crate::moves::{MoveId, MovePhase};
+use crate::os::rollout::RolloutHold;
 
 /// The `details` key that says which change a `drain` event records.
 pub const CHANGE_KEY: &str = "change";
@@ -284,7 +295,10 @@ impl DrainObserver {
                 events.push(stalled_event(status, &newly_stalled, &next.apps));
             }
             match status.phase {
-                DrainPhase::TimedOut if !next.said_timed_out => {
+                // A rollout's drain says "timed out" once the rollout has
+                // acted on it, as what's true to say depends on which way
+                // it went: paused, or told the node to update.
+                DrainPhase::TimedOut if !next.said_timed_out && !rollout_still_deciding(status) => {
                     next.said_timed_out = true;
                     events.push(timed_out_event(status, &next.apps));
                 }
@@ -298,6 +312,15 @@ impl DrainObserver {
         }
         events
     }
+}
+
+/// Whether an OS rollout's drain is past its timeout while the rollout
+/// still reads as draining the node and waiting on it. The rollout's loop
+/// then pauses or tells the node to update within a tick (unless the
+/// council can't spare the node yet), and the timeline waits for that
+/// rather than guess which.
+fn rollout_still_deciding(status: &DrainStatus) -> bool {
+    status.rollout_hold == Some(RolloutHold::Draining { waits: true })
 }
 
 /// Whether two statuses are of the same drain record, not of a drain
@@ -567,6 +590,16 @@ fn life_details(
     ]);
     if let Some(rollout_id) = status.os_rollout_id() {
         details.insert("rollout_id".to_string(), rollout_id.to_string());
+    }
+    // Not on `ended`: the rollout holds the node no more, and a status
+    // from the tick before would say it does.
+    if let Some(hold) = status.rollout_hold.filter(|_| change != "ended") {
+        let hold = match hold {
+            RolloutHold::Draining { .. } => "draining",
+            RolloutHold::Stalled => "stalled",
+            RolloutHold::Updating => "updating",
+        };
+        details.insert("rollout_hold".to_string(), hold.to_string());
     }
     if !apps.is_empty() {
         details.insert("workloads".to_string(), workloads(apps));
@@ -861,31 +894,45 @@ fn timed_out_event(status: &DrainStatus, apps: &BTreeSet<AppId>) -> DrainEvent {
         .saturating_sub(status.started_at_unix_secs);
     let after = duration_words(timeout);
     let drain = drain_of(status);
-    // What a rollout does about its own drain's timeout is decided in
-    // `os::rollout::step`: it pauses when the drain still has work it
-    // waits for, and it never waits for what's blocked.
-    let (severity, message) = match status.os_rollout_id() {
-        None => (
+    // What a rollout did about its own drain's timeout is in its record
+    // (`os::rollout::step`), which the status carries as the hold: it
+    // paused, or it had told the node to update, or it was told not to
+    // wait. Only the pause needs a person.
+    let (severity, message) = match (status.os_rollout_id(), status.rollout_hold) {
+        (None, _) => (
             EventSeverity::Warning,
             format!(
                 "{drain} timed out after {after} with {left}: the node stays cordoned, the \
                  moves carry on and nothing blocked was stopped"
             ),
         ),
-        Some(_) if crate::os::rollout::waits_on(status) => (
+        (Some(_), Some(RolloutHold::Stalled)) => (
             EventSeverity::Warning,
             format!(
-                "{drain} timed out after {after} with {left}: the node stays cordoned and its \
-                 drain carries on, and the rollout pauses on it unless it was told not to \
-                 wait (relish os status)"
+                "{drain} timed out after {after} with {left}: the rollout paused on it; the \
+                 node stays cordoned and its drain carries on (relish os status)"
             ),
         ),
-        Some(_) => (
+        (Some(_), Some(RolloutHold::Updating)) => (
             EventSeverity::Info,
             format!(
-                "{drain} timed out after {after} with {left}: the rollout doesn't wait for \
-                 what's blocked, which stays on the node through the reboot (relish os status)"
+                "{drain} timed out after {after} with {left}: the rollout is updating the \
+                 node and no longer waits on its drain (relish os status)"
             ),
+        ),
+        (Some(_), Some(RolloutHold::Draining { waits: false })) => (
+            EventSeverity::Info,
+            format!(
+                "{drain} timed out after {after} with {left}: the rollout was told not to \
+                 wait on this drain (--skip-drain) and reboots the node with what's left \
+                 (relish os status)"
+            ),
+        ),
+        // Not said while the rollout still waits (`rollout_still_deciding`),
+        // and a drain its rollout doesn't hold promises nothing.
+        (Some(_), Some(RolloutHold::Draining { waits: true }) | None) => (
+            EventSeverity::Info,
+            format!("{drain} timed out after {after} with {left} (relish os status)"),
         ),
     };
     life_event(status, severity, message, details)
@@ -972,23 +1019,52 @@ fn drained_event(status: &DrainStatus, now_unix_secs: u64, apps: &BTreeSet<AppId
     let released = released_words(status, &mut details);
     let node = &status.node;
     let took_words = duration_words(took);
-    let message = match status.os_rollout_id() {
-        None => format!(
-            "{node} is drained after {took_words}: {forced}it stays cordoned until relish \
-             uncordon {node}{released}"
+    let rollout = format!(
+        "{node} is drained after {took_words} for OS rollout {}",
+        status.os_rollout_id().unwrap_or_default()
+    );
+    // What the rollout does with a drained node is in its record
+    // (`os::rollout::step`), read as the hold. `relish uncordon` is never
+    // the way on, and a rollout that paused on this drain stays paused.
+    let (severity, message) = match (status.os_rollout_id(), status.rollout_hold) {
+        (None, _) => (
+            released_severity(status),
+            format!(
+                "{node} is drained after {took_words}: {forced}it stays cordoned until relish \
+                 uncordon {node}{released}"
+            ),
         ),
-        // The rollout stages the update on a node whose drain has nothing
-        // left, and stops holding the node once it's back
-        // (`os::rollout::step`): `relish uncordon` isn't the way on.
-        Some(rollout_id) => format!(
-            "{node} is drained after {took_words} for OS rollout {rollout_id}: the rollout \
-             updates and reboots it, and uncordons it after (relish os status){released}"
+        (Some(_), Some(RolloutHold::Stalled)) => (
+            EventSeverity::Warning,
+            format!(
+                "{rollout}, but the rollout paused on it when its drain timed out and stays \
+                 paused: relish os resume carries on with the update (relish os \
+                 status){released}"
+            ),
+        ),
+        (Some(_), Some(RolloutHold::Updating)) => (
+            released_severity(status),
+            format!(
+                "{rollout}: the rollout is updating it, and uncordons it after (relish os \
+                 status){released}"
+            ),
+        ),
+        (Some(_), Some(RolloutHold::Draining { .. })) => (
+            released_severity(status),
+            format!(
+                "{rollout}: the rollout updates and reboots it, and uncordons it after \
+                 (relish os status){released}"
+            ),
+        ),
+        (Some(_), None) => (
+            released_severity(status),
+            format!("{rollout} (relish os status){released}"),
         ),
     };
     details.insert("duration_secs".to_string(), took.to_string());
     details.insert("forced_stops".to_string(), stopped.to_string());
     details.insert("stays".to_string(), status.stays.len().to_string());
-    life_event(status, released_severity(status), message, details)
+    life_event(status, severity, message, details)
 }
 
 /// The drain's record going away, with how things stood: `status` is the
@@ -1179,6 +1255,7 @@ mod tests {
             phase: DrainPhase::Draining,
             set_by: "alice".to_string(),
             owner: crate::cluster::drain::DrainOwner::Operator,
+            rollout_hold: None,
             started_at_unix_secs: 1_000,
             deadline_unix_secs: 1_000 + 1_800,
             force: false,
@@ -2294,6 +2371,7 @@ mod tests {
         status.owner = crate::cluster::drain::DrainOwner::OsRollout {
             rollout_id: "os-3".to_string(),
         };
+        status.rollout_hold = Some(RolloutHold::Draining { waits: true });
         status
     }
 
@@ -2319,13 +2397,20 @@ mod tests {
         draining.moving = vec![workload("web", 0)];
         let started = observer.observe(&one(draining.clone()), 1_001);
         draining.phase = DrainPhase::TimedOut;
-        let timed_out = observer.observe(&one(draining), 2_800);
-        let ended = observer.observe(&BTreeMap::new(), 2_900);
+        draining.rollout_hold = Some(RolloutHold::Stalled);
+        let timed_out = observer.observe(&one(draining.clone()), 2_800);
+        draining.rollout_hold = None;
+        let ended = observer.observe_with_ends(&BTreeMap::new(), &one(draining), 2_900);
         for event in [&started[0], &timed_out[0], &ended[0]] {
             assert_eq!(event.details["owner"], "os_rollout", "{}", event.message);
             assert_eq!(event.details["rollout_id"], "os-3");
             assert_eq!(event.details["set_by"], "OS rollout os-3");
         }
+        // How the rollout holds the node, for a program: the pause is in
+        // the rollout's record, and the event says it was read.
+        assert_eq!(started[0].details["rollout_hold"], "draining");
+        assert_eq!(timed_out[0].details["rollout_hold"], "stalled");
+        assert!(!ended[0].details.contains_key("rollout_hold"));
     }
 
     #[test]
@@ -2387,35 +2472,79 @@ mod tests {
     }
 
     /// The rollout pauses on a node whose drain runs out of time with work
-    /// it waits for, and the node stays cordoned (`os::rollout::step`).
+    /// it waits for (`os::rollout::step`), and the pause is in the
+    /// rollout's record. The timeline says "paused" once the record does,
+    /// not when the drain's own clock runs out: until then the rollout may
+    /// still tell the node to update instead.
     #[test]
-    fn a_rollouts_drain_that_times_out_says_the_rollout_pauses() {
+    fn a_rollouts_drain_that_times_out_says_paused_once_the_rollout_has() {
         let mut observer = leading();
         let mut draining = rollouts("n1");
         draining.moving = vec![workload("web", 0)];
         observer.observe(&one(draining.clone()), 1_001);
         draining.phase = DrainPhase::TimedOut;
-        let events = observer.observe(&one(draining), 2_800);
+        assert!(
+            observer.observe(&one(draining.clone()), 2_800).is_empty(),
+            "the rollout hasn't acted on the timeout yet"
+        );
+        draining.rollout_hold = Some(RolloutHold::Stalled);
+        let events = observer.observe(&one(draining.clone()), 2_801);
         assert_eq!(changes(&events), ["timed_out"]);
         assert_eq!(events[0].severity, EventSeverity::Warning);
         assert_eq!(
             events[0].message,
             "drain of n1 for OS rollout os-3 timed out after 30m with 1 replica still to move: \
-             the node stays cordoned and its drain carries on, and the rollout pauses on it \
-             unless it was told not to wait (relish os status)"
+             the rollout paused on it; the node stays cordoned and its drain carries on \
+             (relish os status)"
+        );
+        assert_no_operator_advice(&events);
+        assert!(observer.observe(&one(draining), 2_802).is_empty(), "once");
+    }
+
+    /// Review of #3196, H1: the move finishes at minute 31, and the
+    /// rollout stays paused until someone resumes it. The node reading as
+    /// drained mustn't say the rollout reboots it: nothing happens until
+    /// `relish os resume`.
+    #[test]
+    fn a_node_that_drains_after_the_rollout_paused_on_it_says_the_rollout_is_still_paused() {
+        let mut observer = leading();
+        let mut draining = rollouts("n1");
+        draining.moving = vec![workload("web", 0)];
+        observer.observe(&one(draining.clone()), 1_001);
+        draining.phase = DrainPhase::TimedOut;
+        draining.rollout_hold = Some(RolloutHold::Stalled);
+        observer.observe(&one(draining.clone()), 2_800);
+        draining.moving.clear();
+        draining.phase = DrainPhase::Drained;
+        let events = observer.observe(&one(draining), 2_860);
+        assert_eq!(changes(&events), ["drained"]);
+        assert_eq!(events[0].severity, EventSeverity::Warning);
+        assert_eq!(
+            events[0].message,
+            "n1 is drained after 31m for OS rollout os-3, but the rollout paused on it when \
+             its drain timed out and stays paused: relish os resume carries on with the \
+             update (relish os status)"
+        );
+        assert!(
+            !events[0].message.contains("reboots"),
+            "{}",
+            events[0].message
         );
         assert_no_operator_advice(&events);
     }
 
-    /// What's blocked doesn't hold a rollout, so a timeout that passes
-    /// with only that left isn't a warning: the node is rebooting, or
-    /// about to.
+    /// Review of #3196, M1: a node that's updating stops reporting, so its
+    /// drain reads as waiting for a report, and the reboot can outlast the
+    /// drain's timeout. The rollout is running, not paused: an info line.
     #[test]
-    fn a_rollouts_drain_that_times_out_with_only_blocked_work_is_no_warning() {
+    fn a_rollouts_drain_that_times_out_while_the_node_updates_is_no_warning() {
         let mut observer = leading();
         let mut draining = rollouts("n1");
         draining.blocked = vec![blocked("db", 0, Blocker::ManagedVolume)];
         observer.observe(&one(draining.clone()), 1_001);
+        draining.rollout_hold = Some(RolloutHold::Updating);
+        draining.awaiting_report = true;
+        assert!(observer.observe(&one(draining.clone()), 1_100).is_empty());
         draining.phase = DrainPhase::TimedOut;
         let events = observer.observe(&one(draining), 2_800);
         assert_eq!(changes(&events), ["timed_out"]);
@@ -2423,8 +2552,81 @@ mod tests {
         assert_eq!(
             events[0].message,
             "drain of n1 for OS rollout os-3 timed out after 30m with 1 replica blocked: the \
-             rollout doesn't wait for what's blocked, which stays on the node through the \
-             reboot (relish os status)"
+             rollout is updating the node and no longer waits on its drain (relish os status)"
+        );
+        assert!(
+            !events[0].message.contains("pause"),
+            "{}",
+            events[0].message
+        );
+    }
+
+    /// `relish os resume --skip-drain`: the rollout reboots the node
+    /// without waiting, so its drain's timeout pauses nothing.
+    #[test]
+    fn a_skipped_drain_that_times_out_says_the_rollout_was_told_not_to_wait() {
+        let mut observer = leading();
+        let mut draining = rollouts("n1");
+        draining.rollout_hold = Some(RolloutHold::Draining { waits: false });
+        draining.moving = vec![workload("web", 0)];
+        observer.observe(&one(draining.clone()), 1_001);
+        draining.phase = DrainPhase::TimedOut;
+        let events = observer.observe(&one(draining), 2_800);
+        assert_eq!(changes(&events), ["timed_out"]);
+        assert_eq!(events[0].severity, EventSeverity::Info);
+        assert_eq!(
+            events[0].message,
+            "drain of n1 for OS rollout os-3 timed out after 30m with 1 replica still to move: \
+             the rollout was told not to wait on this drain (--skip-drain) and reboots the \
+             node with what's left (relish os status)"
+        );
+    }
+
+    /// A node that turns out drained while it's updating (its last replica
+    /// stopped as it went down) isn't about to be rebooted: it is being.
+    #[test]
+    fn a_node_that_reads_drained_while_it_updates_says_the_rollout_is_updating_it() {
+        let mut observer = leading();
+        let mut draining = rollouts("n1");
+        draining.stopping = vec![workload("web", 0)];
+        observer.observe(&one(draining.clone()), 1_001);
+        draining.stopping.clear();
+        draining.phase = DrainPhase::Drained;
+        draining.rollout_hold = Some(RolloutHold::Updating);
+        let events = observer.observe(&one(draining), 1_120);
+        assert_eq!(
+            events[0].message,
+            "n1 is drained after 2m for OS rollout os-3: the rollout is updating it, and \
+             uncordons it after (relish os status)"
+        );
+    }
+
+    /// Review of #3196, L1, checked: `relish os resume` gives the stalled
+    /// node's drain to the new run in one council entry, so the record is
+    /// replaced, never gone. The timeline says "started again" under the
+    /// new id, and no `ended` at all.
+    #[test]
+    fn a_resumed_rollouts_drain_starts_again_and_the_old_one_records_no_end() {
+        let mut observer = leading();
+        let mut stalled = rollouts("n1");
+        stalled.moving = vec![workload("web", 0)];
+        stalled.phase = DrainPhase::TimedOut;
+        stalled.rollout_hold = Some(RolloutHold::Stalled);
+        observer.observe(&one(stalled.clone()), 2_800);
+        let mut resumed = stalled;
+        resumed.owner = crate::cluster::drain::DrainOwner::OsRollout {
+            rollout_id: "os-3-retry".to_string(),
+        };
+        resumed.set_by = "OS rollout os-3-retry".to_string();
+        resumed.started_at_unix_secs = 5_000;
+        resumed.deadline_unix_secs = 6_800;
+        resumed.phase = DrainPhase::Draining;
+        resumed.rollout_hold = Some(RolloutHold::Draining { waits: true });
+        let events = observer.observe(&one(resumed), 5_001);
+        assert_eq!(changes(&events), ["started"]);
+        assert_eq!(
+            events[0].message,
+            "drain of n1 for OS rollout os-3-retry started again: 1 replica to move"
         );
     }
 

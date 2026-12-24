@@ -1032,6 +1032,12 @@ pub struct DrainStatus {
     pub set_by: String,
     /// Whose drain it is: an operator's, or an OS rollout's (#661).
     pub owner: DrainOwner,
+    /// For an OS rollout's drain, how the rollout holds the node now
+    /// (draining, paused on the drain, or updating), from the rollout's
+    /// record. `None` for an operator's drain, and for a rollout's that the
+    /// rollout no longer holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollout_hold: Option<crate::os::rollout::RolloutHold>,
     /// When it started.
     pub started_at_unix_secs: u64,
     /// When it times out.
@@ -1359,6 +1365,7 @@ pub fn status(
         phase: DrainPhase::Draining,
         set_by: record.set_by.clone(),
         owner: record.owner.clone(),
+        rollout_hold: rollout_hold(desired, node, record),
         started_at_unix_secs: record.started_at_unix_secs,
         deadline_unix_secs: record.deadline_unix_secs(),
         force: record.force,
@@ -1395,6 +1402,24 @@ pub fn status(
         DrainPhase::Draining
     };
     Some(status)
+}
+
+/// How the OS rollout that owns `record` holds `node` now, by the
+/// council's rollout record: `None` for an operator's drain, and when the
+/// rollout in the council isn't the one that owns the drain.
+fn rollout_hold(
+    desired: &crate::council::types::DesiredState,
+    node: &str,
+    record: &DrainRecord,
+) -> Option<crate::os::rollout::RolloutHold> {
+    let DrainOwner::OsRollout { rollout_id } = &record.owner else {
+        return None;
+    };
+    desired
+        .os_rollout
+        .as_ref()
+        .filter(|rollout| &rollout.rollout_id == rollout_id)?
+        .hold_on(node)
 }
 
 /// The replicas a forced drain of `node` stops: every replica there whose
@@ -2455,6 +2480,58 @@ mod tests {
         ];
         // Four replicas, two here, max_unavailable = 1: one may stop now.
         assert_eq!(releasable(&leaving, 2, 3, 0), BTreeSet::from([1]));
+    }
+
+    /// Review of #3196: the status carries how the owning rollout holds
+    /// the node, from the council's rollout record, and only that
+    /// rollout's.
+    #[test]
+    fn a_rollouts_drain_says_how_the_rollout_holds_the_node() {
+        use crate::os::rollout::{OsNodePhase, OsRolloutPhase, RolloutHold};
+        let mut desired = crate::council::types::DesiredState::default();
+        draining(&mut desired, "n1", false);
+        let hold = |desired: &crate::council::types::DesiredState| {
+            status(desired, "n1", 0, Some(NodeActivity::default()))
+                .unwrap()
+                .rollout_hold
+        };
+        let mut rollout = crate::os::rollout::plan(
+            "os-1",
+            "2026.42.0",
+            "u",
+            "n3",
+            vec![("n1".into(), "n1".into(), false, "2026.41.0".into())],
+            0,
+        );
+        rollout.nodes[0].phase = OsNodePhase::Draining;
+        desired.os_rollout = Some(rollout);
+        assert_eq!(hold(&desired), None, "an operator's drain");
+        assert!(
+            serde_json::to_value(status(&desired, "n1", 0, None).unwrap())
+                .unwrap()
+                .get("rollout_hold")
+                .is_none(),
+            "left out of an operator's JSON"
+        );
+
+        desired.drains.get_mut("n1").unwrap().owner = DrainOwner::OsRollout {
+            rollout_id: "os-1".into(),
+        };
+        assert_eq!(hold(&desired), Some(RolloutHold::Draining { waits: true }));
+        let json = serde_json::to_value(status(&desired, "n1", 0, None).unwrap()).unwrap();
+        assert_eq!(json["rollout_hold"]["state"], "draining");
+        assert_eq!(json["rollout_hold"]["waits"], true);
+
+        let rollout = desired.os_rollout.as_mut().unwrap();
+        rollout.nodes[0].phase = OsNodePhase::DrainStalled { reason: "x".into() };
+        rollout.phase = OsRolloutPhase::Paused { reason: "x".into() };
+        assert_eq!(hold(&desired), Some(RolloutHold::Stalled));
+
+        // Another run's record isn't this drain's rollout.
+        desired.os_rollout.as_mut().unwrap().rollout_id = "os-1-retry".into();
+        assert_eq!(hold(&desired), None);
+        desired.os_rollout = None;
+        assert_eq!(hold(&desired), None);
     }
 
     /// #3120's `wtf` tells an OS rollout's drain from an operator's, so

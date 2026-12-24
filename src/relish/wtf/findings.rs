@@ -275,7 +275,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "drain-timed-out",
         severities: WARNING,
-        meaning: "a drain's timeout passed with work left on the node. The timeout stops nothing: the node stays cordoned, what can move carries on, and the finding lists what's left. For an OS rollout's drain it's raised only when work the rollout waits for is left (not when only workloads that can't move are): the rollout has paused on the node, and the next step is `relish os resume`, `relish os resume --skip-drain NODE` or `relish os abort`, never `relish uncordon`",
+        meaning: "a drain's timeout passed with work left on the node. The timeout stops nothing: the node stays cordoned, what can move carries on, and the finding lists what's left. For an OS rollout's drain it's raised while the rollout is paused on the node, which it stays until someone resumes or aborts it, even after the work it timed out on has gone: the next step is `relish os resume`, `relish os resume --skip-drain NODE` or `relish os abort`, never `relish uncordon`. A timeout that passes while the rollout is updating the node, or with only workloads that can't move left, raises nothing",
         thresholds: &[],
     },
     FindingKind {

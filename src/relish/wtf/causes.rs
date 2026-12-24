@@ -326,6 +326,8 @@ const CAUSED_BY_A_FORCED_DRAIN: &[&str] = &["no-backends", "under-replicated"];
 ///
 /// An OS rollout's drain never gets here (#661): it's never forced, so it
 /// stops nothing, and `relish uncordon` is advice for an operator's only.
+/// (A rollout's drain can still carry the `drain-move-*` findings: a drain
+/// lists every activated move off its node, an operator's included.)
 pub(super) fn relate_to_forced_drains(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(cordons) = inputs.cluster.cordons.value() else {
         return;
