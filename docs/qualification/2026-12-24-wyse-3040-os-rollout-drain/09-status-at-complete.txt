@@ -1,0 +1,39 @@
+No OS rollout in progress. The last one:
+
+OS rollout os-2026.52.860-1798147086 to 2026.52.860: complete
+
+NODE                 ROLE     FROM         PHASE
+wyse-2               council  2026.52.859  done
+wyse-3               council  2026.52.859  done
+wyse-1               council  2026.52.859  done
+-- wyse-1
+error: API error (status 404): {"error":"wyse-1 isn't being drained (relish drain wyse-1 starts one)"}
+-- wyse-2
+error: API error (status 404): {"error":"wyse-2 isn't being drained (relish drain wyse-2 starts one)"}
+-- wyse-3
+error: API error (status 404): {"error":"wyse-3 isn't being drained (relish drain wyse-3 starts one)"}
+Reliaburger diagnosis: wyse (3 nodes)
+collected at unix 1798147717
+
+CHECK                STATUS    SUMMARY
+nodes                ok
+builds               ok
+os                   ok
+council              ok
+faults               ok
+disks                ok
+certificates         ok
+registry             ok
+tokens               ok
+environment          ok
+namespace-isolation  ok
+backups              ok
+crashloops           ok
+orphaned-workloads   ok
+services             ok
+replicas             ok
+deploys              ok
+alerts               ok
+cpu-throttling       ok
+
+Summary: 0 critical, 0 warning, 0 unknown, 19 OK

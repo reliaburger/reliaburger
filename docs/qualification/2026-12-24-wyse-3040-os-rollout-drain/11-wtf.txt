@@ -1,0 +1,25 @@
+Reliaburger diagnosis: wyse (3 nodes)
+collected at unix 1798148017
+
+CHECK                STATUS    SUMMARY
+nodes                ok
+builds               ok
+os                   ok
+council              ok
+faults               ok
+disks                ok
+certificates         ok
+registry             ok
+tokens               ok
+environment          ok
+namespace-isolation  ok
+backups              ok
+crashloops           ok
+orphaned-workloads   ok
+services             ok
+replicas             ok
+deploys              ok
+alerts               ok
+cpu-throttling       ok
+
+Summary: 0 critical, 0 warning, 0 unknown, 19 OK

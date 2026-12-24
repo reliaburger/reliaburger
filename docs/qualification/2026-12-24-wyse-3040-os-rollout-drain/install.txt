@@ -1,0 +1,52 @@
+Install and claim, 24 December 2026 (UTC): lines quoted from the lab's 00-laptop.log,
+01-netboot.log and 02-claim.log. MACs, UUIDs, claim keys and the home directory are
+replaced with placeholders. The two longer logs are not in this folder; lines left out
+are marked [...].
+
+== 00-laptop.log (whole)
+### 2026-12-24T16:50:57Z [laptop] fetch appliance run 51612491776
+### 2026-12-24T16:54:10Z [laptop] build commit c674a95b1; relish built from it in ~/github/rb-wt/wyse (CARGO_TARGET_DIR ~/github/rb-wt/target-wyse)
+relish 0.4.0 (c674a95)
+### 2026-12-24T20:50:58Z [laptop] reboot the units into the installer (BootNext = IP4, so disk-first units network-boot)
+### 2026-12-24T20:58:03Z [laptop] wyse-1 installed: unclaimed on the LAN (relish machines) after 364 s
+### 2026-12-24T20:58:06Z [laptop] wyse-2 installed: unclaimed on the LAN (relish machines) after 3 s
+### 2026-12-24T20:58:09Z [laptop] wyse-3 installed: unclaimed on the LAN (relish machines) after 3 s
+### 2026-12-24T20:58:09Z [laptop] marked installed: restart netboot only with start-netboot.sh (no wipe)
+
+== 01-netboot.log (the start and the three wipes)
+### 2026-12-24T20:47:40Z [maintainer] netboot started (INSTALL: --reinstall --wipe)
+[...]
+20:54:43 log <mac>: [  176.440976] install[351]: reliaburger-install: relish netboot says wipe /dev/mmcblk0
+20:54:43 log <mac>: [  179.213442] install[338]: reliaburger-install: relish netboot says wipe /dev/mmcblk0
+20:54:45 log <mac>: [  176.991230] install[339]: reliaburger-install: relish netboot says wipe /dev/mmcblk0
+[...]
+
+== 02-claim.log
+### 2026-12-24T20:58:29Z [laptop] claim with --trust-lan (isolated lab)
+error: 10.77.0.11:9119: error sending request for url (https://10.77.0.11:9119/v1/claim)
+### 2026-12-24T20:59:04Z [laptop] post-claim checks
+[...]
+### 2026-12-24T21:10:59Z [laptop] claim with --trust-lan (isolated lab)
+<mac> at 10.77.0.11 (x86_64): claim key <claim-key>
+<mac> at 10.77.0.12 (x86_64): claim key <claim-key>
+<mac> at 10.77.0.13 (x86_64): claim key <claim-key>
+[...]
+  wyse-1 (<mac> at 10.77.0.11): claimed
+  wyse-2 (<mac> at 10.77.0.12): claimed
+  wyse-3 (<mac> at 10.77.0.13): claimed
+cluster wyse created in ~/wyse-lab/lab-v0.4.1c/cluster
+[...]
+  wyse-1: up
+  wyse-2: up
+  wyse-3: up
+### 2026-12-24T21:11:25Z [laptop] post-claim checks
+NODE                 ADDRESS                STATE            COUNCIL  LEADER  VERSION      CPU   MEM  DISK  ALLOCATED
+wyse-1               10.77.0.11:9443        alive            yes      yes     v0.4.0        8%   28%    1%  cpu 0% mem 0%
+wyse-2               10.77.0.12:9443        alive            yes      -       v0.4.0        7%   30%    1%  cpu 0% mem 0%
+wyse-3               10.77.0.13:9443        alive            yes      -       v0.4.0        7%   27%    1%  cpu 0% mem 0%
+[...]
+Summary: 0 critical, 0 warning, 0 unknown, 19 OK
+10.77.0.11 hostname=wyse-1 IMAGE_VERSION="2026.52.859" bun=bun 0.4.0 (c674a95) bootorder=0000,0003,0004 wdt= runtimewdt=20s
+10.77.0.12 hostname=wyse-2 IMAGE_VERSION="2026.52.859" bun=bun 0.4.0 (c674a95) bootorder=0000,0003,0006 wdt= runtimewdt=20s
+10.77.0.13 hostname=wyse-3 IMAGE_VERSION="2026.52.859" bun=bun 0.4.0 (c674a95) bootorder=0001,0000,0003,0006 wdt= runtimewdt=20s
+[...]
