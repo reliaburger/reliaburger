@@ -1173,9 +1173,9 @@ the 0.4.1 one, and `relish cluster import DIR --key FILE`. The export format
 hasn't changed (`format = 1`), and 0.4.1's import reads what 0.4.0's
 `relish` writes. What the export leaves out is the same list as before:
 tokens (so an agent token's fault grant too), deploy history, volume data,
-job runs and the rest, which `manifest.toml` names. Cordons and drains
-don't cross either. They belong to the old cluster's nodes, and the new
-cluster's nodes start uncordoned. A cluster on a `release-0-4-1` nightly
+job runs and the rest, which `manifest.toml` names. Cordons, drains and
+moves don't cross either. They belong to the old cluster's nodes, and the
+new cluster's nodes start uncordoned. A cluster on a `release-0-4-1` nightly
 (a soak, the lab, staging) needs a fresh cluster too: records from earlier
 nightlies don't decode.
 
@@ -1197,7 +1197,10 @@ Things to check before you start the fresh cluster:
   apps ride the reboot as before. A drain unfinished after 30 minutes
   pauses the rollout with the node still cordoned. `relish os resume` gives
   it another 30 minutes, and `relish os resume --skip-drain NODE` reboots
-  that node without waiting
+  that node without waiting. The rollout's drain is the rollout's: `relish
+  uncordon` ends your own drain on that node and leaves the rollout's in
+  place, `relish os abort` ends it, and `relish drain status` and `relish
+  wtf` say which of the two you're looking at
   ([#661](https://github.com/reliaburger/reliaburger/issues/661)).
 - **A Bun upgrade no longer drains.** Its cordon keeps new work off the
   node and leaves running work alone, where 0.4.0 moved replicas away
@@ -1213,14 +1216,25 @@ Things to check before you start the fresh cluster:
   one-replica-per-node app still rolls one node at a time; a larger number
   now rolls that many nodes at once, so check any app that sets one
   ([#1776](https://github.com/reliaburger/reliaburger/issues/1776)).
+- **A drain moves volumes only when asked.** `relish drain` leaves an app
+  with a managed volume where it is and lists it as blocked. `relish drain
+  --move-volumes` moves it cold: the replica is stopped for the length of
+  its copy. OS rollouts never move volumes
+  ([#657](https://github.com/reliaburger/reliaburger/issues/657)).
 - **Moving a volume needs node certificates.** `relish move` carries a
-  plain-directory volume with its replica only over node certificates: on a
+  volume (a plain directory, loop-ext4 or Btrfs) with its replica only over
+  node certificates: on a
   cluster without them the council refuses the move, and a source answers
   403 to a target with no peer certificate. On a development cluster,
   `[security] allow_insecure_volume_transfer = true` on every node lets
   volumes travel without TLS. It's off by default; never set it on a
-  network you don't trust
-  ([#657](https://github.com/reliaburger/reliaburger/issues/657)).
+  network you don't trust. A move carries file contents, checked by
+  SHA-256, and modes without their setuid and setgid bits; it doesn't carry
+  extended attributes, ACLs or modification times. A copy slower than
+  64 KiB a second is cancelled before the target takes over, and the source
+  runs the replica again
+  ([#657](https://github.com/reliaburger/reliaburger/issues/657),
+  [#3138](https://github.com/reliaburger/reliaburger/issues/3138)).
 - **The perimeter fails closed.** If a node's firewall perimeter never
   loads, a launch that publishes a host port inside `port_range` waits
   30 seconds for it and then fails, where 0.4.0 ran it with a warning. The
@@ -1247,12 +1261,24 @@ emptying of the app). The last two are left out when empty.
 [#3082](https://github.com/reliaburger/reliaburger/issues/3082)).
 
 `relish drain status -o json` (and `GET /v1/nodes/{node}/drain`) is new.
+`owner` says whose drain it is (`{"kind": "operator"}` or `{"kind":
+"os_rollout", "rollout_id": "..."}`), and a rollout's drain carries
+`rollout_hold` while the rollout holds the node. `moving_cold` lists the
+replicas a move carries off the node, and a replica stays there until its
+move completes; `released` lists moves released after they activated,
+which don't hold the drain.
 Wait for its `phase` to read `drained`, not for its lists to empty:
 `job_chunks_running` lists each run whose chunks the node still runs
 (`batch_id`, `job`, `chunks`), and while the leader can't vouch for the
 node's report or its count, `awaiting_report` is `true` and that list is
 empty. Unknown is never zero
 ([#3098](https://github.com/reliaburger/reliaburger/issues/3098)).
+
+Controllers that read `GET /v1/events` see four new kinds: `cordon`,
+`drain`, `move` and `orphaned-workload`. An event may carry a `recorder`,
+the node that recorded it, left out when empty
+([#659](https://github.com/reliaburger/reliaburger/issues/659),
+[#3102](https://github.com/reliaburger/reliaburger/issues/3102)).
 
 #### The crossing in the gate
 
