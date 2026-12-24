@@ -992,6 +992,11 @@ pub struct RolloutWait {
     /// Why it waits.
     #[serde(default, skip_serializing_if = "RolloutWaitReason::is_node_absent")]
     pub reason: RolloutWaitReason,
+    /// For a drain, the id of the OS rollout that owns it (#661): that
+    /// rollout ends the drain, not `relish uncordon`. `None` for an
+    /// operator's drain and for an absent node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os_rollout: Option<String>,
 }
 
 /// Everything `app_id`'s rollout in flight waits on: the steps held by
@@ -1008,11 +1013,22 @@ pub fn rollout_waits(
     let mut waits = steps_waiting_on_absent_nodes(rollouts, live);
     if let Some(active) = rollouts.and_then(|rollouts| rollouts.active.as_ref()) {
         let emptied = crate::cluster::drain::nodes_being_emptied(desired, app_id, now_unix_secs);
-        waits.extend(emptied.into_iter().map(|(node, started)| RolloutWait {
-            node,
-            rollout: active.id,
-            granted_at_unix_ms: started.saturating_mul(1000),
-            reason: RolloutWaitReason::Drain,
+        waits.extend(emptied.into_iter().map(|(node, started)| {
+            RolloutWait {
+                os_rollout: desired
+                    .drains
+                    .get(&node)
+                    .and_then(|record| match &record.owner {
+                        crate::cluster::drain::DrainOwner::Operator => None,
+                        crate::cluster::drain::DrainOwner::OsRollout { rollout_id } => {
+                            Some(rollout_id.clone())
+                        }
+                    }),
+                node,
+                rollout: active.id,
+                granted_at_unix_ms: started.saturating_mul(1000),
+                reason: RolloutWaitReason::Drain,
+            }
         }));
     }
     waits
@@ -1035,6 +1051,7 @@ pub fn steps_waiting_on_absent_nodes(
             rollout: active.id,
             granted_at_unix_ms: step.granted_at_unix_ms,
             reason: RolloutWaitReason::NodeAbsent,
+            os_rollout: None,
         })
         .collect()
 }
@@ -2504,6 +2521,7 @@ mod tests {
                 rollout: 1,
                 granted_at_unix_ms: 1,
                 reason: Default::default(),
+                os_rollout: None,
             }]
         );
         let everyone: std::collections::HashSet<String> =

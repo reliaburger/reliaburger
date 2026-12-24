@@ -17,6 +17,7 @@ use super::client::BunClient;
 use super::{OutputFormat, RelishError};
 use crate::cluster::cordon::NodeCordon;
 use crate::cluster::drain::{DrainPhase, DrainStatus, RunningChunks};
+use crate::os::rollout::RolloutHold;
 
 /// How often `relish drain` reads the status while it waits.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -460,9 +461,67 @@ pub fn render_status(status: &DrainStatus) -> String {
     text
 }
 
-/// What the operator does next.
+/// What happens next to a drain OS rollout `rollout_id` owns, which is the
+/// rollout's doing, not the operator's (#661). It's worded by how the
+/// rollout holds the node ([`RolloutHold`], from the rollout's record), not
+/// by what the drain has left: a rollout that paused on the drain stays
+/// paused after the work has gone, and one that's updating the node is
+/// past waiting. `relish wtf` says it in the same words.
+pub(crate) fn rollout_way_on(status: &DrainStatus, rollout_id: &str) -> String {
+    let node = &status.node;
+    match status.rollout_hold {
+        Some(RolloutHold::Stalled) => format!(
+            "OS rollout {rollout_id} paused on {node} when its drain ran out of time, and \
+             stays paused until you resume or abort it: `relish os status` shows the \
+             rollout; `relish os resume` carries on and gives the drain a fresh timeout, \
+             `relish os resume --skip-drain {node}` reboots the node without waiting on the \
+             drain (what still runs there goes down with the node), and `relish os abort` \
+             ends the rollout and its hold on the node"
+        ),
+        Some(RolloutHold::Updating) => format!(
+            "OS rollout {rollout_id} is updating {node}, and uncordons it once it's back \
+             (`relish os status`)"
+        ),
+        Some(RolloutHold::Draining { waits: false }) => format!(
+            "OS rollout {rollout_id} was told not to wait on this drain (`--skip-drain`): it \
+             reboots {node} with what's left on it, and uncordons it after (`relish os status`)"
+        ),
+        Some(RolloutHold::Draining { waits: true }) if status.phase == DrainPhase::Drained => {
+            format!(
+                "OS rollout {rollout_id} updates and reboots {node}, and uncordons it after \
+                 (`relish os status`)"
+            )
+        }
+        // "Everything it waits for", not "everything that can move": on a
+        // cluster's only live node the rollout waits for nothing, which
+        // gossip knows and the council's record doesn't.
+        Some(RolloutHold::Draining { waits: true }) => format!(
+            "OS rollout {rollout_id} reboots {node} once everything it waits for is off \
+             it,{} and uncordons it after (`relish os status`)",
+            if status.blocked.is_empty() {
+                ""
+            } else {
+                " with what can't move still on it,"
+            }
+        ),
+        // Read between two council entries: promise nothing.
+        None => format!("`relish os status` says where OS rollout {rollout_id} stands"),
+    }
+}
+
+/// What the operator does next, or for an OS rollout's drain, what the
+/// rollout does.
 fn next_step(status: &DrainStatus) -> String {
     let node = &status.node;
+    if let Some(rollout_id) = status.os_rollout_id() {
+        let way_on = rollout_way_on(status, rollout_id);
+        let waiting = matches!(status.rollout_hold, Some(RolloutHold::Draining { .. }));
+        return if waiting && status.phase == DrainPhase::Drained {
+            format!("{node} is drained: {way_on}")
+        } else {
+            way_on
+        };
+    }
     match status.phase {
         DrainPhase::Drained => format!(
             "{node} is drained and stays cordoned: do the maintenance, then `relish uncordon {node}`"
@@ -493,6 +552,7 @@ mod tests {
             phase: DrainPhase::Draining,
             set_by: "alice".into(),
             owner: crate::cluster::drain::DrainOwner::Operator,
+            rollout_hold: None,
             started_at_unix_secs: 1_000,
             deadline_unix_secs: 2_800,
             force: false,
@@ -712,6 +772,133 @@ mod tests {
         status.blocked.clear();
         status.phase = DrainPhase::Drained;
         assert!(waiting_is_over(&status));
+    }
+
+    // A drain an OS rollout owns (#661): `relish uncordon` doesn't end it
+    // and nothing forces it, so the next step is the rollout's.
+
+    /// `draining()` as OS rollout `os-3` would have started it.
+    fn rollouts() -> DrainStatus {
+        let mut status = draining();
+        status.set_by = "OS rollout os-3".into();
+        status.owner = crate::cluster::drain::DrainOwner::OsRollout {
+            rollout_id: "os-3".into(),
+        };
+        status.rollout_hold = Some(RolloutHold::Draining { waits: true });
+        status
+    }
+
+    fn last_line(status: &DrainStatus) -> String {
+        let text = render_status(status);
+        for advice in ["relish uncordon", "--force"] {
+            assert!(!text.contains(advice), "{text}");
+        }
+        text.lines().last().unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn a_rollouts_drain_says_whose_it_is_and_what_the_rollout_does_next() {
+        let status = rollouts();
+        let text = render_status(&status);
+        assert!(
+            text.starts_with("node-2: draining (started by OS rollout os-3, times out "),
+            "{text}"
+        );
+        assert_eq!(
+            last_line(&status),
+            "OS rollout os-3 reboots node-2 once everything it waits for is off it, with what \
+             can't move still on it, and uncordons it after (`relish os status`)"
+        );
+
+        let mut nothing_blocked = rollouts();
+        nothing_blocked.blocked.clear();
+        assert_eq!(
+            last_line(&nothing_blocked),
+            "OS rollout os-3 reboots node-2 once everything it waits for is off it, and \
+             uncordons it after (`relish os status`)"
+        );
+    }
+
+    #[test]
+    fn a_node_drained_for_a_rollout_is_not_the_operators_to_uncordon() {
+        let mut status = rollouts();
+        status.phase = DrainPhase::Drained;
+        status.moving.clear();
+        status.blocked.clear();
+        status.jobs.clear();
+        assert_eq!(
+            last_line(&status),
+            "node-2 is drained: OS rollout os-3 updates and reboots node-2, and uncordons it \
+             after (`relish os status`)"
+        );
+    }
+
+    const PAUSED: &str = "OS rollout os-3 paused on node-2 when its drain ran out of time, and \
+        stays paused until you resume or abort it: `relish os status` shows the rollout; \
+        `relish os resume` carries on and gives the drain a fresh timeout, `relish os resume \
+        --skip-drain node-2` reboots the node without waiting on the drain (what still runs \
+        there goes down with the node), and `relish os abort` ends the rollout and its hold on \
+        the node";
+
+    /// Review of #3196, H1: the pause is in the rollout's record, and it
+    /// outlives the work the drain timed out on. With a move left, with
+    /// only blocked work left and with the node drained, the last line is
+    /// the paused rollout's ways on, and never that the rollout reboots it.
+    #[test]
+    fn a_rollout_paused_on_the_drain_gives_its_ways_on_whatever_is_left() {
+        let mut status = rollouts();
+        status.rollout_hold = Some(RolloutHold::Stalled);
+        status.phase = DrainPhase::TimedOut;
+        assert_eq!(last_line(&status), PAUSED);
+
+        status.moving.clear();
+        status.jobs.clear();
+        assert_eq!(last_line(&status), PAUSED, "only blocked work left");
+
+        status.blocked.clear();
+        status.phase = DrainPhase::Drained;
+        assert_eq!(last_line(&status), PAUSED, "drained since");
+    }
+
+    /// Review of #3196, M1: past the drain's timeout while the node
+    /// updates, the rollout is running, and resuming it would be refused.
+    #[test]
+    fn a_node_the_rollout_is_updating_says_so_past_the_drains_timeout() {
+        let mut status = rollouts();
+        status.rollout_hold = Some(RolloutHold::Updating);
+        status.phase = DrainPhase::TimedOut;
+        status.awaiting_report = true;
+        assert_eq!(
+            last_line(&status),
+            "OS rollout os-3 is updating node-2, and uncordons it once it's back (`relish os \
+             status`)"
+        );
+    }
+
+    /// `relish os resume --skip-drain`: nothing is waited for. A cluster's
+    /// only live node isn't waited for either; the council's record can't
+    /// say so, and that node reads as updating within a tick.
+    #[test]
+    fn a_skipped_drain_does_not_say_the_rollout_waits() {
+        let mut status = rollouts();
+        status.rollout_hold = Some(RolloutHold::Draining { waits: false });
+        assert_eq!(
+            last_line(&status),
+            "OS rollout os-3 was told not to wait on this drain (`--skip-drain`): it reboots \
+             node-2 with what's left on it, and uncordons it after (`relish os status`)"
+        );
+    }
+
+    /// A rollout's drain the rollout doesn't hold just now (read between
+    /// two council entries) promises nothing.
+    #[test]
+    fn a_rollouts_drain_with_no_hold_points_at_the_rollout() {
+        let mut status = rollouts();
+        status.rollout_hold = None;
+        assert_eq!(
+            last_line(&status),
+            "`relish os status` says where OS rollout os-3 stands"
+        );
     }
 
     #[test]

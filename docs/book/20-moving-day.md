@@ -1048,10 +1048,11 @@ what hadn't moved stays where it is, what was stopping still stops, job work
 there carries on.
 
 We record the end from the record disappearing, not from the request that
-removes it. Today that's `relish uncordon`. An OS rollout that owns its
-drains (#661) will end them by itself, and the observer won't need to know.
-For the same reason the event says "ended", and leaves "by whom" to the
-audit line next to it.
+removes it. For an operator's drain that's `relish uncordon`. An OS rollout
+that owns its drains (#661) ends them by itself, and the observer doesn't
+need to know how. For the same reason the event says "ended", and leaves "by
+whom" to the audit line next to it. What the observer does need to know is
+whose drain it was, and that gets its own section below.
 
 The sentences are built from counts, and English makes that fiddly: "1
 replica", "2 replicas", "it stays", "they stay". Two small helpers do most of
@@ -1114,6 +1115,170 @@ and `relish drain status` names every one. The released moves get a smaller
 number. Each is a whole warning sentence about a copy someone mustn't wipe,
 so the event writes out the first three and then says ``297 more released
 moves (see `relish drain status`)``.
+
+#### Whose drain it is
+
+Every sentence so far assumes a person started the drain. "It stays cordoned
+until relish uncordon node-2" is good advice for alice. Once the OS rollout
+drained each node before its reboot (later in this chapter), the same
+sentence turned up under a drain alice never started, on a node `relish
+uncordon` wouldn't release. The timeline was telling her to do something
+that doesn't work.
+
+The status already says whose drain it is: `owner`, an enum with two
+variants, `Operator` and `OsRollout { rollout_id }`. So one small function
+decides how every sentence names the drain:
+
+```rust
+fn drain_of(status: &DrainStatus) -> String {
+    match &status.owner {
+        DrainOwner::Operator => format!("drain of {}", status.node),
+        DrainOwner::OsRollout { rollout_id } => {
+            format!("drain of {} for OS rollout {rollout_id}", status.node)
+        }
+    }
+}
+```
+
+A variant with fields, like `OsRollout { rollout_id }`, is Rust's answer to
+a C tagged union, with one difference that matters: you can't read
+`rollout_id` without first proving the value is an `OsRollout`. The pattern
+in the `match` arm does both at once. It tests the tag and binds the field
+to a local name, for that arm only. An operator's drain has no rollout id,
+and there's no way to write code that reads one by mistake. `match
+&status.owner` matches through a reference, so `rollout_id` is a `&String`
+borrowed from the status, not moved out of it.
+
+The name was the easy part. What each sentence promises had to come from
+what the rollout really does, so we read `os::rollout::step` and wrote down
+four facts:
+
+- When the drain has nothing left the rollout waits for, the rollout tells
+  the node to update and reboot. Once the node is back, the rollout stops
+  holding it, and its cordon and its drain go in the same entry.
+- Blocked work isn't something the rollout waits for. A volume app stays on
+  the node through the reboot.
+- If the drain runs out of time with work the rollout does wait for, the
+  rollout pauses on that node. The node stays cordoned and the drain
+  carries on. `relish os resume` gives it a fresh timeout, and `relish os
+  resume --skip-drain` reboots without waiting.
+- Nothing forces a rollout's drain, and `relish uncordon` doesn't end it.
+
+So a rollout's `drained` reads "node-2 is drained after 2m for OS rollout
+os-3: the rollout updates and reboots it, and uncordons it after (relish os
+status)". Its `placement.drain_blocked` isn't a warning any more:
+"default/db stays on node-2 through the reboot of OS rollout os-3", because
+nobody has anything to decide. And its `ended` adds "the rollout no longer
+holds the node". We didn't write "the node updated", because the record also
+goes when the update fails or someone aborts the rollout, and a status can't
+tell those apart. `relish os status` can. A resume is not on that list, and
+we checked: `relish os resume` hands a stalled node's drain to the new run
+in one council entry, so the record is replaced and never gone. The timeline
+says "started again" under the new id, and records no end for the old one.
+
+The timeout was where our first version went wrong, and it's worth
+following, because the mistake is a common one. We needed to know whether
+the rollout had paused. The rollout pauses when its drain is out of time and
+`left_on`, its list of what it waits for, isn't empty. So we wrapped
+`left_on` as `waits_on(&status)` and asked it from the observer: timed out
+and still waiting means paused. It read well, and it was wrong in two ways
+that a review found.
+
+The pause is latched. Say a move is still under way at minute 30. The
+rollout pauses and the node becomes `DrainStalled`. At minute 31 the move
+finishes. Now `left_on` is empty, the drain reads `drained`, and our
+observer announced "the rollout updates and reboots it". It doesn't. It
+stays paused until someone runs `relish os resume`, however long that takes.
+We had re-derived a decision from its inputs after the inputs had changed.
+
+And a reboot looks like waiting. A node that's updating has stopped
+reporting, so its drain says "no fresh report", which is on `left_on`'s
+list. An update may take 45 minutes and a drain times out at 30, so a
+healthy reboot got a warning that the rollout "pauses", with advice to
+resume a rollout that was running.
+
+Both come from the same place. What the rollout decided is in the rollout's
+record, and we were guessing it from the drain. So we stopped guessing.
+`drain::status` already reads the council's state, which holds the rollout,
+and it now copies the one fact the readers need onto the status:
+
+```rust
+pub enum RolloutHold {
+    Draining { waits: bool },
+    Stalled,
+    Updating,
+}
+```
+
+`OsRollout::hold_on(node)` works it out with one `match` on a pair, the
+rollout's phase and the node's:
+
+```rust
+match (&self.phase, &node.phase) {
+    (OsRolloutPhase::Running, OsNodePhase::Draining) => Some(RolloutHold::Draining {
+        waits: !node.skip_drain,
+    }),
+    (OsRolloutPhase::Running, OsNodePhase::Updating) => Some(RolloutHold::Updating),
+    (OsRolloutPhase::Paused { .. }, OsNodePhase::DrainStalled { .. }) => {
+        Some(RolloutHold::Stalled)
+    }
+    _ => None,
+}
+```
+
+Matching on a tuple is how Rust writes a decision table: each arm is a row,
+`{ .. }` means "this variant, whatever its fields", and `_` is every row we
+didn't list. `is_node_cordoned`, which decides which nodes the rollout
+cordons and drains, is now `hold_on(node).is_some()`. Two functions that
+had to agree became one, and a test walks every pair of phases to make sure
+they do.
+
+The readers word by the hold. `Stalled` is the warning, whatever the drain
+has left: "timed out after 30m with 1 replica still to move: the rollout
+paused on it", and if the node drains afterwards, "is drained after 31m for
+OS rollout os-3, but the rollout paused on it when its drain timed out and
+stays paused: relish os resume carries on with the update". `Updating` is an
+info line: "the rollout is updating the node and no longer waits on its
+drain". `waits: false` is `relish os resume --skip-drain`: "the rollout was
+told not to wait on this drain". `waits_on` is gone, and nothing outside
+`os::rollout` asks what the rollout waits for any more.
+
+One case is left over. Between the drain's clock running out and the
+rollout's loop acting on it there's a tick in which the hold still says
+`Draining { waits: true }`. The rollout is about to pause, or about to tell
+the node to update, and the observer can't know which. So it says nothing
+yet, and records the timeout on the tick the hold changes. An event a tick
+late beats one that's wrong. That tick can be a long one: a council node
+the council can't spare sits there until quorum is back. A leader elected
+meanwhile finds a timed-out drain on its first look, and a first look
+normally takes what it sees as already said. Not this: nobody has said it,
+so the new leader's seed leaves it unsaid, and it says so when the rollout
+acts.
+
+There's also one thing the hold can't say. A cluster's only live node isn't
+waited for either, but "only live node" is gossip's knowledge, and the hold
+comes from the council's record. We left it out, because a lone node is
+told to update within a tick of its drain starting, and from then on reads
+as `Updating`. For that one tick the sentence has to be true anyway, so it
+says the rollout reboots the node "once everything it waits for is off it".
+On a lone node that's nothing.
+
+The late `drained` needed care too. Remember the last look: a drain that turns
+out to be drained only when its record goes gets a `drained` event, then
+`ended`. For an operator's drain that's right. For a rollout's it would
+announce "the rollout updates and reboots it" after the reboot. So a
+rollout's drain skips the late `drained`, and its end says "the node was
+drained".
+
+Each event also carries the answer for a program: `owner` in its details,
+`operator` or `os_rollout`, and `rollout_id` beside the second. And
+`same_drain`, which decides whether two statuses are one drain or a drain
+started again, compares owners too. Before, it compared the start, the
+timeout, `force` and `set_by`. An operator's principal can be any text, so
+a rollout's drain and an operator's could in principle match on all four.
+`relish drain` on a node the rollout is draining makes the drain the
+operator's, and the timeline should say "started again", because from then
+on different rules apply.
 
 #### Decisions, with rules
 
@@ -1714,6 +1879,39 @@ so the compiler pointed at every function that describes a relation in words
 and refused to build until each had an answer for the new one. That's the
 state-machine-as-enum rule paying rent again.
 
+The OS rollout's drains (later in this chapter) put that question to the
+check again, and it gave different answers. A rollout's drain with a volume
+app on the node was raising `drain-blocked` on every node the rollout
+touched, with advice to `--force` it or uncordon. Does a blocked workload
+under a rollout need a person? No: the rollout doesn't wait for it, and it
+rides the reboot. So a rollout's drain never raises `drain-blocked`. Its row
+is a note: "OS rollout os-3 reboots node-3 once everything it waits for is
+off it, with what can't move still on it, and uncordons it after (`relish
+os status`)".
+
+A pause is different. When a rollout's drain runs out of time with work the
+rollout waits for, the rollout pauses, and that does need a person. We
+looked for the finding that already said so and found none: `wtf` doesn't
+read the rollout record at all, only each node's own update state. If we'd
+dropped `drain-timed-out` for a rollout's drain, a paused rollout would
+have shown as an OK row. So the finding stays, with the rollout's ways on:
+`relish os resume`, `relish os resume --skip-drain node-3`, `relish os
+abort`. It's raised from the hold ("Whose drain it is", above), not from the
+drain's phase: while the hold is `Stalled`, even after the work that caused
+the pause has moved and the drain reads `drained`. A timeout while the node
+is updating is a note, since nothing is paused, and so is a skipped drain.
+`relish drain status` ends with the same sentences, from the same function
+(`drain_cmd::rollout_way_on`).
+
+An app's rollout that waits for such a drain (`rollout-waiting-for-drain`,
+and the same line in `relish history`) is told whose drain it is, not to
+run `relish uncordon`. `wtf` lists what ends such a drain: the node's
+reboot, its update failing, or `relish os abort`. Both are built from a `RolloutWait`, which named the
+node and nothing about its drain, so it gained `os_rollout`, the owning
+rollout's id, filled in where the wait is computed. Our first fix had `wtf`
+look the node up among the cordons it had read, which `relish history`
+couldn't do and `wtf --app` did only by luck.
+
 Cold moves (`--move-volumes`, later in this chapter) gave the check three
 more findings, sorted by the same question. A replica that's moving cold needs
 nobody: it's part of the note, and with one of them the note says where it's
@@ -1728,9 +1926,16 @@ maintenance" is the wrong thing to say about it. The third,
 `drain-move-stuck`, is a hint more than a verdict. The leader cancels
 a move that makes no progress for ten minutes before activation, and holds
 one for recovery after it. `wtf` reads the same constants through
-`plan::phase_deadline_ms` and compares them with how long the record has sat
-in its phase. If that's longer, the leader hasn't acted: it changed, and the
-new one started its clock again, or it can't write.
+`plan::phase_deadline_ms` and compares them with how long ago the record
+last moved on. That isn't the same as time in the phase. A move's record
+moves on when its phase changes, and also whenever the leader commits
+progress it has measured: bytes of a volume's copy, or the source's hashing
+before that (`MoveChange::Progress` and `MoveChange::Alive`, later in this
+chapter). A big volume can be `source-fenced` for an hour and never be
+stuck. So the finding says "is source-fenced, with no progress recorded for
+14m", not "has been source-fenced for 14m". If that's longer than the
+deadline, the leader hasn't acted: it changed, and the new one started its
+count again, or it can't write.
 
 ## The OS rollout waits on the drain
 
@@ -1906,6 +2111,20 @@ runs the real leader loop on three real nodes and checks that every node is
 drained under the rollout's own name, that `web` never has fewer than its two
 replicas, that no node is told to update while it still holds one, and that
 the nodes go one at a time with the leader last, uncordoned at the end.
+It then reads the timeline the way `relish agent timeline` does, and checks
+that every `drain` event carries `owner: os_rollout` and the rollout's id,
+names the rollout, and never says `relish uncordon`.
+
+The drain's readers were the last to learn all this. The timeline, `relish
+wtf` and `relish drain status` were written when every drain was an
+operator's, and until a review caught it they gave a rollout's drain an
+operator's advice. "Whose drain it is" and "What `wtf` says about it" above have the
+fix, and the fix to the fix. There are two lessons, both old. Adding a
+variant to an enum makes the compiler find every `match`, but these readers
+never matched on the owner. They didn't look at it, and no compiler finds
+code that ignores a field. And when a decision is recorded somewhere, read
+the record. Working it out again from what it was based on gives you the
+decision someone would make now, not the one that was made.
 
 ## A promise with a version number
 
@@ -2002,11 +2221,6 @@ state format change for one number. And a cordon someone forgot is only a
 note, however old it is. `wtf` has no other finding that turns on by age
 alone except the 90-day admin token, and we couldn't pick an hour count for a
 cordon that wouldn't be wrong for somebody's maintenance window.
-
-**Telling an OS rollout's drain from an operator's.** A rollout that drains
-each node before its reboot (#661) owns those drains, and `relish uncordon`
-is the wrong advice for them. `DrainStatus` doesn't say who owns a drain, so
-`wtf` can't tell yet; a `TODO(#661)` marks the spot.
 
 **A move policy.** Whether an app moves, waits or blocks will come from its
 `[app.x.move]` table (#659). Until then `classify` decides from the app's

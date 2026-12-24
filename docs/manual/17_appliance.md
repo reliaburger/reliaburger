@@ -1303,7 +1303,10 @@ old replicas stopped. While a node drains and updates it takes no new work,
 its drain, and `relish drain status <node>` shows what's still moving.
 `relish uncordon` ends a drain of your own on the node, but the rollout's
 drain stays (or comes back, in the same step) until the node is done;
-`relish os abort` ends that one.
+`relish os abort` ends that one. `relish drain status`, `relish wtf` and
+the timeline all say the drain is the rollout's and what the rollout does
+next, and none of them sends you to `relish uncordon`
+([draining](12_operations.md#taking-a-node-out-of-service)).
 
 **The drain doesn't cover volume apps yet.** An app with a managed volume or
 a host-path mount (a volume with a `source`) can't move until cold moves

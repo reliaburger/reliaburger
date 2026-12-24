@@ -128,6 +128,27 @@ pub enum OsNodePhase {
     },
 }
 
+/// How a rollout holds a node it has cordoned and drained, from the
+/// rollout's record alone. A node's drain says what's left on it; this says
+/// what the rollout is doing about it, which the drain can't: a pause is
+/// latched in the record and outlives the work that caused it, and a node
+/// that's rebooting looks, to its drain, like one that stopped reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RolloutHold {
+    /// The rollout is running and the node is draining. `waits` is false
+    /// when the operator told the rollout not to wait on this node's drain
+    /// (`relish os resume --skip-drain`): it reboots with what's left.
+    Draining { waits: bool },
+    /// The node's drain ran out of time and the rollout paused on it. It
+    /// stays paused until `relish os resume` or `relish os abort`, whatever
+    /// the drain has done since.
+    Stalled,
+    /// The rollout told the node to update: it's staging, rebooting, or
+    /// coming back.
+    Updating,
+}
+
 impl OsRollout {
     /// The nodes a running rollout holds cordoned: those draining or
     /// updating, each with when it entered its phase, in Unix milliseconds.
@@ -146,18 +167,23 @@ impl OsRollout {
     /// on its drain. The council keeps the node's drain record for exactly
     /// these nodes too (#661).
     pub fn is_node_cordoned(&self, node_id: &str) -> bool {
-        self.nodes
-            .iter()
-            .any(|node| node.node_id == node_id && self.holds(&node.phase))
+        self.hold_on(node_id).is_some()
     }
 
-    fn holds(&self, phase: &OsNodePhase) -> bool {
-        match &self.phase {
-            OsRolloutPhase::Running => {
-                matches!(phase, OsNodePhase::Draining | OsNodePhase::Updating)
+    /// How this rollout holds `node_id`, or `None` when it doesn't: the
+    /// one rule for which nodes it cordons and drains, and for what the
+    /// drain's readers say it's doing with each.
+    pub fn hold_on(&self, node_id: &str) -> Option<RolloutHold> {
+        let node = self.nodes.iter().find(|node| node.node_id == node_id)?;
+        match (&self.phase, &node.phase) {
+            (OsRolloutPhase::Running, OsNodePhase::Draining) => Some(RolloutHold::Draining {
+                waits: !node.skip_drain,
+            }),
+            (OsRolloutPhase::Running, OsNodePhase::Updating) => Some(RolloutHold::Updating),
+            (OsRolloutPhase::Paused { .. }, OsNodePhase::DrainStalled { .. }) => {
+                Some(RolloutHold::Stalled)
             }
-            OsRolloutPhase::Paused { .. } => matches!(phase, OsNodePhase::DrainStalled { .. }),
-            OsRolloutPhase::Completed | OsRolloutPhase::Aborted { .. } => false,
+            _ => None,
         }
     }
 
@@ -967,6 +993,7 @@ mod tests {
             owner: crate::cluster::drain::DrainOwner::OsRollout {
                 rollout_id: "r1".into(),
             },
+            rollout_hold: Some(RolloutHold::Draining { waits: true }),
             started_at_unix_secs: 0,
             deadline_unix_secs: DRAIN_TIMEOUT.as_secs(),
             force: false,
@@ -1213,6 +1240,96 @@ mod tests {
         assert!(!read(Some(BTreeMap::new()), NodePresence::Present).has_work_left());
         let gone = read(None, NodePresence::Gone);
         assert!(!gone.awaiting_report, "a node that left runs nothing");
+    }
+
+    /// #661, review of #3196: what a rollout is doing with a node it holds
+    /// is in its record, not in the node's drain. A pause is latched there
+    /// and outlives the work that caused it; a node told to update is
+    /// updating however its drain reads; and `--skip-drain` is a flag on
+    /// the node.
+    #[test]
+    fn the_hold_on_a_node_is_read_from_the_rollouts_record() {
+        let nodes = ["w1", "w2"]
+            .map(|node| {
+                (
+                    node.to_string(),
+                    node.to_string(),
+                    false,
+                    "2026.41.0".into(),
+                )
+            })
+            .to_vec();
+        let mut rollout = plan("r1", "2026.42.0", "u", "n3", nodes, 0);
+        assert_eq!(rollout.nodes[0].node_id, "w1");
+        assert_eq!(rollout.hold_on("w1"), None, "pending");
+        rollout.nodes[0].phase = OsNodePhase::Draining;
+        assert_eq!(
+            rollout.hold_on("w1"),
+            Some(RolloutHold::Draining { waits: true })
+        );
+        assert_eq!(rollout.hold_on("w2"), None);
+        assert_eq!(rollout.hold_on("nobody"), None);
+        rollout.nodes[0].skip_drain = true;
+        assert_eq!(
+            rollout.hold_on("w1"),
+            Some(RolloutHold::Draining { waits: false })
+        );
+        rollout.nodes[0].phase = OsNodePhase::Updating;
+        assert_eq!(rollout.hold_on("w1"), Some(RolloutHold::Updating));
+        rollout.nodes[0].phase = OsNodePhase::DrainStalled { reason: "x".into() };
+        assert_eq!(rollout.hold_on("w1"), None, "stalled, but running");
+        rollout.phase = OsRolloutPhase::Paused { reason: "x".into() };
+        assert_eq!(rollout.hold_on("w1"), Some(RolloutHold::Stalled));
+        rollout.nodes[0].phase = OsNodePhase::Failed { reason: "x".into() };
+        assert_eq!(
+            rollout.hold_on("w1"),
+            None,
+            "a failed node takes work again"
+        );
+        // The whole table, written out: which pairs of rollout phase and
+        // node phase hold the node, and how. Every other pair doesn't,
+        // and the cordon follows the hold.
+        use OsNodePhase as N;
+        use OsRolloutPhase as R;
+        let reason = || "x".to_string();
+        let rollout_phases = [
+            R::Running,
+            R::Paused { reason: reason() },
+            R::Completed,
+            R::Aborted { reason: reason() },
+        ];
+        let node_phases = [
+            N::Pending,
+            N::Draining,
+            N::DrainStalled { reason: reason() },
+            N::Updating,
+            N::Done,
+            N::Skipped,
+            N::Failed { reason: reason() },
+        ];
+        rollout.nodes[0].skip_drain = false;
+        for rollout_phase in &rollout_phases {
+            for node_phase in &node_phases {
+                let expected = match (rollout_phase, node_phase) {
+                    (R::Running, N::Draining) => Some(RolloutHold::Draining { waits: true }),
+                    (R::Running, N::Updating) => Some(RolloutHold::Updating),
+                    (R::Paused { .. }, N::DrainStalled { .. }) => Some(RolloutHold::Stalled),
+                    (R::Running, N::Pending | N::DrainStalled { .. } | N::Done)
+                    | (R::Running, N::Skipped | N::Failed { .. })
+                    | (R::Paused { .. }, N::Pending | N::Draining | N::Updating | N::Done)
+                    | (R::Paused { .. }, N::Skipped | N::Failed { .. })
+                    | (R::Completed | R::Aborted { .. }, _) => None,
+                };
+                rollout.phase = rollout_phase.clone();
+                rollout.nodes[0].phase = node_phase.clone();
+                assert_eq!(rollout.hold_on("w1"), expected, "{rollout:?}");
+                assert_eq!(
+                    rollout.is_node_cordoned("w1"),
+                    expected.is_some(),
+                    "{rollout:?}"
+                );
+            }
+        }
     }
 
     /// The council writes the drain record in the entry that starts the

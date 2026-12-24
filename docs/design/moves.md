@@ -753,8 +753,9 @@ at a drain whose record has gone rebuilds the record with the status's own
 moves as they stand then. `relish wtf` reads the same status:
 `drain-move-unfinished` for a move that needs recovery,
 `drain-move-released` for each entry of `released`, with that same
-sentence, and `drain-move-stuck` for a move whose record has sat in one
-phase past `plan::phase_deadline_ms`.
+sentence, and `drain-move-stuck` for a move whose record has had no change
+(of phase, or of committed progress) for longer than
+`plan::phase_deadline_ms`.
 
 ## Open seams
 

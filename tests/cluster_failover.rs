@@ -3545,6 +3545,16 @@ async fn an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after
     use reliaburger::os::rollout::{OsNodePhase, OsRolloutPhase};
     assert!(cluster_tests_enabled());
 
+    // An operator's token, so the timeline can be read back at the end as
+    // `relish agent timeline` reads it.
+    let operator = reliaburger::sesame::token::create_token(
+        "alice",
+        reliaburger::sesame::types::ApiRole::Admin,
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    let bearer = operator.plaintext.as_str();
     let mut fixture = Fixture::new();
     // Each runs a task-array node, as bun does: the rollout waits on the
     // leader's live job-chunk count, and a node that never answers the
@@ -3555,14 +3565,26 @@ async fn an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after
     };
     let mut nodes = vec![
         fixture
-            .start_node_with(360, vec![], true, None, with_tasks())
+            .start_node_with(
+                360,
+                vec![],
+                true,
+                Some(operator.token.clone()),
+                with_tasks(),
+            )
             .await,
     ];
     for index in 361..363 {
         let seed = fixture.gossip(360);
         nodes.push(
             fixture
-                .start_node_with(index, vec![seed], true, None, with_tasks())
+                .start_node_with(
+                    index,
+                    vec![seed],
+                    true,
+                    Some(operator.token.clone()),
+                    with_tasks(),
+                )
                 .await,
         );
     }
@@ -3717,6 +3739,36 @@ async fn an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after
     }
     assert!(desired.drains.is_empty(), "{:?}", desired.drains);
     assert!(desired.cordons.is_empty(), "every node uncordoned");
+    // #661: the timeline says whose drains these were, and never sends the
+    // operator to `relish uncordon`, which doesn't end a rollout's drain.
+    wait_until(
+        "the rollout's drains in the timeline",
+        Duration::from_secs(60),
+        async || {
+            let entries = cluster_timeline(&nodes[leader], Some(bearer)).await;
+            entries.iter().any(|entry| {
+                entry.kind == "drain"
+                    && entry.details.get("change").map(String::as_str) == Some("ended")
+            })
+        },
+    )
+    .await;
+    let entries = cluster_timeline(&nodes[leader], Some(bearer)).await;
+    for entry in entries.iter().filter(|entry| entry.kind == "drain") {
+        let message = entry.message.lines().join(" ");
+        assert_eq!(
+            entry.details.get("owner").map(String::as_str),
+            Some("os_rollout"),
+            "{message}"
+        );
+        assert_eq!(
+            entry.details.get("rollout_id").map(String::as_str),
+            Some("os-test"),
+            "{message}"
+        );
+        assert!(message.contains("OS rollout os-test"), "{message}");
+        assert!(!message.contains("relish uncordon"), "{message}");
+    }
     wait_until(
         "two web replicas running after the rollout",
         Duration::from_secs(90),

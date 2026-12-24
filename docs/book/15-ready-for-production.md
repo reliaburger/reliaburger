@@ -13439,6 +13439,58 @@ inside the guest. `make test-linux` already linked this way on arm64 Linux,
 for a different reason: there GNU ld couldn't reach across a test binary with
 more than 128 MiB of code.
 
+The first full run with the new linker then failed one lane in three, and
+this time the lane was wrong. The discovery lane deploys an app, copies
+Bun's `discovery.json`, cuts the power, and after the boot expects the file
+to equal its copy: "reboot erased durable discovery obligations" if not. The
+two differed in one field. The backend's `healthy` was `false` in the copy
+and `true` on disk. Nothing had been erased. An app with a port starts out
+unhealthy, Bun probes the port, and the first probe that connects is
+journalled as `healthy: true`. The lane took its copy as soon as the workload
+wrote its marker, so the probe's write sometimes landed after the copy and
+before the cut ([#3200](https://github.com/reliaburger/reliaburger/issues/3200)).
+
+We could have made the lane wait for the backend to be healthy before it
+copied. That would have kept the byte-for-byte comparison, but it would also
+have kept the wrong claim. A health check's result isn't a promise the node
+has to keep across a reboot. After one, Bun withdraws the service, starts a
+new instance and probes it from scratch, and the journal's own rules already
+let `healthy` change freely while they refuse a changed address or a
+vanished service. So the lane now compares what the name says: the
+obligations. `durable_obligations` returns the checkpoint without each
+backend's `healthy`, and the comparison runs on that:
+
+```rust
+pub fn durable_obligations(checkpoint: &serde_json::Value) -> serde_json::Value {
+    let mut obligations = checkpoint.clone();
+    let services = obligations["inventory"]["services"].as_array_mut();
+    for service in services.into_iter().flatten() {
+        let backends = service["entry"]["backends"].as_array_mut();
+        for backend in backends.into_iter().flatten() {
+            if let Some(fields) = backend.as_object_mut() {
+                fields.remove("healthy");
+            }
+        }
+    }
+    obligations
+}
+```
+
+`serde_json::Value` is serde's type for JSON whose shape you don't know at
+compile time, like a Python dict or Go's `map[string]any`. Indexing one with
+a key that isn't there gives `Null`, not a panic, and `as_array_mut` returns
+an `Option`, which is `None` for anything that isn't an array.
+`.into_iter().flatten()` on that `Option` walks the array's elements if there
+is one and nothing otherwise, so the function needs no `if let` per level.
+
+The lane needs a VM we can switch off, so it only runs at the gate. A
+comparison that only runs at the gate can go wrong in the other direction
+unnoticed, by ignoring too much. So the function lives in `tests/support/`,
+and the portable suite includes the same file and tests it on every push. A
+copy that says unhealthy must equal a disk that says healthy, and a missing
+service, backend or reference, or a changed address, generation or phase,
+must still differ.
+
 Could an ordinary test have caught this? Not honestly. Every file was fine
 until the kernel went away, and no amount of killing processes reproduces
 that. The snapshot uploader still needs its own fixture: it needs Btrfs

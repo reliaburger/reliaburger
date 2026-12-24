@@ -13900,6 +13900,16 @@ image = "web:v1"
             (waits[0].node.as_str(), waits[0].reason, waits[0].rollout),
             ("n1", RolloutWaitReason::Drain, 1)
         );
+        // #661: whose drain it waits for says what ends it. alice's is
+        // hers; an OS rollout's names the rollout.
+        assert_eq!(waits[0].os_rollout, None);
+        desired.drains.get_mut("n1").unwrap().owner =
+            crate::cluster::drain::DrainOwner::OsRollout {
+                rollout_id: "os-3".into(),
+            };
+        let waits = rollout_waits(&desired, &app, &live, 5);
+        assert_eq!(waits[0].os_rollout.as_deref(), Some("os-3"));
+        desired.drains.get_mut("n1").unwrap().owner = crate::cluster::drain::DrainOwner::Operator;
         // Past the drain's deadline the rollout no longer waits for it.
         assert!(rollout_waits(&desired, &app, &live, 601).is_empty());
         // Nor while the replica has nowhere to go.

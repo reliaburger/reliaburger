@@ -23,6 +23,7 @@ use super::findings::{
 use crate::cluster::cordon::{CordonReason, NodeCordon};
 use crate::cluster::drain::{Blocker, DrainPhase, DrainStatus};
 use crate::mayo::load::{self, LoadMinute};
+use crate::os::rollout::RolloutHold;
 use crate::smoker::types::FaultType;
 
 /// Diagnose a cluster from an immutable evidence snapshot.
@@ -1583,11 +1584,21 @@ fn rollout_waiting_finding(
                 crate::relish::commands::rfc3339(wait.granted_at_unix_ms / 1000)
                     .unwrap_or_else(|| "earlier".to_string())
             )],
-            suggestion: format!(
-                "`relish drain status {node}` says what the drain still waits for; \
-                 `relish uncordon {node}` ends it, and the rollout then rolls the replicas \
-                 where they are"
-            ),
+            // #661: whose drain it waits for says what ends it.
+            suggestion: match &wait.os_rollout {
+                None => format!(
+                    "`relish drain status {node}` says what the drain still waits for; \
+                     `relish uncordon {node}` ends it, and the rollout then rolls the \
+                     replicas where they are"
+                ),
+                Some(rollout_id) => format!(
+                    "`relish drain status {node}` says what the drain still waits for and \
+                     what OS rollout {rollout_id}, whose drain it is, does next; the drain \
+                     ends when that rollout lets go of {node} (after its reboot, if its \
+                     update fails, or with `relish os abort`), and the app's rollout then \
+                     rolls the replicas still there where they are"
+                ),
+            },
             correlated_events: Vec::new(),
             affected_resource: app_resource(&app.app, &app.namespace),
             cause: None,
@@ -3616,13 +3627,21 @@ fn check_job_waits(inputs: &WtfInputs, report: &mut WtfReport) {
 /// move that left what may be a replica's last good copy on the node. With
 /// no node cordoned there's no row.
 ///
+/// An OS rollout's drain isn't the operator's (#661), and the question is
+/// the same: does it need a person? Blocked work doesn't, as the rollout
+/// never waits for it and it rides the reboot, so a rollout's drain gives no
+/// `drain-blocked`. A rollout that paused on the drain does, and stays
+/// paused until someone resumes or aborts it, whatever the drain has left
+/// since. That's read from the rollout's hold on the node
+/// ([`RolloutHold::Stalled`], which the status carries from the rollout's
+/// record), never guessed from the drain; nothing else in `wtf` reads the
+/// rollout, so `drain-timed-out` is where the pause shows, with the
+/// rollout's ways on. Everything else, a timeout while the node updates
+/// included, is a note that points at `relish os status`, and none of it
+/// says `relish uncordon` or `--force`.
+///
 /// Every string a reader sees is built in the functions below this one, one
 /// function per row, so a change of wording is a change in one place.
-// TODO(#661): an OS rollout's drain isn't the operator's. Once
-// `DrainStatus` says who owns a drain, a rollout's gives no `drain-blocked`
-// (its volume apps ride the reboot on purpose), no `drain-timed-out` (the
-// rollout reports its own stalled drain) and no `relish uncordon` advice:
-// its row points at `relish os status`.
 fn check_cordons(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(cordons) = inputs.cluster.cordons.value() else {
         return;
@@ -3630,9 +3649,11 @@ fn check_cordons(inputs: &WtfInputs, report: &mut WtfReport) {
     for cordon in cordons {
         let mut findings = Vec::new();
         if let Some(drain) = &cordon.drain {
-            if drain.phase == DrainPhase::TimedOut {
+            let rollouts = drain.os_rollout_id().is_some();
+            let paused = drain.rollout_hold == Some(RolloutHold::Stalled);
+            if paused || (!rollouts && drain.phase == DrainPhase::TimedOut) {
                 findings.push(drain_timed_out_finding(cordon, drain));
-            } else if !drain.force && !drain.blocked.is_empty() {
+            } else if !rollouts && !drain.force && !drain.blocked.is_empty() {
                 findings.push(drain_blocked_finding(cordon, drain));
             }
             if !drain.stopped.is_empty() {
@@ -3669,6 +3690,31 @@ fn cordon_note(cordon: &CordonObservation) -> String {
     let also = also_cordoned(cordon)
         .map(|also| format!("; {also}"))
         .unwrap_or_default();
+    if let Some(rollout_id) = drain.os_rollout_id() {
+        let way_on = crate::relish::drain_cmd::rollout_way_on(drain, rollout_id);
+        let started = drain_started(drain);
+        // A node that's updating isn't "draining" any more, whatever its
+        // drain's phase reads: the drain is the detail, not the news.
+        if drain.rollout_hold == Some(RolloutHold::Updating) {
+            let left = if drain.has_work_left() {
+                format!("; {}", crate::relish::drain_cmd::work_left(drain))
+            } else {
+                String::new()
+            };
+            return format!(
+                "node {node} is being updated by OS rollout {rollout_id} (its drain: \
+                 {started}{left}): the rollout uncordons it once it's back (`relish os \
+                 status`){also}"
+            );
+        }
+        return match drain.phase {
+            DrainPhase::Drained => format!("node {node} is drained ({started}): {way_on}{also}"),
+            DrainPhase::Draining | DrainPhase::TimedOut => format!(
+                "node {node} is draining ({started}): {}; {way_on}{also}",
+                crate::relish::drain_cmd::work_left(drain)
+            ),
+        };
+    }
     match drain.phase {
         DrainPhase::Drained => format!(
             "node {node} is drained and stays cordoned ({}): do the maintenance, then \
@@ -3708,7 +3754,9 @@ fn drain_blocked_finding(cordon: &CordonObservation, drain: &DrainStatus) -> Wtf
 }
 
 /// `drain-timed-out`: the drain's timeout passed with work left. Nothing
-/// was stopped; the node stays cordoned until someone decides.
+/// was stopped; the node stays cordoned until someone decides. For an OS
+/// rollout's drain it's raised while the rollout is paused on the node
+/// (even once the work has gone), and the ways on are the rollout's.
 fn drain_timed_out_finding(cordon: &CordonObservation, drain: &DrainStatus) -> WtfFinding {
     let node = &cordon.node_id;
     let way_on = if drain.blocked.is_empty() {
@@ -3718,14 +3766,31 @@ fn drain_timed_out_finding(cordon: &CordonObservation, drain: &DrainStatus) -> W
             "`relish drain {node} --force` stops what can't move and leaves its data on the node"
         )
     };
+    let (title, suggestion) = match drain.os_rollout_id() {
+        None => (
+            format!("node {node}'s drain timed out with work left; it stays cordoned"),
+            format!(
+                "the timeout stopped nothing, and what can move carries on: `relish drain \
+                 status {node}` lists what's left; {way_on}, or `relish uncordon {node}` \
+                 gives up the drain"
+            ),
+        ),
+        Some(rollout_id) => (
+            format!(
+                "node {node}'s drain for OS rollout {rollout_id} timed out and the rollout \
+                 is paused on it; it stays cordoned"
+            ),
+            format!(
+                "{}; `relish drain status {node}` shows the drain",
+                crate::relish::drain_cmd::rollout_way_on(drain, rollout_id)
+            ),
+        ),
+    };
     WtfFinding {
         id: "drain-timed-out".to_string(),
-        title: format!("node {node}'s drain timed out with work left; it stays cordoned"),
+        title,
         details: drain_details(cordon, drain),
-        suggestion: format!(
-            "the timeout stopped nothing, and what can move carries on: `relish drain status \
-             {node}` lists what's left; {way_on}, or `relish uncordon {node}` gives up the drain"
-        ),
+        suggestion,
         correlated_events: Vec::new(),
         affected_resource: format!("node.{node}"),
         cause: None,
@@ -3808,10 +3873,35 @@ fn drain_move_unfinished_finding(cordon: &CordonObservation, drain: &DrainStatus
              releases it to ordinary scheduling. A move that needs recovery keeps this drain \
              from reporting drained. Once it's resolved the drain can finish, and `relish \
              drain status {node}` then names where {node} set the replica's copy aside, which \
-             may be its last good one",
+             may be its last good one{}",
             all.join(", "),
             held_on.join(", "),
-            resolve.join(", ")
+            resolve.join(", "),
+            // An OS rollout's drain lists such a move too (an operator's,
+            // say), but the rollout's `left_on` doesn't wait for it. What
+            // the rollout does meanwhile is its hold's to say.
+            drain
+                .os_rollout_id()
+                .map(|rollout_id| match drain.rollout_hold {
+                    Some(RolloutHold::Stalled) => format!(
+                        ". OS rollout {rollout_id} is paused on {node} and reboots nothing \
+                         until `relish os resume`; it doesn't wait for the move (`relish os \
+                         status`)"
+                    ),
+                    Some(RolloutHold::Updating) => format!(
+                        ". OS rollout {rollout_id} is updating {node}, and didn't wait for \
+                         the move (`relish os status`)"
+                    ),
+                    Some(RolloutHold::Draining { .. }) => format!(
+                        ". OS rollout {rollout_id} doesn't wait for the move: it reboots \
+                         {node} whatever the move's state (`relish os status`)"
+                    ),
+                    None => format!(
+                        ". OS rollout {rollout_id} doesn't wait for the move (`relish os \
+                         status`)"
+                    ),
+                })
+                .unwrap_or_default()
         ),
         correlated_events: Vec::new(),
         affected_resource: format!("node.{node}"),
@@ -3875,9 +3965,12 @@ fn drain_move_released_finding(cordon: &CordonObservation, drain: &DrainStatus) 
 /// machine's.
 const MOVE_CLOCK_SLACK_MS: u64 = 60_000;
 
-/// The cold moves a drain waits on that have sat in one phase for longer
+/// The cold moves a drain waits on whose record hasn't moved on for longer
 /// than the leader allows ([`crate::moves::plan::phase_deadline_ms`]), each
-/// with how long, in seconds, and that deadline in milliseconds.
+/// with how long, in seconds, and that deadline in milliseconds. The
+/// record's clock restarts on a change of phase and whenever the leader
+/// commits progress it measured (`MoveChange::Progress`, `MoveChange::Alive`),
+/// so this is time with no progress recorded, not time in the phase.
 fn cold_moves_stuck(
     drain: &DrainStatus,
     collected_at: u64,
@@ -3898,8 +3991,9 @@ fn cold_moves_stuck(
         .collect()
 }
 
-/// `drain-move-stuck`: a cold move sat in one phase past the deadline the
-/// leader gives it. The leader should have cancelled or held it by now.
+/// `drain-move-stuck`: a cold move has had no progress recorded for longer
+/// than the leader allows its phase. The leader should have cancelled or
+/// held it by now.
 fn drain_move_stuck_finding(
     cordon: &CordonObservation,
     drain: &DrainStatus,
@@ -3922,8 +4016,8 @@ fn drain_move_stuck_finding(
             "before it activates"
         };
         details.push(format!(
-            "move {id} of app {}/{} replica {} to {target} has been {phase} for {}: the leader \
-             {then} {} {when}",
+            "move {id} of app {}/{} replica {} to {target} is {phase}, with no progress \
+             recorded for {}: the leader {then} {} {when}",
             cold.app.name,
             cold.app.namespace,
             cold.ordinal,
@@ -3935,14 +4029,16 @@ fn drain_move_stuck_finding(
     WtfFinding {
         id: "drain-move-stuck".to_string(),
         title: format!(
-            "node {node}'s drain waits on {} cold move(s) that sat in one phase past its deadline",
+            "node {node}'s drain waits on {} cold move(s) with no progress recorded for longer \
+             than the leader allows",
             stuck.len()
         ),
         details,
-        suggestion: "the leader times a move from when it first saw it in its phase, so a new \
-                     leader starts the clock again and may still act: `relish move status` \
-                     shows each move and what it waits for; `relish move cancel ID` ends one \
-                     that hasn't activated"
+        suggestion: "a move's clock restarts when its phase changes and when the leader \
+                     records progress (a volume's copy, or the hashing before it), and a new \
+                     leader starts its own count again, so it may still act: `relish move \
+                     status` shows each move and what it waits for; `relish move cancel ID` \
+                     ends one that hasn't activated"
             .to_string(),
         correlated_events: Vec::new(),
         affected_resource: format!("node.{node}"),
@@ -4102,10 +4198,17 @@ pub(super) fn drain_started(drain: &DrainStatus) -> String {
 /// The reasons a draining node is cordoned for besides its drain, or `None`
 /// when the drain is the only one.
 fn also_cordoned(cordon: &CordonObservation) -> Option<String> {
+    // A rollout that drains a node holds it by two marks, the drain's and
+    // its own. Its own isn't another reason: the drain already names it.
+    let rollouts = cordon
+        .drain
+        .as_ref()
+        .is_some_and(|drain| drain.os_rollout_id().is_some());
     let others: Vec<NodeCordon> = cordon
         .cordoned_by
         .iter()
         .filter(|mark| mark.reason != CordonReason::Drain)
+        .filter(|mark| !(rollouts && mark.reason == CordonReason::OsRollout))
         .cloned()
         .collect();
     if others.is_empty() {
@@ -8259,6 +8362,7 @@ pub(super) mod tests {
                 rollout: 3,
                 granted_at_unix_ms: 1_000,
                 reason: Default::default(),
+                os_rollout: None,
             }],
             refused_sidecars: Vec::new(),
             down_sidecars: Vec::new(),
@@ -8308,6 +8412,7 @@ pub(super) mod tests {
                 rollout: 3,
                 granted_at_unix_ms: 1_000,
                 reason: crate::cluster::rollout::RolloutWaitReason::Drain,
+                os_rollout: None,
             }],
             refused_sidecars: Vec::new(),
             down_sidecars: Vec::new(),
@@ -8946,6 +9051,7 @@ pub(super) mod tests {
             phase,
             set_by: "alice".to_string(),
             owner: crate::cluster::drain::DrainOwner::Operator,
+            rollout_hold: None,
             started_at_unix_secs: DRAIN_STARTED,
             deadline_unix_secs: DRAIN_STARTED + 45,
             force: false,
@@ -9380,6 +9486,371 @@ pub(super) mod tests {
         assert!(!finding.suggestion.contains("--force"));
     }
 
+    // A drain an OS rollout owns (#661).
+
+    /// node-3 as OS rollout `os-3` holds it: its drain, and both of the
+    /// rollout's cordon marks.
+    fn rollout_node(mut drain: DrainStatus) -> CordonObservation {
+        drain.set_by = "OS rollout os-3".to_string();
+        drain.owner = crate::cluster::drain::DrainOwner::OsRollout {
+            rollout_id: "os-3".to_string(),
+        };
+        drain.rollout_hold = Some(RolloutHold::Draining { waits: true });
+        CordonObservation {
+            node_id: "node-3".to_string(),
+            cordoned_by: vec![
+                mark(CordonReason::Drain, "OS rollout os-3"),
+                mark(CordonReason::OsRollout, "OS rollout os-3"),
+            ],
+            drain: Some(drain),
+        }
+    }
+
+    /// node-4 with a drain of alice's own that holds `status`' work.
+    fn operators_node(mut drain: DrainStatus) -> CordonObservation {
+        drain.node = "node-4".to_string();
+        CordonObservation {
+            node_id: "node-4".to_string(),
+            cordoned_by: vec![mark(CordonReason::Drain, "alice")],
+            drain: Some(drain),
+        }
+    }
+
+    /// Everything the report says that names `node`: each finding's
+    /// title, details and next step, and each OK row.
+    fn said_about<'a>(report: &'a WtfReport, node: &str) -> Vec<&'a str> {
+        let mut said: Vec<&str> = report
+            .critical
+            .iter()
+            .chain(&report.warnings)
+            .flat_map(|finding| {
+                std::iter::once(finding.title.as_str())
+                    .chain(std::iter::once(finding.suggestion.as_str()))
+                    .chain(finding.details.iter().map(String::as_str))
+            })
+            .collect();
+        said.extend(report.ok.iter().map(|ok| ok.description.as_str()));
+        said.retain(|text| text.contains(node));
+        said
+    }
+
+    /// An operator ends their own drain with `relish uncordon` or forces
+    /// it; neither is theirs to do to a rollout's.
+    fn assert_no_operator_advice(report: &WtfReport, node: &str) {
+        let said = said_about(report, node);
+        assert!(!said.is_empty(), "nothing names {node}");
+        for text in said {
+            for advice in ["relish uncordon", "--force"] {
+                assert!(!text.contains(advice), "{text}");
+            }
+        }
+    }
+
+    /// A rollout never moves a volume app and doesn't wait for one: it
+    /// rides the reboot. So a rollout's drain with blocked work is a note
+    /// that names the rollout, while an operator's on another node is
+    /// still theirs to decide about.
+    #[test]
+    fn a_rollouts_drain_with_work_that_cannot_move_is_a_note_naming_the_rollout() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving = vec![replica("web")];
+        status.blocked = vec![blocked("db", Blocker::ManagedVolume)];
+        inputs.cluster.cordons =
+            available(vec![rollout_node(status.clone()), operators_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        assert_eq!(
+            cordon_notes(&report),
+            [
+                "node node-3 is draining (started by OS rollout os-3 at 2026-12-19T21:28:45Z, \
+                 times out 2026-12-19T21:29:30Z): 1 replica still moving, 1 workload that \
+                 can't move; OS rollout os-3 reboots node-3 once everything it waits for is \
+                 off it, with what can't move still on it, and uncordons it after (`relish os \
+                 status`)"
+            ]
+        );
+        assert!(finding_on(&report, "drain-blocked", "node.node-3").is_none());
+        assert_no_operator_advice(&report, "node-3");
+        let operators = finding_on(&report, "drain-blocked", "node.node-4").expect("a warning");
+        assert!(
+            operators
+                .suggestion
+                .contains("`relish drain node-4 --force`"),
+            "{}",
+            operators.suggestion
+        );
+    }
+
+    #[test]
+    fn a_node_drained_for_a_rollout_is_a_note_that_says_the_rollout_reboots_it() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.cordons = available(vec![rollout_node(drain(DrainPhase::Drained))]);
+
+        let report = diagnose(&inputs);
+
+        assert_eq!(
+            cordon_notes(&report),
+            [
+                "node node-3 is drained (started by OS rollout os-3 at 2026-12-19T21:28:45Z): \
+                 OS rollout os-3 updates and reboots node-3, and uncordons it after (`relish \
+                 os status`)"
+            ]
+        );
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
+    /// The same drain with the rollout holding the node as `hold`.
+    fn held(mut node: CordonObservation, hold: RolloutHold) -> CordonObservation {
+        if let Some(drain) = node.drain.as_mut() {
+            drain.rollout_hold = Some(hold);
+        }
+        node
+    }
+
+    const PAUSED_WAYS_ON: &str = "OS rollout os-3 paused on node-3 when its drain ran out of \
+        time, and stays paused until you resume or abort it: `relish os status` shows the \
+        rollout; `relish os resume` carries on and gives the drain a fresh timeout, `relish os \
+        resume --skip-drain node-3` reboots the node without waiting on the drain (what still \
+        runs there goes down with the node), and `relish os abort` ends the rollout and its \
+        hold on the node; `relish drain status node-3` shows the drain";
+
+    /// The rollout pauses on a node whose drain runs out of time with work
+    /// it waits for (`os::rollout::step`). That needs a decision, so it's a
+    /// warning, and the ways on are the rollout's.
+    #[test]
+    fn a_rollout_paused_on_a_drain_is_a_warning_with_the_rollouts_ways_on() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::TimedOut);
+        status.moving = vec![replica("web")];
+        status.blocked = vec![blocked("db", Blocker::ManagedVolume)];
+        inputs.cluster.cordons = available(vec![held(rollout_node(status), RolloutHold::Stalled)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-timed-out", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.title,
+            "node node-3's drain for OS rollout os-3 timed out and the rollout is paused on \
+             it; it stays cordoned"
+        );
+        assert_eq!(finding.suggestion, PAUSED_WAYS_ON);
+        assert_no_operator_advice(&report, "node-3");
+        assert!(cordon_notes(&report).is_empty(), "the warning is its row");
+    }
+
+    /// Review of #3196, H1: the pause is latched in the rollout's record.
+    /// The move that caused it finishes a minute later, and the rollout is
+    /// still paused: with only blocked work left, and with nothing left at
+    /// all, it's still the warning, and nothing says the rollout reboots
+    /// the node.
+    #[test]
+    fn a_rollout_stays_a_warning_after_the_work_it_paused_on_has_gone() {
+        let mut only_blocked = drain(DrainPhase::TimedOut);
+        only_blocked.blocked = vec![blocked("db", Blocker::ManagedVolume)];
+        let mut drained = drain(DrainPhase::Drained);
+        drained.deadline_unix_secs = DRAIN_STARTED + 45;
+        for status in [only_blocked, drained] {
+            let mut inputs = healthy_inputs();
+            inputs.cluster.cordons =
+                available(vec![held(rollout_node(status), RolloutHold::Stalled)]);
+
+            let report = diagnose(&inputs);
+
+            let finding = finding_on(&report, "drain-timed-out", "node.node-3").expect("a warning");
+            assert_eq!(finding.suggestion, PAUSED_WAYS_ON);
+            assert!(cordon_notes(&report).is_empty(), "the warning is its row");
+            for text in said_about(&report, "node-3") {
+                assert!(!text.contains("reboots node-3 once"), "{text}");
+                assert!(!text.contains("updates and reboots"), "{text}");
+            }
+            assert_no_operator_advice(&report, "node-3");
+        }
+    }
+
+    /// A timeout that passes with only blocked work left holds no rollout:
+    /// the node is about to be told to update.
+    #[test]
+    fn a_rollouts_drain_that_timed_out_with_the_rollout_still_running_is_a_note() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::TimedOut);
+        status.blocked = vec![blocked("db", Blocker::ManagedVolume)];
+        inputs.cluster.cordons = available(vec![rollout_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(
+            cordon_notes(&report),
+            [
+                "node node-3 is draining (started by OS rollout os-3 at 2026-12-19T21:28:45Z, \
+                 timed out 2026-12-19T21:29:30Z): 1 workload that can't move; OS rollout os-3 \
+                 reboots node-3 once everything it waits for is off it, with what can't move \
+                 still on it, and uncordons it after (`relish os status`)"
+            ]
+        );
+    }
+
+    /// Review of #3196, M1: a node that's updating has stopped reporting,
+    /// and its reboot can outlast the drain's timeout. The rollout is
+    /// running: no warning, and no advice to resume what isn't paused.
+    #[test]
+    fn a_rollouts_drain_past_its_timeout_while_the_node_updates_is_a_note() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::TimedOut);
+        status.awaiting_report = true;
+        inputs.cluster.cordons = available(vec![held(rollout_node(status), RolloutHold::Updating)]);
+
+        let report = diagnose(&inputs);
+
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(
+            cordon_notes(&report),
+            [
+                "node node-3 is being updated by OS rollout os-3 (its drain: started by OS \
+                 rollout os-3 at 2026-12-19T21:28:45Z, timed out 2026-12-19T21:29:30Z; no \
+                 fresh report from node-3 yet): the rollout uncordons it once it's back \
+                 (`relish os status`)"
+            ]
+        );
+        // Drained or not makes no difference to a node that's updating.
+        inputs.cluster.cordons = available(vec![held(
+            rollout_node(drain(DrainPhase::Drained)),
+            RolloutHold::Updating,
+        )]);
+        assert_eq!(
+            cordon_notes(&diagnose(&inputs)),
+            [
+                "node node-3 is being updated by OS rollout os-3 (its drain: started by OS \
+                 rollout os-3 at 2026-12-19T21:28:45Z): the rollout uncordons it once it's \
+                 back (`relish os status`)"
+            ]
+        );
+        for text in said_about(&report, "node-3") {
+            assert!(!text.contains("relish os resume"), "{text}");
+        }
+    }
+
+    /// `relish os resume --skip-drain`: the rollout doesn't wait, so the
+    /// note doesn't say it does. (A cluster's only live node isn't waited
+    /// for either, but that's gossip's fact, not the record's: it's told
+    /// to update within a tick, and then reads as updating.)
+    #[test]
+    fn a_skipped_drain_is_a_note_that_says_the_rollout_does_not_wait() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving = vec![replica("web")];
+        inputs.cluster.cordons = available(vec![held(
+            rollout_node(status),
+            RolloutHold::Draining { waits: false },
+        )]);
+
+        let report = diagnose(&inputs);
+
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(
+            cordon_notes(&report),
+            [
+                "node node-3 is draining (started by OS rollout os-3 at 2026-12-19T21:28:45Z, \
+                 times out 2026-12-19T21:29:30Z): 1 replica still moving; OS rollout os-3 was \
+                 told not to wait on this drain (`--skip-drain`): it reboots node-3 with \
+                 what's left on it, and uncordons it after (`relish os status`)"
+            ]
+        );
+    }
+
+    /// #3098 with #661: an app's rollout that waits for a node's drain is
+    /// told what ends that drain. For an OS rollout's, that isn't `relish
+    /// uncordon`. The wait itself names the owner, so `wtf --app` says it
+    /// with no cordons in scope.
+    #[test]
+    fn an_app_rollout_waiting_for_an_os_rollouts_drain_is_not_told_to_uncordon() {
+        let mut inputs = healthy_inputs();
+        let mut app = down("api");
+        app.rollout_waiting_on = vec![crate::cluster::rollout::RolloutWait {
+            node: "node-3".to_string(),
+            rollout: 3,
+            granted_at_unix_ms: 1_000,
+            reason: crate::cluster::rollout::RolloutWaitReason::Drain,
+            os_rollout: Some("os-3".to_string()),
+        }];
+        inputs.applications.replicas = available(vec![app]);
+
+        let report = diagnose(&inputs);
+
+        let finding =
+            finding_on(&report, "rollout-waiting-for-drain", "app.api/default").expect("a warning");
+        assert_eq!(
+            finding.suggestion,
+            "`relish drain status node-3` says what the drain still waits for and what OS \
+             rollout os-3, whose drain it is, does next; the drain ends when that rollout \
+             lets go of node-3 (after its reboot, if its update fails, or with `relish os \
+             abort`), and the app's rollout then rolls the replicas still there where they \
+             are"
+        );
+        assert_no_operator_advice(&report, "node-3");
+    }
+
+    /// Review of #3196, L4: a drain lists every activated move off its
+    /// node, so an operator's move that needs recovery shows under a
+    /// rollout's drain too. It keeps the drain from reading drained, but
+    /// the rollout doesn't wait for it, and the finding says so.
+    #[test]
+    fn a_move_needing_recovery_under_a_rollouts_drain_says_the_rollout_does_not_wait() {
+        use crate::moves::MovePhase;
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving_cold = vec![cold("db", Some((4, MovePhase::RecoveryRequired, NOW - 30)))];
+        inputs.cluster.cordons = available(vec![rollout_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding =
+            finding_on(&report, "drain-move-unfinished", "node.node-3").expect("a warning");
+        assert!(
+            finding.suggestion.ends_with(
+                "which may be its last good one. OS rollout os-3 doesn't wait for the move: \
+                 it reboots node-3 whatever the move's state (`relish os status`)"
+            ),
+            "{}",
+            finding.suggestion
+        );
+    }
+
+    /// Review round 2, (b): a paused rollout reboots nothing, and one
+    /// that's updating the node already has. The sentence follows the
+    /// hold.
+    #[test]
+    fn a_move_needing_recovery_under_a_rollouts_drain_is_worded_by_the_hold() {
+        use crate::moves::MovePhase;
+        for (hold, tail) in [
+            (
+                RolloutHold::Stalled,
+                "which may be its last good one. OS rollout os-3 is paused on node-3 and \
+                 reboots nothing until `relish os resume`; it doesn't wait for the move \
+                 (`relish os status`)",
+            ),
+            (
+                RolloutHold::Updating,
+                "which may be its last good one. OS rollout os-3 is updating node-3, and \
+                 didn't wait for the move (`relish os status`)",
+            ),
+        ] {
+            let mut inputs = healthy_inputs();
+            let mut status = drain(DrainPhase::TimedOut);
+            status.moving_cold = vec![cold("db", Some((4, MovePhase::RecoveryRequired, NOW - 30)))];
+            inputs.cluster.cordons = available(vec![held(rollout_node(status), hold)]);
+
+            let report = diagnose(&inputs);
+
+            let finding =
+                finding_on(&report, "drain-move-unfinished", "node.node-3").expect("a warning");
+            assert!(finding.suggestion.ends_with(tail), "{}", finding.suggestion);
+            assert!(!finding.suggestion.contains("it reboots node-3"));
+        }
+    }
+
     // Cold moves under a drain (`--move-volumes`, #657, #659).
 
     /// A volume replica of `app` that a drain moves cold: on move `id` to
@@ -9733,22 +10204,25 @@ pub(super) mod tests {
         let finding = finding_on(&report, "drain-move-stuck", "node.node-3").expect("a warning");
         assert_eq!(
             finding.title,
-            "node node-3's drain waits on 1 cold move(s) that sat in one phase past its deadline"
+            "node node-3's drain waits on 1 cold move(s) with no progress recorded for longer \
+             than the leader allows"
         );
         assert_eq!(
             finding.details,
             [
                 "started by alice at 2026-12-19T21:28:45Z, times out 2026-12-19T21:29:30Z",
-                "move m4 of app db/default replica 0 to node-b has been source-fenced for \
-                 14m: the leader cancels a move that makes no progress for 10m before it \
-                 activates",
+                "move m4 of app db/default replica 0 to node-b is source-fenced, with no \
+                 progress recorded for 14m: the leader cancels a move that makes no progress \
+                 for 10m before it activates",
             ]
         );
         assert_eq!(
             finding.suggestion,
-            "the leader times a move from when it first saw it in its phase, so a new leader \
-             starts the clock again and may still act: `relish move status` shows each move \
-             and what it waits for; `relish move cancel ID` ends one that hasn't activated"
+            "a move's clock restarts when its phase changes and when the leader records \
+             progress (a volume's copy, or the hashing before it), and a new leader starts \
+             its own count again, so it may still act: `relish move status` shows each move \
+             and what it waits for; `relish move cancel ID` ends one \
+             that hasn't activated"
         );
         assert!(cordon_notes(&report).is_empty(), "the warning is its row");
     }
