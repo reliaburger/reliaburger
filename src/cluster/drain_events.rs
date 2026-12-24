@@ -210,7 +210,10 @@ impl DrainObserver {
                 .map(|(node, status)| {
                     let seen = Seen {
                         status: status.clone(),
-                        said_timed_out: status.phase == DrainPhase::TimedOut,
+                        // Not one the previous leader was holding back:
+                        // nobody has said it yet.
+                        said_timed_out: status.phase == DrainPhase::TimedOut
+                            && !rollout_still_deciding(status),
                         said_drained: status.phase == DrainPhase::Drained,
                         said_stalled: needing_someone(status)
                             .filter_map(|cold| cold.move_id)
@@ -2499,6 +2502,32 @@ mod tests {
         );
         assert_no_operator_advice(&events);
         assert!(observer.observe(&one(draining), 2_802).is_empty(), "once");
+    }
+
+    /// Review round 2, F1: a leader that takes over while the rollout
+    /// hasn't acted on the timeout yet (which lasts as long as the council
+    /// can't spare the node) finds a timed-out drain nobody has recorded.
+    /// It mustn't take that as said: when the rollout pauses, it says so.
+    #[test]
+    fn a_new_leader_still_records_a_timeout_its_predecessor_held_back() {
+        let mut observer = DrainObserver::default();
+        let mut draining = rollouts("n1");
+        draining.moving = vec![workload("web", 0)];
+        draining.phase = DrainPhase::TimedOut;
+        assert!(observer.observe(&one(draining.clone()), 2_800).is_empty());
+        draining.rollout_hold = Some(RolloutHold::Stalled);
+        let events = observer.observe(&one(draining.clone()), 2_801);
+        assert_eq!(changes(&events), ["timed_out"]);
+        assert!(observer.observe(&one(draining), 2_802).is_empty(), "once");
+
+        // One the predecessor did record (the rollout had paused) is
+        // still taken as said.
+        let mut observer = DrainObserver::default();
+        let mut stalled = rollouts("n1");
+        stalled.phase = DrainPhase::TimedOut;
+        stalled.rollout_hold = Some(RolloutHold::Stalled);
+        assert!(observer.observe(&one(stalled.clone()), 2_800).is_empty());
+        assert!(observer.observe(&one(stalled), 2_801).is_empty());
     }
 
     /// Review of #3196, H1: the move finishes at minute 31, and the

@@ -1286,27 +1286,46 @@ mod tests {
             None,
             "a failed node takes work again"
         );
-        // The hold and the cordon are one rule.
-        for phase in [
-            OsRolloutPhase::Running,
-            OsRolloutPhase::Paused { reason: "x".into() },
-            OsRolloutPhase::Completed,
-            OsRolloutPhase::Aborted { reason: "x".into() },
-        ] {
-            rollout.phase = phase;
-            for node_phase in [
-                OsNodePhase::Pending,
-                OsNodePhase::Draining,
-                OsNodePhase::DrainStalled { reason: "x".into() },
-                OsNodePhase::Updating,
-                OsNodePhase::Done,
-                OsNodePhase::Skipped,
-                OsNodePhase::Failed { reason: "x".into() },
-            ] {
-                rollout.nodes[0].phase = node_phase;
+        // The whole table, written out: which pairs of rollout phase and
+        // node phase hold the node, and how. Every other pair doesn't,
+        // and the cordon follows the hold.
+        use OsNodePhase as N;
+        use OsRolloutPhase as R;
+        let reason = || "x".to_string();
+        let rollout_phases = [
+            R::Running,
+            R::Paused { reason: reason() },
+            R::Completed,
+            R::Aborted { reason: reason() },
+        ];
+        let node_phases = [
+            N::Pending,
+            N::Draining,
+            N::DrainStalled { reason: reason() },
+            N::Updating,
+            N::Done,
+            N::Skipped,
+            N::Failed { reason: reason() },
+        ];
+        rollout.nodes[0].skip_drain = false;
+        for rollout_phase in &rollout_phases {
+            for node_phase in &node_phases {
+                let expected = match (rollout_phase, node_phase) {
+                    (R::Running, N::Draining) => Some(RolloutHold::Draining { waits: true }),
+                    (R::Running, N::Updating) => Some(RolloutHold::Updating),
+                    (R::Paused { .. }, N::DrainStalled { .. }) => Some(RolloutHold::Stalled),
+                    (R::Running, N::Pending | N::DrainStalled { .. } | N::Done)
+                    | (R::Running, N::Skipped | N::Failed { .. })
+                    | (R::Paused { .. }, N::Pending | N::Draining | N::Updating | N::Done)
+                    | (R::Paused { .. }, N::Skipped | N::Failed { .. })
+                    | (R::Completed | R::Aborted { .. }, _) => None,
+                };
+                rollout.phase = rollout_phase.clone();
+                rollout.nodes[0].phase = node_phase.clone();
+                assert_eq!(rollout.hold_on("w1"), expected, "{rollout:?}");
                 assert_eq!(
-                    rollout.hold_on("w1").is_some(),
                     rollout.is_node_cordoned("w1"),
+                    expected.is_some(),
                     "{rollout:?}"
                 );
             }

@@ -1248,7 +1248,12 @@ rollout's loop acting on it there's a tick in which the hold still says
 `Draining { waits: true }`. The rollout is about to pause, or about to tell
 the node to update, and the observer can't know which. So it says nothing
 yet, and records the timeout on the tick the hold changes. An event a tick
-late beats one that's wrong.
+late beats one that's wrong. That tick can be a long one: a council node
+the council can't spare sits there until quorum is back. A leader elected
+meanwhile finds a timed-out drain on its first look, and a first look
+normally takes what it sees as already said. Not this: nobody has said it,
+so the new leader's seed leaves it unsaid, and it says so when the rollout
+acts.
 
 There's also one thing the hold can't say. A cluster's only live node isn't
 waited for either, but "only live node" is gossip's knowledge, and the hold
@@ -1872,7 +1877,8 @@ is updating is a note, since nothing is paused, and so is a skipped drain.
 
 An app's rollout that waits for such a drain (`rollout-waiting-for-drain`,
 and the same line in `relish history`) is told whose drain it is, not to
-run `relish uncordon`. Both are built from a `RolloutWait`, which named the
+run `relish uncordon`. `wtf` lists what ends such a drain: the node's
+reboot, its update failing, or `relish os abort`. Both are built from a `RolloutWait`, which named the
 node and nothing about its drain, so it gained `os_rollout`, the owning
 rollout's id, filled in where the wait is computed. Our first fix had `wtf`
 look the node up among the cordons it had read, which `relish history`

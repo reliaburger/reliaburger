@@ -551,7 +551,8 @@ rolls with at least 1. A few things follow:
   node. `relish history APP` and `relish wtf` say "waits for the drain of
   NODE" while the rollout waits for that. If an OS rollout owns the drain,
   both name it, as that rollout ends the drain and `relish uncordon`
-  doesn't.
+  doesn't: the drain ends when the rollout lets go of the node, after its
+  reboot, if its update fails, or with `relish os abort`.
 - A replica that isn't moving is rolled where it is: one with no room
   anywhere else, or one on a node whose drain has timed out. The rollout
   doesn't wait for a drain that's stuck.

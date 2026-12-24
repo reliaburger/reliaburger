@@ -402,7 +402,7 @@ or to end with `relish uncordon`:
 ```text
 cordons  ok  node node-3 is draining (started by OS rollout os-3 at 2026-12-19T21:28:45Z, times out 2026-12-19T21:58:45Z): 1 replica still moving, 1 workload that can't move; OS rollout os-3 reboots node-3 once everything it waits for is off it, with what can't move still on it, and uncordons it after (`relish os status`)
 cordons  ok  node node-3 is drained (started by OS rollout os-3 at 2026-12-19T21:28:45Z): OS rollout os-3 updates and reboots node-3, and uncordons it after (`relish os status`)
-cordons  ok  node node-3 is draining (started by OS rollout os-3 at 2026-12-19T21:28:45Z, timed out 2026-12-19T21:58:45Z): no fresh report from node-3 yet; OS rollout os-3 is updating node-3, and uncordons it once it's back (`relish os status`)
+cordons  ok  node node-3 is being updated by OS rollout os-3 (its drain: started by OS rollout os-3 at 2026-12-19T21:28:45Z, timed out 2026-12-19T21:58:45Z; no fresh report from node-3 yet): the rollout uncordons it once it's back (`relish os status`)
 ```
 
 The last row is a node in the middle of its update: it has stopped
