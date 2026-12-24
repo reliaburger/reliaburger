@@ -2939,6 +2939,11 @@ the real `curl … | sh` install against it on every host we advertise.
    run's snapshots are re-checked by replaying the fixed
    `scripts/release/sustained_check.py`, nothing lost data or failed in the
    product, and the record names each failure classified this way and why.
+   For a `leak-*` failure the replay is `scripts/release/sustained_check.py
+   replay-leaks EVIDENCE`: it prints each recorded leak failure beside what
+   the checker finds in that snapshot now, writes nothing, and exits 1 while
+   one is still a failure
+   ([#3210](https://github.com/reliaburger/reliaburger/issues/3210)).
    The known artefacts are `leak-rss` after a self-upgrade exec reused the pid
    (fixed by #271: same pid, a sharp RSS drop at an upgrade walk just before
    the warm sample, fds bounded) and a log-order swap when an instance moved

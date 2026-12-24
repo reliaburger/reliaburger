@@ -281,14 +281,14 @@ class SetupPeers(unittest.TestCase):
 
     def test_a_setup_peer_without_a_live_owner_is_a_leak(self):
         other="vtc-"+"0"*8
-        self.assertEqual(self.check([inventory.veth(OWNER),other]),["2 present, at most 1 expected"])
+        self.assertEqual(self.check([inventory.veth(OWNER),other]),[other+" has no instance"])
         # An owner that isn't proven live doesn't excuse its own peer either.
-        self.assertEqual(self.check([SETUP_PEER],owners=()),["2 present, at most 1 expected"])
+        self.assertEqual(self.check([SETUP_PEER],owners=()),[SETUP_PEER+" has no instance"])
 
     def test_a_setup_peer_still_present_in_the_next_inventory_is_a_leak(self):
         self.assertEqual(self.check([inventory.veth(OWNER),SETUP_PEER]),[])
-        self.assertEqual(self.check([inventory.veth(OWNER),SETUP_PEER]),["2 present, at most 1 expected"])
-        self.assertEqual(self.check([inventory.veth(OWNER),SETUP_PEER]),["2 present, at most 1 expected"])
+        self.assertEqual(self.check([inventory.veth(OWNER),SETUP_PEER]),[SETUP_PEER+" has no instance"])
+        self.assertEqual(self.check([inventory.veth(OWNER),SETUP_PEER]),[SETUP_PEER+" has no instance"])
 
     def test_a_new_setup_peer_in_the_next_inventory_is_excused_again(self):
         second="default__executor-"+PREFIX+"-154"

@@ -58,6 +58,13 @@ disk logs 20
 """
 
 
+# The host-side veth Bun names for an instance (`host_veth_name` in
+# src/grill/netns.rs), as the soak's inventory lists it.
+WEB_0_VETH = checker.job_soak_inventory.veth("default__web-0")
+WEB_1_VETH = checker.job_soak_inventory.veth("default__web-1")
+CTL_CGROUP = "cgroup soak-ctl/ctl/0\n"
+
+
 class Evidence(unittest.TestCase):
     """A temporary evidence directory with the three nodes registered."""
 
@@ -835,7 +842,7 @@ class Leaks(Evidence):
             "inventory__rb-a-1_txt": INVENTORY + "runc default__api-0__sidecar-helper\n"}))
         self.assertIn("leak-runc", self.failures(verdict))
 
-    def test_extra_veths_beyond_new_instances_are_leaks(self):
+    def test_a_veth_named_for_no_instance_is_a_leak(self):
         _, verdict = self.evaluate(self.snapshot(**{
             "status_json": [{"node": "rb-a-1", "id": "default__web-0"}],
             "inventory__rb-a-1_txt": INVENTORY + "veth veth-2\n"}))
@@ -844,7 +851,7 @@ class Leaks(Evidence):
     def test_a_new_instance_may_bring_its_own_veth(self):
         _, verdict = self.evaluate(self.snapshot(**{
             "status_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-1", "id": "default__web-1"}],
-            "inventory__rb-a-1_txt": INVENTORY + "veth veth-2\nrunc default__web-1\n"}))
+            "inventory__rb-a-1_txt": INVENTORY + f"veth {WEB_1_VETH}\nrunc default__web-1\n"}))
         self.assertEqual(self.failures(verdict), [])
 
     def test_an_instance_placed_while_the_inventories_were_read_is_not_a_leak(self):
@@ -853,27 +860,105 @@ class Leaks(Evidence):
         _, verdict = self.evaluate(self.snapshot(**{
             "status_json": [{"node": "rb-a-1", "id": "default__web-0"}],
             "status__after_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-1", "id": "default__web-1"}],
-            "inventory__rb-a-1_txt": INVENTORY + "veth veth-2\nrunc default__web-1\nnetns rb-default__web-1\nlease default__web-1\n"}))
+            "inventory__rb-a-1_txt": INVENTORY + f"veth {WEB_1_VETH}\nrunc default__web-1\nnetns rb-default__web-1\nlease default__web-1\n"}))
         self.assertEqual(self.failures(verdict), [])
 
     def test_a_container_in_neither_instance_list_is_still_a_leak(self):
         _, verdict = self.evaluate(self.snapshot(**{
             "status_json": [{"node": "rb-a-1", "id": "default__web-0"}],
             "status__after_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-1", "id": "default__web-1"}],
-            "inventory__rb-a-1_txt": INVENTORY + "veth veth-2\nveth veth-3\nrunc default__old-0\nnetns rb-default__old-0\n"}))
+            "inventory__rb-a-1_txt": INVENTORY + f"veth {WEB_1_VETH}\nveth veth-3\nrunc default__old-0\nnetns rb-default__old-0\n"}))
         self.assertIn("leak-runc", self.failures(verdict))
         self.assertIn("leak-netns", self.failures(verdict))
         # web-1 brings one veth, not two.
         self.assertIn("leak-veth", self.failures(verdict))
 
-    def test_the_larger_instance_list_sets_the_veth_allowance(self):
+    def test_an_instance_in_either_list_may_own_its_veth(self):
         # An instance retired between the two reads still had its veth when
         # its node's inventory was read.
         _, verdict = self.evaluate(self.snapshot(**{
             "status_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-1", "id": "default__web-1"}],
             "status__after_json": [{"node": "rb-a-1", "id": "default__web-0"}],
-            "inventory__rb-a-1_txt": INVENTORY + "veth veth-2\nrunc default__web-1\n"}))
+            "inventory__rb-a-1_txt": INVENTORY + f"veth {WEB_1_VETH}\nrunc default__web-1\n"}))
         self.assertEqual(self.failures(verdict), [])
+
+    def host_app_baseline(self):
+        """A baseline where rb-a-1 runs web-0, with its veth, and the host
+        app ctl-0, which has a cgroup but no network namespace and so no
+        veth. Returns the node's inventory without ctl-0."""
+        status = [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-1", "id": "soak-ctl__ctl-0"},
+                  {"node": "rb-a-2", "id": "default__api-0"}]
+        inventory = INVENTORY.replace("veth veth-1", f"veth {WEB_0_VETH}")
+        baseline = self.snapshot(kind="baseline", **{
+            "status_json": status, "inventory__rb-a-1_txt": inventory + CTL_CGROUP,
+            "inventory__rb-a-2_txt": INVENTORY.replace("web", "api"), "inventory__rb-a-3_txt": "boot b3\n"})
+        checker.record_baseline(self.evidence, baseline)
+        return inventory
+
+    def test_a_host_instance_leaving_the_node_does_not_shrink_the_veth_allowance(self):
+        # #3210: the soak's host script app has no veth. A power-off moved it
+        # off its node, the count-based allowance fell by one, and the node
+        # read "15 present, at most 14 expected" for the rest of the run.
+        inventory = self.host_app_baseline()
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-2", "id": "soak-ctl__ctl-0"}],
+            "inventory__rb-a-1_txt": inventory}))
+        self.assertEqual(self.failures(verdict), [])
+
+    def test_a_veth_named_for_no_instance_is_still_a_leak_beside_a_host_instance(self):
+        inventory = self.host_app_baseline()
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-1", "id": "soak-ctl__ctl-0"}],
+            "inventory__rb-a-1_txt": inventory + CTL_CGROUP + "veth veth-00deadbeef\n"}))
+        self.assertEqual(self.failures(verdict), ["leak-veth"])
+        detail = [item["detail"] for item in verdict["findings"] if item["check"] == "leak-veth"]
+        self.assertEqual(detail, ["veth-00deadbeef has no instance"])
+
+    def test_a_baseline_instances_veth_is_a_leak_once_the_instance_has_left(self):
+        # The baseline excuses what was there before the run, but an
+        # instance's veth only for as long as the instance is on the node.
+        inventory = self.host_app_baseline()
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-2", "id": "default__web-0"}, {"node": "rb-a-1", "id": "soak-ctl__ctl-0"}],
+            "inventory__rb-a-1_txt": CTL_CGROUP + inventory.replace("runc default__web-0\n", "")
+                                                           .replace("netns rb-default__web-0\n", "")
+                                                           .replace("cgroup default/web/0\n", "")
+                                                           .replace("lease default__web-0\n", "")}))
+        self.assertEqual(self.failures(verdict), ["leak-veth"])
+
+    def test_a_replay_shows_which_recorded_leaks_the_fixed_checker_still_finds(self):
+        # #3210: the harness-artefact rule wants the failing run's snapshots
+        # replayed through the fixed checker.
+        inventory = self.host_app_baseline()
+        moved = [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-2", "id": "soak-ctl__ctl-0"}]
+        artefact = self.snapshot(**{"status_json": moved, "inventory__rb-a-1_txt": inventory})
+        (artefact / "verdict.json").write_text(json.dumps({"findings": [
+            {"check": "leak-veth", "severity": "fail", "target": "rb-a-1", "detail": "1 present, at most 0 expected"}]}))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = checker.main(["replay-leaks", str(self.evidence)])
+        self.assertEqual(code, 0)
+        self.assertIn(f"{artefact.name}: recorded leak-veth rb-a-1: 1 present, at most 0 expected", output.getvalue())
+        self.assertIn("1 recorded leak failure(s) in 1 snapshot(s); the checker now finds 0 in those snapshots", output.getvalue())
+
+        real = self.snapshot(**{"status_json": moved, "inventory__rb-a-1_txt": inventory + "veth veth-00deadbeef\n"})
+        (real / "verdict.json").write_text(json.dumps({"findings": [
+            {"check": "leak-veth", "severity": "fail", "target": "rb-a-1", "detail": "2 present, at most 0 expected"}]}))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = checker.main(["replay-leaks", str(self.evidence)])
+        self.assertEqual(code, 1)
+        self.assertIn(f"{real.name}: now leak-veth rb-a-1: veth-00deadbeef has no instance", output.getvalue())
+        self.assertIn("2 recorded leak failure(s) in 2 snapshot(s); the checker now finds 1 in those snapshots", output.getvalue())
+
+    def test_a_replay_changes_nothing_in_the_evidence(self):
+        inventory = self.host_app_baseline()
+        self.snapshot(**{"status_json": [{"node": "rb-a-1", "id": "default__web-0"}], "inventory__rb-a-1_txt": inventory})
+        before = {path: path.read_bytes() for path in self.evidence.rglob("*") if path.is_file()}
+        with contextlib.redirect_stdout(io.StringIO()):
+            checker.main(["replay-leaks", str(self.evidence)])
+        after = {path: path.read_bytes() for path in self.evidence.rglob("*") if path.is_file()}
+        self.assertEqual(before, after)
 
     def test_new_listeners_and_bpf_pins_are_leaks(self):
         _, verdict = self.evaluate(self.snapshot(**{
