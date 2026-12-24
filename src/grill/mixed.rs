@@ -1548,4 +1548,39 @@ mod tests {
             "an ambiguous launch was given a guessed backend"
         );
     }
+
+    /// #3202: Bun's restart asks the mixed runtime for a host app's
+    /// workload cgroup, and it routes the question to the process runtime.
+    /// That runtime answered none, so adoption refused every host app's
+    /// namespace binding. On a real cgroup v2 tree as root, the route now
+    /// reports the host workload's own cgroup inode.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Linux root and cgroup v2 (RELIABURGER_CGROUP_TESTS=1); run with make test-linux"]
+    async fn the_host_route_reports_a_host_workloads_own_cgroup_inode() {
+        use std::os::unix::fs::MetadataExt;
+        assert!(
+            std::env::var("RELIABURGER_CGROUP_TESTS").is_ok(),
+            "run via `make test-linux` (needs RELIABURGER_CGROUP_TESTS=1)"
+        );
+        let root = tempfile::tempdir().unwrap();
+        let image = MockGrill::new();
+        image.set_runtime_kind(RuntimeKind::Runc);
+        image.set_launch_inventory(vec![]).await;
+        let owner =
+            crate::testkit::bun_binary::bun_binary().unwrap_or_else(|error| panic!("{error}"));
+        let host = crate::grill::ProcessGrill::with_owner(root.path().join("owners"), owner);
+        let runtime = MixedGrill::new(image, host, root.path().join("routes"));
+        let app = format!("mixedcgroup{}", std::process::id());
+        let id = InstanceId(format!("default__{app}-0"));
+        let (spec, cgroup) = crate::grill::process::tests::owned_cgroup_spec(&app);
+        runtime.create(&id, &spec).await.unwrap();
+        runtime.start(&id).await.unwrap();
+
+        let reported = runtime.workload_cgroup(&id).await;
+        let expected = std::fs::metadata(&cgroup.0).map(|metadata| metadata.ino());
+        runtime.kill(&id).await.unwrap();
+
+        assert_eq!(reported.unwrap(), Some(expected.unwrap()));
+    }
 }

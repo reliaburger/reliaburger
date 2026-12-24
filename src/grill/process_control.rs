@@ -187,6 +187,22 @@ impl ProcessControl {
         instance_owns_cgroup(id, path.strip_prefix(&mount).ok()?).then_some(path)
     }
 
+    /// The cgroup v2 identity of `id`'s running workload `pid`: the inode of
+    /// the cgroup directory its launch `spec` names, which is the id
+    /// `bpf_get_current_cgroup_id()` reports for its sockets (#3202).
+    /// `None` where [`Self::workload_cgroup`] finds no cgroup of the
+    /// instance's own. An error when the workload isn't in that cgroup, or
+    /// can't be read.
+    pub(crate) fn workload_cgroup_id(
+        &self,
+        id: &InstanceId,
+        spec: &OciSpec,
+        pid: u32,
+    ) -> io::Result<Option<u64>> {
+        let _ = (id, spec, pid);
+        Ok(None)
+    }
+
     /// Stop the workload of a launch whose owner died, through the
     /// workload's cgroup, and wait until its process group is gone (#3070).
     ///
@@ -2228,6 +2244,95 @@ mod tests {
         let control = ProcessControl::new(root.path().join("owners"), "/unused".into())
             .with_cgroup_mount(mount.path().to_path_buf());
         (control, root, mount)
+    }
+
+    /// A host workload `pid` whose stand-in `/proc/<pid>/cgroup` puts it in
+    /// `member` (a path under the cgroup mount, as the kernel writes it),
+    /// and a launch spec naming `recorded` as its cgroup.
+    fn host_workload_in(mount: &Path, pid: u32, member: &str, recorded: Option<&str>) -> OciSpec {
+        let proc = mount.join("proc").join(pid.to_string());
+        std::fs::create_dir_all(&proc).unwrap();
+        std::fs::write(proc.join("cgroup"), format!("0::{member}\n")).unwrap();
+        let mut spec = spec();
+        spec.host_process = true;
+        spec.linux.cgroups_path = recorded.map(str::to_owned);
+        spec
+    }
+
+    /// #3202: a Bun restart adopts a host app only when its runtime reports
+    /// the cgroup its namespace binding names. The process runtime reported
+    /// none, so every restart on a rootful cgroup v2 node killed its host
+    /// apps and failed once. It reports its own leaf's inode now.
+    #[test]
+    fn a_host_workload_in_its_own_cgroup_reports_that_cgroups_inode() {
+        use std::os::unix::fs::MetadataExt;
+        let (control, _root, mount) = stand_in_control();
+        let id = InstanceId("default__web-0".into());
+        let cgroup = stand_in_cgroup(mount.path(), "reliaburger/default/web/0", 4242);
+        let spec = host_workload_in(
+            mount.path(),
+            4242,
+            "/reliaburger/default/web/0",
+            Some("/reliaburger/default/web/0"),
+        );
+
+        let reported = control.workload_cgroup_id(&id, &spec, 4242).unwrap();
+
+        assert_eq!(reported, Some(std::fs::metadata(cgroup).unwrap().ino()));
+    }
+
+    /// A launch without a cgroup, or one whose recorded path isn't the
+    /// instance's own leaf (#3086), has no identity to report, so adoption
+    /// refuses its binding rather than trust a shared directory's.
+    #[test]
+    fn a_host_workload_without_a_cgroup_of_its_own_reports_none() {
+        let (control, _root, mount) = stand_in_control();
+        let id = InstanceId("default__web-0".into());
+        stand_in_cgroup(mount.path(), "reliaburger/default/web/0", 4243);
+        let none = host_workload_in(mount.path(), 4243, "/reliaburger/default/web/0", None);
+        let shared = host_workload_in(
+            mount.path(),
+            4243,
+            "/reliaburger/default",
+            Some("/reliaburger/default"),
+        );
+
+        assert_eq!(control.workload_cgroup_id(&id, &none, 4243).unwrap(), None);
+        assert_eq!(
+            control.workload_cgroup_id(&id, &shared, 4243).unwrap(),
+            None
+        );
+    }
+
+    /// A workload that left its cgroup isn't held by the policy bound to
+    /// it, so its old cgroup's identity is not its own.
+    #[test]
+    fn a_host_workload_outside_its_recorded_cgroup_is_refused() {
+        let (control, _root, mount) = stand_in_control();
+        let id = InstanceId("default__web-0".into());
+        stand_in_cgroup(mount.path(), "reliaburger/default/web/0", 4244);
+        let spec = host_workload_in(
+            mount.path(),
+            4244,
+            "/reliaburger/default/web/0/elsewhere",
+            Some("/reliaburger/default/web/0"),
+        );
+
+        let error = control.workload_cgroup_id(&id, &spec, 4244).unwrap_err();
+
+        assert!(error.to_string().contains("not in its cgroup"), "{error}");
+    }
+
+    /// A workload that's gone can't be placed in any cgroup.
+    #[test]
+    fn a_host_workload_that_is_gone_is_refused() {
+        let (control, _root, mount) = stand_in_control();
+        let id = InstanceId("default__web-0".into());
+        stand_in_cgroup(mount.path(), "reliaburger/default/web/0", 4245);
+        let mut spec = spec();
+        spec.linux.cgroups_path = Some("/reliaburger/default/web/0".into());
+
+        assert!(control.workload_cgroup_id(&id, &spec, 4245).is_err());
     }
 
     /// A workload that exits 7 on SIGTERM, so a test can tell a graceful

@@ -10773,6 +10773,55 @@
         "At most one generation running, no stale replay and activation only after the source's fence are a unit property test (spike S12) over the real record, plans, node decisions and fence; the cluster test covers one move with nothing going wrong.",
         "Volume moves and a drain with --move-volumes are cluster-tested on the wired harness (plain directories, the test as the app writing to its volume); a real journaling app in runc across several Buns is a later harness."
       ]
+    },
+    {
+      "id": "issue-3202-host-apps-survive-a-bun-restart",
+      "issue": 3202,
+      "promise": "A Bun restart on a rootful cgroup v2 eBPF node adopts a live host exec or script app whose namespace binding names its own cgroup: the process runtime reports that cgroup's inode, so adoption matches the binding, the app's process lives on and Bun starts first time.",
+      "supported_paths": [
+        "Rootful Linux with cgroup v2 and eBPF, where the owner's gate puts the host workload in its instance's cgroup"
+      ],
+      "cases": [
+        {
+          "id": "issue-3202-an_owned_host_workload_reports_its_own_cgroup_inode",
+          "binary": "reliaburger",
+          "test": "grill::process::tests::an_owned_host_workload_reports_its_own_cgroup_inode",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/process.rs"
+          ]
+        },
+        {
+          "id": "issue-3202-the_host_route_reports_a_host_workloads_own_cgroup_inode",
+          "binary": "reliaburger",
+          "test": "grill::mixed::tests::the_host_route_reports_a_host_workloads_own_cgroup_inode",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/mixed.rs"
+          ]
+        },
+        {
+          "id": "issue-3202-a_restarted_agent_adopts_a_live_host_app_bound_to_its_namespace",
+          "binary": "reliaburger::ebpf",
+          "test": "a_restarted_agent_adopts_a_live_host_app_bound_to_its_namespace",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A host workload that isn't in the cgroup its launch names, or whose recorded cgroup isn't its instance's own leaf, has no identity to report, and adoption still refuses its binding."
+      ],
+      "boundaries": [
+        "Aborting an in-process agent stands in for a crash or SIGKILL of Bun; the owners, the cgroup and the workload process are real. The image runtime is a mock."
+      ]
     }
   ]
 }

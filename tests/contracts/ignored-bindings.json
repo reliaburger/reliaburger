@@ -2770,5 +2770,23 @@
     "function": "btrfs_drain_exit_carries_every_acknowledged_write",
     "binary": "reliaburger::placement",
     "test": "btrfs_drain_exit_carries_every_acknowledged_write"
+  },
+  {
+    "source": "src/grill/process.rs",
+    "function": "an_owned_host_workload_reports_its_own_cgroup_inode",
+    "binary": "reliaburger",
+    "test": "grill::process::tests::an_owned_host_workload_reports_its_own_cgroup_inode"
+  },
+  {
+    "source": "src/grill/mixed.rs",
+    "function": "the_host_route_reports_a_host_workloads_own_cgroup_inode",
+    "binary": "reliaburger",
+    "test": "grill::mixed::tests::the_host_route_reports_a_host_workloads_own_cgroup_inode"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "a_restarted_agent_adopts_a_live_host_app_bound_to_its_namespace",
+    "binary": "reliaburger::ebpf",
+    "test": "a_restarted_agent_adopts_a_live_host_app_bound_to_its_namespace"
   }
 ]
