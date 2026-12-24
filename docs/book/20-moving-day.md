@@ -868,6 +868,20 @@ steps spend, so a drain never moves more of an app at once than its
 because a move that activated and then failed leaves the replica somewhere
 the operator needs to look.
 
+Which moves does a drain wait on? Our first answer compared clocks: a move
+requested since the drain began. Two machines' clocks never agree, so the
+answer became the move's source. Every activated move off the node that
+hasn't completed holds the drain, whoever asked for it, with or without
+`--move-volumes`. One that waits for recovery holds it until someone
+resolves it. A released one doesn't: its source copy is set aside and the
+replica is back with ordinary scheduling, so the node isn't needed for it.
+But that copy, the tombstone, may be the replica's last good one, so the
+status lists the move under `released` and `relish drain status` prints it
+first: don't wipe the node yet. Before it writes a request, the leader also
+asks the council's own admission question (`cold_move_plan`), so a move the
+council would refuse costs no Raft entry, and the replica is returned as
+waiting, with the reason in words.
+
 `--force` changes that for the blocked ones. A forced replica fails `keeps`,
 and the app's replica target drops by one for every forced stop recorded
 against it (`forced_stop_count`). Without that second part, the pass would
@@ -882,6 +896,338 @@ chunk of a run that replays at least once (a task array, or a job with
 a holder on a drained node like a lost one and writes `Requeue`. A chunk of a
 single-attempt run is waited for until it finishes, because running it twice
 is exactly what its owner said not to do.
+
+### What the timeline keeps
+
+`relish drain` prints what's happening while you watch. An hour later, when
+somebody asks why `db` was down at ten past eight, you want the same story
+from `relish timeline` (chapter 19). So what does a drain leave behind?
+
+The requests were already there. The API's audit layer records every audited
+route, so `node.drain_started` and `node.uncordoned` reached the audit log
+the day the routes were written. They read badly, though: `node.drain_started
+by alice` doesn't say which node, and nothing said how long she gave it or
+whether she forced it. The layer builds its message from the app and the
+namespace, and a node action has neither. Now it names the node from the
+`target_node` detail, and a handler can add a few words under a `summary`
+detail, which the layer moves into the message:
+
+```text
+node.drain_started node-2 by alice (timeout 10m, forced)
+```
+
+That's all the audit can say, because it's written when the request is
+answered, before anything has moved. Everything after that is news the
+request doesn't have: what the drain found on the node, which replicas block
+it, that the timeout passed, that the node is drained. We didn't add a store
+for it. The chapter's cordon events already showed the pattern: the leader's
+loop keeps what it saw last tick, compares, and records the difference in its
+events ring. `src/cluster/drain_events.rs` does the same for drains.
+
+What does it compare? Not the `DrainRecord`. "Drained" and "timed out" aren't
+in the record, or anywhere else in the council: they're worked out by
+`drain::status`, from the record, the placements, the node's report and the
+clock (the next section). So the observer keeps each node's last
+`DrainStatus`, and the leader's tick hands it a fresh one per draining node:
+
+```rust
+pub fn observe(
+    &mut self,
+    now: &BTreeMap<String, DrainStatus>,
+    now_unix_secs: u64,
+) -> Vec<DrainEvent> {
+    let Some(seen) = self.seen.as_mut() else {
+        // The first look as leader: the previous leader recorded how
+        // things got here.
+        self.seen = Some(/* every status, marked as already announced */);
+        return Vec::new();
+    };
+    // ...
+}
+```
+
+`self.seen` is an `Option<BTreeMap<..>>`, and `None` means "this leader
+hasn't looked yet". `as_mut()` turns `&mut Option<T>` into `Option<&mut T>`,
+so the `let ... else` can borrow the map inside for the rest of the function
+without taking it out of `self`. A node that stops leading calls `forget()`,
+which puts `None` back.
+
+A node that's in `now` and wasn't in `seen` has a drain that **started**. One
+that's gone from `now` has a drain that **ended**. In between, the phase
+turning to `TimedOut` or `Drained` is recorded once each. That "once" needs a
+flag per drain, and a real cluster taught us why. A status with no fresh
+report from the node is `Draining`, whatever else is true, so a drained node
+whose report arrives a second late goes `Drained`, `Draining`, `Drained`.
+Comparing phases alone would announce "drained" twice. The observer keeps
+`said_drained` and `said_timed_out` beside each status and clears them only
+when the drain itself is new: `relish drain --force` on a draining node
+writes a new record with a new start, and that reads as "started again,
+forced".
+
+Where does the loop get each status? `drain::status` needs to know what the
+node itself says it runs, and by now that's two things: the replicas in its
+state report and the job chunks it still runs, which only the task-array
+service knows, from each node's answer to its last sync. The API's status
+route had both to hand. The loop had the reports and nothing else, and our
+first version passed "no chunks", so the timeline could say "drained" while
+`relish drain status` was still counting a run's last chunks. Two readers of
+one fact, with two answers.
+
+The fix is to have one builder, `drain::node_activity`, and make both call
+it. That left a wiring problem. `bun` spawns the scheduling loop early and
+builds the task-array service and the API's member table some 1,500 lines
+later, each with a dozen dependencies of its own. Moving either would have
+been a refactor of `main`. So the loop takes an empty handle, and `bun`
+fills it when the pieces exist:
+
+```rust
+#[derive(Clone, Default)]
+pub struct DrainView(Arc<std::sync::OnceLock<DrainViewParts>>);
+
+impl DrainView {
+    pub fn set(&self, known: KnownMembers, task_arrays: Option<Arc<TaskArrayService>>) {
+        let _ = self.0.set(DrainViewParts { known, task_arrays });
+    }
+}
+```
+
+`OnceLock` is the standard library's write-once cell: `set` stores a value
+the first time and refuses afterwards, and `get` hands back `Option<&T>`
+without locking once it's set. Wrapped in an `Arc`, every clone sees the same
+cell, so the copy `bun` kept can fill the one the loop is already reading.
+It's the tool for "this arrives later, once, and never changes", and it
+saves an `RwLock` that would only ever be written at startup.
+
+What the loop does before the handle is filled matters more than the handle.
+It can't vouch for the node's chunks, so it says so: the activity is `None`,
+the status is `awaiting_report`, and nothing is called drained. Unknown is
+never read as zero. The test for it feeds the three cases in order, an
+unknown count, a run still running three chunks past the timeout, and then
+none, and checks the ring holds `started`, a `timed_out` that names run 12,
+and one `drained`.
+
+An observer that looks once a second and remembers in one process has
+blind spots, and the module's doc comment lists them rather than leave them
+to be found. A drain that starts and ends inside one tick leaves only its
+requests. A leader change loses whatever happened between the old leader's
+last tick and the new one's first look, because the new leader seeds from
+what it finds: no `started` for a drain that began in the gap, no `drained`
+for one that finished in it. What one leader never does is say something
+twice. We chose silence over repetition because a second "drained" an hour
+later would send someone looking for a second drain. The requests are in the
+durable audit log either way, and `relish drain status` always says where a
+drain stands now.
+
+"One leader" is as far as that promise goes. A leader cut off from the
+others keeps ticking until it notices it has been replaced, and in that
+window it can record a change the new leader records too. The loop skips a
+tick when the reports it reads aren't from its own term, which narrows the
+window and can't close it: each leader writes to its own ring, and nothing
+either of them can see says the other has already spoken. After a partition
+the merged timeline can show one transition twice, once from each node.
+
+One of those blind spots turned out to be a lie, not a gap, and an
+integration run on a real cluster found it three times out of three. Drain a
+node, poll `relish drain status` until it says `drained`, uncordon at once.
+The API answers from the live state, so it knew the node was drained. The
+loop hadn't ticked yet, up to two seconds behind, and its last status still
+listed a replica as stopping. Then the record was gone, and the observer
+wrote the only thing it knew: "ended with 1 replica still stopping: it stays
+where it is". No `drained` event, and a sentence that was wrong twice. The
+replica had stopped; and a stopping replica never "stays" anyway.
+
+A stale status is fine for noticing that something changed and no good for
+saying what's true now. So when a record has gone, the loop takes a last
+look: it puts the record back into a copy of the state, asks `drain::status`
+how that drain would stand at this moment, with what the node reports now,
+and hands the answer to `observe_with_ends`. A drain that was drained when it
+ended gets its `drained` event and then "ended: the node was drained". The
+copy costs a clone of the desired state, but only on a tick where a drain
+ended. And the end's sentence now sorts what's left by what becomes of it:
+what hadn't moved stays where it is, what was stopping still stops, job work
+there carries on.
+
+We record the end from the record disappearing, not from the request that
+removes it. Today that's `relish uncordon`. An OS rollout that owns its
+drains (#661) will end them by itself, and the observer won't need to know.
+For the same reason the event says "ended", and leaves "by whom" to the
+audit line next to it.
+
+The sentences are built from counts, and English makes that fiddly: "1
+replica", "2 replicas", "it stays", "they stay". Two small helpers do most of
+it. This one joins names the way a person would:
+
+```rust
+fn list_words(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+```
+
+We met slice patterns in chapter 2. The new part is `rest @ ..`: the `..`
+matches "everything else", and `name @` binds what it matched, so `rest` is
+the slice of all items but the last. Three arms cover every length a slice
+can have, and the compiler checks that they do. In Go you'd index
+`items[len(items)-1]` and hope you'd tested the empty case.
+
+The other helper keeps a list short. A `timed_out` or `ended` event names
+what the drain still waits for under `details`: `moving`, `moving_cold`,
+`blocked`, `stopping`, `jobs`, `job_chunks_running`. Our first version joined
+every name. A decision's evidence is clipped to 200 bytes by `Decision`, as
+chapter 19 showed, but these details aren't a decision's. The module builds
+the map by hand, so nothing clipped them, and the review of the pull request
+did the sum we hadn't: a node under the million-jobs load holds hundreds of
+runs, so one event would carry several kilobytes per key into a ring of
+1,024 events, and from there into every `GET /v1/events` answer and every
+agent's timeline.
+
+```rust
+pub(super) const NAMES_LISTED: usize = 12;
+
+pub(super) fn capped(mut names: Vec<String>) -> Vec<String> {
+    let more = names.len().saturating_sub(NAMES_LISTED);
+    names.truncate(NAMES_LISTED);
+    if more > 0 {
+        names.push(format!("+{more} more"));
+    }
+    names
+}
+```
+
+`capped` takes the `Vec` by value and declares it `mut`. That `mut` is about
+the function's own binding, not about the caller: the caller gave the vector
+away, so the function may cut it short in place and hand it back, with no
+copy. `saturating_sub` is subtraction that stops at zero. A plain `-` on two
+`usize` values panics in a debug build when the answer would be negative,
+and here "twelve or fewer" is the common case.
+
+Twelve names and then `+288 more` is how `details.workloads` already listed
+apps, so every list in a drain's and a move's own events now reads the same
+way. Where a list is part of a sentence, as in the stalled drain's, the
+count drops its plus sign and reads as prose does ("and 288 more"); that is
+`capped_words`, the same cut followed by `list_words`. Nothing is lost, because the
+sentence beside each list counts all of them ("300 replicas still to move")
+and `relish drain status` names every one. The released moves get a smaller
+number. Each is a whole warning sentence about a copy someone mustn't wipe,
+so the event writes out the first three and then says ``297 more released
+moves (see `relish drain status`)``.
+
+#### Decisions, with rules
+
+Some of what a drain does is a decision about one app, and chapter 19 gave
+decisions a shape: an event whose `details` carry a `rule` from the catalogue
+in `src/bun/decisions.rs`, plus the evidence. A drain makes three.
+
+`placement.drain_blocked` says an app keeps its data on the node, so its
+replica stays and the drain waits. `placement.drain_forced` says a forced
+drain stopped such a replica where it was. The observer records both, per
+app, from the `blocked` and `stopped` lists of the status. The third,
+`placement.drain_moved`, comes from the scheduling pass. It fixes a hole: the
+pass that placed a replacement recorded `placement.scored`, but the later
+pass that stopped the old replica placed nothing new, so it recorded nothing.
+A replica vanished from a node and the timeline was silent. `plan_pass` now
+works out which leaving replicas this pass lets go and hands the decision
+back in `PassPlan::drain_moves`; the loop records it once the placements
+commit, like every other placement decision.
+
+The event's sentence is written from the placements, not from the decision.
+Our first version read the names back out of the evidence, which had already
+been cut to 200 bytes, so a move of forty replicas ended in half a name and
+an ellipsis and never said how many had stopped. `DrainMoved` carries the
+full list beside the decision. Up to twelve replicas the sentence names them
+all; past that it reads "stopped 300 replicas there (default__web-0, ...,
++288 more)".
+
+"Moved" isn't always true, and that's a known limit. Scale an app from three
+replicas to two in the same pass in which one of the three leaves a draining
+node, and the pass drops that replica and records "moved default/web off
+node-3", though nothing replaced it. The committed state can't tell the two
+apart: an app that wants two and has surged to three, and an app that held
+three and was just asked for two, have the same placements, the same count
+and the same drain step. Ordinals don't help either. A replacement takes the
+lowest free ordinal while the replica it replaces still holds its own, so a
+replica a drain really moved can hold an ordinal at or above the count.
+
+Two existing rules gained evidence. A `placement.scored` made during a drain
+carries `leaving`, the replicas it replaces. And a placement carries
+`cordoned` when a cordon changed what the scheduler could choose, with each
+node's reasons: `node-2 (drain), node-3 (operator, upgrade)`. That's the
+answer to "why didn't it go on node-2?", sitting on the decision that didn't
+put it there.
+
+Our first version put every cordoned node on every placement, and the review
+caught what that costs. Evidence lives in the events ring, 1,024 events a
+node, and an OS rollout that cordons its way through a hundred nodes would
+have written a hundred names onto each decision made meanwhile, pushing real
+news out of the ring (#3004). So `cordoned_evidence` asks a narrower question:
+which cordoned nodes would have passed the filter for this app if they
+weren't cordoned? It clones the node, clears the flag and runs the same
+`passes_filter` the scheduler uses, so the two can't disagree about what
+"could have run it" means. A cordoned node with no room for the app is no
+part of why the app went elsewhere. The list names four nodes and counts the
+rest, and `placement.drain_blocked` caps its per-replica keys the same way.
+
+The move's sentence needed a second look too. It said the app "has the
+serving replicas it needs without it", which is false in one case: the pass
+also stops a leaving replica that isn't serving, whatever state the rest of
+the app is in, because a replica that serves nothing adds nothing. The
+sentence now says the app "can spare" it, which is true both ways, and a test
+pins the case where nothing is serving at all.
+
+We kept all three under `placement.`, though a `drain.` family would read
+better. A rule's prefix is its `DecisionKind`, and a new kind is a new value
+in the schema that `relish mcp` sends a model before every conversation,
+which has a byte ceiling we've raised too often. They are placement decisions
+anyway: where a replica runs, or doesn't.
+
+One more design note. The drain's own events (`started`, `timed_out`,
+`drained`, `ended`) name no single app, so `relish timeline --app web` would
+miss them. An apply has the same problem and solved it with a `workloads`
+detail the app filter already reads. The observer remembers every app the
+drain has touched and lists them there, so an app that moved in the first
+minute still sees the drain end.
+
+The observer's tests in `drain_events.rs` feed it statuses and read the
+sentences. `a_drain_through_the_api_reads_back_as_a_timeline` in
+`src/bun/api/drain_timeline_tests.rs` does the whole thing: real requests
+through the router into a council, the leader's own tick functions and
+`plan_pass` between them, and a snapshot of the table `relish timeline`
+prints. It found a bug the unit tests hadn't. A forced drain whose timeout
+passed before the pass had dropped the placement said it "timed out with :",
+because the replica was neither blocked any more nor gone. It's "still
+stopping", and now the sentence says so.
+
+Neither of those runs the loop itself, so
+`the_leaders_loop_records_a_drain_starting_and_the_node_drained` in
+`tests/suite/drain_timeline.rs` does: `spawn_leader_scheduler` on a one-voter
+council, a `DrainStart` written to it, and nothing but the loop to record
+what follows. It has one wrinkle worth knowing. A leader's first look says
+nothing, so a drain written before that look would never be announced, and
+the test can't see when the loop has looked. It cordons a spare node first.
+If the loop records that, it had looked already; if it stays silent, it found
+the cordon there, and then clearing it is a change it has to record. Either
+way the test knows before it starts the drain, with no sleep standing in
+for "probably long enough".
+
+Two cluster tests in `tests/cluster_failover.rs` run it on three real nodes.
+`a_drain_reads_back_in_the_timeline_from_its_request_to_its_end` asks a
+follower to drain the node that holds a volume app, and reads the timeline
+through that follower the way `relish agent timeline` does: one audited
+request, one `started`, the move of the app that can move, the block of the
+one that can't, and no `drained` while it's there; then `--force`, the stop
+recorded as a stop, exactly one `drained`; then uncordon and exactly one
+`ended`. Reading through a follower also proves a peer decodes the new
+`drain` kind. The leader-kill test from earlier in the chapter gained three
+lines: one `started` before the kill, and afterwards, from the survivors, no
+second `started` and one `drained`.
+
+A move wasn't there when this was written. It is now: the end of this
+chapter, "Moves in the timeline", gives a cold move `move` events beside
+these, with the same `change` detail, and two `placement.move_*` rules next
+to the `placement.drain_*` ones.
 
 ### Status, and the clock
 
@@ -1261,6 +1607,103 @@ mistake. The routes now refuse such a request themselves, with a 401 that
 says there are no API tokens yet. `GET /v1/nodes/{node}/drain` reads, but it
 names every app on the node, so it refuses a scoped token.
 
+### What `wtf` says about it
+
+The first run on a real cluster found the gap. We drained a node with a 45
+second timeout, let it time out with a volume app and a host-path app
+blocked, and asked `relish wtf`. It said `0 critical, 0 warning`. Then we
+forced the drain and asked again: `service db/default has no healthy
+backends`, critical, with advice to check the health check and the logs.
+Both answers were true and neither was any use. `relish status` and `relish
+nodes` already named the cordon, because they read the record. `wtf` didn't.
+
+So `wtf` got a `cordons` check (`check_cordons` in
+`src/relish/wtf/diagnose.rs`). Its evidence is one `Vec<CordonObservation>`:
+each cordoned node with its marks, from the same capacity view `relish nodes`
+reads, and its `DrainStatus` if it has one, from the same route `relish drain
+status` reads. No new API field: everything `wtf` needed was already served.
+
+The interesting decision was severity. `wtf` has two: critical and warning.
+A cordon is neither. Someone did it on purpose, and a tool that warns about
+every deliberate act teaches people to ignore it. So the check sorts by one
+question: does this need a person to decide something?
+
+- A plain cordon, a drain still moving work and a drained node don't. Each
+  is a note: an OK row whose text the table shows, the way the `runc` row
+  works.
+- A drain with blocked workloads does, because the drain never stops them
+  and so never finishes. That's `drain-blocked`. A drain past its timeout
+  does too: `drain-timed-out`. And a forced drain holds replicas stopped
+  until someone uncordons the node: `drain-forced-stops`.
+
+The match in `check_cordons` is short because `DrainStatus` already carries
+the answer in its fields:
+
+```rust
+if drain.phase == DrainPhase::TimedOut {
+    findings.push(drain_timed_out_finding(cordon, drain));
+} else if !drain.force && !drain.blocked.is_empty() {
+    findings.push(drain_blocked_finding(cordon, drain));
+}
+if !drain.stopped.is_empty() {
+    findings.push(drain_forced_stops_finding(cordon, drain));
+}
+```
+
+Each finding's words live in one function, so changing what `wtf` says is a
+one-line edit and the logic above never moves. Where `relish drain` and
+`relish nodes` already had the words ("2 workloads that can't move", "cordoned
+by an operator (set by alice at ...)"), `wtf` calls the same functions
+(`drain_cmd::work_left`, `nodes_cmd::cordon_reasons`) rather than writing
+them again. Three commands that describe one thing in three ways is how
+operators stop trusting all three.
+
+What about the app the forced drain stopped? We kept `no-backends` critical.
+The service is down for its callers, and it doesn't matter to them who
+stopped it. An app under a kill fault is treated the same way. What we changed
+is what the finding says next. `relate_to_forced_drains` in
+`src/relish/wtf/causes.rs` runs after the checks, finds the app's findings,
+and gives each a `cause` naming the node's `drain-forced-stops` finding, a
+detail line saying which replica the drain stopped and who started it, and a
+new suggestion: `relish uncordon`. It lives in `causes.rs`, not beside the
+check, for a mundane reason. `relish agent explain` finds where a finding is
+decided by searching `diagnose.rs` for its id, and a test insists each id
+appears in exactly one function there.
+
+Our first version of that pass was too eager, and a review caught it. It
+blamed the drain whenever the app had even one forced stop. Take an app with
+three replicas: the drain stopped one, and another is crash-looping. The
+finding said "the app isn't broken", and sent an agent off to read the
+drain's status while the crash loop went on. So the pass now asks whether the
+drain covers the whole shortfall. For `under-replicated`, the app must be
+short by no more replicas than drains stopped. For `no-backends`, drains must
+have stopped every replica it wants. If not, the finding gets one line saying
+the drain explains part of it, and keeps its own next step. A cause that's
+only half true is worse than none.
+
+`CauseRelation` grew a variant, `ForcedDrain`. Rust's `match` is exhaustive,
+so the compiler pointed at every function that describes a relation in words
+and refused to build until each had an answer for the new one. That's the
+state-machine-as-enum rule paying rent again.
+
+Cold moves (`--move-volumes`, later in this chapter) gave the check three
+more findings, sorted by the same question. A replica that's moving cold needs
+nobody: it's part of the note, and with one of them the note says where it's
+going and in which phase, `1 replica moving cold to node-1
+(source-fenced)`. It's never counted as blocked. But a move that's
+`recovery-required` does need someone: it holds the drain until it's
+resolved. That's `drain-move-unfinished`, and its next step is the two
+commands the manual gives for such a move. A released move holds nothing,
+and still gets a warning, `drain-move-released`: the node may read as
+drained while it holds the replica's last good copy, and "do the
+maintenance" is the wrong thing to say about it. The third,
+`drain-move-stuck`, is a hint more than a verdict. The leader cancels
+a move that makes no progress for ten minutes before activation, and holds
+one for recovery after it. `wtf` reads the same constants through
+`plan::phase_deadline_ms` and compares them with how long the record has sat
+in its phase. If that's longer, the leader hasn't acted: it changed, and the
+new one started its clock again, or it can't write.
+
 ## The OS rollout waits on the drain
 
 The drain was built for a person typing `relish drain`, but its first
@@ -1523,6 +1966,20 @@ nothing serving to protect, drain or none.
 **Ending a drain but keeping the cordon.** `relish uncordon` does both or
 neither, in one entry. See "Ending a drain in one entry" above.
 
+**A count of what moved, and a warning for a cordon left on.** `wtf` says
+what a drain still waits for, not how many replicas it has moved: the drain
+record doesn't keep that number, and once a replica has moved there's nothing
+on the node to count. Adding it means a field in `DrainRecord`, which is a
+state format change for one number. And a cordon someone forgot is only a
+note, however old it is. `wtf` has no other finding that turns on by age
+alone except the 90-day admin token, and we couldn't pick an hour count for a
+cordon that wouldn't be wrong for somebody's maintenance window.
+
+**Telling an OS rollout's drain from an operator's.** A rollout that drains
+each node before its reboot (#661) owns those drains, and `relish uncordon`
+is the wrong advice for them. `DrainStatus` doesn't say who owns a drain, so
+`wtf` can't tell yet; a `TODO(#661)` marks the spot.
+
 **A move policy.** Whether an app moves, waits or blocks will come from its
 `[app.x.move]` table (#659). Until then `classify` decides from the app's
 volumes alone, and a `TODO(#659)` marks the spot.
@@ -1646,6 +2103,22 @@ another node's drain alone), the refusals, the forced stops and the snapshot. Th
 check an admin can cordon, drain and uncordon and a deployer can't; the
 task-array leader's test checks a drained node gives back a bulk array's
 chunks.
+
+`wtf`'s tests are in `src/relish/wtf/diagnose.rs`, in the section "the
+`cordons` check (#656)". They build the evidence by hand, since `diagnose` is
+a pure function of it: a node cordoned for four reasons is one note naming
+all four and who set each; a drain moving work and a drained node are notes;
+a drain with blocked workloads, and one that timed out, are warnings whose
+details and next step are compared whole, so a change of wording shows up as
+a failing test; and a forced drain is named as the cause of the apps it
+stopped, and only those, and only when it covers the whole shortfall, with
+`no-backends` still critical. Two of the
+fixtures are the exit test's own scenarios, and `src/relish/wtf_cmd.rs`
+snapshots what `relish wtf` and `relish wtf --short` print for each. The
+collector's tests in `src/relish/wtf/collect.rs` cover the plumbing: a 404
+from the leader means "not draining", a drain that can't be read degrades the
+evidence and leaves that node out, the reads go eight at a time, and a draining node that has
+stopped reporting still shows as cordoned by its drain.
 
 `draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again`
 in `tests/cluster_failover.rs` does the whole thing on three real nodes: a
@@ -2826,3 +3299,150 @@ an import that has really stopped is cancelled. (The hashing before the
 copy needed the same, as the second loose end above tells.) The fit check also
 reserves the replicas already moving to a target, so two moves can't both
 claim the same last gigabyte.
+
+### Moves in the timeline
+
+`relish move status` tells you where a move stands. It can't tell you, an
+hour later, that `db` was down for forty seconds at ten past eight because a
+drain moved it. For that a move has to leave something in `relish timeline`,
+and it left nothing: the moves chapter above never recorded an event.
+
+The pattern was already in the leader's loop twice, for the cordon record
+and for drains. `cluster::move_events` is the third observer: it keeps what
+it saw of `DesiredState::moves` a tick ago, compares, and records the
+differences under a new event kind, `move`. A move is `requested`, then
+`activated`, then it ends: `completed`, `cancelled`, `recovery-required` or
+`released`. The five phases in between leave nothing. They'd triple the
+lines and tell a reader little that `relish move status` doesn't show while
+they last.
+
+The drain's observer had a hard problem that this one doesn't. A drain's
+status can go backwards (a report goes missing and "drained" turns back into
+"draining"), so that observer needs flags for what it has said, and a last
+look when a record disappears. A move only goes forwards, and its record
+says how far it has got. So when the observer first sees a move that's
+already completed, because it ran through its phases inside one tick, it can
+catch up honestly: it was requested, it did activate, it completed, and each
+of those is true whenever you say it. The only memory it needs per move is
+the phase it last saw and whether it has said `activated`, since a move that
+needs recovery got past activation too and its phase no longer says so.
+
+A new leader still says nothing on its first look. The old leader recorded
+how each move got to where it is, and "say nothing twice" matters more than
+filling a gap. As with drains, that holds for the leader the cluster has: a
+deposed one that hasn't noticed yet can repeat a line.
+
+Two things the leader decides got rules, because someone will ask why. When
+a drain moves a replica cold, the leader picks the target:
+`placement.move_target`, with how many nodes could have taken it and the
+runner-up. When no node can take it, the drain would wait in silence, so
+that's `placement.move_no_target`, with the leader's reason, recorded once
+per wait. An operator's `relish move --to` names its own target, and has no
+rule: there's no decision of ours to explain.
+
+Our first version of this rewrote `drain::cold_move_requests` as
+`cold_move_plans`, with a `TurnedDown` enum that gave every node its own
+reason. Then the moves work underneath us changed the same function into
+`cold_move_plan`: it asks the council's own admission before it writes a
+request, and returns each replica that waits with a reason in words. Two vocabularies for why a replica waits is one too
+many, so ours went. What the rules still need rides on that plan: a
+`TargetChoice` per request, and on each wait the draining node and the
+target the leader would have picked. That last field is an `Option`, and it
+carries the distinction that matters. `None` means no node can take the
+replica, which is what `move_no_target` says. `Some(node)` means a node
+could, and the council would refuse the move for another reason: the app's
+budget is spent, a rollout is in flight. We record nothing for that one.
+Calling it "no target" would be a lie, and it doesn't need a third rule:
+the drain's status says why. Each replica in `moving_cold` with no move yet
+has a `waiting` field, an `Option<String>` holding the council's own
+refusal, or "the leader is finding a node to move it to" when the council
+would take the move. `relish drain status` prints it as `no move yet:
+<why>`, and so do the timeline and `relish wtf`.
+
+Remembering which replicas are waiting uses `Option::replace`:
+
+```rust
+let Some(before) = self.waiting.replace(now) else {
+    return Vec::new();
+};
+```
+
+`replace` puts a new value into an `Option` and hands back what was there,
+in one step. `self.waiting` is `None` until this leader first plans, so the
+`let ... else` reads: store this tick's set, and if there was no set before,
+this is the first plan, and it only remembers. Otherwise `before` is last
+tick's set to compare with. In Go you'd write the swap and the nil check as
+three statements and hope nobody reordered them.
+
+The drain's own lines learned about cold moves too. Its start counts them
+(`1 replica to move, 1 replica to move cold`), and its timeout and its end
+name each one still listed with its phase. A drain waits on every activated
+move off its node, so a move it didn't ask for says who did (`default__web-0
+to node-1, active, requested by alice`), and the count says "replica", not
+"volume replica": your own move may carry no volume. If a move the drain
+waits on needs recovery, the drain records a warning of its own, once per
+move, that it can't finish by itself. And when a drain ends with a move
+under way, the end says the move carries on, because it does: the move
+belongs to the council, and uncordoning the node doesn't cancel it.
+
+A released move is the odd one. It doesn't hold the drain, so a node can
+read `drained` while the only good copy of a replica's data sits on it as a
+tombstone. `relish drain status` says so first, in one sentence
+(`ReleasedMove::warning`). The sentence is careful about what it knows: the
+copy "was set aside as" a path, and "`relish volumes` lists it if it's
+still there". The path comes from the move's record, and nobody has looked
+on the node's disk, so a sentence that said the tombstone is there would
+keep saying it after someone deleted it. We reuse that sentence instead of
+writing a second one: the timeline's `drained` and `ended` lines end with it and
+become warnings, and `relish wtf` raises `drain-move-released` with it in
+place of the "do the maintenance" row. Three readers, one sentence, one
+function. If someone tells you over the phone what the timeline said, you
+can find the same words in the status.
+
+"Is this the drain's move?" used to be a string question: does
+`requested_by` start with `drain `? A token can be named anything, so
+that was a guess. A move now has a `cause`, an enum with two variants,
+`Operator` and `Drain { node }`, and `requested_by` is only for people. In
+Rust that turns the question into a `match`, and the compiler makes every
+reader answer for both variants:
+
+```rust
+match &record.cause {
+    MoveCause::Drain { node } => format!("the drain of {node}"),
+    MoveCause::Operator => record.requested_by.clone(),
+}
+```
+
+`Drain { node }` is a struct-like variant: it carries a named field, and the
+pattern binds it to `node` in that arm.
+
+The words for a phase come from one place, `MovePhase::as_str`, which
+`relish move status` already printed. The timeline, `relish drain status`
+and `relish wtf` all use it, so `source-fenced` is spelt one way everywhere,
+and the lines about a cold move are methods on the status's own
+`ColdMoveWorkload`: `progress` for `move m4 to node-1 is source-fenced`,
+`asked` for `, requested by alice`, `no_move_yet` for a replica that waits.
+A method on the type that holds the data is the simplest way to keep three
+readers to one spelling: there's nowhere else to look for the words.
+
+One thing came up on the way that's worth knowing about. The drain's
+observer takes a last look at a drain whose record has gone, and to do that
+the loop rebuilds the record from the last status it saw. A status didn't
+say whether its drain moves volumes, so we read it from what the status
+listed: nothing was ever in `moving_cold` without `--move-volumes`. It was
+an inference where a field would be a fact, and it stopped being sound the
+day a drain began to list an operator's move too. The last look then took a
+plain drain for one that moves volumes, and reported its blocked volume app
+as a replica waiting for its move. `DrainStatus` has a `move_volumes`
+field now, and the rebuild copies it.
+
+`a_drain_that_moves_volumes_reads_back_as_a_timeline` runs the whole story
+through the real routes. It drains with `move_volumes`, lets the leader's
+own tick functions pick the target and request the move, then plays the two
+nodes: it puts their reports where `POST /v1/moves/report` puts them and
+runs the leader's move round until the move completes. The snapshot is the
+table in the manual. The test also checks the order that matters most:
+`drained` never comes before `completed`. The cluster test from the moves
+section, `draining_with_move_volumes_carries_every_acknowledged_write`, now
+reads the same events from three real nodes after its volume has moved, and
+checks that `wtf` never called the moving replica blocked.

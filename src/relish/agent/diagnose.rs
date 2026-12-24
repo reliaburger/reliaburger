@@ -370,12 +370,23 @@ pub(crate) const NODES_STEP: &str = "relish nodes --unhealthy";
 const FAULTS_STEP: &str = "relish fault list";
 
 /// The command that reads `cause`: the faults for a fault on the app, the
-/// nodes for a dead node.
-fn cause_step(cause: &WtfCause) -> &'static str {
-    if cause.id == "fault-on-app" {
-        FAULTS_STEP
-    } else {
-        NODES_STEP
+/// drain for a forced drain, the nodes for a dead node.
+fn cause_step(cause: &WtfCause) -> String {
+    match cause.id.as_str() {
+        "fault-on-app" => FAULTS_STEP.to_string(),
+        "drain-forced-stops" => drain_step(&cause.affected_resource).run,
+        _ => NODES_STEP.to_string(),
+    }
+}
+
+/// The read-only command a drain's finding starts from (#656): the drain's
+/// status on the node `resource` (`node.<name>`) names.
+pub(crate) fn drain_step(resource: &str) -> NextStep {
+    let node = resource.strip_prefix("node.").unwrap_or(resource);
+    NextStep {
+        run: format!("relish drain status {}", super::shell_quote(node)),
+        why: "the drain on that node: what moved, what's blocked or stopped, and why".to_string(),
+        read_only: true,
     }
 }
 
@@ -401,7 +412,7 @@ fn cause_first(findings: &[Finding]) -> Option<NextStep> {
         "findings follow"
     };
     Some(NextStep {
-        run: cause_step(cause).to_string(),
+        run: cause_step(cause),
         why: format!("start with {resource}: {count} other {what} from it"),
         read_only: true,
     })
@@ -454,7 +465,7 @@ fn reshape(
     // command that usually finishes the job for it leads (#2828).
     match &finding.cause {
         Some(cause) => next.push(NextStep {
-            run: cause_step(cause).to_string(),
+            run: cause_step(cause),
             why: format!(
                 "the cause: {} ({}); this finding follows from it",
                 cause.affected_resource, cause.id
@@ -1244,6 +1255,41 @@ mod tests {
         let value = serde_json::to_value(&answer.data).unwrap();
         assert_eq!(value["findings"][1]["cause"]["relation"], "pinned");
         assert_eq!(value["findings"][0]["cause"], Value::Null);
+    }
+
+    /// #656: an app a forced drain stopped starts at the drain's status,
+    /// and so does the answer.
+    #[test]
+    fn a_forced_drain_comes_first_and_the_apps_it_stopped_point_at_its_status() {
+        let cause = |id: &str| {
+            let mut finding = finding(id, "app.db/default", Some("node.node-3"));
+            finding.cause = Some(WtfCause {
+                id: "drain-forced-stops".to_string(),
+                affected_resource: "node.node-3".to_string(),
+                relation: wtf::CauseRelation::ForcedDrain,
+            });
+            finding
+        };
+        let mut drain = finding("drain-forced-stops", "node.node-3", None);
+        drain.strands = vec!["app.db/default".to_string()];
+        let mut report = report();
+        report.critical = vec![cause("no-backends")];
+        report.warnings = vec![drain, cause("under-replicated")];
+
+        let answer = diagnosis(&report, None, None, NodeAddresses::default());
+
+        let step = "relish drain status node-3";
+        for finding in &answer.data.findings {
+            assert_eq!(finding.next[0].run, step, "{}", finding.id);
+            assert!(finding.next[0].read_only);
+        }
+        assert_eq!(answer.next[0].run, step);
+        assert_eq!(
+            answer.next[0].why,
+            "start with node.node-3: 2 other findings follow from it"
+        );
+        let value = serde_json::to_value(&answer.data).unwrap();
+        assert_eq!(value["findings"][0]["cause"]["relation"], "forced_drain");
     }
 
     /// #2810: an address in a log line `wtf` quoted is replaced, and the

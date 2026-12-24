@@ -581,7 +581,10 @@ Some work can't move, and the drain names it instead of breaking it:
   move that needs recovery holds the drain until you resolve it; a released
   one doesn't, but `relish drain status` names it first: don't wipe the
   node until that replica runs healthy elsewhere, since its last good copy
-  may be the tombstone the move left there, which the status names.
+  may be the one the move set aside there. The status says where it was set
+  aside; `relish volumes` lists it if it's still there. A replica with no
+  move yet says why: `no move yet:` and the reason, such as the app's budget,
+  a rollout in flight, or that the leader is finding a node for it.
   A replica a drain or a rollout is already relocating can't be moved as
   well. `--move-volumes` is your choice to stop a stateful app for the
   move; a host path still blocks. With `--force` as well, a replica whose
@@ -648,6 +651,16 @@ each under `stopped`, never as moved. Until the node has finished stopping
 one, the status lists it under `stopping` too, and the node isn't drained
 yet.
 
+`relish wtf` shows all of it, so whoever looks at the cluster while you're
+at lunch sees why a node is quiet. A cordon, a drain that's moving work and a
+drained node are each an OK row naming who set it. A drain with blocked
+workloads (`drain-blocked`), one past its timeout (`drain-timed-out`) and a
+forced one holding replicas stopped (`drain-forced-stops`) are warnings that
+list the workloads and the commands above. An app a forced drain stopped
+still shows as down, because it is, and its finding says the drain stopped it
+and that `relish uncordon` brings it back
+([diagnostics](07_diagnostics.md#cordons-and-drains)).
+
 `relish uncordon` ends the drain and clears your cordon. A node an upgrade, an
 OS rollout or a fault also holds stays cordoned until that clears too, and the
 command says which. All three verbs need an unscoped admin token, like
@@ -679,6 +692,127 @@ that makes the node look unready for a while, to see how the cluster copes.
 The leader treats it like a failing node and replaces its work there and
 then, with no surge, no budget and no names. Use `relish drain` for
 maintenance, and the fault to rehearse an outage.
+
+### Reading a drain back
+
+`relish timeline` keeps the story of a drain after `relish drain` has
+returned: who asked for what, what the scheduler decided, and what became of
+the drain. Here alice drains `node-2`, which runs `web` and a `db` with a
+managed volume. The drain times out on `db`, she forces it, and then puts the
+node back. Read it from the bottom:
+
+```text
+TIME (UTC)            SOURCE  KIND        RULE OR ACTION            NODE          APP                       MESSAGE
+2027-01-15 08:02:20   event   placement   placement.volume_home     node-1        db                        placed default/db: default__db-0 on node-2
+2027-01-15 08:02:10   event   drain       -                         node-2        -                         drain of node-2 ended: the node was drained; the 1 replica it stopped by --force starts there again
+2027-01-15 08:02:00   event   cordon      -                         node-2        -                         node-2 uncordoned: a drain's cordon cleared (set by alice), the last it held
+2027-01-15 08:01:50   event   operation   node.uncordoned           node-1        -                         node.uncordoned node-2 by alice
+2027-01-15 08:01:40   event   drain       -                         node-2        -                         node-2 is drained after 10m20s: 1 replica stopped by --force with its data left in place; it stays cordoned until relish uncordon node-2
+2027-01-15 08:01:30   event   placement   placement.drain_forced    node-2        db                        forced drain of node-2 stops default__db-0, not moved: its data stays in a managed volume there, and it starts there again after uncordon
+2027-01-15 08:01:20   event   drain       -                         node-2        -                         drain of node-2 started again, forced: 1 replica to stop where it is
+2027-01-15 08:01:10   event   operation   node.drain_started        node-1        -                         node.drain_started node-2 by alice (timeout 1h, forced)
+2027-01-15 08:01:00   event   drain       -                         node-2        -                         drain of node-2 timed out after 10m with 1 replica blocked: the node stays cordoned, the moves carry on and nothing blocked was stopped
+2027-01-15 08:00:50   event   placement   placement.drain_moved     node-1        web                       moved default/web off node-2, which is draining: stopped default__web-0 there, which the app can spare
+2027-01-15 08:00:40   event   placement   placement.scored          node-1        web                       placed default/web: default__web-1 on node-1
+2027-01-15 08:00:30   event   placement   placement.drain_blocked   node-2        db                        default/db blocks the drain of node-2: default__db-0 keeps its data in a managed volume there, and stays until --force or uncordon
+2027-01-15 08:00:20   event   drain       -                         node-2        -                         drain of node-2 started: 1 replica to move, 1 replica blocked
+2027-01-15 08:00:10   event   cordon      -                         node-2        -                         node-2 cordoned by a drain (set by alice): it takes no new work
+2027-01-15 08:00:00   event   operation   node.drain_started        node-1        -                         node.drain_started node-2 by alice (timeout 10m)
+```
+
+The `operation` lines are the requests, from the audit trail: `relish drain`,
+`relish drain --force` and `relish uncordon`, each with who sent it. The
+`drain` lines are what happened afterwards, which no request can say: what
+the drain found on the node, that it timed out and with what left, that the
+node is drained, and how things stood when the drain ended. The `placement`
+lines are the scheduler's decisions about one app, each with a rule that
+`relish agent explain --placement db` reads back with its evidence
+([the rules](07_diagnostics.md#decisions-and-their-rules)). The `cordon` lines
+mark each reason a node is cordoned for as it's set and cleared, with the
+name of the token that set it.
+
+`relish timeline --app web` shows the same drain from one app's side: its own
+decisions, and the drain's lines for as long as the drain touched it. A forced
+stop is always `placement.drain_forced`, never a move, so a search for what
+moved won't claim a volume app did.
+
+The leader records these as it sees them, once a second. A drain that starts
+and ends within one second leaves only its requests, and so does one whose
+leader changes at that moment: the new leader starts from what it finds and
+doesn't repeat what the old one said. The other way round can happen: a
+leader cut off from the cluster that hasn't yet noticed it was replaced may
+record a change the new leader records too, so after a partition a line can
+appear twice. Like every event they live in the leader's memory, the newest
+1,024, and the requests are in the audit log as well.
+
+A drain's `timed_out`, `stalled`, `drained` and `ended` events list what they
+are about under `details` (`moving`, `moving_cold`, `blocked`, `stopping`,
+`jobs`, `job_chunks_running`, `moves`, `released`). Each list names the first
+12 and then counts the rest (`+288 more`); the sentence gives the full
+count, and `relish drain status` names every one. A `drained` or `ended` line
+writes out the warnings for the first three released moves and counts the
+others. A `placement.drain_moved` line that stops more than 12 replicas says
+how many and names the first 12.
+
+With `--move-volumes` the same drain reads differently, because `db` isn't
+blocked any more: it moves cold. Here alice drains `node-2` again, this time
+with `relish drain node-2 --move-volumes`:
+
+```text
+TIME (UTC)            SOURCE  KIND        RULE OR ACTION            NODE          APP                       MESSAGE
+2027-01-15 08:02:00   event   drain       -                         node-2        -                         drain of node-2 ended: the node was drained
+2027-01-15 08:01:50   event   cordon      -                         node-2        -                         node-2 uncordoned: a drain's cordon cleared (set by alice), the last it held
+2027-01-15 08:01:40   event   operation   node.uncordoned           node-1        -                         node.uncordoned node-2 by alice
+2027-01-15 08:01:30   event   drain       -                         node-2        -                         node-2 is drained after 42s: it stays cordoned until relish uncordon node-2
+2027-01-15 08:01:20   event   move        -                         node-2        db                        move m1 completed after 42s: default__db-0 runs healthy on node-1
+2027-01-15 08:01:10   event   move        -                         node-2        db                        move m1 activated: default__db-0 is node-1's now, which starts it; node-2 stopped and fenced it, and the move can't be cancelled any more
+2027-01-15 08:01:00   event   placement   placement.drain_moved     node-1        web                       moved default/web off node-2, which is draining: stopped default__web-0 there, which the app can spare
+2027-01-15 08:00:50   event   move        -                         node-2        db                        move m1 requested by the drain of node-2: default__db-0 from node-2 to node-1, cold, with its volume
+2027-01-15 08:00:40   event   placement   placement.scored          node-1        web                       placed default/web: default__web-1 on node-1
+2027-01-15 08:00:30   event   placement   placement.move_target     node-2        db                        moving default/db cold off node-2, which is draining: default__db-0 goes to node-1, which holds the fewest placements of the 2 nodes that can take it (move m1)
+2027-01-15 08:00:20   event   drain       -                         node-2        -                         drain of node-2 started: 1 replica to move, 1 replica to move cold
+2027-01-15 08:00:10   event   cordon      -                         node-2        -                         node-2 cordoned by a drain (set by alice): it takes no new work
+2027-01-15 08:00:00   event   operation   node.drain_started        node-1        -                         node.drain_started node-2 by alice (timeout 10m, moving volumes)
+```
+
+The `move` lines are the move's own life, and every move leaves them,
+whoever asked: one you start with `relish move` says `requested by alice`.
+A move is `requested`, then `activated` (from there the replica is the
+target's, and the move can't be cancelled), then it ends: `completed`,
+`cancelled` with the reason, `recovery-required` or `released`. The last
+three are warnings. The phases in between (`prepared`, `source-fenced` and so
+on) leave no line; `relish move status` shows them while they last. Each line
+is listed under the move's source node, beside its drain's lines, and carries
+the move's id, so `relish move status m1` and the timeline agree on which
+move it is.
+
+`placement.move_target` is the leader's choice of where a drain's move goes,
+with what it chose from. When no node can take the replica, it records
+`placement.move_no_target` once, with why, and the drain waits. A replica
+that has a node to go to and waits for something else (its app's budget, a
+rollout in flight, another relocation) records nothing: `relish drain
+status` says why it has no move yet, and so do the drain's timeout and end
+(`default__db-0, no move yet: app default/db already has 1 replica(s)
+moving, and may have 1 down at once`). The node is drained only after the last move it waits on
+completed: `drained` never comes before `completed`. If one of those moves
+becomes `recovery-required`, the drain says so in a warning of its own
+(`drain of node-2 can't finish by itself: move m1 of default__db-0 to node-1
+is recovery-required`), and its timeout and its end name each move still
+listed with its phase, and who asked for it when that wasn't the drain
+(`default__web-0 to node-1, active, requested by alice`). A drain that ends
+with a cold move under way says the move carries on: uncordoning a node
+doesn't cancel a move.
+
+A released move doesn't hold the drain, so the node can read `drained` with
+one. The `drained` line is then a warning, and so is the drain's end, and
+both repeat what `relish drain status` says first:
+
+```text
+node-2 is drained after 42s: it stays cordoned until relish uncordon node-2; released default/db replica 0 (move m1): don't wipe node-2 until db#0 runs healthy elsewhere; its last good copy was set aside as /data.move-tombstone-m1-e1 on node-2; `relish volumes` lists it if it's still there
+```
+
+`relish timeline --app db` finds all of it: the move, the leader's choice and
+the drain's lines.
 
 ## Moving a replica to another node
 

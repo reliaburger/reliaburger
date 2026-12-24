@@ -163,7 +163,7 @@ fn cold_move_needs_you(cold: &crate::cluster::drain::ColdMoveWorkload) -> bool {
 /// The runs whose chunks the node is still stopping: it runs them though
 /// the run holds no work there any more, because the drain took them back.
 /// A run that still holds work there has its own line for what runs.
-fn chunks_stopping(status: &DrainStatus) -> Vec<&RunningChunks> {
+pub(crate) fn chunks_stopping(status: &DrainStatus) -> Vec<&RunningChunks> {
     status
         .job_chunks_running
         .iter()
@@ -178,7 +178,7 @@ fn chunks_stopping(status: &DrainStatus) -> Vec<&RunningChunks> {
 
 /// A run, as every line names it: `run 9 (backup)`, or `run 9 (task
 /// array)` when it belongs to no job.
-fn run_label(batch_id: u64, job: Option<&str>) -> String {
+pub(crate) fn run_label(batch_id: u64, job: Option<&str>) -> String {
     format!("run {batch_id} ({})", job.unwrap_or("task array"))
 }
 
@@ -197,12 +197,40 @@ fn chunk_total<'a>(chunks: impl IntoIterator<Item = &'a RunningChunks>) -> u64 {
 
 /// Why a drain that stopped being followed isn't done, in one line.
 fn unfinished_reason(status: &DrainStatus) -> String {
+    let what = work_left(status);
+    match status.phase {
+        DrainPhase::TimedOut => format!(
+            "its timeout passed with {what}; it stays cordoned (relish drain status {})",
+            status.node
+        ),
+        _ => format!(
+            "{what}; `relish drain {} --force` stops them and leaves their data, \
+             `relish uncordon {}` gives up",
+            status.node, status.node
+        ),
+    }
+}
+
+/// What a drain still waits for, counted: `1 replica still moving, 2
+/// workloads that can't move`. `relish wtf` says it in the same words.
+pub(crate) fn work_left(status: &DrainStatus) -> String {
     let mut parts = Vec::new();
     if !status.moving.is_empty() {
         parts.push(count(status.moving.len(), "replica", "still moving"));
     }
     if !status.moving_cold.is_empty() {
-        parts.push(count(status.moving_cold.len(), "replica", "moving cold"));
+        // Not "volume replica": a drain waits on every activated move off
+        // its node, and an operator's move may carry no volume (#657).
+        let mut cold = count(status.moving_cold.len(), "replica", "moving cold");
+        // One cold move says where it's going and how far it has got; more
+        // are counted, and `drain status` lists each.
+        if let [only] = status.moving_cold.as_slice() {
+            cold.push_str(&match (&only.target, only.phase) {
+                (Some(target), Some(phase)) => format!(" to {target} ({phase})"),
+                _ => format!(" ({})", only.no_move_yet()),
+            });
+        }
+        parts.push(cold);
     }
     if !status.stopping.is_empty() {
         parts.push(count(status.stopping.len(), "replica", "still stopping"));
@@ -224,18 +252,7 @@ fn unfinished_reason(status: &DrainStatus) -> String {
     if !status.blocked.is_empty() {
         parts.push(count(status.blocked.len(), "workload", "that can't move"));
     }
-    let what = parts.join(", ");
-    match status.phase {
-        DrainPhase::TimedOut => format!(
-            "its timeout passed with {what}; it stays cordoned (relish drain status {})",
-            status.node
-        ),
-        _ => format!(
-            "{what}; `relish drain {} --force` stops them and leaves their data, \
-             `relish uncordon {}` gives up",
-            status.node, status.node
-        ),
-    }
+    parts.join(", ")
 }
 
 fn count(n: usize, noun: &str, rest: &str) -> String {
@@ -331,25 +348,7 @@ pub fn render_status(status: &DrainStatus) -> String {
     );
     // First: what the operator must not lose by wiping the node.
     for released in &status.released {
-        let copies: Vec<String> = released
-            .tombstones
-            .iter()
-            .map(|tombstone| format!("{} on {}", tombstone.path, tombstone.node))
-            .collect();
-        let _ = writeln!(
-            text,
-            "  released {}/{} replica {} (move {}): don't wipe {} until {}#{} runs healthy \
-             elsewhere; its last good copy was set aside as {}; `relish volumes` lists it if \
-             it's still there",
-            released.app.namespace,
-            released.app.name,
-            released.ordinal,
-            released.move_id,
-            status.node,
-            released.app.name,
-            released.ordinal,
-            copies.join(", ")
-        );
+        let _ = writeln!(text, "  {}", released.warning(&status.node));
     }
     if status.force {
         let _ = writeln!(
@@ -365,28 +364,13 @@ pub fn render_status(status: &DrainStatus) -> String {
         );
     }
     for cold in &status.moving_cold {
-        let how = match (cold.move_id, cold.phase, &cold.target) {
-            (Some(id), Some(phase), Some(target)) => {
-                // A move the drain didn't ask for says who did.
-                let asked = match (&cold.cause, &cold.requested_by) {
-                    (Some(crate::moves::MoveCause::Operator), Some(who)) => {
-                        format!(", requested by {who}")
-                    }
-                    _ => String::new(),
-                };
-                format!("move {id} to {target} is {phase}{asked}")
-            }
-            _ => format!(
-                "no move yet: {}",
-                cold.waiting
-                    .as_deref()
-                    .unwrap_or("the leader is finding a node to move it to")
-            ),
-        };
         let _ = writeln!(
             text,
-            "  cold     {}/{} replica {}: {how}",
-            cold.app.namespace, cold.app.name, cold.ordinal
+            "  cold     {}/{} replica {}: {}",
+            cold.app.namespace,
+            cold.app.name,
+            cold.ordinal,
+            cold.progress()
         );
     }
     // A forced stop that hasn't finished is named once, as stopping.

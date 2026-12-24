@@ -91,6 +91,16 @@ pub const RULES: &[DecisionRule] = &[
                 "kept",
                 "replicas that stayed where they were, so weren't decided again",
             ),
+            (
+                "leaving",
+                "replicas a drain is moving off their node, which these replace, each as \
+                 instance on node; each keeps running until the app can spare it",
+            ),
+            (
+                "cordoned",
+                "cordoned nodes that could otherwise have run it, each with why (operator, \
+                 drain, upgrade, os_rollout or fault); four are named and the rest counted",
+            ),
         ],
     },
     DecisionRule {
@@ -112,6 +122,16 @@ pub const RULES: &[DecisionRule] = &[
                 "replicas that stayed where they were, so weren't decided again",
             ),
             ("yielded", "replicas placed on room job work holds"),
+            (
+                "leaving",
+                "replicas a drain is moving off their node, which these replace, each as \
+                 instance on node; each keeps running until the app can spare it",
+            ),
+            (
+                "cordoned",
+                "cordoned nodes that could otherwise have run it, each with why (operator, \
+                 drain, upgrade, os_rollout or fault); four are named and the rest counted",
+            ),
         ],
     },
     DecisionRule {
@@ -122,6 +142,11 @@ pub const RULES: &[DecisionRule] = &[
         evidence: &[
             ("<instance>", "the node it runs on"),
             ("eligible", "how many nodes passed the filter"),
+            (
+                "cordoned",
+                "cordoned nodes that could otherwise have run it, each with why (operator, \
+                 drain, upgrade, os_rollout or fault); four are named and the rest counted",
+            ),
         ],
     },
     DecisionRule {
@@ -150,6 +175,101 @@ pub const RULES: &[DecisionRule] = &[
                  replicas on because nowhere else may take them; only when they're all it \
                  lacks, which makes the app unknown there, not short",
             ),
+            (
+                "cordoned",
+                "cordoned nodes that could otherwise have run it, each with why (operator, \
+                 drain, upgrade, os_rollout or fault); four are named and the rest counted",
+            ),
+        ],
+    },
+    DecisionRule {
+        id: "placement.drain_moved",
+        kind: DecisionKind::Placement,
+        meaning: "a drain moves a replica that can restart elsewhere off its node: its \
+                  replacement is placed on another node first (that placement's `leaving` \
+                  evidence), and the scheduler stops the old replica once the app can spare \
+                  it: it isn't serving, or the app keeps its replica count less its deploy's \
+                  `max_unavailable` serving without it",
+        evidence: &[
+            ("stopped", "the replicas stopped, each as instance on node"),
+            ("draining", "the draining nodes they left"),
+            ("wanted", "the replicas the app wants"),
+            (
+                "still_leaving",
+                "replicas a drain is still moving, which keep running for now",
+            ),
+        ],
+    },
+    DecisionRule {
+        id: "placement.drain_blocked",
+        kind: DecisionKind::Placement,
+        meaning: "the app keeps its data on a draining node, in a managed volume or a host \
+                  path, so the drain doesn't move its replica: it stays and blocks the drain \
+                  until `relish drain --force` stops it or `relish uncordon` ends the drain",
+        evidence: &[
+            (
+                "<instance>",
+                "the node it stays on, and why it can't move; the first four replicas",
+            ),
+            ("more", "how many more of its replicas block the drain"),
+            ("blocker", "managed_volume or host_path"),
+            ("draining", "the draining node"),
+        ],
+    },
+    DecisionRule {
+        id: "placement.drain_forced",
+        kind: DecisionKind::Placement,
+        meaning: "a forced drain stopped a replica that couldn't move, where it was: its data \
+                  stays on the node, it isn't started anywhere else, and it starts on that \
+                  node again once the drain ends",
+        evidence: &[
+            ("stopped", "the replicas stopped, each as instance on node"),
+            ("blocker", "managed_volume or host_path"),
+            ("draining", "the draining node"),
+        ],
+    },
+    DecisionRule {
+        id: "placement.move_target",
+        kind: DecisionKind::Placement,
+        meaning: "a drain started with `--move-volumes` moves a replica with a managed volume \
+                  cold, and the leader chose where: among the nodes that are alive, not \
+                  draining or retired, that hold no replica of the app and that the scheduler \
+                  judges can run one more (labels, readiness, cordons and room, with every \
+                  placement and move already committed counted), the one holding the fewest \
+                  placements, then the first by name. The node the replica's last move was cancelled to sits this \
+                  request out, unless it's the only one left",
+        evidence: &[
+            (
+                "<instance>",
+                "the node chosen, the placements it holds, how many nodes could have taken \
+                 the replica (one sitting out isn't counted), and the runner-up",
+            ),
+            ("draining", "the draining node the replica leaves"),
+            ("move", "the move's id, for `relish move status`"),
+            (
+                "sat_out",
+                "the node that sat this request out, because the replica's last move was \
+                 cancelled to it",
+            ),
+        ],
+    },
+    DecisionRule {
+        id: "placement.move_no_target",
+        kind: DecisionKind::Placement,
+        meaning: "a drain started with `--move-volumes` should move a replica cold, and no \
+                  node can take it, so it stays and the drain waits; recorded once per wait. \
+                  A replica whose move the council would refuse (its app's budget is spent, \
+                  a rollout is in flight, a drain or rollout is relocating it) has a node to \
+                  go to and isn't recorded here: `relish drain status` says why it has no \
+                  move yet",
+        evidence: &[
+            (
+                "<instance>",
+                "why, in the leader's words: every other node is down, draining, retired or \
+                 already holds the app, or what the scheduler said of each node that was \
+                 left",
+            ),
+            ("draining", "the draining node the replica is on"),
         ],
     },
     DecisionRule {

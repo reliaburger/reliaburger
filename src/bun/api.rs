@@ -1744,6 +1744,8 @@ mod address_tests;
 #[cfg(test)]
 mod contract_tests;
 #[cfg(test)]
+mod drain_timeline_tests;
+#[cfg(test)]
 mod env_tests;
 #[cfg(test)]
 mod lease_tests;

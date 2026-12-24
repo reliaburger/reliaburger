@@ -797,6 +797,23 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
                 stale_node_grace: stale_node_grace.unwrap_or(Duration::from_secs(
                     ReportingTreeSection::default().stale_node_grace_secs,
                 )),
+                drain_view: {
+                    // As `bun` fills it: the API's members and the node's
+                    // task-array service. A test that passed none has only
+                    // the API's default, which nothing syncs: no node runs
+                    // job chunks, and the view is told so, or the default
+                    // could never vouch for a count and no drain would end.
+                    // The API's own drain route still reads that default, so
+                    // in such a test `relish drain status` over the API never
+                    // says drained while the timeline does. `bun` gives both
+                    // the one synced service.
+                    let view = reliaburger::cluster::orchestrate::DrainView::default();
+                    view.set(
+                        known_members.clone(),
+                        custom_task_arrays.then(|| Arc::clone(&task_arrays)),
+                    );
+                    view
+                },
                 // A plaintext development cluster, opted in (#657).
                 volume_transport: reliaburger::moves::VolumeTransport::InsecureOptIn,
             },

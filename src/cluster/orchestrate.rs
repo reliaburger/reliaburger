@@ -294,6 +294,10 @@ pub struct LeaderSchedulerSettings {
     /// How long an alive node whose reports went stale keeps its placements
     /// before they move (`[reporting_tree] stale_node_grace_secs`, D28).
     pub stale_node_grace: Duration,
+    /// The members and job chunks the loop judges a drain by (#659). `bun`
+    /// passes a handle it fills once its API exists; a default one is never
+    /// filled.
+    pub drain_view: DrainView,
     /// How a cold move this leader requests for a drain could carry its
     /// volumes (#657): node certificates, the development opt-in, or
     /// neither, which the council refuses for a volume app.
@@ -332,6 +336,7 @@ pub fn spawn_leader_scheduler(
         dns_required,
         reconstruction: reconstruction_config,
         stale_node_grace,
+        drain_view,
         volume_transport,
     } = settings;
     let (admission, mut capacity_requests) = super::capacity::admission_channel();
@@ -341,6 +346,9 @@ pub fn spawn_leader_scheduler(
         // The cordon record as this leader last saw it, for the timeline
         // (#2106). `None` until it first reads one as leader.
         let mut seen_cordons: Option<crate::cluster::cordon::Cordons> = None;
+        // Each drain as this leader last saw it, for the timeline (#659).
+        let mut seen_drains = crate::cluster::drain_events::DrainObserver::default();
+        let mut seen_moves = crate::cluster::move_events::MoveObserver::default();
         let mut backlog_warning: Option<String> = None;
         if let Some(readiness) = &readiness {
             readiness
@@ -383,6 +391,8 @@ pub fn spawn_leader_scheduler(
                 carried_reports = super::rollout::CarriedReports::default();
                 rollout_observer = super::rollout::RolloutObserver::default();
                 seen_cordons = None;
+                seen_drains.forget();
+                seen_moves.forget();
                 // Only the leader judges the replicated ledger.
                 withdrawal_ledger_gauge().clear();
                 if backlog_warning.take().is_some()
@@ -411,6 +421,47 @@ pub fn spawn_leader_scheduler(
             {
                 continue; // the maintainer has not published this leader's epoch yet
             }
+            let live_members: HashSet<NodeId> = members
+                .iter()
+                .filter(|member| matches!(member.state, NodeState::Alive | NodeState::Suspect))
+                .map(|member| member.node_id.clone())
+                .collect();
+            // `reports` is a copy, so no watch borrow is held across these
+            // awaits.
+            // A drain whose record has just gone gets a last look too.
+            let drain_nodes: BTreeSet<String> = desired
+                .drains
+                .keys()
+                .chain(seen_drains.remembered().map(|(node, _)| node))
+                .cloned()
+                .collect();
+            let mut drain_activities = BTreeMap::new();
+            for node in &drain_nodes {
+                // Read live, right before the call: an answer heard in
+                // another term isn't this leader's to vouch for (#3153).
+                let term = council.current_term();
+                let activity = drain_view
+                    .activity(&desired, &reports, &live_members, &NodeId::new(node), term)
+                    .await;
+                drain_activities.insert(node.clone(), activity);
+            }
+            // Moves first: a drain's last move completing and the node
+            // being drained can come in one tick, and read in that order.
+            record_move_changes(
+                &mut seen_moves,
+                &desired.moves,
+                unix_now_secs(),
+                events.as_ref(),
+            )
+            .await;
+            record_drain_changes(
+                &mut seen_drains,
+                &desired,
+                &drain_activities,
+                unix_now_secs(),
+                events.as_ref(),
+            )
+            .await;
 
             let alive_names: HashSet<&str> = members
                 .iter()
@@ -592,14 +643,20 @@ pub fn spawn_leader_scheduler(
                 }
             }
             cold_move_waits = waits;
-            for change in cold_moves.requests {
+            // What the leader decided about them, for the timeline (#659).
+            let mut targets_chosen = Vec::new();
+            let no_target = cold_moves.waiting;
+            for (change, choice) in cold_moves.requests.into_iter().zip(cold_moves.choices) {
                 wrote = true;
                 let request = RaftRequest::Move(Box::new(change));
                 match council.write_within(SCHEDULER_WRITE_TIMEOUT, request).await {
                     Ok(CouncilResponse::Refused { reason }) => {
                         crate::diag!("scheduler: a drain's cold move was refused: {reason}");
                     }
-                    Ok(_) => crate::diag!("scheduler: requested a drain's cold move"),
+                    Ok(_) => {
+                        crate::diag!("scheduler: requested a drain's cold move");
+                        targets_chosen.push(choice);
+                    }
                     Err(error) => {
                         crate::diag!("scheduler: could not request a drain's cold move: {error}");
                     }
@@ -616,9 +673,18 @@ pub fn spawn_leader_scheduler(
             } else {
                 desired
             };
+            record_move_decisions(
+                &mut seen_moves,
+                &targets_chosen,
+                &no_target,
+                &desired.moves,
+                unix_now_secs(),
+                events.as_ref(),
+            )
+            .await;
             let mut capacity_request = capacity_request;
             let mut plans = 0;
-            let (quota_blocked, unschedulable) = loop {
+            let (quota_blocked, unschedulable, cordoned_out) = loop {
                 plans += 1;
                 // Build the cache ONCE per pass, mark the cordoned nodes, and
                 // plan every app against a single mutable reservation view so
@@ -683,6 +749,8 @@ pub fn spawn_leader_scheduler(
                     quota_blocked,
                     unschedulable,
                     provenance,
+                    drain_moves,
+                    cordoned_out,
                     deferred,
                 } = plan_pass(
                     &mut cache,
@@ -791,12 +859,11 @@ pub fn spawn_leader_scheduler(
                         // Committed: say why each app's new replicas went where
                         // they did, once, where the decision was made.
                         Ok(Ok(_)) => {
-                            record_placement_events(provenance_events(provenance), events.as_ref())
-                                .await
+                            record_pass_events(provenance, drain_moves, events.as_ref()).await
                         }
                     }
                 }
-                break (quota_blocked, unschedulable);
+                break (quota_blocked, unschedulable, cordoned_out);
             };
             // Why an app isn't placed is durable council state, so any node
             // can answer `relish status`. Written only when it changes.
@@ -815,7 +882,7 @@ pub fn spawn_leader_scheduler(
             if let Some(update) = unschedulable_update(&desired.unschedulable, &unschedulable) {
                 match council.write_within(SCHEDULER_WRITE_TIMEOUT, update).await {
                     Ok(_) => {
-                        let short = shortfall_events(&changes, &desired, &alive);
+                        let short = shortfall_events(&changes, &desired, &alive, &cordoned_out);
                         record_placement_events(short, events.as_ref()).await
                     }
                     Err(e) => crate::diag!("scheduler: failed to record unschedulable apps: {e}"),
@@ -1080,6 +1147,13 @@ pub struct PassPlan {
     /// Why each app in `decisions` went where it did: the decision the
     /// leader records once the placements commit.
     pub provenance: BTreeMap<crate::meat::types::AppId, crate::bun::decisions::Decision>,
+    /// The replicas each decision stops because a drain moved them off
+    /// their node (#659), recorded with the placements like `provenance`.
+    pub drain_moves: BTreeMap<crate::meat::types::AppId, DrainMoved>,
+    /// For each app the pass left short, the cordoned nodes that could
+    /// otherwise have run it, as [`cordoned_evidence`] words them; an app
+    /// no cordon held back isn't here (#659).
+    pub cordoned_out: BTreeMap<crate::meat::types::AppId, String>,
     /// Apps that needed a decision but didn't fit in this pass, because it
     /// reached [`crate::meat::types::MAX_PASS_DECISIONS`] or
     /// [`crate::meat::types::MAX_PASS_PLACEMENTS`]. The next pass plans them
@@ -1213,6 +1287,7 @@ fn shortfall_events(
     changes: &[ShortfallChange],
     desired: &crate::council::types::DesiredState,
     alive: &HashSet<NodeId>,
+    cordoned_out: &BTreeMap<crate::meat::types::AppId, String>,
 ) -> Vec<PlacementEvent> {
     use crate::bun::events::EventSeverity;
 
@@ -1229,6 +1304,9 @@ fn shortfall_events(
                     .with("reason", reason)
                     .with("placed", short.placed)
                     .with("wanted", short.wanted);
+                if let Some(cordoned) = cordoned_out.get(app_id) {
+                    decision = decision.with("cordoned", cordoned);
+                }
                 let unreachable = kept_on_unreachable(desired, app_id, short, alive);
                 let message = if unreachable.is_empty() {
                     change.to_string()
@@ -1405,6 +1483,17 @@ async fn record_rollout_events(
     }
 }
 
+/// Record what a committed pass decided: why each new replica went where
+/// it did, and which replicas a drain's move stopped (#659).
+pub(crate) async fn record_pass_events(
+    provenance: BTreeMap<crate::meat::types::AppId, crate::bun::decisions::Decision>,
+    drain_moves: BTreeMap<crate::meat::types::AppId, DrainMoved>,
+    events: Option<&Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
+) {
+    record_placement_events(provenance_events(provenance), events).await;
+    record_placement_events(drain_move_events(drain_moves), events).await;
+}
+
 /// Record `placement` events on this node.
 async fn record_placement_events(
     placement: Vec<PlacementEvent>,
@@ -1520,6 +1609,432 @@ pub(crate) async fn record_cordon_events(
             details,
         );
     }
+}
+
+/// How many nodes a decision's `cordoned` evidence names before it counts
+/// the rest.
+const CORDONED_LISTED: usize = 4;
+
+/// The cordoned nodes that could otherwise have run a workload with
+/// `requirements`, each with every reason it's cordoned for, as a placement
+/// decision's `cordoned` evidence: `n1 (drain), n2 (operator, upgrade)`.
+/// Empty when no cordon changed what the scheduler could choose.
+fn cordoned_evidence(
+    cache: &ClusterStateCache,
+    cordons: &crate::cluster::cordon::Cordons,
+    requirements: &crate::meat::filter::WorkloadRequirements,
+) -> String {
+    let mut held_back: Vec<&str> = cache
+        .nodes()
+        .filter(|node| node.cordoned && cordons.is_cordoned(&node.node_id.0))
+        .filter(|node| {
+            // The same node, were it not cordoned. A reason that moves work
+            // also made it not ready (`apply_cordons`), so that is undone
+            // too; the cache no longer says whether it was ready before, so
+            // a draining node that's also unwell is named all the same.
+            let mut open = (*node).clone();
+            open.cordoned = false;
+            if cordons.moves_work(&node.node_id.0) {
+                open.ready = true;
+            }
+            crate::meat::filter::passes_filter(requirements, &open, None)
+        })
+        .map(|node| node.node_id.0.as_str())
+        .collect();
+    held_back.sort_unstable();
+    let more = held_back.len().saturating_sub(CORDONED_LISTED);
+    let named: Vec<String> = held_back
+        .iter()
+        .take(CORDONED_LISTED)
+        .map(|node| {
+            let reasons: Vec<String> = cordons
+                .of_node(node)
+                .iter()
+                .map(|cordon| cordon.reason.to_string())
+                .collect();
+            format!("{node} ({})", reasons.join(", "))
+        })
+        .collect();
+    if more == 0 {
+        named.join(", ")
+    } else {
+        format!("{} and {more} more", named.join(", "))
+    }
+}
+
+/// `placement` as a decision's evidence names it: `default__web-0 on n1`.
+fn instance_on_node(
+    app_id: &crate::meat::types::AppId,
+    placement: &crate::meat::types::Placement,
+) -> String {
+    let instance =
+        crate::grill::InstanceIdentity::new(&app_id.namespace, &app_id.name, placement.ordinal)
+            .instance_id()
+            .0;
+    format!("{instance} on {}", placement.node_id)
+}
+
+/// `placements` as [`instance_on_node`] names each, comma-separated.
+fn instances_on_nodes(
+    app_id: &crate::meat::types::AppId,
+    placements: &[&crate::meat::types::Placement],
+) -> String {
+    placements
+        .iter()
+        .map(|placement| instance_on_node(app_id, placement))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The replicas of one app a pass stops because a drain has finished
+/// moving them off their node (#659).
+#[derive(Debug, Clone)]
+pub struct DrainMoved {
+    /// The `placement.drain_moved` decision, whose evidence is clipped
+    /// like any decision's.
+    decision: crate::bun::decisions::Decision,
+    /// Every replica stopped, by its instance name. The event's sentence
+    /// is written from these, not from the clipped evidence.
+    stopped: Vec<String>,
+    /// The draining nodes they were on.
+    nodes: Vec<String>,
+}
+
+impl DrainMoved {
+    /// The decision's `details`, as the event carries them.
+    pub fn into_details(self) -> BTreeMap<String, String> {
+        self.decision.into_details()
+    }
+
+    /// The event's sentence about `app_id`. It names every replica up to
+    /// [`NAMES_LISTED`](crate::cluster::drain_events::NAMES_LISTED); past
+    /// that it says how many stopped and names the first of them.
+    fn message(&self, app_id: &crate::meat::types::AppId) -> String {
+        use crate::cluster::drain_events::{NAMES_LISTED, capped};
+        let stopped = if self.stopped.len() > NAMES_LISTED {
+            format!(
+                "{} replicas there ({})",
+                self.stopped.len(),
+                capped(self.stopped.clone()).join(", ")
+            )
+        } else {
+            format!("{} there", self.stopped.join(", "))
+        };
+        format!(
+            "moved {app_id} off {}, which {} draining: stopped {stopped}, which the app can \
+             spare",
+            self.nodes.join(" and "),
+            if self.nodes.len() == 1 { "is" } else { "are" },
+        )
+    }
+}
+
+/// The decision that stops the replicas of `app_id` a drain has finished
+/// moving off their node (#659): those of `leaving` this pass doesn't keep
+/// in `retained`. `None` when it stops none, or when the app wants no
+/// replicas at all, which is a stop, not a move.
+// TODO(#3194): a replica dropped for a scale-in in the same pass is recorded
+// as moved too; the committed state can't tell the two apart.
+fn drain_move_provenance(
+    app_id: &crate::meat::types::AppId,
+    want: usize,
+    leaving: &[crate::meat::types::Placement],
+    retained: &[crate::meat::types::Placement],
+) -> Option<DrainMoved> {
+    if want == 0 {
+        return None;
+    }
+    let stopped: Vec<&crate::meat::types::Placement> = leaving
+        .iter()
+        .filter(|placement| {
+            !retained
+                .iter()
+                .any(|kept| kept.ordinal == placement.ordinal)
+        })
+        .collect();
+    if stopped.is_empty() {
+        return None;
+    }
+    let draining: std::collections::BTreeSet<&str> = stopped
+        .iter()
+        .map(|placement| placement.node_id.0.as_str())
+        .collect();
+    let nodes: Vec<String> = draining.into_iter().map(str::to_string).collect();
+    let mut decision = crate::bun::decisions::Decision::new("placement.drain_moved")
+        .with("stopped", instances_on_nodes(app_id, &stopped))
+        .with("draining", nodes.join(", "))
+        .with("wanted", want);
+    if !retained.is_empty() {
+        let still: Vec<&crate::meat::types::Placement> = retained.iter().collect();
+        decision = decision.with("still_leaving", instances_on_nodes(app_id, &still));
+    }
+    Some(DrainMoved {
+        decision,
+        stopped: stopped
+            .iter()
+            .map(|placement| crate::cluster::drain_events::instance(app_id, placement.ordinal))
+            .collect(),
+        nodes,
+    })
+}
+
+/// The events for the replicas committed decisions stopped because a drain
+/// moved them, in the timeline's words.
+fn drain_move_events(
+    moves: BTreeMap<crate::meat::types::AppId, DrainMoved>,
+) -> Vec<PlacementEvent> {
+    moves
+        .into_iter()
+        .map(|(app_id, moved)| PlacementEvent {
+            message: moved.message(&app_id),
+            app_id,
+            severity: crate::bun::events::EventSeverity::Info,
+            details: moved.into_details(),
+        })
+        .collect()
+}
+
+/// The time in Unix seconds.
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
+}
+
+/// What the leader's loop reads to judge whether a draining node has
+/// emptied, beyond its state reports: which members have gone for good, and
+/// which job chunks each node still runs.
+///
+/// `bun` builds both for its API after it has spawned the scheduling loop,
+/// so the loop takes this handle empty and `bun` fills it once
+/// ([`DrainView::set`]). Until then the loop can't vouch for a node's job
+/// chunks, and a draining node that is still a member isn't called drained.
+#[derive(Clone, Default)]
+pub struct DrainView(Arc<std::sync::OnceLock<DrainViewParts>>);
+
+struct DrainViewParts {
+    known: crate::bun::api::KnownMembers,
+    task_arrays: Option<Arc<crate::bun::task_array_leader::TaskArrayService>>,
+}
+
+impl std::fmt::Debug for DrainView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DrainView")
+            .field("set", &self.0.get().is_some())
+            .finish()
+    }
+}
+
+impl DrainView {
+    /// Give the loop the API's view of the members and the node's
+    /// task-array service. `task_arrays` is `None` only on a node built
+    /// with no task-array service at all, where no node runs job chunks.
+    /// Setting it a second time changes nothing.
+    pub fn set(
+        &self,
+        known: crate::bun::api::KnownMembers,
+        task_arrays: Option<Arc<crate::bun::task_array_leader::TaskArrayService>>,
+    ) {
+        let _ = self.0.set(DrainViewParts { known, task_arrays });
+    }
+
+    /// What `node` itself last said it runs, built by the same
+    /// [`crate::cluster::drain::node_activity`] the drain's API route uses,
+    /// so the timeline and `relish drain status` can't disagree about when
+    /// a node is drained. `live` is the members this loop's gossip watch
+    /// lists as alive or suspect, which decides presence until the view is
+    /// set. `term` is the council's current term, which the task-array
+    /// service needs to vouch for its chunk counts.
+    async fn activity(
+        &self,
+        desired: &crate::council::types::DesiredState,
+        reports: &AggregatedState,
+        live: &HashSet<NodeId>,
+        node: &NodeId,
+        term: u64,
+    ) -> Option<crate::cluster::drain::NodeActivity> {
+        use crate::cluster::drain::NodePresence;
+        let (presence, job_chunks) = match self.0.get() {
+            Some(parts) => {
+                let presence = parts.known.presence(desired, node).await;
+                let job_chunks = match &parts.task_arrays {
+                    Some(task_arrays) => task_arrays.live_chunks_on(node, term).await,
+                    None => Some(BTreeMap::new()),
+                };
+                (presence, job_chunks)
+            }
+            None if live.contains(node) => (NodePresence::Present, None),
+            None => (NodePresence::Gone, None),
+        };
+        crate::cluster::drain::node_activity(reports, node, job_chunks, presence)
+    }
+}
+
+/// Every drain's status as this leader sees it now, by node (#659), given
+/// what each draining node last said it runs (`None`: the leader can't say
+/// yet).
+fn drain_statuses(
+    desired: &crate::council::types::DesiredState,
+    activities: &BTreeMap<String, Option<crate::cluster::drain::NodeActivity>>,
+    now_unix_secs: u64,
+) -> BTreeMap<String, crate::cluster::drain::DrainStatus> {
+    desired
+        .drains
+        .keys()
+        .filter_map(|node| {
+            // A node the caller didn't ask about is one it can't vouch for.
+            let activity = activities.get(node).cloned().flatten();
+            let status = crate::cluster::drain::status(desired, node, now_unix_secs, activity)?;
+            Some((node.clone(), status))
+        })
+        .collect()
+}
+
+/// A last look at each drain `observer` remembers whose record has gone:
+/// how it would stand now if it were still on, from what its node says it
+/// runs now. An operator can uncordon a node the moment `relish drain
+/// status` calls it drained, up to a tick before this loop would have seen
+/// that, and the status from the tick before would then describe work that
+/// has since stopped. Empty, and free, on every tick no drain ends.
+fn ended_drain_statuses(
+    observer: &crate::cluster::drain_events::DrainObserver,
+    desired: &crate::council::types::DesiredState,
+    activities: &BTreeMap<String, Option<crate::cluster::drain::NodeActivity>>,
+    now_unix_secs: u64,
+) -> BTreeMap<String, crate::cluster::drain::DrainStatus> {
+    let gone: Vec<(&String, &crate::cluster::drain::DrainStatus)> = observer
+        .remembered()
+        .filter(|(node, _)| !desired.drains.contains_key(*node))
+        .collect();
+    if gone.is_empty() {
+        return BTreeMap::new();
+    }
+    // The state with each ended drain's record put back, as the observer
+    // last saw it, so `drain::status` judges it by the one set of rules.
+    let mut as_it_was = desired.clone();
+    for (node, last) in &gone {
+        as_it_was.drains.insert(
+            (*node).clone(),
+            crate::cluster::drain::DrainRecord {
+                set_by: last.set_by.clone(),
+                owner: last.owner.clone(),
+                started_at_unix_secs: last.started_at_unix_secs,
+                timeout_secs: last
+                    .deadline_unix_secs
+                    .saturating_sub(last.started_at_unix_secs),
+                force: last.force,
+                forced_stops: last.stopped.clone(),
+                move_volumes: last.move_volumes,
+            },
+        );
+    }
+    drain_statuses(&as_it_was, activities, now_unix_secs)
+        .into_iter()
+        .filter(|(node, _)| !desired.drains.contains_key(node))
+        .collect()
+}
+
+/// Record on this node what changed in the cluster's drains since
+/// `observer` last looked, for `relish timeline` (#659). The leader's loop
+/// calls it every tick; `activities` is what each draining node last said
+/// it runs ([`DrainView::activity`]) and `now` the time in Unix seconds.
+pub(crate) async fn record_drain_changes(
+    observer: &mut crate::cluster::drain_events::DrainObserver,
+    desired: &crate::council::types::DesiredState,
+    activities: &BTreeMap<String, Option<crate::cluster::drain::NodeActivity>>,
+    now: u64,
+    events: Option<&Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
+) {
+    let statuses = drain_statuses(desired, activities, now);
+    let ended = ended_drain_statuses(observer, desired, activities, now);
+    let changes = observer.observe_with_ends(&statuses, &ended, now);
+    let Some(events) = events else {
+        return;
+    };
+    if changes.is_empty() {
+        return;
+    }
+    let mut store = events.write().await;
+    for change in changes {
+        store.record_with_details(
+            now,
+            change.kind,
+            change.severity,
+            change.app.as_ref().map(|app| app.name.clone()),
+            change.app.as_ref().map(|app| app.namespace.clone()),
+            Some(change.node),
+            change.message,
+            change.details,
+        );
+    }
+}
+
+/// Put `changes` in this node's events ring at `now`.
+async fn record_move_events(
+    changes: Vec<crate::cluster::move_events::MoveEvent>,
+    now: u64,
+    events: Option<&Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
+) {
+    let Some(events) = events else {
+        return;
+    };
+    if changes.is_empty() {
+        return;
+    }
+    let mut store = events.write().await;
+    for change in changes {
+        store.record_with_details(
+            now,
+            change.kind,
+            change.severity,
+            Some(change.app.name),
+            Some(change.app.namespace),
+            Some(change.node),
+            change.message,
+            change.details,
+        );
+    }
+}
+
+/// Record on this node what changed in the cluster's moves since
+/// `observer` last looked, for `relish timeline` (#659). The leader's loop
+/// calls it every tick, before [`record_drain_changes`]; `now` is the time
+/// in Unix seconds.
+pub(crate) async fn record_move_changes(
+    observer: &mut crate::cluster::move_events::MoveObserver,
+    moves: &crate::moves::Moves,
+    now: u64,
+    events: Option<&Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
+) {
+    let changes = observer.observe(moves);
+    record_move_events(changes, now, events).await;
+}
+
+/// Record what the leader decided this tick about the cold moves of its
+/// drains (#659): each target it chose, once the council took the request
+/// (`moves` is the council's record read after it, which has the move's
+/// id), and each replica in `no_target` that newly has no node to go to.
+pub(crate) async fn record_move_decisions(
+    observer: &mut crate::cluster::move_events::MoveObserver,
+    targets_chosen: &[crate::cluster::drain::TargetChoice],
+    no_target: &[crate::cluster::drain::ColdMoveWait],
+    moves: &crate::moves::Moves,
+    now: u64,
+    events: Option<&Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
+) {
+    let mut changes: Vec<_> = targets_chosen
+        .iter()
+        .map(|choice| {
+            let id = moves
+                .latest_for(&choice.replica)
+                .filter(|record| record.target == choice.target)
+                .map(|record| record.id);
+            crate::cluster::move_events::target_chosen_event(choice, id)
+        })
+        .collect();
+    changes.extend(observer.observe_waiting(no_target));
+    record_move_events(changes, now, events).await;
 }
 
 /// Alive members whose reports went stale more than `grace` ago (D28).
@@ -1641,6 +2156,8 @@ pub fn plan_pass(
     let mut quota_blocked = BTreeMap::new();
     let mut unschedulable = BTreeMap::new();
     let mut provenance = BTreeMap::new();
+    let mut drain_moves = BTreeMap::new();
+    let mut cordoned_out = BTreeMap::new();
     // What this pass will commit, held under the council's admission limits
     // (#2366). The pass is one Raft entry, refused whole when it's over
     // either; since every pass plans from committed state, the same
@@ -1912,6 +2429,11 @@ pub fn plan_pass(
         // it back afterwards (Rust move semantics — no shared &mut alias).
         // Every replica it placed stays reserved, even when some found no
         // node: those run, and later apps in the pass must see them (D29).
+        let cordoned = cordoned_evidence(
+            cache,
+            &desired.cordons,
+            &crate::meat::filter::WorkloadRequirements::for_app(spec, dns_required),
+        );
         let mut scheduler = Scheduler::new(std::mem::take(cache))
             .with_dns_required(dns_required)
             .with_daemon_credit(committed_footprints(desired, app_id));
@@ -1957,6 +2479,9 @@ pub fn plan_pass(
             cache,
         );
         if let Some(unplaced) = unplaced {
+            if !cordoned.is_empty() {
+                cordoned_out.insert(app_id.clone(), cordoned.clone());
+            }
             unschedulable.insert(
                 app_id.clone(),
                 crate::meat::types::Unschedulable {
@@ -1982,6 +2507,7 @@ pub fn plan_pass(
             stranded.truncate(unplaced.missing as usize);
             kept.extend(stranded);
         }
+        let drain_move = drain_move_provenance(app_id, want, &leaving, &retained);
         kept.extend(retained);
         let kept_count = kept.len() - from_home.len().min(kept.len());
         let added_nodes: Vec<NodeId> = decision
@@ -2003,9 +2529,14 @@ pub fn plan_pass(
                 added: &added,
                 choices: &choices,
                 yielded,
+                leaving: &leaving,
+                cordoned: &cordoned,
             };
             if let Some(decision) = placement_provenance(&why) {
                 provenance.insert(app_id.clone(), decision);
+            }
+            if let Some(decision) = drain_move {
+                drain_moves.insert(app_id.clone(), decision);
             }
             placements_in_pass = placements_in_pass.saturating_add(placements.len());
             decisions.push(crate::meat::types::SchedulingDecision {
@@ -2019,6 +2550,8 @@ pub fn plan_pass(
         quota_blocked,
         unschedulable,
         provenance,
+        drain_moves,
+        cordoned_out,
         deferred,
     }
 }
@@ -2127,6 +2660,11 @@ struct PlacementWhy<'a> {
     choices: &'a [crate::meat::scheduler::ReplicaChoice],
     /// How many of `added` went on room job work holds (#1967).
     yielded: usize,
+    /// The replicas a drain is moving off their node, which `added`
+    /// replace (#659).
+    leaving: &'a [crate::meat::types::Placement],
+    /// The cordoned nodes and why, as [`cordoned_evidence`] words them.
+    cordoned: &'a str,
 }
 
 /// The decision a committed placement records: the rule that placed the new
@@ -2141,6 +2679,9 @@ fn placement_provenance(why: &PlacementWhy<'_>) -> Option<crate::bun::decisions:
     };
     if why.daemon {
         let mut decision = Decision::new("placement.daemon").with("eligible", why.added.len());
+        if !why.cordoned.is_empty() {
+            decision = decision.with("cordoned", why.cordoned);
+        }
         for (ordinal, node) in why.added {
             decision = decision.with(instance(*ordinal), node);
         }
@@ -2161,6 +2702,16 @@ fn placement_provenance(why: &PlacementWhy<'_>) -> Option<crate::bun::decisions:
             .with("wanted", why.want)
             .with("kept", why.kept)
     };
+    // Before the instances, so a big app's evidence limit drops those first.
+    if !why.added.is_empty() {
+        if !why.leaving.is_empty() {
+            let leaving: Vec<&crate::meat::types::Placement> = why.leaving.iter().collect();
+            decision = decision.with("leaving", instances_on_nodes(why.app_id, &leaving));
+        }
+        if !why.cordoned.is_empty() {
+            decision = decision.with("cordoned", why.cordoned);
+        }
+    }
     for placement in why.home {
         decision = decision.with(
             instance(placement.ordinal),
@@ -10433,6 +10984,7 @@ image = "web:v1"
             ],
             &DesiredState::default(),
             &HashSet::new(),
+            &BTreeMap::new(),
         );
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].details["rule"], "placement.short");
@@ -10472,6 +11024,7 @@ image = "web:v1"
             ],
             &desired,
             &alive,
+            &BTreeMap::new(),
         );
         assert_eq!(
             events[0].message,
@@ -12249,6 +12802,608 @@ image = "web:v1"
         assert_eq!(recorded[0].details["reason"], "operator");
         assert_eq!(recorded[0].details["change"], "set");
         assert_eq!(recorded[2].details["still_cordoned"], "false");
+    }
+
+    /// #659: the decisions of a drain's move. The pass that places the
+    /// replacement says which replica it replaces and which nodes were
+    /// left out as cordoned; the pass that stops the old replica records
+    /// the move, which until now left nothing in the timeline.
+    #[test]
+    fn a_drains_move_records_the_replacement_and_then_the_stop() {
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), app_spec(100, 1));
+        desired.scheduling.insert(app.clone(), placed_on(&["n1"]));
+        drain_node(&mut desired, "n1", false);
+        desired.cordons.set(
+            "n3",
+            crate::cluster::cordon::CordonReason::Upgrade,
+            "upgrade up-1",
+            1,
+        );
+        desired.cordons.set(
+            "n3",
+            crate::cluster::cordon::CordonReason::Operator,
+            "bob",
+            1,
+        );
+        let alive = || HashSet::from(["n1", "n2", "n3"].map(NodeId::new));
+        let fresh = |desired: &DesiredState, serving: &[(&str, u32)]| {
+            let mut cache = three_nodes();
+            crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
+            for (node, ordinal) in serving {
+                cache.record_serving_instance(&NodeId::new(*node), &app, *ordinal);
+            }
+            cache
+        };
+
+        let plan = provenance_of(&mut fresh(&desired, &[("n1", 0)]), &desired, alive());
+        assert!(plan.drain_moves.is_empty(), "nothing has stopped yet");
+        let placed = plan.provenance[&app].clone().into_details();
+        assert_eq!(placed["rule"], "placement.scored");
+        assert_eq!(placed["leaving"], "default__web-0 on n1");
+        assert_eq!(placed["cordoned"], "n1 (drain), n3 (operator, upgrade)");
+        assert!(
+            placed["default__web-1"].starts_with("n2:"),
+            "the only node that isn't cordoned: {placed:?}"
+        );
+
+        // Committed, and the replacement serves: the old replica stops.
+        desired
+            .scheduling
+            .insert(app.clone(), plan.decisions[0].placements.clone());
+        // The leader commits the drain's step for it first (#3098): a pass
+        // stops only a leaving replica that holds one.
+        let mut cache = fresh(&desired, &[("n1", 0), ("n2", 1)]);
+        assert_eq!(grant_drain_steps(&mut desired, &cache), 1);
+        let plan = provenance_of(&mut cache, &desired, alive());
+        assert_eq!(placed_pairs(&plan.decisions, &app), [("n2".to_string(), 1)]);
+        assert!(plan.provenance.is_empty(), "nothing new was placed");
+        let moved = plan.drain_moves[&app].clone().into_details();
+        assert_eq!(
+            moved,
+            BTreeMap::from([
+                ("rule".to_string(), "placement.drain_moved".to_string()),
+                ("draining".to_string(), "n1".to_string()),
+                ("stopped".to_string(), "default__web-0 on n1".to_string()),
+                ("wanted".to_string(), "1".to_string()),
+            ])
+        );
+        let events = drain_move_events(plan.drain_moves);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].app_id, app);
+        assert_eq!(events[0].severity, crate::bun::events::EventSeverity::Info);
+        assert_eq!(
+            events[0].message,
+            "moved default/web off n1, which is draining: stopped default__web-0 there, which \
+             the app can spare"
+        );
+    }
+
+    /// `relish stop` on an app with a replica on a draining node stops it.
+    /// That isn't a move, and isn't recorded as one.
+    #[test]
+    fn a_stopped_apps_replica_leaving_a_draining_node_is_not_a_move() {
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), app_spec(100, 1));
+        desired.scheduling.insert(app.clone(), placed_on(&["n1"]));
+        desired.stopped_apps.insert(app.clone());
+        drain_node(&mut desired, "n1", false);
+        let mut cache = three_nodes();
+        crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
+        let plan = provenance_of(
+            &mut cache,
+            &desired,
+            HashSet::from(["n1", "n2", "n3"].map(NodeId::new)),
+        );
+        assert_eq!(plan.decisions.len(), 1, "{:?}", plan.decisions);
+        assert!(plan.drain_moves.is_empty(), "{:?}", plan.drain_moves);
+    }
+
+    /// An app that's short says which cordoned nodes could have run it, so
+    /// "no room" on a cluster with a drained node explains itself.
+    #[test]
+    fn a_short_app_names_the_cordoned_nodes_that_could_have_run_it() {
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), app_spec(3000, 2));
+        drain_node(&mut desired, "n1", false);
+        let alive = HashSet::from(["n1", "n2"].map(NodeId::new));
+        let fresh = |desired: &DesiredState| {
+            let mut cache = ClusterStateCache::new();
+            for name in ["n1", "n2"] {
+                cache.set_node(sched_node(name, 4000, BTreeMap::new()));
+            }
+            crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
+            cache
+        };
+        // One replica fits on n2; the other would have fitted on n1.
+        let plan = provenance_of(&mut fresh(&desired), &desired, alive.clone());
+        let short = plan.unschedulable[&app];
+        assert_eq!(plan.cordoned_out[&app], "n1 (drain)");
+        let events = shortfall_events(
+            &[ShortfallChange::Started(app.clone(), short)],
+            &desired,
+            &alive,
+            &plan.cordoned_out,
+        );
+        assert_eq!(events[0].details["rule"], "placement.short");
+        assert_eq!(events[0].details["cordoned"], "n1 (drain)");
+
+        // With no node cordoned, the key is absent.
+        desired.cordons = Default::default();
+        desired.drains.clear();
+        desired.apps.insert(app.clone(), app_spec(3000, 3));
+        let plan = provenance_of(&mut fresh(&desired), &desired, alive.clone());
+        assert!(plan.cordoned_out.is_empty());
+        let events = shortfall_events(
+            &[ShortfallChange::Started(
+                app.clone(),
+                plan.unschedulable[&app],
+            )],
+            &desired,
+            &alive,
+            &plan.cordoned_out,
+        );
+        assert!(!events[0].details.contains_key("cordoned"));
+    }
+
+    /// #3004: evidence costs room in the events ring, so a decision names
+    /// only the cordoned nodes that changed what the scheduler could
+    /// choose. A cordoned node the app couldn't have run on anyway (no
+    /// room, the wrong labels) is no part of why it went where it did.
+    #[test]
+    fn a_cordoned_node_that_could_not_run_the_app_is_not_evidence() {
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), app_spec(3000, 1));
+        desired.cordons.set(
+            "n1",
+            crate::cluster::cordon::CordonReason::Operator,
+            "alice",
+            1,
+        );
+        let mut cache = ClusterStateCache::new();
+        // n1 is cordoned and too small for the app; n2 takes it.
+        cache.set_node(sched_node("n1", 1000, BTreeMap::new()));
+        cache.set_node(sched_node("n2", 4000, BTreeMap::new()));
+        crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
+        let plan = provenance_of(
+            &mut cache,
+            &desired,
+            HashSet::from(["n1", "n2"].map(NodeId::new)),
+        );
+        let placed = plan.provenance[&app].clone().into_details();
+        assert_eq!(placed["rule"], "placement.scored");
+        assert!(!placed.contains_key("cordoned"), "{placed:?}");
+    }
+
+    /// #3004: a rollout that cordons half a big cluster mustn't put every
+    /// node's name on every placement. The list names four and counts the
+    /// rest.
+    #[test]
+    fn the_cordoned_evidence_names_four_nodes_and_counts_the_rest() {
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), app_spec(100, 1));
+        let mut cache = ClusterStateCache::new();
+        let names: Vec<String> = (1..=8).map(|index| format!("n{index}")).collect();
+        for name in &names {
+            cache.set_node(sched_node(name, 4000, BTreeMap::new()));
+        }
+        for name in &names[..7] {
+            desired.cordons.set(
+                name,
+                crate::cluster::cordon::CordonReason::Operator,
+                "alice",
+                1,
+            );
+        }
+        crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
+        let alive: HashSet<NodeId> = names.iter().map(NodeId::new).collect();
+        let plan = provenance_of(&mut cache, &desired, alive);
+        let placed = plan.provenance[&app].clone().into_details();
+        assert_eq!(
+            placed["cordoned"],
+            "n1 (operator), n2 (operator), n3 (operator), n4 (operator) and 3 more"
+        );
+    }
+
+    /// The move's sentence has to be true of a replica that wasn't serving
+    /// too: the pass stops such a replica whether or not the app has the
+    /// replicas it needs, because it adds nothing to them.
+    #[test]
+    fn a_drains_move_of_a_replica_that_was_not_serving_says_nothing_untrue() {
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), app_spec(100, 1));
+        // Surged already: the old replica on n1, its replacement on n2.
+        desired
+            .scheduling
+            .insert(app.clone(), placed_on(&["n1", "n2"]));
+        drain_node(&mut desired, "n1", false);
+        // n1 reports its replica not serving; the replacement isn't yet
+        // either, so the app has nothing serving at all.
+        let mut cache = three_nodes();
+        crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
+        // It costs the app nothing, so the leader gives it its step (#3098).
+        assert_eq!(grant_drain_steps(&mut desired, &cache), 1);
+        let plan = provenance_of(
+            &mut cache,
+            &desired,
+            HashSet::from(["n1", "n2", "n3"].map(NodeId::new)),
+        );
+        assert_eq!(placed_pairs(&plan.decisions, &app), [("n2".to_string(), 1)]);
+        let events = drain_move_events(plan.drain_moves);
+        assert_eq!(
+            events[0].message,
+            "moved default/web off n1, which is draining: stopped default__web-0 there, which \
+             the app can spare"
+        );
+    }
+
+    /// L3 of the review of #3169: the sentence is written from the
+    /// placements, not from the decision's evidence, which is cut at 200
+    /// bytes. With many replicas it used to end in half a name and never
+    /// said how many stopped.
+    #[test]
+    fn a_drains_move_of_many_replicas_counts_them_and_names_twelve() {
+        let app = AppId::new("web", "default");
+        let spec = app_spec(100, 300);
+        let on_n1: Vec<(&str, u32)> = (0..300).map(|ordinal| ("n1", ordinal)).collect();
+        let leaving = placed_as(&spec, &on_n1);
+        let moved = drain_move_provenance(&app, 300, &leaving, &[]).expect("a move");
+        let details = moved.clone().into_details();
+        assert!(details["stopped"].ends_with('…'), "{}", details["stopped"]);
+        let events = drain_move_events(BTreeMap::from([(app.clone(), moved)]));
+        assert_eq!(
+            events[0].message,
+            "moved default/web off n1, which is draining: stopped 300 replicas there \
+             (default__web-0, default__web-1, default__web-2, default__web-3, default__web-4, \
+             default__web-5, default__web-6, default__web-7, default__web-8, default__web-9, \
+             default__web-10, default__web-11, +288 more), which the app can spare"
+        );
+
+        // Twelve are all named, in the sentence a small move has always had.
+        let moved = drain_move_provenance(&app, 300, &leaving[..12], &[]).expect("a move");
+        let events = drain_move_events(BTreeMap::from([(app, moved)]));
+        assert_eq!(
+            events[0].message,
+            "moved default/web off n1, which is draining: stopped default__web-0, \
+             default__web-1, default__web-2, default__web-3, default__web-4, default__web-5, \
+             default__web-6, default__web-7, default__web-8, default__web-9, default__web-10, \
+             default__web-11 there, which the app can spare"
+        );
+    }
+
+    /// T1 of #3131's review: "drained" follows the node's job chunks as the
+    /// leader's task sync counts them. A count the leader can't vouch for is
+    /// never read as zero, a run still running chunks is named in what's
+    /// left, and once the node runs none it's drained, said once.
+    #[tokio::test]
+    async fn a_drained_node_waits_for_its_job_chunks_and_an_unknown_count_is_not_zero() {
+        use crate::bun::events::EventStore;
+        use crate::cluster::drain::NodeActivity;
+
+        let mut desired = DesiredState::default();
+        let events = Arc::new(tokio::sync::RwLock::new(EventStore::new()));
+        let mut observer = crate::cluster::drain_events::DrainObserver::default();
+        record_drain_changes(&mut observer, &desired, &BTreeMap::new(), 1, Some(&events)).await;
+        drain_node(&mut desired, "n1", false);
+        let changes = |recorded: &[crate::bun::events::ClusterEvent]| -> Vec<String> {
+            recorded
+                .iter()
+                .map(|event| event.details["change"].clone())
+                .collect()
+        };
+
+        // The leader has no answer from n1's task sync: it can't say.
+        let unknown = BTreeMap::from([("n1".to_string(), None)]);
+        for now in [2, 3] {
+            record_drain_changes(&mut observer, &desired, &unknown, now, Some(&events)).await;
+        }
+        let recorded = events.read().await.recent(10, None, None);
+        assert_eq!(changes(&recorded), ["started"], "unknown isn't drained");
+
+        // n1 answers: run 12 still runs three chunks there. The timeout
+        // passes (the drain started at 0 with 600 s).
+        let running = BTreeMap::from([(
+            "n1".to_string(),
+            Some(NodeActivity {
+                replicas: Vec::new(),
+                job_chunks: BTreeMap::from([(12, 3)]),
+            }),
+        )]);
+        record_drain_changes(&mut observer, &desired, &running, 601, Some(&events)).await;
+        let recorded = events.read().await.recent(10, None, None);
+        assert_eq!(changes(&recorded), ["started", "timed_out"]);
+        assert_eq!(
+            recorded[1].message,
+            "drain of n1 timed out after 10m with 3 chunks of run 12 still running: the node \
+             stays cordoned, the moves carry on and nothing blocked was stopped"
+        );
+        assert_eq!(recorded[1].details["job_chunks_running"], "12 (3 chunks)");
+
+        // The chunks finish: drained, once.
+        let idle = BTreeMap::from([("n1".to_string(), Some(NodeActivity::default()))]);
+        for now in [700, 701] {
+            record_drain_changes(&mut observer, &desired, &idle, now, Some(&events)).await;
+        }
+        let recorded = events.read().await.recent(10, None, None);
+        assert_eq!(changes(&recorded), ["started", "timed_out", "drained"]);
+    }
+
+    /// #659 with #3098: what "drained" in the timeline waits for, and what
+    /// it doesn't. It waits for the node to report the moved replica gone.
+    /// It doesn't wait for the app's budget step: a step that spends 1 of
+    /// `max_unavailable` is held until the replacement serves, which can be
+    /// long after the node is empty. The node is drained all the same, and
+    /// says so once; the step's release says nothing more.
+    #[tokio::test]
+    async fn drained_follows_the_node_and_not_the_budget_step_a_slow_replacement_still_holds() {
+        use crate::bun::events::EventStore;
+        use crate::cluster::drain::{DrainWorkload, NodeActivity};
+
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        let mut spec = app_spec(100, 2);
+        spec.deploy = Some(toml::from_str("max_unavailable = 1\n").unwrap());
+        desired.apps.insert(app.clone(), spec);
+        let events = Arc::new(tokio::sync::RwLock::new(EventStore::new()));
+        let mut observer = crate::cluster::drain_events::DrainObserver::default();
+        record_drain_changes(&mut observer, &desired, &BTreeMap::new(), 1, Some(&events)).await;
+        // n1 and n2 run it; n1 drains, and its replacement is placed on n3.
+        desired
+            .scheduling
+            .insert(app.clone(), placed_on(&["n1", "n2", "n3"]));
+        drain_node(&mut desired, "n1", false);
+        let runs = |replicas: &[u32]| {
+            let replicas = replicas
+                .iter()
+                .map(|ordinal| DrainWorkload {
+                    app: app.clone(),
+                    ordinal: *ordinal,
+                })
+                .collect();
+            let activity = NodeActivity {
+                replicas,
+                job_chunks: BTreeMap::new(),
+            };
+            BTreeMap::from([("n1".to_string(), Some(activity))])
+        };
+        let changes = |recorded: &[crate::bun::events::ClusterEvent]| -> Vec<String> {
+            recorded
+                .iter()
+                .filter(|event| event.kind == crate::bun::events::EventKind::Drain)
+                .map(|event| event.details["change"].clone())
+                .collect()
+        };
+        let steps = |desired: &DesiredState| {
+            desired
+                .rollouts
+                .get(&app)
+                .map_or(0, |rollouts| rollouts.relocating.len())
+        };
+        // The replacement on n3 doesn't serve yet. The app may be one
+        // short, so n1's replica gets a step that spends the budget.
+        let slow = || {
+            let mut cache = three_nodes();
+            cache.record_serving_instance(&NodeId::new("n1"), &app, 0);
+            cache.record_serving_instance(&NodeId::new("n2"), &app, 1);
+            cache
+        };
+        record_drain_changes(&mut observer, &desired, &runs(&[0]), 2, Some(&events)).await;
+        let mut cache = slow();
+        assert_eq!(grant_drain_steps(&mut desired, &cache), 1);
+        assert_eq!(desired.rollouts[&app].relocating[0].unavailable, 1);
+        let decisions = plan_with_cordons(&mut cache, &desired, &["n1", "n2", "n3"]);
+        desired
+            .scheduling
+            .insert(app.clone(), decisions[0].placements.clone());
+        assert_eq!(
+            placed_pairs(&decisions, &app),
+            [("n2".to_string(), 1), ("n3".to_string(), 2)]
+        );
+
+        // n1 is still stopping it: not drained.
+        record_drain_changes(&mut observer, &desired, &runs(&[0]), 3, Some(&events)).await;
+        assert_eq!(
+            changes(&events.read().await.recent(10, None, None)),
+            ["started"]
+        );
+
+        // n1 reports it gone, and n3 still doesn't serve. The step is held,
+        // and the node is drained.
+        let mut cache = three_nodes();
+        cache.record_serving_instance(&NodeId::new("n2"), &app, 1);
+        assert_eq!(grant_drain_steps(&mut desired, &cache), 0);
+        assert_eq!(steps(&desired), 1, "the app is still one short");
+        record_drain_changes(&mut observer, &desired, &runs(&[]), 4, Some(&events)).await;
+        assert_eq!(
+            changes(&events.read().await.recent(10, None, None)),
+            ["started", "drained"]
+        );
+
+        // n3 serves: the step is released, and nothing more is said.
+        cache.record_serving_instance(&NodeId::new("n3"), &app, 2);
+        assert_eq!(grant_drain_steps(&mut desired, &cache), 0);
+        assert_eq!(steps(&desired), 0);
+        record_drain_changes(&mut observer, &desired, &runs(&[]), 5, Some(&events)).await;
+        assert_eq!(
+            changes(&events.read().await.recent(10, None, None)),
+            ["started", "drained"]
+        );
+    }
+
+    /// The leader's tick takes a last look at a drain whose record has gone:
+    /// a node that finished emptying and was uncordoned inside one tick is
+    /// recorded as drained, then as ended, not as ended with work left.
+    #[tokio::test]
+    async fn a_drain_that_ends_between_ticks_is_judged_by_a_last_look() {
+        use crate::bun::events::EventStore;
+        use crate::cluster::drain::{DrainWorkload, NodeActivity};
+
+        let web = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(web.clone(), app_spec(100, 1));
+        // The pass has already moved web's replica to n2.
+        desired
+            .scheduling
+            .insert(web.clone(), placed_as(&app_spec(100, 1), &[("n2", 1)]));
+        let events = Arc::new(tokio::sync::RwLock::new(EventStore::new()));
+        let mut observer = crate::cluster::drain_events::DrainObserver::default();
+        record_drain_changes(&mut observer, &desired, &BTreeMap::new(), 1, Some(&events)).await;
+        drain_node(&mut desired, "n1", false);
+        // n1 still runs the old replica: it's stopping.
+        let stopping = BTreeMap::from([(
+            "n1".to_string(),
+            Some(NodeActivity {
+                replicas: vec![DrainWorkload {
+                    app: web.clone(),
+                    ordinal: 0,
+                }],
+                job_chunks: BTreeMap::new(),
+            }),
+        )]);
+        record_drain_changes(&mut observer, &desired, &stopping, 2, Some(&events)).await;
+
+        // Before the next tick it stops, and the operator uncordons.
+        desired.drains.clear();
+        desired
+            .cordons
+            .clear("n1", crate::cluster::cordon::CordonReason::Drain);
+        let idle = BTreeMap::from([("n1".to_string(), Some(NodeActivity::default()))]);
+        record_drain_changes(&mut observer, &desired, &idle, 4, Some(&events)).await;
+        let recorded = events.read().await.recent(10, None, None);
+        let said: Vec<(&str, &str)> = recorded
+            .iter()
+            .map(|event| (event.details["change"].as_str(), event.message.as_str()))
+            .collect();
+        assert_eq!(
+            said[1..],
+            [
+                (
+                    "drained",
+                    "n1 is drained after 4s: it stays cordoned until relish uncordon n1"
+                ),
+                ("ended", "drain of n1 ended: the node was drained"),
+            ]
+        );
+    }
+
+    /// The leader's tick records a drain's changes in its events ring: the
+    /// drain's own life as `drain` events on the node, each blocked app as
+    /// a `placement` decision about that app.
+    #[tokio::test]
+    async fn the_leaders_tick_records_a_drains_changes() {
+        use crate::bun::events::{EventKind, EventStore};
+
+        let db = AppId::new("db", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(db.clone(), app_with_volume(100));
+        desired.scheduling.insert(db.clone(), placed_on(&["n1"]));
+        let events = Arc::new(tokio::sync::RwLock::new(EventStore::new()));
+        let mut observer = crate::cluster::drain_events::DrainObserver::default();
+        // n1 is a live member with no fresh report yet.
+        let unknown = BTreeMap::from([("n1".to_string(), None)]);
+        record_drain_changes(&mut observer, &desired, &unknown, 10, Some(&events)).await;
+        assert!(
+            events.read().await.recent(10, None, None).is_empty(),
+            "no drain yet"
+        );
+
+        drain_node(&mut desired, "n1", false);
+        record_drain_changes(&mut observer, &desired, &unknown, 10, Some(&events)).await;
+        let recorded = events.read().await.recent(10, None, None);
+        let kinds: Vec<EventKind> = recorded.iter().map(|event| event.kind).collect();
+        assert_eq!(kinds, [EventKind::Drain, EventKind::Placement]);
+        assert_eq!(recorded[0].node.as_deref(), Some("n1"));
+        assert_eq!(recorded[0].details["change"], "started");
+        assert_eq!(recorded[1].app.as_deref(), Some("db"));
+        assert_eq!(recorded[1].namespace.as_deref(), Some("default"));
+        assert_eq!(recorded[1].details["rule"], "placement.drain_blocked");
+
+        // Uncordoned: the record is gone, and that's the drain ending.
+        desired.drains.clear();
+        record_drain_changes(&mut observer, &desired, &unknown, 10, Some(&events)).await;
+        let recorded = events.read().await.recent(10, None, None);
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[2].kind, EventKind::Drain);
+        assert_eq!(recorded[2].details["change"], "ended");
+    }
+
+    /// #659 with #3164: the last look at a drain whose record has gone
+    /// judges it as the drain it was. A drain started without
+    /// `--move-volumes` lists an operator's activated move off its node as
+    /// moving cold, and that must not make the last look take it for a
+    /// drain that moves volumes: the volume app on the node was blocked,
+    /// and the end says so.
+    #[tokio::test]
+    async fn the_last_look_at_an_ended_drain_knows_whether_it_moved_volumes() {
+        use crate::bun::events::EventStore;
+        use crate::cluster::drain::NodeActivity;
+
+        let db = AppId::new("db", "default");
+        let web = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(db.clone(), app_with_volume(100));
+        desired.scheduling.insert(db.clone(), placed_on(&["n1"]));
+        // alice's move of web off n1 has activated: the replica is n2's.
+        desired.apps.insert(web.clone(), app_spec(100, 1));
+        desired.scheduling.insert(web.clone(), placed_on(&["n2"]));
+        desired.moves.records.insert(
+            crate::moves::MoveId(5),
+            crate::moves::MoveRecord {
+                id: crate::moves::MoveId(5),
+                replica: crate::moves::Replica {
+                    app: web.clone(),
+                    ordinal: 0,
+                },
+                source: NodeId::new("n1"),
+                target: NodeId::new("n2"),
+                mode: crate::moves::MoveMode::Cold,
+                epoch: 0,
+                spec_fingerprint: String::new(),
+                phase: crate::moves::MovePhase::Active,
+                carries_volumes: false,
+                volumes: Vec::new(),
+                requested_by: "alice".into(),
+                cause: crate::moves::MoveCause::Operator,
+                requested_at_unix_ms: 1,
+                changed_at_unix_ms: 2,
+                imported_bytes: 0,
+                sized_volumes: false,
+                reason: None,
+                stopped_in: None,
+            },
+        );
+        let events = Arc::new(tokio::sync::RwLock::new(EventStore::new()));
+        let mut observer = crate::cluster::drain_events::DrainObserver::default();
+        let idle = BTreeMap::from([("n1".to_string(), Some(NodeActivity::default()))]);
+        record_drain_changes(&mut observer, &desired, &idle, 1, Some(&events)).await;
+        drain_node(&mut desired, "n1", false);
+        record_drain_changes(&mut observer, &desired, &idle, 2, Some(&events)).await;
+        let recorded = events.read().await.recent(10, None, None);
+        assert_eq!(
+            recorded[0].message,
+            "drain of n1 started: 1 replica to move cold, 1 replica blocked"
+        );
+
+        desired.drains.clear();
+        desired
+            .cordons
+            .clear("n1", crate::cluster::cordon::CordonReason::Drain);
+        record_drain_changes(&mut observer, &desired, &idle, 3, Some(&events)).await;
+        let recorded = events.read().await.recent(10, None, None);
+        let ended = recorded.last().unwrap();
+        assert_eq!(ended.details["change"], "ended");
+        assert_eq!(
+            ended.message,
+            "drain of n1 ended with 1 replica still moving cold (default__web-0 to n2, active, \
+             requested by alice) and 1 replica blocked: what hadn't moved stays where it is, \
+             and a cold move under way carries on (relish move status)"
+        );
     }
 
     /// Drain `node` as the state machine's `DrainStart` does: the record

@@ -1181,6 +1181,8 @@ before the old one stops, so no app drops below its replica count less its
 an app whose data lives on the node blocks the drain by name (`--force` stops it and leaves its data). `relish drain status NODE`
 says what's moving, blocked or stopped, and `relish uncordon NODE` puts the
 node back. A timed-out drain leaves the node cordoned and stops nothing.
+`relish wtf` names every cordon and who set it, warns about a drain that's
+blocked or timed out, and says so on an app a forced drain stopped.
 An appliance's `relish os upgrade` drains each node the same way before its
 reboot, places the moved replicas on nodes already updated first, and pauses,
 naming what's left, if a node's drain takes over 30 minutes.

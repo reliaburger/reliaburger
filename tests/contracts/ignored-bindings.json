@@ -451,6 +451,12 @@
   },
   {
     "source": "tests/cluster_failover.rs",
+    "function": "a_drain_reads_back_in_the_timeline_from_its_request_to_its_end",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_drain_reads_back_in_the_timeline_from_its_request_to_its_end"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
     "function": "an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after",
     "binary": "reliaburger::cluster_failover",
     "test": "an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after"

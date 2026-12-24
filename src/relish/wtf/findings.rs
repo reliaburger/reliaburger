@@ -267,6 +267,61 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "drain-blocked",
+        severities: WARNING,
+        meaning: "a node is draining (`relish drain`) and workloads on it can't move: each keeps its data in a managed volume or a host path on the node. A drain never stops them by itself, so it can't finish until someone forces it or gives it up. It lists each blocked workload with its reason (`managed_volume`, `host_path`) and what else is left",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "drain-timed-out",
+        severities: WARNING,
+        meaning: "a drain's timeout passed with work left on the node. The timeout stops nothing: the node stays cordoned, what can move carries on, and the finding lists what's left",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "drain-forced-stops",
+        severities: WARNING,
+        meaning: "a forced drain (`relish drain --force`) stopped replicas that couldn't move and holds them stopped, their data still on the node, until `relish uncordon`. It names their apps in `strands`, and the apps' own `no-backends` and `under-replicated` findings name it as their `cause`",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "drain-move-unfinished",
+        severities: WARNING,
+        meaning: "a drain waits on a move off its node that is `recovery-required`: its target keeps the replica and keeps trying it until `relish move resolve`. Such a move holds the drain, whoever asked for it, so the drain doesn't report drained until it's resolved",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "drain-move-released",
+        severities: WARNING,
+        meaning: "a move off a draining or drained node was `released` after it activated (its target was lost, or `relish move resolve`) and nothing has moved the replica since. It doesn't hold the drain, which can report drained, but the copy the move set aside on the node may be the replica's last good one: the finding says where it was set aside, as `relish drain status` does, without having looked for it (`relish volumes` lists it if it's still there), and the node's disk should be kept until the replica runs healthy elsewhere",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "drain-move-stuck",
+        severities: WARNING,
+        meaning: "a cold move a drain waits on has sat in one phase for longer than the leader allows before it cancels the move (before activation) or holds it for recovery (after). The leader times a move from when it first saw it, so a change of leader starts the clock again",
+        thresholds: &[
+            Threshold {
+                constant: "PREPARE_DEADLINE_MS",
+                value: crate::moves::plan::PREPARE_DEADLINE_MS / 1000,
+                unit: Unit::Seconds,
+                meaning: "how long a move may sit requested, prepared or source-fenced with no progress before the leader cancels it",
+            },
+            Threshold {
+                constant: "START_DEADLINE_MS",
+                value: crate::moves::plan::START_DEADLINE_MS / 1000,
+                unit: Unit::Seconds,
+                meaning: "how long an activated move's target has to say it started the replica before the move needs recovery",
+            },
+            Threshold {
+                constant: "HEALTHY_DEADLINE_MS",
+                value: crate::moves::plan::HEALTHY_DEADLINE_MS / 1000,
+                unit: Unit::Seconds,
+                meaning: "how long the replica has to turn healthy on its target before the move needs recovery",
+            },
+        ],
+    },
+    FindingKind {
         id: "disk-high",
         severities: &[Severity::Warning, Severity::Critical],
         meaning: "a node's filesystem for one or more storage domains is nearly full",
@@ -637,7 +692,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "jobs-waiting-on-nodes",
         severities: WARNING,
-        meaning: "a job run waits because every node that could run it is withheld from new work: not ready, retired, or cordoned by an upgrade or OS rollout",
+        meaning: "a job run waits because every node that could run it is withheld from new work: not ready, egress enforcement degraded, retired, or cordoned (by an operator, a drain, a bun upgrade, an OS rollout or a node-drain fault). It names each node with its cause, and every reason a cordoned one is held for and who set it",
         thresholds: &[],
     },
     FindingKind {

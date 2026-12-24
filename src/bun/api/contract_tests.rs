@@ -205,6 +205,8 @@ fn event_kinds_and_severities() {
         EventKind::Autoscale,
         EventKind::Cordon,
         EventKind::OrphanedWorkload,
+        EventKind::Drain,
+        EventKind::Move,
     ];
     let severities = [
         EventSeverity::Info,

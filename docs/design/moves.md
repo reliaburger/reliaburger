@@ -699,6 +699,63 @@ holds a drain's or a rollout's step is refused (`Relocating`). A forced drain st
 in the same entry, unless the move has activated, which is never
 interrupted.
 
+## Moves in the timeline (#659)
+
+A move leaves `move` events in the leader's events ring, for `relish
+timeline`. Nothing is stored for them: `cluster::move_events::MoveObserver`
+sits in the leader's scheduling loop, beside the drain's observer, and
+compares `DesiredState::moves` with what it saw a tick before. It records
+`requested` (who asked: a name, or the drain of a node), `activated`, and
+the ending: `completed`, `cancelled`, `recovery_required` or `released`,
+the last three as warnings. The phases in between leave no event. Each
+event carries the move's id, its replica, source, target, phase (spelt as
+`relish move status` spells it), who requested it, and `workloads`, so an
+app's own timeline finds it.
+
+A move only goes forwards, so the observer catches up from the record: a
+move first seen already completed is recorded as requested, activated and
+completed, in that order. A new leader's first look records nothing. The
+council keeps the last 50 moves that completed, were cancelled or were
+released, and never forgets one that waits for recovery; one that ended and
+was forgotten between two ticks leaves no ending, and the observer drops a
+record that has gone without a word. Whether a move is a drain's is read
+from its `cause`, never from the text of `requested_by`.
+
+Two decisions are placement rules. `placement.move_target` is the target
+the leader chose for a drain's move, recorded once the council has taken
+the request, with how many nodes could have taken the replica and the
+runner-up, and the node that sat the request out, if one did.
+`placement.move_no_target` is a replica a drain should move that no node
+can take, with the leader's reason (`ColdMoveWait::reason`), recorded once
+per wait. Both come from `drain::cold_move_plan`: `ColdMovePlan::choices`
+has one `TargetChoice` per request, and a `ColdMoveWait` whose `target` is
+`None` is a replica with no node to go to. A replica that has a node and
+waits because the council would refuse its move (`target` is a node)
+records no decision: `move_no_target` would be the wrong name for it, and
+`relish drain status` says why it has no move yet. Each `moving_cold` entry
+without a move carries `waiting`: the council's own refusal for a move of
+that replica, or `drain::COLD_MOVE_FINDING_A_NODE`. `relish drain status`,
+`relish wtf` and the timeline print it through
+`ColdMoveWorkload::no_move_yet`.
+
+The drain's own events count the replicas to move cold at its start, name
+each one still listed with its phase when it times out or ends (and who
+asked for it, when it wasn't the drain), and record `stalled`, a warning,
+when a move the drain waits on is `recovery-required`. A released move
+doesn't hold the drain, so it never stalls it; `drained` and `ended` are
+warnings when `DrainStatus::released` has an entry, and repeat the sentence
+`relish drain status` prints for it (`ReleasedMove::warning`). It says
+where the copy was set aside, from the move's record, and that `relish
+volumes` lists it if it's still there: the status hasn't looked on the
+node. The last look
+at a drain whose record has gone rebuilds the record with the status's own
+`move_volumes` and asks `drain::status` again, so it lists the released
+moves as they stand then. `relish wtf` reads the same status:
+`drain-move-unfinished` for a move that needs recovery,
+`drain-move-released` for each entry of `released`, with that same
+sentence, and `drain-move-stuck` for a move whose record has sat in one
+phase past `plan::phase_deadline_ms`.
+
 ## Open seams
 
 - **The rollout budget** ([#1776](https://github.com/reliaburger/reliaburger/issues/1776)):

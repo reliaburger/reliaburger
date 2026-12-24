@@ -10168,6 +10168,12 @@ The refusals go through `record_caller_action`, like every other audited
 action, so they reach the durable audit log as well as the ring and name the
 caller.
 
+Drains came later and follow the same recipe (chapter 20): the scheduling
+pass records `placement.drain_moved` when it stops a replica a drain has
+moved, and the leader records `placement.drain_blocked` and
+`placement.drain_forced` for the replicas that couldn't move. A placement
+made while nodes are cordoned names them in its evidence.
+
 ### Reading it back
 
 `relish agent explain` keeps its finding id and grows flags:
