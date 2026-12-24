@@ -199,8 +199,30 @@ impl ProcessControl {
         spec: &OciSpec,
         pid: u32,
     ) -> io::Result<Option<u64>> {
-        let _ = (id, spec, pid);
-        Ok(None)
+        use std::os::unix::fs::MetadataExt;
+        let Some(cgroup) = self.workload_cgroup(id, spec) else {
+            return Ok(None);
+        };
+        let (mount, proc) = self.mounts();
+        let ours = Path::new("/").join(cgroup.strip_prefix(&mount).map_err(io::Error::other)?);
+        // The policy bound to the cgroup holds the workload only while it's
+        // in that very cgroup: not one beside it, nor one below it.
+        let membership = std::fs::read_to_string(proc.join(pid.to_string()).join("cgroup"))?;
+        let theirs = membership
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .map(str::trim);
+        if theirs != ours.to_str() {
+            return Err(io::Error::other(format!(
+                "host workload {pid} is not in its cgroup {}",
+                cgroup.display()
+            )));
+        }
+        let metadata = std::fs::metadata(&cgroup)?;
+        if !metadata.is_dir() {
+            return Err(io::Error::other("workload cgroup is not a directory"));
+        }
+        Ok(Some(metadata.ino()))
     }
 
     /// Stop the workload of a launch whose owner died, through the
