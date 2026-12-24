@@ -2482,18 +2482,36 @@ alone. One test runs a real source and target in one process and holds the
 hash with a test-only gate, to see the source report its counts, the `202`,
 and the volume hashed once however often it's asked for.
 
-That gate must not ship. The usual Rust answer is `#[cfg(test)]`, which
-compiles code only into the crate's own unit tests, but this test lives in
-`tests/suite/`, a separate crate that links the library as any other user
-would, so it never sees `cfg(test)` items. The gate sits behind a cargo
-feature instead, `test-hooks`: `#[cfg(feature = "test-hooks")]` on the type,
-the field, the call and `serving::gate_hashing`. `Cargo.toml` lists the crate
-as its own dev-dependency with that feature on (and `default-features =
-false`, so it doesn't switch the default features back on in a build that
-asked for none). Cargo applies dev-dependencies only when it builds tests,
-examples and benches, so `cargo test` gets the gate, and `cargo build`,
-which is what a release runs, compiles a `HashProgress` with no gate field
-at all.
+That gate must not ship. Rust's answer is `#[cfg(test)]`: an attribute that
+makes the compiler keep an item only when it builds the crate's own unit
+tests. The type, the field, the call and `serving::gate_hashing` all carry
+it, so `cargo build`, which is what a release runs, compiles a `HashProgress`
+with no gate field at all.
+
+`cfg(test)` has one catch. It's set only for the crate being tested, and
+every file in `tests/` is a separate crate that links the library as any
+other user would, so a test there never sees a `cfg(test)` item. This test
+began in `tests/suite/`. To reach the gate from there we first put it behind
+a cargo feature, `test-hooks`, and listed the crate in `Cargo.toml` as its
+own dev-dependency with that feature on. Cargo applies dev-dependencies only
+when it builds tests, examples and benches, so every test got the gate and
+no release did.
+
+It worked, and it cost a build. With the crate among its own
+dev-dependencies, `cargo test --lib` compiled the library twice: once as the
+plain library the dev-dependency names, and once as the unit-test harness.
+The suites that build `tests/` need that plain library anyway, so they paid
+nothing. CI's source-bundle check builds only the unit tests, and on a slow
+runner the second copy took it past its 15-minute limit (#3190).
+
+Did the test need `tests/suite/` at all? It didn't: everything it calls is
+the library's own API, with a mocked agent. So it moved into the library, to
+`src/moves/hashing_tests.rs`, a module that `moves/mod.rs` declares under
+`#[cfg(test)]`, and the feature and the self dev-dependency went. One thing
+changes for a test that moves in. `cargo test` runs all of a crate's unit
+tests in one process (nextest gives each test its own), and the gates and
+the hashing jobs live in statics keyed by node name, so each test names its
+own pair of nodes.
 
 ### Letting go of the old copy
 
