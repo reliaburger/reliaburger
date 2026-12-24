@@ -25,6 +25,9 @@ use reliaburger::meat::types::{AppId, NodeId, Placement, Resources, SchedulingDe
 use reliaburger::moves::{MovePhase, MoveRecord};
 use tokio::sync::mpsc;
 
+// `single_node_leader`, `api_router`, `post`, `assignment_of` and `node_api`
+// are copied in `src/moves/hashing_tests.rs`: the library's unit tests and
+// the suite can't share code (#3190), so a fix to one goes in both.
 async fn single_node_leader() -> Arc<CouncilNode> {
     let router = InMemoryRaftRouter::new();
     let network = InMemoryRaftNetworkFactory::new(1, router.clone());

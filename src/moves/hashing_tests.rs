@@ -25,6 +25,9 @@ use crate::meat::types::{AppId, NodeId, Placement, Resources, SchedulingDecision
 use crate::moves::serving::VolumeTransferPolicy;
 use crate::moves::{MovePhase, MoveRecord};
 
+// `single_node_leader`, `api_router`, `post`, `assignment_of` and `node_api`
+// are copied in `tests/suite/moves.rs`: the library's unit tests and
+// the suite can't share code (#3190), so a fix to one goes in both.
 async fn single_node_leader() -> Arc<CouncilNode> {
     let router = InMemoryRaftRouter::new();
     let network = InMemoryRaftNetworkFactory::new(1, router.clone());
