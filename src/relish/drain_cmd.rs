@@ -207,7 +207,10 @@ fn unfinished_reason(status: &DrainStatus) -> String {
             status.node
         ),
         _ if status.blocked.is_empty() && !status.waiting.is_empty() => {
-            format!("{what}; `relish uncordon {}` gives up", status.node)
+            format!(
+                "{what}; cancel the drain with `relish uncordon {}`",
+                status.node
+            )
         }
         _ => format!(
             "{what}; `relish drain {} --force` stops them and leaves their data, \
@@ -585,7 +588,7 @@ fn next_step(status: &DrainStatus) -> String {
 fn waiting_way_on(node: &str) -> String {
     format!(
         "a waiting replica keeps running on {node} and moves once another node can take \
-         it: give one what the reason names, or `relish uncordon {node}` gives up"
+         it: give one what the reason names, or cancel the drain with `relish uncordon {node}`"
     )
 }
 

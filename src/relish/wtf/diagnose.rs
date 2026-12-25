@@ -3765,16 +3765,16 @@ fn drain_waiting_finding(cordon: &CordonObservation, drain: &DrainStatus) -> Wtf
     WtfFinding {
         id: "drain-waiting".to_string(),
         title: format!(
-            "node {node} is draining, and no node can take a replacement for {} replica(s) \
-             on it",
-            drain.waiting.len()
+            "node {node} is draining, and no node can take a replacement for {} {} on it",
+            drain.waiting.len(),
+            if one { "replica" } else { "replicas" },
         ),
         details: drain_details(cordon, drain),
         suggestion: format!(
             "the {} running on {node} and {} by itself once another node can take {}, so \
              this drain can't finish until one can: `relish drain status {node}` shows it; \
-             give another node what the reason names, or `relish uncordon {node}` gives up \
-             the drain",
+             give another node what the reason names, or cancel the drain with `relish \
+             uncordon {node}`",
             if one {
                 "replica keeps"
             } else {
@@ -9454,7 +9454,7 @@ pub(super) mod tests {
         let finding = finding_on(&report, "drain-waiting", "node.node-3").expect("a warning");
         assert_eq!(
             finding.title,
-            "node node-3 is draining, and no node can take a replacement for 1 replica(s) on it"
+            "node node-3 is draining, and no node can take a replacement for 1 replica on it"
         );
         assert_eq!(
             finding.details,
@@ -9469,8 +9469,8 @@ pub(super) mod tests {
             finding.suggestion,
             "the replica keeps running on node-3 and moves by itself once another node can \
              take it, so this drain can't finish until one can: `relish drain status node-3` \
-             shows it; give another node what the reason names, or `relish uncordon node-3` \
-             gives up the drain"
+             shows it; give another node what the reason names, or cancel the drain with \
+             `relish uncordon node-3`"
         );
         assert!(!finding.suggestion.contains("--force"));
     }

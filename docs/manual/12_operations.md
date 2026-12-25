@@ -666,7 +666,7 @@ or `relish uncordon` the node.
 ```text
 node-3: draining (started by alice, times out at unix 1765800000)
   waiting  default/web replica 1: no node can take a replacement: no ready node has its required labels (zone=a)
-a waiting replica keeps running on node-3 and moves once another node can take it: give one what the reason names, or `relish uncordon node-3` gives up
+a waiting replica keeps running on node-3 and moves once another node can take it: give one what the reason names, or cancel the drain with `relish uncordon node-3`
 ```
 
 `relish wtf` shows all of it, so whoever looks at the cluster while you're
