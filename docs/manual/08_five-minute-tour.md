@@ -8,7 +8,7 @@ with its data and lose a whole node. Open it any time with
 `relish manual tour`.
 
 It needs a Mac with Apple silicon, or Linux with QEMU and KVM, plus about 8 GiB
-of free memory and 15 GiB of disk. The one-line install fetches the signed 0.4.0 release.
+of free memory and 15 GiB of disk. The one-line install fetches the signed 0.4.1 release.
 
 ## Install and build the cluster
 
@@ -230,7 +230,7 @@ guardrails, leases between agents and setting up an agent client.
 ## Set a house rule
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/reliaburger/reliaburger/v0.4.0/examples/policies/platform.toml
+curl -fsSLO https://raw.githubusercontent.com/reliaburger/reliaburger/v0.4.1/examples/policies/platform.toml
 relish policy test -f platform.toml -f burger/burger.toml
 ```
 
