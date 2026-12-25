@@ -998,6 +998,7 @@ mod tests {
             deadline_unix_secs: DRAIN_TIMEOUT.as_secs(),
             force: false,
             moving: Vec::new(),
+            waiting: Vec::new(),
             blocked: Vec::new(),
             stopped: Vec::new(),
             stays: Vec::new(),

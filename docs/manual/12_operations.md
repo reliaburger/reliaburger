@@ -654,10 +654,26 @@ each under `stopped`, never as moved. Until the node has finished stopping
 one, the status lists it under `stopping` too, and the node isn't drained
 yet.
 
+A replica that could move, but that no other node can take, is listed as
+`waiting`, with the scheduler's reason. That happens when the app requires a
+label only this node has, when no other node has room, or when every other
+node is cordoned or down. The replica keeps running where it is, and moves by
+itself once a node can take it. Until then the drain can't finish, and
+`relish drain` keeps following it until the timeout. `--force` doesn't stop
+such a replica: give another node what the reason names (the label, or room),
+or `relish uncordon` the node.
+
+```text
+node-3: draining (started by alice, times out at unix 1765800000)
+  waiting  default/web replica 1: no node can take a replacement: no ready node has its required labels (zone=a)
+a waiting replica keeps running on node-3 and moves once another node can take it: give one what the reason names, or `relish uncordon node-3` gives up
+```
+
 `relish wtf` shows all of it, so whoever looks at the cluster while you're
 at lunch sees why a node is quiet. A cordon, a drain that's moving work and a
 drained node are each an OK row naming who set it. A drain with blocked
-workloads (`drain-blocked`), one past its timeout (`drain-timed-out`) and a
+workloads (`drain-blocked`), one whose replica no other node can take
+(`drain-waiting`), one past its timeout (`drain-timed-out`) and a
 forced one holding replicas stopped (`drain-forced-stops`) are warnings that
 list the workloads and the commands above. An app a forced drain stopped
 still shows as down, because it is, and its finding says the drain stopped it

@@ -799,6 +799,93 @@ pub struct DrainWorkload {
     pub ordinal: u32,
 }
 
+/// A replica a drain would move, whose replacement no node can take
+/// (#3218): it keeps running where it is, and holds the drain, until a node
+/// can take one. The reason is the scheduler's own, from the council's
+/// record of the app being short ([`Unschedulable`](crate::meat::types::Unschedulable)),
+/// so every reader of a drain gives the same one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingWorkload {
+    /// The app.
+    pub app: AppId,
+    /// The replica's ordinal.
+    pub ordinal: u32,
+    /// Why the scheduler found no node for a replacement.
+    pub reason: crate::meat::types::UnplacedReason,
+    /// The app's `required` placement labels, when the reason is that no
+    /// node has them; empty otherwise.
+    pub required: Vec<String>,
+}
+
+impl WaitingWorkload {
+    /// The scheduler's reason, with the labels it looked for when they're
+    /// the reason: `no ready node has its required labels (zone=a)`.
+    pub fn why(&self) -> String {
+        if self.required.is_empty() {
+            self.reason.to_string()
+        } else {
+            format!("{} ({})", self.reason, self.required.join(", "))
+        }
+    }
+}
+
+/// `no node can take a replacement: no ready node has its required labels
+/// (zone=a)`, as `relish drain status` and `relish wtf` say it.
+impl fmt::Display for WaitingWorkload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "no node can take a replacement: {}", self.why())
+    }
+}
+
+/// The replicas of `app` that wait on draining nodes for a replacement no
+/// node can take (#3218).
+///
+/// The scheduler's pass keeps a replica that has nowhere to go where it
+/// is, the lowest ordinals first, and records the app as short of that
+/// many. So of the app's replicas that drains would move, the lowest
+/// ordinals up to the shortfall are the ones that wait; any others have a
+/// replacement on its way.
+fn waiting_for_a_node(
+    desired: &crate::council::types::DesiredState,
+    app: &AppId,
+    spec: &AppSpec,
+) -> Vec<WaitingWorkload> {
+    let Some(short) = desired.unschedulable.get(app) else {
+        return Vec::new();
+    };
+    let missing = short.wanted.saturating_sub(short.placed) as usize;
+    let mut leaving: Vec<u32> = desired
+        .scheduling
+        .get(app)
+        .into_iter()
+        .flatten()
+        .filter(|placement| {
+            desired
+                .drains
+                .get(&placement.node_id.0)
+                .is_some_and(|record| classify(spec, DrainOptions::of(record)) == AppDrain::Moves)
+        })
+        .map(|placement| placement.ordinal)
+        .collect();
+    leaving.sort_unstable();
+    let required = match (&spec.placement, short.reason) {
+        (Some(placement), crate::meat::types::UnplacedReason::NoLabelMatch) => {
+            placement.required.clone()
+        }
+        _ => Vec::new(),
+    };
+    leaving
+        .into_iter()
+        .take(missing)
+        .map(|ordinal| WaitingWorkload {
+            app: app.clone(),
+            ordinal,
+            reason: short.reason,
+            required: required.clone(),
+        })
+        .collect()
+}
+
 /// A replica a drain moves cold (`--move-volumes`, #657), and how far its
 /// move has got.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1047,8 +1134,11 @@ pub struct DrainStatus {
     /// Whether it moves volume apps cold (`--move-volumes`).
     pub move_volumes: bool,
     /// Replicas still on the node that will move: each has a replacement
-    /// starting, or is waiting for room or for the app's budget.
+    /// starting, or is waiting for the app's budget.
     pub moving: Vec<DrainWorkload>,
+    /// Replicas that would move, but whose replacement no node can take
+    /// (#3218): each stays, and holds the drain, until a node can.
+    pub waiting: Vec<WaitingWorkload>,
     /// Replicas the drain moves cold (`--move-volumes`): each listed until
     /// its move completes, including after it has activated, and while it
     /// waits for recovery (the drain doesn't finish then).
@@ -1194,6 +1284,7 @@ impl DrainStatus {
     /// Whether anything is left that the drain waits for.
     pub fn has_work_left(&self) -> bool {
         !self.moving.is_empty()
+            || !self.waiting.is_empty()
             || !self.moving_cold.is_empty()
             || !self.blocked.is_empty()
             || !self.jobs.is_empty()
@@ -1231,6 +1322,7 @@ pub fn status(
     let record = desired.drains.get(node)?;
     let options = DrainOptions::of(record);
     let mut moving = Vec::new();
+    let mut waiting = Vec::new();
     let mut moving_cold = Vec::new();
     let mut blocked = Vec::new();
     let mut stays = Vec::new();
@@ -1247,6 +1339,7 @@ pub fn status(
             .map(|placement| placement.ordinal)
             .collect();
         here.sort_unstable();
+        let stranded = waiting_for_a_node(desired, app, spec);
         for ordinal in here {
             let workload = DrainWorkload {
                 app: app.clone(),
@@ -1257,7 +1350,10 @@ pub fn status(
                 .iter()
                 .any(|stop| stop.app == *app && stop.ordinal == ordinal);
             match classify(spec, options) {
-                AppDrain::Moves => moving.push(workload),
+                AppDrain::Moves => match stranded.iter().find(|wait| wait.ordinal == ordinal) {
+                    Some(wait) => waiting.push(wait.clone()),
+                    None => moving.push(workload),
+                },
                 AppDrain::Stays => stays.push(workload),
                 AppDrain::ColdMoves if forced => stopping.push(workload),
                 AppDrain::ColdMoves => moving_cold.push(ColdMoveWorkload::of(
@@ -1371,6 +1467,7 @@ pub fn status(
         force: record.force,
         move_volumes: record.move_volumes,
         moving,
+        waiting,
         moving_cold,
         released,
         blocked,
@@ -2560,6 +2657,77 @@ mod tests {
         let json = serde_json::to_value(&read).unwrap();
         assert_eq!(json["owner"]["kind"], "os_rollout");
         assert_eq!(json["owner"]["rollout_id"], "os-1");
+    }
+
+    /// A stateless app pinned to a label only the draining node has, as the
+    /// scheduler's pass leaves it: both replicas kept where they are, and
+    /// the app recorded as short.
+    fn pinned_to_n1(placed_elsewhere: u32) -> crate::council::types::DesiredState {
+        let mut desired = crate::council::types::DesiredState::default();
+        let app = AppId::new("web", "default");
+        desired.apps.insert(
+            app.clone(),
+            spec("image = \"web:1\"\nreplicas = 2\n[placement]\nrequired = [\"x=yes\"]\n"),
+        );
+        desired
+            .scheduling
+            .insert(app.clone(), vec![placed("n1", 0), placed("n1", 1)]);
+        draining(&mut desired, "n1", false);
+        desired.unschedulable.insert(
+            app,
+            crate::meat::types::Unschedulable {
+                placed: placed_elsewhere,
+                wanted: 2,
+                reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            },
+        );
+        desired
+    }
+
+    /// #3218: a replica whose replacement no node can take isn't moving,
+    /// whatever the drain's status used to say. It waits, and says why in
+    /// the scheduler's own words, with the labels it looked for.
+    #[test]
+    fn a_replica_no_other_node_can_take_is_waiting_not_moving() {
+        let desired = pinned_to_n1(0);
+        let drain = status(&desired, "n1", 120, Some(NodeActivity::default())).unwrap();
+        assert!(drain.moving.is_empty(), "{:?}", drain.moving);
+        let waiting: Vec<u32> = drain.waiting.iter().map(|wait| wait.ordinal).collect();
+        assert_eq!(waiting, [0, 1]);
+        assert_eq!(
+            drain.waiting[0].to_string(),
+            "no node can take a replacement: no ready node has its required labels (x=yes)"
+        );
+        assert_eq!(
+            drain.phase,
+            DrainPhase::Draining,
+            "it still holds the drain"
+        );
+        assert!(drain.has_work_left());
+    }
+
+    /// #3218: only as many replicas wait as the app is short of. The
+    /// scheduler keeps the lowest ordinals where they are, so those are the
+    /// ones that wait; the rest have a replacement on its way.
+    #[test]
+    fn only_as_many_replicas_wait_as_the_app_is_short() {
+        let desired = pinned_to_n1(1);
+        let drain = status(&desired, "n1", 120, Some(NodeActivity::default())).unwrap();
+        let waiting: Vec<u32> = drain.waiting.iter().map(|wait| wait.ordinal).collect();
+        let moving: Vec<u32> = drain.moving.iter().map(|moving| moving.ordinal).collect();
+        assert_eq!((waiting, moving), (vec![0], vec![1]));
+    }
+
+    /// #3218: an app that's short while none of its replicas is on the
+    /// draining node makes nothing wait there, and one the scheduler places
+    /// in full is moving, as before.
+    #[test]
+    fn a_replica_with_a_replacement_to_come_is_still_moving() {
+        let mut desired = pinned_to_n1(0);
+        desired.unschedulable.clear();
+        let drain = status(&desired, "n1", 120, Some(NodeActivity::default())).unwrap();
+        assert!(drain.waiting.is_empty());
+        assert_eq!(drain.moving.len(), 2);
     }
 
     #[test]

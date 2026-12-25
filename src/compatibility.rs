@@ -596,6 +596,10 @@ pub struct Compatibility {
 /// instance rows. An older node refuses a spec with the field, and an older
 /// `relish` a status row with the state; the 0.4.1 bump already keeps that
 /// node out of the cluster.
+/// A replica no node can take a replacement for (#3218): `DrainStatus`
+/// gains a required `waiting` (`WaitingWorkload`), in the relayed `GET
+/// /v1/nodes/{node}/drain` and `relish drain status -o json`. An older node
+/// can't read it; the 0.4.1 bump covers that too.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

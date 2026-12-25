@@ -1,0 +1,9 @@
+---
+source: src/relish/drain_cmd.rs
+assertion_line: 771
+expression: text
+---
+node-2: draining (started by alice, times out 1970-01-01T00:46:40Z)
+  waiting  default/web replica 1: no node can take a replacement: no ready node has its required labels (soak-bluegreen=yes)
+  stays    system/ship replica 2: a daemon set runs on every node
+a waiting replica keeps running on node-2 and moves once another node can take it: give one what the reason names, or `relish uncordon node-2` gives up
