@@ -2476,7 +2476,23 @@ the real `curl … | sh` install against it on every host we advertise.
    unless both checkers were armed for at least 60 minutes on every node,
    with one unbroken window of at least 30 (maintainer decision, 20 October
    2026, [#1062](https://github.com/reliaburger/reliaburger/issues/1062)).
-   Fast and custom runs record their exposure without gating on it. Each
+   Fast and custom runs record their exposure without gating on it. Before
+   the tail starts, the harness spreads the apps back out
+   ([#3223](https://github.com/reliaburger/reliaburger/issues/3223)).
+   Nothing moves a replica back when a node returns, so the faults can leave
+   most apps on one node: the 0.4.1 rehearsal's whole-cluster stop and start
+   left 33, 13 and 15 replicas on nodes 1 to 3, and node 1's 2 GiB VM held
+   the 85% memory alert for the whole tail. `soak_rebalance.py` plans moves
+   from the council's placements that bring every node down to
+   ceil(movable / 3) plus the replicas it holds that can't move: apps with a
+   managed volume, apps with a replica on every node (daemons among them)
+   and apps the scheduler is busy with. The harness runs them with `relish
+   move`, one at a time, each waited for, in a fault window, then settles
+   the cluster. A refused or failed move is logged as a
+   `quiet-rebalance:move` event and skipped, the whole step stops after 20
+   minutes, and the tail's checks judge whatever spread it reached. The
+   record's leak-checker section says what moved
+   (`quiet-rebalance/` in the evidence keeps each round's plan). Each
    heavy check also reports Bun's anonymous and file-backed RSS
    (`rss_anon_kb`, `rss_file_kb` in the record's resource trends), so heap
    growth isn't mistaken for mapped files

@@ -123,6 +123,7 @@ feature_checks_dir=$repository/scripts/release/soak_features
 . "$repository/scripts/release/sustained/feature-layer.sh"
 history_client=$repository/scripts/release/council_history.py
 linearizability=$repository/scripts/release/linearizability.py
+rebalance_tool=$repository/scripts/release/soak_rebalance.py
 history_clients=4
 jobs_pid=
 history_pid=
@@ -2166,6 +2167,108 @@ slo_rollout() {
     event --phase slo:rollout --verdict ok --detail "generation $slo_generation: apply $(( applied - started )) ms, ready $ms ms, starts $starts"
 }
 
+# Before a final's quiet tail, spread the movable apps back out (#3223).
+# Nothing moves a replica back when a node returns, so the fault schedule can
+# leave most apps on one node: the 0.4.1 rehearsal's whole-cluster stop and
+# start left 33/13/15 replicas, and node 1's 2 GiB VM held the 85% memory
+# alert through the whole tail. soak_rebalance.py plans moves that bring every
+# node down to ceil(movable / 3) plus the replicas it holds that can't move
+# (volume apps, daemons, apps the scheduler is busy with); `relish move` runs
+# them one at a time, each waited for, and the plan is made again after each
+# round without the replicas whose move failed. A failed move is logged and
+# skipped, and the whole step stops at its deadline: the tail's checks then
+# judge whatever spread it reached. The record's leak-checker section carries
+# its line.
+rebalance_budget=1200
+rebalance_move_budget=300
+# rebalance_plan LABEL [--skip FILE]: read the members, the council's apps
+# and every instance into quiet-rebalance/, and plan the moves into
+# moves-LABEL.txt (one a line) and plan-LABEL.json.
+rebalance_plan() {
+    local label=$1 directory=$evidence/quiet-rebalance
+    shift
+    rel --output json nodes > "$directory/nodes-$label.json" 2>/dev/null || return 1
+    api_get "$(api_node)" /v1/diagnostics/apps > "$directory/apps-$label.json" 2>/dev/null || return 1
+    instances_json > "$directory/instances-$label.json" 2>/dev/null || return 1
+    python3 "$rebalance_tool" plan "$directory/apps-$label.json" "$directory/instances-$label.json" \
+        "$directory/nodes-$label.json" --json "$directory/plan-$label.json" "$@" \
+        > "$directory/moves-$label.txt" 2>> "$evidence/harness-errors.log"
+}
+rebalance_before_quiet() {
+    local started deadline round line target ordinal source to id phase answer moved=0 planned=0 now
+    local directory=$evidence/quiet-rebalance skip=$evidence/quiet-rebalance/skip.txt failed=()
+    started=$(date +%s)
+    deadline=$(( started + rebalance_budget ))
+    mkdir -p "$directory"
+    : > "$skip"
+    current_slot=quiet-rebalance
+    open_window quiet-rebalance
+    event --phase quiet-rebalance --detail "spreading the movable apps out before the quiet tail, for up to $rebalance_budget s"
+    for round in 1 2 3; do
+        if ! rebalance_plan "$round" --skip "$skip"; then
+            event --phase quiet-rebalance --verdict fail --detail "round $round: could not read the placements"
+            break
+        fi
+        [ "$round" -gt 1 ] || cp "$directory/plan-1.json" "$directory/plan-first.json"
+        [ -s "$directory/moves-$round.txt" ] || break
+        planned=$(( planned + $(wc -l < "$directory/moves-$round.txt") ))
+        # The list comes in on fd 3, so nothing the loop runs reads it.
+        while read -r target ordinal source to <&3; do
+            [ "$(date +%s)" -lt "$deadline" ] || break 2
+            if ! answer=$(rel --output json move "$target" --replica "$ordinal" --to "$to" 2>&1); then
+                printf '%s %s\n' "$target" "$ordinal" >> "$skip"
+                failed+=("$target-$ordinal: $(printf '%s' "$answer" | tr '\n' ' ' | head -c 200)")
+                event --phase quiet-rebalance:move --target "$target-$ordinal" --verdict fail --detail "$source -> $to refused: $(printf '%s' "$answer" | tr '\n' ' ' | head -c 300)"
+                continue
+            fi
+            id=$(printf '%s' "$answer" | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])' 2>/dev/null) || id=
+            phase=requested
+            now=$(date +%s)
+            while [ -n "$id" ]; do
+                phase=$(rel --output json move status "$id" 2>/dev/null \
+                    | python3 -c 'import json, sys; print(json.load(sys.stdin)["phase"])' 2>/dev/null) || phase=unknown
+                case $phase in completed|cancelled|recovery-required|released) break ;; esac
+                if [ "$(date +%s)" -ge $(( now + rebalance_move_budget )) ] || [ "$(date +%s)" -ge "$deadline" ]; then
+                    phase="still $phase"
+                    break
+                fi
+                sleep 5
+            done
+            if [ "$phase" = completed ]; then
+                moved=$(( moved + 1 ))
+                event --phase quiet-rebalance:move --target "$target-$ordinal" --verdict ok --duration $(( $(date +%s) - now )) --detail "m$id $source -> $to"
+            else
+                printf '%s %s\n' "$target" "$ordinal" >> "$skip"
+                failed+=("$target-$ordinal: move m${id:-?} ended $phase")
+                event --phase quiet-rebalance:move --target "$target-$ordinal" --verdict fail --duration $(( $(date +%s) - now )) --detail "m${id:-?} $source -> $to ended $phase"
+                # A move still running when its time ran out holds the
+                # replica; another would only pile up behind it.
+                case $phase in still*) break 2 ;; esac
+            fi
+        done 3< "$directory/moves-$round.txt"
+    done
+    settle quiet-rebalance 600 || true
+    # The spread the tail starts on, from the cluster after the settle.
+    rebalance_plan after || true
+    if python3 - "$directory/state.json" "$directory/plan-first.json" "$directory/plan-after.json" \
+        "$planned" "$moved" "$(( $(date +%s) - started ))" ${failed[@]+"${failed[@]}"} <<'PY'
+import json, sys
+from pathlib import Path
+out, first, after, planned, moved, seconds, *failed = sys.argv[1:]
+read = lambda path: json.loads(Path(path).read_text()) if Path(path).exists() else {}
+first, after = read(first), read(after)
+json.dump(dict(before=first.get("before", {}), after=after.get("before") or first.get("after", {}),
+               planned=int(planned), moved=int(moved), seconds=int(seconds), failed=failed), open(out, "w"), indent=1)
+PY
+    then :; else event --phase harness-error --target quiet-rebalance --detail 'could not write the rebalance summary'; fi
+    line=$(python3 "$rebalance_tool" summary "$directory/state.json" 2>> "$evidence/harness-errors.log") \
+        || line="The quiet tail's rebalance left no summary; see quiet-rebalance/ in the evidence."
+    meta quiet_rebalance "$line"
+    event --phase quiet-rebalance --verdict "$([ "${#failed[@]}" -eq 0 ] && echo ok || echo fail)" \
+        --duration $(( $(date +%s) - started )) --detail "$line"
+    say "$line"
+}
+
 # Wait until T, running light, heavy and rotation work when due.
 wait_until() {
     local until=$1 now
@@ -2590,7 +2693,8 @@ wait_until "$end"
 [ "$malloc_points" != true ] || run_slot malloc_point 24
 if [ "$quiet_tail" -gt 0 ]; then
     # The tail starts when the last cycle has finished, however late, and
-    # always runs its full length.
+    # always runs its full length, once the apps are spread out again.
+    rebalance_before_quiet
     quiet_started=$(date +%s)
     say "quiet tail: no faults for $quiet_tail s, so every leak checker arms"
     event --phase quiet --detail "no faults, walks or specials for $quiet_tail s"
