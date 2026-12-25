@@ -42,6 +42,15 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang libbpf-dev llvm
+      - name: Give the build swap
+        # The library's tests compile in one rustc, and on the 0.4.1 train
+        # that outgrew the runner's memory: it shut down mid-compile twice
+        # on the gate pull request, 24 and 25 December 2026 (#3222), as the
+        # profiling build had (#3192). give-swap uses zram on a
+        # device-mapper root.
+        run: |
+          scripts/ci/give-swap 8388608 /
+          swapon --show
       # The suite's binaries, built as `make test` builds them, so the
       # agent's first test run doesn't start with a cold compile.
       - name: Build the portable suite

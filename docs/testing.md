@@ -170,7 +170,9 @@ portable tests check file permissions, which root ignores. Give it 4 CPUs and
 [`copilot-setup-steps.yml`](../.github/workflows/copilot-setup-steps.yml) does
 the same for GitHub's Copilot coding agent, which runs the job of that name
 before it starts work, and builds the suite so the agent's first test run is
-warm.
+warm. It tops the runner up to 8 GiB of swap first (`scripts/ci/give-swap`):
+the library's tests compile in one `rustc`, which outgrew the runner's memory
+on the 0.4.1 train (#3222).
 
 Only the portable suite runs in either. The gated targets (`make
 test-linux`, `make test-cluster`, `make test-upgrade`, `make test-apple` and
