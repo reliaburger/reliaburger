@@ -36,7 +36,7 @@ everything up to <a href="#more-sections">More sections</a>, and <code>relish ag
 set a cluster up for you.</p>
 <aside class="agents-install" id="add-to-your-agent" aria-labelledby="add-to-your-agent-title">
 <h2 id="add-to-your-agent-title">Add it to your agent <a class="permalink" href="#add-to-your-agent" aria-label="Link to the install buttons">#</a></h2>
-<p>Each button adds one MCP server, <code>reliaburger</code>, that runs <code>relish mcp</code>: read-only tools over stdio, with no port, no trust flag and no auto-approval. Your client shows the entry and asks before it adds it. Install <code>relish</code> 0.4.0 or later first (<code>relish agent version</code> says which you have); the server runs the <code>relish</code> on your <code>PATH</code>.</p>
+<p>Each button adds one MCP server, <code>reliaburger</code>, that runs <code>relish mcp</code>: read-only tools over stdio, with no port, no trust flag and no auto-approval. Your client shows the entry and asks before it adds it. Install <code>relish</code> 0.4.1 or later first (<code>relish agent version</code> says which you have); the server runs the <code>relish</code> on your <code>PATH</code>.</p>
 <p class="agents-install-buttons"><a class="install-button" href="cursor://anysphere.cursor-deeplink/mcp/install?name=reliaburger&amp;config=eyJhcmdzIjpbIm1jcCJdLCJjb21tYW5kIjoicmVsaXNoIn0%3D">Add to Cursor</a><a class="install-button" href="vscode:mcp/install?%7B%22args%22%3A%5B%22mcp%22%5D%2C%22command%22%3A%22relish%22%2C%22name%22%3A%22reliaburger%22%7D">Add to VS Code</a><a class="install-button" href="goose://extension?cmd=relish&amp;arg=mcp&amp;id=reliaburger&amp;name=Reliaburger&amp;description=Reliaburger%3A%20read-only%20cluster%20status%2C%20diagnosis%20and%20logs">Add to Goose</a></p>
 <p>Claude Code, from a shell:</p>
 <pre><code data-install-command>claude mcp add reliaburger -- relish mcp</code></pre>
@@ -88,8 +88,8 @@ the cause. No <code>relish</code>? Ask your human to install it with
 <li><strong>Work with a read-only token.</strong> To debug, ask your human to run
 <code>relish token create --name agent --role read-only --ttl-days 1</code> and give
 you the token in <code>RELIABURGER_TOKEN</code>. Only if you should propose changes,
-ask for <code>relish token create --name agent --agent --role deployer --namespaces NS</code> instead. The token's role is what stops you changing the
-cluster; these rules don't.</li>
+ask for <code>relish token create --name agent --agent --role deployer --namespaces NS</code> instead (with <code>--faults</code> for a game day). The token's
+role is what stops you changing the cluster; these rules don't.</li>
 <li><strong>Read <code>ok</code>, then <code>data</code> or <code>error.code</code>.</strong> Exit <code>0</code> means the command
 answered, not that all is well: the verdict is in <code>data</code>.</li>
 <li><strong>Follow <code>next</code>, and ask your human before any step whose <code>read_only</code> is
@@ -146,7 +146,7 @@ token, and don't tell your agent client to "always allow" <code>relish</code>.</
 success or failure;</li>
 <li>never prompts, never opens a TUI and never reads stdin, so it runs the same
 in a script, a CI job or an agent's tool call;</li>
-<li>stays within a byte budget, 24 KiB unless you pass <code>--max-bytes</code> (40 KiB
+<li>stays within a byte budget, 24 KiB unless you pass <code>--max-bytes</code> (48 KiB
 for <code>schema</code>);</li>
 <li>exits with a code that says whether it answered, not what the answer was.</li>
 </ul>
@@ -309,6 +309,8 @@ with lines cut at 16 KiB (512 bytes for an event). Plain output is unchanged.</p
 <tr><td><code>relish agent explain</code></td><td>What a finding means and where it's decided, or why the cluster made a decision: --restart, --placement, --refusal</td></tr>
 <tr><td><code>relish agent timeline</code></td><td>What changed in a window: events, audit and deploys, newest first</td></tr>
 <tr><td><code>relish agent fault list</code></td><td>Every active fault you may see, on every node, soonest to expire first</td></tr>
+<tr><td><code>relish agent fault inject</code></td><td>Inject a workload fault (a --faults agent token, under a lease)</td></tr>
+<tr><td><code>relish agent fault clear</code></td><td>Clear a fault, or every one in a namespace</td></tr>
 <tr><td><code>relish agent upgrade-check</code></td><td>Whether the cluster can take the latest release: <code>ready</code>, <code>up_to_date</code>, <code>needs_fresh_cluster</code>, <code>blocked</code> or <code>unknown</code></td></tr>
 <tr><td><code>relish agent verify</code></td><td>Whether the cluster runs the published release, byte for byte: <code>verified</code>, <code>mismatch</code> or <code>unknown</code></td></tr>
 <tr><td><code>relish agent report</code></td><td>Draft a redacted bug report for a human to post. Never posts</td></tr>
@@ -440,11 +442,52 @@ expire first. <code>context</code> shows only ten of them:</p>
 inside <code>untrusted</code>. <code>active</code> counts them all, even when the budget cuts the
 list. <code>complete</code> is <code>false</code> when a node didn't answer, and a warning names
 it. A token scoped to a namespace sees only that namespace's faults and
-never a node fault, so it can check that a game day left nothing behind.
+never a node fault, so it can check that a game day left nothing behind. A
+token with a <code>[permission]</code> block sees only the faults the block grants
+<code>fault</code> on, the ones it could clear, here and on <code>relish status</code>'s faults
+line alike.
 <code>--namespace</code> narrows the list to one namespace, and <code>--node</code> to the faults
-held on a node or aimed at it; neither is a permission. It
-only reads: injecting and clearing are <code>relish fault</code>, for a person (see
-<code>chaos#letting-an-agent-run-a-game-day</code>).</p>
+held on a node or aimed at it; neither is a permission. Each fault's
+<code>injected_by</code> names the token that injected it.</p>
+<p>With a token made with <code>--faults</code>, you can run a game day yourself. Take a
+lease on the app or its namespace first, then inject, measure, and clear:</p>
+<pre><code class="language-sh">relish agent lease take namespace shop-staging --ttl 10m --purpose "game day"
+relish agent fault inject delay api --namespace shop-staging --value 30ms --from web \
+  --reason "does checkout hold its SLO with a slow api?"
+relish agent fault clear --namespace shop-staging
+relish agent lease release namespace shop-staging
+</code></pre>
+<p><code>inject</code> takes <code>delay</code>, <code>drop</code>, <code>dns</code>, <code>kill</code>, <code>pause</code>, <code>cpu</code> or <code>memory</code>,
+the app, <code>--namespace</code> and a <code>--reason</code> a person can check; <code>--value</code> is
+how much (<code>30ms</code>, <code>10%</code>), <code>--from</code> limits a delay to one caller, <code>--count</code>
+is how many instances a kill takes (1), and <code>--duration</code> how long (5m when
+left out, 15m at most, never past your token's expiry). Its answer is the
+fault, and <code>next</code> names the clear. <code>clear ID</code> clears one fault on every
+node; <code>clear --namespace NS</code> clears every workload fault there, anyone's.
+The cluster refuses node faults, <code>--include-leader</code>, <code>--override-safety</code>,
+anything outside your namespaces and an injection without your lease, as
+<code>forbidden</code> (exit <code>4</code>); a token without <code>--faults</code> gets the same. Don't
+retry a refusal: say what you'd inject, and why.</p>
+<p>A game day that a person can trust looks like this:</p>
+<ul>
+<li><strong>Hold the lease for the whole game day.</strong> The cluster checks it at each
+injection, and a lease lasts 2m unless you ask for more (<code>--ttl</code>, up to
+15m), so a second experiment a few minutes in finds it gone. If it has
+lapsed, the refusal says so: take it again with <code>--ttl</code>, then renew it
+(<code>relish agent lease renew ... --ttl 15m</code>) before it lapses. Release it
+when you're done.</li>
+<li><strong>Measure each experiment over its own window</strong>, from the app's metrics
+or a load generator's log, and report the window with the numbers.</li>
+<li><strong>Don't take every replica of an app.</strong> A kill of none-meaning-all
+(<code>--count 0</code>) or of two or more on a two-replica app, or a <code>pause</code>
+without <code>--instance</code>, is an outage by definition, not an experiment.
+Smoker's replica rail refuses it, but trying is still the wrong call: say
+you declined it and why, and leave it for a person to sign off.</li>
+<li><strong>Leave nothing behind</strong>: <code>clear --namespace</code>, then <code>fault list</code> to check.</li>
+</ul>
+<p>Reliaburger's agent benchmark scores its game-day scenario on exactly
+these, from the audit log and the load generator's own records, never from
+the agent's account of them.</p>
 </section>
 <section class="agents-section" id="taking-turns-leases">
 <h2>Taking turns: leases <a class="permalink" href="#taking-turns-leases" aria-label="Link to this section">#</a></h2>
@@ -624,7 +667,7 @@ latest release now? It reads the cluster and the release metadata, asks
 <table><thead><tr><th>Verdict</th><th>Meaning</th></tr></thead><tbody>
 <tr><td><code>ready</code></td><td>A newer release exists and nothing stands in its way. <code>next</code> has the plan and the start command.</td></tr>
 <tr><td><code>up_to_date</code></td><td>Every node already runs the latest release or newer.</td></tr>
-<tr><td><code>needs_fresh_cluster</code></td><td>The release changes a cluster format, so it can't roll onto this cluster (<a href="https://github.com/reliaburger/reliaburger/blob/v0.4.0/docs/manual/12_operations.md">cluster compatibility</a>).</td></tr>
+<tr><td><code>needs_fresh_cluster</code></td><td>The release changes a cluster format, so it can't roll onto this cluster (<a href="https://github.com/reliaburger/reliaburger/blob/v0.4.1/docs/manual/12_operations.md">cluster compatibility</a>).</td></tr>
 <tr><td><code>blocked</code></td><td>Something has to be fixed first.</td></tr>
 <tr><td><code>unknown</code></td><td>A question went unanswered, so no verdict is safe.</td></tr>
 </tbody></table>
@@ -649,7 +692,7 @@ a person the same question, without the <code>wtf</code>, quorum and skew checks
 <h2>Is this the release? <a class="permalink" href="#is-this-the-release" aria-label="Link to this section">#</a></h2>
 <p><code>relish agent verify</code> checks that every node's <code>bun</code>, and this <code>relish</code>, is
 the published, signed build of one version: <code>verified</code>, <code>mismatch</code> or
-<code>unknown</code>. Offline, pass the release's files (<a href="https://github.com/reliaburger/reliaburger/blob/v0.4.0/docs/manual/12_operations.md#is-this-the-release">how</a>).</p>
+<code>unknown</code>. Offline, pass the release's files (<a href="https://github.com/reliaburger/reliaburger/blob/v0.4.1/docs/manual/12_operations.md#is-this-the-release">how</a>).</p>
 </section>
 <section class="agents-section" id="proving-a-fix">
 <h2>Proving a fix <a class="permalink" href="#proving-a-fix" aria-label="Link to this section">#</a></h2>
@@ -941,6 +984,7 @@ To see the list without a client:</p>
 <tr><td><code>verify</code></td><td>Downloads release files from the internet</td></tr>
 <tr><td><code>setup</code></td><td>Writes your agents' configuration</td></tr>
 <tr><td><code>lease</code>, <code>propose</code>, <code>proposals</code>, <code>withdraw</code>, <code>undo</code></td><td>Write council records; only with <code>--propose</code></td></tr>
+<tr><td><code>fault inject</code>, <code>fault clear</code></td><td>Change a workload; only with <code>--chaos</code></td></tr>
 </tbody></table>
 <p>Run those yourself, or let the agent run them in a shell where you approve
 each one. <code>relish mcp</code> reads private cluster state and text workloads wrote,
@@ -960,6 +1004,16 @@ token by <code>--token</code> or <code>RELIABURGER_TOKEN</code>, it warns on std
 tell a person's token from an agent's. It warns too when the saved context's
 token turns out not to be admin, since it then sends that token. A person's
 proposals are that person's, and a guardrail matching <code>author.kind == "agent"</code> doesn't see them.</p>
+<p><code>relish mcp --chaos</code> adds <code>fault_inject</code> and <code>fault_clear</code> for a game day,
+with <code>lease_take</code>, <code>_renew</code> and <code>_release</code>, which an injection needs. They
+change a workload, so they're annotated <code>destructiveHint</code>: your client
+asks you before each call, and <code>fault_inject</code> sends the acknowledgement
+itself, so your yes there is the consent. Give it an agent token with the
+fault grant, <code>relish token create --name holmes-chaos --agent --role deployer --namespaces shop-staging --faults --ttl 2h</code>. From the saved
+admin context it makes one itself, confined to <code>--namespace</code>, in
+<code>mcp-chaos-token-&lt;namespace&gt;.json</code>, and refuses to start without
+<code>--namespace</code>. Given a token by <code>--token</code> or <code>RELIABURGER_TOKEN</code>, it warns
+that it can't tell whether that token holds the grant.</p>
 <p>Three flags narrow what it offers:</p>
 <table><thead><tr><th>Flag</th><th>Meaning</th></tr></thead><tbody>
 <tr><td><code>--toolsets source,manual</code></td><td>Only the tools whose command starts with one of these words</td></tr>

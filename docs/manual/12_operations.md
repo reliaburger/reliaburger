@@ -501,6 +501,535 @@ cluster. Don't write a new `state-format.json` by hand; the stamp is the only
 thing standing between the new binary and data it can't read. The policy is
 in [docs/releasing.md](https://github.com/reliaburger/reliaburger/blob/main/docs/releasing.md#compatibility-before-100).
 
+## Taking a node out of service
+
+A kernel wants patching, a disk wants swapping, a box wants moving to another
+rack. Three commands take a node out of service and put it back:
+
+```bash
+relish cordon node-2
+relish drain node-2 --timeout 30m
+relish drain status node-2
+relish uncordon node-2
+```
+
+`node-2` stands for the node's name as `relish nodes` lists it. On a
+quickstart cluster that looks like `rb-b61af60035e1-2`: the `node-2` and `2`
+that `relish local stop` takes are its own shorthand for the VMs on your
+laptop, and the cluster doesn't know them. A name the cluster doesn't have
+gets a refusal that lists the ones it does:
+
+```text
+no live node named node-2: the live nodes are rb-b61af60035e1-1, rb-b61af60035e1-2, rb-b61af60035e1-3 (relish nodes lists them)
+```
+
+`relish cordon` keeps new work off the node. What it already runs stays where
+it is. `relish nodes` names the cordon and who set it, by the name of their
+token (the audit log has the token's id).
+
+`relish drain` cordons the node and moves what can move. For each replica on
+it, the leader starts a replacement on another node first and stops the old
+one only when the app still has enough serving replicas without it: its
+replica count less its deploy's `max_unavailable` (0 unless you set it). A
+single-replica app is never down while it moves, and that holds for a host
+app with a port too, although its own rollouts go one below. A leader that
+hasn't heard from the node yet, just after an election, keeps the old
+replica until the replacement serves. If no other node has room, the replica
+stays and the drain waits.
+
+A drain and a rolling deploy of the same app keep one ledger. The leader
+records a step in the council for every replica either may stop, and each
+counts the other's steps before it stops one, so you can deploy an app while
+it moves: whichever takes a replica first, the other waits. Each checks the
+ledger against its own ceiling. For a drain that's the app's
+`max_unavailable` as you wrote it; for a rollout it's the same number,
+except that an app with a managed volume, or a host app with a port, always
+rolls with at least 1. A few things follow:
+
+- A node the drain is emptying isn't rolled in place. Its replicas reach the
+  new version by moving: each replacement starts the new version on its new
+  node. `relish history APP` and `relish wtf` say "waits for the drain of
+  NODE" while the rollout waits for that. If an OS rollout owns the drain,
+  both name it, as that rollout ends the drain and `relish uncordon`
+  doesn't: the drain ends when the rollout lets go of the node, after its
+  reboot, if its update fails, or with `relish os abort`.
+- A replica that isn't moving is rolled where it is: one with no room
+  anywhere else, or one on a node whose drain has timed out. The rollout
+  doesn't wait for a drain that's stuck.
+- Replicas the node reports not serving cost nothing to stop. When the app
+  is already down by its budget, the drain stops them one at a time.
+- The drain's surge isn't counted against `max_surge`. While an app moves
+  and rolls at once, it can run more instances over its count than
+  `max_surge` says.
+- A drain past its timeout keeps the budget it holds. Nothing is torn down,
+  or handed back, because a clock ran out.
+
+Some work can't move, and the drain names it instead of breaking it:
+
+- An app with a managed volume or a host path keeps its data on the node, so
+  it **blocks** the drain. With `relish drain NODE --move-volumes`, an app
+  with a managed volume **moves cold** instead: the leader requests a cold
+  move for each replica, one per app at a time, to a node the scheduler
+  would place it on that holds no replica of the app. The leader checks the
+  node has room for it, as it does for `relish move`, so a drain never sends
+  a replica somewhere it can't start. With no such node the replica waits:
+  `relish drain status` shows it as moving cold with no move yet, and the
+  leader's Bun log says why ("no node can take it: ..."). The
+  replica stops, its volume travels, and it starts there (see "Moving a
+  replica" above). Its
+  move is in `relish move status`, requested by `drain NODE`, and `relish
+  drain status` lists it as moving cold, with its move and phase, until the
+  move completes. Any move off the node that has activated holds the drain
+  the same way, whoever asked for it, with or without `--move-volumes`. A
+  move that needs recovery holds the drain until you resolve it; a released
+  one doesn't, but `relish drain status` names it first: don't wipe the
+  node until that replica runs healthy elsewhere, since its last good copy
+  may be the one the move set aside there. The status says where it was set
+  aside; `relish volumes` lists it if it's still there. A replica with no
+  move yet says why: `no move yet:` and the reason, such as the app's budget,
+  a rollout in flight, or that the leader is finding a node for it.
+  A replica a drain or a rollout is already relocating can't be moved as
+  well. `--move-volumes` is your choice to stop a stateful app for the
+  move; a host path still blocks. With `--force` as well, a replica whose
+  move hasn't activated is stopped in place instead, its move cancelled; an
+  activated move is never interrupted.
+- A daemon set's copy **stays**: it runs on every node by design.
+- Job work isn't moved. The node takes no new grants. Chunks of a run that
+  replays at least once (a task array, or a job with `replay_unknown`) go back
+  to the queue, and another node runs them from the start. The drained node
+  hears at the leader's next task sync, about a second later, and stops their
+  tasks. Whatever those chunks had done there is done again elsewhere, so a
+  drain costs a bulk run the unfinished chunks the node held. A
+  single-attempt run's chunks are waited for until they finish.
+
+`relish drain` follows the drain and prints a line whenever it changes. A
+node is drained only once it says itself that it has stopped what moved. For
+a replica that's its own report, after the replica's stop grace and
+`pre_stop` hook, so `stopping` lines can follow the last `moving` one. For a
+requeued chunk it's the node's count of the job chunks it still runs, run by
+run (`job_chunks_running`), which it sends the leader about once a second:
+the queue has the chunk back at once, but the node isn't drained until it
+runs none, and until then the status names each run it's still stopping:
+
+```text
+  stopping run 9 (task array): 2 chunks back in the queue for another node, and node-2 is still stopping their tasks
+  stopping run 12 (backup): 1 chunk back in the queue for another node, and node-2 is still stopping its tasks
+```
+
+The line `relish drain` prints while it follows names them too (`3 job
+chunks running of run 9 (task array), run 12 (backup)`). If one run stays in
+that list, `relish batch-status 9` is where to look next.
+
+Once the status says `drained` it stays `drained` while the node holds
+nothing, keeps reporting and the leader doesn't change: a script can read it
+again after `relish drain` exits 0 and get the same answer. After a leader
+change the status says `waiting for a fresh report` for a second or two,
+until the new leader has heard from the node itself.
+
+A node that stops answering part-way through isn't taken for empty. While
+gossip only suspects it (it missed a probe), the drain waits for its next
+report and the status says `waiting for a fresh report`. Once gossip
+confirms it dead, or it left cleanly, or you retire it with `relish
+decommission-node`, it runs nothing and the drain is done. A node the
+leader has no record of at all is waited for too; decommissioning it is how
+you say it has stopped.
+
+`relish drain` stops when the node is drained (exit 0), when the timeout passes, or when only
+blocked work is left (both exit 1). Either way the node stays cordoned, and a
+timeout stops nothing: the moves carry on and `relish drain status` lists
+what's left. `--no-wait` starts the drain and returns.
+
+```text
+node-2: draining (started by alice, times out at unix 1765800000)
+  moving   default/web replica 1: its replacement starts elsewhere first
+  blocked  default/db replica 0: keeps its data in a managed volume on this node
+  stays    system/ship replica 2: a daemon set runs on every node
+only work that can't move is left: `relish drain node-2 --force` stops it and leaves its data, or `relish uncordon node-2` gives up
+```
+
+`--force` stops the blocked workloads. Their data stays on the node, and they
+stay stopped (not started anywhere else on an empty volume) until you
+uncordon the node; then a volume app goes back to its data. The status lists
+each under `stopped`, never as moved. Until the node has finished stopping
+one, the status lists it under `stopping` too, and the node isn't drained
+yet.
+
+`relish wtf` shows all of it, so whoever looks at the cluster while you're
+at lunch sees why a node is quiet. A cordon, a drain that's moving work and a
+drained node are each an OK row naming who set it. A drain with blocked
+workloads (`drain-blocked`), one past its timeout (`drain-timed-out`) and a
+forced one holding replicas stopped (`drain-forced-stops`) are warnings that
+list the workloads and the commands above. An app a forced drain stopped
+still shows as down, because it is, and its finding says the drain stopped it
+and that `relish uncordon` brings it back
+([diagnostics](07_diagnostics.md#cordons-and-drains)).
+
+`relish uncordon` ends the drain and clears your cordon. A node an upgrade, an
+OS rollout or a fault also holds stays cordoned until that clears too, and the
+command says which. All three verbs need an unscoped admin token, like
+`relish decommission-node`.
+
+A drain an [OS rollout](17_appliance.md) started is the rollout's, not
+yours. `relish drain status` names it and ends with what the rollout does
+next, and `relish uncordon` doesn't end it:
+
+```text
+node-2: draining (started by OS rollout os-3, times out 2027-01-15T08:30:00Z)
+  moving   default/web replica 1: its replacement starts elsewhere first
+  blocked  default/db replica 0: keeps its data in a managed volume on this node
+OS rollout os-3 reboots node-2 once everything it waits for is off it, with what can't move still on it, and uncordons it after (`relish os status`)
+```
+
+If the drain runs out of time with work the rollout waits for, the rollout
+pauses, and it stays paused until you resume or abort it, even if the work
+moves a minute later. The last line then gives its ways on:
+
+```text
+OS rollout os-3 paused on node-2 when its drain ran out of time, and stays paused until you resume or abort it: `relish os status` shows the rollout; `relish os resume` carries on and gives the drain a fresh timeout, `relish os resume --skip-drain node-2` reboots the node without waiting on the drain (what still runs there goes down with the node), and `relish os abort` ends the rollout and its hold on the node
+```
+
+While the node updates, the line is `OS rollout os-3 is updating node-2,
+and uncordons it once it's back`, whatever the drain's own timeout says. In
+`-o json` the status carries `rollout_hold`, whose `state` is `draining`
+(with `waits`, false after `--skip-drain`), `stalled` or `updating`
+([updating the OS](17_appliance.md)).
+
+### Rebooting nodes that aren't appliances
+
+An [appliance](17_appliance.md) cluster updates its own OS with
+`relish os upgrade`, which drains each node before its reboot. On a cluster
+of Ubuntu (or other) nodes you patch the OS yourself, and the same three
+commands do the drain. One node at a time:
+
+```bash
+relish drain node-2            # waits until the node is drained (exit 0)
+ssh node-2 'sudo apt-get update && sudo apt-get -y full-upgrade && sudo reboot'
+relish nodes                   # wait until node-2 is back and ready
+relish uncordon node-2
+```
+
+Then the next node. Wait for each node to be back and ready before you move
+on, and do the council's nodes one at a time, so the others keep a majority.
+`relish drain` exits 1 if only blocked work is left: an app with a managed
+volume or a host path waits on the node through its reboot, as it would
+through any reboot, and comes back with it. Reboot anyway if a minute or two
+of downtime for those apps is fine, or stop them first.
+
+`relish fault node-drain` is a different thing: a [Smoker fault](05_chaos.md)
+that makes the node look unready for a while, to see how the cluster copes.
+The leader treats it like a failing node and replaces its work there and
+then, with no surge, no budget and no names. Use `relish drain` for
+maintenance, and the fault to rehearse an outage.
+
+### Reading a drain back
+
+`relish timeline` keeps the story of a drain after `relish drain` has
+returned: who asked for what, what the scheduler decided, and what became of
+the drain. Here alice drains `node-2`, which runs `web` and a `db` with a
+managed volume. The drain times out on `db`, she forces it, and then puts the
+node back. Read it from the bottom:
+
+```text
+TIME (UTC)            SOURCE  KIND        RULE OR ACTION            NODE          APP                       MESSAGE
+2027-01-15 08:02:30   event   placement   placement.volume_home     node-1        db                        placed default/db: default__db-0 on node-2
+2027-01-15 08:02:20   event   drain       -                         node-2        -                         drain of node-2 ended: the node was drained; the 1 replica it stopped by --force starts there again
+2027-01-15 08:02:10   event   cordon      -                         node-2        -                         node-2 uncordoned: a drain's cordon cleared (set by alice), the last it held
+2027-01-15 08:02:00   event   operation   node.uncordoned           node-1        -                         node.uncordoned node-2 by alice
+2027-01-15 08:01:50   event   drain       -                         node-2        -                         node-2 is drained after 10m20s: 1 replica stopped by --force with its data left in place; it stays cordoned until relish uncordon node-2
+2027-01-15 08:01:40   event   placement   placement.drain_forced    node-2        db                        forced drain of node-2 stops default__db-0, not moved: its data stays in a managed volume there, and it starts there again after uncordon
+2027-01-15 08:01:30   event   drain       -                         node-2        -                         drain of node-2 started again, forced: 1 replica to stop where it is
+2027-01-15 08:01:20   event   cordon      -                         node-2        -                         node-2 cordoned by a drain (set by alice): it takes no new work
+2027-01-15 08:01:10   event   operation   node.drain_started        node-1        -                         node.drain_started node-2 by alice (timeout 1h, forced)
+2027-01-15 08:01:00   event   drain       -                         node-2        -                         drain of node-2 timed out after 10m with 1 replica blocked: the node stays cordoned, the moves carry on and nothing blocked was stopped
+2027-01-15 08:00:50   event   placement   placement.drain_moved     node-1        web                       moved default/web off node-2, which is draining: stopped default__web-0 there, which the app can spare
+2027-01-15 08:00:40   event   placement   placement.scored          node-1        web                       placed default/web: default__web-1 on node-1
+2027-01-15 08:00:30   event   placement   placement.drain_blocked   node-2        db                        default/db blocks the drain of node-2: default__db-0 keeps its data in a managed volume there, and stays until --force or uncordon
+2027-01-15 08:00:20   event   drain       -                         node-2        -                         drain of node-2 started: 1 replica to move, 1 replica blocked
+2027-01-15 08:00:10   event   cordon      -                         node-2        -                         node-2 cordoned by a drain (set by alice): it takes no new work
+2027-01-15 08:00:00   event   operation   node.drain_started        node-1        -                         node.drain_started node-2 by alice (timeout 10m)
+```
+
+The `operation` lines are the requests, from the audit trail: `relish drain`,
+`relish drain --force` and `relish uncordon`, each with who sent it. The
+`drain` lines are what happened afterwards, which no request can say: what
+the drain found on the node, that it timed out and with what left, that the
+node is drained, and how things stood when the drain ended. The `placement`
+lines are the scheduler's decisions about one app, each with a rule that
+`relish agent explain --placement db` reads back with its evidence
+([the rules](07_diagnostics.md#decisions-and-their-rules)). The `cordon` lines
+mark each reason a node is cordoned for as it's set and cleared, with the
+name of the token that set it. The second "cordoned by a drain" line belongs
+to the forced drain: starting a drain again sets its cordon again.
+
+`relish timeline --app web` shows the same drain from one app's side: its own
+decisions, and the drain's lines for as long as the drain touched it. A forced
+stop is always `placement.drain_forced`, never a move, so a search for what
+moved won't claim a volume app did.
+
+The leader records these as it sees them, once a second. A drain that starts
+and ends within one second leaves only its requests, and so does one whose
+leader changes at that moment: the new leader starts from what it finds and
+doesn't repeat what the old one said. The other way round can happen: a
+leader cut off from the cluster that hasn't yet noticed it was replaced may
+record a change the new leader records too, so after a partition a line can
+appear twice. Like every event they live in the leader's memory, the newest
+1,024, and the requests are in the audit log as well.
+
+A drain's `timed_out`, `stalled`, `drained` and `ended` events list what they
+are about under `details` (`moving`, `moving_cold`, `blocked`, `stopping`,
+`jobs`, `job_chunks_running`, `moves`, `released`). Each list names the first
+12 and then counts the rest (`+288 more`); the sentence gives the full
+count, and `relish drain status` names every one. A `drained` or `ended` line
+writes out the warnings for the first three released moves and counts the
+others. A `placement.drain_moved` line that stops more than 12 replicas says
+how many and names the first 12.
+
+With `--move-volumes` the same drain reads differently, because `db` isn't
+blocked any more: it moves cold. Here alice drains `node-2` again, this time
+with `relish drain node-2 --move-volumes`:
+
+```text
+TIME (UTC)            SOURCE  KIND        RULE OR ACTION            NODE          APP                       MESSAGE
+2027-01-15 08:02:00   event   drain       -                         node-2        -                         drain of node-2 ended: the node was drained
+2027-01-15 08:01:50   event   cordon      -                         node-2        -                         node-2 uncordoned: a drain's cordon cleared (set by alice), the last it held
+2027-01-15 08:01:40   event   operation   node.uncordoned           node-1        -                         node.uncordoned node-2 by alice
+2027-01-15 08:01:30   event   drain       -                         node-2        -                         node-2 is drained after 42s: it stays cordoned until relish uncordon node-2
+2027-01-15 08:01:20   event   move        -                         node-2        db                        move m1 completed after 42s: default__db-0 runs healthy on node-1
+2027-01-15 08:01:10   event   move        -                         node-2        db                        move m1 activated: default__db-0 is node-1's now, which starts it; node-2 stopped and fenced it, and the move can't be cancelled any more
+2027-01-15 08:01:00   event   placement   placement.drain_moved     node-1        web                       moved default/web off node-2, which is draining: stopped default__web-0 there, which the app can spare
+2027-01-15 08:00:50   event   move        -                         node-2        db                        move m1 requested by the drain of node-2: default__db-0 from node-2 to node-1, cold, with its volume
+2027-01-15 08:00:40   event   placement   placement.scored          node-1        web                       placed default/web: default__web-1 on node-1
+2027-01-15 08:00:30   event   placement   placement.move_target     node-2        db                        moving default/db cold off node-2, which is draining: default__db-0 goes to node-1, which holds the fewest placements of the 2 nodes that can take it (move m1)
+2027-01-15 08:00:20   event   drain       -                         node-2        -                         drain of node-2 started: 1 replica to move, 1 replica to move cold
+2027-01-15 08:00:10   event   cordon      -                         node-2        -                         node-2 cordoned by a drain (set by alice): it takes no new work
+2027-01-15 08:00:00   event   operation   node.drain_started        node-1        -                         node.drain_started node-2 by alice (timeout 10m, moving volumes)
+```
+
+The `move` lines are the move's own life, and every move leaves them,
+whoever asked: one you start with `relish move` says `requested by alice`.
+A move is `requested`, then `activated` (from there the replica is the
+target's, and the move can't be cancelled), then it ends: `completed`,
+`cancelled` with the reason, `recovery-required` or `released`. The last
+three are warnings. The phases in between (`prepared`, `source-fenced` and so
+on) leave no line; `relish move status` shows them while they last. Each line
+is listed under the move's source node, beside its drain's lines, and carries
+the move's id, so `relish move status m1` and the timeline agree on which
+move it is.
+
+`placement.move_target` is the leader's choice of where a drain's move goes,
+with what it chose from. When no node can take the replica, it records
+`placement.move_no_target` once, with why, and the drain waits. A replica
+that has a node to go to and waits for something else (its app's budget, a
+rollout in flight, another relocation) records nothing: `relish drain
+status` says why it has no move yet, and so do the drain's timeout and end
+(`default__db-0, no move yet: app default/db already has 1 replica(s)
+moving, and may have 1 down at once`). The node is drained only after the last move it waits on
+completed: `drained` never comes before `completed`. If one of those moves
+becomes `recovery-required`, the drain says so in a warning of its own
+(`drain of node-2 can't finish by itself: move m1 of default__db-0 to node-1
+is recovery-required`), and its timeout and its end name each move still
+listed with its phase, and who asked for it when that wasn't the drain
+(`default__web-0 to node-1, active, requested by alice`). A drain that ends
+with a cold move under way says the move carries on: uncordoning a node
+doesn't cancel a move.
+
+An OS rollout's drains read back the same way, and each line says whose
+drain it is. None of them tells you to uncordon, because the rollout does
+that itself after the reboot:
+
+```text
+drain of node-2 for OS rollout os-3 started: 1 replica to move, 1 replica blocked
+default/db stays on node-2 through the reboot of OS rollout os-3: default__db-0 keeps its data in a managed volume there, so the drain doesn't move it and the rollout doesn't wait for it
+node-2 is drained after 2m for OS rollout os-3: the rollout updates and reboots it, and uncordons it after (relish os status)
+drain of node-2 for OS rollout os-3 ended: the node was drained; the rollout no longer holds the node (relish os status)
+```
+
+A node with a blocked replica never reads `drained`: the rollout reboots it
+with the replica in place, and the drain's end says `ended with 1 replica
+blocked: what hadn't moved stays where it is`. If the rollout pauses on
+the drain's timeout, the line is a warning: `drain of node-2 for OS rollout
+os-3 timed out after 30m with 1 replica still to move: the rollout paused
+on it; the node stays cordoned and its drain carries on (relish os
+status)`. If the node drains after that, its `drained` line is a warning
+too, and says the rollout `paused on it when its drain timed out and stays
+paused: relish os resume carries on with the update`. A timeout that passes
+while the node updates is an info line (`the rollout is updating the node
+and no longer waits on its drain`), and so is one after `--skip-drain`.
+`relish os resume` records no end for the old drain: the new run's reads
+`started again`. In `-o json` every `drain` event's details carry `owner`
+(`operator` or `os_rollout`) and, for a rollout's, `rollout_id` and
+`rollout_hold` (`draining`, `stalled` or `updating`).
+
+A released move doesn't hold the drain, so the node can read `drained` with
+one. The `drained` line is then a warning, and so is the drain's end, and
+both repeat what `relish drain status` says first:
+
+```text
+node-2 is drained after 42s: it stays cordoned until relish uncordon node-2; released default/db replica 0 (move m1): don't wipe node-2 until db#0 runs healthy elsewhere; its last good copy was set aside as /data.move-tombstone-m1-e1 on node-2; `relish volumes` lists it if it's still there
+```
+
+`relish timeline --app db` finds all of it: the move, the leader's choice and
+the drain's lines.
+
+## Moving a replica to another node
+
+`relish move` takes one replica of an app off its node and starts it on
+another, cold: it stops on the source, then starts fresh on the target. It
+keeps its ordinal, so its instance name (`web-0`), its service name and its
+DNS don't change; its processes, PIDs and cgroups are new. Moving takes an
+admin token.
+
+```sh
+relish move default/web --to node-3
+relish move status
+relish move status m4
+relish move cancel m4
+relish move resolve m4
+```
+
+An app with more than one replica needs `--replica N` to say which. The
+command prints the move as the council recorded it, and `relish move status`
+follows it through its phases, leading with the outcome: where it goes from
+and to, the phase, and what it's waiting for.
+
+A move never lets two copies run at once. The source writes a fence to its
+own disk before it stops the replica, and tells the leader only once its
+runtime no longer lists any instance of it, stopping ones included. The target
+starts the replica only after the council has committed the move's
+*activation*. From activation on, the target's copy is the current one.
+
+Before activation a move ends cancelled, and the replica stays where it was:
+when you run `relish move cancel`, when the app gets a new spec, is stopped
+or is scaled in, when the target goes down or is cordoned or retired, when
+the source dies before it stopped the replica, or after ten minutes without
+progress (or after thirty minutes by the time the council recorded, when the
+leader keeps changing; a copy that keeps pace renews those thirty, and so
+does hashing that one leader has watched keep pace for ten minutes).
+
+A replica with a managed volume has two more ways to end cancelled, because
+carrying the volume has two stages. First the source hashes every file, so
+the target can check what it receives; then the target copies. Both can take
+long on a large volume, and neither has a time limit that depends on the
+volume's size. Each has to keep making progress:
+
+- **Hashing.** The source must keep reading. If it reads nothing more for
+  ten minutes, the leader cancels the move with `source node-1 was still
+  hashing default/db-0's volumes and hashed nothing more for 10 minutes
+  (5.0 GiB and 340 entries so far); the copy to node-3 hadn't started`. If it
+  reads, but slower than 64 KiB or one entry (a file, a directory or a link)
+  a second, averaged over ten minutes or more, the reason is `source node-1
+  hashed only 4.0 KiB and 1 entry of default/db-0's volumes in 11 minutes
+  (5.0 GiB and 341 entries so far), under the floor of 64 KiB or one entry a
+  second; the copy to node-3 hadn't started`. Look at the source's disk.
+- **Copying.** From its first byte, the target must write at least 64 KiB a
+  second, averaged over ten minutes or more. Under that, the reason is
+  `target node-3 wrote only 4.0 KiB of default/db-0's volumes in 11 minutes
+  (5.0 GiB so far), under the floor of 64 KiB a second`. Look at the network
+  between the two nodes and at the target's disk. The ten minutes the copy
+  is measured over never include the hashing.
+
+A stall at any other point of the transfer (the target never asked for the
+volume, or stopped writing altogether) reads `it stayed source-fenced within
+10 minutes`. In every case the replica starts again on its source, and you
+can move it again once you've found the cause. A working link and disk are
+far above the floor (100 Mbit carries about 180 times as much), and it stays
+the same for a volume of any size: at exactly 64 KiB a second a gibibyte
+takes about four and a half hours.
+
+After activation:
+
+- if the target doesn't confirm a start within ten minutes, or the replica
+  doesn't turn healthy within fifteen, the move is marked
+  `recovery-required`. The target keeps the replica and keeps trying it, and
+  no other node gets it. `relish move resolve ID` (admin) ends the move and
+  hands the replica back to ordinary scheduling;
+- if the target is retired, or gossip has called it dead for thirty seconds,
+  the leader resolves the move itself, and the replica is re-placed as it
+  would be without a move (a volume app waits for the node that holds its
+  data, as it always does).
+
+A replica with a managed volume carries it: once the source has stopped,
+the target copies the volume from the source over the cluster's node
+certificates, checks every file against the source's digest, and only then
+lets the move activate; the source keeps its old copy as
+`<volume>.move-tombstone-<id>-e<epoch>` beside the volume until a day after
+the move completed, then removes it (sooner with `relish volumes delete`,
+and not while an instance of the app runs on that node). A move that didn't
+complete (released because its target was lost, or waiting for you to
+resolve it) keeps its tombstone until you remove it: it may be the only good
+copy. A tombstone the node never recorded (it crashed straight after the
+rename) also stays until you remove it, and so does one whose move the node
+never saw complete (it was down while 50 later moves finished, so the
+council no longer lists it), or a released move's tombstone after a later
+move of the replica completed. `relish volumes` lists them all, as
+`tombstone`, naming the move; `relish wtf` doesn't count them as orphaned
+volumes. Every kind of
+managed volume moves: a plain directory, a loop-ext4 volume or a Btrfs
+subvolume with a quota. The target gives the copy the kind a new volume of
+that size would get on it (so a loop volume moved onto a Btrfs node becomes
+a subvolume with the same quota), and refuses a sized volume it can't
+enforce (a node without root), before anything stops. A moved
+file never keeps its setuid or setgid bits; sockets and FIFOs stay behind
+(the app makes them again), and extended attributes, ACLs and modification
+times aren't carried yet. Without node certificates a cluster can't tell
+which node asks for a volume, so there the council refuses to start a volume
+move, and a source refuses to serve one. On a development cluster you can
+opt in with `[security] allow_insecure_volume_transfer = true` on every node
+(the leader checks it to admit the move, the source to serve the volume);
+never set it in production. Each node checks before anything stops: a
+source whose volume it can't serve, or a target that can't take it, refuses
+the move and the council cancels it with the reason, while the replica keeps
+running where it was. A copy left half-moved by a move that ended oddly is
+kept as `<volume>.move-orphan-<id>`. It may be incomplete (an import can stop
+part-way), so check it before you rely on it: `relish volumes` lists it and `relish
+volumes delete` removes it once you're sure you don't need it.
+
+The council refuses a move, and says why, for a volume app with another
+replica on the source or the target (a volume belongs to its app on each
+node), one that reads a host path,
+a daemon set, an app whose rollout is in flight, a replica already moving,
+and a target that's retired or cordoned. `relish move` also asks the leader's
+scheduler whether the target can run the replica, and refuses it with the
+reason when it can't: the target isn't ready, lacks a label the app
+requires, has no container runtime for its image, can't provide something
+the app needs, already has the app's host port taken, or hasn't the CPU,
+memory or GPUs its request asks for. A target the leader has no fresh report
+from, or that gossip doesn't see alive, is refused too. If the leader can't
+judge yet (it has just been elected), the command fails with "try again". The
+check counts the replicas already moving to the target against its room. It's
+stricter than placement in one way: room that only batch work holds counts as
+taken, though placement would make the batch work yield. It isn't a
+reservation: a target that fills up after it fails to start the replica, and
+the move ends `recovery-required`. An app may have as many replicas moving at
+once as its `[deploy] max_unavailable` allows, and at least one.
+
+On a cluster with no credentials at all (a development cluster with no
+tokens and plain HTTP), nodes report their moves without proving who they
+are, so anything that can reach the API could claim a source has stopped.
+Run moves on a cluster with node certificates.
+
+Each node keeps its move fence in `move-fence.json` in its state directory.
+If Bun can't read it, the node's placement reconciler stops acting and logs
+`cannot load the move fence` every few seconds: treating it as empty could
+start a replica the node gave up. `relish wtf` names the node
+(`move-fence-blocked`, critical). Fix or restore the file; delete it only if
+the node runs no replica a move took away from it.
+
+The fence also remembers which councils it has left. If the leader's answers
+name one of them, the node skips that poll: the answer came from older
+state. `relish wtf` warns (`move-fence-blocked`) while it does. After about a
+minute of such answers in a row the node decides that council is the one the
+cluster runs (two recoveries at one epoch can do this), follows it and drops
+its fence's entries. An answer from an earlier state of the same council (a
+lower recovery epoch, or from before the cluster's first move) is never
+followed: only a leader that has fallen behind sends one. To follow at once, stop Bun on the node, move
+`move-fence.json` aside, and start it again. A fence from another
+council (one recovered with `council recover --force` or restored from a
+backup, or a data directory from another cluster, with credentials or
+without) is dropped automatically. Restoring a council from a backup taken
+before a move puts the replica back on its source, and for about one poll
+interval plus the old target's stop time, both run it.
+
 ## Sizing a node's disk
 
 A node's disk holds four growing things besides images and volumes: logs,
@@ -545,6 +1074,13 @@ at startup and locks it there. Without the lock, a node short of memory has
 the kernel drop pages of Bun's own code and read them back from disk when they
 next run, and Bun's agent loop stalls while it waits. The lock costs memory
 the kernel can't reclaim: about 120 MiB, which is 6% of a 2 GB node.
+
+The lock holds only if the kernel's memory compaction leaves locked pages
+alone, which takes `vm.compact_unevictable_allowed = 0`. The appliance and the
+quickstart's VMs set it; on a server you set up yourself, add it to
+`/etc/sysctl.d/` (the Linux servers guide shows how). Bun warns at startup
+while it's `1`, the kernel's default: compaction can then unmap the locked
+code under memory pressure, and the stalls come back.
 
 On a node where that 120 MiB matters more than the stalls, turn the lock off:
 

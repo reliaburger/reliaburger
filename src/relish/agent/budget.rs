@@ -3,7 +3,7 @@
 //! An agent pays for every byte it reads, and a tool result over about
 //! 10,000 tokens gets a warning in Claude Code, so each command's output has
 //! a ceiling: 24 KiB by default, about 6,000 tokens. `relish agent schema`
-//! gets 40 KiB, so `schema status` fits whole. When an answer is
+//! gets 48 KiB, so `schema status` fits whole. When an answer is
 //! bigger, the budget trims `data` rather than cutting the text, so what
 //! comes out is still one valid JSON document in the same shape. Then it says
 //! so: `truncated` is `true`, a warning names each array or string it cut,
@@ -31,7 +31,7 @@ pub const DEFAULT_MAX_BYTES: usize = 24 * 1024;
 // (#2819), and its default is the same 24 KiB as everyone else's.
 pub const GUIDE_MAX_BYTES: usize = 20 * 1024;
 
-/// `relish agent schema`'s budget when `--max-bytes` isn't given: 40 KiB.
+/// `relish agent schema`'s budget when `--max-bytes` isn't given: 48 KiB.
 ///
 /// Every `schema` answer carries the envelope's schema (about 8 KiB) beside
 /// the command's, and `relish status`'s is the biggest: the whole cluster
@@ -42,7 +42,10 @@ pub const GUIDE_MAX_BYTES: usize = 20 * 1024;
 // From 32 KiB: the 0.2.8 integration (#1764, #1767) grew the envelope
 // by about 4 KiB of lease and proposal error codes and command names,
 // which took `schema status` to 33,617 bytes.
-pub const SCHEMA_MAX_BYTES: usize = 40 * 1024;
+// From 40 KiB (0.4.1, #1315): the status schema sat 91 bytes under 40 KiB,
+// so every new status field would have hit it; the sidecar counts took
+// `schema status` to 41,253 bytes.
+pub const SCHEMA_MAX_BYTES: usize = 48 * 1024;
 
 /// The budget `command` gets when `--max-bytes` isn't given.
 pub fn default_max_bytes(command: CommandName) -> usize {

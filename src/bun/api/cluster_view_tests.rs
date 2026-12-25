@@ -242,6 +242,9 @@ fn history_peer(entries: Vec<DeployHistoryEntry>) -> Router {
                     )]),
                     warnings: Vec::new(),
                     spec_redaction: Default::default(),
+                    rollouts: Vec::new(),
+                    rollout_in_flight: None,
+                    rollout_waiting_on: Vec::new(),
                 }))
             }
         }),
@@ -1230,7 +1233,7 @@ async fn events_peer(
 /// only the connected node's events, so the TUI refreshed the merged
 /// history every 2 s instead. Now it opens with every member's recent
 /// events, then relays each member's new ones as they happen, each tagged
-/// with its node.
+/// with its node and its recorder.
 #[tokio::test]
 async fn the_live_event_stream_merges_every_members_events() {
     use futures_util::StreamExt as _;
@@ -1267,6 +1270,9 @@ async fn the_live_event_stream_merges_every_members_events() {
             .unwrap();
         if let WsMessage::Text(text) = frame {
             let event: crate::bun::events::ClusterEvent = serde_json::from_str(&text).unwrap();
+            // These events name no node, so the node that recorded each is
+            // both its node and its recorder (#3170).
+            assert_eq!(event.recorder, event.node, "{text}");
             seen.push((event.node.unwrap_or_default(), event.message));
         }
         // Once the backlog is in, something new happens on this node.
@@ -1291,6 +1297,29 @@ async fn the_live_event_stream_merges_every_members_events() {
             ("local".to_string(), "local live".to_string()),
             ("peer".to_string(), "peer live".to_string()),
         ]
+    );
+}
+
+/// The live stream drops an event the backlog already sent by who recorded
+/// it, not by the node it's about (#3170): the leader's event about node-2
+/// and node-2's own event can share a sequence number and a second.
+#[test]
+fn the_live_stream_tells_events_apart_by_their_recorder() {
+    let recorded = |recorder: &str| {
+        let mut store = EventStore::new();
+        record(&mut store, 30, "about node-2");
+        let mut event = store.recent(1, None, None).remove(0);
+        event.node = Some("node-2".to_string());
+        event.recorder = Some(recorder.to_string());
+        event
+    };
+    assert_ne!(
+        status::live_event_identity(&recorded("node-1")),
+        status::live_event_identity(&recorded("node-2"))
+    );
+    assert_eq!(
+        status::live_event_identity(&recorded("node-2")),
+        status::live_event_identity(&recorded("node-2"))
     );
 }
 
@@ -1430,6 +1459,43 @@ async fn token_list_shows_scope_expiry_and_last_use_after_a_request() {
     );
 }
 
+/// An agent token's fault grant (#2845) is the one write it holds, so the
+/// list names it, and the person who made it; every other token has none.
+#[tokio::test]
+async fn token_list_shows_an_agent_tokens_fault_grant_and_its_sponsor() {
+    use crate::sesame::types::{ApiRole, FaultGrant, TokenKind, TokenScope};
+    let admin =
+        crate::sesame::token::create_token("admin", ApiRole::Admin, TokenScope::default(), None)
+            .unwrap();
+    let mut chaos = crate::sesame::token::create_token(
+        "holmes-chaos",
+        ApiRole::Deployer,
+        TokenScope {
+            apps: None,
+            namespaces: Some(vec!["shop-staging".into()]),
+        },
+        Some(SystemTime::now() + Duration::from_secs(3_600)),
+    )
+    .unwrap();
+    chaos.token.kind = TokenKind::Agent;
+    let grant = FaultGrant {
+        sponsor: "admin".into(),
+        sponsor_principal: crate::sesame::auth::token_principal_id(&admin.token),
+    };
+    chaos.token.fault_grant = Some(grant.clone());
+    let tokens = vec![admin.token.clone(), chaos.token.clone()];
+    let mut setup = Setup::new(spawn_agent(Vec::new(), Vec::new()));
+    setup.council = Some(council_with_tokens("token-fault-grant", &tokens).await);
+    setup.tokens = tokens;
+    let app = setup.router().await;
+
+    let (status, body) = get(app, "/v1/token/list", Some(&admin.plaintext)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let view: crate::bun::cluster_view::ClusterTokens = serde_json::from_slice(&body).unwrap();
+    assert_eq!(token_named(&view, "holmes-chaos").fault_grant, Some(grant));
+    assert_eq!(token_named(&view, "admin").fault_grant, None);
+}
+
 #[tokio::test]
 async fn token_list_merges_every_members_last_use_and_names_a_silent_one() {
     use crate::bun::cluster_view::{ClusterTokens, TokenSummary};
@@ -1454,6 +1520,7 @@ async fn token_list_merges_every_members_last_use_and_names_a_silent_one() {
                 created_at: 0,
                 expires_at: None,
                 last_used: Some(4_000_000_000),
+                fault_grant: None,
             },
             TokenSummary {
                 name: "stranger".into(),
@@ -1464,6 +1531,7 @@ async fn token_list_merges_every_members_last_use_and_names_a_silent_one() {
                 created_at: 0,
                 expires_at: None,
                 last_used: Some(4_000_000_001),
+                fault_grant: None,
             },
         ],
         warnings: Vec::new(),

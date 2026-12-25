@@ -103,6 +103,22 @@ cat "{directory}/workloads.toml"
         return app_tables(bash(script))
 
 
+def gitops_apps():
+    """The gitops feature's repository at a step with both apps (the unsigned
+    app never runs)."""
+    with tempfile.TemporaryDirectory() as directory:
+        script = f'. "{FEATURES / "gitops.sh"}"; gitops_write_tree "{directory}" 0 present; cat "{directory}"/soak*.toml'
+        return app_tables(bash(script))
+
+
+def controller_apps():
+    """soak-owned as the controller applies it, at the most the harness asks for."""
+    import soak_controller
+    counts = bash(f'. "{FEATURES / "controller.sh"}"; for i in 0 1 2 3 4 5; do controller_count "$i"; done')
+    most = max(int(count) for count in counts.split())
+    return app_tables(soak_controller.manifest(most))
+
+
 def podinfo_apps():
     """The tour's Deployments (examples/kubernetes/podinfo.yaml), as app tables."""
     apps = {}
@@ -125,6 +141,8 @@ def soak_apps():
         apps.update(app_tables(manifest.read_text()))
     apps.update(ingress_apps())
     apps.update(secrets_apps())
+    apps.update(gitops_apps())
+    apps.update(controller_apps())
     apps.update(podinfo_apps())
     return apps
 
@@ -142,9 +160,18 @@ def most_replicas(table):
     return int(autoscale.get("max", table.get("replicas", 1)))
 
 
-def surge(table, replicas_here):
+# Apps whose spec never changes once they run, so nothing rolls them: the
+# controller (its manifest has no generation), soak-owned (the controller
+# changes only its count, which scales it) and soak-git-b (deleted and
+# declared again, never changed).
+NEVER_ROLLED = {"soak-controller", "soak-owned", "soak-git-b"}
+
+
+def surge(table, replicas_here, name=None):
     """What rolling one app adds on a node for a moment: one replica beside the
     old, or a blue-green app's whole green beside its blue."""
+    if name in NEVER_ROLLED:
+        return 0
     strategy = (table.get("deploy") or {}).get("strategy")
     return request(table) * (replicas_here if strategy == "blue-green" else min(replicas_here, 1))
 
@@ -154,7 +181,7 @@ def worst_node_apps(apps):
     worst = None
     for node in (1, 2, 3):
         steady = rolling = 0
-        for table in apps.values():
+        for name, table in apps.items():
             if table.get("replicas") == "*":
                 here = 1
             else:
@@ -162,7 +189,7 @@ def worst_node_apps(apps):
                 pinned = [LABELLED_NODE[label] for label in labels if label in LABELLED_NODE]
                 here = most_replicas(table) if not pinned or node in pinned else 0
             steady += request(table) * here
-            rolling += surge(table, here)
+            rolling += surge(table, here, name)
         if worst is None or steady + rolling > sum(worst):
             worst = (steady, rolling)
     return worst
@@ -191,7 +218,8 @@ class AdmissionBudget(unittest.TestCase):
     def test_every_soak_app_is_counted(self):
         apps = soak_apps()
         for name in ("soak-writer", "soak-autoscale", "soak-ws", "soak-bluegreen", "soak-secret",
-                     "soak-secret-ns", "soak-kitchen", "soak-mtls-a", "frontend", "redis"):
+                     "soak-secret-ns", "soak-kitchen", "soak-mtls-a", "frontend", "redis", "soak-git-a",
+                     "soak-git-b", "soak-controller", "soak-owned"):
             self.assertIn(name, apps)
         # The kitchen's sidecar counts with its app.
         self.assertGreater(request(apps["soak-kitchen"]), mib(apps["soak-kitchen"]["memory"]))

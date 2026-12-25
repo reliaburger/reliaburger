@@ -50,7 +50,7 @@ pub use envelope::{AgentError, BuildInfo, CommandName, Envelope, ErrorCode, Exit
 #[derive(Debug, Clone, clap::Args)]
 pub struct AgentOptions {
     /// Largest answer to print, in bytes (at least 1024; by default 24576,
-    /// 40960 for `schema`). A bigger answer is
+    /// 49152 for `schema`). A bigger answer is
     /// trimmed, marked `truncated`, and says how to get the rest.
     // No clap default: the default depends on the command, so `None` means
     // "not given" and [`AgentOptions::max_bytes`] picks the command's.
@@ -107,7 +107,7 @@ pub enum AgentCommand {
     Explain(why::ExplainArgs),
     /// What changed in a window: events, audit and deploys, newest first
     Timeline(timeline::TimelineArgs),
-    /// Every active fault you may see, on every node, soonest to expire first.
+    /// Smoker faults: list them; inject and clear them with a --faults agent token.
     Fault(fault::FaultOptions),
     /// Whether the cluster can take the latest release: `ready`,
     /// `up_to_date`, `needs_fresh_cluster`, `blocked` or `unknown`.
@@ -396,6 +396,8 @@ pub fn data_schema(command: CommandName) -> Option<Value> {
         CommandName::Explain => Some(schema_of::<diagnose::ExplainData>()),
         CommandName::Timeline => Some(schema_of::<timeline::TimelineData>()),
         CommandName::FaultList => Some(schema_of::<fault::FaultListData>()),
+        CommandName::FaultInject => Some(schema_of::<fault::FaultInjectData>()),
+        CommandName::FaultClear => Some(schema_of::<fault::FaultClearData>()),
         CommandName::UpgradeCheck => Some(schema_of::<upgrade_check::UpgradeCheckData>()),
         CommandName::Verify => Some(schema_of::<verify::VerifyData>()),
         CommandName::Report => Some(schema_of::<report::ReportData>()),
@@ -665,18 +667,18 @@ mod tests {
     }
 
     #[test]
-    fn schema_defaults_to_40_kib_and_every_other_command_to_24() {
+    fn schema_defaults_to_48_kib_and_every_other_command_to_24() {
         use clap::ValueEnum;
         for &command in CommandName::value_variants() {
             let expected = match command {
-                CommandName::Schema => 40 * 1024,
+                CommandName::Schema => 48 * 1024,
                 _ => 24 * 1024,
             };
             assert_eq!(default_max_bytes(command), expected, "{command:?}");
         }
         assert_eq!(default_max_bytes(CommandName::Agent), 24 * 1024);
         assert_eq!(parse("agent guide").unwrap().max_bytes(), 24 * 1024);
-        assert_eq!(parse("agent schema status").unwrap().max_bytes(), 40 * 1024);
+        assert_eq!(parse("agent schema status").unwrap().max_bytes(), 48 * 1024);
         for line in [
             "agent version",
             "agent explain",
@@ -774,6 +776,8 @@ mod tests {
                 "explain",
                 "timeline",
                 "fault list",
+                "fault inject",
+                "fault clear",
                 "upgrade-check",
                 "verify",
                 "report",

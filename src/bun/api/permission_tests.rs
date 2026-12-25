@@ -503,9 +503,11 @@ const NODE_FAULT_ID: u64 = 9;
 
 fn fault_on(id: u64, service: &str, namespace: Option<&str>) -> crate::smoker::types::FaultSummary {
     crate::smoker::types::FaultSummary {
+        author: None,
         task_index: None,
         id,
         fault_type: "pause".to_string(),
+        kind: crate::smoker::types::FaultType::Pause,
         target_service: service.to_string(),
         namespace: namespace.map(str::to_string),
         target_instance: None,
@@ -1177,6 +1179,163 @@ async fn fault_needs_the_fault_permission_action() {
     fixture.stop().await;
 }
 
+/// #2986: the fault list shows only the faults the caller's `[permission]`
+/// block grants `fault` on, as a clear does. A block on one app hides the
+/// other apps' faults and the node fault, which needs a cluster-wide grant.
+#[tokio::test]
+async fn fault_list_shows_only_the_faults_the_permission_block_grants() {
+    let fixture = Fixture::start("2986-fault-list").await;
+    let listed = |text: &str| -> Vec<u64> {
+        let faults: Vec<crate::smoker::types::FaultSummary> = serde_json::from_str(text).unwrap();
+        let mut ids: Vec<u64> = faults.into_iter().map(|fault| fault.id).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let on_target = block(
+        &fixture,
+        "list-api",
+        ApiRole::Deployer,
+        &["fault"],
+        &[TARGET_APP],
+    )
+    .await;
+    let on_other = block(
+        &fixture,
+        "list-web",
+        ApiRole::ReadOnly,
+        &["fault"],
+        &[OTHER_APP],
+    )
+    .await;
+    let everywhere = block(&fixture, "list-all", ApiRole::ReadOnly, &["fault"], &["*"]).await;
+    let logs_only = block(&fixture, "list-logs", ApiRole::ReadOnly, &["logs"], &["*"]).await;
+    let unblocked = fixture
+        .register(&Caller {
+            label: "list-plain".into(),
+            context: Some(bearer("list-plain", ApiRole::ReadOnly)),
+            spec: None,
+        })
+        .await;
+    for (principal, expected) in [
+        (Some(on_target.as_str()), vec![TARGET_FAULT_ID]),
+        (Some(on_other.as_str()), vec![OTHER_FAULT_ID]),
+        (
+            Some(everywhere.as_str()),
+            vec![TARGET_FAULT_ID, OTHER_FAULT_ID, NODE_FAULT_ID],
+        ),
+        (Some(logs_only.as_str()), vec![]),
+        (
+            unblocked.as_deref(),
+            vec![TARGET_FAULT_ID, OTHER_FAULT_ID, NODE_FAULT_ID],
+        ),
+    ] {
+        let (status, text) = get_body(&fixture, "/v1/fault", principal).await;
+        assert_eq!(status, StatusCode::OK, "{principal:?}: {text}");
+        assert_eq!(listed(&text), expected, "{principal:?}");
+    }
+    fixture.stop().await;
+}
+
+/// `/v1/cluster/summary` lists faults, with their reasons, so it shows a
+/// token exactly the faults `GET /v1/fault` shows it: those its scope covers
+/// and its `[permission]` block grants `fault` on (#3019). Its app rows are
+/// instance counts, which `GET /v1/status` shows by scope alone, so a block
+/// leaves them as they are and a scope narrows them.
+#[tokio::test]
+async fn summary_shows_only_the_faults_the_permission_block_grants() {
+    let fixture = Fixture::start("3019-summary").await;
+    let mut in_namespace = bearer("summary-web", ApiRole::ReadOnly);
+    in_namespace.scoped_namespaces = Some(vec![NAMESPACE.to_string()]);
+    let web_in_namespace = fixture
+        .register(&Caller {
+            label: "summary-web".into(),
+            context: Some(in_namespace),
+            spec: Some(spec(&["fault"], &[OTHER_APP], None)),
+        })
+        .await;
+    let api_unscoped = block(
+        &fixture,
+        "summary-api",
+        ApiRole::ReadOnly,
+        &["fault"],
+        &[TARGET_APP],
+    )
+    .await;
+    let mut namespace_only = bearer("summary-namespace", ApiRole::ReadOnly);
+    namespace_only.scoped_namespaces = Some(vec![NAMESPACE.to_string()]);
+    let namespace_only = fixture
+        .register(&Caller {
+            label: "summary-namespace".into(),
+            context: Some(namespace_only),
+            spec: None,
+        })
+        .await;
+    let mut web_scope = bearer("summary-web-scope", ApiRole::ReadOnly);
+    web_scope.scoped_namespaces = Some(vec![NAMESPACE.to_string()]);
+    web_scope.scoped_apps = Some(vec![OTHER_APP.to_string()]);
+    let web_scope = fixture
+        .register(&Caller {
+            label: "summary-web-scope".into(),
+            context: Some(web_scope),
+            spec: None,
+        })
+        .await;
+    let unblocked = fixture
+        .register(&Caller {
+            label: "summary-plain".into(),
+            context: Some(bearer("summary-plain", ApiRole::ReadOnly)),
+            spec: None,
+        })
+        .await;
+    let api = format!("{TARGET_APP}/{NAMESPACE}");
+    let web = format!("{OTHER_APP}/{OTHER_NAMESPACE}");
+    let node = "node".to_string();
+    for (principal, faults, instances) in [
+        // Scoped to `default` with a block on `web`: not `default/api`'s
+        // fault, though the scope covers it, and so no fault at all.
+        (web_in_namespace.as_deref(), vec![], 2),
+        // Unscoped with a block on `api`: `api`'s fault alone, and not the
+        // node fault, which needs a cluster-wide grant.
+        (Some(api_unscoped.as_str()), vec![api.clone()], 2),
+        // No block: what the scope covers, as before.
+        (namespace_only.as_deref(), vec![api.clone()], 2),
+        (web_scope.as_deref(), vec![], 1),
+        (
+            unblocked.as_deref(),
+            vec![api.clone(), node, web.clone()],
+            2,
+        ),
+    ] {
+        let (status, text) = get_body(&fixture, "/v1/cluster/summary", principal).await;
+        assert_eq!(status, StatusCode::OK, "{principal:?}: {text}");
+        let summary: crate::bun::summary::ClusterSummary = serde_json::from_str(&text).unwrap();
+        let section = summary.faults.value.expect("a faults section");
+        let mut listed: Vec<String> = section
+            .soonest
+            .iter()
+            .map(|fault| match &fault.namespace {
+                Some(namespace) => format!("{}/{namespace}", fault.target),
+                None => "node".to_string(),
+            })
+            .collect();
+        listed.sort();
+        assert_eq!(listed, faults, "{principal:?}");
+        assert_eq!(section.active as usize, faults.len(), "{principal:?}");
+        // The app rows count what `GET /v1/status` lists for the caller.
+        let instances_section = summary.instances.value.expect("an instances section");
+        let (status, text) = get_body(&fixture, "/v1/status", principal).await;
+        assert_eq!(status, StatusCode::OK, "{principal:?}: {text}");
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+        assert_eq!(rows.len(), instances, "{principal:?}");
+        assert_eq!(
+            (instances_section.running + instances_section.not_running) as usize,
+            instances,
+            "{principal:?}"
+        );
+    }
+    fixture.stop().await;
+}
+
 /// D5: test leases provision cluster resources, so a block must grant
 /// `admin` across the cluster for a Deployer to create, renew or release one.
 #[tokio::test]
@@ -1459,6 +1618,8 @@ fn principal_body(path: &str) -> Option<&'static str> {
             r#"{"node_id":"node-1","name":"front","generation":1,"reason":{"reason":"stopping"}}"#
         }
         "/v1/addresses/move" => r#"{"name":"front"}"#,
+        "/v1/moves" => r#"{"app":"web","namespace":"default","to":"node-2"}"#,
+        "/v1/moves/report" => r#"{"node":"node-1","reports":[]}"#,
         "/v1/rollouts/failed" => {
             r#"{"app_name":"web","namespace":"default","node":"node-1","fingerprint":"0","reason":"test"}"#
         }

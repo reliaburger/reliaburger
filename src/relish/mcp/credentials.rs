@@ -132,6 +132,9 @@ pub enum Purpose {
     /// --propose`. The cluster lets an agent token's deployer role propose
     /// and take leases, and nothing else.
     Propose,
+    /// A game day (#2845): a deployer agent token with the fault grant, for
+    /// `relish mcp --chaos`. It also proposes and takes leases.
+    Chaos,
 }
 
 impl Purpose {
@@ -139,8 +142,13 @@ impl Purpose {
     pub fn role(self) -> &'static str {
         match self {
             Purpose::Read => "read-only",
-            Purpose::Propose => "deployer",
+            Purpose::Propose | Purpose::Chaos => "deployer",
         }
+    }
+
+    /// Whether the token is made with the fault grant (`--faults`).
+    pub fn faults(self) -> bool {
+        self == Purpose::Chaos
     }
 
     /// The file name before any `-<namespace>` and `.json`.
@@ -148,6 +156,7 @@ impl Purpose {
         match self {
             Purpose::Read => "mcp-token",
             Purpose::Propose => "mcp-propose-token",
+            Purpose::Chaos => "mcp-chaos-token",
         }
     }
 
@@ -156,6 +165,7 @@ impl Purpose {
         match self {
             Purpose::Read => "",
             Purpose::Propose => "propose-",
+            Purpose::Chaos => "chaos-",
         }
     }
 }
@@ -310,14 +320,16 @@ pub fn files_beside(context: &Path) -> Result<Vec<PathBuf>, CredentialError> {
         let Some(name) = name.to_str() else {
             continue;
         };
-        let token_file = [Purpose::Read, Purpose::Propose].iter().any(|purpose| {
-            let stem = purpose.file_stem();
-            name.strip_prefix(stem)
-                .and_then(|rest| rest.strip_suffix(".json"))
-                .is_some_and(|rest| {
-                    rest.is_empty() || rest.strip_prefix('-').is_some_and(valid_namespace)
-                })
-        });
+        let token_file = [Purpose::Read, Purpose::Propose, Purpose::Chaos]
+            .iter()
+            .any(|purpose| {
+                let stem = purpose.file_stem();
+                name.strip_prefix(stem)
+                    .and_then(|rest| rest.strip_suffix(".json"))
+                    .is_some_and(|rest| {
+                        rest.is_empty() || rest.strip_prefix('-').is_some_and(valid_namespace)
+                    })
+            });
         if token_file {
             files.push(context.with_file_name(name));
         }
@@ -425,6 +437,7 @@ pub async fn obtain(
         // An agent's MCP connection carries an agent token (#1682): the
         // audit log names it as one, and a deployer one only proposes.
         agent: true,
+        faults: scope.purpose.faults(),
     };
     let issued = bounded(admin.token_create(&request)).await?;
     let fresh = StoredToken {

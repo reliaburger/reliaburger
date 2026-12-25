@@ -1,0 +1,25 @@
+{
+  "cluster": "laptop",
+  "nodes": [
+    {
+      "name": "rb-b61af60035e1-1",
+      "condition": {
+        "state": "ready"
+      }
+    },
+    {
+      "name": "rb-b61af60035e1-2",
+      "condition": {
+        "state": "ready"
+      }
+    },
+    {
+      "name": "rb-b61af60035e1-3",
+      "condition": {
+        "state": "ready"
+      }
+    }
+  ],
+  "fault_policy": "fault policy: development; allows inject_workload_faults, inject_agent_workload_faults, alter_node_state",
+  "ready": true
+}

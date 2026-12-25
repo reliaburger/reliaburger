@@ -16,18 +16,23 @@ mod cluster_support;
 // Keeps a spawned `relish` away from the developer's cluster (#2290).
 #[path = "../support/isolated_relish.rs"]
 mod isolated_relish;
+#[path = "../support/process_scratch.rs"]
+mod process_scratch;
 // `bun_process` includes `first_launch.rs` itself; one copy keeps one set of
 // launched paths.
 use bun_process::first_launch;
-#[cfg(target_os = "linux")]
-#[path = "../support/root_processes.rs"]
-mod root_processes;
+// Teardown of what a test started under its root (#800, #3017).
+use bun_process::root_processes;
 // `cluster.rs` already includes the task harness; loading the file a second
 // time would compile two distinct `TestTasks` types.
 use cluster_support::task_harness;
 // Hollow nodes for the fleet harness; `tests/hollow_nodes.rs` runs fleets.
 #[path = "../support/hollow.rs"]
 mod hollow;
+// The reboot lane's comparison, which only a rebootable VM runs (#3200); its
+// own tests run here.
+#[path = "../support/discovery_obligations.rs"]
+mod discovery_obligations;
 // Seeds whole-pass admission entries the way a planner commits them.
 mod admission_fixture;
 // Judges what requests wrote, apart from the leader loop's cron clock (#1331).
@@ -42,6 +47,7 @@ mod bare_metal;
 mod batch;
 mod bun_auth_startup;
 mod bun_startup_exit;
+mod bun_teardown;
 mod ca_trust_rotation;
 mod cloud_init;
 mod cluster_export;
@@ -59,6 +65,7 @@ mod dev_robustness;
 mod dns;
 mod doc_snippets;
 mod documented_manifests;
+mod drain_timeline;
 mod endpoint_withdrawal;
 mod error_chains;
 mod exec_attach;
@@ -81,6 +88,7 @@ mod loop_watchdog;
 mod managed_status;
 mod metrics_aggregation;
 mod missing_binary;
+mod moves;
 mod node_issuer_validity;
 mod node_renewal;
 mod onion;

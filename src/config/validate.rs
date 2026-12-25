@@ -117,10 +117,17 @@ impl Config {
     /// full path, so the node or the scheduler refuses it unless that bare
     /// name is allowlisted word for word. That's possible, so this warns
     /// rather than refuses.
+    ///
+    /// It's also a health check that looks like a probe of a dependency
+    /// and still restarts the instance when it fails (#2971): see
+    /// [`super::health_lint`].
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         for (name, app) in &self.app {
             let namespace = app.namespace.as_deref().unwrap_or("default");
+            warnings.extend(super::health_lint::dependency_check_warning(
+                namespace, name, app,
+            ));
             for binary in crate::meat::filter::host_init_binaries(app) {
                 let binary = binary.to_string_lossy();
                 if binary.contains('/') {
@@ -134,6 +141,23 @@ impl Config {
             }
         }
         warnings
+    }
+
+    /// Things in a valid config worth knowing that are probably meant, one
+    /// line each. Only `relish lint -o json` (or `-o yaml`) carries them:
+    /// printed, they'd be a line for nearly every app on every deploy.
+    ///
+    /// Today that's an app with a `port` and no `[health]`, which gets the
+    /// implicit TCP check: it decides traffic but never restarts a hung
+    /// instance (#2971).
+    pub fn advice(&self) -> Vec<String> {
+        self.app
+            .iter()
+            .filter_map(|(name, app)| {
+                let namespace = app.namespace.as_deref().unwrap_or("default");
+                super::health_lint::implicit_check_advice(namespace, name, app)
+            })
+            .collect()
     }
 
     /// Refuse an app whose env value, inline config file, or command,
@@ -267,6 +291,7 @@ fn redaction_placeholder_field(app: &super::app::AppSpec) -> Option<String> {
         in_env(&sidecar.env)
             .or_else(|| in_words("command", &sidecar.command))
             .or_else(|| in_words("args", &sidecar.args))
+            .or_else(|| in_words("pre_stop", &sidecar.pre_stop))
             .map(|field| format!("sidecar {} {field}", sidecar.name))
     });
     in_env(&app.env)
@@ -746,6 +771,65 @@ fn validate_app_stop(name: &str, app: &super::app::AppSpec) -> Result<(), Config
     Ok(())
 }
 
+/// Refuse a sidecar's stop hooks that parse but can't work (#1315), as
+/// [`validate_app_stop`] does an app's: a pre-stop bound needs a pre-stop
+/// command, and the command needs a program. A sidecar always runs in a
+/// container, so its program needn't be a full path.
+fn validate_sidecar_stop(
+    context: &str,
+    sidecar: &super::app::SidecarSpec,
+) -> Result<(), ConfigError> {
+    let refuse = |field: &str, reason: &str| ConfigError::Validation {
+        field: format!("sidecar.{}.{field}", sidecar.name),
+        context: context.to_string(),
+        reason: reason.to_string(),
+    };
+    if sidecar.pre_stop_timeout.is_some() && sidecar.pre_stop.is_empty() {
+        return Err(refuse(
+            "pre_stop_timeout",
+            "pre_stop_timeout bounds a pre_stop command, and this sidecar has none",
+        ));
+    }
+    if sidecar
+        .pre_stop
+        .first()
+        .is_some_and(|program| program.trim().is_empty())
+    {
+        return Err(refuse(
+            "pre_stop",
+            "the first word must be the program to run",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a sidecar's health check that can't probe or can only fail
+/// (#1315), as [`validate_health`] does an app's. A sidecar has no port of
+/// its own, so an `http`, `https` or `tcp` check names the one it probes.
+fn validate_sidecar_health(
+    context: &str,
+    sidecar: &super::app::SidecarSpec,
+) -> Result<(), ConfigError> {
+    let Some(health) = &sidecar.health else {
+        return Ok(());
+    };
+    let refuse = |field: &str, reason: String| ConfigError::Validation {
+        field: format!("sidecar.{}.{field}", sidecar.name),
+        context: context.to_string(),
+        reason,
+    };
+    if health.protocol != super::app::HealthProtocol::Exec && health.port.is_none() {
+        return Err(refuse(
+            "health.port",
+            format!(
+                "a sidecar's {} health check needs a port: a sidecar has none of its own",
+                health.protocol
+            ),
+        ));
+    }
+    validate_health(health, None, refuse)
+}
+
 /// Refuse an encrypted value in an init container's own `env` (#1498). The
 /// init's environment is built from the app's finished one, whose secrets
 /// are already decrypted, so its own values have no decryption step. One
@@ -772,9 +856,9 @@ fn validate_app_inits(name: &str, app: &super::app::AppSpec) -> Result<(), Confi
 
 /// Refuse sidecars that can't run as declared (#1120): a name that isn't a
 /// DNS label or appears twice, a host app (whose network is the node's, so
-/// there's no namespace to share), an encrypted value in a
-/// sidecar's own `env`, and an app with an egress allowlist, which would
-/// hold the app to it but not its sidecars.
+/// there's no namespace to share) and an encrypted value in a
+/// sidecar's own `env`. An egress allowlist binds every sidecar's cgroup
+/// as well as the app's (#1315).
 fn validate_app_sidecars(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError> {
     if app.sidecar.is_empty() {
         return Ok(());
@@ -792,23 +876,14 @@ fn validate_app_sidecars(name: &str, app: &super::app::AppSpec) -> Result<(), Co
                 .to_string(),
         ));
     }
-    if app
-        .egress
-        .as_ref()
-        .is_some_and(|egress| !egress.allow.is_empty())
-    {
-        return Err(refuse(
-            "an egress allowlist binds the app's own cgroup, not its sidecars', so a sidecar \
-             could reach what the app can't; the two can't be combined yet"
-                .to_string(),
-        ));
-    }
     let mut seen = std::collections::BTreeSet::new();
     for sidecar in &app.sidecar {
         validate_label(&sidecar.name, &context, "sidecar.name")?;
         if !seen.insert(sidecar.name.as_str()) {
             return Err(refuse(format!("two sidecars are named {:?}", sidecar.name)));
         }
+        validate_sidecar_stop(&context, sidecar)?;
+        validate_sidecar_health(&context, sidecar)?;
         if let Some(variable) = sidecar
             .env
             .iter()
@@ -2348,14 +2423,75 @@ mod tests {
         );
     }
 
+    /// #1315: each sidecar's cgroup is held to its app's allowlist, so the
+    /// two combine.
     #[test]
-    fn sidecars_and_an_egress_allowlist_are_refused_together() {
-        let (_, reason) = sidecar_refusal(
-            "image = \"web:v1\"\n[egress]\nallow = [\"api.example.com:443\"]\n\
-             [[sidecar]]\nname = \"p\"\n",
+    fn sidecars_and_an_egress_allowlist_validate_together() {
+        assert_eq!(
+            sidecar_refusal(
+                "image = \"web:v1\"\n[egress]\nallow = [\"api.example.com:443\"]\n\
+                 [[sidecar]]\nname = \"p\"\n",
+            ),
+            None
+        );
+    }
+
+    /// #1315: a sidecar's stop fields are checked as an app's are.
+    #[test]
+    fn a_sidecars_stop_fields_validate_as_an_apps_do() {
+        assert_eq!(
+            sidecar_refusal(
+                "image = \"web:v1\"\n[[sidecar]]\nname = \"logs\"\nstop_signal = \"SIGQUIT\"\n\
+                 stop_grace = \"20s\"\npre_stop = [\"flush\"]\npre_stop_timeout = \"5s\"\n"
+            ),
+            None
+        );
+        let (field, reason) = sidecar_refusal(
+            "image = \"web:v1\"\n[[sidecar]]\nname = \"logs\"\npre_stop_timeout = \"5s\"\n",
         )
         .unwrap();
-        assert!(reason.contains("egress"), "{reason}");
+        assert_eq!(field, "sidecar.logs.pre_stop_timeout");
+        assert!(reason.contains("has none"), "{reason}");
+        let (field, _) = sidecar_refusal(
+            "image = \"web:v1\"\n[[sidecar]]\nname = \"logs\"\npre_stop = [\"\"]\n",
+        )
+        .unwrap();
+        assert_eq!(field, "sidecar.logs.pre_stop");
+    }
+
+    /// #1315: a sidecar's health check is checked as an app's is, and a
+    /// network check names its port: a sidecar has none of its own.
+    #[test]
+    fn a_sidecars_health_check_validates_as_an_apps_and_names_its_port() {
+        assert_eq!(
+            sidecar_refusal(
+                "image = \"web:v1\"\nport = 8080\n[[sidecar]]\nname = \"proxy\"\n\
+                 [sidecar.health]\npath = \"/ready\"\nport = 9901\n\
+                 [[sidecar]]\nname = \"logs\"\n\
+                 [sidecar.health]\nprotocol = \"exec\"\ncommand = [\"ship\", \"--ping\"]\n"
+            ),
+            None
+        );
+        // The app's port is the app's: the sidecar's check doesn't take it.
+        let (field, reason) = sidecar_refusal(
+            "image = \"web:v1\"\nport = 8080\n[[sidecar]]\nname = \"proxy\"\n\
+             [sidecar.health]\nprotocol = \"tcp\"\n",
+        )
+        .unwrap();
+        assert_eq!(field, "sidecar.proxy.health.port");
+        assert!(reason.contains("port"), "{reason}");
+        let (field, _) = sidecar_refusal(
+            "image = \"web:v1\"\n[[sidecar]]\nname = \"proxy\"\n\
+             [sidecar.health]\nport = 9901\n",
+        )
+        .unwrap();
+        assert_eq!(field, "sidecar.proxy.health.path");
+        let (field, _) = sidecar_refusal(
+            "image = \"web:v1\"\n[[sidecar]]\nname = \"logs\"\n\
+             [sidecar.health]\nprotocol = \"exec\"\ncommand = [\"ship\"]\ninterval = 1\n",
+        )
+        .unwrap();
+        assert_eq!(field, "sidecar.logs.health.interval");
     }
 
     #[test]
@@ -4012,6 +4148,15 @@ exec = "/usr/bin/python3""#,
              image = \"proxy:v1\"\nargs = [\"[redacted]\"]\n",
         );
         assert!(sidecar.contains("sidecar proxy args word 0"), "{sidecar}");
+        // #1315: a round-tripped sidecar pre-stop command too.
+        let pre_stop = placeholder_refusal(
+            "[app.web]\nimage = \"web:v1\"\n[[app.web.sidecar]]\nname = \"logs\"\n\
+             pre_stop = [\"/bin/ship\", \"[redacted]\"]\n",
+        );
+        assert!(
+            pre_stop.contains("sidecar logs pre_stop word 1"),
+            "{pre_stop}"
+        );
     }
 
     #[test]

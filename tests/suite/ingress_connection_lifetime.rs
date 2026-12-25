@@ -119,7 +119,9 @@ async fn upgraded_ingress_connection_retires_and_a_new_connection_still_works() 
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(3601)).await;
     tokio::time::resume();
-    let result = tokio::time::timeout(Duration::from_secs(1), stream.read_u8()).await;
+    // A hang guard: once the lifetime has passed, the proxy closes the stream
+    // or never does (#2955).
+    let result = tokio::time::timeout(Duration::from_secs(10), stream.read_u8()).await;
     assert!(
         result.is_ok(),
         "an upgraded stream must retire within the connection lifetime"

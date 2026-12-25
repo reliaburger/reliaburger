@@ -1586,7 +1586,50 @@ Notice what the limiter *doesn't* do: it doesn't read the clock. `admit(source, 
 
 Last, the log now counts toward the node's disk pressure, alongside task data (chapter 17). It stays within `audit_max_bytes` regardless, but the disk doesn't know which directory a byte belongs to.
 
-What we didn't build: a central copy. Each node's log is its own, so a node you decommission takes its history with it, and a call a follower forwards to the leader shows up on both (with the client's address on one and the follower's on the other). Shipping records to the leader, or to object storage, and chaining their hashes so tampering shows, are the obvious next steps. Neither was needed to make "who did what" answerable after a restart, which was the bug.
+### One call, one record
+
+A follower can't write to the council, so it forwards writes to the leader: `relish cordon node-3` sent to node-2 becomes node-2 posting the same request, with your token, to node-1. Both nodes run `audit_layer`, both see a success, and from the day the audit log shipped both wrote a record. `relish audit --cluster` showed every forwarded action twice, once with your address and once with the follower's (#3143).
+
+The obvious fix is one line on the leader: skip the record when the request carries the forwarding header. Can you see the problem? Anyone can set a header. A script that adds `x-reliaburger-forwarded: 1` to its own calls would vanish from the trail, which is the one place it mustn't vanish from.
+
+So the question becomes: how does the leader know a node, not a client, sent the request? It already has the answer. Nodes talk to each other over mutual TLS, and the follower's forward goes out on a connection where it presented its own node certificate. The handshake checks that certificate against the cluster's Node CAs, and `refuse_stale_tls_peer` turns away a retired node. A client has no such certificate. So the leader trusts the forwarding header only when the connection proves a node sent it:
+
+```rust
+fn proven_forwarder(request: &axum::extract::Request) -> Option<String> {
+    if !request.headers().contains_key(LEADER_FORWARDED_HEADER) {
+        return None;
+    }
+    let peer = request
+        .extensions()
+        .get::<crate::sesame::renewal::TlsPeerCertificate>()?;
+    crate::sesame::mtls::node_id_from_leaf(&peer.0)
+}
+```
+
+The `?` after `get` works on an `Option` the way it works on a `Result`: no certificate, and the function returns `None` on the spot. Then the leader writes the one record. It's still made out to you, because the forward carries your token, and `token_name` is your token's. It names the follower as `forwarded_from` and itself as `forwarded_to`, and takes your address from `x-reliaburger-forwarded-client`, which the follower set from the same task-local we met above. A node can claim any address there, and anyone holding a node identity (an admin who enrolled a machine with a join token, say) can set it and `forwarded_from` to whatever they like. That's acceptable: a node can already do far worse, and the principal and token name still come from the token the leader checks itself, so a lying node can change where a call seems to come from, never who made it.
+
+That fixes the leader. The follower still has to stay quiet, and it mustn't go quiet on a client's say-so either. So the leader tells it, on its answer: once the record is synced, the response carries `x-reliaburger-audited-by: node-1`. The relay that copies the leader's answer back to you turns that header into a response extension, the same private, typed side channel `RefusedCaller` uses:
+
+```rust
+pub(crate) fn carry_leader_audit(upstream: &reqwest::header::HeaderMap, relayed: &mut Response) {
+    if let Some(leader) = upstream
+        .get(LEADER_AUDITED_HEADER)
+        .and_then(|value| value.to_str().ok())
+    {
+        relayed
+            .extensions_mut()
+            .insert(AuditedByLeader(leader.to_string()));
+    }
+}
+```
+
+`audit_layer` on the follower skips its record when the extension is there, and only when it reached the leader over mTLS: in plaintext the leader never learns who forwarded a call, so a confirmation there can't be the leader's own. A header you put on your request never becomes that extension: only the leader's answer is read. On the leader, the layer takes any `x-reliaburger-audited-by` off a handler's answer before it decides whether to add its own, so a future relay that passes an upstream's headers along can't confirm a record the leader never wrote. A security review asked for both: neither was exploitable, but each was a single line away from being. And the default is to record. If the leader's log write failed, or it has no log, or it's an old node, there's no confirmation, and the follower writes its own record as before. Two records are untidy; none would be a hole.
+
+The test, `a_forwarded_call_is_recorded_once_by_the_leader_naming_both_nodes`, runs it for real: the leader's router served over TLS with a node-1 certificate, the follower's client presenting node-2's, both signed by the cluster's own Node CA. A cordon through the follower leaves no record there and one on the leader, with `forwarded_from = node-2` and the test client's address. The same test then sends the forwarding headers straight to the leader with no client certificate, and checks it's recorded as an ordinary call, with no confirmation sent back. Three more pin down the defaults: a leader with no audit log, or one whose write fails, leaves the record to the follower; a follower talking plaintext records even when something answers with a confirmation; and an apply, whose answer the follower streams back through a real two-voter council, is still recorded once.
+
+One case keeps both records: a plaintext development cluster. There's no certificate to prove anything, so the leader treats a forward like any other call. That's the honest answer for a cluster that doesn't authenticate its nodes.
+
+What we didn't build: a central copy. Each node's log is its own, so a node you decommission takes its history with it. Shipping records to the leader, or to object storage, and chaining their hashes so tampering shows, are the obvious next steps. Neither was needed to make "who did what" answerable after a restart, which was the bug.
 
 ## Join token validation
 
@@ -2538,6 +2581,14 @@ The two halves go through different code. The maps are aya's job: the loader is 
 Keeping the kernel state alive is half the job. After a restart Bun also has to know *which workload* each piece of policy belongs to. Otherwise the next health check sees a protected workload with no binding and stops it, or a sweep mistakes the retained policy for an orphan. So before programming any policy, the agent writes a record to a private checkpoint: the instance, its original launch spec, its allowlist, its namespace identity, its cgroup id and the kernel's boot id. The cgroup id stays in the record after the runtime deletes the cgroup, so cleanup can remove the right map entries without guessing from a missing directory. The boot id stops a cgroup number from a previous boot being mistaken for the same number today. The resolved IP addresses are deliberately left out (`#[serde(skip)]` on that field): they're a DNS answer, not policy, so recovery resolves the recorded allowlist again, keeping enforcement on (deny everything) in the meantime. Each record stays in the file, marked `Retired`, until the identity files and adoption record are gone too, so a crash between those steps doesn't look like a lost checkpoint. And if a checkpoint write fails, Bun refuses further policy changes until a restart re-reads the file, because it can't know whether the old contents survived.
 
 On recovery, a surviving workload keeps running only if its original cgroup, boot id, hooks and enforcement flag all check out. Anything that doesn't match is refused rather than swept. We'd rather stop a workload than guess who owns a kernel entry.
+
+That rule stopped every host app on a node, every time Bun restarted, and no test noticed for two months (#3202). A host `exec` or `script` app on rootful cgroup v2 runs in a cgroup of its own, so the agent binds that cgroup to the app's namespace before it starts, as it does for a container. On recovery, the agent asks the runtime for the workload's cgroup id, `Grill::workload_cgroup`, and compares it with the one in the record. The runc runtime answered. The process runtime didn't: it never implemented the method, so it got the trait's default, `Ok(None)`, and `None` never equals a recorded id. So adoption refused the binding, stopped the app and failed Bun's start. systemd started Bun again, and the second start came up clean, with the app gone and the scheduler placing it again. The 0.4.1 rehearsal's soak found it, because its new controller lane was the first long-lived host app to be running when Bun restarted.
+
+Why didn't the tests? Every recovery test used `MockGrill`, which answers whatever cgroup id the test configures, whatever the runtime. A default method in a trait is convenient, and it's also a promise the compiler won't make you keep: a type that forgets to override it still compiles.
+
+Now `ProcessGrill::workload_cgroup` asks the launch's owner whether it's still running, checks in `/proc/<pid>/cgroup` that the workload is in its instance's own cgroup (the leaf check from #3086), and returns that directory's inode, which is the id the kernel reports for the workload's sockets. It answers only once the gate has reported its handover. The owner records the launch as running a moment before its gate joins the cgroup, so in that window `/proc` still shows the owner's cgroup. Reporting that as an error made the namespace firewall skip its whole sync for a tick, so the runtime answers "no cgroup yet" instead, as it does for a launch that hasn't started, and the sync goes on with the node's other apps. A refusal from the cgroup check now names the instance too, as adoption's other refusals do. The regression test, `a_restarted_agent_adopts_a_live_host_app_bound_to_its_namespace`, gives the agent the runtime pair `bun` builds, with a real owned host process and real eBPF, aborts it and checks the restarted agent adopts the app with its process still alive.
+
+Pins outliving Bun has a cost, and it bit us in December 2026 (#3025). Stopping Bun cleanly leaves its pins in place on purpose: that's how the next start finds its policy. The manifest that says who owns them lives in the data directory. So a Bun whose data directory is deleted afterwards, as a test or a reinstall does, leaves hooks on the root cgroup that nothing owns, and they keep seeing every connect on the host. The pin directory's name is a hash of the data directory, so Bun can't work back from the name to the owner and check that it's gone. What it can do is notice. At start-up it lists `/sys/fs/bpf` and warns about every `reliaburger-*` directory that isn't its own, with the command to remove it. One Bun per host is the normal case, so a foreign set is almost always an orphan. But a test host can run two, so Bun warns and leaves the pins alone. Removing the directory drops the pinned links' last reference, and the kernel detaches the hooks. `foreign_pin_directories` is the testable part, a plain directory listing, so its unit tests use a temporary directory, not bpffs.
 
 These tests need a real kernel, so they run in the Lima VM: frozen maps, a loader killed mid-connection, real Runc stepping through two init containers. They cover the interruptions we could stage, not a power cut at every possible instant.
 

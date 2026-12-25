@@ -184,6 +184,20 @@ the output says which node shipped what to where. For an archive that keeps up
 by itself, and that lets a node prune under disk pressure, set
 `[logs] export_path` instead.
 
+`relish logs-search` reads an object-store archive in place, every node's
+subdirectory under the URL (or one node's, if you name it):
+
+```sh
+relish logs-search s3://my-bucket/logs "SELECT app, count(*) AS n FROM logs GROUP BY app"
+relish logs-search gs://my-bucket/logs/node-1 "SELECT line FROM logs WHERE app = 'web'"
+```
+
+The search runs on your machine, with your credentials, not the node's: it
+reads the standard `AWS_*` variables for `s3://` (`AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, and `AWS_ENDPOINT` for an S3-compatible
+server other than AWS) and `GOOGLE_*` or `SERVICE_ACCOUNT` for `gs://`. Any
+other URL scheme is refused.
+
 To export a local store directly, including a custom store while its agent is
 stopped, run `relish logs-export --source /path/to/parquet --dest ./archive` on
 the node. This one uses the store's checkpoint and never contacts an agent. If
@@ -573,6 +587,15 @@ Each job run records one event on the leader when it ends (`job-completed`,
 `job-failed`, `job-cancelled`), when its outcome becomes unknown
 (`job-unknown`) or when a cron occurrence is skipped for want of capacity
 (`job-skipped`), however many tasks it has.
+
+A node records `orphaned-workload` when a host app's process owner died while
+the app ran (an OOM kill of the owner, or `systemctl kill -s KILL
+reliaburger`). Its details name the `instance`, the `process_group`, how it
+was stopped (`stop`: `graceful` or `kill`) and the `outcome`: `killed`, a
+warning, with the `cgroup` it was killed through, after which the instance
+starts again; or `refused`, critical, with the `refusal` saying why Bun
+couldn't stop it, such as a node with no workload cgroup. See
+`deploy-an-app` for when that happens.
 
 Besides deploys, restarts, health, jobs, alerts and faults, the events record
 who changed trust: creating or revoking an API token (`token.created`,

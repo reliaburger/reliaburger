@@ -3,9 +3,13 @@ source: src/relish/commands.rs
 expression: "format_output(&report, OutputFormat::Json).unwrap()"
 ---
 {
-  "apps": 2,
+  "apps": 3,
   "jobs": 1,
   "warnings": [
+    "app default/api: its health check looks like a dependency check (its path \"/health/deps\" names dependencies), and a failing check restarts the instance: when the dependency is down, every replica is restarted in turn and none of them recovers; set `restart = false` in its [health] so a failure only withdraws traffic, or check the app itself",
     "app default/worker: init container command \"echo\" is a bare name, but it runs on the host, where allowed_binaries names binaries by full path; use the full path (`command -v echo` on the node prints it)"
+  ],
+  "advice": [
+    "app default/web: declares port 8080 and no [health], so it gets the implicit check, a TCP connect that routes traffic once the port accepts but never restarts the instance; write a [health] that checks the app itself to have a hung instance restarted"
   ]
 }

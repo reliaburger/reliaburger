@@ -37,8 +37,9 @@ impl CheckKind {
 
 /// Checks whose OK row is a note worth reading rather than a bare pass, so
 /// the default table shows it. `runc` gives a row only for a runc the exec
-/// helper has to work around (#2897).
-pub const NOTE_CHECKS: &[&str] = &["runc", "health"];
+/// helper has to work around (#2897), and `cordons` only for a cordoned
+/// node (#656).
+pub const NOTE_CHECKS: &[&str] = &["runc", "health", "cordons"];
 
 /// Every check, in the order `wtf` runs them.
 pub const CHECKS: &[CheckKind] = &[
@@ -130,6 +131,31 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "chaos",
     },
     CheckKind {
+        id: "cordons",
+        findings: &[
+            "drain-blocked",
+            "drain-timed-out",
+            "drain-forced-stops",
+            "drain-move-unfinished",
+            "drain-move-released",
+            "drain-move-stuck",
+        ],
+        sources: &["cordons"],
+        tests: "Asks the leader which nodes the cordon record holds, with every reason \
+                (an operator, a drain, a bun upgrade, an OS rollout, a node-drain fault) \
+                and who set it, and reads each draining node's drain as `relish drain \
+                status` does. A cordon by itself, a drain still moving work and a drained \
+                node each give an OK row that says so. A drain with workloads that can't \
+                move, a drain past its timeout with work left, and a forced drain holding \
+                replicas stopped are warnings. A drain names each cold move it waits on \
+                with its target and phase, or why it has no move yet; one that needs recovery, or sat in a phase \
+                past the leader's deadline, is a warning, and so is a released move that \
+                left what may be a replica's last good copy on the node. With no node \
+                cordoned there's no row.",
+        docs: "12_operations.md#taking-a-node-out-of-service",
+        manual: "operations",
+    },
+    CheckKind {
         id: "disks",
         findings: &["disk-high"],
         sources: &["disks"],
@@ -161,6 +187,29 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "images-and-volumes",
     },
     CheckKind {
+        id: "volumes",
+        findings: &["volume-orphaned"],
+        sources: &["orphan_volumes"],
+        tests: "Lists every node's managed volumes and asks the desired state which app \
+                still claims each. A volume whose app was deleted, no longer declares it, or \
+                keeps its volume on another node now holds disk until someone removes it, so \
+                each is a warning naming its node, size and the command that removes it.",
+        docs: "11_images-and-volumes.md#removing-a-volume",
+        manual: "images-and-volumes",
+    },
+    CheckKind {
+        id: "move-fence",
+        findings: &["move-fence-blocked"],
+        sources: &["move_fence"],
+        tests: "Asks every node whether its move fence keeps its placement reconciler from \
+                acting. A fence it can't read stops the node acting on any placement, which \
+                is critical; answers that name a council the fence has left are skipped for \
+                about a minute before the node follows that council, which is a warning. \
+                With no fence in the way there's no row.",
+        docs: "12_operations.md#moving-a-replica-to-another-node",
+        manual: "operations",
+    },
+    CheckKind {
         id: "certificates",
         findings: &["cert-expired", "cert-expiring"],
         sources: &["certificates", "certificate_rotation"],
@@ -177,13 +226,16 @@ pub const CHECKS: &[CheckKind] = &[
             "registry-lost-images",
             "registry-needs-mtls",
             "registry-redundancy",
+            "api-listen-misses-advertise",
         ],
         sources: &["registry"],
         tests: "Asks every node's Pickle registry whether it's listening, reaches its peers \
                 and holds enough copies of each layer. An image with a layer no live node \
                 holds is critical; a plaintext cluster, a registry that's down or \
                 unreachable, or layers below `[images] redundancy` is a warning. On a \
-                one-node cluster one copy is all there can be, so that row stays OK.",
+                one-node cluster one copy is all there can be, so that row stays OK. A \
+                node whose API listener misses its advertise address is a warning too: \
+                the registry's own replication calls the API there.",
         docs: "11_images-and-volumes.md#image-durability-and-cleanup",
         manual: "images-and-volumes",
     },
@@ -309,6 +361,18 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "diagnostics",
     },
     CheckKind {
+        id: "orphaned-workloads",
+        findings: &["orphaned-workload-refused"],
+        sources: &["orphan_refusals"],
+        tests: "Reads every node's `orphaned-workload` events (the same ones `relish events` \
+                shows). A host workload whose process owner died and that Bun refused to \
+                stop is critical, until a later event on that node names the instance \
+                again: a kill, or a restart after someone stopped it by hand. The finding \
+                names the node, the reason and the process group to kill.",
+        docs: "07_diagnostics.md#every-finding",
+        manual: "diagnostics",
+    },
+    CheckKind {
         id: "services",
         findings: &["no-backends"],
         sources: &["services"],
@@ -322,6 +386,8 @@ pub const CHECKS: &[CheckKind] = &[
         findings: &[
             "launch-failed",
             "sidecar-refused",
+            "sidecar-crash-loop",
+            "sidecar-down",
             "quota-blocked",
             "volume-home-away",
             "replicas-unknown",
@@ -334,7 +400,9 @@ pub const CHECKS: &[CheckKind] = &[
                 the launch or the volume's home node is away (critical), or the namespace \
                 quota, the scheduler or a lost node left replicas unplaced (warning). \
                 Replicas placed on a suspect or dead node that make up the shortfall \
-                are unknown, not missing: a warning naming the node. A running app whose sidecar the node refused to start again is a warning too.",
+                are unknown, not missing: a warning naming the node. A running app whose sidecar the node refused to start again is a warning too, \
+                and so is one whose sidecar keeps crashing (in backoff or restarting after \
+                three or more restarts).",
         docs: "01_deploy-an-app.md#when-some-replicas-dont-fit",
         manual: "deploy-an-app",
     },
@@ -344,8 +412,10 @@ pub const CHECKS: &[CheckKind] = &[
         sources: &["job_waits"],
         tests: "Asks the leader which job runs wait because every node that could run \
                 them is withheld from new work: not ready, egress enforcement degraded, \
-                retired, or cordoned by a bun upgrade or OS rollout. Each such run is a \
-                warning naming the nodes and why. With none there's no row.",
+                retired, or cordoned (by an operator, a drain, a bun upgrade, an OS \
+                rollout or a node-drain fault). Each such run is a warning naming the \
+                nodes and why, with every reason a cordoned node is held for and who set \
+                it. With none there's no row.",
         docs: "14_batch-jobs.md#runs-waiting-for-a-node",
         manual: "batch-jobs",
     },
@@ -364,11 +434,16 @@ pub const CHECKS: &[CheckKind] = &[
     },
     CheckKind {
         id: "rollouts",
-        findings: &["rollout-failed"],
+        findings: &[
+            "rollout-failed",
+            "rollout-waiting",
+            "rollout-waiting-for-drain",
+        ],
         sources: &[],
         tests: "Reads whether an app's current spec failed to roll out on a node, which \
-                holds its other nodes on the previous spec. Each one is a warning. With \
-                none there's no row.",
+                holds its other nodes on the previous spec, and whether a node out of the \
+                cluster holds a step of an app's rollout (#3082). Each one is a warning. \
+                With none there's no row.",
         docs: "01_deploy-an-app.md#rolling-deploys",
         manual: "deploy-an-app",
     },

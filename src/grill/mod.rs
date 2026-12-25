@@ -465,6 +465,40 @@ pub struct RuntimeExecution {
     pub generation: RuntimeGeneration,
 }
 
+/// What Bun did with a host workload whose process owner had died (#3102).
+///
+/// The process runtime reports each one once, through
+/// [`Grill::take_orphan_stops`], so the agent can record it as a cluster
+/// event; the node's journal only ever had a line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanStop {
+    /// The launch whose owner died.
+    pub instance: InstanceId,
+    /// The workload's process group, as the dead owner recorded it.
+    pub process_group: u32,
+    /// Whether the workload got its stop signal first, or was killed at once.
+    pub graceful: bool,
+    /// What came of it.
+    pub outcome: OrphanOutcome,
+}
+
+/// How stopping an orphaned host workload ended (#3102).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrphanOutcome {
+    /// Its cgroup emptied and was removed, so the launch retired and the
+    /// instance can start again.
+    Killed {
+        /// The workload cgroup it was stopped through.
+        cgroup: std::path::PathBuf,
+    },
+    /// Bun couldn't stop it, so the workload may still run and the launch
+    /// stays unretired.
+    Refused {
+        /// Why, in words an operator can act on.
+        reason: String,
+    },
+}
+
 /// A durable runtime launch, written before user code can execute.
 #[derive(Debug, Clone)]
 pub struct RuntimeLaunch {
@@ -648,6 +682,18 @@ pub trait Grill: Send + Sync {
         }))
     }
 
+    /// Whether the runtime still holds `instance`'s network for a sidecar
+    /// running in it (#1315): the instance's own exit is confirmed, but on
+    /// rootful runc its namespace, interface and address stay until its
+    /// sidecars have exited, and asking for it again afterwards releases
+    /// them. Retirement doesn't forget an instance while this holds.
+    fn holds_network_for_sidecars(
+        &self,
+        _instance: &InstanceId,
+    ) -> impl std::future::Future<Output = bool> + Send {
+        std::future::ready(false)
+    }
+
     /// Which runtime kind this grill starts instances with. Recorded in
     /// instance records so adoption is routed to the right runtime.
     fn runtime_kind(&self) -> records::RuntimeKind {
@@ -784,6 +830,14 @@ pub trait Grill: Send + Sync {
         async move { Ok(self.pid(instance).await?.into_iter().collect()) }
     }
 
+    /// Take what this runtime did, since the last call, with workloads
+    /// whose process owner had died (#3102). Each is reported once, and a
+    /// refusal only once per workload however often it's asked again.
+    /// Runtimes without process owners have nothing to report.
+    fn take_orphan_stops(&self) -> Vec<OrphanStop> {
+        Vec::new()
+    }
+
     /// Get the runtime-assigned IP of a running instance's container, if any.
     ///
     /// Runtimes with per-container networking (runc netns, Apple container)
@@ -903,13 +957,22 @@ pub enum AnyGrill {
 
 impl AnyGrill {
     /// Remove what a crash or power loss left under the process runtime's
-    /// owners, as [`ProcessGrill::remove_owner_leftovers`] describes. A
-    /// runtime without process owners has nothing to tidy.
+    /// owners, as [`ProcessGrill::remove_owner_leftovers`] describes, and
+    /// the runc runtime's `ip -batch` files, as
+    /// [`runc::RuncGrill::remove_owner_leftovers`] does. Bun calls it once
+    /// at startup, before recovery.
     pub async fn remove_owner_leftovers(&self) -> std::io::Result<()> {
         match self {
             Self::Process(runtime) => runtime.remove_owner_leftovers().await,
             #[cfg(target_os = "linux")]
-            Self::Mixed(runtime) => runtime.host().remove_owner_leftovers().await,
+            Self::Runc(runtime) => runtime.remove_owner_leftovers().await,
+            #[cfg(target_os = "linux")]
+            Self::Mixed(runtime) => {
+                // Each tidies its own directories, whatever the other found.
+                let container = runtime.container().remove_owner_leftovers().await;
+                let host = runtime.host().remove_owner_leftovers().await;
+                container.and(host)
+            }
             #[allow(unreachable_patterns)]
             _ => Ok(()),
         }
@@ -1285,6 +1348,18 @@ impl Grill for AnyGrill {
         }
     }
 
+    async fn holds_network_for_sidecars(&self, instance: &InstanceId) -> bool {
+        match self {
+            AnyGrill::Process(g) => g.holds_network_for_sidecars(instance).await,
+            #[cfg(target_os = "linux")]
+            AnyGrill::Runc(g) => g.holds_network_for_sidecars(instance).await,
+            #[cfg(target_os = "linux")]
+            AnyGrill::Mixed(g) => g.holds_network_for_sidecars(instance).await,
+            #[cfg(target_os = "macos")]
+            AnyGrill::Apple(g) => g.holds_network_for_sidecars(instance).await,
+        }
+    }
+
     async fn workload_cgroup(&self, instance: &InstanceId) -> Result<Option<u64>, GrillError> {
         match self {
             AnyGrill::Process(g) => g.workload_cgroup(instance).await,
@@ -1306,6 +1381,18 @@ impl Grill for AnyGrill {
             AnyGrill::Mixed(g) => g.workload_pids(instance).await,
             #[cfg(target_os = "macos")]
             AnyGrill::Apple(g) => g.workload_pids(instance).await,
+        }
+    }
+
+    fn take_orphan_stops(&self) -> Vec<OrphanStop> {
+        match self {
+            AnyGrill::Process(g) => g.take_orphan_stops(),
+            #[cfg(target_os = "linux")]
+            AnyGrill::Runc(g) => g.take_orphan_stops(),
+            #[cfg(target_os = "linux")]
+            AnyGrill::Mixed(g) => g.take_orphan_stops(),
+            #[cfg(target_os = "macos")]
+            AnyGrill::Apple(g) => g.take_orphan_stops(),
         }
     }
 

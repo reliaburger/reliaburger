@@ -49,6 +49,7 @@ pub mod k8s_import;
 pub mod addresses_cmd;
 #[cfg(feature = "kubernetes")]
 pub mod compose_import;
+pub mod drain_cmd;
 pub mod lease_cmd;
 pub mod local_context;
 pub mod machines;
@@ -56,6 +57,7 @@ pub mod manifest;
 pub mod manual;
 pub mod mcp;
 pub mod metrics_cmd;
+pub mod move_cmd;
 pub mod netboot;
 pub(crate) mod node_choice;
 pub mod nodes_cmd;
@@ -82,6 +84,7 @@ pub mod tui;
 pub mod uninstall;
 pub mod unknown_command;
 pub mod upgrade;
+pub mod volumes_cmd;
 pub mod wtf;
 pub mod wtf_cmd;
 
@@ -350,6 +353,17 @@ pub enum RelishError {
     #[error("API error (status {status}): {body}")]
     ApiError { status: u16, body: String },
 
+    /// `relish drain` stopped waiting with work left on the node: its
+    /// timeout passed, or only workloads that can't move remain (#656).
+    /// The node stays cordoned.
+    #[error("{node} isn't drained: {left}")]
+    DrainUnfinished {
+        /// The node.
+        node: String,
+        /// What's left, in words.
+        left: String,
+    },
+
     /// A `relish port-forward` ended because its instance stopped or was
     /// replaced.
     #[error("the forward has closed: {reason}")]
@@ -450,6 +464,15 @@ pub enum RelishError {
         .secrets.display()
     )]
     BackupConfirmationRequired { secrets: std::path::PathBuf },
+
+    /// A command that destroys data needs a yes, and there's no one to
+    /// ask: no terminal, or `-o json`, which asks no questions.
+    #[error("{action} needs confirming, and {reason}: pass --yes to {action}")]
+    ConfirmationRequired { action: String, reason: String },
+
+    /// The operator answered anything but yes, so nothing was changed.
+    #[error("not confirmed, so nothing changed: {action} was not done")]
+    NotConfirmed { action: String },
 
     /// The operator's input ended before they confirmed the master-key
     /// backup.

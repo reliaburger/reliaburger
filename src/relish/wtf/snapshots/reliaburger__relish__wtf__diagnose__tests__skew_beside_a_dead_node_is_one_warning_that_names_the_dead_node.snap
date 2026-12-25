@@ -19,6 +19,7 @@ OK [deploys] no deploy has been active for more than 15 minutes
 OK [disks] all observed storage domains are below 85% usage
 OK [faults] no active Smoker faults
 OK [namespace-isolation] one namespace in use; nothing to keep apart
+OK [orphaned-workloads] no node holds a host workload it couldn't stop after its owner died
 OK [registry] Pickle is reachable and its known layers meet the redundancy target
 OK [replicas] every app runs its desired replicas
 OK [services] all deployed services have a healthy backend

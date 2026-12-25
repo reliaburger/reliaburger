@@ -82,6 +82,7 @@ fn owner_refusal_body() {
 #[test]
 fn desired_apps() {
     let rows = vec![DesiredAppEvidence {
+        moving_copies: Vec::new(),
         app: "db-a".into(),
         namespace: "pg".into(),
         desired_replicas: 1,
@@ -92,7 +93,10 @@ fn desired_apps() {
         volume_home_away: None,
         unschedulable: None,
         volume_homes: Vec::new(),
+        managed_volumes: Vec::new(),
+        stopped: false,
         rollout_failed: None,
+        rollout_waiting_on: Vec::new(),
         owner: Some("db-failover".into()),
         cpu_autoscale: None,
     }];
@@ -165,6 +169,7 @@ fn events() {
             app: Some("db-a".into()),
             namespace: Some("pg".into()),
             node: Some("node-2".into()),
+            recorder: None,
             action: None,
             principal: None,
             source_address: None,
@@ -198,6 +203,10 @@ fn event_kinds_and_severities() {
         EventKind::Refusal,
         EventKind::Placement,
         EventKind::Autoscale,
+        EventKind::Cordon,
+        EventKind::OrphanedWorkload,
+        EventKind::Drain,
+        EventKind::Move,
     ];
     let severities = [
         EventSeverity::Info,

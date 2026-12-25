@@ -177,7 +177,7 @@ pub struct TimelineEntry {
     /// The app's namespace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
-    /// The node that recorded it.
+    /// The node it's about; `reference` names the one that recorded it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     /// Who asked for it, for an audited action.
@@ -196,12 +196,19 @@ pub struct TimelineEntry {
     /// Where to find the record: `event <node>#<sequence>`, `audit
     /// <node>#<sequence>` or `deploy <node>#<id>`.
     pub reference: String,
+    /// The node that recorded it and its place in that node's record. One
+    /// node's entries within a second sort by these (#3170): timestamps are
+    /// whole seconds, and the position says which came first.
+    #[serde(skip)]
+    recorded: (Option<String>, u64),
 }
 
 impl TimelineEntry {
     /// An entry from a node's event.
     pub fn from_event(event: &ClusterEvent) -> Self {
         let node = event.node.clone();
+        // A node's own answer leaves `recorder` empty; its events are its own.
+        let recorder = event.recorder.clone().or_else(|| node.clone());
         let mut details = event.details.clone();
         let author_text = take_author_text(event.action.as_deref(), &mut details);
         TimelineEntry {
@@ -219,10 +226,11 @@ impl TimelineEntry {
             message: message(&event.message),
             reference: format!(
                 "event {}#{}",
-                node.as_deref().unwrap_or("?"),
+                recorder.as_deref().unwrap_or("?"),
                 event.sequence
             ),
             node,
+            recorded: (recorder, event.sequence),
         }
     }
 
@@ -249,6 +257,7 @@ impl TimelineEntry {
                 record.node.as_deref().unwrap_or("?"),
                 record.sequence
             ),
+            recorded: (record.node.clone(), record.sequence),
         }
     }
 
@@ -590,14 +599,26 @@ pub fn timeline(inputs: Inputs, scope: &Scope<'_>) -> Answer<TimelineData> {
         )),
     }
 
-    // Newest first, so the limit and the byte budget drop the oldest.
+    // Newest first, so the limit and the byte budget drop the oldest. Within
+    // a second, one recorder's entries of one source keep the order it
+    // recorded them in (#3170), whichever nodes they're about; two
+    // recorders' have no knowable order, so they're listed recorder by
+    // recorder.
     entries.sort_by(|left, right| {
-        (right.timestamp, &right.node, right.source, &right.reference).cmp(&(
-            left.timestamp,
-            &left.node,
-            left.source,
-            &left.reference,
-        ))
+        (
+            right.timestamp,
+            &right.recorded.0,
+            right.source,
+            right.recorded.1,
+            &right.reference,
+        )
+            .cmp(&(
+                left.timestamp,
+                &left.recorded.0,
+                left.source,
+                left.recorded.1,
+                &left.reference,
+            ))
     });
     let omitted = entries.len().saturating_sub(scope.limit);
     entries.truncate(scope.limit);
@@ -734,6 +755,7 @@ fn deploy_entry(
         author_text: None,
         message: message(&format!("deploy {} of {} {result}", row.id.0, row.image)),
         reference: format!("deploy {node}#{}", row.id.0),
+        recorded: (Some(node.to_string()), row.id.0),
     }
 }
 
@@ -862,6 +884,12 @@ impl fmt::Display for TimelineReport {
     }
 }
 
+/// `data` as the table `relish timeline` prints.
+#[cfg(test)]
+pub(crate) fn render_table(data: &TimelineData) -> String {
+    TimelineReport(data.clone()).to_string()
+}
+
 /// `relish timeline`: the same merge, for a person.
 pub async fn human(
     args: &TimelineArgs,
@@ -929,6 +957,7 @@ mod tests {
             app: Some("web".to_string()),
             namespace: Some("default".to_string()),
             node: Some(node.to_string()),
+            recorder: None,
             action: None,
             principal: None,
             source_address: None,
@@ -1006,6 +1035,9 @@ mod tests {
                     history,
                     warnings: Vec::new(),
                     spec_redaction: Default::default(),
+                    rollouts: Vec::new(),
+                    rollout_in_flight: None,
+                    rollout_waiting_on: Vec::new(),
                 })
             }),
         }
@@ -1088,6 +1120,41 @@ mod tests {
         let redactions = answer.data.redactions.unwrap();
         assert_eq!(redactions.count("ipv4_address"), 2);
         assert_eq!(redactions.count("node_address"), 1);
+    }
+
+    /// The leader records a move's end (about its target, "z") and then the
+    /// drain's end (about the drained node, "b") in one second (#3170).
+    /// Newest first, the drain comes first, whichever nodes they're about,
+    /// and sequence 10 is newer than 9 although "10" sorts before "9".
+    #[test]
+    fn one_recorders_events_in_one_second_keep_the_order_it_recorded_them() {
+        let recorded = |sequence: u64, about: &str| {
+            let mut event = event(sequence, NOW - 10, about, EventKind::Placement);
+            event.recorder = Some("leader".to_string());
+            event
+        };
+        let answer = timeline(
+            inputs(
+                vec![recorded(9, "z"), recorded(10, "b"), recorded(11, "b")],
+                Vec::new(),
+                None,
+            ),
+            &scope(None, DEFAULT_ENTRIES),
+        );
+        let order: Vec<(&str, Option<&str>)> = answer
+            .data
+            .entries
+            .iter()
+            .map(|entry| (entry.reference.as_str(), entry.node.as_deref()))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("event leader#11", Some("b")),
+                ("event leader#10", Some("b")),
+                ("event leader#9", Some("z")),
+            ]
+        );
     }
 
     #[test]

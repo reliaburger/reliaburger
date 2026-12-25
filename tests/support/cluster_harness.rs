@@ -18,6 +18,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+#[path = "process_scratch.rs"]
+mod process_scratch;
+
 use reliaburger::bun::agent::InstanceStatus;
 use reliaburger::bun::agent::{AgentCommand, BunAgent};
 use reliaburger::bun::api;
@@ -39,7 +42,7 @@ use tokio_util::sync::CancellationToken;
 /// hundreds of milliseconds (#809): with 32 copies of `job_runs_to_completion`
 /// beside 100 busy loops and 12 flushing loops on a 12-core Mac, half the runs
 /// missed the old 3 s, and whole runs took up to 13.3 s. Thirty seconds is
-/// the bound `bun_process::WAIT` gives a real Bun. A job that never runs
+/// more than twice the worst of those. A job that never runs
 /// still fails, later, naming the state it was stuck in.
 pub const JOB_COMPLETION_WAIT: Duration = Duration::from_secs(30);
 
@@ -87,12 +90,14 @@ impl TestHarness {
         let event_store = Arc::new(RwLock::new(reliaburger::bun::events::EventStore::new()));
         agent.set_event_store(Arc::clone(&event_store));
 
-        let jobs = tempfile::tempdir().unwrap();
-        let runner = agent.delegated_task_runner(jobs.path()).unwrap();
+        // Not a `TempDir`: the agent and the leader loop outlive the
+        // harness, and wrote the tasks again after it was deleted (#3039).
+        let jobs = process_scratch::process_scratch_dir();
+        let runner = agent.delegated_task_runner(&jobs).unwrap();
         let node = reliaburger::bun::task_array_node::TaskArrayNode::new(
             reliaburger::bun::task_array_node::TaskArrayNodeConfig {
                 audit_dir: None,
-                root: jobs.path().join("tasks"),
+                root: jobs.join("tasks"),
                 policy: reliaburger::config::process_workloads::ProcessWorkloadsConfig {
                     allowed_binaries: ["/bin/echo", "/bin/false", "/bin/sh", "/usr/bin/true"]
                         .into_iter()
@@ -113,7 +118,7 @@ impl TestHarness {
                 Duration::from_millis(20),
                 Duration::from_secs(30),
             )
-            .with_storage(jobs.path())
+            .with_storage(&jobs)
             .await
             .unwrap(),
         );
@@ -172,7 +177,6 @@ impl TestHarness {
         let server_shutdown = shutdown.clone();
 
         let server_task = tokio::spawn(async move {
-            let _jobs = jobs;
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
                     server_shutdown.cancelled().await;
@@ -240,7 +244,10 @@ impl TestHarness {
         options: &LogOptions,
         minimum_lines: usize,
     ) -> String {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        // A hang guard: a shell spawn and its log capture take milliseconds,
+        // but each runs a process and writes a file on a host that may be
+        // busy, and the failure is lines that never come (#2955).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             if let Ok(logs) = self.client.logs(app_name, "default", options).await
                 && logs.lines().count() >= minimum_lines

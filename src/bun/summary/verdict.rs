@@ -35,6 +35,9 @@ pub const ADDRESSES_HINT: &str = "relish addresses";
 pub const PROPOSALS_HINT: &str = "relish proposal list";
 pub const LEASES_HINT: &str = "relish lease list";
 pub const WTF_HINT: &str = "relish wtf";
+/// Where `relish status` sends a reader about a sidecar that's down
+/// (#1315): the instance list shows each one under its instance.
+pub const INSTANCES_HINT: &str = "relish apps --instances";
 
 /// Every command `relish status` can suggest, on a line or as a `next`
 /// step.
@@ -51,6 +54,7 @@ pub const HINTS: &[&str] = &[
     PROPOSALS_HINT,
     LEASES_HINT,
     WTF_HINT,
+    INSTANCES_HINT,
 ];
 
 /// The cluster's verdict: `healthy`, `degraded` (something needs looking
@@ -207,16 +211,12 @@ pub fn section_lines(summary: &ClusterSummary) -> Vec<Line> {
             usage_line(usage, now)
         }),
         section_line("apps", &summary.apps, summary.scoped, apps_line),
-        section_line("instances", &summary.instances, summary.scoped, |i| {
-            quiet(
-                "instances",
-                format!(
-                    "{} of {} running",
-                    grouped(i.running.into()),
-                    grouped(i.desired.into())
-                ),
-            )
-        }),
+        section_line(
+            "instances",
+            &summary.instances,
+            summary.scoped,
+            instances_line,
+        ),
         section_line("jobs", &summary.jobs, summary.scoped, jobs_line),
         section_line("logs", &summary.logs, summary.scoped, |logs| {
             logs_line(logs, now)
@@ -350,17 +350,15 @@ fn nodes_line(nodes: &crate::bun::summary::NodesSection) -> Line {
         "{} alive, {} suspect, {} dead",
         nodes.alive, nodes.suspect, nodes.dead
     );
-    // A summary that doesn't say whose cordon it is (one from a leader that
-    // predates #2119) still shows the count rather than dropping it.
-    let unattributed = nodes
-        .cordoned
-        .saturating_sub(nodes.cordoned_by_upgrade)
-        .saturating_sub(nodes.cordoned_by_os_rollout);
+    // One count per cordon reason (#2106): a node cordoned for two reasons
+    // shows under both, so each owner can see what it holds.
     for (count, what) in [
         (nodes.left, "left"),
+        (nodes.cordoned_by_operator, "cordoned by an operator"),
+        (nodes.cordoned_by_drain, "cordoned by a drain"),
         (nodes.cordoned_by_upgrade, "cordoned by the bun upgrade"),
         (nodes.cordoned_by_os_rollout, "cordoned by the OS rollout"),
-        (unattributed, "cordoned"),
+        (nodes.cordoned_by_fault, "cordoned by a node-drain fault"),
         (nodes.disk_pressure, "under disk pressure"),
     ] {
         if count > 0 {
@@ -526,6 +524,32 @@ fn usage_line(usage: &crate::bun::summary::UsageSection, now_ms: u64) -> Line {
             quiet("usage", text)
         }
     }
+}
+
+/// The instances line: running against wanted, then the sidecars beside
+/// them (#1315). A sidecar that's down is a problem (maintainer, 19 Dec
+/// 2026): its app still runs, but whatever the sidecar does for it (a
+/// proxy, a log shipper) doesn't happen meanwhile, so the cluster isn't
+/// healthy.
+fn instances_line(instances: &crate::bun::summary::InstancesSection) -> Line {
+    let mut text = format!(
+        "{} of {} running",
+        grouped(instances.running.into()),
+        grouped(instances.desired.into())
+    );
+    if instances.sidecars_running == 0 && instances.sidecars_down == 0 {
+        return quiet("instances", text);
+    }
+    let _ = write!(
+        text,
+        "; {} sidecars running",
+        grouped(instances.sidecars_running.into())
+    );
+    if instances.sidecars_down == 0 {
+        return quiet("instances", text);
+    }
+    let _ = write!(text, ", {} down", grouped(instances.sidecars_down.into()));
+    flagged("instances", text, Mark::Problem, Some(INSTANCES_HINT))
 }
 
 pub(crate) fn apps_line(apps: &crate::bun::summary::AppsSection) -> Line {

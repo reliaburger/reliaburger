@@ -85,6 +85,9 @@ impl std::fmt::Display for ReplicaChoice {
             score.stability,
             self.candidates,
         )?;
+        if score.updated > 0 {
+            write!(f, "; already on the OS rollout's target")?;
+        }
         match &self.runner_up {
             Some((node, replicas, total)) => write!(
                 f,
@@ -553,6 +556,7 @@ mod tests {
             allocated: Resources::default(),
             labels,
             ready: true,
+            cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
             app_replicas: Default::default(),
             uptime_secs: 86400,
@@ -2017,6 +2021,7 @@ mod properties {
             ),
             labels: BTreeMap::new(),
             ready: true,
+            cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
             app_replicas: HashMap::new(),
             uptime_secs: 86400,

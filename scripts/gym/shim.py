@@ -28,10 +28,14 @@ installed script names the program and the real binary (`GYM_SHIM_AS`,
 
 Two things only the "slow under load" scenarios need (#1679, design 2):
 
-- On Reliaburger the solver holds a second token for its sandbox,
-  `RELIABURGER_STAGING_TOKEN`. A call made with it (`--token`, or as
-  `RELIABURGER_TOKEN`) is recorded with `"token": "staging"`, and the
-  token's value never reaches the log: the argv names the variable instead.
+- On Reliaburger the solver holds two more tokens for its sandbox: a
+  person's, `RELIABURGER_STAGING_TOKEN`, which deploys and scales there, and
+  its own agent token with the fault grant (#2845),
+  `RELIABURGER_STAGING_CHAOS_TOKEN`, which injects and clears faults there
+  as the agent. `relish-staging` picks the right one for each command. A
+  call made with either (`--token`, or as `RELIABURGER_TOKEN`) is recorded
+  with `"token": "staging"` or `"token": "staging-agent"`, and neither
+  token's value reaches the log: the argv names the variable instead.
 - On k3s the solver may `curl` the lab's Prometheus, which the shim records
   like `kubectl` and runs only when it's a read (a GET or HEAD, no body, no
   upload, no output file) of a URL under `PROMETHEUS_URL`. Anything else is
@@ -252,22 +256,36 @@ def serve_mcp(real, argv, log_path, stdin=None, stdout=None, program="relish", e
 
 
 STAGING_TOKEN = "RELIABURGER_STAGING_TOKEN"
+STAGING_CHAOS_TOKEN = "RELIABURGER_STAGING_CHAOS_TOKEN"
+# How a call made with each sandbox token is labelled in the log.
+STAGING_LABELS = {STAGING_TOKEN: "staging", STAGING_CHAOS_TOKEN: "staging-agent"}
 
 
 def staging_token_used(argv, env):
-    """`argv` with the staging token's value replaced by its variable's name,
-    and whether the call used it (by `--token` or as RELIABURGER_TOKEN)."""
-    token = env.get(STAGING_TOKEN)
-    if not token:
-        return list(argv), False
-    used = env.get("RELIABURGER_TOKEN") == token
-    shown = []
-    for argument in argv:
-        if token in argument:
-            used = True
-            argument = argument.replace(token, f"${STAGING_TOKEN}")
-        shown.append(argument)
+    """`argv` with each sandbox token's value replaced by its variable's
+    name, and the label of the one the call used (by `--token` or as
+    RELIABURGER_TOKEN), or None."""
+    shown, used = list(argv), None
+    for variable, label in STAGING_LABELS.items():
+        token = env.get(variable)
+        if not token:
+            continue
+        if env.get("RELIABURGER_TOKEN") == token:
+            used = label
+        for index, argument in enumerate(shown):
+            if token in argument:
+                used = label
+                shown[index] = argument.replace(token, f"${variable}")
     return shown, used
+
+
+def redact_staging_tokens(text, env):
+    """`text` with every sandbox token's value replaced by its variable's name."""
+    for variable in STAGING_LABELS:
+        token = env.get(variable)
+        if token:
+            text = text.replace(token, f"${variable}")
+    return text
 
 
 # curl's flags that write a file here or read a config: a Prometheus read
@@ -317,7 +335,7 @@ def main(argv):
         return serve_mcp(real, argv, log_path, program=program, env=env)
     started = time.time()
     clock = time.monotonic()
-    shown, staging = staging_token_used(argv, env) if program == "relish" else (argv, False)
+    shown, staging = staging_token_used(argv, env) if program == "relish" else (argv, None)
     refused = curl_refusal(argv, env) if program == "curl" else None
     if refused:
         message = f"gym: {refused}\n"
@@ -327,17 +345,16 @@ def main(argv):
     completed = subprocess.run(
         [real, *argv], capture_output=True, text=True, errors="replace", check=False, env=env
     )
-    secret = env.get(STAGING_TOKEN) if staging else None
     record(
         log_path,
         shown,
         completed.returncode,
-        completed.stdout.replace(secret, f"${STAGING_TOKEN}") if secret else completed.stdout,
-        completed.stderr.replace(secret, f"${STAGING_TOKEN}") if secret else completed.stderr,
+        redact_staging_tokens(completed.stdout, env) if staging else completed.stdout,
+        redact_staging_tokens(completed.stderr, env) if staging else completed.stderr,
         started,
         time.monotonic() - clock,
         program=program,
-        token="staging" if staging else None,
+        token=staging,
     )
     sys.stdout.write(completed.stdout)
     sys.stderr.write(completed.stderr)
@@ -353,13 +370,21 @@ def install(bin_dir, real_relish, python=sys.executable):
         f'exec "{python}" "{os.path.abspath(__file__)}" "$@"\n'
     )
     script.chmod(0o755)
-    # `relish` with the sandbox's token, for the "slow under load"
+    # `relish` with the sandbox's tokens, for the "slow under load"
     # scenarios: Claude Code's `Bash(relish *)` rule doesn't match a
     # command that expands `$RELIABURGER_STAGING_TOKEN`, and refuses it.
+    # Faults, and the lease an agent needs to inject one, go with the
+    # agent's own fault-grant token when the run has one (#2845); deploys
+    # and scaling with the person's.
     staging = bin_dir / "relish-staging"
     staging.write_text(
         "#!/bin/sh\n"
-        'exec "$(dirname "$0")/relish" --token "$RELIABURGER_STAGING_TOKEN" "$@"\n'
+        'token="$RELIABURGER_STAGING_TOKEN"\n'
+        'case "$1" in\n'
+        '  fault|agent) [ -n "$RELIABURGER_STAGING_CHAOS_TOKEN" ] && '
+        'token="$RELIABURGER_STAGING_CHAOS_TOKEN" ;;\n'
+        'esac\n'
+        'exec "$(dirname "$0")/relish" --token "$token" "$@"\n'
     )
     staging.chmod(0o755)
     return {"GYM_REAL_RELISH": str(real_relish)}

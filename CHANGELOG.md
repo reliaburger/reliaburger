@@ -11,6 +11,74 @@ This file is the short version. The longer records are:
 - [docs/releasing.md](docs/releasing.md#compatibility-before-100), for the full upgrade steps between each pair of releases;
 - the [GitHub release pages](https://github.com/reliaburger/reliaburger/releases), for the binaries and every merged pull request.
 
+## [Unreleased] - 0.4.1
+
+Planned maintenance: cordon, drain and uncordon a node, move an app and its volume to another node, OS rollouts that drain before they reboot, and one availability budget per app that rollouts, drains and moves all spend.
+
+Not released yet: this is what the train carries.
+
+### Upgrading
+
+- 0.4.1 moves the wire protocol from 64 to 65 and the state format from 80 to 81 (65/81), once for the whole release, so a 0.4.0 cluster can't roll onto it in place: nodes refuse 64/80 peers and data directories, and a 0.4.0 leader refuses `relish upgrade start v0.4.1`. Export the old cluster's configuration with `relish cluster export`, start a fresh cluster and import it, after the checks in [upgrading from 0.4.0](docs/releasing.md#upgrading-from-040). A cluster on a `release-0-4-1` nightly needs a fresh cluster too.
+- Appliances: reinstall machines on the 0.4.1 OS image with `relish netboot` and `relish machines claim`. 0.4.0's `relish os upgrade` refuses an image with other cluster formats. `--wipe` no longer covers a disk that holds a node's data without a yes at the terminal ([#3023](https://github.com/reliaburger/reliaburger/issues/3023)).
+- `[deploy] max_surge` and `max_unavailable` now count across the whole app, not per node, and drains and cold moves spend the same `max_unavailable`. With the defaults (1 and 0) rollouts behave as before; with larger numbers several nodes roll at once ([#1776](https://github.com/reliaburger/reliaburger/issues/1776)).
+- OS rollouts take longer and can pause: each node drains before its reboot, and a drain unfinished after 30 minutes pauses the rollout. `relish os resume --skip-drain NODE` reboots that node anyway ([#661](https://github.com/reliaburger/reliaburger/issues/661)).
+- A Bun upgrade no longer drains: its cordon keeps new work off the node and leaves running work alone. Run `relish drain` first if you want the node empty.
+- `relish history -o json` prints an object (`history`, `rollouts`, `in_flight`, `waiting_on`) where 0.4.0 printed a list, and `GET /v1/deploys/history` carries the same ([#3077](https://github.com/reliaburger/reliaburger/issues/3077), [#3082](https://github.com/reliaburger/reliaburger/issues/3082)).
+- Moving a volume needs node certificates; `[security] allow_insecure_volume_transfer = true` on every node lifts that for development only. A move carries file contents and modes, not setuid or setgid bits, extended attributes, ACLs or modification times ([#657](https://github.com/reliaburger/reliaburger/issues/657)).
+- If a node's firewall perimeter never loads, a launch that publishes a port inside `port_range` fails after 30 seconds, where 0.4.0 ran it with a warning ([#2537](https://github.com/reliaburger/reliaburger/issues/2537)).
+- Servers you set up yourself: set `vm.compact_unevictable_allowed=0`; Bun warns at start when it's 1 ([#3012](https://github.com/reliaburger/reliaburger/issues/3012)).
+
+### Added
+
+- `relish cordon NODE`, `relish drain NODE` and `relish uncordon NODE`. A cordoned node gets no new work; a drain starts each restartable replica's replacement elsewhere before it stops the old one, requeues replayable job chunks, lists what can't move with the reason, and leaves the node cordoned. `--force` stops what's blocked and says so; a timeout tears nothing down; a new leader carries a drain on. `relish drain status` shows it, and cordons and drains name who set them ([#656](https://github.com/reliaburger/reliaburger/issues/656), [#2106](https://github.com/reliaburger/reliaburger/issues/2106), [#3098](https://github.com/reliaburger/reliaburger/issues/3098)).
+- `relish move NAMESPACE/APP --to NODE` moves a replica to another node, with `move status`, `move cancel` and `move resolve`. A move record in the council, an ownership epoch per replica and a fence on each node keep the replica on at most one node. Managed volumes (plain directory, loop-ext4, Btrfs) travel with it, each file checked by SHA-256, and the source keeps its copy as a tombstone for a day ([#657](https://github.com/reliaburger/reliaburger/issues/657)).
+- `relish drain --move-volumes` moves apps with a managed volume cold instead of leaving them to block the drain. Off by default ([#657](https://github.com/reliaburger/reliaburger/issues/657)).
+- A cold move's copy slower than 64 KiB a second, or a source hashing slower than 64 KiB or one file a second, is cancelled before activation and the source runs the replica again ([#3138](https://github.com/reliaburger/reliaburger/issues/3138)).
+- OS rollouts drain each node before its reboot and reboot it once nothing that moves is left; the scheduler prefers nodes already on the new OS while a rollout runs. `relish drain status -o json` says whose drain it is, and `relish drain status`, `relish wtf` and the timeline read a rollout's drain as the rollout's ([#661](https://github.com/reliaburger/reliaburger/issues/661)).
+- `relish wtf` shows each cordon and drain, warns about a drain that's blocked, timed out or holding forced stops, and follows a drain's cold moves. `relish timeline` and `GET /v1/events` have `cordon`, `drain` and `move` event kinds, and the scheduler's drain decisions are rules ([#656](https://github.com/reliaburger/reliaburger/issues/656), [#659](https://github.com/reliaburger/reliaburger/issues/659)).
+- `relish volumes` lists every managed volume on every node, and `relish volumes delete APP PATH` removes one after asking. `relish wtf` warns about a volume no app claims ([#2121](https://github.com/reliaburger/reliaburger/issues/2121)).
+- An agent token can carry a fault grant (`relish token create --agent --faults`): one namespace, workload faults only, 5 to 15 minutes each, only while the agent holds a live lease. `relish agent fault inject` and `clear`, and `relish mcp --chaos`, use it ([#2845](https://github.com/reliaburger/reliaburger/issues/2845), [#2846](https://github.com/reliaburger/reliaburger/issues/2846)).
+- Sidecars get their app's egress allowlist from the moment they start, keep the network until they've exited, and take their own `stop_signal`, `stop_grace`, `pre_stop` and health check. A sidecar that's down makes `relish status` read DEGRADED ([#1315](https://github.com/reliaburger/reliaburger/issues/1315), [#3089](https://github.com/reliaburger/reliaburger/issues/3089)).
+- `relish lint` and `apply` warn when a health check that can restart an app looks like a dependency check ([#2971](https://github.com/reliaburger/reliaburger/issues/2971)).
+- `bun retire` removes a stopped node's pinned eBPF hooks, `bun cleanup --orphans` removes the ones a deleted data directory left behind, and `relish setup --ssh --remove` runs it ([#3033](https://github.com/reliaburger/reliaburger/issues/3033), [#3055](https://github.com/reliaburger/reliaburger/issues/3055)).
+- An orphaned host workload that Bun kills at start, or refuses to, is an `orphaned-workload` event, and a refusal is a critical `relish wtf` finding ([#3102](https://github.com/reliaburger/reliaburger/issues/3102)).
+
+### Changed
+
+- The leader runs every rollout within one budget for the whole app, held in the council; a newer spec carries the steps in flight over, and the council keeps a summary of each ended rollout instead of every step ([#1776](https://github.com/reliaburger/reliaburger/issues/1776), [#3077](https://github.com/reliaburger/reliaburger/issues/3077), [#3081](https://github.com/reliaburger/reliaburger/issues/3081)).
+- One cordon record per node, in the council, replaces the three ways a node used to be cordoned (upgrade, OS rollout, node-drain fault) ([#2106](https://github.com/reliaburger/reliaburger/issues/2106)).
+- The audit log records a call a follower forwards to the leader once, on the leader, with `forwarded_from` and `forwarded_to` ([#3143](https://github.com/reliaburger/reliaburger/issues/3143)).
+- The firewall perimeter drops only the host ports Reliaburger has published inside `port_range`, not the whole range ([#2537](https://github.com/reliaburger/reliaburger/issues/2537)).
+- A short runc job makes no full Btrfs commit where it made 13, and container network setup runs 7 owned commands instead of 21 ([#2628](https://github.com/reliaburger/reliaburger/issues/2628), [#925](https://github.com/reliaburger/reliaburger/issues/925)).
+- The appliance has no spare consoles, masks Ctrl-Alt-Del, limits SysRq to the recovery keys and logs its network link at every boot ([#2279](https://github.com/reliaburger/reliaburger/issues/2279)).
+- A retried first deploy replaces replicas that never became ready in place, instead of needing room for two ([#2951](https://github.com/reliaburger/reliaburger/issues/2951)).
+
+### Fixed
+
+- Restarting Bun on a rootful cgroup v2 node with eBPF no longer kills its host `exec` and `script` apps and exits once: the process runtime reports a host app's own cgroup, so the restarted Bun adopts it ([#3202](https://github.com/reliaburger/reliaburger/issues/3202)).
+- Bun's locked code stays in memory: the appliance and the quickstart guest set `vm.compact_unevictable_allowed=0` and Bun's code is aligned to 2 MiB, after 0.4.0's known agent-loop stall ([#3012](https://github.com/reliaburger/reliaburger/issues/3012)).
+- `relish scale`, and `relish set env` with no real change, no longer roll every running replica of an app whose file named no namespace ([#3114](https://github.com/reliaburger/reliaburger/issues/3114)).
+- `relish netboot --wipe` asks before wiping a disk that holds a node's data, and a declined node boots its own disk ([#3023](https://github.com/reliaburger/reliaburger/issues/3023)).
+- A machine added with `relish machines claim` (no `--create`) or `relish image seed` gets the cluster's operator key, so it takes Bun upgrades ([#3101](https://github.com/reliaburger/reliaburger/issues/3101)).
+- Ingress: a backend that answers before the request body has finished reaches the client instead of a 502, and its connection doesn't go back to the keep-alive pool ([#2980](https://github.com/reliaburger/reliaburger/issues/2980), [#3053](https://github.com/reliaburger/reliaburger/issues/3053)).
+- The fault list and the cluster summary honour a token's `[permission]` app list ([#2986](https://github.com/reliaburger/reliaburger/issues/2986), [#3019](https://github.com/reliaburger/reliaburger/issues/3019)).
+- A host workload whose owner died no longer makes Bun crash-loop at start: Bun stops it through its own cgroup leaf and starts it again ([#3070](https://github.com/reliaburger/reliaburger/issues/3070), [#3086](https://github.com/reliaburger/reliaburger/issues/3086)).
+- The process runtime releases the service a failed scale-up leaves empty, and counts a stop of an instance it never started as stopped ([#3162](https://github.com/reliaburger/reliaburger/issues/3162)).
+- `relish logs-search` reads `s3://` and `gs://` archives ([#3069](https://github.com/reliaburger/reliaburger/issues/3069)).
+- `relish timeline` keeps the order a node recorded its events in within one second ([#3170](https://github.com/reliaburger/reliaburger/issues/3170)).
+- `relish wtf` no longer calls crash-loop evidence unknown when a node's event ring is full, and names an API listener that misses the node's advertise address ([#3004](https://github.com/reliaburger/reliaburger/issues/3004), [#3032](https://github.com/reliaburger/reliaburger/issues/3032)).
+- `relish test`: test apps listen on ports 2000–4999, outside every ephemeral range, and cleanup no longer fails with a 500 when the lease reaper cleans the same lease ([#3165](https://github.com/reliaburger/reliaburger/issues/3165), [#3117](https://github.com/reliaburger/reliaburger/issues/3117)).
+- `relish dev create` no longer hangs at "starting bun agents" ([#2975](https://github.com/reliaburger/reliaburger/issues/2975)); `relish agent source` sees code below a file's first `#[cfg(test)]` ([#3024](https://github.com/reliaburger/reliaburger/issues/3024)); on macOS a one-shot exec of a missing program reports the start failure under load ([#3074](https://github.com/reliaburger/reliaburger/issues/3074)).
+- Release tooling and flakes: tests fail if they leave anything in `$TMPDIR` or a process behind, test ports are leased, the power-cut lanes link with LLD in their VM, the discovery reboot lane no longer compares a backend's health, and a lib-only test build compiles the crate once ([#3145](https://github.com/reliaburger/reliaburger/issues/3145), [#3150](https://github.com/reliaburger/reliaburger/issues/3150), [#3151](https://github.com/reliaburger/reliaburger/issues/3151), [#3030](https://github.com/reliaburger/reliaburger/issues/3030), [#3078](https://github.com/reliaburger/reliaburger/issues/3078), [#3198](https://github.com/reliaburger/reliaburger/issues/3198), [#3200](https://github.com/reliaburger/reliaburger/issues/3200), [#3190](https://github.com/reliaburger/reliaburger/issues/3190)).
+
+### Known issues
+
+- A cold move copies the whole volume while the replica is stopped: there's no pre-copy, so a large volume means a long outage for that replica ([#3149](https://github.com/reliaburger/reliaburger/issues/3149), [#3142](https://github.com/reliaburger/reliaburger/issues/3142)).
+- Cold-move progress: a retried import can be cancelled as stalled ([#3175](https://github.com/reliaburger/reliaburger/issues/3175)), a volume of many empty or tiny files can read as stalled ([#3176](https://github.com/reliaburger/reliaburger/issues/3176)), and `relish move status` shows no progress while the source hashes ([#3178](https://github.com/reliaburger/reliaburger/issues/3178), [#3179](https://github.com/reliaburger/reliaburger/issues/3179)).
+- `relish os resume --skip-drain NODE` outlives the drain it was for, so a node whose update fails and is retried skips its next drain too ([#3197](https://github.com/reliaburger/reliaburger/issues/3197)).
+- A drain restarted by a new leader logs its node's cordon again in the timeline ([#3206](https://github.com/reliaburger/reliaburger/issues/3206)), and the `placement.drain_moved` rule attributes a scale-in's stop on a draining node to the drain ([#3194](https://github.com/reliaburger/reliaburger/issues/3194)).
+
 ## [0.4.0] - 2026-12-18
 
 The front door: ACME certificates for the ingress, an ingress address that fails over between nodes without a load balancer, and health checks that tell starting, readiness and restart apart. [Release page](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.0), [release log](docs/release-log.md#040-the-front-door).

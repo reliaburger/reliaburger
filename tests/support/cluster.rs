@@ -114,6 +114,22 @@ pub async fn wait_for_leader<N: Borrow<CouncilNode>>(
     }
 }
 
+/// Wait until `node`, a council that has just initialised itself as its
+/// only voter, leads. That takes milliseconds, but a busy host can stretch
+/// it, so the bound is a minute and only catches a council that never
+/// elects (#2955). Missing it panics here, rather than surfacing later as a
+/// confusing refused write.
+pub async fn wait_until_leading(node: &CouncilNode) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !node.is_leader().await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the single-voter council never became leader"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // In-memory council fixture
 // ---------------------------------------------------------------------------
@@ -165,6 +181,18 @@ pub fn fast_council_config() -> CouncilConfig {
         election_timeout_max_ms: 400,
         snapshot_threshold: 1000,
         max_in_snapshot_log_to_keep: 500,
+    }
+}
+
+/// Raft timings for a test that asserts no election happens. A heartbeat
+/// starved for a few hundred milliseconds on a busy or instrumented host
+/// ends a sub-second election timeout, and the election it starts is
+/// legitimate; one to two seconds leaves room for that (#2801, #2955).
+pub fn stable_council_config() -> CouncilConfig {
+    CouncilConfig {
+        election_timeout_min_ms: 1000,
+        election_timeout_max_ms: 2000,
+        ..fast_council_config()
     }
 }
 
@@ -278,14 +306,12 @@ pub struct WiredNodeOptions {
     pub seeds: Vec<SocketAddr>,
     /// Cancelling this token stops the node.
     pub shutdown: CancellationToken,
-    /// Prefix of the node's temp data directory, unique per test binary.
-    /// Ignored when `data_root` is set.
-    pub data_dir_prefix: &'static str,
     /// A directory the test owns (a fresh temporary directory per test).
     /// The node keeps its data in `data_root/name`, so no other test or
-    /// earlier run shares it. `None` uses
-    /// `$TMPDIR/{data_dir_prefix}-{name}-{gossip_port}`.
-    pub data_root: Option<PathBuf>,
+    /// earlier run shares it, and it goes when the test removes the root.
+    /// Nodes once defaulted to `$TMPDIR/<prefix>-<name>-<port>`, which
+    /// nothing removed (#3039).
+    pub data_root: PathBuf,
     pub stale_report_timeout_secs: u64,
     /// How long the leader holds a stale-but-alive node's placements.
     /// `None` uses the node default.
@@ -355,8 +381,62 @@ pub struct WiredNode {
     /// the leader. A test degrades a subsystem here to drain the node, as
     /// `relish fault node-drain` does.
     pub readiness: reliaburger::bun::readiness::ReadinessTracker,
+    /// The node's task-array service, whose leader view holds each node's
+    /// live job-chunk count.
+    pub task_arrays: Arc<reliaburger::bun::task_array_leader::TaskArrayService>,
+    /// The roster the node's API keeps, live and down members, which says
+    /// whether a node has gone.
+    pub known_members: reliaburger::bun::api::KnownMembers,
     pub _runtime: runtime::ClusterRuntime,
     pub _tasks: TestTasks,
+}
+
+/// How long a dropped [`WiredNode`] waits for its council to stop, as Bun
+/// does before it exits (`COUNCIL_STOP_TIMEOUT` in `src/bin/bun.rs`).
+const COUNCIL_STOP_PATIENCE: Duration = Duration::from_secs(20);
+
+/// A dropped node stops the way Bun does, and has stopped writing into its
+/// data directory by the time the drop returns.
+///
+/// A test's data directory is a `TempDir` declared before its nodes, so it
+/// is removed right after they drop. A task still running then writes into
+/// the directory while it is being removed: the removal fails and leaves
+/// files behind, which the gated suites' leak guard fails on (#3039). The
+/// placement reconciler rewrites `applied-placements.json` and
+/// `move-fence.json` mid-pass, and the council's stop writes the Raft log's
+/// committed pointer after shutdown is cancelled (#3017), so the drop
+/// cancels the node and waits for both. `_tasks` drops after this body
+/// and waits for the agent and the node's other tasks (#3145).
+///
+/// Like [`TestTasks`], this needs Tokio's multi-thread runtime, which every
+/// wired-node test uses.
+impl Drop for WiredNode {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                // A test may have awaited the reconciler already, and a
+                // finished `JoinHandle` mustn't be polled again.
+                if !self.reconciler.is_finished()
+                    && tokio::time::timeout(
+                        reliaburger::bun::agent::shutdown_completion_bound()
+                            + Duration::from_secs(5),
+                        &mut self.reconciler,
+                    )
+                    .await
+                    .is_err()
+                {
+                    self.reconciler.abort();
+                }
+                if !self._runtime.council_stop.wait(COUNCIL_STOP_PATIENCE).await {
+                    eprintln!(
+                        "wired node {}: the council did not stop within {COUNCIL_STOP_PATIENCE:?}",
+                        self.name
+                    );
+                }
+            })
+        });
+    }
 }
 
 /// Start one fully wired node: the same subsystems `bun --cluster` runs.
@@ -367,24 +447,97 @@ pub async fn start_wired_node(options: WiredNodeOptions) -> WiredNode {
         .unwrap_or_else(|error| panic!("cannot start wired node {name}: {error}"))
 }
 
-/// Stand in for an app listening on `port` on this host: accept every
-/// connection to `127.0.0.1:port`, and close it at once, for the rest of
-/// the test process.
+/// The ports this test process stands in for apps on, each with its lease,
+/// from [`listening_port`]. A `std` mutex: nothing holds it across an
+/// `.await`, and the callers are synchronous.
+static LISTENING: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+
+/// How many leased ports [`listening_port`] tries before it gives up.
+const LISTENING_ATTEMPTS: usize = 20;
+
+/// Stand in for an app listening on a port of this test's own, and return
+/// the port: lease one from the test range, bind `127.0.0.1` on it, and
+/// accept every connection and close it at once, for the rest of the test
+/// process. Put the port in the app's config.
 ///
 /// An app with a `port` and no `[health]` is routed only once that port
 /// accepts a connection (#634). The in-process cluster's nodes share one
 /// host, so every replica's check probes the same `127.0.0.1:port`, and one
-/// listener answers for all of them. Calling it again for the same port, or
-/// for a port something else already listens on, changes nothing.
-pub fn listen_on(port: u16) {
-    let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) else {
-        return;
-    };
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            drop(stream);
-        }
-    });
+/// listener answers for all of them.
+///
+/// The port is leased, so no other test, in this run or in another one on
+/// the host, binds it. Tests used to share fixed ports such as 8080, and the
+/// test that bound one first took its stand-in with it when it ended (#3078).
+/// A lease's free-port check can leave its port held by a child process on
+/// macOS (#2597), so a port that won't bind is skipped for a fresh lease.
+pub fn listening_port() -> u16 {
+    for _ in 0..LISTENING_ATTEMPTS {
+        let lease = reliaburger::testkit::ports::reserve_port_block_lease(1)
+            .unwrap_or_else(|error| panic!("cannot lease a port to listen on: {error}"));
+        let port = lease.base;
+        let listener = match std::net::TcpListener::bind(("127.0.0.1", port)) {
+            Ok(listener) => listener,
+            Err(error) if is_port_taken(&error) => continue,
+            Err(error) => panic!("cannot listen on leased port {port}: {error}"),
+        };
+        LISTENING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(port);
+        std::thread::spawn(move || {
+            // The lease lives as long as the listener: the process's life.
+            let _lease = lease;
+            for stream in listener.incoming() {
+                drop(stream);
+            }
+        });
+        return port;
+    }
+    panic!("no leased port would bind after {LISTENING_ATTEMPTS} tries")
+}
+
+/// Check that this test stands in for an app on `port`, which
+/// [`listening_port`] gave it. Panics otherwise: a fixed port in a test's
+/// app config is one another test may hold (#3078).
+pub fn assert_listening(port: u16) {
+    let listening = LISTENING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&port);
+    assert!(
+        listening,
+        "app port {port} isn't one this test got from listening_port(): \
+         a fixed port may be another test's (#3078)"
+    );
+}
+
+/// Ports a wired node binds from its gossip port up: gossip, Raft,
+/// reporting and the API.
+pub const PORTS_PER_WIRED_NODE: u16 = 4;
+
+/// Ports in each wired node's share of [`TEST_WORKLOAD_PORTS`].
+///
+/// [`TEST_WORKLOAD_PORTS`]: reliaburger::testkit::ports::TEST_WORKLOAD_PORTS
+const WIRED_NODE_WORKLOAD_PORTS: u16 = 300;
+
+/// The workload port allocator for the wired node whose gossip port is
+/// `gossip_port`: a 300-port share of the host ports a test Bun hands
+/// workloads, [`TEST_WORKLOAD_PORTS`], outside the lease range. Nodes on
+/// consecutive port blocks, as a test's nodes are, get shares of their own,
+/// so two of a test's nodes never hand out the same port, as they never did
+/// when each took its gossip port + 100 to + 400.
+///
+/// That old range lay inside the lease range, and the allocator probes each
+/// candidate with a bind, so it could hold another test's leased port just
+/// as that test's node bound it (#3079).
+///
+/// [`TEST_WORKLOAD_PORTS`]: reliaburger::testkit::ports::TEST_WORKLOAD_PORTS
+pub fn wired_node_port_allocator(gossip_port: u16) -> PortAllocator {
+    let range = reliaburger::testkit::ports::TEST_WORKLOAD_PORTS;
+    let shares = (range.end - range.start) / WIRED_NODE_WORKLOAD_PORTS;
+    let share = (gossip_port / PORTS_PER_WIRED_NODE) % shares;
+    let start = range.start + share * WIRED_NODE_WORKLOAD_PORTS;
+    PortAllocator::new(start, start + WIRED_NODE_WORKLOAD_PORTS)
 }
 
 /// Whether a node failed to start only because a port in its block was
@@ -410,7 +563,6 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         gossip_port,
         seeds,
         shutdown,
-        data_dir_prefix,
         data_root,
         stale_report_timeout_secs,
         stale_node_grace,
@@ -432,10 +584,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
     let reporting_port = gossip_port + 2;
     let api_port = gossip_port + 3;
 
-    let data_dir = match &data_root {
-        Some(root) => root.join(&name),
-        None => std::env::temp_dir().join(format!("{data_dir_prefix}-{name}-{gossip_port}")),
-    };
+    let data_dir = data_root.join(&name);
     if !keep_data_dir && let Err(error) = clear_fixture_dir(&data_dir) {
         // Starting on whatever is left would hand this node an earlier
         // run's state, and the test would fail somewhere unrelated (#721).
@@ -516,7 +665,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
     let process_runtime = containers.process_runtime();
     let mut agent = BunAgent::with_cluster(
         containers,
-        PortAllocator::new(gossip_port + 100, gossip_port + 400),
+        wired_node_port_allocator(gossip_port),
         cmd_rx,
         agent_shutdown.clone(),
         handle,
@@ -553,6 +702,15 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         })),
         None => task_arrays,
     };
+    // Every API has a task-array service; a test that doesn't pass one gets
+    // the API's own default, made here so the test can read it too (the OS
+    // rollout reads its live job-chunk counts, #661).
+    let custom_task_arrays = task_arrays.is_some();
+    let task_arrays = task_arrays.unwrap_or_else(|| {
+        Arc::new(reliaburger::bun::task_array_leader::TaskArrayService::new(
+            None,
+        ))
+    });
     // The API answers status from the loop's published snapshot, and reads
     // the agent's event ring and deploy history, as Bun does.
     let status_reader = agent.status_reader();
@@ -594,6 +752,12 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         name.clone(),
         shutdown.clone(),
     ));
+    // Bun's leader-only move loop (#657).
+    tasks.push(tokio::spawn(reliaburger::bun::moves::run_move_leader(
+        Arc::clone(&council),
+        membership_rx.clone(),
+        shutdown.clone(),
+    )));
     // Bun's leader-only proposal reaper (#1682).
     tasks.push(reliaburger::bun::proposals::spawn_proposal_reaper(
         Arc::clone(&council),
@@ -633,6 +797,25 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
                 stale_node_grace: stale_node_grace.unwrap_or(Duration::from_secs(
                     ReportingTreeSection::default().stale_node_grace_secs,
                 )),
+                drain_view: {
+                    // As `bun` fills it: the API's members and the node's
+                    // task-array service. A test that passed none has only
+                    // the API's default, which nothing syncs: no node runs
+                    // job chunks, and the view is told so, or the default
+                    // could never vouch for a count and no drain would end.
+                    // The API's own drain route still reads that default, so
+                    // in such a test `relish drain status` over the API never
+                    // says drained while the timeline does. `bun` gives both
+                    // the one synced service.
+                    let view = reliaburger::cluster::orchestrate::DrainView::default();
+                    view.set(
+                        known_members.clone(),
+                        custom_task_arrays.then(|| Arc::clone(&task_arrays)),
+                    );
+                    view
+                },
+                // A plaintext development cluster, opted in (#657).
+                volume_transport: reliaburger::moves::VolumeTransport::InsecureOptIn,
             },
             None,
             Some(Arc::clone(&event_store)),
@@ -650,6 +833,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         );
     }
 
+    reliaburger::moves::serving::set_transfer_policy(&name, insecure_volume_transfer());
     // Placement reconciler: resolves the leader through Raft metrics OR the
     // gossip directory; on worker nodes only the latter exists.
     let reconciler = spawn_placement_reconciler(
@@ -679,6 +863,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
                 allowed_operations: std::collections::BTreeSet::from([
                     reliaburger::testkit::safety::OperationPermission::AlterNodeState,
                     reliaburger::testkit::safety::OperationPermission::InjectWorkloadFaults,
+                    reliaburger::testkit::safety::OperationPermission::InjectAgentWorkloadFaults,
                     reliaburger::testkit::safety::OperationPermission::ProvisionIsolatedWorkloads,
                     reliaburger::testkit::safety::OperationPermission::SaturateCapacity,
                 ]),
@@ -718,9 +903,9 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             None,
             None,
             Some(status_reader.clone()),
-            task_arrays,
+            Some(Arc::clone(&task_arrays)),
         )
-    } else if task_arrays.is_some() {
+    } else if custom_task_arrays {
         api::router_with_upgrade(
             cmd_tx.clone(),
             None,
@@ -736,7 +921,9 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             None,
             None,
             api_port,
-            None,
+            // The node's own ring, so a test can read the timeline back
+            // through the API (#661).
+            Some(Arc::clone(&event_store)),
             None,
             // The leader reads rollout progress from these (#692).
             Some(aggregated_rx.clone()),
@@ -753,7 +940,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             None,
             None,
             None,
-            task_arrays,
+            Some(Arc::clone(&task_arrays)),
         )
     } else {
         api::router_with_upgrade(
@@ -776,7 +963,9 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             // The leader reads rollout progress from these (#692).
             Some(aggregated_rx.clone()),
             "default".to_string(),
-            None,
+            // A source serves its moved volumes under its own name (#657),
+            // as Bun's API knows it.
+            Some(name.clone()),
             reliaburger::bun::build_runner::BuildSettings::with_timeout(900),
             reliaburger::cluster::ClusterHttp::plaintext(),
             5050,
@@ -788,14 +977,19 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             None,
             None,
             Some(status_reader),
-            None,
+            Some(Arc::clone(&task_arrays)),
         )
     };
     let app = match capacity_admission {
         Some(admission) => app.layer(axum::Extension(admission)),
         None => app,
     };
+    let known_members_handle = known_members.clone();
     let app = app.layer(axum::Extension(known_members));
+    // These clusters are plaintext development clusters: they opt in to
+    // moving volumes without node certificates, as `[security]
+    // allow_insecure_volume_transfer` does (#657).
+    let app = app.layer(axum::Extension(insecure_volume_transfer()));
     // Gossip's own counters, read by `/v1/cluster/summary`, as `bun` wires them.
     let app = app.layer(axum::Extension(cluster_runtime.gossip_stats.clone()));
     // The council backup loop's state, read by `/v1/diagnostics` (#2016).
@@ -849,9 +1043,18 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         shutdown: shutdown.clone(),
         agent_shutdown,
         readiness: node_readiness,
+        task_arrays,
+        known_members: known_members_handle,
         _runtime: cluster_runtime,
         _tasks: TestTasks::new(shutdown, tasks),
     })
+}
+
+/// The development opt-in to moving volumes without node certificates.
+fn insecure_volume_transfer() -> reliaburger::moves::serving::VolumeTransferPolicy {
+    reliaburger::moves::serving::VolumeTransferPolicy {
+        allow_insecure: true,
+    }
 }
 
 /// The chunks of task array `batch_id` whose accepted report came from

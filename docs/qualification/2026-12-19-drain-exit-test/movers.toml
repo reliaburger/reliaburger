@@ -1,0 +1,37 @@
+[app.dq-web]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", "exec httpd -f -p 8080 -h /www"]
+port = 8080
+replicas = 3
+cpu = "50m-200m"
+memory = "16Mi-48Mi"
+[app.dq-web.health]
+path = "/"
+interval = 1
+timeout = 1
+threshold_healthy = 1
+[app.dq-web.env]
+PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+[[app.dq-web.config_file]]
+path = "/www/index.html"
+content = "dq-web\n"
+[app.dq-web.ingress]
+host = "dq-web.localhost"
+
+[app.dq-ship]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", "exec httpd -f -p 8080 -h /www"]
+port = 8080
+replicas = "*"
+cpu = "50m-200m"
+memory = "16Mi-48Mi"
+[app.dq-ship.health]
+path = "/"
+interval = 1
+timeout = 1
+threshold_healthy = 1
+[app.dq-ship.env]
+PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+[[app.dq-ship.config_file]]
+path = "/www/index.html"
+content = "dq-ship\n"

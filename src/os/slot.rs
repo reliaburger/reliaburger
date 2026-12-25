@@ -464,7 +464,7 @@ impl OsSlot {
     /// It trusts `keys` (the release keys) and the OS signing key the
     /// running image carries. dm-verity guards that key as it guards the
     /// rest of `/usr`, so an image vouches for its successors: a published
-    /// image names the release key, a lab build its own throwaway key.
+    /// image names the release key, a lab build the lab key (#2967).
     pub fn detect(mut keys: Vec<PublicKey>) -> Option<Arc<Self>> {
         if !Path::new(DEFINITIONS).is_dir() {
             return None;
@@ -608,10 +608,15 @@ impl OsSlot {
             },
         };
         let rebooting = matches!(next, OsUpdateState::Rebooting { .. });
-        *self.state.lock().await = next.clone();
+        // Saved before it's reported, under the lock, as `begin` does: a
+        // caller that reads the new state finds it on disk too, and no
+        // save is still in flight behind it (#3039).
+        let mut state = self.state.lock().await;
         if let Err(error) = save_off_runtime(&self.paths.state_file, &next).await {
             crate::diag!("bun: os update: saving its state: {error}");
         }
+        *state = next;
+        drop(state);
         if rebooting {
             crate::diag!("bun: os update: {target} staged; rebooting into it");
             if let Err(error) = run(&self.paths.reboot, &[], self.paths.timeouts.reboot).await {
@@ -619,8 +624,9 @@ impl OsSlot {
                     target,
                     reason: format!("rebooting: {error}"),
                 };
+                let mut state = self.state.lock().await;
                 let _ = save_off_runtime(&self.paths.state_file, &failed).await;
-                *self.state.lock().await = failed;
+                *state = failed;
             }
         }
     }
@@ -1576,9 +1582,11 @@ mod tests {
         }
     }
 
-    /// Wait up to five seconds for staging to end, in a reboot or a failure.
+    /// The slot's state once staging has failed or asked for its reboot.
+    /// Up to 60 s: a hang guard, since a busy host can take more than the
+    /// 5 s this once allowed to download, verify and stage (#2955).
     async fn settled(slot: &OsSlot, log: &Path) -> OsUpdateState {
-        for _ in 0..100 {
+        for _ in 0..1200 {
             match slot.state().await {
                 OsUpdateState::Failed { .. } => break,
                 OsUpdateState::Rebooting { .. }
@@ -1807,6 +1815,34 @@ mod tests {
             "{state:?}"
         );
         assert!(!log.exists(), "neither sysupdate nor the reboot ran");
+    }
+
+    /// The state a caller reads is already on disk. When the in-memory
+    /// state moved first, a test that saw `Failed` and dropped its
+    /// temporary directory raced the save still in flight, which recreated
+    /// the directory to write `os-update.json` and leaked it (#3039).
+    #[tokio::test]
+    async fn a_failed_update_is_saved_before_it_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let (signing, public) = keypair();
+        let version = "2026.42.0";
+        let files = release_files(version, pe_header(0xAA64));
+        let channel_url = serve_release(version, &files, signing, None).await;
+        let paths = recording_paths(dir.path());
+        let state_file = paths.state_file.clone();
+        let slot = OsSlot::new(paths, "x86_64", vec![public], Some("2026.41.0".into()));
+        slot.begin(&directive(version, channel_url)).await.unwrap();
+
+        // Poll without sleeping, so a report that runs ahead of the save
+        // is seen in the gap. The deadline is only a hang guard.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !matches!(slot.state().await, OsUpdateState::Failed { .. }) {
+            assert!(std::time::Instant::now() < deadline, "never failed");
+            tokio::task::yield_now().await;
+        }
+        let saved: OsUpdateState =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert!(matches!(saved, OsUpdateState::Failed { .. }), "{saved:?}");
     }
 
     /// An OS image whose bun speaks other cluster formats would come back
@@ -2047,7 +2083,8 @@ mod tests {
             channel_url: format!("http://{address}/d/os-channel/os-channel.json"),
         };
         slot.begin(&directive).await.unwrap();
-        for _ in 0..100 {
+        // Up to 60 s, as in `settled` (#2955).
+        for _ in 0..3000 {
             if matches!(slot.state().await, OsUpdateState::Failed { .. }) {
                 break;
             }

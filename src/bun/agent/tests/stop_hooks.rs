@@ -100,7 +100,9 @@ async fn the_configured_signal_arrives_and_a_trapping_workload_exits_within_its_
     let id = InstanceId("default__trap-0".into());
     let policy = StopPolicy {
         signal: Some(StopSignal::Int),
-        grace: Some(Duration::from_secs(10)),
+        // Far past the bound below, so a busy host can't blur a stop that
+        // waited out its grace with one that didn't (#2955).
+        grace: Some(Duration::from_secs(60)),
         pre_stop: None,
     };
     started(
@@ -118,7 +120,7 @@ async fn the_configured_signal_arrives_and_a_trapping_workload_exits_within_its_
         .unwrap();
 
     assert!(
-        begun.elapsed() < Duration::from_secs(5),
+        begun.elapsed() < Duration::from_secs(30),
         "a workload that exits on its signal mustn't wait out the grace: {:?}",
         begun.elapsed()
     );
@@ -129,6 +131,27 @@ async fn the_configured_signal_arrives_and_a_trapping_workload_exits_within_its_
         Some(0),
         "it exited by itself, not by the kill"
     );
+}
+
+/// #3162: a replica the runtime never created (a reservation a failed
+/// deploy kept) or has already forgotten has nothing left to stop. Its
+/// retirement counts it stopped. The process runtime used to answer
+/// "failed to stop: No such file or directory", and the deploy retried the
+/// retirement until the lane's case ran out of time.
+#[tokio::test]
+async fn stopping_an_instance_the_process_runtime_never_created_counts_as_stopped() {
+    let root = tempfile::tempdir().unwrap();
+    let owned = ProcessGrill::with_owner(root.path().join("owners"), "/bin/false".into());
+    let plain = ProcessGrill::new();
+    let id = InstanceId("default__never-created-0".into());
+    let stop = InstanceStop::for_policy(None, Duration::from_secs(30));
+    for grill in [&owned, &plain] {
+        let begun = Instant::now();
+        stop_runtime_instance(grill, &id, &stop, CONFIRMATION)
+            .await
+            .unwrap();
+        assert!(begun.elapsed() < CONFIRMATION, "{:?}", begun.elapsed());
+    }
 }
 
 #[tokio::test]
@@ -157,8 +180,10 @@ async fn a_workload_that_ignores_its_signal_is_killed_once_the_grace_runs_out() 
     let took = begun.elapsed();
 
     assert!(took >= grace, "killed before its grace ran out: {took:?}");
+    // Half the 30 s default: a busy host gets 14 s, and the default still
+    // fails (#2955).
     assert!(
-        took < grace + Duration::from_secs(4),
+        took < grace + Duration::from_secs(14),
         "the app's 1s grace, not the 30s default, must apply: {took:?}"
     );
     assert_eq!(grill.state(&id).await.unwrap(), ContainerState::Stopped);
@@ -270,8 +295,10 @@ async fn a_pre_stop_that_overruns_costs_only_its_own_bound() {
     let took = begun.elapsed();
 
     assert!(took >= bound, "the pre-stop bound was skipped: {took:?}");
+    // Half the pre-stop's 30 s sleep: a busy host gets 14 s, and a pre-stop
+    // left to run still fails (#2955).
     assert!(
-        took < bound + Duration::from_secs(4),
+        took < bound + Duration::from_secs(14),
         "an overrunning pre-stop must be cut off at its bound: {took:?}"
     );
     assert_eq!(lines(&log), ["TERM"]);
@@ -460,7 +487,9 @@ async fn a_runtime_busy_for_good_still_ends_the_stop_within_its_bounds() {
             .any(|(op, instance)| op == "kill" && instance == &id),
         "the grace ran out, so the instance is killed"
     );
-    assert!(took < Duration::from_secs(3), "{took:?}");
+    // A hang guard: a stop that keeps asking a busy runtime never ends, and a
+    // busy host can stretch 600 ms of bounds to seconds (#2955).
+    assert!(took < Duration::from_secs(15), "{took:?}");
 }
 
 /// A grace too large to add to the clock still stops the instance, rather
@@ -482,14 +511,16 @@ async fn a_runtime_that_cannot_inspect_the_instance_fails_the_stop_at_once() {
     let grill = running_mock(&id).await;
     grill.set_fail_state(true);
 
+    // A grace and a confirmation far past the bound below, so a stop that
+    // waited either out fails however busy the host (#2955).
     let begun = Instant::now();
-    let stop = InstanceStop::for_policy(None, Duration::from_secs(5));
-    let error = stop_runtime_instance(&grill, &id, &stop, CONFIRMATION)
+    let stop = InstanceStop::for_policy(None, Duration::from_secs(60));
+    let error = stop_runtime_instance(&grill, &id, &stop, Duration::from_secs(60))
         .await
         .expect_err("an inspection failure isn't a busy owner");
 
     assert!(matches!(error, BunError::Grill(_)), "{error:?}");
-    assert!(begun.elapsed() < Duration::from_secs(1));
+    assert!(begun.elapsed() < Duration::from_secs(30));
 }
 
 // ---------------------------------------------------------------------------
@@ -805,4 +836,38 @@ async fn a_stop_answered_late_in_the_grace_still_kills_within_grace_and_confirma
         "the workload ignored its signal, so it's killed"
     );
     assert!(took < grace + confirmation, "{took:?}");
+}
+
+/// #1315: the placement loop's allowance for a retirement counts each
+/// sidecar's own stop, its pre-stop bound and its grace where that's longer
+/// than the node's, and the extra ask that releases the app's network once
+/// the sidecars are gone.
+#[test]
+fn the_stop_allowance_counts_each_sidecars_own_stop() {
+    let config = Config::parse(
+        r#"
+        [app.web]
+        image = "web:v1"
+
+        [[app.web.sidecar]]
+        name = "logs"
+        stop_grace = "20s"
+        pre_stop = ["/bin/ship"]
+        pre_stop_timeout = "5s"
+
+        [[app.web.sidecar]]
+        name = "proxy"
+        "#,
+    )
+    .unwrap();
+    let confirmation = Duration::from_secs(1);
+    let allowance = crate::bun::agent::app_stop_allowance(&config.app["web"], confirmation);
+    // logs: 5 s pre-stop, its own 20 s grace, four confirmations; proxy: the
+    // node's 10 s and four confirmations; then one more for the release.
+    assert_eq!(allowance, Duration::from_secs((5 + 20 + 4) + (10 + 4) + 1));
+    let alone = Config::parse("[app.web]\nimage = \"web:v1\"\n").unwrap();
+    assert_eq!(
+        crate::bun::agent::app_stop_allowance(&alone.app["web"], confirmation),
+        Duration::ZERO
+    );
 }

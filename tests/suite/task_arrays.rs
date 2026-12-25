@@ -51,7 +51,10 @@ struct Harness {
     council_log: Option<MemLogStore>,
     /// The job capabilities this harness's node advertises (#788).
     job_capabilities: JobCapabilities,
-    _data: tempfile::TempDir,
+    /// The node's data. Not a `TempDir`: the leader loop and the executor
+    /// outlive the harness and would write their files again after it was
+    /// deleted, so it lasts until the test process exits (#3039).
+    data: std::path::PathBuf,
     _tasks: TestTasks,
 }
 
@@ -108,12 +111,7 @@ async fn single_node_leader() -> (Arc<CouncilNode>, MemLogStore) {
     );
     node.initialize(members).await.unwrap();
     let node = Arc::new(node);
-    for _ in 0..80 {
-        if node.is_leader().await {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    crate::cluster_support::wait_until_leading(&node).await;
     (node, log)
 }
 
@@ -134,15 +132,15 @@ impl Harness {
         tokens: Option<reliaburger::sesame::auth::TokenStore>,
         prepare: impl FnOnce(&std::path::Path),
     ) -> Self {
-        let data = tempfile::tempdir().unwrap();
-        prepare(data.path());
+        let data = crate::process_scratch::process_scratch_dir();
+        prepare(&data);
         Self::start_in(options, tokens, data).await
     }
 
     async fn start_in(
         options: Options,
         tokens: Option<reliaburger::sesame::auth::TokenStore>,
-        data: tempfile::TempDir,
+        data: std::path::PathBuf,
     ) -> Self {
         Self::start_in_with_cron_clock(options, tokens, data, CronClock::System, None, None).await
     }
@@ -153,7 +151,7 @@ impl Harness {
         Self::start_in_with_cron_clock(
             options,
             None,
-            tempfile::tempdir().unwrap(),
+            crate::process_scratch::process_scratch_dir(),
             CronClock::System,
             Some(membership),
             None,
@@ -167,7 +165,7 @@ impl Harness {
         Self::start_in_with_cron_clock(
             options,
             None,
-            tempfile::tempdir().unwrap(),
+            crate::process_scratch::process_scratch_dir(),
             CronClock::System,
             None,
             Some(reports),
@@ -180,7 +178,7 @@ impl Harness {
         Self::start_in_with_cron_clock(
             options,
             None,
-            tempfile::tempdir().unwrap(),
+            crate::process_scratch::process_scratch_dir(),
             clock,
             None,
             None,
@@ -191,7 +189,7 @@ impl Harness {
     async fn start_in_with_cron_clock(
         options: Options,
         tokens: Option<reliaburger::sesame::auth::TokenStore>,
-        data: tempfile::TempDir,
+        data: std::path::PathBuf,
         cron_clock: CronClock,
         membership: Option<Members>,
         reports: Option<Reports>,
@@ -218,7 +216,7 @@ impl Harness {
         let node = TaskArrayNode::new(
             TaskArrayNodeConfig {
                 audit_dir: None,
-                root: data.path().join("task-arrays"),
+                root: data.join("task-arrays"),
                 policy: ProcessWorkloadsConfig {
                     allowed_binaries: options.allowed.iter().map(PathBuf::from).collect(),
                     mount_isolation: options.mount_isolation,
@@ -241,7 +239,7 @@ impl Harness {
             )
             .with_retention(options.retention)
             .with_cron_clock(cron_clock)
-            .with_storage(data.path())
+            .with_storage(&data)
             .await
             .unwrap(),
         );
@@ -300,7 +298,7 @@ impl Harness {
             council,
             council_log,
             job_capabilities,
-            _data: data,
+            data,
             _tasks: TestTasks::new(shutdown, vec![agent, server]),
         }
     }
@@ -383,8 +381,8 @@ async fn an_empty_leader_snapshot_still_reconciles_old_worker_files() {
         std::fs::write(orphan.join("ledger"), b"old worker evidence").unwrap();
     })
     .await;
-    let orphan = harness._data.path().join("task-arrays/999");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let orphan = harness.data.join("task-arrays/999");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while orphan.exists() {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -666,7 +664,10 @@ async fn host_runs_under_mount_isolation_are_refused_with_the_reason() {
             .contains("mount_isolation"),
         "{answer}"
     );
-    assert!(started.elapsed() < Duration::from_secs(5));
+    // The 422 is the verdict; the bound only catches a submit that hangs
+    // before refusing, since one HTTP round trip can take seconds on a busy
+    // host (#2955).
+    assert!(started.elapsed() < Duration::from_secs(30));
 
     // With a council other nodes might run it, so the run is admitted and
     // the leader fails it once every node has refused it.
@@ -758,7 +759,9 @@ impl GossipPair {
     }
 
     /// Whether the leader has heard the peer advertising `peer`, and lists
-    /// itself and the peer as members.
+    /// itself and the peer as members, the peer as alive. A probe slower
+    /// than the 50 ms timeout makes it suspect for a while on a busy host,
+    /// and only alive members are published (#2955).
     fn heard(&self, peer: &JobCapabilities) -> bool {
         let node = reliaburger::meat::NodeId::new(PEER);
         let directory = self.directory.borrow();
@@ -766,17 +769,16 @@ impl GossipPair {
             && directory
                 .jobs
                 .contains_key(&reliaburger::meat::NodeId::new(NODE))
-            && self
-                .membership
-                .borrow()
-                .iter()
-                .any(|member| member.node_id == node)
+            && self.membership.borrow().iter().any(|member| {
+                member.node_id == node
+                    && member.state == reliaburger::mustard::state::NodeState::Alive
+            })
     }
 
     /// Wait until the leader's directory has learned the peer advertising
     /// `peer`, then publish the live members to `members` as `bun` does.
     async fn publish_once_peer_advertises(&self, peer: JobCapabilities, members: &Members) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while !self.heard(&peer) {
             assert!(
                 tokio::time::Instant::now() < deadline,
@@ -831,7 +833,9 @@ async fn a_cluster_refuses_a_run_no_live_node_can_take_at_submission() {
         1,
         "both nodes give one reason, quoted once: {error}"
     );
-    assert!(started.elapsed() < Duration::from_secs(5));
+    // The 422 is the verdict; the bound only catches a submit that hangs
+    // before refusing (#2955).
+    assert!(started.elapsed() < Duration::from_secs(30));
     let response = harness
         .http
         .post(format!("{}/v1/jobs/runs", harness.base_url))
@@ -1255,9 +1259,8 @@ async fn an_idle_leader_with_no_schedules_writes_no_raft_entries() {
     let harness = Harness::start_with_cron_clock(Options::processes(true), clock.clone()).await;
     let council = harness.council.as_ref().unwrap();
     let log = harness.council_log.clone().unwrap();
-    // A few leader ticks (50 ms each) to settle whatever startup writes.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let before = raft_writes::last_index(&log).await;
+    // Ten quiet leader ticks (50 ms each) settle whatever startup writes.
+    let before = raft_writes::settled_last_index(&log, Duration::from_millis(500)).await;
 
     for minute in 1..=5 {
         clock.set(start + minute * 60);
@@ -1375,9 +1378,9 @@ async fn a_schedule_added_after_an_idle_spell_never_fires_an_observed_minute() {
         .unwrap();
     assert_eq!(response.status(), 202);
 
-    // Idle minutes go by without a Raft write.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let before = raft_writes::last_index(&log).await;
+    // Idle minutes go by without a Raft write, once the stop's own writes
+    // and the run's have landed.
+    let before = raft_writes::settled_last_index(&log, Duration::from_millis(500)).await;
     for minute in 11..=15 {
         clock.set(start + minute * 60);
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1661,9 +1664,9 @@ async fn standalone_restart_retains_runs_requests_and_the_next_identity() {
         .as_u64()
         .unwrap();
     harness.wait_done(id, 10).await;
-    let Harness { _data, _tasks, .. } = harness;
+    let Harness { data, _tasks, .. } = harness;
     drop(_tasks);
-    let reopened = Harness::start_in(Options::processes(false), None, _data).await;
+    let reopened = Harness::start_in(Options::processes(false), None, data).await;
     assert_eq!(reopened.status(id).await["status"], "Succeeded");
     let response = reopened
         .http
@@ -1742,10 +1745,7 @@ async fn mass_failing_array_keeps_bounded_output_on_disk() {
 
     // Twenty chunks: one output segment each, holding at most sixteen
     // tasks' output, instead of twenty thousand files.
-    let output = harness
-        ._data
-        .path()
-        .join(format!("task-arrays/{batch_id}/output"));
+    let output = harness.data.join(format!("task-arrays/{batch_id}/output"));
     assert_eq!(files_under(&output), 20);
     let kept = reliaburger::bun::task_output::KEPT_FAILURES_PER_CHUNK as u64;
     assert!(bytes_under(&output) <= 20 * kept * (8 + 4096 + 64));
@@ -1782,7 +1782,7 @@ async fn node_disk_returns_to_baseline_after_runs_retire() {
         ..Options::processes(true)
     })
     .await;
-    let arrays = harness._data.path().join("task-arrays");
+    let arrays = harness.data.join("task-arrays");
     let baseline = bytes_under(&arrays);
     let mut array = shell_array(5_000, 500, "exit 0");
     array["spec"]["max_attempts"] = json!(1);

@@ -45,12 +45,14 @@ use super::agent::{AgentCommand, ApplyEvent, InstanceStatus};
 // the helpers at the bottom of this file are the ones several groups share.
 mod acme;
 mod addresses;
+mod agent_faults;
 pub(crate) mod apply;
 mod apps;
 pub(crate) mod audit;
 mod ca;
 mod deploys;
 mod discovery;
+mod drain;
 mod env;
 mod exec_session;
 mod export;
@@ -62,6 +64,7 @@ mod join;
 pub(crate) mod leases;
 mod logs;
 mod metrics;
+mod moves;
 mod node_info;
 mod nodes;
 mod os;
@@ -78,6 +81,7 @@ mod test_leases;
 mod ui;
 mod ui_proposals;
 mod upgrade;
+mod volumes;
 
 use acme::{acme_settings_handler, acme_status_handler};
 use addresses::{
@@ -85,7 +89,8 @@ use addresses::{
     addresses_handler,
 };
 pub(crate) use apply::{
-    LEADER_FORWARDED_HEADER, NoLeaderRoute, bind_images, leader_api_url, leader_to_forward_to,
+    AuditedByLeader, FORWARDED_CLIENT_HEADER, LEADER_AUDITED_HEADER, LEADER_FORWARDED_HEADER,
+    NoLeaderRoute, bind_images, carry_leader_audit, leader_api_url, leader_to_forward_to,
     mark_leader_forwarded,
 };
 use apply::{apply_handler, cluster_apply};
@@ -100,6 +105,10 @@ use deploys::{
     deploys_operations_handler, rollback_handler,
 };
 use discovery::{resolve_all_handler, resolve_handler, routes_handler};
+pub use drain::DrainRequest;
+use drain::{
+    node_cordon_handler, node_drain_handler, node_drain_status_handler, node_uncordon_handler,
+};
 use env::env_handler;
 use exec_session::ws_exec_handler;
 use export::cluster_export_handler;
@@ -138,6 +147,10 @@ use metrics::{
     metrics_cluster_handler, metrics_keys_handler, metrics_owned_rollup_handler,
     metrics_query_handler, metrics_rollup_handler, metrics_rollup_reporters_handler,
     metrics_summary_handler,
+};
+use moves::{
+    move_cancel_handler, move_report_handler, move_request_handler, move_resolve_handler,
+    move_volume_chunk_handler, move_volumes_handler, moves_handler,
 };
 use node_info::{
     DesiredAppsSource, app_spec_handler, capabilities_handler, cluster_capabilities_handler,
@@ -195,6 +208,7 @@ use upgrade::{
     upgrade_cluster_rollback_handler, upgrade_resume_handler, upgrade_rollback_handler,
     upgrade_start_handler, upgrade_status_handler,
 };
+use volumes::{volume_delete_handler, volumes_handler};
 
 /// Lightweight node membership info for cross-node queries.
 ///
@@ -383,6 +397,42 @@ impl KnownMembers {
                 || now.saturating_duration_since(known.last_heard) <= KNOWN_MEMBER_RETENTION
         });
         *table = next;
+    }
+
+    /// A member's SWIM state as this node last saw it, or `None` for a
+    /// node this table doesn't know: one it never heard of, one retired,
+    /// or one down for longer than [`KNOWN_MEMBER_RETENTION`].
+    pub async fn state_of(
+        &self,
+        node_id: &crate::meat::NodeId,
+    ) -> Option<crate::mustard::state::NodeState> {
+        self.0
+            .read()
+            .await
+            .iter()
+            .find(|known| &known.member.info.node_id == node_id)
+            .map(|known| known.member.state)
+    }
+
+    /// Whether `node_id` could still be running work, for a drain that
+    /// lacks a fresh word from it: its state here and whether `desired`
+    /// has it retired, through
+    /// [`NodePresence::of`](crate::cluster::drain::NodePresence::of).
+    /// The drain's API and the OS rollout both ask here, so they agree on
+    /// which nodes have gone.
+    pub async fn presence(
+        &self,
+        desired: &crate::council::types::DesiredState,
+        node_id: &crate::meat::NodeId,
+    ) -> crate::cluster::drain::NodePresence {
+        crate::cluster::drain::NodePresence::of(
+            self.state_of(node_id).await,
+            desired
+                .security_state
+                .crl
+                .retired_nodes
+                .contains_key(&node_id.0),
+        )
     }
 
     /// The last API address of a member, live or down.
@@ -937,6 +987,11 @@ pub fn router_with_upgrade(
             "/v1/snapshots/{namespace}/{app}/{name}",
             axum::routing::delete(snapshot_delete_handler),
         )
+        .route("/v1/volumes", get(volumes_handler))
+        .route(
+            "/v1/volumes/{namespace}/{app}",
+            axum::routing::delete(volume_delete_handler),
+        )
         .route("/v1/fault", post(fault_inject_handler))
         .route("/v1/fault", axum::routing::delete(fault_clear_all_handler))
         .route("/v1/fault", get(fault_list_handler))
@@ -984,6 +1039,15 @@ pub fn router_with_upgrade(
         .route("/v1/addresses/release", post(address_release_handler))
         .route("/v1/addresses/move", post(address_move_handler))
         .route("/v1/addresses/{name}/delete", post(address_delete_handler))
+        .route("/v1/moves", get(moves_handler).post(move_request_handler))
+        .route("/v1/moves/report", post(move_report_handler))
+        .route("/v1/moves/{id}/cancel", post(move_cancel_handler))
+        .route("/v1/moves/{id}/resolve", post(move_resolve_handler))
+        .route("/v1/moves/{id}/volumes", get(move_volumes_handler))
+        .route(
+            "/v1/moves/{id}/volumes/chunk",
+            get(move_volume_chunk_handler),
+        )
         .route("/v1/acme", get(acme_status_handler))
         .route("/v1/acme/settings", post(acme_settings_handler))
         .route("/v1/gitops", get(gitops_status_handler))
@@ -1009,6 +1073,12 @@ pub fn router_with_upgrade(
         .route("/v1/policies/{name}/delete", post(policy_delete_handler))
         .route("/v1/cluster/export", post(cluster_export_handler))
         .route("/v1/nodes/decommission", post(node_decommission_handler))
+        .route("/v1/nodes/{node}/cordon", post(node_cordon_handler))
+        .route("/v1/nodes/{node}/uncordon", post(node_uncordon_handler))
+        .route(
+            "/v1/nodes/{node}/drain",
+            get(node_drain_status_handler).post(node_drain_handler),
+        )
         .route("/v1/placements/{node_id}", get(placements_handler))
         .route("/v1/discovery/retire", post(producer_retirement_handler))
         .route(
@@ -1422,6 +1492,14 @@ pub(super) async fn record_caller_action(
     let (principal, token_name) = audit_principal(auth);
     let mut details = action.details;
     details.insert("token_name".to_string(), token_name);
+    let mut message = action.message;
+    // A request a peer node proved it forwarded: one record, here, naming
+    // both nodes (#3143).
+    if let Some(follower) = crate::bun::audit::forwarded_by() {
+        message = format!("{message}, forwarded by {follower}");
+        details.insert("forwarded_from".to_string(), follower);
+        details.insert("forwarded_to".to_string(), local_node_name(state));
+    }
     write_audit(
         state,
         crate::bun::events::AuditEvent {
@@ -1436,7 +1514,7 @@ pub(super) async fn record_caller_action(
             node: Some(action.node.unwrap_or_else(|| local_node_name(state))),
             source_address: crate::bun::audit::caller_address(),
             details,
-            message: action.message,
+            message,
         },
     )
     .await;
@@ -1454,7 +1532,12 @@ pub(super) async fn write_audit(state: &ApiState, event: crate::bun::events::Aud
         let has_log = store.audit_log().is_some();
         (has_log, store.record_audit(event))
     };
-    if has_log && !receipt.written().await {
+    if !has_log {
+        return;
+    }
+    if receipt.written().await {
+        crate::bun::audit::mark_recorded();
+    } else {
         crate::diag!("bun: audit record {action} is not on disk; the action went ahead");
     }
 }
@@ -1644,6 +1727,8 @@ async fn gather_statuses(state: &ApiState) -> Vec<InstanceStatus> {
 }
 
 #[cfg(test)]
+mod agent_fault_tests;
+#[cfg(test)]
 mod audit_tests;
 #[cfg(test)]
 mod exec_session_tests;
@@ -1659,6 +1744,8 @@ mod address_tests;
 #[cfg(test)]
 mod contract_tests;
 #[cfg(test)]
+mod drain_timeline_tests;
+#[cfg(test)]
 mod env_tests;
 #[cfg(test)]
 mod lease_tests;
@@ -1670,6 +1757,8 @@ mod policy_tests;
 mod proposal_tests;
 #[cfg(test)]
 mod scale_tests;
+#[cfg(test)]
+mod set_by_tests;
 
 #[cfg(test)]
 mod cluster_view_tests;

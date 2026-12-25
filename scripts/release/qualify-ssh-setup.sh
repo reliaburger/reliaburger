@@ -56,10 +56,16 @@
 # go to relish setup --ssh, for example --development-binaries DIR or
 # --release-mirror URL; without them it installs the published release
 # matching RELISH's version.
+#
+# As a gate lane (from 0.4.1), give --base-url URL (a staging pre-release's
+# download URL) and --qualified-digest SHA in place of --relish: it fetches
+# candidate.json, checks its digest, fetches the candidate's relish for this
+# host and checks it against candidate.json, and passes --release-mirror URL
+# to setup, so the nodes install the same candidate.
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 --relish PATH --record FILE [--machines N] [--ubuntu 24.04|26.04] [--agent-cloud-init] [--keep] [-- SETUP_OPTIONS...]" >&2
+    echo "usage: $0 (--relish PATH | --base-url URL [--qualified-digest SHA]) --record FILE [--machines N] [--ubuntu 24.04|26.04] [--agent-cloud-init] [--keep] [-- SETUP_OPTIONS...]" >&2
     exit 2
 }
 
@@ -69,6 +75,8 @@ refuse() {
 }
 
 relish=
+base_url=
+qualified_digest=
 record=
 keep=no
 agent=no
@@ -82,12 +90,19 @@ while [[ $# -gt 0 ]]; do
         --machines) [[ $# -ge 2 ]] || usage; machines=$2; shift 2 ;;
         --ubuntu) [[ $# -ge 2 ]] || usage; ubuntu=$2; shift 2 ;;
         --relish) [[ $# -ge 2 ]] || usage; relish=$2; shift 2 ;;
+        --base-url) [[ $# -ge 2 ]] || usage; base_url=${2%/}; shift 2 ;;
+        --qualified-digest) [[ $# -ge 2 ]] || usage; qualified_digest=$2; shift 2 ;;
         --record) [[ $# -ge 2 ]] || usage; record=$2; shift 2 ;;
         --) shift; setup_options=("$@"); break ;;
         *) usage ;;
     esac
 done
-[[ -n $relish && -n $record ]] || usage
+[[ -n $record && ( -n $relish || -n $base_url ) ]] || usage
+[[ -z $relish || -z $base_url ]] || refuse "--relish or --base-url, not both"
+[[ -z $base_url || $base_url == https://* ]] || refuse "the base URL must be HTTPS"
+[[ -z $qualified_digest || $qualified_digest =~ ^[0-9a-f]{64}$ ]] ||
+    refuse "--qualified-digest must be a SHA-256 in lowercase hex"
+[[ ! -e $record ]] || refuse "$record already exists; records are never overwritten"
 # The template names 24.04's cloud images; 26.04's (#1559) differ only in
 # the release's code name.
 case $ubuntu in
@@ -95,9 +110,8 @@ case $ubuntu in
     26.04) codename=resolute ;;
     *) refuse "--ubuntu takes 24.04 or 26.04, not $ubuntu" ;;
 esac
-[[ -x $relish ]] || refuse "$relish isn't an executable relish"
+[[ -n $base_url || -x $relish ]] || refuse "$relish isn't an executable relish"
 [[ $machines =~ ^[1-9][0-9]*$ ]] || refuse "--machines needs a whole number of machines, not $machines"
-[[ ! -e $record ]] || refuse "$record already exists; records are never overwritten"
 [[ -d $(dirname "$record") ]] || refuse "no directory $(dirname "$record") for the record"
 command -v limactl >/dev/null || refuse "limactl isn't installed"
 
@@ -117,6 +131,26 @@ if [[ $codename != noble ]]; then
 fi
 home=$work/home
 mkdir -p "$home" "$work/bin"
+candidate_digest=
+if [[ -n $base_url ]]; then
+    case $(uname -s)-$(uname -m) in
+        Darwin-arm64) asset="relish-macos-aarch64" ;;
+        Linux-x86_64) asset="relish-linux-x86_64" ;;
+        Linux-aarch64) asset="relish-linux-aarch64" ;;
+        *) refuse "no relish in a release for $(uname -s) $(uname -m)" ;;
+    esac
+    curl -fsSL --retry 3 -o "$work/candidate.json" "$base_url/candidate.json" ||
+        refuse "no candidate.json at $base_url"
+    candidate_digest=$(shasum -a 256 "$work/candidate.json" | awk '{print $1}')
+    [[ -z $qualified_digest || $candidate_digest == "$qualified_digest" ]] ||
+        refuse "candidate.json has SHA-256 $candidate_digest, not the qualified $qualified_digest"
+    curl -fsSL --retry 3 -o "$work/relish" "$base_url/$asset" || refuse "no $asset at $base_url"
+    chmod 755 "$work/relish"
+    python3 "$here/process_runtime.py" verify "$work/candidate.json" "$asset" "$work/relish" ||
+        refuse "the downloaded $asset isn't the candidate's"
+    relish=$work/relish
+    setup_options+=(--release-mirror "$base_url")
+fi
 login=$USER
 identity=${LIMA_HOME:-$HOME/.lima}/_config/user
 if [[ $agent == yes ]]; then
@@ -595,6 +629,7 @@ verdict=PASS
     printf '%s to %s. %s disposable Lima VMs from `scripts/release/ssh-setup-vm.yaml`, built into a cluster by `scripts/release/qualify-ssh-setup.sh`.\n\n' "$started" "$finished" "$machines"
     printf '| | |\n|---|---|\n'
     printf '| relish | `%s` |\n' "$("$relish" --version)"
+    [[ -z $base_url ]] || printf '| Candidate | `%s/candidate.json`, SHA-256 `%s` |\n' "$base_url" "$candidate_digest"
     printf '| Host | %s |\n' "$(sw_vers -productName 2>/dev/null || uname -s) $(sw_vers -productVersion 2>/dev/null || uname -r), $(uname -m)"
     printf '| Lima | %s |\n' "$(limactl --version)"
     printf '| Guests | Ubuntu %s |\n' "$ubuntu"

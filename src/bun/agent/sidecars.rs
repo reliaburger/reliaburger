@@ -106,6 +106,20 @@ impl SidecarPhase {
     }
 }
 
+/// Whether the firewall sync binds the sidecars of an instance in `state`
+/// from what the runtime says (#1315): every state but those while its
+/// sidecars are being started. A stopping, stopped or failed instance's
+/// sidecars may still run, and so may a restarting one's in `Pending`,
+/// until the restart's Clear step has killed them; each keeps its kernel
+/// policy until it's known to have exited. A fresh instance in `Pending`
+/// has none registered yet, and a dead one only answers `NotFound`. While
+/// they start, the cgroups Bun made for them ([`Sidecars::prestarted`])
+/// bind them, and asking the runtime could wait out an image pull.
+#[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+pub(super) fn binds_sidecars(state: ContainerState) -> bool {
+    SidecarPhase::of(state) != SidecarPhase::Starting
+}
+
 /// Whether an instance in `state` has started and not begun to stop, so
 /// its sidecars should be running beside it. An unhealthy app keeps them:
 /// a sidecar that's down may be why it's unhealthy.
@@ -119,6 +133,9 @@ pub(super) fn runs_beside(state: ContainerState) -> bool {
 pub(super) struct SidecarLaunch {
     pub(super) id: InstanceId,
     pub(super) spec: OciSpec,
+    /// Its health check, if it has one (#1315): the launch waits for it to
+    /// pass before the next sidecar, or the app, starts.
+    pub(super) health: Option<crate::bun::health::HealthCheckConfig>,
 }
 
 /// The launches of `sidecars` beside instance `parent`, built from the
@@ -133,6 +150,10 @@ pub(super) fn sidecar_launches(
         .map(|sidecar| SidecarLaunch {
             id: crate::grill::oci::sidecar_instance_id(parent, &sidecar.name),
             spec: crate::grill::oci::generate_sidecar_oci_spec(sidecar, parent_spec, parent),
+            health: sidecar
+                .health
+                .as_ref()
+                .and_then(crate::bun::health::HealthCheckConfig::for_sidecar),
         })
         .collect()
 }
@@ -147,16 +168,51 @@ pub(super) struct SidecarLaunchFailure {
 /// Create and start each sidecar in turn, resolving its secrets first, as
 /// any launch does (#1123). Stops at the first that fails.
 ///
+/// With `network`, the loop first makes each sidecar's cgroup and binds it
+/// to its instance's namespace and egress allowlist (#1315), so the
+/// sidecar never runs a moment outside them. That's only where the kernel
+/// holds that policy: an eBPF node, whose runtime starts a container in
+/// the cgroup its spec names.
+///
+/// A sidecar with a health check holds what comes after it until it has
+/// passed ([`wait_sidecar_ready`]); one that doesn't pass in its
+/// `startup_timeout` or by `cap` (a deploy's deadline, shared by all its
+/// sidecars), or whose wait `is_cancelled` ends, fails the launch, still
+/// running: the caller kills what it started, as after any failure.
+///
 /// Runs on a deploy worker or a restart step, never on the agent loop: a
 /// create can pull an image.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn launch_sidecars<G: Grill>(
     grill: &G,
     secrets: &crate::sesame::secret_provider::SecretProviders,
+    perimeter: &crate::firewall::published::PublishedPorts,
     app_name: &str,
     namespace: &str,
     launches: &[SidecarLaunch],
+    network: Option<&super::deploy_ops::DeployOps>,
+    cap: Option<tokio::time::Instant>,
+    is_cancelled: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), SidecarLaunchFailure> {
+    // The address a network check probes: the instance's, which its
+    // sidecars share. Asked once, and only if a sidecar has a check.
+    let mut host: Option<String> = None;
     for launch in launches {
+        if let Some(ops) = network
+            && let Some(cgroup_path) = launch.spec.linux.host_cgroup_path()
+        {
+            super::deploy_ops::retry_while_still_running(|| {
+                ops.prepare_sidecar_network(&launch.id, &cgroup_path)
+            })
+            .await
+            .map_err(|error| SidecarLaunchFailure {
+                sidecar: launch.id.clone(),
+                error: Box::new(crate::grill::GrillError::StartFailed {
+                    instance: launch.id.clone(),
+                    reason: error.to_string(),
+                }),
+            })?;
+        }
         let target = super::launch::LaunchTarget {
             instance_id: &launch.id,
             app_name,
@@ -166,17 +222,148 @@ pub(super) async fn launch_sidecars<G: Grill>(
             sidecar: launch.id.clone(),
             error: Box::new(error),
         };
-        super::launch::create_with_secrets(grill, secrets, target, &launch.spec)
+        super::launch::create_with_secrets(grill, secrets, perimeter, target, &launch.spec)
             .await
             .map_err(failed)?;
         grill.start(&launch.id).await.map_err(failed)?;
+        let Some(config) = &launch.health else {
+            continue;
+        };
+        let host = match &host {
+            Some(host) => host.clone(),
+            None => {
+                let parent = crate::grill::oci::sidecar_parent(&launch.id)
+                    .map(|(parent, _)| parent)
+                    .unwrap_or_else(|| launch.id.clone());
+                let found = super::health_checks::probe_host(grill.container_ip(&parent).await);
+                host.insert(found).clone()
+            }
+        };
+        wait_sidecar_ready(grill, &launch.id, config, &host, cap, is_cancelled)
+            .await
+            .map_err(|reason| {
+                failed(crate::grill::GrillError::StartFailed {
+                    instance: launch.id.clone(),
+                    reason,
+                })
+            })?;
     }
     Ok(())
 }
 
+/// How often a sidecar's startup wait probes: as the deploy gate does
+/// ([`super::health_checks::wait_instance_healthy`]), a network check at
+/// most every half second, an exec check at its own interval, since each
+/// probe is a process.
+fn startup_cadence(config: &crate::bun::health::HealthCheckConfig) -> Duration {
+    match config.kind {
+        crate::bun::health::ProbeKind::Exec { .. } => config.interval,
+        _ => config.interval.min(Duration::from_millis(500)),
+    }
+}
+
+/// How often a sidecar's startup wait asks whether it's been cancelled
+/// while it sleeps or probes (#3089): well inside any confirmation timeout.
+const STARTUP_CANCEL_TICK: Duration = Duration::from_millis(50);
+
+/// Run `work` unless `is_cancelled` says stop first, asking every
+/// [`STARTUP_CANCEL_TICK`]. `None` when it was cancelled; dropping `work`
+/// ends it, an exec probe's command included (#710).
+async fn unless_cancelled<T>(
+    work: impl std::future::Future<Output = T>,
+    is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> Option<T> {
+    let cancelled = async {
+        while !is_cancelled() {
+            tokio::time::sleep(STARTUP_CANCEL_TICK).await;
+        }
+    };
+    tokio::select! {
+        done = work => Some(done),
+        () = cancelled => None,
+    }
+}
+
+/// Wait for sidecar `id`, just started, to pass `config`'s check
+/// `threshold_healthy` times in a row, probing at `host` (#1315): after its
+/// `initial_delay`, until its `startup_timeout` from now or `cap`, whichever
+/// is first. A deploy caps it at its own health wait (`[deploy]
+/// health_timeout`), so a fast rollback isn't held for a sidecar's whole
+/// startup window (#3089). `Err` says why it didn't pass: not in time, or
+/// `is_cancelled` (its instance is going away), which every sleep, probe
+/// and exec-slot wait answers within [`STARTUP_CANCEL_TICK`].
+pub(super) async fn wait_sidecar_ready<G: Grill>(
+    grill: &G,
+    id: &InstanceId,
+    config: &crate::bun::health::HealthCheckConfig,
+    host: &str,
+    cap: Option<tokio::time::Instant>,
+    is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<(), String> {
+    let start = tokio::time::Instant::now();
+    // Config caps every delay at a day, but an `Instant` sum that doesn't
+    // fit the clock panics, so a deadline that doesn't fit is now (#2378).
+    let own = start.checked_add(config.startup_timeout).unwrap_or(start);
+    let deadline = cap.map_or(own, |cap| cap.min(own));
+    let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
+    let stopped = || Err(format!("sidecar {id}: its instance stopped first"));
+    if unless_cancelled(
+        tokio::time::sleep(config.initial_delay.min(left())),
+        is_cancelled,
+    )
+    .await
+    .is_none()
+    {
+        return stopped();
+    }
+    let mut passes = 0u32;
+    let mut last = String::from("no probe ran");
+    loop {
+        let target = crate::bun::probe::ProbeTarget {
+            grill,
+            instance: id,
+            host,
+            exec_slots: crate::bun::probe::exec_probe_slots(),
+            slot_patience: left(),
+        };
+        let probe = crate::bun::probe::probe_instance(config, &target);
+        let Some(probed) = unless_cancelled(probe, is_cancelled).await else {
+            return stopped();
+        };
+        match probed {
+            Ok(report) if report.status.is_healthy() => {
+                passes += 1;
+                if passes >= config.threshold_healthy {
+                    return Ok(());
+                }
+            }
+            Ok(report) => {
+                passes = 0;
+                last = crate::bun::health::failure_words(report.status, report.output.as_deref())
+                    .unwrap_or_else(|| format!("{:?}", report.status));
+            }
+            Err(error) => {
+                passes = 0;
+                last = error.to_string();
+            }
+        }
+        if left().is_zero() {
+            return Err(format!(
+                "sidecar {id} didn't pass its health check ({}) within {}s: {last}",
+                config.kind,
+                deadline.saturating_duration_since(start).as_secs()
+            ));
+        }
+        let pause = tokio::time::sleep(startup_cadence(config).min(left()));
+        if unless_cancelled(pause, is_cancelled).await.is_none() {
+            return stopped();
+        }
+    }
+}
+
 /// Stop each sidecar of an instance whose own exit is confirmed, in the
-/// order the app declares them: its stop signal, `grace` to exit, then the
-/// force-kill.
+/// order the app declares them, each its own way (#1315): its pre-stop
+/// command, its stop signal, its grace to exit, then the force-kill.
 ///
 /// Best effort, and only reported: a sidecar the runtime never launched or
 /// already saw exit is skipped, and one whose stop fails is killed by the
@@ -184,17 +371,10 @@ pub(super) async fn launch_sidecars<G: Grill>(
 /// it registered still runs.
 pub(super) async fn stop_sidecars<G: Grill>(
     grill: &G,
-    sidecars: &[InstanceId],
-    grace: Duration,
+    sidecars: &[(InstanceId, InstanceStop)],
     confirmation_timeout: Duration,
 ) {
-    let stop = InstanceStop {
-        grace,
-        pre_stop: None,
-        sidecars: Vec::new(),
-        sidecar_grace: grace,
-    };
-    for id in sidecars {
+    for (id, stop) in sidecars {
         match tokio::time::timeout(confirmation_timeout, grill.state(id)).await {
             Ok(Ok(ContainerState::Stopped))
             | Ok(Err(crate::grill::GrillError::NotFound { .. })) => {
@@ -202,10 +382,40 @@ pub(super) async fn stop_sidecars<G: Grill>(
             }
             _ => {}
         }
-        if let Err(error) = stop_instance_alone(grill, id, &stop, confirmation_timeout).await {
+        if let Err(error) = stop_instance_alone(grill, id, stop, confirmation_timeout).await {
             crate::diag!("bun: {id}: sidecar stop not confirmed, retirement kills it: {error}");
         }
     }
+}
+
+/// Finish `parent`'s retirement once its sidecars have stopped (#1315). On
+/// runc an instance's network outlives its exit while a sidecar still runs
+/// in it, so a proxy or a log shipper keeps its route out for its own
+/// grace; asking for the instance again once they're gone tears it down.
+/// Best effort: retirement asks again ([`BunAgent::retire_sidecars`]).
+pub(super) async fn release_parent_network<G: Grill>(
+    grill: &G,
+    parent: &InstanceId,
+    confirmation_timeout: Duration,
+) {
+    if let Err(error) = kill_unless_forgotten(grill, parent, confirmation_timeout).await {
+        crate::diag!("bun: {parent}: network kept for its retirement to release: {error}");
+    }
+}
+
+/// Each sidecar's stop from its `policies`, with `default_grace` where one
+/// names no grace (#1315).
+pub(super) fn sidecar_stops(
+    policies: Vec<(InstanceId, Option<crate::grill::stop::StopPolicy>)>,
+    default_grace: Duration,
+) -> Vec<(InstanceId, InstanceStop)> {
+    policies
+        .into_iter()
+        .map(|(id, policy)| {
+            let stop = InstanceStop::for_policy(policy.as_ref(), default_grace);
+            (id, stop)
+        })
+        .collect()
 }
 
 /// Kill each sidecar and confirm its exit, after its instance's own. A
@@ -245,14 +455,17 @@ pub(super) enum RelaunchFailure {
     Refused(String),
     /// Anything else, which a later attempt may get past.
     Failed(String),
+    /// Its instance cancelled it after it started the new process, and the
+    /// kill of that process wasn't confirmed (#1315): it may still run.
+    KillUnconfirmed(String),
 }
 
 impl std::fmt::Display for RelaunchFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RelaunchFailure::Refused(reason) | RelaunchFailure::Failed(reason) => {
-                f.write_str(reason)
-            }
+            RelaunchFailure::Refused(reason)
+            | RelaunchFailure::Failed(reason)
+            | RelaunchFailure::KillUnconfirmed(reason) => f.write_str(reason),
         }
     }
 }
@@ -260,6 +473,7 @@ impl std::fmt::Display for RelaunchFailure {
 /// What a sidecar's restart alone needs besides the runtime and the launch.
 struct RelaunchContext {
     secrets: crate::sesame::secret_provider::SecretProviders,
+    perimeter: crate::firewall::published::PublishedPorts,
     app_name: String,
     namespace: String,
     /// The node's host-path policy, to approve the launch's host paths again
@@ -267,6 +481,8 @@ struct RelaunchContext {
     host_paths: crate::bun::host_paths::HostPathPolicy,
     cancelled: CancellationToken,
     confirmation_timeout: Duration,
+    /// The loop, to bind the new launch's cgroup before it starts (#1315).
+    network: Option<super::deploy_ops::DeployOps>,
 }
 
 /// Start a crashed sidecar again, alone: ask the node gate about the host
@@ -281,11 +497,13 @@ async fn relaunch<G: Grill>(
 ) -> Result<(), RelaunchFailure> {
     let RelaunchContext {
         secrets,
+        perimeter,
         app_name,
         namespace,
         host_paths,
         cancelled,
         confirmation_timeout,
+        network,
     } = context;
     // The sidecar's spec carries its app's mounts as the deploy approved
     // them, and `node.toml` may have dropped one since (#2335). The check
@@ -314,16 +532,37 @@ async fn relaunch<G: Grill>(
     let started = launch_sidecars(
         &grill,
         &secrets,
+        &perimeter,
         &app_name,
         &namespace,
         std::slice::from_ref(&launch),
+        network.as_ref(),
+        None,
+        &|| cancelled.is_cancelled(),
     )
     .await
     .map_err(|failure| failed(failure.error.to_string()));
     if cancelled.is_cancelled() {
         // Whatever it started belongs to an instance that's going away.
-        let _ = kill_runtime_instance(&grill, &launch.id, confirmation_timeout).await;
+        // Until its exit is confirmed it may run, and keeps its policy.
+        // `NotFound` is a launch that left nothing to kill (#3089).
+        if let Err(error) = kill_unless_forgotten(&grill, &launch.id, confirmation_timeout).await {
+            return Err(RelaunchFailure::KillUnconfirmed(format!(
+                "its instance stopped first, and the kill of the restarted sidecar wasn't \
+                 confirmed: {error}"
+            )));
+        }
         return Err(failed("its instance stopped first".into()));
+    }
+    // A launch that failed may have left it running: one that never passed
+    // its health check certainly has (#1315). It's exited only once that's
+    // confirmed; until then it keeps its policy.
+    if let Err(RelaunchFailure::Failed(reason)) = &started
+        && let Err(error) = kill_unless_forgotten(&grill, &launch.id, confirmation_timeout).await
+    {
+        return Err(RelaunchFailure::KillUnconfirmed(format!(
+            "{reason}, and the kill of what it started wasn't confirmed: {error}"
+        )));
     }
     started
 }
@@ -534,6 +773,12 @@ struct SidecarRun {
     restarted_at: Option<Instant>,
     /// Set while it's down: when it may be started again.
     due: Option<Instant>,
+    /// Whether its runtime is known to have exited (#1315): a sweep saw it
+    /// exit, its restart failed or was cancelled, or the node refused it.
+    /// Until then its cgroup stays bound to its app's namespace and
+    /// allowlist, whatever its instance is doing: a sidecar runs on while
+    /// its app stops or after its app crashes.
+    exited: bool,
     /// Set while a restart is in flight.
     relaunching: Option<CancellationToken>,
     /// Why the node gate refused its restart, once it did (#2335). It's
@@ -550,6 +795,28 @@ struct SidecarRun {
         allow(dead_code)
     )]
     cgroup: Option<u64>,
+    /// The cgroup Bun made for its latest launch and bound to its app's
+    /// namespace and allowlist before that launch started (#1315), until
+    /// the firewall sync reads it from the runtime. Until then the sync
+    /// binds it from here, so a sidecar still starting, or one whose
+    /// instance is still starting, keeps its kernel policy.
+    #[cfg_attr(
+        not(any(test, all(feature = "ebpf", target_os = "linux"))),
+        allow(dead_code)
+    )]
+    prestarted: Option<u64>,
+    /// Its health check, if it has one, and where it stands (#1315).
+    health: Option<super::sidecar_health::SidecarHealth>,
+}
+
+impl SidecarRun {
+    /// Whether the kill of a restart its health check asked for is in
+    /// flight (#1315).
+    fn health_killing(&self) -> bool {
+        self.health
+            .as_ref()
+            .is_some_and(super::sidecar_health::SidecarHealth::killing)
+    }
 }
 
 /// Every instance's sidecars on this node, and the restarts in flight.
@@ -606,6 +873,7 @@ impl Sidecars {
                 Some(unix_ms) => {
                     let due = from_unix_ms(unix_ms, now, wall_now).unwrap_or(now);
                     run.due = Some(due.clamp(now, now + SIDECAR_MAX_BACKOFF));
+                    run.exited = true;
                 }
                 None => {
                     self.mark_exited(id, now);
@@ -645,7 +913,16 @@ impl Sidecars {
                     restarted_at: None,
                     relaunching: None,
                     refused: None,
+                    exited: false,
                     cgroup: None,
+                    prestarted: None,
+                    health: spec
+                        .health
+                        .as_ref()
+                        .and_then(crate::bun::health::HealthCheckConfig::for_sidecar)
+                        .map(|config| {
+                            super::sidecar_health::SidecarHealth::new(config, Instant::now())
+                        }),
                 }
             })
             .collect();
@@ -661,6 +938,38 @@ impl Sidecars {
             .get(parent)
             .map(|runs| runs.iter().map(|run| run.spec.clone()).collect())
             .unwrap_or_default()
+    }
+
+    /// How each of `parent`'s sidecars stops, in the order the app declares
+    /// them: the policy its own fields make (#1315), `None` for one that
+    /// sets none.
+    pub(super) fn policies_of(
+        &self,
+        parent: &InstanceId,
+    ) -> Vec<(InstanceId, Option<crate::grill::stop::StopPolicy>)> {
+        self.by_parent
+            .get(parent)
+            .map(|runs| {
+                runs.iter()
+                    .map(|run| {
+                        (
+                            run.id.clone(),
+                            crate::grill::stop::StopPolicy::from_sidecar(&run.spec),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// `parent`'s sidecars, each with its stop: its own policy, with
+    /// `default_grace` where it names no grace (#1315).
+    pub(super) fn stops_of(
+        &self,
+        parent: &InstanceId,
+        default_grace: Duration,
+    ) -> Vec<(InstanceId, InstanceStop)> {
+        sidecar_stops(self.policies_of(parent), default_grace)
     }
 
     /// `parent`'s sidecars, in the order the app declares them.
@@ -680,10 +989,14 @@ impl Sidecars {
     }
 
     /// Whether a restart of one of `parent`'s sidecars is in flight.
+    /// A health check's kill counts as a restart in flight (#1315): until
+    /// it has ended, the kill could still reach whatever next runs under
+    /// the sidecar's identity.
     pub(super) fn relaunching(&self, parent: &InstanceId) -> bool {
-        self.by_parent
-            .get(parent)
-            .is_some_and(|runs| runs.iter().any(|run| run.relaunching.is_some()))
+        self.by_parent.get(parent).is_some_and(|runs| {
+            runs.iter()
+                .any(|run| run.relaunching.is_some() || run.health_killing())
+        })
     }
 
     /// Ask every restart of `parent`'s sidecars to give up: the instance is
@@ -693,18 +1006,25 @@ impl Sidecars {
             if let Some(token) = &run.relaunching {
                 token.cancel();
             }
+            // Not its cgroup: a sidecar runs on until its app has exited
+            // and its own stop is done, and keeps its kernel policy until
+            // then (#1315). Only proof its runtime changed forgets it.
             run.due = None;
-            run.cgroup = None;
         }
     }
 
     /// `parent`'s sidecars started again with it (a restart of the whole
     /// instance): none is down any more.
     pub(super) fn started_with(&mut self, parent: &InstanceId) {
+        let now = Instant::now();
         for run in self.by_parent.get_mut(parent).into_iter().flatten() {
             run.due = None;
             run.refused = None;
+            run.exited = false;
             run.cgroup = None;
+            if let Some(health) = &mut run.health {
+                health.restarted(now);
+            }
         }
     }
 
@@ -725,7 +1045,10 @@ impl Sidecars {
             .map(|runs| {
                 runs.iter()
                     .filter(|run| {
-                        run.due.is_none() && run.relaunching.is_none() && run.refused.is_none()
+                        !run.exited
+                            && run.due.is_none()
+                            && run.relaunching.is_none()
+                            && run.refused.is_none()
                     })
                     .map(|run| run.id.clone())
                     .collect()
@@ -742,7 +1065,12 @@ impl Sidecars {
         if run.due.is_some() || run.relaunching.is_some() {
             return false;
         }
+        run.exited = true;
         run.cgroup = None;
+        run.prestarted = None;
+        if let Some(health) = &mut run.health {
+            health.stopped();
+        }
         // Crashes far apart aren't a crash loop: the backoff starts over.
         if run
             .restarted_at
@@ -762,7 +1090,9 @@ impl Sidecars {
             .flat_map(|(parent, runs)| {
                 runs.iter()
                     .filter(move |run| {
-                        run.relaunching.is_none() && run.due.is_some_and(|due| due <= now)
+                        run.relaunching.is_none()
+                            && !run.health_killing()
+                            && run.due.is_some_and(|due| due <= now)
                     })
                     .map(move |run| (parent.clone(), run.id.clone()))
             })
@@ -776,6 +1106,7 @@ impl Sidecars {
         if let Some(run) = self.run_mut(sidecar) {
             run.relaunching = Some(token);
             run.cgroup = None;
+            run.prestarted = None;
         }
     }
 
@@ -797,9 +1128,47 @@ impl Sidecars {
             .take()
             .is_some_and(|token| token.is_cancelled());
         run.cgroup = None;
+        run.exited = !succeeded;
+        if !succeeded {
+            // Whatever it made for the launch has gone with it.
+            run.prestarted = None;
+        }
+        if let Some(health) = &mut run.health {
+            if succeeded {
+                health.restarted(now);
+            } else {
+                health.stopped();
+            }
+        }
         run.restarts = run.restarts.saturating_add(1);
         run.restarted_at = succeeded.then_some(now);
         run.due = (!succeeded && !cancelled).then(|| now + sidecar_backoff(run.restarts));
+        cancelled
+    }
+
+    /// A cancelled restart of `sidecar` ended at `now`, and the kill of what
+    /// it started wasn't confirmed (#1315). It counts, and isn't due again
+    /// (its instance cancelled it), but it may still run: it's not marked
+    /// exited, and it keeps the cgroup Bun made for its launch, so it stays
+    /// bound until retirement confirms its exit. Returns whether it was
+    /// cancelled, as [`Self::finish_relaunch`] does.
+    pub(super) fn finish_unconfirmed_relaunch(
+        &mut self,
+        sidecar: &InstanceId,
+        now: Instant,
+    ) -> bool {
+        let Some(run) = self.run_mut(sidecar) else {
+            return false;
+        };
+        let cancelled = run
+            .relaunching
+            .take()
+            .is_some_and(|token| token.is_cancelled());
+        run.cgroup = None;
+        run.exited = false;
+        run.restarts = run.restarts.saturating_add(1);
+        run.restarted_at = Some(now);
+        run.due = None;
         cancelled
     }
 
@@ -810,7 +1179,12 @@ impl Sidecars {
         if let Some(run) = self.run_mut(sidecar) {
             run.due = None;
             run.refused = Some(reason.to_string());
+            run.exited = true;
             run.cgroup = None;
+            run.prestarted = None;
+            if let Some(health) = &mut run.health {
+                health.stopped();
+            }
         }
     }
 
@@ -836,7 +1210,30 @@ impl Sidecars {
             && run.refused.is_none()
         {
             run.cgroup = Some(cgroup);
+            run.prestarted = None;
         }
+    }
+
+    /// Bun made `cgroup` for `sidecar`'s next launch and bound it before
+    /// the launch (#1315).
+    #[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+    pub(super) fn remember_prestarted(&mut self, sidecar: &InstanceId, cgroup: u64) {
+        if let Some(run) = self.run_mut(sidecar) {
+            run.prestarted = Some(cgroup);
+        }
+    }
+
+    /// Each cgroup made and bound for a sidecar launch the runtime hasn't
+    /// named yet, with the instance it runs beside (#1315).
+    #[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+    pub(super) fn prestarted(&self) -> Vec<(InstanceId, u64)> {
+        self.by_parent
+            .iter()
+            .flat_map(|(parent, runs)| {
+                runs.iter()
+                    .filter_map(move |run| Some((parent.clone(), run.prestarted?)))
+            })
+            .collect()
     }
 
     /// How many times `sidecar` has been restarted alone.
@@ -904,6 +1301,12 @@ impl Sidecars {
                     SidecarState::Restarting
                 } else if run.due.is_some() {
                     SidecarState::Backoff
+                } else if run
+                    .health
+                    .as_ref()
+                    .is_some_and(super::sidecar_health::SidecarHealth::not_ready)
+                {
+                    SidecarState::NotReady
                 } else {
                     SidecarState::Running
                 },
@@ -913,13 +1316,95 @@ impl Sidecars {
             .collect()
     }
 
-    /// Every registered sidecar, for shutdown.
-    pub(super) fn all(&self) -> Vec<InstanceId> {
+    /// Every registered sidecar with its stop, for shutdown: its own
+    /// policy, with `default_grace` where it names no grace (#1315).
+    pub(super) fn all_stops(&self, default_grace: Duration) -> Vec<(InstanceId, InstanceStop)> {
+        self.by_parent
+            .keys()
+            .flat_map(|parent| self.stops_of(parent, default_grace))
+            .collect()
+    }
+
+    /// Checked sidecars whose probe is due at `now`, with their instances:
+    /// those that should be running, not down, restarting or parked.
+    pub(super) fn health_due(&self, now: Instant) -> Vec<(InstanceId, InstanceId)> {
+        self.by_parent
+            .iter()
+            .flat_map(|(parent, runs)| {
+                runs.iter()
+                    .filter(move |run| {
+                        !run.exited
+                            && run.due.is_none()
+                            && run.relaunching.is_none()
+                            && run.refused.is_none()
+                            && run.health.as_ref().is_some_and(|health| health.due(now))
+                    })
+                    .map(move |run| (parent.clone(), run.id.clone()))
+            })
+            .collect()
+    }
+
+    /// `sidecar`'s check, if it has one.
+    pub(super) fn health_of(
+        &self,
+        sidecar: &InstanceId,
+    ) -> Option<&super::sidecar_health::SidecarHealth> {
         self.by_parent
             .values()
             .flatten()
-            .map(|run| run.id.clone())
-            .collect()
+            .find(|run| &run.id == sidecar)
+            .and_then(|run| run.health.as_ref())
+    }
+
+    fn health_mut(
+        &mut self,
+        sidecar: &InstanceId,
+    ) -> Option<&mut super::sidecar_health::SidecarHealth> {
+        self.run_mut(sidecar).and_then(|run| run.health.as_mut())
+    }
+
+    /// Move `sidecar`'s check's clocks back by `by`. For tests.
+    #[cfg(test)]
+    pub(super) fn age_health(&mut self, sidecar: &InstanceId, by: Duration) {
+        if let Some(health) = self.health_mut(sidecar) {
+            health.age(by);
+        }
+    }
+
+    /// `sidecar` isn't probed this time: its instance isn't running.
+    pub(super) fn skip_probe(&mut self, sidecar: &InstanceId, now: Instant) {
+        if let Some(health) = self.health_mut(sidecar) {
+            health.skip(now);
+        }
+    }
+
+    /// A probe of `sidecar` begins: its check, and which runtime it's of.
+    pub(super) fn begin_probe(
+        &mut self,
+        sidecar: &InstanceId,
+    ) -> Option<(crate::bun::health::HealthCheckConfig, u64)> {
+        self.health_mut(sidecar).map(|health| health.begin_probe())
+    }
+
+    /// Apply a probe of `sidecar`'s runtime `epoch` ([`SidecarHealth::apply`]).
+    ///
+    /// [`SidecarHealth::apply`]: super::sidecar_health::SidecarHealth::apply
+    pub(super) fn apply_probe(
+        &mut self,
+        sidecar: &InstanceId,
+        epoch: u64,
+        status: Result<crate::bun::health::HealthStatus, String>,
+        now: Instant,
+    ) -> Option<super::sidecar_health::SidecarProbeOutcome> {
+        self.health_mut(sidecar)
+            .and_then(|health| health.apply(epoch, status, now))
+    }
+
+    /// The kill of `sidecar`'s runtime `epoch`, for failing its check,
+    /// ended. Whether that runtime is still the current one.
+    pub(super) fn health_kill_ended(&mut self, sidecar: &InstanceId, epoch: u64) -> bool {
+        self.health_mut(sidecar)
+            .is_some_and(|health| health.kill_ended(epoch))
     }
 
     fn run_mut(&mut self, sidecar: &InstanceId) -> Option<&mut SidecarRun> {
@@ -931,6 +1416,41 @@ impl Sidecars {
 }
 
 impl<G: Grill + Clone + 'static> BunAgent<G> {
+    /// The loop's door for a sidecar launch to bind its cgroup through
+    /// before it starts (#1315): only on a node whose kernel holds that
+    /// policy. Elsewhere there's nothing to bind, and a launch run where
+    /// no loop answers (a test driving the agent by hand) never waits on
+    /// one.
+    pub(super) fn sidecar_network(&self) -> Option<super::deploy_ops::DeployOps> {
+        #[cfg(all(feature = "ebpf", target_os = "linux"))]
+        if self.onion_ebpf.is_some() {
+            return Some(super::deploy_ops::DeployOps {
+                tx: self.deploy_ops_tx.clone(),
+            });
+        }
+        None
+    }
+
+    /// Each sidecar the firewall sync binds from the runtime's answer,
+    /// with its instance and the instance's `(namespace, app)`: every one
+    /// not known to have exited, beside an instance in a state that
+    /// [`binds_sidecars`] (#1315). Its app stopping or crashing doesn't
+    /// unbind it: it may run on through its own stop, with its network.
+    #[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+    pub(super) fn sidecars_to_bind(&self) -> Vec<((String, String), InstanceId, InstanceId)> {
+        let mut bound = Vec::new();
+        for instance in self.supervisor.list_instances() {
+            if !binds_sidecars(instance.state) {
+                continue;
+            }
+            let key = (instance.namespace.clone(), instance.app_name.clone());
+            for sidecar in self.sidecars.running_beside(&instance.id) {
+                bound.push((key.clone(), instance.id.clone(), sidecar));
+            }
+        }
+        bound
+    }
+
     /// The cgroup `sidecar` runs in, for the firewall sync: the one
     /// remembered since its runtime started, or else the runtime's answer,
     /// remembered from now on (#2727). An instance's own cgroup comes from
@@ -1118,11 +1638,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             let grill = self.supervisor.grill().clone();
             let context = RelaunchContext {
                 secrets: self.secret_providers.clone(),
+                perimeter: self.published_ports.clone(),
                 app_name,
                 namespace,
                 host_paths: self.supervisor.host_path_policy(),
                 cancelled: token,
                 confirmation_timeout: self.stop_confirmation_timeout,
+                network: self.sidecar_network(),
             };
             self.follow_ups.spawn(async move {
                 let result = relaunch(grill, launch, context).await;
@@ -1136,15 +1658,21 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     }
 
     /// Record a sidecar's restart: the count, and an event either way.
+    /// One whose cancel-kill wasn't confirmed may still run, so it isn't
+    /// taken for exited and keeps the cgroup made for it (#1315).
     pub(super) async fn finish_sidecar_relaunch(&mut self, relaunched: Relaunched) {
         let Relaunched {
             parent,
             sidecar,
             result,
         } = relaunched;
-        let cancelled = self
-            .sidecars
-            .finish_relaunch(&sidecar, result.is_ok(), Instant::now());
+        let cancelled = if matches!(result, Err(RelaunchFailure::KillUnconfirmed(_))) {
+            self.sidecars
+                .finish_unconfirmed_relaunch(&sidecar, Instant::now())
+        } else {
+            self.sidecars
+                .finish_relaunch(&sidecar, result.is_ok(), Instant::now())
+        };
         // A refusal that comes back after the instance cancelled the
         // relaunch (it crashed, and restarts with its sidecars) belongs to
         // a launch that's gone: the instance's own restart asks the gate.
@@ -1252,14 +1780,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             return Ok(());
         }
         let deadline = self.turn_deadline();
-        tokio::time::timeout_at(
-            deadline,
-            kill_sidecars(
-                self.supervisor.grill(),
-                &sidecars,
-                self.stop_confirmation_timeout,
-            ),
-        )
+        // The instance's network outlived it for them (#1315): with them
+        // gone, asking for the instance again releases it.
+        let grill = self.supervisor.grill();
+        let confirmation = self.stop_confirmation_timeout;
+        tokio::time::timeout_at(deadline, async {
+            kill_sidecars(grill, &sidecars, confirmation).await?;
+            kill_unless_forgotten(grill, parent, confirmation).await
+        })
         .await
         .map_err(|_| BunError::StopUnconfirmed {
             instance_id: parent.clone(),
@@ -1322,6 +1850,119 @@ mod tests {
         let app: AppSpec =
             toml::from_str("image = \"a:1\"\n[[sidecar]]\nname = \"proxy\"\n").unwrap();
         app.sidecar
+    }
+
+    fn sidecar_check(toml: &str) -> crate::bun::health::HealthCheckConfig {
+        let spec: crate::config::app::HealthSpec = toml::from_str(toml).unwrap();
+        crate::bun::health::HealthCheckConfig::for_sidecar(&spec).unwrap()
+    }
+
+    /// Run `wait_sidecar_ready` for `check`, cancelling it after 100 ms, and
+    /// say how long it took to end.
+    async fn cancelled_wait(check: &str) -> Duration {
+        let grill = crate::grill::mock::MockGrill::new();
+        let config = sidecar_check(check);
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = cancelled.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_sidecar_ready(
+                &grill,
+                &id("web-0__sidecar-proxy"),
+                &config,
+                "127.0.0.1",
+                None,
+                &|| cancelled.load(std::sync::atomic::Ordering::SeqCst),
+            ),
+        )
+        .await
+        .expect("the startup wait ignored its cancellation");
+        assert!(result.is_err(), "a cancelled wait passed");
+        started.elapsed()
+    }
+
+    /// #3089 (review, round 4): a startup wait ends soon after its
+    /// instance's stop, drain or cancelled deploy, wherever it is: in its
+    /// `initial_delay`, or between probes at an exec check's interval.
+    #[tokio::test]
+    async fn a_startup_wait_ends_soon_after_it_is_cancelled() {
+        let in_delay = cancelled_wait("protocol = \"tcp\"\nport = 1\ninitial_delay = 3600\n").await;
+        assert!(in_delay < Duration::from_secs(2), "{in_delay:?}");
+        // The mock runs no command, so every exec probe fails, and the
+        // next is an interval away.
+        let between =
+            cancelled_wait("protocol = \"exec\"\ncommand = [\"/bin/ready\"]\ninterval = 60\n")
+                .await;
+        assert!(between < Duration::from_secs(2), "{between:?}");
+    }
+
+    /// #3089 (review, round 4): a deploy's wait for a sidecar ends at the
+    /// deploy's own deadline, however long the sidecar's `startup_timeout`.
+    #[tokio::test]
+    async fn a_startup_wait_ends_at_the_deadline_its_caller_gives() {
+        let grill = crate::grill::mock::MockGrill::new();
+        let config = sidecar_check("protocol = \"tcp\"\nport = 1\ninterval = 1\n");
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_sidecar_ready(
+                &grill,
+                &id("web-0__sidecar-proxy"),
+                &config,
+                "127.0.0.1",
+                Some(tokio::time::Instant::now() + Duration::from_secs(1)),
+                &|| false,
+            ),
+        )
+        .await
+        .expect("the wait outlived its caller's deadline");
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    /// #1315: while the kill a failing health check asked for is in
+    /// flight, the sidecar's identity isn't free: its instance counts as
+    /// relaunching, and the sidecar isn't due, even once a sweep has seen
+    /// it exit, until the kill has ended.
+    #[test]
+    fn a_health_checks_kill_in_flight_holds_the_sidecars_identity() {
+        let mut sidecars = Sidecars::default();
+        let (parent, proxy) = (id("web-0"), id("web-0__sidecar-proxy"));
+        let app: AppSpec = toml::from_str(
+            "image = \"a:1\"\n[[sidecar]]\nname = \"proxy\"\n\
+             [sidecar.health]\nprotocol = \"tcp\"\nport = 9901\n\
+             threshold_unhealthy = 1\nrestart_after = 1\n",
+        )
+        .unwrap();
+        sidecars.register(&parent, &app.sidecar).unwrap();
+        let start = Instant::now();
+        let later = start + Duration::from_secs(1);
+        let mut outcome = None;
+        for now in [start, later] {
+            let (_, epoch) = sidecars.begin_probe(&proxy).unwrap();
+            outcome = sidecars.apply_probe(
+                &proxy,
+                epoch,
+                Ok(crate::bun::health::HealthStatus::Timeout),
+                now,
+            );
+        }
+        assert!(outcome.unwrap().restart);
+        assert!(sidecars.relaunching(&parent));
+
+        assert!(sidecars.mark_exited(&proxy, later));
+        assert!(sidecars.due(later + SIDECAR_MAX_BACKOFF).is_empty());
+        assert!(
+            !sidecars.health_kill_ended(&proxy, 0),
+            "of an earlier runtime"
+        );
+        assert!(!sidecars.relaunching(&parent));
+        assert_eq!(sidecars.due(later).len(), 1);
     }
 
     #[test]
@@ -1748,7 +2389,13 @@ mod tests {
 
         assert_eq!(remembered(&mut sidecars), Some(4101));
         sidecars.cancel_relaunches(&parent);
-        assert_eq!(sidecars.cgroup_of(&proxy), None, "its instance stopped");
+        // #1315: its instance stopping isn't a change of runtime: the
+        // sidecar runs on through its own stop, and keeps its policy.
+        assert_eq!(
+            sidecars.cgroup_of(&proxy),
+            Some(4101),
+            "its instance stopping keeps it"
+        );
 
         assert_eq!(remembered(&mut sidecars), Some(4101));
         sidecars.started_with(&parent);
@@ -1767,5 +2414,107 @@ mod tests {
         assert_eq!(remembered(&mut sidecars), Some(4101));
         sidecars.register(&parent, &proxy_spec()).unwrap();
         assert_eq!(sidecars.cgroup_of(&proxy), None, "registered again");
+    }
+
+    /// #1315: the cgroup Bun makes and binds before a launch is bound from
+    /// memory until the runtime names it, through a restart alone, which
+    /// the sync doesn't read, and beside an instance still starting. Once
+    /// the runtime is gone, so is the cgroup.
+    #[test]
+    fn a_prestarted_cgroup_is_bound_until_the_runtime_names_it() {
+        let mut sidecars = Sidecars::default();
+        let (parent, proxy) = (id("web-0"), id("web-0__sidecar-proxy"));
+        sidecars.register(&parent, &proxy_spec()).unwrap();
+        sidecars.remember_prestarted(&proxy, 4101);
+        assert_eq!(sidecars.prestarted(), vec![(parent.clone(), 4101)]);
+        sidecars.remember_cgroup(&proxy, 4101);
+        assert!(sidecars.prestarted().is_empty(), "the runtime named it");
+
+        let now = Instant::now();
+        sidecars.mark_exited(&proxy, now);
+        sidecars.begin_relaunch(&proxy, CancellationToken::new());
+        sidecars.remember_prestarted(&proxy, 4202);
+        sidecars.finish_relaunch(&proxy, true, now);
+        assert_eq!(
+            sidecars.prestarted(),
+            vec![(parent.clone(), 4202)],
+            "kept past its restart until the sync reads it"
+        );
+        sidecars.mark_exited(&proxy, now);
+        assert!(sidecars.prestarted().is_empty(), "exited");
+
+        sidecars.remember_prestarted(&proxy, 4303);
+        sidecars.begin_relaunch(&proxy, CancellationToken::new());
+        sidecars.remember_prestarted(&proxy, 4303);
+        sidecars.finish_relaunch(&proxy, false, now);
+        assert!(sidecars.prestarted().is_empty(), "its launch failed");
+        sidecars.remember_prestarted(&proxy, 4404);
+        sidecars.park(&proxy, "refused");
+        assert!(sidecars.prestarted().is_empty(), "parked");
+    }
+
+    /// #1315 (review): a sidecar of an instance that's stopping, stopped or
+    /// failed may still run, so it stays bound, with the cgroup it was
+    /// remembered in, until it's known to have exited.
+    #[test]
+    fn a_sidecar_stays_bound_while_its_instance_stops_until_it_exits() {
+        let mut sidecars = Sidecars::default();
+        let (parent, proxy) = (id("web-0"), id("web-0__sidecar-proxy"));
+        sidecars.register(&parent, &proxy_spec()).unwrap();
+        sidecars.remember_cgroup(&proxy, 4101);
+
+        sidecars.cancel_relaunches(&parent);
+        assert_eq!(sidecars.running_beside(&parent), vec![proxy.clone()]);
+        assert_eq!(sidecars.cgroup_of(&proxy), Some(4101));
+        // Pending too: a restarting instance waits there while its old
+        // sidecars still run, until the restart's Clear step kills them.
+        for state in [
+            ContainerState::Pending,
+            ContainerState::Stopping,
+            ContainerState::Stopped,
+            ContainerState::Failed,
+            ContainerState::Running,
+            ContainerState::Unhealthy,
+        ] {
+            assert!(binds_sidecars(state), "{state:?}");
+        }
+        for state in [
+            ContainerState::Preparing,
+            ContainerState::Initialising,
+            ContainerState::Starting,
+        ] {
+            assert!(!binds_sidecars(state), "{state:?}");
+        }
+
+        sidecars.mark_exited(&proxy, Instant::now());
+        sidecars.cancel_relaunches(&parent);
+        assert!(
+            sidecars.running_beside(&parent).is_empty(),
+            "known to have exited, even once its backoff is cancelled"
+        );
+        sidecars.started_with(&parent);
+        assert_eq!(sidecars.running_beside(&parent), vec![proxy]);
+    }
+
+    /// #1315 (review, round 3): a cancelled restart whose kill of what it
+    /// started wasn't confirmed may have left the sidecar running, so it
+    /// isn't marked exited and keeps the cgroup Bun made for it.
+    #[test]
+    fn an_unconfirmed_kill_after_a_cancelled_restart_keeps_the_sidecar_bound() {
+        let mut sidecars = Sidecars::default();
+        let (parent, proxy) = (id("web-0"), id("web-0__sidecar-proxy"));
+        sidecars.register(&parent, &proxy_spec()).unwrap();
+        let now = Instant::now();
+        sidecars.mark_exited(&proxy, now);
+        let token = CancellationToken::new();
+        sidecars.begin_relaunch(&proxy, token.clone());
+        sidecars.remember_prestarted(&proxy, 4505);
+        token.cancel();
+
+        sidecars.finish_unconfirmed_relaunch(&proxy, now);
+
+        assert_eq!(sidecars.prestarted(), vec![(parent.clone(), 4505)]);
+        assert_eq!(sidecars.running_beside(&parent), vec![proxy]);
+        assert!(sidecars.due(now + SIDECAR_MAX_BACKOFF).is_empty());
     }
 }

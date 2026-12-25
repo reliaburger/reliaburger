@@ -14,6 +14,11 @@ use crate::sesame::token::{ADMIN_TOKEN_AGE_WARNING, TOKEN_EXPIRY_WARNING};
 
 /// `crashloop`: this many restarts inside [`CRASHLOOP_WINDOW_SECONDS`].
 pub const CRASHLOOP_RESTARTS: usize = 3;
+/// `sidecar-crash-loop`: a sidecar beside a running instance in backoff or
+/// restarting after this many restarts (#1315). Its first restarts are
+/// immediate or a second apart, so a few are a blip; this many mean it
+/// keeps dying.
+pub const SIDECAR_CRASH_LOOP_RESTARTS: u32 = 3;
 /// `crashloop`: the window restarts are counted in.
 pub const CRASHLOOP_WINDOW_SECONDS: u64 = 15 * 60;
 /// `crashloop`: a deploy this recent is named as the likely cause.
@@ -262,6 +267,61 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "drain-blocked",
+        severities: WARNING,
+        meaning: "a node is draining (`relish drain`) and workloads on it can't move: each keeps its data in a managed volume or a host path on the node. A drain never stops them by itself, so it can't finish until someone forces it or gives it up. It lists each blocked workload with its reason (`managed_volume`, `host_path`) and what else is left. An OS rollout's drain never raises it: the rollout doesn't wait for such a workload, which stays on the node through the reboot",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "drain-timed-out",
+        severities: WARNING,
+        meaning: "a drain's timeout passed with work left on the node. The timeout stops nothing: the node stays cordoned, what can move carries on, and the finding lists what's left. For an OS rollout's drain it's raised while the rollout is paused on the node, which it stays until someone resumes or aborts it, even after the work it timed out on has gone: the next step is `relish os resume`, `relish os resume --skip-drain NODE` or `relish os abort`, never `relish uncordon`. A timeout that passes while the rollout is updating the node, or with only workloads that can't move left, raises nothing",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "drain-forced-stops",
+        severities: WARNING,
+        meaning: "a forced drain (`relish drain --force`) stopped replicas that couldn't move and holds them stopped, their data still on the node, until `relish uncordon`. It names their apps in `strands`, and the apps' own `no-backends` and `under-replicated` findings name it as their `cause`",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "drain-move-unfinished",
+        severities: WARNING,
+        meaning: "a drain waits on a move off its node that is `recovery-required`: its target keeps the replica and keeps trying it until `relish move resolve`. Such a move holds the drain, whoever asked for it, so the drain doesn't report drained until it's resolved",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "drain-move-released",
+        severities: WARNING,
+        meaning: "a move off a draining or drained node was `released` after it activated (its target was lost, or `relish move resolve`) and nothing has moved the replica since. It doesn't hold the drain, which can report drained, but the copy the move set aside on the node may be the replica's last good one: the finding says where it was set aside, as `relish drain status` does, without having looked for it (`relish volumes` lists it if it's still there), and the node's disk should be kept until the replica runs healthy elsewhere",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "drain-move-stuck",
+        severities: WARNING,
+        meaning: "a cold move a drain waits on has had no progress recorded for longer than the leader allows its phase before it cancels the move (before activation) or holds it for recovery (after). A move's clock restarts when its phase changes and when the leader records progress (a volume's copy, or the hashing before it), and a change of leader starts the leader's own count again",
+        thresholds: &[
+            Threshold {
+                constant: "PREPARE_DEADLINE_MS",
+                value: crate::moves::plan::PREPARE_DEADLINE_MS / 1000,
+                unit: Unit::Seconds,
+                meaning: "how long a move may sit requested, prepared or source-fenced with no progress before the leader cancels it",
+            },
+            Threshold {
+                constant: "START_DEADLINE_MS",
+                value: crate::moves::plan::START_DEADLINE_MS / 1000,
+                unit: Unit::Seconds,
+                meaning: "how long an activated move's target has to say it started the replica before the move needs recovery",
+            },
+            Threshold {
+                constant: "HEALTHY_DEADLINE_MS",
+                value: crate::moves::plan::HEALTHY_DEADLINE_MS / 1000,
+                unit: Unit::Seconds,
+                meaning: "how long the replica has to turn healthy on its target before the move needs recovery",
+            },
+        ],
+    },
+    FindingKind {
         id: "disk-high",
         severities: &[Severity::Warning, Severity::Critical],
         meaning: "a node's filesystem for one or more storage domains is nearly full",
@@ -290,6 +350,18 @@ pub const FINDINGS: &[FindingKind] = &[
         id: "image-collection-failing",
         severities: WARNING,
         meaning: "a node's image collection pass keeps failing or being refused (a container bundle whose spec it can't read), so no unpacked image is removed and each new image version takes more disk",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "volume-orphaned",
+        severities: WARNING,
+        meaning: "a managed volume no app claims any more (its app was deleted, dropped it from its spec, or keeps its volume on another node) holds disk on its node until `relish volumes delete` removes it",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "move-fence-blocked",
+        severities: &[Severity::Warning, Severity::Critical],
+        meaning: "a node's move fence keeps its placement reconciler from acting: critical when the fence file can't be read (the node acts on no placement), a warning while the leader's answers name a council the fence has left (it follows that council after about a minute)",
         thresholds: &[],
     },
     FindingKind {
@@ -325,6 +397,12 @@ pub const FINDINGS: &[FindingKind] = &[
         id: "registry-redundancy",
         severities: WARNING,
         meaning: "a node's registry isn't listening, peers can't reach it, or, on a cluster of more than one node, layers have fewer live copies than [images] redundancy asks for",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "api-listen-misses-advertise",
+        severities: WARNING,
+        meaning: "a node's API listener (bun --listen) doesn't cover its advertise address, so other nodes and its own image pulls can't reach its API",
         thresholds: &[],
     },
     FindingKind {
@@ -506,6 +584,12 @@ pub const FINDINGS: &[FindingKind] = &[
         ],
     },
     FindingKind {
+        id: "orphaned-workload-refused",
+        severities: CRITICAL,
+        meaning: "a host workload's process owner died, and Bun refused to stop the workload (no cgroup of its own to stop it by, say), so it runs unsupervised and its instance can't start again; the finding names the node, the reason and the process group to kill by hand",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "no-backends",
         severities: CRITICAL,
         meaning: "a service wants replicas but none of its backends is healthy",
@@ -538,6 +622,23 @@ pub const FINDINGS: &[FindingKind] = &[
         id: "sidecar-refused",
         severities: WARNING,
         meaning: "an app runs without a sidecar the node refused to start again, because a host path it mounts isn't allowed any more",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "sidecar-crash-loop",
+        severities: WARNING,
+        meaning: "an app runs, but a sidecar beside one of its instances keeps crashing and restarting",
+        thresholds: &[Threshold {
+            constant: "SIDECAR_CRASH_LOOP_RESTARTS",
+            value: SIDECAR_CRASH_LOOP_RESTARTS as u64,
+            unit: Unit::Count,
+            meaning: "restarts of a sidecar, in backoff or restarting, that make a crash loop",
+        }],
+    },
+    FindingKind {
+        id: "sidecar-down",
+        severities: WARNING,
+        meaning: "an app runs, but a sidecar beside one of its instances is down: failing its own health check, or restarting short of a crash loop",
         thresholds: &[],
     },
     FindingKind {
@@ -577,9 +678,21 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "rollout-waiting",
+        severities: WARNING,
+        meaning: "a node out of the cluster holds a step of an app's rollout, and with it part of the rollout's budget, so the rest of the rollout waits",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "rollout-waiting-for-drain",
+        severities: WARNING,
+        meaning: "a drain is moving an app's replicas off a node, so the app's rollout gives the node no step and completes once they have moved",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "jobs-waiting-on-nodes",
         severities: WARNING,
-        meaning: "a job run waits because every node that could run it is withheld from new work: not ready, retired, or cordoned by an upgrade or OS rollout",
+        meaning: "a job run waits because every node that could run it is withheld from new work: not ready, egress enforcement degraded, retired, or cordoned (by an operator, a drain, a bun upgrade, an OS rollout or a node-drain fault). It names each node with its cause, and every reason a cordoned one is held for and who set it",
         thresholds: &[],
     },
     FindingKind {

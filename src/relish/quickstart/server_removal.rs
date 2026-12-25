@@ -40,7 +40,8 @@ const MACHINE_DEADLINE: Duration = Duration::from_secs(180);
 /// The manual's removal steps ended in a reboot, which dropped the firewall
 /// tables, the eBPF programs and the workloads Bun leaves running (its unit
 /// has `KillMode=process`, so a restart doesn't stop them). This does each of
-/// those itself instead. It never deletes through a mount: anything still
+/// those itself instead, retiring the pinned eBPF hooks with `bun retire`
+/// before the data that records them goes. It never deletes through a mount: anything still
 /// mounted under Reliaburger's directories stops it before `rm`, because a
 /// workload's bind mount is a host directory.
 pub const MACHINE_SCRIPT: &str = r#"set -u
@@ -75,6 +76,14 @@ if [ -d "$cgroup" ]; then
         [ -z "$(find "$cgroup" -name cgroup.procs -exec cat {} + 2>/dev/null)" ] && break
         sleep 1
     done
+fi
+# Bun and its workloads are stopped, so retire the eBPF hooks a stop keeps
+# pinned, while the data that says whose they are still exists (#3033). The
+# `rm` of the pin directories below stays as the backstop.
+# It reads the data directory from the config, and does nothing without one.
+if [ -x "$root/usr/local/bin/bun" ] && [ -e "$root/etc/reliaburger/node.toml" ]; then
+    "$root/usr/local/bin/bun" --config "$root/etc/reliaburger/node.toml" retire >/dev/null ||
+        echo "bun retire failed; removing the pins directly" >&2
 fi
 mounted() {
     findmnt -rn -o TARGET 2>/dev/null |

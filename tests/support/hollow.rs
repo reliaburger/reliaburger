@@ -33,6 +33,7 @@ use reliaburger::grill::port::PortAllocator;
 use reliaburger::grill::state::ContainerState;
 use reliaburger::grill::{Grill, GrillError, InstanceId};
 use reliaburger::mustard::membership::MembershipSnapshot;
+use reliaburger::testkit::ports::PortBlockReservation;
 
 // The includer brings `task_harness` in at its crate root (through
 // `cluster.rs`), so the crate compiles one `TestTasks`, not two.
@@ -369,23 +370,20 @@ pub async fn start_hollow_node(spec: HollowSpec) -> std::io::Result<HollowNode> 
     })
 }
 
-/// Whether every port of the block at `base` is free on loopback now.
-pub fn block_is_free(base: u16) -> bool {
-    (base..base + PORTS_PER_NODE).all(|port| {
-        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
-            && std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
-    })
-}
-
-/// `count` free port blocks between `start` and `end`, skipping any block
-/// another process holds. Hollow fleets need more ports than the shared
-/// test range has, so they take theirs from a range of their own.
-pub fn free_blocks(count: usize, start: u16, end: u16) -> Vec<u16> {
+/// `count` free port blocks between `start` and `end`, each leased until
+/// its guard is dropped. Hollow fleets need more ports than the shared test
+/// range has, so they take theirs from a range of their own; they lease
+/// them the way every fixture leases its ports, so two fleets, or a fleet
+/// and a later bind of the same port, can't share one (#3030). The caller
+/// keeps the range clear of `TEST_PORTS` and of the ephemeral ranges.
+pub fn free_blocks(count: usize, start: u16, end: u16) -> Vec<PortBlockReservation> {
     let mut blocks = Vec::with_capacity(count);
     let mut base = start;
     while blocks.len() < count && base + PORTS_PER_NODE <= end {
-        if block_is_free(base) {
-            blocks.push(base);
+        match PortBlockReservation::try_lease(base, PORTS_PER_NODE) {
+            Ok(Some(block)) => blocks.push(block),
+            Ok(None) => {}
+            Err(error) => panic!("cannot lease the hollow block at {base}: {error}"),
         }
         base += PORTS_PER_NODE;
     }

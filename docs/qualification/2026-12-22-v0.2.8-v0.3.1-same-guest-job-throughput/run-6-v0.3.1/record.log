@@ -1,0 +1,70 @@
+jobs-vm-baseline: 60 seconds, concurrency 27 locally; image/executable preparation precedes the window; positive drain follows it
+0.0s: 1 raw successful exits within the window; 0 failures
+5.0s: 78663 raw successful exits within the window; 0 failures
+10.0s: 157620 raw successful exits within the window; 0 failures
+15.0s: 236961 raw successful exits within the window; 0 failures
+20.0s: 316309 raw successful exits within the window; 0 failures
+25.0s: 395703 raw successful exits within the window; 0 failures
+30.0s: 474895 raw successful exits within the window; 0 failures
+35.0s: 554100 raw successful exits within the window; 0 failures
+40.0s: 633506 raw successful exits within the window; 0 failures
+45.0s: 712816 raw successful exits within the window; 0 failures
+50.0s: 792094 raw successful exits within the window; 0 failures
+55.0s: 871534 raw successful exits within the window; 0 failures
+jobs-vm-baseline: 950882 raw successful exits in 60 seconds (15848.0/s)
+0 failures, 0 retries; cleanup verified
+1.4B runs/day extrapolated — not an observed daily total
+jobs-containers: 60 seconds, concurrency 27 per node; submission and cold startup are inside the window; positive drain follows it
+0.0s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+5.1s: 37 unique accepted successes, 0 failures, 0 retries; 7.2/s
+10.2s: 108 unique accepted successes, 0 failures, 0 retries; 10.6/s
+15.3s: 188 unique accepted successes, 0 failures, 0 retries; 12.3/s
+20.4s: 251 unique accepted successes, 0 failures, 0 retries; 12.3/s
+25.5s: 320 unique accepted successes, 0 failures, 0 retries; 12.5/s
+30.6s: 386 unique accepted successes, 0 failures, 0 retries; 12.6/s
+35.8s: 449 unique accepted successes, 0 failures, 0 retries; 12.6/s
+40.9s: 522 unique accepted successes, 0 failures, 0 retries; 12.8/s
+45.9s: 584 unique accepted successes, 0 failures, 0 retries; 12.7/s
+51.0s: 655 unique accepted successes, 0 failures, 0 retries; 12.8/s
+56.1s: 720 unique accepted successes, 0 failures, 0 retries; 12.8/s
+jobs-containers: 772 unique accepted successes in 60 seconds (12.9/s)
+0 failures, 0 retries; cleanup verified
+1.1M runs/day extrapolated — not an observed daily total
+per node (successes each node reported; fair share by slots, +20% allowed): balanced
+  node-1       12.9/s  100.0% of successes, fair 100.0%, 27 slots
+jobs-shared-containers: 60 seconds, concurrency 27 per node; submission and cold startup are inside the window; positive drain follows it
+0.0s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+5.1s: 8000 unique accepted successes, 0 failures, 0 retries; 1580.2/s
+10.1s: 47000 unique accepted successes, 0 failures, 0 retries; 4638.4/s
+15.3s: 85000 unique accepted successes, 0 failures, 0 retries; 5573.5/s
+20.4s: 124000 unique accepted successes, 0 failures, 0 retries; 6072.9/s
+25.5s: 163000 unique accepted successes, 0 failures, 0 retries; 6381.4/s
+30.6s: 202000 unique accepted successes, 0 failures, 0 retries; 6602.7/s
+35.6s: 240000 unique accepted successes, 0 failures, 0 retries; 6735.9/s
+40.7s: 279000 unique accepted successes, 0 failures, 0 retries; 6854.5/s
+45.7s: 317000 unique accepted successes, 0 failures, 0 retries; 6931.0/s
+50.8s: 356000 unique accepted successes, 0 failures, 0 retries; 7009.9/s
+55.8s: 395000 unique accepted successes, 0 failures, 0 retries; 7073.9/s
+jobs-shared-containers: 426000 unique accepted successes in 60 seconds (7100.0/s)
+0 failures, 0 retries; cleanup verified
+613.4M runs/day extrapolated — not an observed daily total
+per node (successes each node reported; fair share by slots, +20% allowed): balanced
+  node-1     7128.6/s  100.0% of successes, fair 100.0%, 27 slots
+jobs-host-processes: 60 seconds, concurrency 27 per node; submission and cold startup are inside the window; positive drain follows it
+0.0s: 0 unique accepted successes, 0 failures, 0 retries; 0.0/s
+5.1s: 30000 unique accepted successes, 0 failures, 0 retries; 5887.8/s
+10.2s: 87000 unique accepted successes, 0 failures, 0 retries; 8566.4/s
+15.2s: 150000 unique accepted successes, 0 failures, 0 retries; 9878.3/s
+20.2s: 216000 unique accepted successes, 0 failures, 0 retries; 10684.0/s
+25.2s: 281000 unique accepted successes, 0 failures, 0 retries; 11130.1/s
+30.3s: 346000 unique accepted successes, 0 failures, 0 retries; 11428.2/s
+35.3s: 410000 unique accepted successes, 0 failures, 0 retries; 11612.4/s
+40.3s: 475000 unique accepted successes, 0 failures, 0 retries; 11775.4/s
+45.4s: 541000 unique accepted successes, 0 failures, 0 retries; 11924.5/s
+50.4s: 606000 unique accepted successes, 0 failures, 0 retries; 12022.7/s
+55.4s: 671000 unique accepted successes, 0 failures, 0 retries; 12104.0/s
+jobs-host-processes: 735000 unique accepted successes in 60 seconds (12250.0/s)
+0 failures, 0 retries; cleanup verified
+1.1B runs/day extrapolated — not an observed daily total
+per node (successes each node reported; fair share by slots, +20% allowed): balanced
+  node-1    12302.8/s  100.0% of successes, fair 100.0%, 27 slots

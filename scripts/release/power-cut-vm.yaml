@@ -6,11 +6,15 @@
 #
 # It follows the development VM's template (Ubuntu 24.04, virtiofs, the same
 # packages) with three differences: less memory plus 6 GiB of swap, so the
-# guest behaves like a small node yet the linker isn't killed; only the
+# guest behaves like a small node yet a build has room; only the
 # candidate's checkout mounted, read-only, so a power cut can't corrupt it
 # and no build can change what's under test; and provisioning that runs once,
 # because Lima runs provision scripts on every boot and every lane boots the
 # VM again after a power cut.
+#
+# The swap alone stopped being enough for GNU ld: by 0.4.1 the kernel killed
+# it while it linked bun. So the lanes link with rustup's rust-lld, which
+# needs far less memory (guest-rust-lld.sh, #3198).
 images:
 - location: "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-arm64.img"
   arch: "aarch64"

@@ -95,7 +95,9 @@ fn node_issuance_never_outlives_the_real_node_ca() {
 
 #[test]
 fn node_issuance_refuses_expired_and_future_node_cas() {
-    for (start, end) in [(-90, -5), (30, 90)] {
+    // The future window opens a day out, not 30 s: issuing on a busy host
+    // must not outlast it and turn the case into a valid one (#2955).
+    for (start, end) in [(-90, -5), (86_400, 86_460)] {
         let hierarchy = hierarchy_with_node_window(start, end);
         for (path, result) in issue_all(&hierarchy).into_iter().enumerate() {
             assert!(

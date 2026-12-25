@@ -405,10 +405,18 @@ and adoption records. If any step fails, Bun reports the error and keeps
 ownership, so the cleanup can be retried; it never reports Stopped for a
 workload it can't prove has stopped. Rolling and blue-green deployments keep
 both generations when the old one's exit is uncertain, and a rollout that fails
-never ends with fewer replicas than it started with. In a cluster a spec change
-reaches one node at a time, and a spec whose rollout fails is marked
-`RolloutFailed` instead of being retried. A failed final kernel
+never ends with fewer replicas than it started with. In a cluster the leader
+rolls a spec change out within one surge and unavailable budget for the whole
+app, held in Raft, and a spec whose rollout fails is marked `RolloutFailed`
+instead of being retried. A failed final kernel
 backend publication is a deployment error, and the running workload stays owned.
+
+On the 0.4.1 train, `relish move NAMESPACE/APP --to NODE` moves one replica
+with no managed volume to another node, cold: the source writes a fence to
+its disk and stops the replica before the target may start it, so it never
+runs twice, and it keeps its name, service and DNS. `relish move status` and
+`relish move cancel` follow and stop moves; carrying volumes comes next
+([manual](manual/12_operations.md#moving-a-replica-to-another-node), #657).
 
 Each runtime confirmation step (accepting a stop request, accepting a
 force-kill, and reporting exit after the kill) has its own deadline, separate
@@ -1045,7 +1053,10 @@ off until a cluster admin sets `[appliance] console_chaos = true` with
 `relish os settings --set FILE`; `relish os settings` shows it. Three Dell Wyse 3040s went from power-on to a
 working cluster in about 25 minutes in the exit test; its
 [record](qualification/2026-11-20-wyse-3040.md) has the go/no-go: go, after
-the lab's retests of the broken-update fallback on 0.3.5's builds.
+the lab's retests of the broken-update fallback on 0.3.5's builds. From 0.4.1
+the same lab is every minor release's hardware lane,
+[`image/lab/run-lab.sh`](../image/lab/README.md#9-the-hardware-lane), which
+writes a `DATE-vX.Y.Z-hardware.md` record in `qualification/`.
 
 Keep `[cluster].name` identical on every node. `relish init`, `relish setup`
 and `relish dev create` write it for you; Bun validates it as a DNS-style SPIFFE trust domain.
@@ -1162,7 +1173,22 @@ refused and 5 for anything else, in every output format. `-o json` prints the ag
 envelope. The lists live in `relish apps` (one row per app, problems first;
 `relish apps NAME` or `--instances` for instances, and `relish apps NAME
 --spec` for an app's spec with its secrets left out) and `relish nodes`
-(version, usage and allocation per node); both filter with `--unhealthy`.
+(version, usage and allocation per node, and every reason a node is cordoned
+with who set it, from the council's one cordon record); both filter with
+`--unhealthy`.
+
+`relish cordon NODE` keeps new work off a node, and `relish drain NODE`
+empties it for maintenance: each replica's replacement starts on another node
+before the old one stops, so no app drops below its replica count less its
+`max_unavailable` (counted in one ledger with the app's rolling deploys), while
+an app whose data lives on the node blocks the drain by name (`--force` stops it and leaves its data). `relish drain status NODE`
+says what's moving, blocked or stopped, and `relish uncordon NODE` puts the
+node back. A timed-out drain leaves the node cordoned and stops nothing.
+`relish wtf` names every cordon and who set it, warns about a drain that's
+blocked or timed out, and says so on an app a forced drain stopped.
+An appliance's `relish os upgrade` drains each node the same way before its
+reboot, places the moved replicas on nodes already updated first, and pauses,
+naming what's left, if a node's drain takes over 30 minutes.
 
 `relish agent` is the family for LLM agents: every command prints one
 `relish.agent/v2` JSON envelope within a byte budget, never prompts, and exits
@@ -1182,7 +1208,11 @@ not), `spec` (an app's declared and running spec, every env value and secret
 redacted, which a read-only token may read), `timeline` (what changed in a window, merged from
 events, the audit log and deploys, also `relish timeline` for people), `fault list`
 (every Smoker fault the token may see, on every node, soonest to expire first,
-so an agent can check a game day left nothing behind), `source`
+so an agent can check a game day left nothing behind; `fault inject` and
+`fault clear` run the game day itself with an agent token a person made with
+`relish token create --agent --faults`, held to the agent rails: workload
+faults only, in its namespaces, under a lease, at most 15 minutes, cleared
+when the token is revoked), `source`
 (`version`, `tree`, `grep`, `show` and `extract` over the code this binary was
 built from, with a warning when a node runs another commit), `logs` (an app's
 newest lines in a time window, each wrapped as untrusted text, with a summary
@@ -1233,7 +1263,8 @@ for the core gets its outline, the contents and the sections to read first,
 and `relish agent guide --section` reads one section, by its id or the name
 of a command it explains (`--section report`). `relish mcp --propose` adds the proposing and lease
 tools, with a deployer agent token it makes for itself, confined to
-`--namespace`. See [Working with an AI
+`--namespace`, and `--chaos` the fault tools, `fault_inject` and
+`fault_clear`, annotated destructive so the client asks before each call. See [Working with an AI
 agent](manual/16_working-with-an-ai-agent.md). That chapter is the one source
 of everything agent-facing: `make agent-docs` generates
 [`llms.txt`](website/llms.txt), the website's [`/agents`](website/agents.md)
@@ -1704,6 +1735,8 @@ In a cluster the scheduler places every replica that fits, spreading an app's re
 
 A managed volume stays on its node, and so does its app: restarting Bun, rebooting or losing the node from gossip never moves it to a node with an empty volume. While its node is away the app waits, `relish apps` and `relish inspect` name the node, and `relish wtf` reports it as critical. `relish decommission-node <node> --workloads-stopped --reason <why>` (or new `placement.required` labels) is the explicit way to move it, onto a new, empty volume.
 
+`relish stop` and `relish delete` keep an app's managed volumes. `relish volumes` lists every managed volume on every node with its size and whether an app still claims it, and `relish wtf` warns about each one no app owns (`volume-orphaned`). `relish volumes delete <app> <mount-path> -n <ns> --node <node>` removes one, for good, after asking (`--yes` skips the question, and is needed with `-o json` or without a terminal): only a volume Bun made, named exactly, that no app is placed with, waits for room with or declares without a recorded home, and only by a Deployer in its namespace. A stopped app's volume may be removed too; the app then starts on an empty volume. Each removal is audited as `volume.removed`.
+
 An app that serves Prometheus metrics declares where, and every node scrapes its own instances of it (no Prometheus install needed):
 
 ```toml
@@ -1745,7 +1778,9 @@ command = ["echo", "initialising database"]
 A sidecar runs beside every instance of its app, in the instance's network
 namespace (#1120). It starts after the init containers and before the app,
 stops after the app, and restarts on its own if it crashes; when the app
-crashes, its sidecars restart with it. Its `cpu` and `memory` requests add to
+crashes, its sidecars restart with it. A sidecar can have a health check of
+its own: its app starts only once it passes, and a sidecar that fails it for
+`restart_after` restarts on its own. Its `cpu` and `memory` requests add to
 the app's when it's placed. Sidecars need rootful runc: the scheduler keeps
 such apps on nodes that report it, and Apple Container, rootless runc and the
 process runtime refuse them. See [Sidecars](manual/01_deploy-an-app.md#sidecars).
@@ -2022,7 +2057,8 @@ Node-level faults have a separate privilege boundary. The caller must be an
 Admin, `[testing].allowed_operations` must contain `"alter_node_state"`, and
 the command must include `--acknowledge` and a non-zero duration. `node-drain`
 publishes not-ready evidence so the scheduler moves placements while cluster
-traffic stays live. `node-kill` closes gossip, Raft and reporting traffic;
+traffic stays live, and cordons the node in the council's cordon record until
+the fault is released. `node-kill` closes gossip, Raft and reporting traffic;
 `--containers` also kills local workloads. Both reverse on expiry. A manual
 clear needs the owning node because fault IDs are node-local:
 `relish fault clear <id> --node <node>`. Once peers have removed
@@ -2155,7 +2191,8 @@ machines.
   --record-dir DIR` is release gate step 5 in one command. It makes a clean
   checkout of `SHA`, creates a disposable Lima VM from
   `scripts/release/power-cut-vm.yaml` with only that checkout mounted
-  read-only and 6 GiB of swap, checks both from inside the guest, runs the
+  read-only and 6 GiB of swap, checks both from inside the guest, links the
+  guest builds with rust-lld on arm64 (`scripts/release/guest-rust-lld.sh`), runs the
   three storage fixtures and both reboot lanes below `N` times each, stops at
   the first failure, writes the records and a rule-of-three summary
   (`DIR.md`), and deletes the VM and checkout (`--keep` keeps them). It

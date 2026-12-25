@@ -701,6 +701,7 @@ fn profile_requires_case(
     use crate::bun::capabilities::Capability;
     match profile {
         TestProfile::Development => false,
+        TestProfile::Move => true,
         TestProfile::FullRunc => !requires.contains(&Capability::ProcessRuntime),
         TestProfile::FullApple => !requires.iter().any(|capability| {
             matches!(
@@ -1141,14 +1142,16 @@ mod tests {
         }
         let cases = vec![case("stuck", &[], testkit_case!(stuck))];
         let mut cfg = config(dead_client(), full_capabilities(), 4);
-        cfg.timeout = Duration::from_millis(300);
+        // Long enough for a busy host to reach the case's step or wait
+        // before the deadline fires (#2955).
+        cfg.timeout = Duration::from_millis(2_000);
 
         let report = run(cases, cfg).await.unwrap();
 
         match &report.results[0].outcome {
             TestOutcome::Unknown { kind, reason } => {
                 assert_eq!(*kind, UnknownKind::TimedOut);
-                assert!(reason.contains("exceeded its 300 ms deadline"), "{reason}");
+                assert!(reason.contains("exceeded its 2000 ms deadline"), "{reason}");
                 assert!(
                     reason.contains("waiting for web to reach 3 running replica(s) cluster-wide"),
                     "{reason}"
@@ -1173,7 +1176,9 @@ mod tests {
         }
         let cases = vec![case("stuck", &[], testkit_case!(stuck))];
         let mut cfg = config(dead_client(), full_capabilities(), 4);
-        cfg.timeout = Duration::from_millis(300);
+        // Long enough for a busy host to reach the case's step or wait
+        // before the deadline fires (#2955).
+        cfg.timeout = Duration::from_millis(2_000);
 
         let report = run(cases, cfg).await.unwrap();
 
@@ -1183,7 +1188,7 @@ mod tests {
                 assert_eq!(*kind, UnknownKind::TimedOut);
                 assert!(
                     reason.contains(
-                        "case exceeded its 300 ms deadline during step \"exec in registry-web\""
+                        "case exceeded its 2000 ms deadline during step \"exec in registry-web\""
                     ),
                     "{reason}"
                 );
@@ -1220,7 +1225,9 @@ mod tests {
             Ok(())
         }
         let mut cfg = config(dead_client(), full_capabilities(), 1);
-        cfg.timeout = Duration::from_millis(300);
+        // Long enough for a busy host to reach the case's step or wait
+        // before the deadline fires (#2955).
+        cfg.timeout = Duration::from_millis(2_000);
 
         let report = run(vec![case("stuck", &[], testkit_case!(stuck))], cfg)
             .await
@@ -1465,9 +1472,11 @@ mod tests {
             .await
             .push(format!("fault-inject:{id}"));
         Json(crate::smoker::types::FaultSummary {
+            author: None,
             task_index: None,
             id,
             fault_type: request.fault_type.to_string(),
+            kind: request.fault_type.clone(),
             target_service: request.target_service,
             namespace: request.namespace.clone(),
             target_instance: request.target_instance,
@@ -1911,6 +1920,7 @@ mod tests {
     async fn runner_reverses_exact_owned_faults_after_timeout_and_panic() {
         fn request() -> crate::smoker::types::FaultRequest {
             crate::smoker::types::FaultRequest {
+                author: None,
                 workload: Default::default(),
                 task_index: None,
                 fault_type: crate::smoker::types::FaultType::NodeKill {

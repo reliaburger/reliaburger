@@ -746,8 +746,10 @@ mod tests {
         app.update(Msg::Data(DataUpdate::InstanceKilled {
             target: web_1_on_node_2(),
             result: Ok(Box::new(crate::smoker::types::FaultSummary {
+                author: None,
                 id: 7,
                 fault_type: "kill".into(),
+                kind: crate::smoker::types::FaultType::Kill { count: 1 },
                 target_service: "web".into(),
                 namespace: Some("default".into()),
                 target_instance: Some("web-1".into()),

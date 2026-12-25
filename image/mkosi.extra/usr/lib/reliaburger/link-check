@@ -1,0 +1,159 @@
+#!/bin/bash
+# Say when the wired network link came up on this boot, and if none has,
+# say what the kernel sees of each wired NIC and try to bring one up
+# (#2583). reliaburger-link-check.service runs it once systemd-networkd has
+# started.
+#
+# On 23 November 2026 wyse-1 came back from a warm reboot with its link LED
+# off, and stayed that way for 20 minutes (#2245). Replugging the cable at
+# the Wyse didn't help; a power cycle did. The PHY driver was loaded, as on
+# every boot where the link came up, so the cause is still unknown. This
+# leaves a record of the next one, and tells its layer apart:
+#   1. the link itself: `ip link set down` then `up` restarts the PHY's
+#      autonegotiation, which is what replugging does;
+#   2. the driver's state: unbinding and binding the driver resets the chip
+#      and brings its PHY up again, as at a cold boot's probe;
+#   3. neither: something only a power cycle clears, below the driver.
+# The step that worked goes in the journal, which keeps a stuck boot's lines
+# (reliaburger-journal-sync, #2583), and on the console.
+#
+# Both steps only run when no wired NIC has a link, so a node is offline
+# anyway and nothing it uses is touched. A machine with a spare, unplugged
+# port and a cable in the other is fine as it is.
+#
+# Timing: wait up to WAIT_SECONDS for a link, then BOUNCE_SECONDS after a
+# down and up, then REBIND_SECONDS after a rebind: under 110 s from
+# networkd's start in all. On a node whose networkd starts in the first
+# minute, that ends before the boot deadline's 180 s reboots a counted boot
+# that hasn't completed, so if the rebind worked, its check can still pass.
+# (On a Wyse 3040 the driver probes about 28 s after switch-root, #2245.)
+#
+# LINK_CHECK_SYSFS and LINK_CHECK_UPTIME are for
+# image/tests/test_link_check.py; the unit unsets them (UnsetEnvironment=).
+set -u
+
+WAIT_SECONDS=60
+BOUNCE_SECONDS=15
+REBIND_SECONDS=30
+sysfs=${LINK_CHECK_SYSFS:-/sys}
+uptime_file=${LINK_CHECK_UPTIME:-/proc/uptime}
+
+say() { echo "reliaburger-link-check: $*"; }
+
+uptime_seconds() {
+    local up
+    read -r up _ <"$uptime_file"
+    echo "${up%%.*}"
+}
+
+# The wired NICs: an interface with a device behind it (not a bridge, veth
+# or loopback), of type Ethernet, and not wireless.
+wired_nics() {
+    local dir
+    for dir in "$sysfs"/class/net/*; do
+        [ -e "$dir/device" ] || continue
+        [ -e "$dir/wireless" ] && continue
+        [ "$(cat "$dir/type" 2>/dev/null)" = 1 ] || continue
+        echo "${dir##*/}"
+    done
+}
+
+# carrier reads as an error while an interface is down: that's no link too.
+has_carrier() {
+    [ "$(cat "$sysfs/class/net/$1/carrier" 2>/dev/null)" = 1 ]
+}
+
+driver_of() {
+    local link
+    link=$(readlink -f "$sysfs/class/net/$1/device/driver" 2>/dev/null) || return
+    echo "${link##*/}"
+}
+
+# The first wired NIC with a link, or fail.
+linked_nic() {
+    local nic
+    for nic in $(wired_nics); do
+        has_carrier "$nic" && { echo "$nic"; return 0; }
+    done
+    return 1
+}
+
+# Wait up to $1 seconds for a link, then say how it came up ($2), or fail.
+wait_for_link() {
+    local seconds=$1 how=$2 waited=0 nic
+    while :; do
+        if nic=$(linked_nic); then
+            say "link up on $nic ($(driver_of "$nic"))$how, $(uptime_seconds) s after the kernel started"
+            return 0
+        fi
+        [ "$waited" -ge "$seconds" ] && return 1
+        sleep 1
+        waited=$((waited + 1))
+    done
+}
+
+# What the kernel sees of each wired NIC.
+describe() {
+    local nic dir device phy pattern=
+    for nic in $(wired_nics); do
+        dir=$sysfs/class/net/$nic
+        device=$(readlink -f "$dir/device")
+        phy=
+        [ -e "$dir/phydev/driver" ] && phy=", PHY $(basename "$(readlink -f "$dir/phydev/driver")")"
+        say "$nic: driver $(driver_of "$nic") at ${device##*/}," \
+            "operstate $(cat "$dir/operstate" 2>/dev/null)," \
+            "carrier $(cat "$dir/carrier" 2>/dev/null || echo none)," \
+            "speed $(cat "$dir/speed" 2>/dev/null || echo none)," \
+            "power $(cat "$device/power_state" 2>/dev/null || echo unknown)$phy"
+        ip -d -s link show dev "$nic" 2>&1 | while IFS= read -r line; do say "  $line"; done
+        pattern="$pattern|$nic|$(driver_of "$nic")"
+    done
+    [ -n "$pattern" ] || return 0
+    # The driver's lines name it, its PHY's name the driver's MDIO bus
+    # (r8169-0-100:00), and a PCIe error on the way says "AER:". Not the bare
+    # PCI address, which brings in the bus's resource lines.
+    say "the kernel's lines about them:"
+    dmesg 2>/dev/null | grep -E "${pattern#|}|AER:" | tail -n 20 | while IFS= read -r line; do say "  $line"; done
+}
+
+if [ -z "$(wired_nics)" ]; then
+    say "no wired network interface; nothing to check"
+    exit 0
+fi
+
+wait_for_link "$WAIT_SECONDS" "" && exit 0
+
+say "no link on any wired interface $WAIT_SECONDS s after systemd-networkd started;" \
+    "what the kernel sees:"
+describe
+
+nics=$(wired_nics)
+for nic in $nics; do
+    say "taking $nic down and up"
+    ip link set dev "$nic" down
+    sleep 1
+    ip link set dev "$nic" up
+done
+wait_for_link "$BOUNCE_SECONDS" " after taking it down and up" && exit 0
+
+# Note each NIC's device and driver first: an unbound NIC has neither.
+rebinds=
+for nic in $nics; do
+    device=$(readlink -f "$sysfs/class/net/$nic/device") || continue
+    driver=$(readlink -f "$sysfs/class/net/$nic/device/driver") || continue
+    rebinds="$rebinds ${device##*/}=$driver"
+done
+for pair in $rebinds; do
+    device=${pair%%=*} driver=${pair#*=}
+    say "binding ${driver##*/} to $device again"
+    echo "$device" >"$driver/unbind" || say "couldn't unbind ${driver##*/} from $device"
+    sleep 1
+    echo "$device" >"$driver/bind" || say "couldn't bind ${driver##*/} to $device"
+done
+wait_for_link "$REBIND_SECONDS" " after binding its driver again" && exit 0
+
+say "still no link after binding the drivers again; what the kernel sees:"
+describe
+say "a power cycle is the only remedy known (#2583): hold the power button," \
+    "then press it again"
+exit 0

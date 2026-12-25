@@ -14,7 +14,7 @@ fn commands(path: &Path) -> OwnedCommands {
 
 #[tokio::test]
 async fn command_intent_precedes_activation_and_preserves_actual_output() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::root_processes::tempdir();
     let first = commands(root.path());
     let marker = root.path().join("activated");
     let id = first
@@ -46,7 +46,7 @@ async fn command_intent_precedes_activation_and_preserves_actual_output() {
 
 #[tokio::test]
 async fn timed_out_command_retains_authority_until_explicit_retirement() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::root_processes::tempdir();
     let first = commands(root.path());
     let id = first
         .prepare(
@@ -81,7 +81,7 @@ async fn timed_out_command_retains_authority_until_explicit_retirement() {
 #[tokio::test]
 async fn retirement_records_a_shell_waiting_on_killed_children_as_killed() {
     for round in 0..30 {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::root_processes::tempdir();
         let owner = commands(root.path());
         let ready = root.path().join("ready");
         let script = format!(
@@ -117,7 +117,7 @@ async fn retirement_records_a_shell_waiting_on_killed_children_as_killed() {
 
 #[tokio::test]
 async fn prepared_command_can_be_retired_without_ever_executing() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::root_processes::tempdir();
     let owner = commands(root.path());
     let marker = root.path().join("must-not-run");
     let id = owner
@@ -137,7 +137,7 @@ async fn prepared_command_can_be_retired_without_ever_executing() {
 #[tokio::test]
 async fn invalid_arguments_and_environment_never_publish_a_command() {
     use std::os::unix::ffi::OsStringExt;
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::root_processes::tempdir();
     let owner = commands(root.path());
     let non_utf8 = std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![0xff]));
     assert!(
@@ -169,7 +169,7 @@ async fn invalid_arguments_and_environment_never_publish_a_command() {
 
 #[tokio::test]
 async fn oversized_output_preserves_confirmed_retirement() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::root_processes::tempdir();
     let owner = commands(root.path());
     let id = owner
         .prepare(
@@ -204,7 +204,7 @@ async fn oversized_output_preserves_confirmed_retirement() {
 
 #[tokio::test]
 async fn pruning_removes_only_confirmed_terminal_commands_and_fences_old_starts() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::root_processes::tempdir();
     let owner = commands(root.path());
     let prepared = owner
         .prepare(
@@ -256,7 +256,7 @@ async fn pruning_removes_only_confirmed_terminal_commands_and_fences_old_starts(
 
 #[tokio::test]
 async fn pruning_preserves_unknown_owner_evidence() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::root_processes::tempdir();
     let owner = commands(root.path());
     let id = owner
         .prepare(
@@ -282,7 +282,7 @@ async fn pruning_preserves_unknown_owner_evidence() {
 #[tokio::test]
 async fn pruning_resumes_after_interrupted_deletion_outside_the_active_inventory() {
     use std::os::unix::fs::PermissionsExt;
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::root_processes::tempdir();
     let owner = commands(root.path());
     let id = owner
         .prepare(
@@ -315,8 +315,8 @@ async fn pruning_resumes_after_interrupted_deletion_outside_the_active_inventory
 
 #[tokio::test]
 async fn pruning_refuses_redirected_garbage_storage_and_preserves_active_records() {
-    let root = tempfile::tempdir().unwrap();
-    let unrelated = tempfile::tempdir().unwrap();
+    let root = crate::root_processes::tempdir();
+    let unrelated = crate::root_processes::tempdir();
     let marker = unrelated.path().join("keep");
     std::fs::write(&marker, "unrelated").unwrap();
     let owner = commands(root.path());
@@ -376,7 +376,7 @@ impl Drop for InterruptedControl {
 #[tokio::test]
 async fn command_wait_recovers_from_a_reset_without_inventing_retirement() {
     use tokio::io::AsyncReadExt;
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::root_processes::tempdir();
     let owner = commands(root.path());
     let release = root.path().join("release");
     let id = owner
@@ -433,7 +433,7 @@ async fn command_wait_recovers_from_a_reset_without_inventing_retirement() {
 
 #[tokio::test]
 async fn unreachable_command_owner_expires_the_wait_and_retains_original_evidence() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::root_processes::tempdir();
     let owner = commands(root.path());
     let id = owner
         .prepare(Path::new("/bin/sleep"), &["60".into()], &BTreeMap::new())
@@ -469,7 +469,7 @@ async fn unreachable_command_owner_expires_the_wait_and_retains_original_evidenc
 #[tokio::test]
 async fn command_retirement_recovers_from_a_reset_before_confirming_exit() {
     use tokio::io::AsyncReadExt;
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::root_processes::tempdir();
     let owner = commands(root.path());
     let id = owner
         .prepare(Path::new("/bin/sleep"), &["60".into()], &BTreeMap::new())
@@ -514,7 +514,7 @@ async fn command_retirement_recovers_from_a_reset_before_confirming_exit() {
 
 #[tokio::test]
 async fn unreachable_command_owner_expires_retirement_and_retains_original_evidence() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::root_processes::tempdir();
     let owner = commands(root.path());
     let id = owner
         .prepare(Path::new("/bin/sleep"), &["60".into()], &BTreeMap::new())
@@ -550,7 +550,7 @@ async fn unreachable_command_owner_expires_retirement_and_retains_original_evide
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn prior_boot_commands_retire_without_signalling_reused_pids_or_restarting() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::root_processes::tempdir();
     let commands = commands(root.path());
     for running in [false, true] {
         let id = commands
@@ -590,7 +590,7 @@ async fn prior_boot_commands_retire_without_signalling_reused_pids_or_restarting
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn same_boot_missing_owner_and_malformed_boot_identity_never_prove_retirement() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::root_processes::tempdir();
     let commands = commands(root.path());
     let id = commands
         .prepare(Path::new("/bin/true"), &[], &BTreeMap::new())
@@ -617,7 +617,7 @@ async fn same_boot_missing_owner_and_malformed_boot_identity_never_prove_retirem
 
 #[tokio::test]
 async fn boot_bound_owner_still_requires_the_exact_generation_capability() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::root_processes::tempdir();
     let commands = commands(root.path());
     let id = commands
         .prepare(Path::new("/bin/true"), &[], &BTreeMap::new())

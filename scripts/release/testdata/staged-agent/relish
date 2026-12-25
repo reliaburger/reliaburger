@@ -244,10 +244,13 @@ def setup(argv):
         written = "--yes" in argv and status != "unchanged"
         if written and status == "add":
             path.parent.mkdir(parents=True, exist_ok=True)
+            # Like the real one, the entry names this relish by its absolute
+            # path (#2557), not a bare `relish`.
+            command = os.path.realpath(sys.argv[0])
             if name == "codex":
-                path.write_text('[mcp_servers.reliaburger]\nargs = ["mcp"]\ncommand = "relish"\n')
+                path.write_text(f'[mcp_servers.reliaburger]\nargs = ["mcp"]\ncommand = "{command}"\n')
             else:
-                path.write_text(json.dumps({"mcpServers": {"reliaburger": {"command": "relish", "args": ["mcp"]}}}))
+                path.write_text(json.dumps({"mcpServers": {"reliaburger": {"command": command, "args": ["mcp"]}}}))
         if written and status == "remove":
             path.write_text("" if name == "codex" else "{}")
         agents.append({"agent": name, "detected": False, "changes": [

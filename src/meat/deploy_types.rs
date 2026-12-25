@@ -363,7 +363,8 @@ pub fn version_fingerprint(spec: &crate::config::app::AppSpec) -> String {
 pub const ROLLBACK_TARGETS_PER_APP: usize = 10;
 
 /// One app's rollout record in the council (#692): the specs it can roll
-/// back to, and the spec whose rollout failed, if any.
+/// back to, the spec whose rollout failed, if any, and the cluster-wide
+/// rollout the leader is running (#1776).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AppRollouts {
     /// The last [`ROLLBACK_TARGETS_PER_APP`] distinct specs that finished
@@ -373,6 +374,531 @@ pub struct AppRollouts {
     /// The spec whose rollout failed on a node. Nodes aren't handed it until
     /// the operator applies a different spec.
     pub failed: Option<RolloutFailure>,
+    /// The rollout in flight (#1776): its plan, its budget and every step
+    /// the leader has granted. A new leader reads it here, so it carries on
+    /// with the same steps rather than granting the budget a second time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<ClusterRollout>,
+    /// The last [`ROLLOUT_HISTORY_PER_APP`] rollouts that ended, oldest
+    /// first: completed, superseded by a newer spec, or failed. Each is
+    /// kept as a summary, not with its steps (#3077): the council clones
+    /// this record every tick, and a daemon app's rollout can have a
+    /// thousand steps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<RolloutSummary>,
+    /// Moves by one with every [`RolloutAdvance`] applied, so the leader's
+    /// next advance is refused if it was planned from an older record.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub generation: u64,
+    /// The replicas the leader has let leave their node outside a rollout
+    /// (#3098): a drain's moves, and later a cold move's. Each step spends
+    /// the same per-app budget as the rollout's own steps
+    /// ([`Self::unavailable_in_flight`]), so a drain and a rolling deploy
+    /// can't each spend it. A step is removed when it's released; what a
+    /// drain did stays in its own record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relocating: Vec<ReplicaStep>,
+}
+
+/// How many replica steps one app's record holds at once. The planner
+/// grants no more, and the council refuses an advance that would.
+pub const REPLICA_STEPS_KEPT: usize = 256;
+
+/// Who holds a [`ReplicaStep`], and so who releases it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StepHolder {
+    /// A drain of the node the replica leaves (#656). The leader's drain
+    /// planner releases it, and the council drops it when the drain ends.
+    Drain,
+    /// A cold move (#657), by its id.
+    Move {
+        /// The move's id.
+        id: u64,
+    },
+}
+
+/// The leader's leave for one replica to stop on the node it's on (#3098),
+/// held in the app's rollout record until its holder releases it. Where a
+/// [`NodeStep`] lets a node roll its share to a version, a replica step
+/// lets one replica leave a node: a drain grants one before it stops a
+/// replica it's moving off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaStep {
+    /// The replica's ordinal. An app holds at most one step per ordinal.
+    pub ordinal: u32,
+    /// The node the replica leaves.
+    pub from: String,
+    /// Who holds the step.
+    pub holder: StepHolder,
+    /// How many serving replicas the app is short of its count while the
+    /// step is held: 1 when the replica stops before its replacement
+    /// serves, 0 when the replacement serves first.
+    pub unavailable: u32,
+    /// How many replicas the app runs above its count for the move. It's
+    /// recorded for people reading the record; nothing counts it against
+    /// `max_surge`.
+    pub surge: u32,
+    /// When the leader granted it, in milliseconds since the Unix epoch.
+    pub granted_at_unix_ms: u64,
+}
+
+/// How many ended rollouts the council keeps per app for `relish history`.
+pub const ROLLOUT_HISTORY_PER_APP: usize = 10;
+
+/// How many steps one rollout record keeps. A daemon app on a thousand
+/// nodes takes a thousand steps; the record keeps the newest of them, and
+/// says how many it dropped.
+pub const ROLLOUT_STEPS_KEPT: usize = 256;
+
+/// The cluster-wide budget of one rollout (#1776), from the app's
+/// `[deploy]` table as [`DeployConfig::for_app`] reads it: how many
+/// instances the whole app may run above its replica count, and how many
+/// may be down, at any moment of the rollout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolloutBudget {
+    /// Instances above the app's replica count, across every node.
+    pub max_surge: u32,
+    /// Instances below the app's replica count, across every node.
+    pub max_unavailable: u32,
+}
+
+/// Why a rollout started: a new version, or a version the app ran before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RolloutKind {
+    /// A version the app hasn't rolled out before.
+    Deploy,
+    /// A version that rolled out everywhere before: `relish rollback`, or
+    /// the old spec applied again. It spends the same budget as a deploy.
+    Rollback,
+}
+
+/// How a rollout ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RolloutOutcome {
+    /// Every node runs the version healthy.
+    Completed,
+    /// A newer spec of the app replaced it before it finished. Its steps
+    /// still in flight moved to the newer rollout.
+    Superseded,
+    /// A node's rollout of the version failed, and a newer spec replaced it.
+    Failed,
+}
+
+/// One node's step of a rollout (#1776): the leader let the node roll its
+/// share to `fingerprint`, spending `surge` and `unavailable` of the
+/// rollout's budget until the step finishes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeStep {
+    /// The node the step rolls.
+    pub node: String,
+    /// [`rollout_fingerprint`] of the version the step rolls the node to.
+    /// A step carried over from a superseded rollout keeps its own.
+    pub fingerprint: String,
+    /// Instances the step may start above the node's share.
+    pub surge: u32,
+    /// Instances the step may take down below the node's share.
+    pub unavailable: u32,
+    /// When the leader granted it, in milliseconds since the Unix epoch.
+    pub granted_at_unix_ms: u64,
+    /// When the leader saw it finish, or `None` while it's in flight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_unix_ms: Option<u64>,
+}
+
+impl NodeStep {
+    /// Whether the step still spends its budget.
+    pub fn in_flight(&self) -> bool {
+        self.finished_at_unix_ms.is_none()
+    }
+}
+
+/// One cluster-wide rollout of an app (#1776): the version it rolls to,
+/// its budget, and its steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterRollout {
+    /// Counts the app's rollouts from 1.
+    pub id: u64,
+    /// [`rollout_fingerprint`] of the version it rolls to.
+    pub fingerprint: String,
+    /// The version's image, for people reading the history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// A new version, or one the app ran before.
+    pub kind: RolloutKind,
+    /// What the whole rollout may spend at once.
+    pub budget: RolloutBudget,
+    /// When the leader started it, in milliseconds since the Unix epoch.
+    pub started_at_unix_ms: u64,
+    /// The steps, in the order the leader granted them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<NodeStep>,
+    /// Finished steps dropped to keep the record within
+    /// [`ROLLOUT_STEPS_KEPT`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub steps_dropped: u64,
+    /// How it ended, once it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<RolloutOutcome>,
+    /// When it ended, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_unix_ms: Option<u64>,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+impl ClusterRollout {
+    /// The steps still spending the budget.
+    pub fn in_flight(&self) -> impl Iterator<Item = &NodeStep> {
+        self.steps.iter().filter(|step| step.in_flight())
+    }
+
+    /// The node's step in flight, if it has one.
+    pub fn in_flight_on(&self, node: &str) -> Option<&NodeStep> {
+        self.in_flight().find(|step| step.node == node)
+    }
+
+    /// Whether a new step that spends `surge` fits the budget: the surge in
+    /// flight after it stays within `max_surge`, or it runs alone (a
+    /// blue-green node that stands up more than the whole budget).
+    pub fn surge_fits(&self, surge: u32) -> bool {
+        let in_flight: u32 = self.in_flight().map(|step| step.surge).sum();
+        in_flight.saturating_add(surge) <= self.budget.max_surge
+            || self.in_flight().next().is_none()
+    }
+
+    /// Drop the oldest finished steps beyond [`ROLLOUT_STEPS_KEPT`].
+    fn trim_steps(&mut self) {
+        while self.steps.len() > ROLLOUT_STEPS_KEPT {
+            let Some(oldest) = self.steps.iter().position(|step| !step.in_flight()) else {
+                return;
+            };
+            self.steps.remove(oldest);
+            self.steps_dropped += 1;
+        }
+    }
+}
+
+/// An ended rollout as the council keeps it (#3077): what it rolled to,
+/// how it ended and how many steps it took, without the steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolloutSummary {
+    /// Counts the app's rollouts from 1.
+    pub id: u64,
+    /// [`rollout_fingerprint`] of the version it rolled to.
+    pub fingerprint: String,
+    /// The version's image, for people reading the history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// A new version, or one the app ran before.
+    pub kind: RolloutKind,
+    /// What the rollout could spend at once.
+    pub budget: RolloutBudget,
+    /// When the leader started it, in milliseconds since the Unix epoch.
+    pub started_at_unix_ms: u64,
+    /// When it ended, in milliseconds since the Unix epoch.
+    pub finished_at_unix_ms: u64,
+    /// How it ended.
+    pub outcome: RolloutOutcome,
+    /// How many steps it granted, those it handed on to a superseding
+    /// rollout included.
+    pub steps: u64,
+    /// How many distinct nodes it granted a step.
+    pub nodes: u32,
+}
+
+impl RolloutSummary {
+    /// The summary of `rollout`, which ended `outcome` at `at`.
+    pub fn of(rollout: &ClusterRollout, outcome: RolloutOutcome, at: u64) -> Self {
+        let nodes: std::collections::BTreeSet<&str> = rollout
+            .steps
+            .iter()
+            .map(|step| step.node.as_str())
+            .collect();
+        Self {
+            id: rollout.id,
+            fingerprint: rollout.fingerprint.clone(),
+            image: rollout.image.clone(),
+            kind: rollout.kind,
+            budget: rollout.budget,
+            started_at_unix_ms: rollout.started_at_unix_ms,
+            finished_at_unix_ms: at,
+            outcome,
+            steps: rollout.steps_dropped + rollout.steps.len() as u64,
+            nodes: u32::try_from(nodes.len()).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+/// One app's change to its rollout record, as the leader plans it each
+/// tick and commits it (`RaftRequest::RolloutsAdvanced`, #1776).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolloutAdvance {
+    /// The app.
+    pub app_id: AppId,
+    /// The record's [`AppRollouts::generation`] the leader planned from.
+    pub generation: u64,
+    /// The leader's clock when it planned, in milliseconds since the Unix
+    /// epoch. Every time the advance writes comes from here, so every
+    /// replica writes the same.
+    pub at_unix_ms: u64,
+    /// A new rollout, superseding the one in flight. Its steps are the
+    /// superseded rollout's steps still in flight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<ClusterRollout>,
+    /// Nodes whose step in flight has finished.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finish: Vec<String>,
+    /// New steps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grant: Vec<NodeStep>,
+    /// Every node runs the version healthy: the rollout ends `Completed`.
+    #[serde(default)]
+    pub complete: bool,
+    /// New replica steps (#3098). They need no rollout in flight.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relocate: Vec<ReplicaStep>,
+    /// Ordinals whose replica step is released. Applied before `relocate`,
+    /// so one advance can release a step and grant the next.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relocated: Vec<u32>,
+}
+
+impl RolloutAdvance {
+    /// An advance of `app_id`'s record at `generation` that changes
+    /// nothing yet.
+    pub fn new(app_id: AppId, generation: u64, at_unix_ms: u64) -> Self {
+        Self {
+            app_id,
+            generation,
+            at_unix_ms,
+            start: None,
+            finish: Vec::new(),
+            grant: Vec::new(),
+            complete: false,
+            relocate: Vec::new(),
+            relocated: Vec::new(),
+        }
+    }
+
+    /// Whether the advance changes nothing.
+    pub fn is_empty(&self) -> bool {
+        !self.changes_rollout() && self.relocate.is_empty() && self.relocated.is_empty()
+    }
+
+    /// Whether the advance changes the rollout in flight, and so needs one:
+    /// an advance of replica steps alone doesn't.
+    pub fn changes_rollout(&self) -> bool {
+        self.start.is_some() || !self.finish.is_empty() || !self.grant.is_empty() || self.complete
+    }
+}
+
+/// Why the council refused a [`RolloutAdvance`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RolloutAdvanceError {
+    #[error(
+        "rollout record moved on since the leader planned (generation {expected}, now {current})"
+    )]
+    Stale { expected: u64, current: u64 },
+    #[error("the rollout is not of the app's current spec")]
+    NotCurrent,
+    #[error("no rollout is in flight")]
+    NoRollout,
+    #[error("node {node} already has a step in flight")]
+    StepInFlight { node: String },
+    #[error("the steps in flight would spend more surge than the budget allows")]
+    OverBudget,
+    #[error("replica {ordinal} already has a step")]
+    ReplicaStepHeld { ordinal: u32 },
+    #[error("the record holds {REPLICA_STEPS_KEPT} replica steps")]
+    TooManyReplicaSteps,
+}
+
+impl AppRollouts {
+    /// Apply the leader's advance, all or nothing. `current` is
+    /// [`rollout_fingerprint`] of the app's current spec.
+    pub fn advance(
+        &mut self,
+        advance: &RolloutAdvance,
+        current: &str,
+    ) -> Result<(), RolloutAdvanceError> {
+        if advance.generation != self.generation {
+            return Err(RolloutAdvanceError::Stale {
+                expected: advance.generation,
+                current: self.generation,
+            });
+        }
+        let mut next = self.clone();
+        let at = advance.at_unix_ms;
+        if let Some(start) = &advance.start {
+            if let Some(ended) = next.active.take() {
+                let outcome = if next.failed_for(&ended.fingerprint).is_some() {
+                    RolloutOutcome::Failed
+                } else {
+                    RolloutOutcome::Superseded
+                };
+                next.end(RolloutSummary::of(&ended, outcome, at));
+            }
+            next.active = Some(start.clone());
+        }
+        // Replica steps need no rollout in flight (#3098): a drain usually
+        // runs with none. An advance that carries only those skips the
+        // rollout's own checks.
+        if advance.changes_rollout() {
+            next.advance_rollout(advance, current)?;
+        }
+        next.relocating
+            .retain(|step| !advance.relocated.contains(&step.ordinal));
+        for step in &advance.relocate {
+            if next.replica_step(step.ordinal).is_some() {
+                return Err(RolloutAdvanceError::ReplicaStepHeld {
+                    ordinal: step.ordinal,
+                });
+            }
+            if next.relocating.len() >= REPLICA_STEPS_KEPT {
+                return Err(RolloutAdvanceError::TooManyReplicaSteps);
+            }
+            next.relocating.push(step.clone());
+        }
+        next.generation += 1;
+        *self = next;
+        Ok(())
+    }
+
+    /// The part of [`Self::advance`] that changes the rollout in flight:
+    /// finish steps, grant steps, complete.
+    fn advance_rollout(
+        &mut self,
+        advance: &RolloutAdvance,
+        current: &str,
+    ) -> Result<(), RolloutAdvanceError> {
+        let at = advance.at_unix_ms;
+        let Some(active) = self.active.as_mut() else {
+            return Err(RolloutAdvanceError::NoRollout);
+        };
+        if active.fingerprint != current {
+            return Err(RolloutAdvanceError::NotCurrent);
+        }
+        for node in &advance.finish {
+            for step in active.steps.iter_mut() {
+                if step.node == *node && step.in_flight() {
+                    step.finished_at_unix_ms = Some(at);
+                }
+            }
+        }
+        // Only new steps are checked against the budget, one at a time, by
+        // the planner's own rule. What steps carried over from a superseded
+        // rollout spend never blocks a start, a finish or a completion
+        // (the review of #1776, finding 2).
+        for step in &advance.grant {
+            if active.in_flight_on(&step.node).is_some() {
+                return Err(RolloutAdvanceError::StepInFlight {
+                    node: step.node.clone(),
+                });
+            }
+            if !active.surge_fits(step.surge) {
+                return Err(RolloutAdvanceError::OverBudget);
+            }
+            let mut step = step.clone();
+            step.finished_at_unix_ms = None;
+            active.steps.push(step);
+        }
+        active.trim_steps();
+        if advance.complete
+            && let Some(ended) = self.active.take()
+        {
+            self.end(RolloutSummary::of(&ended, RolloutOutcome::Completed, at));
+        }
+        Ok(())
+    }
+
+    /// The replica step held for `ordinal`, if any.
+    pub fn replica_step(&self, ordinal: u32) -> Option<&ReplicaStep> {
+        self.relocating.iter().find(|step| step.ordinal == ordinal)
+    }
+
+    /// What the rollout's steps in flight spend of `max_unavailable`.
+    pub fn roll_unavailable_in_flight(&self) -> u32 {
+        self.active
+            .iter()
+            .flat_map(|active| active.in_flight())
+            .fold(0, |sum, step| sum.saturating_add(step.unavailable))
+    }
+
+    /// What the app's steps spend of `max_unavailable`, whoever holds
+    /// them: the rollout's steps in flight and every replica step. It's
+    /// the one sum a rollout, a drain and a move each plan against.
+    pub fn unavailable_in_flight(&self) -> u32 {
+        self.relocating
+            .iter()
+            .fold(self.roll_unavailable_in_flight(), |sum, step| {
+                sum.saturating_add(step.unavailable)
+            })
+    }
+
+    /// Hold a cold move's step (#657): the move's replica is down from its
+    /// stop until its target starts it. One step per ordinal: a step
+    /// already held for it is left as it is. The council has already
+    /// admitted the move against the budget. Answers whether it was added.
+    pub fn hold_move(&mut self, step: ReplicaStep) -> bool {
+        if self.replica_step(step.ordinal).is_some() {
+            return false;
+        }
+        self.relocating.push(step);
+        self.generation += 1;
+        true
+    }
+
+    /// Release move `id`'s step, once the move has ended. Answers whether
+    /// it held one.
+    pub fn release_move(&mut self, id: u64) -> bool {
+        let before = self.relocating.len();
+        self.relocating
+            .retain(|step| step.holder != StepHolder::Move { id });
+        let released = self.relocating.len() != before;
+        if released {
+            self.generation += 1;
+        }
+        released
+    }
+
+    /// Drop the steps of drains that have ended: every drain-held step
+    /// whose node `still_draining` no longer answers for. Answers whether
+    /// any was dropped. The record's generation then moves, so an advance
+    /// the leader planned while the drain ran is refused as stale.
+    pub fn drop_ended_drains(&mut self, still_draining: impl Fn(&str) -> bool) -> bool {
+        let before = self.relocating.len();
+        self.relocating
+            .retain(|step| step.holder != StepHolder::Drain || still_draining(&step.from));
+        let dropped = self.relocating.len() != before;
+        if dropped {
+            self.generation += 1;
+        }
+        dropped
+    }
+
+    /// Keep an ended rollout in the history, dropping the oldest.
+    fn end(&mut self, ended: RolloutSummary) {
+        self.history.push(ended);
+        let excess = self.history.len().saturating_sub(ROLLOUT_HISTORY_PER_APP);
+        self.history.drain(..excess);
+    }
+
+    /// The id the app's next rollout takes.
+    pub fn next_rollout_id(&self) -> u64 {
+        let last = self
+            .active
+            .iter()
+            .map(|rollout| rollout.id)
+            .chain(self.history.iter().map(|ended| ended.id))
+            .max()
+            .unwrap_or(0);
+        last + 1
+    }
 }
 
 impl AppRollouts {
@@ -1505,5 +2031,270 @@ mod tests {
         assert_eq!(entry.image, "web:v2");
         assert_eq!((entry.steps_completed, entry.steps_total), (2, 3));
         assert_eq!(entry.spec.as_deref(), Some(&spec));
+    }
+
+    fn replica_step(ordinal: u32, from: &str, holder: StepHolder, unavailable: u32) -> ReplicaStep {
+        ReplicaStep {
+            ordinal,
+            from: from.to_string(),
+            holder,
+            unavailable,
+            surge: 1,
+            granted_at_unix_ms: 7,
+        }
+    }
+
+    fn relocating(
+        generation: u64,
+        relocate: Vec<ReplicaStep>,
+        relocated: Vec<u32>,
+    ) -> RolloutAdvance {
+        RolloutAdvance {
+            relocate,
+            relocated,
+            ..RolloutAdvance::new(AppId::new("web", "default"), generation, 9)
+        }
+    }
+
+    /// A rollout of `image` with one step in flight on `node`.
+    fn rollout_with_step(image: &str, node: &str, unavailable: u32) -> ClusterRollout {
+        let spec: crate::config::app::AppSpec =
+            toml::from_str(&format!("image = {image:?}")).unwrap();
+        ClusterRollout {
+            id: 1,
+            fingerprint: rollout_fingerprint(&spec),
+            image: spec.image.clone(),
+            kind: RolloutKind::Deploy,
+            budget: RolloutBudget {
+                max_surge: 1,
+                max_unavailable: 1,
+            },
+            started_at_unix_ms: 1,
+            steps: vec![NodeStep {
+                node: node.to_string(),
+                fingerprint: rollout_fingerprint(&spec),
+                surge: 0,
+                unavailable,
+                granted_at_unix_ms: 1,
+                finished_at_unix_ms: None,
+            }],
+            steps_dropped: 0,
+            outcome: None,
+            finished_at_unix_ms: None,
+        }
+    }
+
+    /// #3098: a drain usually runs with no rollout in flight, so a replica
+    /// step applies without one, and nothing about a rollout is checked.
+    #[test]
+    fn a_replica_step_applies_with_no_rollout_in_flight() {
+        let mut rollouts = AppRollouts::default();
+        let step = replica_step(2, "node-1", StepHolder::Drain, 0);
+        rollouts
+            .advance(&relocating(0, vec![step.clone()], vec![]), "not-checked")
+            .unwrap();
+        assert_eq!(rollouts.relocating, vec![step.clone()]);
+        assert_eq!(rollouts.replica_step(2), Some(&step));
+        assert_eq!(rollouts.active, None);
+        assert_eq!(rollouts.generation, 1);
+
+        // Released: removed, and the generation moves again.
+        rollouts
+            .advance(&relocating(1, vec![], vec![2]), "not-checked")
+            .unwrap();
+        assert!(rollouts.relocating.is_empty());
+        assert_eq!(rollouts.generation, 2);
+    }
+
+    #[test]
+    fn a_replica_step_planned_from_an_older_record_is_refused() {
+        let mut rollouts = AppRollouts::default();
+        rollouts
+            .advance(
+                &relocating(
+                    0,
+                    vec![replica_step(0, "node-1", StepHolder::Drain, 1)],
+                    vec![],
+                ),
+                "x",
+            )
+            .unwrap();
+        let stale = relocating(
+            0,
+            vec![replica_step(1, "node-1", StepHolder::Drain, 1)],
+            vec![],
+        );
+        assert_eq!(
+            rollouts.advance(&stale, "x"),
+            Err(RolloutAdvanceError::Stale {
+                expected: 0,
+                current: 1
+            })
+        );
+        assert_eq!(rollouts.relocating.len(), 1, "nothing of it applied");
+    }
+
+    #[test]
+    fn a_second_step_for_the_same_replica_is_refused() {
+        let mut rollouts = AppRollouts::default();
+        rollouts
+            .advance(
+                &relocating(
+                    0,
+                    vec![replica_step(0, "node-1", StepHolder::Drain, 1)],
+                    vec![],
+                ),
+                "x",
+            )
+            .unwrap();
+        // Whoever asks: a move can't take a replica a drain is moving.
+        let again = relocating(
+            1,
+            vec![
+                replica_step(1, "node-1", StepHolder::Drain, 0),
+                replica_step(0, "node-2", StepHolder::Move { id: 4 }, 0),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            rollouts.advance(&again, "x"),
+            Err(RolloutAdvanceError::ReplicaStepHeld { ordinal: 0 })
+        );
+        assert_eq!(rollouts.relocating.len(), 1, "all or nothing");
+        assert_eq!(rollouts.generation, 1);
+
+        // One advance may release a replica's step and grant its next.
+        let swap = relocating(
+            1,
+            vec![replica_step(0, "node-2", StepHolder::Move { id: 4 }, 0)],
+            vec![0],
+        );
+        rollouts.advance(&swap, "x").unwrap();
+        assert_eq!(rollouts.relocating[0].holder, StepHolder::Move { id: 4 });
+    }
+
+    #[test]
+    fn the_record_holds_a_bounded_number_of_replica_steps() {
+        let mut rollouts = AppRollouts::default();
+        let full: Vec<ReplicaStep> = (0..REPLICA_STEPS_KEPT as u32)
+            .map(|ordinal| replica_step(ordinal, "node-1", StepHolder::Drain, 0))
+            .collect();
+        rollouts.advance(&relocating(0, full, vec![]), "x").unwrap();
+        let one_more = relocating(
+            1,
+            vec![replica_step(9999, "node-1", StepHolder::Drain, 0)],
+            vec![],
+        );
+        assert_eq!(
+            rollouts.advance(&one_more, "x"),
+            Err(RolloutAdvanceError::TooManyReplicaSteps)
+        );
+    }
+
+    /// A newer spec supersedes the rollout in flight; the replicas a drain
+    /// is moving are still moving, so their steps stay.
+    #[test]
+    fn a_superseding_rollout_keeps_the_replica_steps() {
+        let mut rollouts = AppRollouts {
+            active: Some(rollout_with_step("web:v2", "node-3", 1)),
+            ..AppRollouts::default()
+        };
+        rollouts
+            .advance(
+                &relocating(
+                    0,
+                    vec![replica_step(0, "node-1", StepHolder::Drain, 1)],
+                    vec![],
+                ),
+                "x",
+            )
+            .unwrap();
+        let mut newer = rollout_with_step("web:v3", "node-3", 1);
+        newer.id = 2;
+        let supersede = RolloutAdvance {
+            start: Some(newer.clone()),
+            ..RolloutAdvance::new(AppId::new("web", "default"), 1, 20)
+        };
+        rollouts.advance(&supersede, &newer.fingerprint).unwrap();
+        assert_eq!(rollouts.active.as_ref().map(|active| active.id), Some(2));
+        assert_eq!(rollouts.history.len(), 1);
+        assert_eq!(rollouts.relocating.len(), 1);
+    }
+
+    /// The one sum every planner reads: the rollout's steps in flight and
+    /// the replica steps of every holder, a move's as much as a drain's.
+    #[test]
+    fn every_holders_steps_count_in_the_unavailable_in_flight() {
+        let mut rollouts = AppRollouts {
+            active: Some(rollout_with_step("web:v2", "node-3", 1)),
+            ..AppRollouts::default()
+        };
+        assert_eq!(rollouts.unavailable_in_flight(), 1);
+        rollouts
+            .advance(
+                &relocating(
+                    0,
+                    vec![
+                        replica_step(0, "node-1", StepHolder::Drain, 1),
+                        replica_step(1, "node-2", StepHolder::Move { id: 4 }, 1),
+                        replica_step(2, "node-1", StepHolder::Drain, 0),
+                    ],
+                    vec![],
+                ),
+                "x",
+            )
+            .unwrap();
+        assert_eq!(rollouts.roll_unavailable_in_flight(), 1);
+        assert_eq!(rollouts.unavailable_in_flight(), 3);
+
+        // A finished rollout step stops counting; the replica steps don't.
+        rollouts.active.as_mut().unwrap().steps[0].finished_at_unix_ms = Some(30);
+        assert_eq!(rollouts.unavailable_in_flight(), 2);
+    }
+
+    #[test]
+    fn an_ended_drain_takes_its_steps_and_leaves_a_moves() {
+        let mut rollouts = AppRollouts::default();
+        rollouts
+            .advance(
+                &relocating(
+                    0,
+                    vec![
+                        replica_step(0, "node-1", StepHolder::Drain, 1),
+                        replica_step(1, "node-1", StepHolder::Move { id: 4 }, 1),
+                        replica_step(2, "node-2", StepHolder::Drain, 0),
+                    ],
+                    vec![],
+                ),
+                "x",
+            )
+            .unwrap();
+        assert!(rollouts.drop_ended_drains(|node| node == "node-2"));
+        let left: Vec<u32> = rollouts
+            .relocating
+            .iter()
+            .map(|step| step.ordinal)
+            .collect();
+        assert_eq!(left, [1, 2]);
+        assert_eq!(rollouts.generation, 2, "an advance planned before is stale");
+        // Nothing to drop: the record doesn't move.
+        assert!(!rollouts.drop_ended_drains(|node| node == "node-2"));
+        assert_eq!(rollouts.generation, 2);
+    }
+
+    #[test]
+    fn a_record_with_no_replica_step_serialises_as_before() {
+        let mut rollouts = AppRollouts::default();
+        let json = serde_json::to_value(&rollouts).unwrap();
+        assert!(json.get("relocating").is_none(), "{json}");
+        rollouts.relocating = vec![
+            replica_step(0, "node-1", StepHolder::Drain, 1),
+            replica_step(1, "node-2", StepHolder::Move { id: 4 }, 0),
+        ];
+        let json = serde_json::to_value(&rollouts).unwrap();
+        assert_eq!(json["relocating"][0]["holder"], "drain");
+        assert_eq!(json["relocating"][1]["holder"]["move"]["id"], 4);
+        let back: AppRollouts = serde_json::from_value(json).unwrap();
+        assert_eq!(back, rollouts);
     }
 }

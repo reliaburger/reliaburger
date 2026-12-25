@@ -22,9 +22,15 @@ expression: "yaml_serde::to_string(&rows).unwrap()"
     gpu_allocated: 0
     gpu_total: 0
     cordoned: true
-    cordoned_by: os_rollout
+    cordoned_by:
+    - reason: os_rollout
+      set_by: OS rollout os-1
+      set_at_unix_ms: 1797674400000
   cordoned: true
-  cordoned_by: os_rollout
+  cordoned_by:
+  - reason: os_rollout
+    set_by: OS rollout os-1
+    set_at_unix_ms: 1797674400000
   disk_pressure: false
 - node_id: node-1
   address: 10.0.0.1:7946
@@ -46,7 +52,7 @@ expression: "yaml_serde::to_string(&rows).unwrap()"
     gpu_allocated: 0
     gpu_total: 0
     cordoned: false
-    cordoned_by: null
+    cordoned_by: []
   cordoned: false
-  cordoned_by: null
+  cordoned_by: []
   disk_pressure: false

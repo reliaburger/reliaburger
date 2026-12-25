@@ -748,6 +748,9 @@ impl<C: Grill + Clone + 'static, H: Grill + Clone + 'static> Grill for MixedGril
     fn shares_network_namespaces(&self) -> bool {
         self.container.shares_network_namespaces()
     }
+    async fn holds_network_for_sidecars(&self, instance: &InstanceId) -> bool {
+        self.container.holds_network_for_sidecars(instance).await
+    }
     fn honours_cgroup_path_for(&self, spec: &OciSpec) -> bool {
         if spec.host_process {
             self.host.places_host_processes()
@@ -780,6 +783,11 @@ impl<C: Grill + Clone + 'static, H: Grill + Clone + 'static> Grill for MixedGril
         } else {
             self.container.rootless_network_record(id).await
         }
+    }
+    fn take_orphan_stops(&self) -> Vec<super::OrphanStop> {
+        let mut stops = self.host.take_orphan_stops();
+        stops.extend(self.container.take_orphan_stops());
+        stops
     }
     async fn container_ip(&self, id: &InstanceId) -> Option<std::net::Ipv4Addr> {
         if self.selected(id).await.ok()?.runtime == RuntimeKind::Process {
@@ -892,8 +900,11 @@ mod tests {
             }
         });
         entered.notified().await;
+        // The operation holds its claim until released, so a read that
+        // waited for it would never finish: the bound is a hang guard. At
+        // 200 ms, a busy blocking pool failed a read that didn't wait (#2955).
         let snapshot =
-            tokio::time::timeout(Duration::from_millis(200), runtime.launch_inventory()).await;
+            tokio::time::timeout(Duration::from_secs(10), runtime.launch_inventory()).await;
         release.notify_one();
         held.await.unwrap().unwrap();
         let snapshot = snapshot
@@ -947,8 +958,9 @@ mod tests {
                 }
             });
             entered.notified().await;
+            // A hang guard, as above: the claim is held until released.
             let snapshot =
-                tokio::time::timeout(Duration::from_millis(200), runtime.launch_inventory()).await;
+                tokio::time::timeout(Duration::from_secs(10), runtime.launch_inventory()).await;
             release.notify_one();
             held.await.unwrap().unwrap();
             let launches = snapshot
@@ -1535,5 +1547,49 @@ mod tests {
                 .exists(),
             "an ambiguous launch was given a guessed backend"
         );
+    }
+
+    /// #3202: Bun's restart asks the mixed runtime for a host app's
+    /// workload cgroup, and it routes the question to the process runtime.
+    /// That runtime answered none, so adoption refused every host app's
+    /// namespace binding. On a real cgroup v2 tree as root, the route now
+    /// reports the host workload's own cgroup inode.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Linux root and cgroup v2 (RELIABURGER_CGROUP_TESTS=1); run with make test-linux"]
+    async fn the_host_route_reports_a_host_workloads_own_cgroup_inode() {
+        use std::os::unix::fs::MetadataExt;
+        assert!(
+            std::env::var("RELIABURGER_CGROUP_TESTS").is_ok(),
+            "run via `make test-linux` (needs RELIABURGER_CGROUP_TESTS=1)"
+        );
+        let root = tempfile::tempdir().unwrap();
+        let image = MockGrill::new();
+        image.set_runtime_kind(RuntimeKind::Runc);
+        image.set_launch_inventory(vec![]).await;
+        let owner =
+            crate::testkit::bun_binary::bun_binary().unwrap_or_else(|error| panic!("{error}"));
+        let host = crate::grill::ProcessGrill::with_owner(root.path().join("owners"), owner);
+        let runtime = MixedGrill::new(image, host, root.path().join("routes"));
+        let app = format!("mixedcgroup{}", std::process::id());
+        let id = InstanceId(format!("default__{app}-0"));
+        let (spec, cgroup) = crate::grill::process::tests::owned_cgroup_spec(&app);
+        runtime.create(&id, &spec).await.unwrap();
+        runtime.start(&id).await.unwrap();
+
+        let reported = runtime.workload_cgroup(&id).await;
+        let expected = std::fs::metadata(&cgroup.0).map(|metadata| metadata.ino());
+        runtime.kill(&id).await.unwrap();
+        // Wait for the owner to retire the launch, so it writes nothing
+        // into the temporary directory while that's being removed.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while runtime.state(&id).await.unwrap() != ContainerState::Stopped {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the killed host workload never stopped");
+
+        assert_eq!(reported.unwrap(), Some(expected.unwrap()));
     }
 }

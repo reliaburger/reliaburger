@@ -39,6 +39,73 @@ fn validate_upload_id(upload_id: &str) -> Result<(), PickleError> {
 pub struct BlobStore {
     base_dir: PathBuf,
     budget: std::sync::Arc<super::storage_budget::StorageBudget>,
+    /// Test hook: holds each upload's verification hash until the test
+    /// releases it (see [`Self::hold_upload_hashes`]). Shared by clones.
+    #[cfg(test)]
+    hash_hold: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<HashHold>>>,
+}
+
+/// Test hook: a verification hash that waits for the test before it runs,
+/// standing in for a hash of a blob big enough to take a while (REG4).
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct HashHold {
+    started: tokio::sync::Notify,
+    released: std::sync::Mutex<bool>,
+    release: std::sync::Condvar,
+    passed: std::sync::atomic::AtomicBool,
+    released_in_time: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl HashHold {
+    /// Longest a held hash waits for [`Self::release`]. Only a hash that
+    /// runs on the async thread waits this long: it blocks the very task
+    /// that would release it.
+    const BACKSTOP: std::time::Duration = std::time::Duration::from_secs(20);
+
+    /// Wait until a hash has reached the hold.
+    pub(crate) async fn started(&self) {
+        self.started.notified().await;
+    }
+
+    /// Whether a hash has passed the hold, released or not.
+    pub(crate) fn passed(&self) -> bool {
+        self.passed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether the hash ran because [`Self::release`] let it, not because
+    /// it gave up waiting.
+    pub(crate) fn released_in_time(&self) -> bool {
+        self.released_in_time
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Let held hashes run.
+    pub(crate) fn release(&self) {
+        // A plain mutex in a test hook: the guard never crosses an await.
+        *self
+            .released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.release.notify_all();
+    }
+
+    /// Block the calling thread until [`Self::release`] or the backstop.
+    fn hold(&self) {
+        self.started.notify_one();
+        let released = self
+            .released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (released, _) = self
+            .release
+            .wait_timeout_while(released, Self::BACKSTOP, |released| !*released)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.released_in_time
+            .store(*released, std::sync::atomic::Ordering::SeqCst);
+        self.passed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Exclusive process ownership of a registry's temporary upload directory.
@@ -66,7 +133,16 @@ impl BlobStore {
         Self {
             base_dir: base_dir.into(),
             budget: std::sync::Arc::new(super::storage_budget::StorageBudget::default()),
+            #[cfg(test)]
+            hash_hold: Default::default(),
         }
+    }
+
+    /// Test hook: from now on, each upload's verification hash waits for
+    /// the returned hold's [`HashHold::release`] before it runs.
+    #[cfg(test)]
+    pub(crate) fn hold_upload_hashes(&self) -> std::sync::Arc<HashHold> {
+        self.hash_hold.get_or_init(Default::default).clone()
     }
 
     /// Bound compressed CAS, upload temporary and repository receipt bytes.
@@ -438,10 +514,16 @@ impl BlobStore {
         let expected = expected_digest.clone();
         let root = self.base_dir.clone();
         let budget = self.budget.clone();
+        #[cfg(test)]
+        let hash_hold = self.hash_hold.get().cloned();
         tokio::task::spawn_blocking(move || -> Result<(), PickleError> {
             use std::io::Read as _;
             let _writer = writer;
             let _repository_writer = repository_writer;
+            #[cfg(test)]
+            if let Some(hold) = hash_hold {
+                hold.hold();
+            }
             let mut file = std::fs::File::open(&upload)?;
             let mut hasher = Sha256::new();
             let mut buffer = [0u8; 64 * 1024];

@@ -531,9 +531,16 @@ def leak_findings(baseline, current, baseline_instances, current_instances, node
     `current_instances` is the instance list read before the node's
     inventory and `later_instances` the one read after it. An instance
     placed between the two reads owns resources the first list doesn't name
-    (#2925), so an owner in either list counts, and the veth and cgroup
-    allowance comes from the longer list. A resource whose owner is in
-    neither is still a leak."""
+    (#2925), so an owner in either list counts, and the cgroup allowance
+    comes from the longer list. A resource whose owner is in neither is
+    still a leak.
+
+    A veth is matched by name, as a container, a namespace and a lease are
+    (#3210): Bun names an instance's host-side veth after it, and a host
+    app has none, so counting veths against instances read a host app
+    leaving the node as a leak. The baseline excuses the veths that were
+    there before the run, but an instance's own only while the instance is
+    on the node."""
     findings = []
     if job_inventory is not None:
         owned = job_soak_inventory.exemptions(job_inventory)
@@ -549,11 +556,16 @@ def leak_findings(baseline, current, baseline_instances, current_instances, node
             owner = sidecar_owner(value) if kind == "runc" else value[len(prefix):]
             if not value.startswith(prefix) or owner not in instances:
                 findings.append(finding("leak-" + kind, "fail", f"{value} has no instance", node))
+    departed = {job_soak_inventory.veth(owner) for owner in set(baseline_instances) - instances}
+    owned_veths = {job_soak_inventory.veth(owner) for owner in instances}
+    known_veths = (set(baseline.get("veth", [])) - departed) | owned_veths
+    for value in current.get("veth", []):
+        if value not in known_veths:
+            findings.append(finding("leak-veth", "fail", f"{value} has no instance", node))
     extra_instances = max(len(before), len(after)) - len(set(baseline_instances))
-    for kind in ("veth", "cgroup"):
-        allowed = len(baseline.get(kind, [])) + extra_instances
-        if len(current.get(kind, [])) > allowed:
-            findings.append(finding("leak-" + kind, "fail", f"{len(current.get(kind, []))} present, at most {allowed} expected", node))
+    allowed = len(baseline.get("cgroup", [])) + extra_instances
+    if len(current.get("cgroup", [])) > allowed:
+        findings.append(finding("leak-cgroup", "fail", f"{len(current.get('cgroup', []))} present, at most {allowed} expected", node))
     for kind in ("bpf", "listen"):
         extra = sorted(set(current.get(kind, [])) - set(baseline.get(kind, [])))
         if extra:
@@ -2034,6 +2046,82 @@ def record_baseline(evidence, snapshot):
     save_state(evidence, state)
 
 
+def replay_leaks(evidence):
+    """Run today's leak check over a finished run's kept snapshots.
+
+    Until 1.0 a run that failed only on a harness artefact counts as passed
+    once its snapshots are replayed through the fixed checker
+    (docs/releasing.md). For a `leak-*` artefact this is that replay (#3210):
+    it reads the baseline the run recorded and each snapshot's own files,
+    prints every leak failure the run recorded beside what the checker finds
+    there now, and writes nothing. It returns 1 while the checker still finds
+    a leak in a snapshot whose recorded verdict failed on one, or can't read
+    such a snapshot's job inventory, without which job executors' resources
+    can't be told from leaks.
+
+    It reads a snapshot as `evaluate` did, with one difference: a fault
+    window isn't replayed, so a leak the run excused inside one is listed
+    under "now" too, but only decides the exit status where the run failed."""
+    evidence = Path(evidence)
+    state = load_state(evidence)
+    baseline = state.get("baseline", {})
+    metadata = read_json(evidence, "metadata.json") or {}
+    kinds = {"leak-" + kind for kind in LEAK_KINDS}
+    snapshots = [path for path in (evidence / "snapshots").iterdir() if (path / "meta.json").exists()]
+    snapshots.sort(key=lambda path: ((read_json(path, "meta.json") or {}).get("ts", 0), path.name))
+    recorded_total = failed_snapshots = found_total = unreadable_total = 0
+    setup_peers = {}
+    for snapshot in snapshots:
+        meta = read_json(snapshot, "meta.json") or {}
+        now = meta.get("ts", 0)
+        recorded = [item for item in (read_json(snapshot, "verdict.json") or {}).get("findings", [])
+                    if item.get("check") in kinds and item.get("severity") == "fail"]
+        status = read_json(snapshot, "status.json")
+        by_node = instances_by_node(status) if isinstance(status, list) else None
+        status_after = read_json(snapshot, "status-after.json")
+        by_node_after = instances_by_node(status_after) if isinstance(status_after, list) else None
+        found = []
+        unreadable = []
+        for node in state.get("nodes", []):
+            text = read(snapshot, f"inventory-{node}.txt")
+            if text is None:
+                continue
+            inventory = parse_inventory(text)
+            owned = None
+            if metadata.get("job_soak") is True:
+                jobs = read(snapshot, f"jobs-{node}.txt")
+                try:
+                    owned = job_soak_inventory.validate(json.loads(jobs) if jobs else None, now,
+                                                        (inventory.get("boot") or [None])[0],
+                                                        collection_end(snapshot, meta, now))
+                    job_soak_inventory.exemptions(owned)
+                except (job_soak_inventory.InvalidInventory, ValueError, KeyError, TypeError) as error:
+                    unreadable.append(f"{snapshot.name}: {node}: job inventory can't be replayed ({error}); node skipped")
+                    continue
+            lingering = setup_peers.get(node, [])
+            if owned is not None:
+                setup_peers[node] = sorted(v for v in owned["resources"].get("veth", []) if v.startswith("vtc-"))
+            if by_node is not None and node in baseline:
+                later = by_node_after.get(node, []) if by_node_after is not None else None
+                found += leak_findings(baseline[node]["inventory"], inventory, baseline[node]["instances"],
+                                       by_node.get(node, []), node, owned, lingering, later)
+        for item in recorded:
+            print(f"{snapshot.name}: recorded {item['check']} {item.get('target') or ''}: {item.get('detail', '')}")
+        for item in found:
+            print(f"{snapshot.name}: now {item['check']} {item.get('target') or ''}: {item['detail']}")
+        if recorded:
+            for line in unreadable:
+                print(line)
+            recorded_total += len(recorded)
+            failed_snapshots += 1
+            found_total += len(found)
+            unreadable_total += len(unreadable)
+    print(f"{recorded_total} recorded leak failure(s) in {failed_snapshots} snapshot(s); "
+          f"the checker now finds {found_total} in those snapshots"
+          + (f", and couldn't replay {unreadable_total} node inventory(ies) there" if unreadable_total else ""))
+    return 1 if found_total or unreadable_total else 0
+
+
 # --- TOML editing ----------------------------------------------------------------
 
 HEADER = re.compile(r"^\[([^\[\]]+)\]\s*(#.*)?$")
@@ -2989,6 +3077,8 @@ def main(argv=None):
         sub = commands.add_parser(name)
         sub.add_argument("evidence")
         sub.add_argument("snapshot")
+    replay = commands.add_parser("replay-leaks", help="re-run the leak check over a finished run's snapshots; writes nothing (#3210)")
+    replay.add_argument("evidence")
     policies = commands.add_parser("policies", help="exit 1 unless the soak workload's policies are all in force (#1311)")
     policies.add_argument("evidence")
     policies.add_argument("listing")
@@ -3125,6 +3215,8 @@ def main(argv=None):
     if args.command == "baseline":
         record_baseline(args.evidence, args.snapshot)
         return 0
+    if args.command == "replay-leaks":
+        return replay_leaks(args.evidence)
     if args.command == "evaluate":
         return evaluate(args.evidence, args.snapshot)
     if args.command == "policies":

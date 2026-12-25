@@ -9,6 +9,8 @@ use reliaburger::grill::{Grill, InstanceId};
 
 #[path = "support/first_launch.rs"]
 mod first_launch;
+#[path = "support/host_lateness.rs"]
+mod host_lateness;
 
 /// Pay `bun`'s first launch in this test process. Every owned start runs a
 /// `bun` owner that gets 15 s to answer, so its first launch mustn't land
@@ -964,8 +966,11 @@ async fn read_exec_pid(path: &Path) -> u32 {
     .unwrap()
 }
 
+/// Whether `pid` goes within thirty seconds. A hang guard: a killed process
+/// goes in milliseconds, but a busy host can take a while to reap it, and
+/// every caller asserts that it goes (#2955).
 async fn exec_process_is_gone(pid: u32) -> bool {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while reliaburger::grill::records::process_start_time(pid).is_some() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1314,8 +1319,21 @@ async fn an_idle_owner_does_not_wake_on_a_timer() {
         .unwrap()
         .parse()
         .unwrap();
-    // Let the start's own traffic settle first.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Let the start's own traffic settle first: until the owner sleeps
+    // through 300 ms, which an idle owner does at once and a busy host only
+    // puts off. A fixed 500 ms counted a slow start's traffic as wake-ups
+    // (#2955). An owner on a 10 ms tick never settles, so the wait gives up
+    // and the count below catches it.
+    let settling = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut last = voluntary_switches(owner);
+    while tokio::time::Instant::now() < settling {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let now = voluntary_switches(owner);
+        if now == last {
+            break;
+        }
+        last = now;
+    }
     let before = voluntary_switches(owner);
     tokio::time::sleep(Duration::from_secs(2)).await;
     let woken = voluntary_switches(owner) - before;
@@ -1337,12 +1355,18 @@ async fn an_owner_sees_its_workload_exit_promptly() {
     let id = InstanceId("default__prompt-exit-0".into());
     grill.create(&id, &spec("sleep 1")).await.unwrap();
     grill.start(&id).await.unwrap();
+    let host = host_lateness::HostLateness::start();
     let started = std::time::Instant::now();
     stopped(&grill, &id).await;
     let took = started.elapsed();
-    // One second of sleep, then the exit: well inside the owner's long
-    // safety-net wait, so only a prompt wake-up gets here in time.
-    assert!(took < Duration::from_secs(3), "exit seen after {took:?}");
+    let lateness = host.worst();
+    // One second of sleep, then the exit. An owner that missed it would see
+    // it at its 5 s safety-net wait at the soonest, so the bound stays under
+    // that, plus however late a busy host ran a thread meanwhile (#2955).
+    assert!(
+        took < Duration::from_millis(4500) + lateness,
+        "exit seen after {took:?}, with the host up to {lateness:?} late"
+    );
 }
 
 #[tokio::test]
@@ -1776,6 +1800,132 @@ async fn restart_adoption_keeps_a_live_instances_journal_and_forgets_a_dead_ones
     assert_eq!(live_state.unwrap(), ContainerState::Running);
 }
 
+/// Kills whatever is left in a test's workload cgroup and removes it when
+/// the test ends, pass or fail, so a failed run leaves no `sleep` behind.
+struct WorkloadCgroup(std::path::PathBuf);
+
+impl Drop for WorkloadCgroup {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.0.join("cgroup.kill"), "1");
+        for _ in 0..200 {
+            if std::fs::remove_dir(&self.0).is_ok() || !self.0.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The app's directory, emptied of its instance's.
+        if let Some(app) = self.0.parent() {
+            let _ = std::fs::remove_dir(app);
+        }
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok()
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let reached = tokio::time::timeout(Duration::from_secs(15), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(reached.is_ok(), "never reached: {what}");
+}
+
+/// #3070, on a real cgroup v2 tree as root. `systemctl kill -s KILL
+/// reliaburger` kills Bun and every process owner in Bun's unit together;
+/// a host app's workload lives on in its own cgroup. The next Bun refused
+/// that launch ("process owner died while its workload still runs") and
+/// exited, and systemd restarted the node in a loop. Now startup kills the
+/// workload through its cgroup, retires the instance so it starts again,
+/// and starts. An OOM kill of the owner leaves the same state.
+#[tokio::test]
+#[ignore = "requires Linux root and cgroup v2 (RELIABURGER_CGROUP_TESTS=1); run with make test-linux"]
+async fn cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts() {
+    assert!(
+        std::env::var("RELIABURGER_CGROUP_TESTS").is_ok(),
+        "run via `make test-linux` (needs RELIABURGER_CGROUP_TESTS=1)"
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let app = format!("orphan{}", std::process::id());
+    let cgroup = WorkloadCgroup(
+        Path::new("/sys/fs/cgroup/reliaburger/default")
+            .join(&app)
+            .join("0"),
+    );
+    let owner_marker = directory.path().join("owner-pid");
+    let (sender, _shutdown, task) = running_agent(directory.path(), &[]);
+    // The gate execs the script's shell, so `$PPID` is the owner. The
+    // workload ignores its stop signal (an ignored signal stays ignored
+    // across `exec`), so startup's graceful stop runs out its grace and
+    // `cgroup.kill` finishes the job (#3086).
+    deploy(
+        &sender,
+        &format!(
+            "[app.{app}]\nscript = \"trap '' TERM; echo $PPID > {}; exec sleep 600\"\n",
+            owner_marker.display()
+        ),
+    )
+    .await;
+    until("the owner's pid on disk", || {
+        std::fs::read_to_string(&owner_marker).is_ok_and(|pid| pid.ends_with('\n'))
+    })
+    .await;
+    let owner: u32 = std::fs::read_to_string(&owner_marker)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let members = std::fs::read_to_string(cgroup.0.join("cgroup.procs")).unwrap();
+    let workload: u32 = members.lines().next().unwrap().trim().parse().unwrap();
+
+    // Bun and the owner die together; the workload runs on.
+    task.abort();
+    let _ = task.await;
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(owner as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    until("the owner's exit", || !process_alive(owner)).await;
+    assert!(process_alive(workload), "the workload died with its owner");
+
+    let mut agent = recovery_agent(directory.path());
+    let events = std::sync::Arc::new(tokio::sync::RwLock::new(
+        reliaburger::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(std::sync::Arc::clone(&events));
+    let adopted = agent.adopt_recorded_instances().await;
+    let workload_gone = !process_alive(workload);
+
+    assert_eq!(adopted.unwrap(), 0, "Bun's startup refused");
+    assert!(workload_gone, "the orphaned workload still runs");
+    assert!(!cgroup.0.exists(), "the workload's cgroup was left behind");
+    // The kill is a cluster event, not only a journal line (#3102).
+    let recorded = events.read().await.recent(100, None, None);
+    let orphan = recorded
+        .iter()
+        .find(|event| event.kind == reliaburger::bun::events::EventKind::OrphanedWorkload)
+        .unwrap_or_else(|| panic!("no orphaned-workload event in {recorded:?}"));
+    assert_eq!(orphan.app.as_deref(), Some(app.as_str()));
+    assert_eq!(orphan.details["instance"], format!("default__{app}-0"));
+    assert_eq!(orphan.details["outcome"], "killed");
+    assert_eq!(orphan.details["stop"], "graceful");
+    assert_eq!(orphan.details["process_group"], workload.to_string());
+    let owners: Vec<_> = std::fs::read_dir(directory.path().join("process-owners"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.contains(&app))
+        .collect();
+    owners_forgotten(
+        directory.path(),
+        &owners.iter().map(String::as_str).collect::<Vec<_>>(),
+    )
+    .await;
+}
+
 /// An executable script that exits at once, for a test to remove or make
 /// unexecutable between `create` and `start` (#905).
 fn installed_tool(directory: &Path) -> std::path::PathBuf {
@@ -2132,6 +2282,17 @@ fn owner_leftovers(owner: &Path) -> Vec<String> {
     names
 }
 
+/// Take `owner`'s owner lock, which its owner process holds until it
+/// exits, so this waits for that exit.
+fn owner_lock(owner: &Path) -> reliaburger::file_lock::FileLock {
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(owner.join("owner.lock"))
+        .unwrap();
+    reliaburger::file_lock::FileLock::lock_within(lock, Duration::from_secs(10)).unwrap()
+}
+
 /// A live launch and its running exec keep every file; its retirement
 /// removes what an earlier crash left, and so does a later startup.
 #[tokio::test]
@@ -2181,6 +2342,11 @@ async fn retirement_and_startup_remove_what_a_crash_left_behind() {
 
     // A power cut after retirement: startup recovery tidies it, and an
     // unpublished preparation abandoned long ago, but keeps the record.
+    // Retired is published before the owner exits, and a startup that
+    // finds the owner lock still held leaves the launch to its owner, as
+    // it should: that owner has tidied already (#3065). So first wait for
+    // the owner to exit, then stand in for one that hasn't.
+    let exiting_owner = owner_lock(&owner);
     leave_crash_leftovers(&owner);
     let staging = owners.join(".preparing-crashed");
     {
@@ -2196,6 +2362,12 @@ async fn retirement_and_startup_remove_what_a_crash_left_behind() {
         .set_modified(long_ago)
         .unwrap();
     let recovered = runtime(directory.path());
+    recovered.remove_owner_leftovers().await.unwrap();
+    assert_eq!(
+        owner_leftovers(&owner),
+        [".reliaburger-crashed", "exec-crashed"]
+    );
+    drop(exiting_owner);
     recovered.remove_owner_leftovers().await.unwrap();
     assert_eq!(owner_leftovers(&owner), Vec::<String>::new());
     assert!(!staging.exists());

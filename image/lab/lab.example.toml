@@ -1,0 +1,66 @@
+# The hardware lab's config for run-lab.sh (image/lab/README.md, "The
+# hardware lane"). Copy it to image/lab/lab.toml (or point LAB_CONFIG at
+# another path) and put your lab's values in. lab.toml and the plug keys are
+# in .gitignore: never commit them. Every value below is a placeholder from
+# the documentation ranges (TEST-NET-1, RFC 5737, and the IANA MACs of
+# RFC 7042).
+
+[lab]
+# The cluster's name. `LAB_CONFIRM_WIPE` must say it before the install step
+# wipes anything.
+name = "wyse"
+network = "192.0.2.0/24"
+# The Mac's network adapter on the lab's switch (`networksetup
+# -listallhardwareports`).
+interface = "en9"
+# Put on the units at claim, so the run sheet can reach them as root.
+ssh_key = "~/.ssh/id_ed25519.pub"
+# A free address for the #2109 failover check. Leave it out to skip the step.
+failover_address = "192.0.2.50"
+
+[router]
+# The Mac routes the lab (image/lab/mac/README.md): DHCP, NAT, the operator
+# address for the claim, and the OS update channel.
+address = "192.0.2.1"
+# true when that Mac is the router, so pfctl can cut one unit's network
+# without a person. false asks a person to cut it.
+mac_pf = true
+# Where the run sheet serves the next OS version (stall-server.py).
+channel_port = 8000
+
+[plugs]
+# Tuya plug ids, addresses and local keys, which `python -m tinytuya wizard`
+# reads once; power.py's docstring shows the format. Relative to this file.
+# Leave the whole table out, and every plug below, to be asked instead.
+keys = "plugs.json"
+
+# The steps use the first three machines in fixed roles: the first for the
+# reboots, the power pull, the network cut and out of tries; the second for
+# the cable pull, the network-first boot and the SIGKILL drill; the third
+# for the broken update.
+
+[[machine]]
+name = "wyse-1"
+mac = "00:00:5e:00:53:01"
+address = "192.0.2.11"
+# The plug the unit's power supply hangs off. Leave it out to be asked.
+power_plug = "wyse-1"
+
+[[machine]]
+name = "wyse-2"
+mac = "00:00:5e:00:53:02"
+address = "192.0.2.12"
+power_plug = "wyse-2"
+# The cable pull: either a plug feeding a small switch between this unit and
+# the lab's switch,
+cable_plug = "switch-2"
+# or commands on the Mac that take the unit's router port down and up:
+# cable_down = "ssh admin@192.0.2.2 interface ether2 disable"
+# cable_up = "ssh admin@192.0.2.2 interface ether2 enable"
+# Leave all three out to be asked to pull the cable.
+
+[[machine]]
+name = "wyse-3"
+mac = "00:00:5e:00:53:03"
+address = "192.0.2.13"
+power_plug = "wyse-3"

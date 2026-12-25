@@ -7,11 +7,16 @@ against a small HTTP server playing relish, with a fake lsblk on PATH:
 
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+
+# Its servers bind without a reverse lookup of their address (#3051).
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "release"))
+import no_lookup_http  # noqa: E402
 
 SCRIPT = (
     Path(__file__).resolve().parents[1]
@@ -67,7 +72,7 @@ class AskToWipe(unittest.TestCase):
         lsblk.write_text('#!/bin/sh\necho "$*" > "$LSBLK_ARGS"\nprintf %s "$LSBLK_OUT"\n')
         lsblk.chmod(0o755)
         self.path = f"{bin_dir}:{os.environ['PATH']}"
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Relish)
+        self.server = no_lookup_http.ThreadingHTTPServer(("127.0.0.1", 0), Relish)
         self.server.reports = []
         self.server.polls = []
         self.server.answers = ["wait"]

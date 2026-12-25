@@ -786,12 +786,19 @@ fn import_sidecars(
             report,
         );
         let resources = container.resources.as_ref();
+        let (stop_signal, pre_stop) = import_sidecar_stop(resource, container, report);
         sidecars.push(crate::config::app::SidecarSpec {
             name: container.name.clone(),
             image: container.image.clone(),
             command: container.command.clone().unwrap_or_default(),
             args: container.args.clone().unwrap_or_default(),
             pids: None,
+            stop_signal,
+            stop_grace: None,
+            pre_stop,
+            pre_stop_timeout: None,
+            // Its probes are reported as dropped (`pod_template_rules`).
+            health: None,
             env,
             memory: resources.and_then(|resources| {
                 resource_range_from(
@@ -808,6 +815,55 @@ fn import_sidecars(
         });
     }
     sidecars
+}
+
+/// A sidecar container's `lifecycle.stopSignal` and exec `lifecycle.preStop`
+/// as its own stop hooks (#1315). What has no equivalent is reported.
+fn import_sidecar_stop(
+    resource: &str,
+    container: &k8s_openapi::api::core::v1::Container,
+    report: &mut MigrationReport,
+) -> (Option<crate::grill::stop::StopSignal>, Vec<String>) {
+    let mut warn = |message: String| {
+        report.warnings.push(MigrationWarning {
+            resource: resource.to_string(),
+            message: format!("sidecar {:?}: {message}", container.name),
+        })
+    };
+    let Some(lifecycle) = container.lifecycle.as_ref() else {
+        return (None, Vec::new());
+    };
+    let signal = lifecycle
+        .stop_signal
+        .as_ref()
+        .and_then(|signal| match signal.parse() {
+            Ok(signal) => Some(signal),
+            Err(error) => {
+                warn(format!("lifecycle.stopSignal is not imported: {error}"));
+                None
+            }
+        });
+    if lifecycle.post_start.is_some() {
+        warn("lifecycle.postStart is not imported; Reliaburger has no post-start hook".into());
+    }
+    let pre_stop = match lifecycle.pre_stop.as_ref() {
+        None => Vec::new(),
+        Some(pre_stop) => match pre_stop
+            .exec
+            .as_ref()
+            .and_then(|exec| exec.command.as_ref())
+        {
+            Some(command) if !command.is_empty() => command.clone(),
+            _ => {
+                warn(
+                    "lifecycle.preStop is not imported; only an exec command maps to pre_stop"
+                        .into(),
+                );
+                Vec::new()
+            }
+        },
+    };
+    (signal, pre_stop)
 }
 
 /// Whether an init container is a Kubernetes native sidecar: one that
@@ -6587,6 +6643,46 @@ spec:
         // Kubernetes has no "the app's image": it's written out.
         assert_eq!(back.sidecar[1].image.as_deref(), Some("web:v1"));
         assert_eq!(back.sidecar[1].command, original.sidecar[1].command);
+    }
+
+    /// #1315 (review): a sidecar's own stop signal and pre-stop command go
+    /// out as its container's lifecycle and come back; its grace and
+    /// pre-stop bound, which Kubernetes has no per-container place for, are
+    /// reported, not dropped quietly.
+    #[test]
+    fn a_sidecars_stop_hooks_survive_an_export_and_import_round_trip() {
+        let config = crate::config::Config::parse(
+            r#"
+            [app.web]
+            image = "web:v1"
+            [[app.web.sidecar]]
+            name = "logs"
+            stop_signal = "SIGQUIT"
+            stop_grace = "20s"
+            pre_stop = ["/bin/ship", "--flush"]
+            pre_stop_timeout = "5s"
+            "#,
+        )
+        .unwrap();
+        let exported = crate::relish::k8s_export::export_kubernetes(&config).unwrap();
+        for field in ["sidecar.logs] stop_grace", "sidecar.logs] pre_stop_timeout"] {
+            assert!(
+                exported
+                    .report
+                    .unsupported
+                    .iter()
+                    .any(|line| line.contains(field)),
+                "{field}: {:?}",
+                exported.report.unsupported
+            );
+        }
+        let imported = import_from_yaml(&exported.yaml).unwrap();
+        let (original, back) = (
+            &config.app["web"].sidecar[0],
+            &imported.config.app["web"].sidecar[0],
+        );
+        assert_eq!(back.stop_signal, original.stop_signal);
+        assert_eq!(back.pre_stop, original.pre_stop);
     }
 
     const KNOBBED_DEPLOYMENT: &str = r#"

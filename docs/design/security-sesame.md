@@ -667,6 +667,10 @@ pub struct NftablesState {
     /// Operator CIDR ranges allowed to reach the API port (only that port).
     pub operator_cidrs: Vec<IpNet>,
 
+    /// Host ports published to workloads: the `published` set, which only
+    /// cluster members reach. Follows the port allocator (#2537).
+    pub published_ports: BTreeSet<u16>,
+
     /// Per-app egress sets (app name -> resolved destinations).
     pub egress_sets: HashMap<String, Vec<ResolvedEgressEntry>>,
 
@@ -1576,7 +1580,9 @@ startup.
 - **Refusal rate limit.** Refusals are free for the caller, so `bun::audit::refusals::RefusalLimiter` keeps a fixed 60 s window per (source IP, principal): the first 5 refusals are recorded, the rest counted. A window that closes with suppressed refusals produces one `api.refusals_suppressed` record (`suppressed`, `source`, `window_start`, `window_seconds`), written by the next refusal or by a 15 s sweeper task, whichever comes first. All sources together are capped at 100 records a window, and the limiter tracks at most 256 sources; refusals from further sources while it's full are counted under one overflow source (`*`, "other sources"). So a flood writes at most about 100 refusal records plus one summary per tracked source a minute, a few hundred KiB an hour, which can't push real records out of a 64 MiB log. The constants are fixed, not configurable.
 - **Disk pressure (#798).** The audit directory counts toward task-data pressure (`disk_pressure::node_data_bytes`) alongside `{data}/task-arrays`, since both share the data filesystem.
 
-A call a follower forwards to the leader is recorded on both: the entry node with the client's address, the leader with the forwarder's. **Planned:** central retention (shipping records off the node, so a decommissioned node's history survives it) and tamper evidence (hash-chained records).
+- **Forwarded calls (#3143).** A call a follower forwards to the leader is recorded once, by the leader. The follower's forward carries `x-reliaburger-forwarded` and, in `x-reliaburger-forwarded-client`, the address of the client it's serving (`apply::mark_leader_forwarded`). The leader's `audit_layer` believes both only when the request came over TLS with a client certificate naming a node (`proven_forwarder`): the handshake checked it against the Node CAs and `refuse_stale_tls_peer` refused a retired node. Then the record keeps the caller's own principal and `token_name` (the forward carries the caller's credential), takes the client's address as `source_address`, and adds `forwarded_from` (the follower) and `forwarded_to` (the leader). Once that record is synced, the leader answers with `x-reliaburger-audited-by: <leader>`. The relay that copies the leader's answer back turns it into a private `AuditedByLeader` response extension (`apply::carry_leader_audit`), and a follower whose answer carries it records nothing, if its `ClusterHttp` is mTLS (a plaintext follower ignores it). The leader's layer strips any `x-reliaburger-audited-by` a handler's answer already carries before it adds its own, and confirms only layer-audited routes. Since each node keeps its own log, a forwarded call's record lives only on the node that led at the time, and its `source_address` and `forwarded_from` are the forwarding node's assertion; the principal and `token_name` come from the token the leader checked. Neither side trusts a client: without a node certificate the forwarding headers change nothing and the leader sends no confirmation, and the follower reads the confirmation only on the leader's answer. A leader that couldn't write its record, or has no log, sends none, so the follower records the call as before. In a plaintext development cluster nothing proves which node forwarded a call, so both nodes record it, the leader with the follower's address. Refusals are unchanged: a refusal the leader answers is recorded where `refusal_layer` sees it, on both nodes.
+
+**Planned:** central retention (shipping records off the node, so a decommissioned node's history survives it) and tamper evidence (hash-chained records).
 
 ### 5.12 Master-Key and Service-Token Rotation (plan, #709)
 
@@ -1841,6 +1847,35 @@ laptop quickstart (whose API forward arrives on the node's loopback) is
 unaffected. Token and mTLS authentication on the API are unchanged; this is a
 packet-filter setting only. The list is read at startup; changing it means
 restarting Bun.
+
+The perimeter closes the host ports Bun has published, not the whole
+`[network] port_range` (#2537). The input chain drops `tcp dport @published`,
+an `inet_service` set in each family's `reliaburger_fw` table that follows the
+port allocator (`firewall::published::PublishedPorts`). Ordering is the
+contract: a port joins the set before its workload is created
+(`create_with_secrets` covers it with `add element`), and leaves it only when a
+rebuild of the whole table renders the allocator after the port was released.
+One lock, held across each write and the allocator read inside it, makes the
+writes land in the order they were decided, so a rebuild can never drop a port
+a cover added after its read. A cover waits for the process's first rebuild:
+after a crash, adoption reserves the surviving workloads' ports before the
+loop starts, the first tick's rebuild renders exactly those (plus anything
+allocated since), and nothing new is published until it has landed. A cover
+that can't complete fails the launch rather than publish an unprotected port,
+so a node whose perimeter never loads (`nft` missing, a rule the kernel
+rejects) fails every launch with an in-range host port after 30 s
+(`FirewallError::NotInPlace`); before #2537 it ran them with a warning. The
+tick rebuilds whenever `PublishedPorts`' view of the kernel's set differs from
+the allocator's ports, which catches a port a failed launch covered and then
+released. A failed rebuild clears that view and asks for another, since an
+`nft` killed on its timeout may have committed. A host app awaiting its
+startup retirement takes no allocator claim (#2601), so its port is kept in
+the set as a lingering port until the retirement confirms the exit.
+Only allocator ports inside the range join the set, so the set never closes a
+port the old range drop left open: a host app's own `port` outside the range
+(8080, say) answers outsiders as it did before.
+Ports published to containers are also held on the forward hook after the
+port map's rewrite, which matches `ct status dnat` rather than a port.
 
 ```toml
 # Per-app egress allowlist.
@@ -2148,10 +2183,11 @@ The nftables ruleset is kept minimal by design:
 | Perimeter rules (forward filter chain, for connections the port map rewrote) | 4 static rules |
 | Cluster nodes set | 1 set, N entries (N = cluster size) |
 | Admin CIDRs set | 1 set, typically < 10 entries |
+| Published host ports set (`published`, per family) | 1 set, one entry per published port |
 | Per-app egress sets | 1 set per app with egress config |
 | Per-app egress set entries | Typically < 50 IPs per app |
 
-nftables handles thousands of set entries efficiently (O(1) lookup via hash sets). The `reliaburger` table is reconciled every 30 seconds and on cluster membership changes.
+nftables handles thousands of set entries efficiently (O(1) lookup via hash sets). The `reliaburger` table is reconciled every 30 seconds and on cluster membership changes; the perimeter's `reliaburger_fw` table on membership changes and whenever the published ports change, with a single `add element` ahead of each launch in between.
 
 ### 9.4 eBPF Firewall Check Cost
 
@@ -2195,7 +2231,7 @@ Decrypted values are held in memory and injected as env vars. There is no per-re
 
 ### 10.3 Firewall Verification
 
-- **nftables perimeter test:** From outside the cluster, attempt to connect to management ports and app ports. Verify that connections are rejected unless originating from cluster nodes, `bootstrap_peers`, or (API port only) `operator_cidrs`. Implemented for `operator_cidrs` as `operator_cidr_reaches_the_api_port_but_not_cluster_ports` in `tests/owned_network.rs`, which applies the real ruleset in a throwaway network namespace.
+- **nftables perimeter test:** From outside the cluster, attempt to connect to management ports and app ports. Verify that connections are rejected unless originating from cluster nodes, `bootstrap_peers`, or (API port only) `operator_cidrs`. Implemented for `operator_cidrs` as `operator_cidr_reaches_the_api_port_but_not_cluster_ports` in `tests/owned_network.rs`, which applies the real ruleset in a throwaway network namespace, and for published host ports as `an_outsider_reaches_an_unused_port_in_the_range_but_not_the_published_ones` there too, which also rebuilds the set as a restarted Bun would.
 - **eBPF firewall test:** Deploy two apps in different namespaces with `allow_from` restrictions (`allow_from` only opens cross-namespace paths; apps in one namespace always reach each other). Verify that unauthorized apps receive `EPERM`. Verify that authorised apps connect successfully. Verify that apps in different namespaces cannot communicate without explicit cross-namespace rules.
 - **Egress allowlist test:** Deploy an app with an `egress` block. Verify that TCP and UDP connections to allowed IPv4/IPv6 destinations succeed and connections to disallowed destinations are dropped. Verify DNS resolution refresh by changing the DNS record and confirming the eBPF maps update.
 - **`relish firewall test` integration** *(planned: the command doesn't exist; `relish path` answers the question today)*: Verify that the `--from` / `--to` diagnostic command accurately reports whether a connection would be permitted.

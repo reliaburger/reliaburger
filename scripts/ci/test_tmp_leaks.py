@@ -1,0 +1,172 @@
+"""tmp_leaks.py runs a suite under its own $TMPDIR and fails when the suite leaves anything there (#3039)."""
+from pathlib import Path
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+SCRIPT = HERE / "tmp_leaks.py"
+REPO = HERE.parent.parent
+
+
+class TmpLeaksTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.parent = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def guard(self, *command, extra=()):
+        # This suite itself runs under the guard in `make test-ci-scripts`,
+        # whose shared directory would otherwise carry over.
+        env = {key: value for key, value in os.environ.items()
+               if key != "RELIABURGER_SHARED_TMPDIR"}
+        env["TMPDIR"] = str(self.parent)
+        return subprocess.run([sys.executable, str(SCRIPT), *extra, "--", *command],
+                              env=env, capture_output=True, text=True)
+
+    def shell(self, script, extra=()):
+        return self.guard("sh", "-c", script, extra=extra)
+
+    def test_a_suite_that_cleans_up_passes_and_leaves_nothing(self):
+        result = self.shell('d=$(mktemp -d "$TMPDIR/x.XXXXXX"); touch "$d/x"; rm -r "$d"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_the_suite_sees_a_private_tmpdir_inside_the_callers(self):
+        result = self.shell('echo "$TMPDIR"; echo "$TMP"; echo "$TEMP"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        private = result.stdout.splitlines()
+        self.assertEqual(len(set(private)), 1, private)
+        self.assertEqual(Path(private[0]).resolve().parent, self.parent.resolve())
+
+    def test_the_shared_directory_is_the_callers(self):
+        result = self.shell('echo "$RELIABURGER_SHARED_TMPDIR"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(Path(result.stdout.strip()).resolve(), self.parent.resolve())
+
+    def test_a_nested_guard_keeps_the_outermost_shared_directory(self):
+        result = self.guard(sys.executable, str(SCRIPT), "--", "sh", "-c",
+                            'echo "$RELIABURGER_SHARED_TMPDIR"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(Path(result.stdout.strip()).resolve(), self.parent.resolve())
+
+    def test_a_leak_fails_names_what_leaked_and_is_still_removed(self):
+        result = self.shell('mkdir "$TMPDIR/gym-shop-run-a1b2c3d4" "$TMPDIR/gym-shop-run-e5f6g7h8"; '
+                            'mktemp -d "$TMPDIR/tmp.XXXXXX" >/dev/null; touch "$TMPDIR/stray.log"')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("left 4 entries", result.stderr)
+        self.assertRegex(result.stderr, r"2\s+gym-shop-run-\*")
+        self.assertRegex(result.stderr, r"1\s+stray\.log")
+        self.assertIn("#3039", result.stderr)
+        self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_a_leak_shows_what_is_inside_so_its_writer_can_be_found(self):
+        result = self.shell('mkdir -p "$TMPDIR/.tmpAbC123/uploads"; touch "$TMPDIR/.tmpAbC123/uploads/x"')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(".tmpAbC123: .tmpAbC123/uploads/x", result.stderr)
+
+    def test_the_suites_own_failure_wins_over_a_leak(self):
+        result = self.shell('mkdir "$TMPDIR/leak"; exit 7')
+        self.assertEqual(result.returncode, 7)
+        self.assertIn("left 1 entry", result.stderr)
+        self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_unwritable_leftovers_are_still_removed(self):
+        result = self.shell('mkdir -p "$TMPDIR/locked/inner"; touch "$TMPDIR/locked/inner/f"; '
+                            'chmod 0500 "$TMPDIR/locked/inner" "$TMPDIR/locked"')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_a_leftover_link_to_a_directory_outside_is_not_opened_up(self):
+        # A leaked container rootfs holds var/run -> /run; opening up every
+        # directory os.walk lists followed that link and set the host's /run
+        # to 0700 when the guard ran as root (#3150).
+        outside = self.parent / "outside"
+        outside.mkdir(mode=0o755)
+        os.chmod(outside, 0o755)
+        result = self.shell(f'mkdir -p "$TMPDIR/rootfs/var"; ln -s {outside} "$TMPDIR/rootfs/var/run"')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(oct(outside.stat().st_mode & 0o777), oct(0o755))
+        self.assertEqual(sorted(path.name for path in self.parent.iterdir()), ["outside"])
+
+    def test_keep_leaves_the_leftovers_for_a_look(self):
+        result = self.shell('mkdir "$TMPDIR/evidence"', extra=("--keep",))
+        self.assertEqual(result.returncode, 1)
+        kept = list(self.parent.iterdir())
+        self.assertEqual(len(kept), 1)
+        self.assertTrue((kept[0] / "evidence").is_dir())
+        self.assertIn(str(kept[0].name), result.stderr)
+
+    def test_the_private_directory_can_live_under_another_parent_and_be_named_in_a_file(self):
+        # make test puts it under /tmp, short so an owner's socket path
+        # fits, and leftover_processes.py reads its name from a file (#3017).
+        other = tempfile.TemporaryDirectory()
+        self.addCleanup(other.cleanup)
+        named = self.parent / "test-run-tmpdir"
+        result = self.shell('echo "$TMPDIR"; echo "$RELIABURGER_SHARED_TMPDIR"',
+                            extra=("--parent", other.name, "--root-file", str(named)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        private, shared = result.stdout.splitlines()
+        self.assertEqual(Path(private).parent.resolve(), Path(other.name).resolve())
+        self.assertEqual(named.read_text().strip(), private)
+        # Shared things stay in the caller's own directory.
+        self.assertEqual(Path(shared).resolve(), self.parent.resolve())
+        self.assertEqual(list(Path(other.name).iterdir()), [])
+
+    def test_sticky_makes_the_private_directory_world_writable_like_tmp(self):
+        # A root-run gated suite's containers run as other users and must
+        # reach what the suite holds there, as they would under /tmp.
+        result = self.shell('ls -ld "$TMPDIR" | cut -c1-10',
+                            extra=("--sticky",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "drwxrwxrwt")
+        self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_without_sticky_the_private_directory_is_the_owners_alone(self):
+        result = self.shell('ls -ld "$TMPDIR" | cut -c1-10')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "drwx------")
+
+    def test_a_missing_command_is_a_usage_error(self):
+        result = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+
+    def test_the_portable_suites_run_under_the_guard(self):
+        # make ci is where a new leak shows first; the guard wraps every
+        # portable test recipe, so a leak fails the run that made it.
+        makefile = (REPO / "Makefile").read_text()
+        self.assertRegex(makefile, r"(?m)^TMP_GUARD = python3 scripts/ci/tmp_leaks\.py --$")
+        for target in ("test", "test-doc", "test-ci-scripts"):
+            recipe = re.search(rf"^{re.escape(target)}:.*\n((?:\t.*\n)+)", makefile, re.M)
+            self.assertIsNotNone(recipe, target)
+            runs = [line for line in recipe.group(1).splitlines()
+                    if any(word in line for word in ("$(NEXTEST)", "$(CARGO) test --doc", "unittest"))]
+            self.assertTrue(runs, target)
+            for line in runs:
+                self.assertIn("$(TMP_GUARD", line, f"{target}: {line}")
+
+    def test_the_gated_suites_run_under_the_guard_too(self):
+        # The gated suites leak as the portable ones do, and nothing cleans
+        # $TMPDIR on macOS (#3039). Those that start Buns, owners or test
+        # apps run under TMP_GUARD_RUN, beside the leftover-process check
+        # (#3017); the rest under the plain guard.
+        makefile = (REPO / "Makefile").read_text()
+        for target in ("test-slow", "test-linux", "test-rootless-runc", "test-cluster",
+                       "test-failover-bridge", "test-acme", "test-hollow", "test-upgrade",
+                       "test-upgrade-node", "test-upgrade-cluster", "test-standard-clients",
+                       "test-apple", "test-gpu", "test-s3"):
+            recipe = re.search(rf"^{re.escape(target)}:.*\n((?:\t.*\n)+)", makefile, re.M)
+            self.assertIsNotNone(recipe, target)
+            [line] = [line for line in recipe.group(1).splitlines() if "$(NEXTEST)" in line]
+            self.assertIn("$(TMP_GUARD", line.split("$(NEXTEST)")[0], f"{target}: {line}")
+        guard_run = next(line for line in makefile.splitlines() if line.startswith("TMP_GUARD_RUN ="))
+        self.assertIn("--sticky", guard_run)
+
+
+if __name__ == "__main__":
+    unittest.main()

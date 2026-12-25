@@ -52,6 +52,29 @@ image app gets a host port of its own from the
 node's range, mapped onto the container's `port`. Before 0.3.5 a host app's
 service pointed at a port from that range, where nothing listened (#2601).
 
+A host app runs under a small owner process that outlives Bun, so restarting
+Bun leaves the app running. If the owner dies too (an OOM kill, or `systemctl
+kill -s KILL reliaburger`, which signals every process in Bun's unit), nothing
+is left to stop the app, so the next Bun stops it through its cgroup, logs
+`process owner died while its workload still runs; stopping the workload
+through ...`, records an `orphaned-workload` event (in `relish events`, at
+`warning`, with the instance, node and cgroup in its details), and starts that
+instance again. The app gets its stop signal
+first and up to its `stop_grace`, at most 3 s, before the kill; its
+`pre_stop` command doesn't run, since the owner that would run it is gone.
+Startup adopts instances one at a time, so each such instance can add up to
+about 5 s to Bun's start.
+That needs the app's own cgroup, which a node running as root on cgroup v2
+gives it. Elsewhere (macOS, a rootless node) Bun can't tell the app's
+processes from others that reused their IDs, so it doesn't start, and its
+error names the process group to stop by hand (`kill -TERM -PGID`). The same
+happens on a cgroup v2 node in rare cases: the app moved processes out of its
+cgroup, or the dead owner ran a runtime command rather than an app. When Bun
+is already running and a state read meets such a workload, it records a
+`critical` `orphaned-workload` event saying why it can't stop it, once per
+workload, and `relish wtf` shows it as `orphaned-workload-refused`, naming the
+node and the process group to stop by hand, until the instance starts again.
+
 Try it from a source checkout, with Bun started from the repository root:
 
 ```sh
@@ -184,6 +207,15 @@ app still gets restarted, a minute later. Set `restart = false` for an app
 whose check only says whether it can serve (a dependency's health, say), and
 whose process you never want killed for it.
 
+`relish lint` and `relish apply` warn about a check that looks like it probes
+a dependency and still restarts the instance: an HTTP `path` with `deps`,
+`dependencies` or `upstream` in it, or an `exec` command that reaches another
+host (`pg_isready -h db.internal`, `curl http://payments.internal/health`).
+When that dependency is down, every replica is restarted in turn and none of
+them recovers. Set `restart = false`, or check the app itself. It's a guess,
+so it warns and doesn't refuse; a client talking to its own instance
+(`pg_isready -q`, `redis-cli ping`, anything on `localhost`) isn't warned.
+
 `protocol` says how to probe. `http` (the default) and `https` send a `GET`
 for `path` and pass on a 2xx answer (`https` doesn't check the
 certificate). `tcp` connects to the port and passes when the connection is
@@ -248,6 +280,8 @@ runs. Write a `[health]` to change any of this: an explicit check replaces
 the implicit one. An app that takes longer than five minutes to open its
 port, such as a model server loading its weights, needs one, with
 `protocol = "tcp"` and a longer `startup_timeout`.
+`relish lint -o json` lists each app that gets the implicit check under
+`advice`, since it never restarts a hung instance.
 
 > **Changed in 0.4.0.** Before 0.4.0 an app without `[health]` got traffic
 > as soon as its process started, so its first clients could get refused
@@ -445,12 +479,40 @@ The order is fixed:
 4. The app starts.
 
 A stop goes the other way. The app gets its `pre_stop`, signal and grace
-first. Only once it has exited does each sidecar get SIGTERM and the same
-grace, then SIGKILL if it's still running. A proxy keeps answering until
-the app is gone, and a log shipper sees the app's last lines. One catch: on
-runc the network interface belongs to the app's instance and goes when the
-app exits, so a sidecar spends its own grace with `localhost` but no route
-out. A shipper that must flush to a remote store should flush as it goes.
+first. Only once it has exited does each sidecar stop, in the order you list
+them, each its own way: its own `pre_stop` command, run inside it, then its
+`stop_signal` (its image's `STOPSIGNAL`, else SIGTERM) and its `stop_grace`,
+then SIGKILL if it's still running. A sidecar takes none of these from its
+app; one that sets no `stop_grace` gets the grace the stop itself gives (a
+deploy's `drain_timeout`, or the node's stop grace):
+
+```toml
+[app.api]
+image = "ghcr.io/example/api:1.4.2"
+
+[[app.api.sidecar]]
+name = "logs"
+image = "ghcr.io/example/shipper:3.0"
+stop_signal = "SIGINT"
+stop_grace = "20s"
+pre_stop = ["/bin/ship", "--flush"]
+pre_stop_timeout = "10s"                # default 30s
+```
+
+The four fields mean what they mean on an app (see
+[Stopping gracefully](#stopping-gracefully)). Before 0.4.1 every sidecar got
+SIGTERM and its app's caller's grace. A proxy keeps answering until
+the app is gone, and a log shipper sees the app's last lines. The network
+stays too: on rootful runc the namespace and its interface belong to the
+app's instance, and Bun keeps them, address and all, until every sidecar has
+exited, so a shipper's final flush to a remote store still goes out. A
+sidecar stays held to its app's namespace rules and `egress` allowlist
+throughout, until it has exited. Sidecars stop in turn, and Bun holds the
+network for each for at most two hours and ten minutes from when the one
+before it exited, longer than any sidecar's own stop can take. A Bun restart
+starts that clock again. (Rootless runc can't run sidecars at all.) Only
+then are they torn down. Before 0.4.1 the interface went with the app, and
+a sidecar spent its grace with `localhost` alone.
 
 When a sidecar exits, Bun starts it again on its own, while the app keeps
 running and keeps its address. The first restart is immediate, then they
@@ -461,6 +523,52 @@ instance keeps its old sidecars. When the app exits, its sidecars
 restart with it: they stop after it and start again before it, because on
 runc the network namespace goes with the app's instance.
 
+A sidecar can have a health check of its own, written as an app's
+`[health]` is (see [Health checks](#health-checks)):
+
+```toml
+[app.api]
+image = "ghcr.io/example/api:1.4.2"
+
+[[app.api.sidecar]]
+name = "proxy"
+image = "envoyproxy/envoy:v1.31.0"
+
+[app.api.sidecar.health]
+path = "/ready"
+port = 9901                             # required for http, https and tcp
+threshold_healthy = 2
+restart_after = 30
+```
+
+A sidecar has no port of its own, so an `http`, `https` or `tcp` check
+names the `port` it probes. The probe goes to the instance's address, which
+the sidecar shares. An `exec` check runs its command inside the sidecar.
+
+A checked sidecar holds its app's start. After each checked sidecar starts,
+the next one, and in the end the app, waits until it has passed
+`threshold_healthy` probes in a row. A sidecar that doesn't pass within its
+`startup_timeout` (300 s unless you set it) is killed, and fails its
+instance's launch just as one that can't start does: the app never starts
+behind a proxy that isn't answering yet. During a deploy, the wait also ends
+at the deploy's own health wait, `[deploy] health_timeout`, which all of an
+instance's sidecars share: a `health_timeout = "30s"` meant for a fast
+rollback isn't stretched by each sidecar's 300 s window. The deploy's wait
+for the app itself starts again once the app has started. A stop, a drain
+or a cancelled deploy ends any startup wait at once, even in its
+`initial_delay`.
+
+Once its app runs, the check keeps probing at its `interval`. After
+`threshold_unhealthy` failures in a row the sidecar is `not ready`. If it
+stays that way for `restart_after` seconds, Bun stops it and restarts it on
+its own, as if it had crashed: the app keeps running and keeps its address,
+and the restart counts towards the sidecar's backoff. The stop sends the
+sidecar's own `stop_signal` and waits its `stop_grace`, at most 30 s, before
+SIGKILL, so a log shipper can flush. Its `pre_stop` command isn't run: a
+sidecar failing its check may hang in it. `restart = false`
+only reports it. A sidecar's check decides nothing about the app's traffic:
+the app's own check does that.
+
 The scheduler adds each sidecar's `cpu` and `memory` requests to the app's
 when it places a replica, and a namespace quota counts them too. Above, one
 replica of `api` requests 300m of CPU and 320 MiB of memory.
@@ -470,13 +578,15 @@ rootful runc. The scheduler only places an app with sidecars on such nodes.
 A node on Apple Container (each container is its own VM), rootless runc or
 `--runtime process` refuses one at apply, saying why. `relish lint` and
 `apply` also refuse sidecars on an `exec` or `script` app, which runs in the
-node's own network, and on an app with an `egress` allowlist: the allowlist
-binds the app's cgroup, not its sidecars', so a sidecar could reach what the
-app can't.
+node's own network.
 
-Namespace isolation does cover sidecars: a sidecar belongs to its app's
-namespace, and its app's `allow_from` grants are its grants too. A sidecar
-reaches what its app may reach in other namespaces, and nothing else.
+Namespace isolation and egress allowlists cover sidecars. A sidecar belongs
+to its app's namespace, and its app's `allow_from` grants are its grants
+too: it reaches what its app may reach in other namespaces, and nothing
+else. An app's `egress` allowlist binds each of its sidecars as well, from
+before the sidecar starts, so a proxy or a log shipper reaches only what
+the app may (see [Who may connect](03_networking.md#who-may-connect)). Before 0.4.1 `apply`
+refused sidecars on an app with an allowlist.
 
 A Bun restart or self-upgrade adopts running sidecars along with their
 app: each sidecar has an adoption record of its own, and the new Bun checks
@@ -499,13 +609,25 @@ node-1                   default__api-0       api             default      ready
 ```
 
 A sidecar is `starting` while its app is still being prepared or started
-(sidecars start first), then `running`, in `backoff` after it exited,
+(sidecars start first), then `running`, `not-ready` while its health check
+fails, in `backoff` after it exited,
 `restarting`, or `stopped` while its app isn't running. One the node refused
 to start again is listed as `refused`, with the reason, whatever its app is
 doing (see [Runtime knobs](10_security.md#runtime-knobs)). A new instance's
 sidecars start at 0, and a crash after ten quiet minutes counts as the first
 again. `-o json` puts the same on each instance as `sidecars`, a list of
 `name`, `id`, `state`, `restart_count` and, for a refused one, `refused`.
+
+`relish status` counts them on its `instances` line, and a sidecar that's
+down beside its running instance (`not-ready`, in backoff, restarting or
+refused) makes that line a warning and the cluster `DEGRADED`. `relish wtf`
+names each one: a sidecar the node refused to start again
+(`sidecar-refused`), one that keeps crashing, in backoff or restarting after
+three or more restarts (`sidecar-crash-loop`), and any other that's down
+(`sidecar-down`), with the sidecar and its node. That includes a single
+crash: a sidecar waiting out even its first backoff, or being restarted,
+reads `DEGRADED` until it's running again. That's intended (maintainer, 19
+Dec 2026); `sidecar-crash-loop` is what says it keeps happening.
 
 ## Config files
 
@@ -666,7 +788,8 @@ them: no node is ready, no ready node has the app's `required` labels, none
 runs containers for an image app, none can enforce its egress or DNS needs or
 run its host binary, every one already has the port a host app listens on
 taken (`every node that could run it already has its port taken`), or none
-has room.
+has room. When no node can take new work because every one is cordoned, the
+reason says that instead (`every node is cordoned; relish nodes says why`).
 `relish wtf` raises an `unschedulable` warning with the same reason, and the
 leader logs it and records a `placement` event once when it starts and once
 when it clears. Add a node, free some room, or relax the constraint, and the
@@ -1090,8 +1213,10 @@ the replica's ordinal, and the leader hands them out across the whole cluster,
 so three replicas on three nodes are `-0`, `-1` and `-2` and no two share a
 name. A replica keeps its ordinal for as long as it lives. If its node dies,
 the replacement on another node takes the same name. Scaling up adds the
-lowest free ordinals, scaling down retires the highest, and a daemon set's
-replica keeps its number while its node stays eligible.
+lowest free ordinals. Scaling down keeps the replicas that are healthy and
+retires the rest, highest ordinal first: with every replica healthy that's
+simply the highest ordinals, but an unhealthy `-0` goes before a healthy
+`-2`. A daemon set's replica keeps its number while its node stays eligible.
 
 A rolling or blue-green deploy names the new instances after their generation
 and keeps the ordinal: `default__web-1` becomes `default__web-g1-1`. A
@@ -1217,15 +1342,32 @@ Apply a changed app and Bun replaces its instances one at a time, waiting for
 each new one to pass its health check. `relish deploy app.toml` makes the
 same request and reports it as a deploy.
 
-In a cluster the change reaches one node at a time. The leader hands the new
-spec to the first node (by node id) that doesn't run it yet and keeps the other
-nodes on the previous version until that node's replicas are all running and
-healthy on the new one; then the next node goes. Each node rolls its own share
-of the replicas with the app's `[deploy]` table, so `max_surge` and
-`max_unavailable` count that node's instances, not the whole app's. An app
-with one replica per node therefore keeps every other replica serving while
-one node rolls. A brand-new app, a node getting its first replica and a change
-to `replicas` alone don't wait.
+In a cluster the leader coordinates the rollout, and `max_surge` and
+`max_unavailable` count the whole app's instances, across every node
+([#1776](https://github.com/reliaburger/reliaburger/issues/1776)). The leader
+grants nodes a step each, in node-id order, while the budget lasts: a node
+with its step rolls its share of the replicas, and the others keep the
+previous version until their turn. With the defaults (`max_surge = 1`,
+`max_unavailable = 0`) that's one extra instance at a time across the
+cluster; `max_surge = 3` lets three nodes with one replica each roll at once.
+Each node still rolls its own share with the app's `[deploy]` table, so a
+node gets its step only when that table's numbers for its share fit in
+what's left of the budget. Replicas already down count against
+`max_unavailable`, so a rollout never takes the app further below its
+budget than failures already have; a blue-green node, which stands its whole
+share up at once, rolls alone if that's more than `max_surge`. A brand-new
+app, a node getting its first replica and a change to `replicas` alone don't
+wait.
+
+The leader keeps the rollout (its steps and the budget they spend) in the
+council, so a new leader carries on with the same rollout rather than
+starting it again or spending the budget twice. Apply a newer spec while a
+rollout is still going and it supersedes it: a node in the middle of its
+step finishes what it's doing and rolls on to the newest spec in the same
+step (a node whose deploy halted gets the newest spec too), and the
+rollout's history says it was superseded. Applying the previous spec again
+(or `relish rollback`) mid-rollout is a rollout too, with the same budget,
+not a jump of every node at once.
 
 ```toml
 [app.web]
@@ -1267,6 +1409,30 @@ relish cancel-deploy <OPERATION_ID>
 get one row per node per deploy, with a NODE column. A node that doesn't answer
 prints `warning: history incomplete: …` on stderr.
 
+In a cluster it then lists the app's rollouts from the council: the last ten
+that ended and the one in flight, each with its kind (`deploy` or
+`rollback`), version, outcome (`completed`, `superseded`, `failed` or `in
+flight`) and budget. An ended rollout says how many steps it took on how many
+nodes; the one in flight lists its steps: the node, the version it rolls to,
+what it spends of the budget, and when the leader granted it and saw it
+finish. `-o json` prints them as `history`, `rollouts` (the ended ones) and
+`in_flight`. The leader also
+records every rollout's start, each step and the end as `deploy` events, so
+`relish events --app web` shows a rollout as it happens.
+
+A node that has left the cluster in the middle of its step keeps it, and
+with it its part of the budget: it may have been half-way through, and
+the rest of the rollout waits. If the app's replicas can move, they move once
+the node has been gone for the lapse grace, and the step ends. If they
+can't (a managed volume on that node, or no room elsewhere), `relish
+history`, `relish wtf` and `relish agent context` name the node: bring it
+back, or retire it with `relish decommission-node NODE --workloads-stopped
+--reason WHY` so its replicas move
+([#3082](https://github.com/reliaburger/reliaburger/issues/3082)). And a
+rollout of an app that has no node placed (scaled to zero, or nowhere to go)
+stays in flight until the app has nodes again, which then start the version
+as a first placement.
+
 Each node keeps its last 50 deploys per app.
 
 In a cluster, `relish rollback` takes its target from the council, which keeps
@@ -1307,6 +1473,23 @@ crashes or fails its health check restarts on the old version, and the next
 deploy rolls it, even when the two versions differ only in their environment,
 resources or command.
 
+Replicas that never became healthy (a first start that failed, or a version
+whose check never passed) have nothing to keep serving, so a deploy over them
+doesn't roll. Each node stops them first and starts the new ones in the room
+they leave, so it never needs room for both. Nothing is rolled back if the new
+ones fail too. When the deploy was a retry of the version those replicas ran,
+which is how the cluster retries a first deploy, the app isn't marked
+`RolloutFailed` either. A new version that fails there is marked, as any
+failed rollout is.
+
+Two kinds of replica never count as never healthy, so a deploy rolls over
+them as usual. An app with no health check is healthy as soon as it runs,
+even one that then crash-loops. And a replica on its first attempt, still
+inside its `startup_timeout`, may yet pass its check. Once it has restarted
+or been given up, it counts. A replica that was healthy once is rolled over
+too, even if it has failed since. After a `bun` restart a replica with a
+health check has to pass it again before it counts as having been healthy.
+
 In a cluster a failed rollout also marks the app `RolloutFailed`. The leader
 keeps the desired spec as you applied it but stops handing it to nodes: the
 nodes that already run it keep it, the rest stay on the previous version, and
@@ -1330,8 +1513,8 @@ warning: app 'web' in namespace 'default' is RolloutFailed on node-2 (default__w
 
 Any change to the spec clears the mark and starts a new rollout: a fixed image,
 `relish rollback web`, or even just a different `replicas`. A scale change
-releases the same version node by node again, so if it's still broken it fails
-again and is marked again.
+rolls the same version out again, so if it's still broken it fails again and
+is marked again.
 
 The node reports the failure to the leader with the cluster's service token.
 A plaintext development cluster with no master key has no service token, and
@@ -1464,7 +1647,8 @@ can't move it off its node first, so make sure it can stop cleanly in well
 under 20 s.
 
 The longest a stop can now take is `pre_stop_timeout` plus `stop_grace` plus
-a few seconds for the runtime, and then each sidecar's own stop. When the
+a few seconds for the runtime, and then each sidecar's own stop, with its
+own `pre_stop_timeout` and `stop_grace` (see [Sidecars](#sidecars)). When the
 leader moves a replica off a node, the placement loop waits that long for the
 retirement: its deadline grows by the whole `pre_stop_timeout`, by however
 much `stop_grace` exceeds the node's 10 s, and by a stop for each sidecar.
@@ -1475,7 +1659,7 @@ the node as above, and an hour for any one step.
 included, since that's what the grace ends in, and numbers, which differ
 between Linux and macOS), a grace or bound of zero or over an hour, a
 `pre_stop_timeout` without a `pre_stop`, and a `pre_stop` whose first word is
-empty. On an `exec` or `script` app `pre_stop` runs on the host, so it must
+empty, on an app or a sidecar. On an `exec` or `script` app `pre_stop` runs on the host, so it must
 start with an absolute path that the node's `[process_workloads]
 allowed_binaries` names, like the app's own binary.
 
