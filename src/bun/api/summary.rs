@@ -103,6 +103,7 @@ pub(super) async fn gather_cluster_summary_for(
     );
     let mut shares = vec![local];
     shares.extend(peers);
+    let permissions = permission_map(state).await;
     let leader = leader.map(|view| {
         let mut view = scope_leader_view(view, auth);
         if let Some(namespace) = namespace {
@@ -111,7 +112,7 @@ pub(super) async fn gather_cluster_summary_for(
         view
     });
     for share in &mut shares {
-        scope_node_summary(share, auth);
+        scope_node_summary(share, auth, &permissions);
         if let Some(namespace) = namespace {
             share.apps.retain(|app| app.namespace == namespace);
         }
@@ -406,23 +407,7 @@ async fn local_app_instances(state: &ApiState) -> Vec<AppInstances> {
         Ok(statuses) => statuses,
         Err(_) => return Vec::new(),
     };
-    let mut apps: std::collections::BTreeMap<(String, String), AppInstances> = Default::default();
-    for status in statuses {
-        let entry = apps
-            .entry((status.namespace.clone(), status.app_name.clone()))
-            .or_insert_with(|| AppInstances {
-                app: status.app_name.clone(),
-                namespace: status.namespace.clone(),
-                running: 0,
-                not_running: 0,
-            });
-        if status.is_ready() {
-            entry.running += 1;
-        } else {
-            entry.not_running += 1;
-        }
-    }
-    apps.into_values().collect()
+    crate::bun::summary::count_app_instances(statuses)
 }
 
 /// The Smoker faults this node holds.
@@ -558,12 +543,7 @@ async fn local_leader_view(state: &ApiState) -> Result<LeaderView, String> {
     let apps = super::node_info::council_app_evidence(&desired, Some(&live_names));
     let capacity = state.aggregated_rx.as_ref().map(|reports| {
         let reports = reports.borrow();
-        capacity_from_reports(
-            &live_names,
-            &reports,
-            desired.active_upgrade.as_ref(),
-            desired.os_rollout.as_ref(),
-        )
+        capacity_from_reports(&live_names, &reports, &desired.cordons)
     });
     let gitops = GitOpsSection {
         configured: desired.gitops_config.is_some(),
@@ -601,13 +581,12 @@ async fn local_leader_view(state: &ApiState) -> Result<LeaderView, String> {
 }
 
 /// Each live node's committed resources from its fresh state report, and
-/// whether a bun upgrade or an OS rollout has cordoned it. Nodes with no
+/// every reason the cordon record holds it for (#2106). Nodes with no
 /// fresh report are named, never counted as zero.
 pub(super) fn capacity_from_reports(
     live: &HashSet<String>,
     reports: &crate::reporting::aggregator::AggregatedState,
-    upgrade: Option<&crate::upgrade::types::ClusterUpgradeState>,
-    os_rollout: Option<&crate::os::rollout::OsRollout>,
+    cordons: &crate::cluster::cordon::Cordons,
 ) -> ClusterCapacity {
     let mut capacity = ClusterCapacity::default();
     let mut names: Vec<&String> = live.iter().collect();
@@ -623,7 +602,7 @@ pub(super) fn capacity_from_reports(
             continue;
         };
         let usage = &report.resource_usage;
-        let cordoned_by = crate::bun::summary::Cordon::of_node(name, upgrade, os_rollout);
+        let cordoned_by = cordons.of_node(name);
         capacity.nodes.push(NodeCapacity {
             node: name.clone(),
             cpu_allocated_millicores: u64::from(usage.cpu_used_millicores)
@@ -634,7 +613,7 @@ pub(super) fn capacity_from_reports(
             memory_total_mb: u64::from(usage.memory_total_mb),
             gpu_allocated: usage.gpu_used,
             gpu_total: usage.gpu_total,
-            cordoned: cordoned_by.is_some(),
+            cordoned: !cordoned_by.is_empty(),
             cordoned_by,
         });
     }
@@ -797,19 +776,30 @@ fn scope_leader_view(
 }
 
 /// Trim one node's share to what `auth` may see.
-fn scope_node_summary(share: &mut NodeSummary, auth: Option<&crate::sesame::auth::AuthContext>) {
+///
+/// A fault line stays exactly when `GET /v1/fault` would list the fault:
+/// its scope covers it and its `[permission]` block, if any, grants `fault`
+/// on it (#3019). That narrows an unscoped token with a block too. An app
+/// row holds instance counts, which `GET /v1/status` shows by scope alone,
+/// so the scope alone decides it here as well.
+fn scope_node_summary(
+    share: &mut NodeSummary,
+    auth: Option<&crate::sesame::auth::AuthContext>,
+    permissions: &std::collections::BTreeMap<String, crate::config::PermissionSpec>,
+) {
+    share.faults.retain(|fault| {
+        super::faults::fault_target_visible_to(
+            auth,
+            &fault.target,
+            fault.namespace.as_deref(),
+            permissions,
+        )
+    });
     if crate::sesame::auth::require_unscoped(auth).is_ok() {
         return;
     }
-    let visible = |app: &str, namespace: &str| {
-        crate::sesame::auth::authorize_scoped(auth, app, namespace).is_ok()
-    };
-    share.apps.retain(|app| visible(&app.app, &app.namespace));
-    share.faults.retain(|fault| {
-        fault
-            .namespace
-            .as_deref()
-            .is_some_and(|namespace| visible(&fault.target, namespace))
+    share.apps.retain(|app| {
+        crate::sesame::auth::authorize_scoped(auth, &app.app, &app.namespace).is_ok()
     });
     // Alerts and usage are cluster metrics; `assemble` drops those
     // sections for a scoped token, and these never leave the node.

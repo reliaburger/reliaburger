@@ -1,0 +1,25 @@
+Reliaburger diagnosis: laptop (3 nodes)
+collected at unix 1797715733
+
+CHECK                STATUS    SUMMARY
+nodes                ok
+builds               ok
+runc                 ok        rb-b61af60035e1-3, rb-b61af60035e1-1, rb-b61af60035e1-2: runc 1.4.0 can miss a fast exec's exit (runc#5208, https://github.com/opencontainers/runc/issues/5208); Reliaburger works around it; upgrade to runc 1.3.6 or 1.4.2 (or later) when your distro ships it
+council              ok
+faults               ok
+disks                ok
+certificates         ok
+registry             ok
+tokens               ok
+environment          ok
+namespace-isolation  ok
+backups              ok
+crashloops           ok
+services             ok
+replicas             ok
+deploys              ok
+alerts               ok
+cpu-throttling       ok
+
+Summary: 0 critical, 0 warning, 0 unknown, 18 OK
+exit=0

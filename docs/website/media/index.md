@@ -206,7 +206,7 @@ Every talk and workshop, newest first. Click through the slides, keep the PDF, w
 
 ## Use them
 
-The slides are plain web pages: a click moves forward, and a click on a command copies it. Present them, remix them, or build your own deck with [the same generator](https://github.com/reliaburger/reliaburger/tree/main/marketing/slides). Giving a Reliaburger talk? [Tell us](https://reliaburger.com/feedback/) and it goes on this page.
+The slides are plain web pages: a click moves forward, and a click on a command copies it. Present them, remix them, or build your own deck with [the same generator](https://github.com/FranticAerobics/felineinvaders/tree/main/reliaburger/slides). Giving a Reliaburger talk? [Tell us](https://reliaburger.com/feedback/) and it goes on this page.
 
 ---
 

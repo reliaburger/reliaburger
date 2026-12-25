@@ -848,6 +848,7 @@ fn operation_policy(
         OperationPermission::ReadDiagnostics,
         OperationPermission::ProvisionIsolatedWorkloads,
         OperationPermission::InjectWorkloadFaults,
+        OperationPermission::InjectAgentWorkloadFaults,
         OperationPermission::AlterNodeState,
         OperationPermission::SaturateCapacity,
         OperationPermission::ProbeExternalDestination,
@@ -865,6 +866,7 @@ fn operation_policy(
             acknowledgement_required: matches!(
                 operation,
                 OperationPermission::InjectWorkloadFaults
+                    | OperationPermission::InjectAgentWorkloadFaults
                     | OperationPermission::AlterNodeState
                     | OperationPermission::SaturateCapacity
             ),
@@ -1385,7 +1387,9 @@ mod tests {
             Some("cluster-secret"),
             "node-1",
             address,
-            tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+            // A loopback fetch takes milliseconds; a busy host that missed
+            // a 2 s deadline turned the evidence into Unknown (#2955).
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
         )
         .await;
         assert!(matches!(

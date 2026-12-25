@@ -619,9 +619,11 @@ mod tests {
         journal.write_pause = Some((entered, paused));
         // A separate thread releases even a broken inline implementation, so
         // the single-thread runtime test fails instead of deadlocking forever.
+        // A blocked runtime sends no heartbeat until the release, so the
+        // bound only has to outlast a busy host's spawn and write (#2955).
         let release = std::thread::spawn(move || {
             let responsive = observed
-                .recv_timeout(std::time::Duration::from_secs(2))
+                .recv_timeout(std::time::Duration::from_secs(10))
                 .is_ok();
             let _ = resume.send(());
             responsive
@@ -648,7 +650,9 @@ mod tests {
         let mut write = tokio::spawn(journal.persist(inventory()));
         waiting.await.unwrap();
         write.abort();
-        let cancelled = tokio::time::timeout(std::time::Duration::from_secs(1), &mut write).await;
+        // A cancel that waited for storage would wait until the resume
+        // below, after this bound: a hang guard only (#2955).
+        let cancelled = tokio::time::timeout(std::time::Duration::from_secs(10), &mut write).await;
         let competing = DiscoveryJournal::open_async(&path).await;
         resume.send(()).unwrap();
         if cancelled.is_err() {

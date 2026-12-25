@@ -197,16 +197,13 @@ mod tests {
             },
         )]);
         node.initialize(members).await.unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !node.is_leader().await {
-            assert!(tokio::time::Instant::now() < deadline, "no leader");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        crate::council::wait_until_leading(&node).await;
         Arc::new(node)
     }
 
     fn token(name: &str, role: ApiRole, expires_at: Option<SystemTime>) -> ApiToken {
         ApiToken {
+            fault_grant: None,
             name: name.to_string(),
             token_hash: name.as_bytes().to_vec(),
             role,

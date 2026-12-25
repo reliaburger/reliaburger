@@ -621,6 +621,7 @@ async fn relish_mcp_makes_its_own_agent_tokens_on_a_real_cluster() {
     for (purpose, namespace, role) in [
         (Purpose::Read, None, ApiRole::ReadOnly),
         (Purpose::Propose, Some("shop"), ApiRole::Deployer),
+        (Purpose::Chaos, Some("shop"), ApiRole::Deployer),
     ] {
         let scope = Scope {
             owner: "laptop".to_string(),
@@ -628,7 +629,7 @@ async fn relish_mcp_makes_its_own_agent_tokens_on_a_real_cluster() {
             namespace: namespace.map(str::to_string),
             purpose,
         };
-        let path = directory.path().join(format!("{role}.json"));
+        let path = directory.path().join(format!("{purpose:?}.json"));
         let now = credentials::now();
         let (credential, obtained) = credentials::obtain(&path, &scope, &admin, now, None)
             .await
@@ -656,6 +657,15 @@ async fn relish_mcp_makes_its_own_agent_tokens_on_a_real_cluster() {
             .unwrap_or_else(|| panic!("{role}: {} isn't on the cluster", stored.name));
         assert_eq!(made.role, role);
         assert_eq!(made.kind, TokenKind::Agent);
+        // Only `--chaos`'s token holds the fault grant (#2845), sponsored by
+        // the admin context that made it.
+        assert_eq!(
+            made.fault_grant
+                .as_ref()
+                .map(|grant| grant.sponsor.as_str()),
+            (purpose == Purpose::Chaos).then_some("alice"),
+            "{role}"
+        );
 
         // And the agent's tools can read with it.
         let (status, body) = cluster.get("/v1/apps", &token).await;
@@ -1823,7 +1833,8 @@ fn a_clear_refuses_a_fault_that_took_the_same_id_on_another_app() {
     };
     let listed = |service: &str, kind: &str| -> crate::smoker::types::FaultSummary {
         serde_json::from_value(serde_json::json!({
-            "id": 1, "fault_type": kind, "target_service": service, "namespace": "shop",
+            "id": 1, "fault_type": kind, "kind": {"type": "Pause"},
+            "target_service": service, "namespace": "shop",
             "target_instance": null, "target_node": null, "remaining_secs": 100,
             "injected_by": "bob", "node": "node-b",
         }))

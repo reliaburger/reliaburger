@@ -8,7 +8,7 @@ pub type ImageErrorFactory = fn() -> super::image::ImageError;
 /// the sequence and arguments of operations. Supports configurable
 /// state and exit code responses for testing job completion and
 /// restart scenarios.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -43,6 +43,8 @@ pub struct MockGrill {
     network_references:
         Arc<tokio::sync::Mutex<HashMap<InstanceId, super::runc_intent::NetworkReference>>>,
     honours_cgroup_path: Arc<Mutex<bool>>,
+    /// Instances whose network the mock says a sidecar still holds (#1315).
+    held_networks: Arc<Mutex<HashSet<InstanceId>>>,
     applies_runtime_knobs: Arc<Mutex<bool>>,
     /// What `shares_network_namespaces` answers: true unless a test models
     /// a runtime that can't run sidecars (#1120).
@@ -82,6 +84,7 @@ pub struct MockGrill {
     ignore_stop: Arc<Mutex<bool>>,
     ignore_kill: Arc<AtomicBool>,
     fail_kill: Arc<AtomicBool>,
+    kill_not_found: Arc<AtomicBool>,
     fail_stop: Arc<AtomicBool>,
     inventory_delay: Arc<Mutex<Option<std::time::Duration>>>,
     /// One launch inventory answer read before a concurrent change.
@@ -137,6 +140,8 @@ pub struct MockGrill {
     /// How many times `network_reference` was asked. Kept apart from
     /// `calls`, which records what a runtime handle was made to do.
     network_reference_reads: Arc<AtomicUsize>,
+    /// How many times `launch_inventory` was asked.
+    inventory_reads: Arc<AtomicUsize>,
     /// Per-instance captured-output stems, as a file-capturing runtime reports.
     log_stems: Arc<Mutex<HashMap<InstanceId, std::path::PathBuf>>>,
     /// How long each kind of call takes, as a loaded host makes runc do.
@@ -159,6 +164,9 @@ pub struct MockGrill {
     /// read of its exit code.
     park_forgets: Arc<AtomicBool>,
     parked_forgets: Arc<Mutex<Vec<(InstanceId, super::RuntimeGeneration)>>>,
+    /// What `take_orphan_stops` hands over next, as the process runtime's
+    /// state reads leave it (#3102).
+    orphan_stops: Arc<Mutex<Vec<super::OrphanStop>>>,
 }
 
 impl Default for MockGrill {
@@ -197,8 +205,10 @@ impl Default for MockGrill {
             kill_started: Arc::new(tokio::sync::Semaphore::new(0)),
             kill_release: Arc::new(tokio::sync::Semaphore::new(0)),
             ignore_stop: Arc::default(),
+            held_networks: Arc::default(),
             ignore_kill: Arc::default(),
             fail_kill: Arc::default(),
+            kill_not_found: Arc::default(),
             fail_stop: Arc::default(),
             inventory_delay: Arc::default(),
             stale_inventory: Arc::default(),
@@ -226,6 +236,7 @@ impl Default for MockGrill {
             forgotten: Arc::default(),
             exit_code_failures: Arc::default(),
             network_reference_reads: Arc::default(),
+            inventory_reads: Arc::default(),
             log_stems: Arc::default(),
             call_delays: Arc::default(),
             captured_logs: Arc::default(),
@@ -235,6 +246,7 @@ impl Default for MockGrill {
             last_generation: Arc::default(),
             park_forgets: Arc::default(),
             parked_forgets: Arc::default(),
+            orphan_stops: Arc::default(),
         }
     }
 }
@@ -296,6 +308,12 @@ impl MockGrill {
     /// Make force-kill requests fail without changing runtime state.
     pub fn set_fail_kill(&self, value: bool) {
         self.fail_kill.store(value, Ordering::SeqCst);
+    }
+
+    /// Answer force-kill requests `NotFound`, as a runtime that never
+    /// created the instance does.
+    pub fn set_kill_not_found(&self, value: bool) {
+        self.kill_not_found.store(value, Ordering::SeqCst);
     }
 
     /// Make graceful stop requests fail without changing runtime state.
@@ -424,6 +442,11 @@ impl MockGrill {
         self.network_reference_reads.load(Ordering::SeqCst)
     }
 
+    /// How many times `launch_inventory` has been asked.
+    pub fn inventory_reads(&self) -> usize {
+        self.inventory_reads.load(Ordering::SeqCst)
+    }
+
     /// Return a clone of all recorded calls.
     #[allow(dead_code)]
     pub fn calls(&self) -> Vec<(String, InstanceId)> {
@@ -511,6 +534,18 @@ impl MockGrill {
     #[allow(dead_code)]
     pub fn set_honours_cgroup_path(&self, value: bool) {
         *self.honours_cgroup_path.lock().unwrap() = value;
+    }
+
+    /// Make `holds_network_for_sidecars(instance)` answer `held`, as runc
+    /// does while a sidecar still runs in an exited instance's network
+    /// (#1315).
+    pub fn set_network_held(&self, instance: &InstanceId, held: bool) {
+        let mut networks = self.held_networks.lock().unwrap();
+        if held {
+            networks.insert(instance.clone());
+        } else {
+            networks.remove(instance);
+        }
     }
 
     /// Make `applies_runtime_knobs()` report `value`, simulating rootful
@@ -768,6 +803,11 @@ impl MockGrill {
 }
 
 impl MockGrill {
+    /// Report `stop` at the next `take_orphan_stops`, as the process runtime
+    /// does after a state read kills a dead owner's workload (#3102).
+    pub fn report_orphan_stop(&self, stop: super::OrphanStop) {
+        self.orphan_stops.lock().unwrap().push(stop);
+    }
     /// Pause address release while a test inspects durable permission.
     pub fn block_network_releases(&self) {
         self.block_network_release.store(true, Ordering::SeqCst);
@@ -788,6 +828,9 @@ impl MockGrill {
 }
 
 impl super::Grill for MockGrill {
+    fn take_orphan_stops(&self) -> Vec<super::OrphanStop> {
+        std::mem::take(&mut *self.orphan_stops.lock().unwrap())
+    }
     async fn forget_retired(&self, instance: &InstanceId) -> Result<(), GrillError> {
         self.calls
             .lock()
@@ -826,6 +869,7 @@ impl super::Grill for MockGrill {
     }
 
     async fn launch_inventory(&self) -> Result<Option<Vec<super::RuntimeLaunch>>, GrillError> {
+        self.inventory_reads.fetch_add(1, Ordering::SeqCst);
         let delay = *self.inventory_delay.lock().unwrap();
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
@@ -1028,6 +1072,11 @@ impl super::Grill for MockGrill {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
+        if self.kill_not_found.load(Ordering::SeqCst) {
+            return Err(GrillError::NotFound {
+                instance: instance.clone(),
+            });
+        }
         if self.fail_kill.load(Ordering::SeqCst) {
             return Err(GrillError::StartFailed {
                 instance: instance.clone(),
@@ -1147,6 +1196,10 @@ impl super::Grill for MockGrill {
 
     fn shares_network_namespaces(&self) -> bool {
         self.shares_network.load(Ordering::SeqCst)
+    }
+
+    async fn holds_network_for_sidecars(&self, instance: &InstanceId) -> bool {
+        self.held_networks.lock().unwrap().contains(instance)
     }
 
     async fn workload_cgroup(&self, instance: &InstanceId) -> Result<Option<u64>, GrillError> {

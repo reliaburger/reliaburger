@@ -2,7 +2,7 @@
 #
 # Run COMMAND (the nextest run `make test-s3` passes in) against an S3 bucket.
 #
-# The two S3 tests read the bucket from RELIABURGER_TEST_S3_URL and the
+# The S3 tests read the bucket from RELIABURGER_TEST_S3_URL and the
 # client's endpoint, region and credentials from the standard AWS_*
 # variables. This script supplies them in one of three ways:
 #
@@ -20,6 +20,10 @@
 #      against its SHA-256 digest.
 #
 # Usage: scripts/test-s3.sh COMMAND [ARGUMENT...]
+#        scripts/test-s3.sh --fetch-weed
+#
+# --fetch-weed only downloads the pinned `weed` (once) and prints its path;
+# the soak's S3 feature (scripts/release/sustained/features/s3.sh) runs it.
 
 set -euo pipefail
 
@@ -32,7 +36,53 @@ die() {
     exit 1
 }
 
+# fetch_weed: download the pinned `weed` once into target/test-s3, check it
+# against its digest, and set `weed` to its path.
+fetch_weed() {
+    # Release tarballs from https://github.com/seaweedfs/seaweedfs/releases/tag/4.48,
+    # with the SHA-256 digests GitHub records for each asset.
+    case "$(uname -s)/$(uname -m)" in
+        Darwin/arm64) asset=darwin_arm64 digest=faa194e72a346755dc4404288b0561eb3c260351702901d8363024d5099bdd7d ;;
+        Darwin/x86_64) asset=darwin_amd64 digest=425ef61d2ee773d5d5175003f38bd6cc891070ae6319370354aaf5378c45d5b3 ;;
+        Linux/x86_64) asset=linux_amd64 digest=4a7d108384d044d95212d1342cdda9533fa55842c1c9b41f606ca3c8a9561124 ;;
+        Linux/aarch64 | Linux/arm64) asset=linux_arm64 digest=557e92c38c5c7d180748eb8e2b2b45e426f8e5282a4caca8e098a90d09f03a07 ;;
+        *) die "no pinned SeaweedFS build for $(uname -s)/$(uname -m); set RELIABURGER_TEST_S3_URL or RELIABURGER_TEST_S3_ENDPOINT" ;;
+    esac
+
+    sha256() {
+        if command -v sha256sum >/dev/null; then
+            sha256sum "$1" | cut -d' ' -f1
+        else
+            shasum -a 256 "$1" | cut -d' ' -f1
+        fi
+    }
+
+    cache="$REPO/target/test-s3/seaweedfs-$SEAWEEDFS_VERSION-$asset"
+    weed="$cache/weed"
+    if [ ! -x "$weed" ]; then
+        mkdir -p "$cache"
+        download=$(mktemp -d "$cache/download.XXXXXX")
+        url="https://github.com/seaweedfs/seaweedfs/releases/download/$SEAWEEDFS_VERSION/$asset.tar.gz"
+        echo "test-s3: downloading $url" >&2
+        curl -fsSL --retry 3 -o "$download/weed.tar.gz" "$url"
+        actual=$(sha256 "$download/weed.tar.gz")
+        if [ "$actual" != "$digest" ]; then
+            rm -rf "$download"
+            die "$url has digest $actual, expected $digest"
+        fi
+        tar -xzf "$download/weed.tar.gz" -C "$download" weed
+        mv "$download/weed" "$weed"
+        rm -rf "$download"
+    fi
+}
+
 [ $# -gt 0 ] || die "usage: scripts/test-s3.sh COMMAND [ARGUMENT...]"
+
+if [ "$1" = --fetch-weed ]; then
+    fetch_weed
+    echo "$weed"
+    exit 0
+fi
 
 if [ -n "${RELIABURGER_TEST_S3_URL:-}" ]; then
     echo "test-s3: using the bucket at $RELIABURGER_TEST_S3_URL" >&2
@@ -84,41 +134,7 @@ if [ -n "${RELIABURGER_TEST_S3_ENDPOINT:-}" ]; then
     exec "$@"
 fi
 
-# Release tarballs from https://github.com/seaweedfs/seaweedfs/releases/tag/4.48,
-# with the SHA-256 digests GitHub records for each asset.
-case "$(uname -s)/$(uname -m)" in
-    Darwin/arm64) asset=darwin_arm64 digest=faa194e72a346755dc4404288b0561eb3c260351702901d8363024d5099bdd7d ;;
-    Darwin/x86_64) asset=darwin_amd64 digest=425ef61d2ee773d5d5175003f38bd6cc891070ae6319370354aaf5378c45d5b3 ;;
-    Linux/x86_64) asset=linux_amd64 digest=4a7d108384d044d95212d1342cdda9533fa55842c1c9b41f606ca3c8a9561124 ;;
-    Linux/aarch64 | Linux/arm64) asset=linux_arm64 digest=557e92c38c5c7d180748eb8e2b2b45e426f8e5282a4caca8e098a90d09f03a07 ;;
-    *) die "no pinned SeaweedFS build for $(uname -s)/$(uname -m); set RELIABURGER_TEST_S3_URL or RELIABURGER_TEST_S3_ENDPOINT" ;;
-esac
-
-sha256() {
-    if command -v sha256sum >/dev/null; then
-        sha256sum "$1" | cut -d' ' -f1
-    else
-        shasum -a 256 "$1" | cut -d' ' -f1
-    fi
-}
-
-cache="$REPO/target/test-s3/seaweedfs-$SEAWEEDFS_VERSION-$asset"
-weed="$cache/weed"
-if [ ! -x "$weed" ]; then
-    mkdir -p "$cache"
-    download=$(mktemp -d "$cache/download.XXXXXX")
-    url="https://github.com/seaweedfs/seaweedfs/releases/download/$SEAWEEDFS_VERSION/$asset.tar.gz"
-    echo "test-s3: downloading $url" >&2
-    curl -fsSL --retry 3 -o "$download/weed.tar.gz" "$url"
-    actual=$(sha256 "$download/weed.tar.gz")
-    if [ "$actual" != "$digest" ]; then
-        rm -rf "$download"
-        die "$url has digest $actual, expected $digest"
-    fi
-    tar -xzf "$download/weed.tar.gz" -C "$download" weed
-    mv "$download/weed" "$weed"
-    rm -rf "$download"
-fi
+fetch_weed
 
 # Five free loopback ports for the S3 gateway, master, volume server, filer
 # and admin server. SeaweedFS also listens on each port plus 10000 for gRPC,
@@ -175,7 +191,10 @@ secret=$(random_hex 20)
 # `weed mini` reads the admin credentials from these two variables and
 # creates the bucket once it's up. Telemetry is off: a test run reports
 # nothing to seaweedfs.com.
-AWS_ACCESS_KEY_ID=$key AWS_SECRET_ACCESS_KEY=$secret "$weed" mini \
+# -logdir: glog otherwise writes weed.INFO and its log files into $TMPDIR,
+# which outlive the run (#3039 guard).
+mkdir -p "$work/logs"
+AWS_ACCESS_KEY_ID=$key AWS_SECRET_ACCESS_KEY=$secret "$weed" -logdir="$work/logs" mini \
     -dir="$work/data" -ip=127.0.0.1 -ip.bind=127.0.0.1 \
     -s3.port="$s3_port" -master.port="$master_port" -volume.port="$volume_port" \
     -filer.port="$filer_port" -admin.port="$admin_port" \

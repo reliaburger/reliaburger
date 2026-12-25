@@ -1,0 +1,26 @@
+Dec 22 02:45:48 lima-rb2209-v028 systemd[1]: Stopping reliaburger.service - Reliaburger node...
+Dec 22 02:45:48 lima-rb2209-v028 bun[1089]: bun: received shutdown signal
+Dec 22 02:45:53 lima-rb2209-v028 bun[1089]: bun: shutdown complete
+Dec 22 02:45:53 lima-rb2209-v028 systemd[1]: reliaburger.service: Deactivated successfully.
+Dec 22 02:45:53 lima-rb2209-v028 systemd[1]: Stopped reliaburger.service - Reliaburger node.
+Dec 22 02:45:53 lima-rb2209-v028 systemd[1]: reliaburger.service: Consumed 3min 12.560s CPU time over 5min 18.670s wall clock time, 586.3M memory peak.
+-- Boot cc53c1b5643c43ea9232338f8e6e1f10 --
+Dec 22 02:51:30 lima-rb2209-v028 systemd[1]: Starting reliaburger.service - Reliaburger node...
+Dec 22 02:51:30 lima-rb2209-v028 systemd[1]: Started reliaburger.service - Reliaburger node.
+Dec 22 02:51:30 lima-rb2209-v028 bun[1085]: bun: reliaburger node agent v0.2.8 (e423d46)
+Dec 22 02:51:30 lima-rb2209-v028 bun[1085]: bun: using mixed runtime (root)
+Dec 22 02:51:30 lima-rb2209-v028 bun[1085]: bun: workloads use DNS nameserver 192.168.104.1
+Dec 22 02:51:30 lima-rb2209-v028 bun[1085]: bun: mTLS enabled on the Raft RPC, reporting and API transports
+Dec 22 02:51:30 lima-rb2209-v028 bun[1085]: bun: cluster mode — gossip on 192.168.104.1:9443, 0 seed(s)
+Dec 22 02:51:33 lima-rb2209-v028 bun[1085]: council: no peer advertises a newer recovery epoch than 0; serving raft
+Dec 22 02:51:33 lima-rb2209-v028 bun[1085]: bun: GPU support enabled, 0 device(s) detected
+Dec 22 02:51:33 lima-rb2209-v028 bun[1085]: bun: eBPF data path loaded (attached=true)
+Dec 22 02:51:33 lima-rb2209-v028 bun[1085]: bun: dns responder ready on 192.168.104.1:53
+Dec 22 02:51:33 lima-rb2209-v028 bun[1085]: bun: ingress listening on http 0.0.0.0:80 / https 0.0.0.0:443
+Dec 22 02:51:33 lima-rb2209-v028 bun[1085]: bun: observability enabled (metrics + logs + alerts)
+Dec 22 02:51:33 lima-rb2209-v028 bun[1085]: bun: API server listening on 0.0.0.0:9117
+Dec 22 02:51:33 lima-rb2209-v028 bun[1085]: bun: pickle catalog loaded (2 manifests)
+Dec 22 02:51:33 lima-rb2209-v028 bun[1085]: bun: gitops sync loop started (it syncs only if the cluster has a [gitops] configuration)
+Dec 22 02:51:33 lima-rb2209-v028 bun[1085]: bun: Pickle registry listening on 0.0.0.0:5050 (TLS, authenticated writes and reads)
+Dec 22 02:51:33 lima-rb2209-v028 bun[1085]: bun: Pickle registry derived peer-reachable bind 0.0.0.0:5050 from cluster advertise address
+Dec 22 02:51:33 lima-rb2209-v028 bun[1085]: orchestrator: deploy of hello/default failed (attempt 1), retrying in 5s: startup cleanup still owns runtime allocations; retry after recovery

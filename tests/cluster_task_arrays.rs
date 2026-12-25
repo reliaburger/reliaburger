@@ -16,9 +16,10 @@
 //! `RELIABURGER_CLUSTER_TESTS=1 cargo test --test cluster_task_arrays -- --ignored`.
 //!
 //! Every node leases its four-port block with `reserve_port_block_lease` and
-//! keeps its data under the test's own temporary directory, so the tests
-//! here can run beside each other, beside the other cluster suites and
-//! beside another worktree's run of this binary (#744).
+//! keeps its data under the test's own temporary directory (its task
+//! arrays under the test process's scratch root, [`task_array_root`]), so
+//! the tests here can run beside each other, beside the other cluster
+//! suites and beside another worktree's run of this binary (#744).
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -37,6 +38,8 @@ use tokio_util::sync::CancellationToken;
 mod bun_process;
 #[path = "support/cluster.rs"]
 mod cluster_support;
+#[path = "support/process_scratch.rs"]
+mod process_scratch;
 use bun_process::{PortBlockReservation, reserve_port_block_lease};
 use cluster_support::{
     MembershipSource, WiredNode, WiredNodeOptions, applied_own_term, chunks_accepted_from,
@@ -52,7 +55,7 @@ const TASKS: u32 = 100_000;
 fn service(data: &std::path::Path) -> Arc<TaskArrayService> {
     let node = TaskArrayNode::new(
         TaskArrayNodeConfig {
-            root: data.join("task-arrays"),
+            root: task_array_root(data),
             policy: ProcessWorkloadsConfig {
                 allowed_binaries: vec![PathBuf::from(BINARY)],
                 mount_isolation: false,
@@ -80,6 +83,27 @@ fn service(data: &std::path::Path) -> Arc<TaskArrayService> {
     ))
 }
 
+/// Where the node whose data directory is `data` keeps its task arrays:
+/// under this process's scratch root, which goes when the process exits,
+/// not in the test's `TempDir` (#3145).
+///
+/// A node's array work outlives the node. Its attempts carry on after it
+/// stops, as Bun's do (#1965), and its leader loop, which stops only once
+/// the agent has, finishes the tick it is in and leaves the node syncs that
+/// tick started running. One sync to a node of the cron bulk-cap test
+/// created a dozen new array directories after the node had dropped, so
+/// the `TempDir`'s removal failed and left the node's directory behind for
+/// the leak guard (#3039). The process exits after the async runtime and
+/// its tasks are gone, so nothing is writing here when the scratch root goes.
+fn task_array_root(data: &std::path::Path) -> PathBuf {
+    let name = data
+        .file_name()
+        .expect("a node's data directory has a name");
+    process_scratch::process_root()
+        .join(name)
+        .join("task-arrays")
+}
+
 /// One leased port block per node, held until the test ends so no other
 /// fixture on the host (another test here, another suite, another
 /// worktree's run) binds these ports while the cluster runs, including a
@@ -102,8 +126,7 @@ async fn start_node(
         gossip_port: ports.base,
         seeds,
         shutdown: root.child_token(),
-        data_dir_prefix: "rb-task-arrays",
-        data_root: Some(data.to_path_buf()),
+        data_root: data.to_path_buf(),
         stale_report_timeout_secs: 10,
         stale_node_grace: None,
         metrics_rollup: None,
@@ -590,7 +613,7 @@ async fn start_common_node(
     let delay = jobs.delay;
     let executor = TaskArrayNode::new(
         TaskArrayNodeConfig {
-            root: data.join("task-arrays"),
+            root: task_array_root(data),
             policy: ProcessWorkloadsConfig {
                 allowed_binaries: vec![BINARY.into()],
                 mount_isolation: false,
@@ -609,8 +632,7 @@ async fn start_common_node(
         gossip_port: ports.base,
         seeds,
         shutdown: root.child_token(),
-        data_dir_prefix: "rb-common-jobs",
-        data_root: Some(data.to_path_buf()),
+        data_root: data.to_path_buf(),
         stale_report_timeout_secs: 10,
         stale_node_grace: None,
         metrics_rollup: None,
@@ -1363,7 +1385,7 @@ async fn start_hung_node(
 ) -> WiredNode {
     let executor = TaskArrayNode::new(
         TaskArrayNodeConfig {
-            root: data.join("task-arrays"),
+            root: task_array_root(data),
             policy: ProcessWorkloadsConfig {
                 allowed_binaries: vec![PathBuf::from(BINARY)],
                 mount_isolation: false,
@@ -1387,8 +1409,7 @@ async fn start_hung_node(
         gossip_port: ports.base,
         seeds,
         shutdown: root.child_token(),
-        data_dir_prefix: "rb-hung-worker",
-        data_root: Some(data.to_path_buf()),
+        data_root: data.to_path_buf(),
         stale_report_timeout_secs: 10,
         stale_node_grace: None,
         metrics_rollup: None,
@@ -1592,7 +1613,7 @@ async fn hung_worker_api_does_not_stall_other_nodes_arrays() {
         "{entries} Raft entries in {ticks} ticks for {HUNG_ARRAYS} arrays"
     );
 
-    let control = data[victim].path().join("task-arrays/control.fence");
+    let control = task_array_root(data[victim].path()).join("control.fence");
     hang_sync(&control).await;
 
     // While the victim's API hangs, the leader still hears from the healthy
@@ -1667,7 +1688,7 @@ async fn shared_budget_node(
     data: &std::path::Path,
     executor: bool,
 ) -> WiredNode {
-    let directory = data.join("task-arrays");
+    let directory = task_array_root(data);
     let build: Option<cluster_support::TaskArraysOnBudget> = executor.then(|| {
         Box::new(move |shared: cluster_support::AgentExecution| {
             let node = TaskArrayNode::new(
@@ -1700,7 +1721,6 @@ async fn shared_budget_node(
         gossip_port: ports.base,
         seeds,
         shutdown: root.child_token(),
-        data_dir_prefix: "rb-shared-budget",
         stale_report_timeout_secs: 10,
         stale_node_grace: None,
         metrics_rollup: None,
@@ -1717,7 +1737,7 @@ async fn shared_budget_node(
         fault_injection: false,
         labels: Default::default(),
         keep_data_dir: false,
-        data_root: Some(data.to_path_buf()),
+        data_root: data.to_path_buf(),
         task_arrays: Some(Arc::new(TaskArrayService::with_timings(
             None,
             Duration::from_millis(100),
@@ -1956,7 +1976,7 @@ async fn chaos_node(
     data: &std::path::Path,
     operator: &reliaburger::sesame::types::ApiToken,
 ) -> WiredNode {
-    let directory = data.join("task-arrays");
+    let directory = task_array_root(data);
     let build: cluster_support::TaskArraysOnBudget =
         Box::new(move |shared: cluster_support::AgentExecution| {
             let runner = reliaburger::bun::task_runtime::OwnedRunner::new(
@@ -1989,8 +2009,7 @@ async fn chaos_node(
         gossip_port: ports.base,
         seeds,
         shutdown: root.child_token(),
-        data_dir_prefix: "rb-chaos-arrays",
-        data_root: Some(data.to_path_buf()),
+        data_root: data.to_path_buf(),
         stale_report_timeout_secs: 10,
         stale_node_grace: None,
         metrics_rollup: None,
@@ -2150,4 +2169,337 @@ async fn killing_attempts_mid_array_still_completes_every_task() {
         last["retried"].as_u64().unwrap_or(0) >= 2,
         "the killed attempts were not retried: {last}"
     );
+}
+
+/// Whether a process with `pid` exists.
+fn process_exists(pid: &str) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// The pids of every attempt of the tasks in `chunks`, from the files the
+/// tasks append their own pid to.
+fn recorded_pids(
+    pids: &std::path::Path,
+    spec: &reliaburger::meat::task_array::TaskArraySpec,
+    chunks: &[u32],
+) -> Vec<String> {
+    chunks
+        .iter()
+        .filter_map(|chunk| spec.chunk_range(reliaburger::meat::task_array::ChunkId(*chunk)))
+        .flatten()
+        .filter_map(|index| std::fs::read_to_string(pids.join(index.to_string())).ok())
+        .flat_map(|text| text.lines().map(str::to_string).collect::<Vec<_>>())
+        .collect()
+}
+
+/// #3098, from the reviews of #3090. A drain requeues a bulk run's chunks
+/// while the drained node still runs their tasks, as real host processes.
+/// Three things are pinned here:
+///
+/// - Job tasks never show up in the node's state report, so a drain can't
+///   see them there (the report lists the supervisor's instances only).
+/// - The node stops the taken-back chunks' processes.
+/// - The drain's status says "drained" only once it has: every process the
+///   node ran for those chunks is gone by then.
+///
+/// Uncordoning the node gives it work again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_back() {
+    assert!(
+        cluster_tests_enabled(),
+        "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
+    );
+    let created = reliaburger::sesame::token::create_token(
+        "drain-arrays",
+        reliaburger::sesame::types::ApiRole::Admin,
+        reliaburger::sesame::types::TokenScope::default(),
+        None,
+    )
+    .unwrap();
+    let root = CancellationToken::new();
+    let data: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let pids = tempfile::tempdir().unwrap();
+    let ports = lease_node_ports(3);
+    let seed = local(ports[0].base);
+    let mut nodes =
+        vec![chaos_node(&ports[0], 0, vec![], &root, data[0].path(), &created.token).await];
+    for (index, directory) in data.iter().enumerate().skip(1) {
+        nodes.push(
+            chaos_node(
+                &ports[index],
+                index,
+                vec![seed],
+                &root,
+                directory.path(),
+                &created.token,
+            )
+            .await,
+        );
+    }
+    wait_until(
+        "three settled voters",
+        Duration::from_secs(60),
+        async || settled_voters(&nodes).is_some_and(|voters| voters.len() == 3),
+    )
+    .await;
+    wait_until(
+        "gossip sees everyone",
+        Duration::from_secs(60),
+        async || {
+            for node in &nodes {
+                if node.membership_table.read().await.len() < 3 {
+                    return false;
+                }
+            }
+            true
+        },
+    )
+    .await;
+    let leader = nodes
+        .iter()
+        .position(|node| *node.thinks_leader.borrow())
+        .expect("a leader");
+    let drained = (leader + 1) % 3;
+    let drained_name = nodes[drained].name.clone();
+    let drained_id = reliaburger::meat::NodeId::new(drained_name.clone());
+
+    let http = reqwest::Client::new();
+    let api = |node: &WiredNode, path: &str| format!("http://127.0.0.1:{}{path}", node.api_port);
+    // Each task records its pid, then sleeps far longer than the test
+    // runs: only a stop ends it. `exec` keeps the pid for the sleep.
+    let script = format!(
+        "echo $$ >> {}/$RELIABURGER_TASK_INDEX; exec sleep 300",
+        pids.path().display()
+    );
+    let answer: Value = http
+        .post(api(&nodes[leader], "/v1/batch/array"))
+        .bearer_auth(&created.plaintext)
+        .json(&json!({
+            "name": "long",
+            "template": { "runtime": "process", "exec": "/bin/sh", "command": ["-c", script] },
+            "spec": { "count": 96, "chunk_size": 2 },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let batch_id = answer["batch_id"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{answer}"));
+
+    // The node to drain runs tasks: it holds chunks, and their processes
+    // are alive.
+    let mut held: Vec<u32> = Vec::new();
+    let mut spec = None;
+    let mut running: Vec<String> = Vec::new();
+    wait_until(
+        "the node to drain runs the array's tasks",
+        Duration::from_secs(60),
+        async || {
+            let arrays = nodes[leader].council.desired_state().await.task_arrays;
+            let Some(record) = arrays.get(batch_id) else {
+                return false;
+            };
+            held = record
+                .state
+                .held_by(&drained_id)
+                .map(|chunks| chunks.iter().collect())
+                .unwrap_or_default();
+            running = recorded_pids(pids.path(), &record.state.spec, &held);
+            spec = Some(record.state.spec.clone());
+            running.len() >= 2 && running.iter().all(|pid| process_exists(pid))
+        },
+    )
+    .await;
+    let spec = spec.unwrap();
+    let seen_running = std::time::SystemTime::now();
+
+    // A report the node built after its tasks were running lists none of
+    // them: job tasks aren't instances of its supervisor.
+    wait_until(
+        "the leader has a report the node built while its tasks ran",
+        Duration::from_secs(60),
+        async || {
+            let reports = nodes[leader].aggregated_rx.borrow();
+            reports
+                .reports
+                .get(&drained_id)
+                .is_some_and(|report| report.timestamp > seen_running)
+        },
+    )
+    .await;
+    {
+        let reports = nodes[leader].aggregated_rx.borrow();
+        let report = &reports.reports[&drained_id];
+        assert!(
+            report.running_apps.is_empty(),
+            "job tasks are in the node's report: {:?}",
+            report.running_apps
+        );
+    }
+
+    let response = http
+        .post(api(
+            &nodes[leader],
+            &format!("/v1/nodes/{drained_name}/drain"),
+        ))
+        .bearer_auth(&created.plaintext)
+        .json(&json!({ "timeout_secs": 120 }))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    // The drain's first answer, with the node's tasks still running.
+    let first: Value = response.json().await.unwrap();
+    // Whether `status` names the run, and nothing else, as the one whose
+    // chunks the node still runs (the review of #3125, F2).
+    let names_the_run = |status: &Value| {
+        let running = status["job_chunks_running"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no list of runs: {status}"));
+        for run in running {
+            assert_eq!(run["batch_id"], batch_id, "{status}");
+            assert!(run["chunks"].as_u64().unwrap_or(0) > 0, "{status}");
+        }
+        !running.is_empty()
+    };
+    let mut saw_the_run_named = names_the_run(&first);
+
+    // Follow the status through a follower, as `relish drain` may: the
+    // answer comes from the leader. The moment it says drained, every
+    // process the node ran for the chunks it held must be gone.
+    let mut saw_stopping = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let done = loop {
+        let status: Value = http
+            .get(api(
+                &nodes[drained],
+                &format!("/v1/nodes/{drained_name}/drain"),
+            ))
+            .bearer_auth(&created.plaintext)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if status["phase"] == "drained" {
+            // Checked first, before anything else can pass the time.
+            let alive: Vec<&String> = running.iter().filter(|pid| process_exists(pid)).collect();
+            assert!(
+                alive.is_empty(),
+                "drained, but the node still runs {alive:?}: {status}"
+            );
+            break status;
+        }
+        let named = names_the_run(&status);
+        saw_the_run_named |= named;
+        saw_stopping |= named && status["jobs"].as_array().is_some_and(Vec::is_empty);
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the drain didn't finish: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    eprintln!(
+        "cluster_task_arrays: drained {drained_name}; a status caught requeued chunks still \
+         stopping: {saw_stopping}"
+    );
+    // Drained stays drained (the integration check of #3134): the run goes
+    // on elsewhere, so the leader calls this node on every 100 ms sync
+    // round, and no read may catch it "draining" again while a call is out.
+    // Read as fast as the API answers, across some thirty rounds.
+    let sampling = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut samples = 0u32;
+    while tokio::time::Instant::now() < sampling {
+        let status: Value = http
+            .get(api(
+                &nodes[leader],
+                &format!("/v1/nodes/{drained_name}/drain"),
+            ))
+            .bearer_auth(&created.plaintext)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            status["phase"], "drained",
+            "a drained node read as not drained on sample {samples}: {status}"
+        );
+        samples += 1;
+    }
+    eprintln!("cluster_task_arrays: {drained_name} stayed drained across {samples} reads");
+    assert!(
+        saw_the_run_named,
+        "no status named run {batch_id} while the node still ran its chunks"
+    );
+    assert_eq!(done["job_chunks_running"], json!([]), "{done}");
+    assert_eq!(done["awaiting_report"], false, "{done}");
+    assert_eq!(done["jobs"], json!([]), "{done}");
+    // Every chunk it held went back to the queue, and none came back.
+    let arrays = nodes[leader].council.desired_state().await.task_arrays;
+    let record = arrays.get(batch_id).unwrap();
+    assert!(
+        record.state.held_by(&drained_id).is_none(),
+        "the drained node still holds chunks"
+    );
+    assert!(!record.state.status().is_terminal(), "the run ended");
+
+    // Uncordon: the node takes the run's queued chunks again.
+    let response = http
+        .post(api(
+            &nodes[drained],
+            &format!("/v1/nodes/{drained_name}/uncordon"),
+        ))
+        .bearer_auth(&created.plaintext)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    let answer: Value = response.json().await.unwrap();
+    assert_eq!(answer["cordoned"], false, "{answer}");
+    wait_until(
+        "the uncordoned node holds chunks again",
+        Duration::from_secs(60),
+        async || {
+            nodes[leader]
+                .council
+                .desired_state()
+                .await
+                .task_arrays
+                .get(batch_id)
+                .is_some_and(|record| record.state.held_by(&drained_id).is_some())
+        },
+    )
+    .await;
+
+    // Stop the run, and leave no process behind.
+    let response = http
+        .post(api(&nodes[leader], &format!("/v1/batch/{batch_id}/cancel")))
+        .bearer_auth(&created.plaintext)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    let every_chunk: Vec<u32> = (0..spec.chunk_count()).collect();
+    wait_until(
+        "every task's process has stopped",
+        Duration::from_secs(60),
+        async || {
+            recorded_pids(pids.path(), &spec, &every_chunk)
+                .iter()
+                .all(|pid| !process_exists(pid))
+        },
+    )
+    .await;
+    root.cancel();
 }

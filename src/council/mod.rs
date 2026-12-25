@@ -40,6 +40,28 @@ pub use types::{
     CouncilConfig, CouncilNodeInfo, CouncilResponse, DesiredState, RaftRequest, TypeConfig,
 };
 
+/// How long a test waits for a council to elect, or for a follower to learn
+/// its leader. That takes milliseconds, and a re-election one or two
+/// election timeouts, but a busy host stretches both, so the bound only
+/// catches a council that never elects (#2955).
+#[cfg(test)]
+pub(crate) const ELECTION_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Wait until `node`, a council that has just initialised itself as its
+/// only voter, leads. Missing [`ELECTION_HANG_GUARD`] panics here, rather
+/// than surfacing later as a confusing refused write.
+#[cfg(test)]
+pub(crate) async fn wait_until_leading(node: &CouncilNode) {
+    let deadline = tokio::time::Instant::now() + ELECTION_HANG_GUARD;
+    while !node.is_leader().await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the single-voter council never became leader"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// Validate the snapshot/log purge boundary before Raft starts.
 ///
 /// Once the durable log purges its compacted prefix, the persisted snapshot

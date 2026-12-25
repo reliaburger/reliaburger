@@ -282,11 +282,55 @@ fn release_network(name: &str) {
     }
     let _ = Command::new("ip").args(["link", "del", &veth]).output();
     let _ = Command::new("ip").args(["netns", "del", name]).output();
-    let link = Path::new("/sys/class/net").join(&veth);
     let deadline = Instant::now() + VETH_DEADLINE;
-    while link.exists() && Instant::now() < deadline {
+    while link_state(&veth) != LinkState::Absent && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
         let _ = Command::new("ip").args(["link", "del", &veth]).output();
+    }
+}
+
+/// What `ip link show dev` says about a link in this process's network
+/// namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkState {
+    /// `ip` showed it.
+    Present,
+    /// `ip` said it does not exist.
+    Absent,
+    /// Any other answer, which proves nothing either way.
+    Unknown,
+}
+
+/// Ask `ip` whether link `name` exists in this process's network namespace.
+///
+/// Not `/sys/class/net`: that lists the links of the namespace that
+/// mounted sysfs, not the caller's. Under `unshare --net`, as
+/// qualify-oci-interruptions.sh runs these binaries, a veth made in the new
+/// namespace is missing there, so a check that it's gone always passed.
+pub fn link_state(name: &str) -> LinkState {
+    let Ok(output) = Command::new("ip")
+        .args(["link", "show", "dev", name])
+        .output()
+    else {
+        return LinkState::Unknown;
+    };
+    if output.status.success() {
+        LinkState::Present
+    } else if String::from_utf8_lossy(&output.stderr).contains("does not exist") {
+        LinkState::Absent
+    } else {
+        LinkState::Unknown
+    }
+}
+
+/// Whether link `name` exists in this process's network namespace
+/// ([`link_state`]). Panics when `ip` can't say, so an assertion that a
+/// link is gone never passes on an answer that proves nothing.
+pub fn link_exists(name: &str) -> bool {
+    match link_state(name) {
+        LinkState::Present => true,
+        LinkState::Absent => false,
+        LinkState::Unknown => panic!("ip link show dev {name} gave no answer either way"),
     }
 }
 

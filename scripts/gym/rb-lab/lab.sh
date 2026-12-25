@@ -79,11 +79,12 @@ PICKLE_PORT=5050
 # What a node needs from the distribution (src/relish/quickstart/server.rs,
 # PACKAGES), installed once at create so a reset never waits on apt.
 PACKAGES="runc uidmap iptables iproute2 btrfs-progs nftables curl"
-# The fault policy every lab node serves: workload faults only. No node
-# operations, so the policy matches the k3s side's namespace opt-in.
+# The fault policy every lab node serves: workload faults only, for people
+# and for an agent token with the fault grant (#2845). No node operations,
+# so the policy matches the k3s side's namespace opt-in.
 TESTING_POLICY='[testing]
 safety_class = "development"
-allowed_operations = ["inject_workload_faults"]'
+allowed_operations = ["inject_workload_faults", "inject_agent_workload_faults"]'
 
 say() { echo "lab: $*" >&2; }
 die() { echo "lab: $*" >&2; exit 1; }

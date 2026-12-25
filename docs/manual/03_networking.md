@@ -211,6 +211,8 @@ An allowlist always lets the workload reach the node's DNS responder on port
 resolver yourself. An egress allowlist only works on rootful runc with eBPF,
 and Bun refuses to deploy an app with one anywhere else rather than run it
 unguarded. `allow_franchise` (cross-cluster egress) parses, but `relish apply` refuses it.
+An app's [sidecars](01_deploy-an-app.md#sidecars) are held to its allowlist
+too, each in its own cgroup, from before the sidecar starts.
 
 The allowlist doesn't apply to service VIPs. When the app calls a service by
 its `.internal` name or its VIP, namespace isolation and the service's

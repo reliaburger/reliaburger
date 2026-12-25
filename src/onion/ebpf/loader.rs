@@ -34,6 +34,35 @@ pub const REQUIRED_PROGRAMS: [&str; 4] = [
     "onion_sendmsg6",
 ];
 
+/// The name prefix of every Bun's kernel ownership pin directory under
+/// bpffs: `reliaburger-` and the SHA-256 of its data directory.
+pub const PIN_DIRECTORY_PREFIX: &str = "reliaburger-";
+
+/// Pin directories under `bpffs` that another Bun made: named with
+/// [`PIN_DIRECTORY_PREFIX`] but not `own`, in name order.
+///
+/// Bun keeps its hooks pinned when it stops, so a restart finds the kernel
+/// policy it left. A Bun whose data directory was then deleted leaves pins
+/// that nothing owns, and their hooks keep acting on every connect under
+/// the cgroup they were attached to (#3025). The name is a one-way hash, so
+/// whether another Bun on this host still owns them can't be told from here.
+pub fn foreign_pin_directories(bpffs: &Path, own: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut foreign = Vec::new();
+    for entry in std::fs::read_dir(bpffs)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ours = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(PIN_DIRECTORY_PREFIX));
+        if ours && path != own && entry.file_type()?.is_dir() {
+            foreign.push(path);
+        }
+    }
+    foreign.sort();
+    Ok(foreign)
+}
+
 /// Which required names are absent from the loaded object? Pure, so the
 /// validation logic is testable without a kernel.
 pub fn missing_names(required: &[&'static str], present: &[String]) -> Vec<&'static str> {
@@ -516,6 +545,43 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let err = check_cgroup_v2_at(&root.path().join("absent")).unwrap_err();
         assert!(err.to_string().contains("does not exist"), "{err}");
+    }
+
+    #[test]
+    fn another_data_directorys_pins_are_foreign_and_our_own_are_not() {
+        // #3025: pins a Bun left behind after its data directory was deleted
+        // keep their hooks attached to the cgroup, and nothing owns them.
+        let bpffs = tempfile::tempdir().unwrap();
+        let own = bpffs.path().join("reliaburger-aaaa");
+        for name in [
+            "reliaburger-aaaa",
+            "reliaburger-bbbb",
+            "reliaburger-cccc",
+            "other-tool",
+        ] {
+            std::fs::create_dir(bpffs.path().join(name)).unwrap();
+        }
+        std::fs::write(bpffs.path().join("reliaburger-file"), b"").unwrap();
+        let foreign = foreign_pin_directories(bpffs.path(), &own).unwrap();
+        assert_eq!(
+            foreign,
+            vec![
+                bpffs.path().join("reliaburger-bbbb"),
+                bpffs.path().join("reliaburger-cccc"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bpffs_with_only_our_pins_has_nothing_foreign() {
+        let bpffs = tempfile::tempdir().unwrap();
+        let own = bpffs.path().join("reliaburger-aaaa");
+        std::fs::create_dir(&own).unwrap();
+        assert!(
+            foreign_pin_directories(bpffs.path(), &own)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

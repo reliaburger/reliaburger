@@ -201,6 +201,13 @@ impl HealthCheckConfig {
         Self::resolve(health, health.port.or(app.port))
     }
 
+    /// The health check a sidecar's `health` runs (#1315), probing the
+    /// `port` it names: a sidecar has no port of its own to fall back on.
+    /// `None` for a check validation refuses.
+    pub fn for_sidecar(health: &HealthSpec) -> Option<Self> {
+        Self::resolve(health, health.port)
+    }
+
     /// The check an app with a `port` and no `[health]` gets (#634,
     /// decision 6): a TCP connect to `port`, at the default timings. It
     /// decides readiness only. It never restarts the instance

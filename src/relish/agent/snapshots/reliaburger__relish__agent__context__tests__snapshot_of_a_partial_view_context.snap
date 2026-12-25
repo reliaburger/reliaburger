@@ -9,9 +9,9 @@ expression: value
       "apps": "web down (crash loop on gym-1); ledger unknown (gym-3 unreachable); every other app (31) running",
       "causes": "each finding names its cause; the steps in `next` only confirm it",
       "unknown": [
-        "9 of 12 because gym-3 doesn't answer",
-        "1 of 12 because this token's role can't read them: tokens",
-        "2 of 12 for reasons of their own, in `unknown`: certificates, cpu_throttling"
+        "10 of 13 because gym-3 doesn't answer",
+        "1 of 13 because this token's role can't read them: tokens",
+        "2 of 13 for reasons of their own, in `unknown`: certificates, cpu_throttling"
       ]
     },
     "cluster": {
@@ -191,7 +191,7 @@ expression: value
           {
             "mark": "problem",
             "section": "wtf",
-            "text": "2 critical, 2 warnings, 12 unknown: app web/default restarted repeatedly"
+            "text": "2 critical, 2 warnings, 13 unknown: app web/default restarted repeatedly"
           }
         ],
         "problems": 9,
@@ -200,8 +200,8 @@ expression: value
     },
     "summary": {
       "critical": 2,
-      "ok": 4,
-      "unknown": 12,
+      "ok": 5,
+      "unknown": 13,
       "warning": 2
     },
     "timeline": {
@@ -424,6 +424,11 @@ expression: value
         "reason": "node gym-3: diagnostics: API error (status 503): can't verify credentials while partitioned from the council: this node can't tell whether the token was created since it lost touch; ask another node",
         "resource": "cluster",
         "source": "latency"
+      },
+      {
+        "reason": "node gym-3: diagnostics: API error (status 503): can't verify credentials while partitioned from the council: this node can't tell whether the token was created since it lost touch; ask another node",
+        "resource": "cluster",
+        "source": "move_fence"
       },
       {
         "reason": "token list: API error (status 403): insufficient permissions: requires admin role",

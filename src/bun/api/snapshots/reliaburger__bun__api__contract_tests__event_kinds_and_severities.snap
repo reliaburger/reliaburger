@@ -21,7 +21,11 @@ expression: "serde_json::json!({ \"kinds\": kinds, \"severities\": severities, }
     "operation",
     "refusal",
     "placement",
-    "autoscale"
+    "autoscale",
+    "cordon",
+    "orphaned-workload",
+    "drain",
+    "move"
   ],
   "severities": [
     "info",

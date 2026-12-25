@@ -467,6 +467,82 @@ Two other details. Only the mounts the spec records in `host_path_sources` are s
 
 The tests replay the race in order. `a_directory_swapped_for_a_symlink_after_the_check_is_never_staged` has the policy approve `allowed/data`, swaps that directory for a link to a `secret` directory the policy refuses, and expects staging to fail with nothing bound and `config.json` unchanged. `what_is_mounted_is_the_directory_that_was_opened_not_what_the_name_holds_later` swaps inside `bind` and checks that `bind` was still handed the approved directory's device and inode. On Linux, `runc_never_mounts_a_host_path_swapped_for_a_symlink_after_the_check` in `tests/owned_runc.rs` runs the real thing: it creates a container, swaps the directory between create and start, and checks that the container never wrote into `secret`. Before the fix that test failed, because the container wrote straight through the link. `runc_mounts_an_approved_host_path_through_a_staging_point_it_then_detaches` is the one that caught the namespace problem: the container reads the approved directory, the staging point is gone from the node's mount table once the start returns, and a file written after that still reaches the container. `forgetting_a_bundle_detaches_a_leftover_staging_point_before_removing_it` mounts a leftover staging point by hand, forgets the bundle, and checks the operator's file is still there.
 
+## Letting a volume go
+
+Everything so far is about keeping a volume. `relish stop` keeps it, so the app finds its data when it comes back. `relish delete` keeps it too, because deleting the wrong app is an easy typo and its database shouldn't go with it. That leaves a gap ([#2121](https://github.com/reliaburger/reliaburger/issues/2121)): once an app really is gone, nothing removes its volume. The only way out was `rm -rf` on the node, which is exactly the kind of command that takes the wrong directory with it.
+
+So removal is its own command, and it has to be explicit in four ways. It names one volume: app, namespace, mount path and node. It asks first. It only removes what Bun made. And it refuses while any app still has a claim on that copy.
+
+### Who still claims it?
+
+A managed volume lives on one node, and the council only knows that indirectly. `last_placed_nodes` (from earlier in this chapter) remembers where a stopped app ran, and `relish delete` clears it. So the question "does anything still use this volume?" is answered from the desired state, one copy at a time, by a pure function:
+
+```rust
+pub fn volume_ownership(
+    apps: &[DesiredAppEvidence],
+    node: &str,
+    namespace: &str,
+    app: &str,
+    path: &str,
+) -> VolumeOwnership
+```
+
+`VolumeOwnership` has three variants, two of which hold enums of their own. `Claimed` holds a `VolumeClaim`: the app is placed on that node, or it's waiting for room and will start there again, or it declares the volume and the cluster records no node for it (a standalone node, or a daemon set), so this copy may be the one it mounts. `Unclaimed` holds why not: the app was deleted, it no longer declares that mount path, or it keeps its volume on other nodes now and this copy was left behind. Each variant carries what its message needs, such as the node or the list of homes, so the refusal can say "prod/web is placed on node-2" without a second lookup. When in doubt the answer is `Claimed`. A removal that's refused can be retried; a removal that shouldn't have happened can't be undone.
+
+The third variant, `Stopped { node }`, is the one we got wrong at first. Our first version counted a stopped app's volume as claimed, because `relish stop` keeps the app's placement history and the app starts on that node again with its data. That's true, but it left no way to clear out a stopped app's data short of deleting the app. The maintainer's call was to allow it: a stopped app's volume may be removed, and the app then starts on an empty volume next time. It's still refused while the scheduler places a replica on the node, which covers a stop that hasn't reached the node yet. Why a variant of its own rather than another `VolumeClaim` or `Unclaimed` reason? Because it's neither. It isn't orphaned, so `relish wtf` mustn't warn about it, and it isn't refused, so the node mustn't answer 409. With its own variant, every `match` on `VolumeOwnership` has to decide what a stopped app means, and the compiler points at each one we forget. The desired-apps answer grew a `stopped` flag for it, from the council's `stopped_apps` set; a standalone node says an app is stopped when it has instances and `relish stop` stopped every one of them.
+
+Being pure is what lets one rule serve three callers. The node that holds the volume asks it before it removes anything. `relish volumes` asks it to fill its STATE column. `relish wtf` asks it to find the volumes no app owns and reports each as `volume-orphaned`, with its node and size. They can't drift apart, because there's only one of them. The desired-apps answer every node can already get from the leader grew one field for it, `managed_volumes`, the mount paths an app's spec declares. Without it a node could tell that `prod/web` exists, but not whether `prod/web` still wants `/data` or moved on to `/pgdata`.
+
+`relish volumes` shows a stopped app's volume as `stopped`, with a line saying it may be removed and what that means.
+
+The desired state can't see everything, though. An app deleted a moment ago may still have an instance stopping on the node. So the node's agent checks its own instances too, on the agent loop, and then reserves the app's volumes with the same `VolumeMaintenance` lease a snapshot restore takes. We added a third `VolumeOperation`, `Remove`, and renamed the old `restoring` question to `blocking_start`, which answers with the operation that's blocking, `Restore` or `Remove`, as an `Option`. A deploy or a restart that arrives mid-removal is refused with "volumes of prod/web are being removed", the same way one arriving mid-restore is told the volumes are being restored.
+
+### Only what Bun made
+
+The request travels the way snapshot requests do. Whichever node receives it forwards it to the node named, under the caller's own credential, marked so that node never forwards it again. The node that holds the volume does all the checking: a node that only passes the request on knows nothing about the disk at the other end.
+
+On that node, `VolumeManager::retire_managed_volume` reuses the path walk from "Which directories are Bun's?" above, in its checking mode, and adds three refusals of its own. The mount path must be spelled exactly as the listing prints it: `/data/`, `//data` and `/./data` all name `/data` to a path parser, and a command that destroys data should name its target, not something that normalises to it. The directory above the volume must not be a volume itself, because whatever lies inside one, a planted `x.volume.json` included, is its container's to write. And the volume must have its provisioning record. A host path never has one, since it lives outside the volumes directory, and an absolute host path given as the mount path just names a directory below the app that doesn't exist. Nothing is expanded anywhere: `/*` is a volume called `*`, and there isn't one.
+
+Then comes the order of the writes, which is the part a crash tests. The record is what tells provisioning a volume exists, so deleting the data first and the record last would leave, after a crash in between, a record with no volume behind it, and the next deploy would happily hand the container a path that isn't there. Deleting the record first is worse: the data would sit there with nothing to say whose it is. So the record gains a flag, and the removal sets it before it touches anything:
+
+```rust
+#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+retiring: bool,
+```
+
+`skip_serializing_if` takes the path of a function from `&T` to `bool`. `std::ops::Not::not` is the function behind the `!` operator, so for a `bool` field it means "skip it when it's false": records written before the flag existed, and every record that isn't being removed, stay byte-for-byte what they were. While the flag is set, provisioning refuses the volume, and running the same removal again finishes the job. The removal then deletes the storage the way its backend needs (unmount and delete the image for a loop volume, `btrfs subvolume delete` for a subvolume, `remove_dir_all` for a plain directory), then the record, then any directories that held nothing else.
+
+A crash is hard to stage in a unit test, but a failure part-way is easy, and it tests the same order. `a_removal_that_fails_part_way_leaves_the_record_marked` puts a read-only directory inside the volume, so `remove_dir_all` fails on the file inside it, and then checks that the record says `retiring`, that provisioning refuses the volume, and that a second removal finishes it. Our first version of this test only wrote the flag by hand and deleted the data itself, so it still passed when the removal never set the flag at all. Root ignores the read-only bit, so the test skips itself when it runs as root.
+
+`remove_dir_all` looks like the dangerous one, and it would be if it followed symlinks. It doesn't: it removes a symlink it finds inside the tree, not what the link points at. It used to check that and then act on it a moment later, so swapping a directory for a symlink in between could make it delete outside the tree ([CVE-2022-21658](https://blog.rust-lang.org/2022/01/20/cve-2022-21658.html)); since Rust 1.58.1 it opens each directory without following links, so there's no gap to race. A mount inside the directory is another matter, since deleting files below a mount point deletes them from the mounted filesystem. So before it removes anything, the removal reads the node's mount table and refuses a volume with anything mounted inside it, other than a loop volume's own image.
+
+### Asking first
+
+`relish volumes delete` asks before it removes anything: "Remove volume /data of prod/web on node-2? Its data is gone for good. [y/N]". When the app is stopped, the question adds that it starts on an empty volume next time, because that's the part an operator could miss. Only `y` or `yes` goes ahead.
+
+Our first version didn't ask. The selection is already explicit, we reasoned, and a prompt makes the command interactive. The maintainer wanted the question anyway, with `--yes` to skip it, the shape `relish proposal approve` and `relish undo` already have. A script or an agent has no terminal to answer at, so with no terminal, or with `-o json`, the command refuses before it sends a single request, with an error that says to pass `--yes`:
+
+```rust
+pub fn must_ask(
+    yes: bool,
+    output: OutputFormat,
+    terminal: bool,
+    action: &str,
+) -> Result<bool, RelishError>
+```
+
+It decides from plain values rather than looking at the terminal itself, so a test can try every combination. The question itself is `confirm`, which writes to any `impl std::io::Write` and reads from any `impl std::io::BufRead`. In the command those are standard output and a locked standard input; in a test they are a `Vec<u8>` and a byte string, since `&[u8]` implements `BufRead`. `impl Trait` in argument position is a generic parameter without a name: the function is compiled once for each type it's called with, as a Go generic would be, and no trait object is involved. Reading a line from standard input blocks, so the command runs `confirm` inside `tokio::task::spawn_blocking`, which keeps it off the async runtime's worker threads.
+
+### Why a Deployer
+
+Removing a volume needs a Deployer token that reaches the app's namespace, and `deploy` on the app under a `[permission]` block. We considered Admin. But `relish delete` is a Deployer's, and so is `relish snapshot restore`, which overwrites the same data. Asking for more here would push a team that owns a namespace to borrow an admin token for its own clean-up, which is worse than trusting it with its own data. The audit log records every removal as `volume.removed`: who, when, the mount path, the node and the bytes freed, which the handler adds with `audit::annotate` because the audit layer only knows the route.
+
+### What it's for next
+
+A scale-down is the first thing that leaves copies behind. Scale a volume app from three replicas to one and the scheduler drops two placements; `volume_homes` then names only the node it kept, so the copies on the other two read as `LeftBehind`. The maintainer wanted those flagged rather than kept quietly, so `relish volumes --orphaned` lists them and `relish wtf` warns about them. `a_scale_down_leaves_the_dropped_replicas_volumes_behind` runs the scheduler's real pass for that scale-down and asks `volume_ownership` about every node. Nothing removes them by itself: scaling back up may want one of them again.
+
+Cold moves ([#657](https://github.com/reliaburger/reliaburger/issues/657)) and drains ([#656](https://github.com/reliaburger/reliaburger/issues/656)) come next in 0.4.1, and both lean on this rule. A drain is the easy one. A volume app it waits for stays placed on the drained node, so its copy stays `Claimed`, and one a forced drain stops reads as `Stopped`, which only an explicit removal clears. A move is harder. It copies an app's volume to another node and keeps the source copy for a while, in case the move has to be undone. Once the app's placement points at the target, the source copy looks exactly like one a scale-down left: `LeftBehind`. If nothing else changed, an operator could remove it while the move still needs it, and a target still filling would look orphaned too. So a move has to claim both copies through `volume_ownership` until it's done with them, from its own record in the desired state. That's a `TODO(#657)` on the function today, because moves don't exist yet. Clearing the tombstone afterwards needs nothing new: `retire_managed_volume` doesn't care why a volume is unclaimed, only that the caller has decided, so it's this same call with the move's retention deciding when.
+
 ## Under the hood: key patterns
 
 ### Validate at construction, not at use
@@ -1987,7 +2063,9 @@ fn deadline(&self) -> (tokio::time::Instant, TransferStall) {
 
 Returning the reason with the instant means the error can say which limit fired: `peer blob timed out: no bytes for 30s after N bytes`, or `peer blob fell below the throughput floor: N bytes in T, under 65536 bytes/s`. `checked_add` returns `None` instead of panicking when an `Instant` would overflow, which only an absurd configured limit could cause. `floor_deadline` does its division in `u128` nanoseconds, so a large byte count can't overflow either, and a floor of zero turns it off.
 
-The three tests inject their own limits (250 ms idle, 2,000 B/s) and a stand-in peer that paces its chunks with `tokio::time::sleep`, so they finish in about a second. `steady_slow_peer_finishes_a_blob_that_outlasts_the_idle_timeout` streams 80 KiB in twenty chunks 50 ms apart, four idle windows in all, and the pull completes. Under the old code, with the same 250 ms as a whole-blob deadline, it failed. `peer_that_stalls_mid_blob_fails_within_the_idle_timeout` sends two chunks and goes quiet, and the pull gives up between one and four idle windows later with no upload left on disk. `peer_trickling_below_the_throughput_floor_fails` sends a byte every 50 ms, never idle for long, and fails on the floor.
+The three tests inject their own limits (250 ms idle, 2,000 B/s) and a stand-in peer that paces its chunks with `tokio::time::sleep`, so they finish in about a second. `steady_slow_peer_finishes_a_blob_that_outlasts_the_idle_timeout` streams 80 KiB in twenty chunks 50 ms apart, four idle windows in all, and the pull completes. Under the old code, with the same 250 ms as a whole-blob deadline, it failed. `peer_that_stalls_mid_blob_fails_within_the_idle_timeout` sends two chunks and goes quiet, and the pull gives up between one and four idle windows later with no upload left on disk. `peer_trickling_below_the_throughput_floor_fails` sends a byte every 200 ms, never idle for long, and fails on the floor.
+
+That last test flaked once on a heavily loaded Mac ([#3110](https://github.com/reliaburger/reliaburger/issues/3110)), and the way it failed shows a rule the code follows without saying so. `wait` hands the deadline to `tokio::time::timeout_at`, and a `Timeout` polls the future it wraps before it looks at its timer. So when a chunk is already waiting, the read wins, however far past the deadline the clock is. The floor judges the peer only while the pull is actually waiting for it. That's the behaviour we want: bytes that have arrived prove the peer kept up, and a node too busy to read them shouldn't blame the peer for its own backlog. The test used to send its bytes 20 ms apart, and under load the pull spent about 30 ms on each one, writing it through the blocking pool and touching the upload session. It never waited, so the floor never fired, and it read the whole body and failed on the digest instead. Now the gap is ten times that per-byte cost, and the peer goes silent after 20 bytes, so the pull has to wait on it within seconds, however slow the host. Two paused-clock tests in `pull.rs` state the rule outright: `floor_never_blames_the_peer_for_bytes_already_waiting` and `floor_cuts_a_transfer_that_waits_on_a_peer_behind_its_schedule`.
 
 One bound remains. A heal copy runs inside `REPLICA_TIMEOUT`, five minutes for all of an image's blobs, because the leader waits for each target in turn. At 10 MB/s that's about 3 GB per image: a big improvement on 300 MB a layer, but not unlimited. Lifting it means the leader must stop waiting for copies, and that's part of the model-weights work in [#1213](https://github.com/reliaburger/reliaburger/issues/1213), along with resuming a peer pull from the bytes already on disk.
 
@@ -2106,6 +2184,29 @@ pub fn record(&mut self, result: &Result<(), PickleError>) -> Option<String> {
 That left one awkward consequence. Pickle is also the pull-through cache for Docker Hub, and the image store asks it first for every short name such as `nginx:1.27`. On a plaintext cluster that question fails with "the registry needs mTLS", and nothing falls back to Docker Hub directly. So a plaintext cluster with a container runtime couldn't run short-name images at all, and `relish dev` clusters were plaintext.
 
 We could have added the fallback on plaintext clusters only. We didn't (#870). The no-fallback rule exists so a cluster never quietly bypasses its own cache and image policy, and a rule with an "except when security is off" clause is a strange rule. We fixed the cause instead: clusters are mTLS by default now (chapter 4 has the details), `relish dev create` enrols every VM, and plaintext survives only as the explicit `relish init --development-plaintext`. On such a cluster you name the registry host in full (`ghcr.io/...`), or you don't use short names.
+
+### A node that can't reach itself
+
+The forwarder asks the leader at the API address the gossip directory advertises: the node's `advertise_address` and the port Bun bound. On a one-node cluster the leader is the node itself, so every image pull calls its own API over the network. A tester following the Linux guide found the catch ([#3032](https://github.com/reliaburger/reliaburger/issues/3032)). A first node must start with `--listen 127.0.0.1:9117`, because Bun refuses a routable listener while no API token exists. Between that step and the one that opens the listener, every job failed with `replication failed: error sending request for url (https://192.168.5.15:9117/v1/registry/query)`. The URL was right there in the log, but "my node can't reach itself" isn't the first thing anyone reads into it.
+
+We could have taught the forwarder to call the leader over loopback when the leader is itself. That fixes one caller. Peers enrol through the same address, fan out through it and forward applies to it, so a node listening on loopback while it advertises `192.168.5.15` is broken for all of them, and quietly patching Pickle would hide that. Changing Bun's default listener was out too: the loopback default is what keeps a token-less API off the network.
+
+So Bun names the mismatch where it happens. At start-up, once it has bound the API socket and knows the advertised address, it compares the two:
+
+```rust
+pub fn check(listen: SocketAddr, advertised: IpAddr) -> Option<Self> {
+    let covered = match listen.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => advertised.is_ipv4(),
+        IpAddr::V6(ip) if ip.is_unspecified() => true,
+        ip => ip == advertised,
+    };
+    ...
+}
+```
+
+A `match` arm can carry a guard, the `if` after the pattern: `IpAddr::V4(ip) if ip.is_unspecified()` matches only an IPv4 wildcard, and anything else falls through to the next arm. `[::]` covers both families because Bun opens IPv6 sockets dual-stack, the Linux and macOS default. Any specific address, loopback included, covers only itself: a socket bound to `127.0.0.1` doesn't answer `127.0.0.2`.
+
+A mismatch is a warning, not a refusal, because the first node goes through it on purpose. Bun logs both addresses, what will fail and the `--listen` that fixes it. The mismatch also rides in the registry's capability evidence, next to `needs_mtls`, so `relish wtf` raises `api-listen-misses-advertise` on that node until it's fixed. The guide now says, at the loopback step, not to run anything until the listener is open.
 
 ## Tests
 

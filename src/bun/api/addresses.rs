@@ -29,7 +29,7 @@ fn now_unix_ms() -> u64 {
 /// service token.
 // `Response` is large but it IS the HTTP reply to send on failure.
 #[allow(clippy::result_large_err)]
-async fn authorise_node(
+pub(super) async fn authorise_node(
     state: &ApiState,
     council: &crate::council::CouncilNode,
     peer: Option<&crate::sesame::renewal::TlsPeerCertificate>,
@@ -40,9 +40,10 @@ async fn authorise_node(
     }
     match peer {
         Some(peer) => {
-            let security = council
-                .read_desired(|desired| desired.security_state.clone())
-                .await;
+            // The node's own replica, or on a node with no Raft seat the
+            // leader's view it fetched (#1477): a seatless source checks
+            // the target that pulls a moved volume (#657 step 2, S2-5).
+            let security = council.security_state().await;
             match crate::sesame::renewal::validate_peer(peer, &security) {
                 Ok(identity) if identity == node_id => Ok(()),
                 _ => Err(refuse(

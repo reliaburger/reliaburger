@@ -1146,6 +1146,174 @@ Four things to check before you start the fresh cluster:
   and `--section NAME` fetches the rest
   ([#2819](https://github.com/reliaburger/reliaburger/issues/2819)).
 
+### Upgrading from 0.4.0
+
+0.4.1 can't roll onto a 0.4.0 cluster, which speaks protocol 64 and state
+format 80. The release makes one bump for all its changes: the protocol
+moves from 64 to 65 and the state format from 80 to 81. Among other things,
+council state now holds one cordon record per node
+([#2106](https://github.com/reliaburger/reliaburger/issues/2106)), each
+drain ([#656](https://github.com/reliaburger/reliaburger/issues/656)), each
+move ([#657](https://github.com/reliaburger/reliaburger/issues/657)) and
+each app's rollouts under one cluster-wide budget
+([#1776](https://github.com/reliaburger/reliaburger/issues/1776)), an agent
+token can carry a fault grant
+([#2845](https://github.com/reliaburger/reliaburger/issues/2845)), and every
+fault summary nodes exchange names its type
+([#2353](https://github.com/reliaburger/reliaburger/issues/2353)); the full
+list is in `src/compatibility.rs`. Nodes refuse 64/80 peers and data
+directories, and a 0.4.0 leader refuses `relish upgrade start v0.4.1`
+before it records a run. Don't try it node by node either: a 0.4.1 leader
+can't read a task sync answer from a node without 0.4.1's running-chunk
+counts, so every node has to change at once.
+
+The move is a fresh cluster, as [from 0.3.6](#upgrading-from-036): export
+from the 0.4.0 cluster with `relish cluster export DIR --seal-to KEY`, start
+the 0.4.1 one, and `relish cluster import DIR --key FILE`. The export format
+hasn't changed (`format = 1`), and 0.4.1's import reads what 0.4.0's
+`relish` writes. What the export leaves out is the same list as before:
+tokens (so an agent token's fault grant too), deploy history, volume data,
+job runs and the rest, which `manifest.toml` names. Cordons, drains and
+moves don't cross either. They belong to the old cluster's nodes, and the
+new cluster's nodes start uncordoned. A cluster on a `release-0-4-1` nightly
+(a soak, the lab, staging) needs a fresh cluster too: records from earlier
+nightlies don't decode.
+
+Things to check before you start the fresh cluster:
+
+- **Appliance clusters.** Reinstall the machines on the 0.4.1 OS image with
+  `relish netboot` and `relish machines claim`. 0.4.0's `relish os upgrade`
+  refuses an image whose Bun speaks other formats than the cluster
+  ([#2566](https://github.com/reliaburger/reliaburger/issues/2566)), so
+  it refuses 0.4.1's. `relish netboot --wipe` no longer wipes a disk that
+  holds a node's data (labelled `reliaburger-node`) without asking at the
+  terminal, and refuses to with no terminal, so a reinstall over old nodes
+  needs someone to say yes
+  ([#3023](https://github.com/reliaburger/reliaburger/issues/3023)).
+- **OS rollouts drain each node first, and can pause.** 0.4.0 cleared a
+  node's readiness and rebooted it five minutes later. 0.4.1 drains it
+  first, so every movable replica's replacement serves before the old one
+  stops, and reboots once nothing that moves is left; volume and host-path
+  apps ride the reboot as before. A drain unfinished after 30 minutes
+  pauses the rollout with the node still cordoned. `relish os resume` gives
+  it another 30 minutes, and `relish os resume --skip-drain NODE` reboots
+  that node without waiting. The rollout's drain is the rollout's: `relish
+  uncordon` ends your own drain on that node and leaves the rollout's in
+  place, `relish os abort` ends it, and `relish drain status` and `relish
+  wtf` say which of the two you're looking at
+  ([#661](https://github.com/reliaburger/reliaburger/issues/661)).
+- **A Bun upgrade no longer drains.** Its cordon keeps new work off the
+  node and leaves running work alone, where 0.4.0 moved replicas away
+  first. If you want the node empty before an upgrade, run `relish drain`
+  first, and `relish uncordon` after
+  ([#2106](https://github.com/reliaburger/reliaburger/issues/2106),
+  [#656](https://github.com/reliaburger/reliaburger/issues/656)).
+- **`max_surge` and `max_unavailable` count across the whole app.** In
+  0.4.0 each node spent its own `[deploy]` budget, so a three-node app with
+  `max_unavailable = 1` could lose a replica on every node at once. Now the
+  leader holds one budget per app for the whole cluster, and a drain of
+  the app spends the same one. With the defaults (1 and 0) a
+  one-replica-per-node app still rolls one node at a time; a larger number
+  now rolls that many nodes at once, so check any app that sets one
+  ([#1776](https://github.com/reliaburger/reliaburger/issues/1776)).
+- **A drain moves volumes only when asked.** `relish drain` leaves an app
+  with a managed volume where it is and lists it as blocked. `relish drain
+  --move-volumes` moves it cold: the replica is stopped for the length of
+  its copy. OS rollouts never move volumes
+  ([#657](https://github.com/reliaburger/reliaburger/issues/657)).
+- **Moving a volume needs node certificates.** `relish move` carries a
+  volume (a plain directory, loop-ext4 or Btrfs) with its replica only over
+  node certificates: on a
+  cluster without them the council refuses the move, and a source answers
+  403 to a target with no peer certificate. On a development cluster,
+  `[security] allow_insecure_volume_transfer = true` on every node lets
+  volumes travel without TLS. It's off by default; never set it on a
+  network you don't trust. A move carries file contents, checked by
+  SHA-256, and modes without their setuid and setgid bits; it doesn't carry
+  extended attributes, ACLs or modification times. A copy slower than
+  64 KiB a second is cancelled before the target takes over, and the source
+  runs the replica again
+  ([#657](https://github.com/reliaburger/reliaburger/issues/657),
+  [#3138](https://github.com/reliaburger/reliaburger/issues/3138)).
+- **The perimeter fails closed.** If a node's firewall perimeter never
+  loads, a launch that publishes a host port inside `port_range` waits
+  30 seconds for it and then fails, where 0.4.0 ran it with a warning. The
+  perimeter now drops only the ports Reliaburger published inside the
+  range, so another service listening inside it answers outsiders again
+  ([#2537](https://github.com/reliaburger/reliaburger/issues/2537)).
+- **Servers you set up yourself.** Set `vm.compact_unevictable_allowed =
+  0` in `/etc/sysctl.d/`, as the appliance and the quickstart guest now do;
+  Bun warns at start on a host that leaves it at 1, where memory compaction
+  can unmap Bun's locked code and stall an agent-loop turn
+  ([#3012](https://github.com/reliaburger/reliaburger/issues/3012)).
+
+Scripts that read `relish history -o json` get an object where 0.4.0
+printed a list: `history` (every node's deploys, as before), `rollouts`
+(each app's last ten ended rollouts, one summary each: id, version, kind,
+budget, start, end, outcome, and how many steps on how many nodes),
+`in_flight` (the rollout in flight, with every step) and `waiting_on` (the
+nodes it waits on: one out of the cluster holding a step, or one a drain is
+emptying of the app). The last two are left out when empty.
+`GET /v1/deploys/history` carries the same as `rollouts`,
+`rollout_in_flight` and `rollout_waiting_on`, each left out when empty
+([#1776](https://github.com/reliaburger/reliaburger/issues/1776),
+[#3077](https://github.com/reliaburger/reliaburger/issues/3077),
+[#3082](https://github.com/reliaburger/reliaburger/issues/3082)).
+
+`relish drain status -o json` (and `GET /v1/nodes/{node}/drain`) is new.
+`owner` says whose drain it is (`{"kind": "operator"}` or `{"kind":
+"os_rollout", "rollout_id": "..."}`), and a rollout's drain carries
+`rollout_hold` while the rollout holds the node. `moving_cold` lists the
+replicas a move carries off the node, and a replica stays there until its
+move completes; `released` lists moves released after they activated,
+which don't hold the drain.
+Wait for its `phase` to read `drained`, not for its lists to empty:
+`job_chunks_running` lists each run whose chunks the node still runs
+(`batch_id`, `job`, `chunks`), and while the leader can't vouch for the
+node's report or its count, `awaiting_report` is `true` and that list is
+empty. Unknown is never zero
+([#3098](https://github.com/reliaburger/reliaburger/issues/3098)).
+
+Controllers that read `GET /v1/events` see four new kinds: `cordon`,
+`drain`, `move` and `orphaned-workload`. An event may carry a `recorder`,
+the node that recorded it, left out when empty
+([#659](https://github.com/reliaburger/reliaburger/issues/659),
+[#3102](https://github.com/reliaburger/reliaburger/issues/3102)).
+
+#### The crossing in the gate
+
+Since 0.4.0, a release that bumps a format runs this crossing in its gate:
+a three-node laptop cluster on the published previous release, carrying a
+workload that touches every kind the export writes, is exported with
+`--seal-to`, destroyed, and imported into a fresh three-node cluster on the
+candidate, and every app has to come up running and ready
+([compatibility before 1.0.0](#compatibility-before-100)). 0.4.0's run,
+from published 0.3.6, is the template: its
+[record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-18-v0.4.0-export-import-crossing.md)
+lists every command, and its `workloads/` directory holds the cluster file
+and the apps template. There's no script for it yet; it takes about
+40 minutes by hand, most of it the two quickstarts.
+
+For 0.4.0 to 0.4.1, run the same steps with `RELIABURGER_VERSION=v0.4.0`
+for the old cluster and the candidate's staging URL for the new one, each
+in an isolated `RELIABURGER_HOME` under `/tmp`, as
+[`qualify-staged-install.sh`](../scripts/release/qualify-staged-install.sh)
+does. The same workload applies unchanged to 0.4.0. 0.4.0 has no
+operator cordon or drain, so nothing new goes into the export; what's new
+is on the candidate's side, and the record should show it:
+
+- `relish nodes` lists no cordoned node after the import.
+- The import's deploys run under the leader's rollout budget:
+  `relish history` shows each imported app's rollout completed, and the
+  second import, which rolls the two apps with secrets again, completes
+  too.
+- `relish cordon`, `relish drain` and `relish uncordon` on one node of the
+  imported cluster move its restartable replicas to the other two and put
+  the node back, with every app still ready afterwards.
+
+Name the record `docs/qualification/DATE-vX.Y.Z-export-import-crossing.md`,
+with its workload files beside it, and link it from this section.
+
 ## Signing identity
 
 Configure `RELIABURGER_RELEASE_KEY` as a secret of the `release` GitHub
@@ -1228,6 +1396,49 @@ created the key on 27 October 2026, and the 0.2.4 train carries its public
 half. Keep an offline backup of the private key
 with the release key's. Losing it costs nothing that matters: generate a
 new pair, replace the secret and the line, and the next night uses it.
+
+### Lab OS signing key
+
+The appliance workflow's lab builds (every `appliance.yml` run that doesn't
+publish) sign their OS images with a lab key of their own, so a Wyse lab
+installed from one run takes the next run's OS update
+([#2967](https://github.com/reliaburger/reliaburger/issues/2967)). Before it,
+each run made a throwaway key, and a unit refused every other run's update.
+
+- The private key is `RELIABURGER_LAB_OS_KEY`, a **repository** secret (not an
+  environment's: pull request runs read it, and the image job has no
+  environment), in the same format as the release key's secret. One step of
+  `appliance.yml`, "Lab signing key", reads it, and only when the run doesn't
+  publish. Anyone who can push a branch can reach it, which is why only lab
+  images trust it.
+- Its public half isn't committed anywhere. `os_release.py lab-key` derives it
+  from the secret in each run and writes it into the lab image and installer
+  as `os-signing-key.pub.pem`; every run's artefacts carry it as
+  `spike-signing-key.pub.pem` and `next/lab-signing-key.pub.pem`. A published
+  image keeps the committed release public key, and bun's compiled key lists
+  never hold the lab key, so released images and binaries refuse a lab build.
+- `os_release.py lab-key` refuses a secret whose key `src/upgrade/keys.rs`
+  lists as a release or nightly key, and refuses to run where
+  `RELIABURGER_RELEASE_KEY` or `RELIABURGER_NIGHTLY_KEY` is set.
+- Where the secret doesn't reach (a fork's pull request, Dependabot), the run
+  falls back to a throwaway key and its job summary says "Signed with the
+  throwaway key". That run's own CI update test still passes; only the lab's
+  cross-run update needs the lab key.
+
+The maintainer sets it up once, on a machine with `gh` signed in and a
+`relish` binary (any build), keeping the private key off the repository:
+
+```sh
+relish dev keygen --out ~/reliaburger-lab-os-key
+base64 < ~/reliaburger-lab-os-key/release.key | gh secret set RELIABURGER_LAB_OS_KEY --repo reliaburger/reliaburger
+```
+
+Then start a lab run (Actions → Appliance image → Run workflow, `publish`
+off) and check its summary says "Signed with the stable lab key". Units
+installed from earlier runs still trust their own run's throwaway key, so
+the lab reinstalls once, over the network, from a run signed with the lab
+key; after that, OS updates work across runs. Losing the key costs the same:
+generate a new pair, replace the secret, and reinstall the lab once.
 
 ## Checks a stranger can run
 
@@ -1609,8 +1820,14 @@ in three ways, besides the candidate build's reuse of a passing CI run
 
 A nightly runs the long tiers on the tip of the release's train, one after
 another on the quiet host: the power-cut and reboot runs, the V02 and jobs
-fast soaks and, for a release that needs the full gate (below), the job
-final. It runs only when a release is close: the evening before a planned
+fast soaks, the gate lanes on probation and, for a release that needs the
+full gate (below), the job final. The lanes on probation are 0.4.1's
+operations, by-hand and SSH setup lanes
+([below](#a-gate-scaled-to-the-release)), each against the night's staged
+build on Lima VMs of its own: their records sit beside the soaks', and the
+README marks their rows `(probation)`, but they never make a night red or
+stop the job final. Proving a fix (`qualify-agent-patch.sh`) isn't a nightly
+lane: its full Rust build needs a quiet host. It runs only when a release is close: the evening before a planned
 freeze, when the train should be nearly frozen, so that
 [`freeze-check`](#code-freeze) can use its evidence and the gate gets
 shorter. The rest of the time the Studio is busy with agents and long runs
@@ -1831,6 +2048,31 @@ gate moves its nightlies and its freeze check with it
 ([#1428](https://github.com/reliaburger/reliaburger/issues/1428)). 0.2.4
 needs the full gate: it moves `CURRENT` and the agent loop.
 
+### The hardware lane
+
+Every minor release (`vX.Y.0`) also runs the hardware lane,
+[`image/lab/run-lab.sh`](../image/lab/run-lab.sh), on real machines: the
+Wyse lab's three Dell Wyse 3040s today. It reinstalls them over netboot from
+a lab build of the candidate (or of the train tip it came from), claims
+them, and runs what QEMU can't show: the chaos suite after a cold boot, the
+OS fallback cases, a cable pull, an OS update with a stalled download, ten
+warm reboots, the drills, a power pull, a network cut, the #2109 failover
+address, and the start of a soak whose sampler measures eMMC writes
+([#2628](https://github.com/reliaburger/reliaburger/issues/2628)). Its
+last step writes `docs/qualification/DATE-vX.Y.Z-hardware.md`, and a lane
+with a passed record counts as the gate, like a CI lane (maintainer
+decision, 5 December 2026,
+[#2655](https://github.com/reliaburger/reliaburger/issues/2655)).
+
+The lab's machines, router and smart plugs are named in `image/lab/lab.toml`,
+which is never committed; [`image/lab/README.md`](../image/lab/README.md#9-the-hardware-lane)
+has the schema and a run. With plugs and a Mac that routes the lab, the
+power pull, the cable pull and the network cut run by themselves. Starting
+and stopping netboot, confirming the wipe, and the optional console check
+still need a person, so the lane is an afternoon with someone nearby, not a
+night. It doesn't need the quiet Studio: the machines are its own, and only
+the laptop that routes them is busy.
+
 ### Code freeze
 
 The release checklist around a freeze:
@@ -1889,6 +2131,8 @@ regression they find goes into the next patch release.
 ## Staging a candidate
 
 The qualification scripts and `make test-ci-scripts` need Python 3.11 or later for `tomllib`, and macOS's `/usr/bin/python3` is 3.9. Each checks first and says what to install; put a newer `python3` first on `PATH` ([`require_python.py`](../scripts/release/require_python.py)).
+
+The process-runtime lane also checks that its `python3` names 127.0.0.1 and ::1 within a second ([`require_fast_lookup.py`](../scripts/release/require_fast_lookup.py)), and stops with the cause when it doesn't. After a macOS upgrade, Homebrew's Python 3.13 on the Studio took 35 seconds over each such lookup, and Python's `http.server` makes one before it listens (#3051). The repository's own servers no longer do ([testing.md](testing.md#python-http-servers)), but run the check yourself before a gate on a Mac that was just upgraded: `python3 scripts/release/require_fast_lookup.py`.
 
 Before promoting a release, publish the exact signed candidate to HTTPS and run
 the real `curl … | sh` install against it on every host we advertise.
@@ -2058,8 +2302,9 @@ the real `curl … | sh` install against it on every host we advertise.
    - makes a one-node cluster with `relish init`;
    - starts `bun --cluster --runtime process` with an `allowed_binaries`
      list;
-   - runs an `exec` app through a kill and restart and a roll to a new
-     command, and checks that an image app is refused (#914);
+   - runs an `exec` app (`no_lookup_http.py`, Python's HTTP server
+     without its reverse lookup, #3051) through a kill and restart and a
+     roll to a new command, and checks that an image app is refused (#914);
    - runs `relish test --profile process-grill --timeout 300s`.
 
    Each architecture runs it twice, with `--nodes 1` and `--nodes 3`. One
@@ -2078,9 +2323,86 @@ the real `curl … | sh` install against it on every host we advertise.
 
    The per-case timeout is longer than the default because a probe that
    hangs from the start takes about three minutes to give up on. Each
-   architecture's `record.md` and logs come back as an artefact. Copy them
+   architecture's `record.md` and logs come back as an artefact, with each
+   node's workload output from its log store (`workload-logs-N.json`), the
+   only place a workload that exited as it started leaves its reason
+   (#3165). Copy them
    into a `DATE-vX.Y.Z-process-runtime.md` record. A pull request that
    changes the lane runs it against the latest published release.
+
+   From 0.4.1 four more lanes run against the staging pre-release, each
+   on Lima VMs of its own, so they need no quiet host and the laptop will
+   do (the soak coverage plan's chunks I, K and Q). Each writes its own
+   record, and a lane that fails keeps its rows at Beta:
+
+   ```sh
+   BASE=https://github.com/reliaburger/reliaburger/releases/download/staging-v0.4.1-RUN_ID-ATTEMPT
+   scripts/release/qualify-operations.sh --base-url "$BASE" --qualified-digest QUALIFIED_DIGEST \
+     --record docs/qualification/DATE-v0.4.1-operations.md
+   scripts/release/qualify-by-hand.sh --base-url "$BASE" --qualified-digest QUALIFIED_DIGEST \
+     --record docs/qualification/DATE-v0.4.1-by-hand.md
+   scripts/release/qualify-ssh-setup.sh --base-url "$BASE" --qualified-digest QUALIFIED_DIGEST \
+     --agent-cloud-init --record docs/qualification/DATE-v0.4.1-ssh-setup.md
+   ```
+
+   - **Cluster built by hand** (`qualify-by-hand.sh`): three Ubuntu VMs,
+     and [`docs/linux-servers.md`](linux-servers.md) typed into them in
+     order. [`by_hand.py`](../scripts/release/by_hand.py) reads each command
+     and config file out of the guide, so the gate runs the guide as it
+     stands, and a guide that has lost a step the lane needs fails `make
+     test-ci-scripts` by section. §2.1 installs the candidate (`VERSION`
+     and `BASE_URL` set to it), §3 and §4 build the cluster with `relish
+     init`, join tokens and `relish join`, and §6 and §7 run from node 1:
+     the hello app answers through every node's ingress. Then three voters,
+     `relish wtf` with nothing critical, and one catalogue pulse. The
+     record lists what the lane does that the guide doesn't (the
+     deviations) and a transcript of every command.
+   - **Recovering a lost council, Retiring a dead node and the CRL fence**
+     (`qualify-operations.sh`): a cluster built the same way, with sealed
+     council backups to `file://`. It stops every node and runs `relish
+     council recover --from` on node 1, brings the old leader back unwiped
+     (it must fence itself), re-enrols the old voters, and checks three
+     voters, the app applied before the backup and `relish wtf`. Then the
+     same from node 1's own Raft data. Then it cuts node 3 off from the others and
+     kills its Bun (Lima loses a VM on its shared network that is stopped
+     and started again, so that stands in for a power-off), retires it with
+     `relish decommission-node --workloads-stopped` (its catalogue receipts
+     released, one retired identity, a new app ready), reboots it and
+     checks that nodes 1 and 2 refuse its certificate in an
+     mTLS handshake that admitted it before, and enrols the machine afresh
+     as `node-04`. About 10 minutes.
+   - **Cluster over SSH** (`qualify-ssh-setup.sh --agent-cloud-init`): the
+     agent playbook's `relish setup --ssh` path. With `--base-url` it
+     fetches the candidate's `relish` for this host, checks it and
+     `candidate.json` against the digest, and passes `--release-mirror` to
+     setup, so the nodes install the candidate too.
+
+   The by-hand, operations and SSH lanes were first run against the published
+   v0.4.0 on 19 December 2026, from the 0.4.1 train's scripts and guide:
+   [by hand](qualification/2026-12-19-v0.4.0-by-hand-lane-trial.md),
+   [operations](qualification/2026-12-19-v0.4.0-operations-lane-trial.md)
+   and [SSH](qualification/2026-12-19-v0.4.0-ssh-setup-lane-trial.md),
+   with `--base-url`, all PASS.
+
+   **Proving a fix** (`qualify-agent-patch.sh`) is the one of these that
+   needs a quiet host, because `relish agent patch build` is a full Rust
+   build: run it in the quiet window beside the soaks' set-up, never during
+   a soak.
+
+   ```sh
+   scripts/release/qualify-agent-patch.sh --quiet-host --base-url "$BASE" \
+     --qualified-digest QUALIFIED_DIGEST --record docs/qualification/DATE-v0.4.1-agent-patch.md
+   ```
+
+   With the candidate's `relish` it runs the manual's seven commands with
+   `-o json`: `init`, `apply` of a one-line change that makes Bun log a
+   marker unique to the run, `test` with one filter (`data.ok` true),
+   `build`, `try` (ready, and the throwaway node's journal has the
+   marker), `diff` and `destroy` (the cluster's home and VMs gone). On
+   macOS `patch build` makes a Lima build VM named `reliaburger-test`, the
+   shared development VM's name, so the lane gives it a `LIMA_HOME` of its
+   own and deletes it afterwards. `--stop-after apply` tries the lane out
+   without the build.
 
 4. **Soak it (V02)** on Apple silicon, in two tiers
    ([plan](plans/2026-09-25-v02-sustained.md), D3). When
@@ -2619,6 +2941,59 @@ the real `curl … | sh` install against it on every host we advertise.
    `rotate-workload`, `finalise-workload`, `retire-jwt`); a fast tier the
    first four.
 
+   0.4.1's gate adds three features (soak coverage plan chunks M, N and O),
+   all on probation in their first gate (question 11 of the
+   [0.4.1 plan](plans/2026-12-06-plan-0.4.1.md)). Two of them run a server
+   on the Mac that the guests reach as `host.lima.internal`, Lima's name for
+   the host. Each runs under
+   [`soak_host_service.py`](../scripts/release/soak_host_service.py), which
+   stops it (SIGTERM to its process group, SIGKILL after 10 s) when the
+   feature's finish hook asks, when the harness's PID goes, or after the
+   run's length plus six hours, so a killed harness can't leave one behind.
+   Both listen on loopback ports only, chosen once and kept in the metadata
+   so a resumed run serves the same address.
+
+   The `gitops` feature (chunk M) runs `git daemon` with one repository in
+   `gitops/` in the evidence, and points the cluster at
+   `git://host.lima.internal:PORT/soak.git` with `relish gitops set`,
+   polling every 15 s. The repository declares the namespace `soak-gitops`
+   and two busybox apps. Each cycle slot commits the next step (a changed
+   env on `soak-git-a`), cycles 2, 5 … delete `soak-git-b` and the next
+   puts it back, and cycles 1, 4, 7 commit an app with a `script` and no
+   signature, which the cluster must refuse while it keeps running the
+   commit before, then revert it. Every commit must be running (applied,
+   the spec at its step, ready instances, the deleted app gone from every
+   node) within 120 s of the push. A final owes 4 commits, 2 deletions and
+   2 refusals (inventory items `feature:gitops:commit`, `delete`,
+   `unsigned`); a fast tier one of each.
+
+   The `s3` feature (chunk N) runs SeaweedFS (`weed mini`, the pinned build
+   `make test-s3` uses; `scripts/test-s3.sh --fetch-weed` fetches it) with
+   one bucket, `soak-export`, and keys made for the run. Node 1 exports its
+   logs to `s3://soak-export/logs` instead of the soak's directory, its Bun
+   given the server's address and keys by a systemd drop-in, and a marker
+   (`/var/lib/reliaburger/soak-export/logs.elsewhere`) takes node 1's logs
+   out of the core's export check, which this feature then makes against
+   the bucket: every Parquet file that leaves node 1's store must be in the
+   bucket, byte for byte, read back and hashed. Each cycle slot runs
+   `relish logs-search` over the bucket from the Mac (`feature:s3:search`,
+   4 in a final, 1 in a fast tier). The server's data stays in `s3/data`
+   in the evidence until the finish removes it.
+
+   The `controller` feature (chunk O) runs
+   `soak-controller`, a host `script` app
+   ([`soak_controller.py`](../scripts/release/soak_controller.py), so each
+   node's allowlist gains `/bin/sh`) with a deployer token scoped to
+   `soak-ctl`. It follows the event stream and keeps `soak-owned`, which it
+   applies with `owner = "soak-controller"`, at the count the harness
+   writes to every node each cycle (2, 1, 2 …); the cluster must run that
+   count, owned by the controller, within 120 s. Cycles 0, 3 and 6 apply
+   `soak-owned` without its owner, which the cluster must skip, and the
+   controller's event stream must be open again within 120 s of every
+   leader kill (read from its own log, pulled from every node at each
+   check). A final owes 4 counts and 2 skipped applies
+   (`feature:controller:scale`, `owner`).
+
    Either tier also fails on a slow agent loop. Every settle and heavy check
    reads each node's `bun_agent_loop_turn_seconds` histogram from
    `/v1/metrics`, and the checker fails the tier (`agent-loop-turn`) on any
@@ -2640,6 +3015,11 @@ the real `curl … | sh` install against it on every host we advertise.
    run's snapshots are re-checked by replaying the fixed
    `scripts/release/sustained_check.py`, nothing lost data or failed in the
    product, and the record names each failure classified this way and why.
+   For a `leak-*` failure the replay is `scripts/release/sustained_check.py
+   replay-leaks EVIDENCE`: it prints each recorded leak failure beside what
+   the checker finds in that snapshot now, writes nothing, and exits 1 while
+   one is still a failure
+   ([#3210](https://github.com/reliaburger/reliaburger/issues/3210)).
    The known artefacts are `leak-rss` after a self-upgrade exec reused the pid
    (fixed by #271: same pid, a sharp RSS drop at an upgrade walk just before
    the warm sample, fds bounded) and a log-order swap when an instance moved
@@ -2670,9 +3050,13 @@ the real `curl … | sh` install against it on every host we advertise.
    candidate's. It makes a clean detached checkout of the commit, creates a disposable
    Lima VM `rb-pcut-<short sha>` from
    [`power-cut-vm.yaml`](../scripts/release/power-cut-vm.yaml) (4 vCPUs,
-   6 GiB of memory, 6 GiB of swap so the linker isn't killed, and only that
+   6 GiB of memory, 6 GiB of swap, and only that
    checkout mounted, read-only), and checks all of that from inside the guest
-   before any lane runs. Then it runs the three storage fixtures
+   before any lane runs. Each lane builds its test binary in the guest and
+   links it with rustup's rust-lld
+   ([`guest-rust-lld.sh`](../scripts/release/guest-rust-lld.sh)): GNU ld
+   needs more memory to link `bun` than this guest has, swap included
+   ([#3198](https://github.com/reliaburger/reliaburger/issues/3198)). Then it runs the three storage fixtures
    (`qualify-storage-power-cut.sh --fixture exporter|leases|backups`) and
    the OCI and discovery reboot lanes (`qualify-oci-reboot.sh`,
    `qualify-discovery-reboot.sh`) `N` times each, in that order, and stops at

@@ -274,7 +274,9 @@ async fn an_adopted_instance_that_crashes_under_a_narrower_gate_is_refused() {
         first.set_host_path_policy(allowing(&[source.path()]));
         expect_complete(&drain_deploy(&mut first, web_mounting("web:v1", source.path(), "")).await);
         let record = crate::grill::records::record_path(records.path(), &id.0);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        // Records are written with an fsync from a task, which an instrumented
+        // build under load does slowly: a hang guard, not a verdict (#2955).
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while !record.exists() {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }

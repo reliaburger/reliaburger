@@ -1,0 +1,11 @@
+{
+  "node": "rb-b61af60035e1-2",
+  "cordoned": true,
+  "cordoned_by": [
+    {
+      "reason": "operator",
+      "set_by": "token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923",
+      "set_at_unix_ms": 1797716885785
+    }
+  ]
+}

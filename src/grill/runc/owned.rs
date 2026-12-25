@@ -16,7 +16,8 @@ use crate::grill::capture::{
     CaptureReader, FOLLOW_POLL, SourceWatch, UNKNOWN_SOURCE_LIMIT, follow_capture,
 };
 use crate::grill::command::{
-    ClaimedCommandExecutor, CommandOutput, CommandState, RuntimeCommandExecutor,
+    ClaimedCommandExecutor, CommandOutput, CommandState, DirectCommandExecutor,
+    RuntimeCommandExecutor,
 };
 use crate::grill::runc_intent::{
     IntentConfiguration, IntentGeneration, IntentJournal, IntentPhase, RuntimeRole,
@@ -314,19 +315,17 @@ impl RuncGrill {
             }
             let claim = runtime.intent_journal()?.claim(&id, expected).await?;
             let mut paths = vec![runtime.state_dir.join(&id.0)];
+            let veth = (!runtime.rootless).then(|| netns::host_veth_name(&id));
             if !runtime.rootless {
-                paths.extend([
-                    netns::namespace_path(&id),
-                    PathBuf::from("/sys/class/net").join(netns::host_veth_name(&id)),
-                ]);
+                paths.push(netns::namespace_path(&id));
             }
-            for path in paths {
-                if tokio::fs::try_exists(path).await? {
-                    return Err(io::Error::other(
-                        "unretired OCI or network resources already exist",
-                    ));
-                }
-            }
+            refuse_existing_resources(
+                &DirectCommandExecutor,
+                &paths,
+                veth.as_deref(),
+                "unretired OCI or network resources already exist",
+            )
+            .await?;
             let claim = claim.publish(&spec).await?;
             let context = ClaimedCommandExecutor::new(
                 claim.supervise_commands(ownership.executable.clone())?,
@@ -373,11 +372,8 @@ impl RuncGrill {
         .map_err(|error| failure(instance, error))
     }
 
-    async fn owned_runc_command(
-        &self,
-        context: &ClaimedCommandExecutor,
-        arguments: &[&str],
-    ) -> io::Result<CommandOutput> {
+    /// The runc program and its arguments, with this runtime's state root.
+    fn runc_invocation<'a>(&'a self, arguments: &[&'a str]) -> io::Result<(&'a str, Vec<&'a str>)> {
         let program = self
             .runc_program
             .to_str()
@@ -388,7 +384,27 @@ impl RuncGrill {
             .ok_or_else(|| io::Error::other("non-UTF-8 runc state directory"))?;
         let mut full = vec!["--root", state];
         full.extend_from_slice(arguments);
+        Ok((program, full))
+    }
+
+    async fn owned_runc_command(
+        &self,
+        context: &ClaimedCommandExecutor,
+        arguments: &[&str],
+    ) -> io::Result<CommandOutput> {
+        let (program, full) = self.runc_invocation(arguments)?;
         context.output(program, &full).await
+    }
+
+    /// A runc command that only reads, such as `runc state`: no durable
+    /// command record (#2628).
+    async fn owned_runc_query(
+        &self,
+        context: &ClaimedCommandExecutor,
+        arguments: &[&str],
+    ) -> io::Result<CommandOutput> {
+        let (program, full) = self.runc_invocation(arguments)?;
+        context.query(program, &full).await
     }
 
     async fn owned_running_pid(
@@ -396,7 +412,7 @@ impl RuncGrill {
         id: &InstanceId,
         context: &ClaimedCommandExecutor,
     ) -> io::Result<Option<u32>> {
-        let output = self.owned_runc_command(context, &["state", &id.0]).await?;
+        let output = self.owned_runc_query(context, &["state", &id.0]).await?;
         if output.exit_code != Some(0) {
             return Ok(None);
         }
@@ -574,17 +590,14 @@ impl RuncGrill {
                 .linux
                 .host_cgroup_path()
                 .unwrap_or_else(|| Path::new("/sys/fs/cgroup").join(&id.0));
-            for path in [
-                cgroup,
-                netns::namespace_path(id),
-                Path::new("/sys/class/net").join(netns::host_veth_name(id)),
-            ] {
-                if tokio::fs::try_exists(path).await? {
-                    return Err(io::Error::other(
-                        "prior-boot runtime has conflicting current kernel resources",
-                    ));
-                }
-            }
+            let veth = (!self.rootless).then(|| netns::host_veth_name(id));
+            refuse_existing_resources(
+                &DirectCommandExecutor,
+                &[cgroup, netns::namespace_path(id)],
+                veth.as_deref(),
+                "prior-boot runtime has conflicting current kernel resources",
+            )
+            .await?;
         }
         let launcher = match launcher {
             Some(state) => state,
@@ -672,6 +685,14 @@ impl RuncGrill {
         tokio::task::spawn_blocking(move || super::super::bundle::remove_spec(&bundle))
             .await
             .map_err(io::Error::other)??;
+        // A sidecar still running in this instance's namespace keeps its
+        // network until it has exited (#1315), so a log shipper's last
+        // flush still goes out after its app. The intent stays sealed and
+        // retiring, and the next state, kill or release once the sidecars
+        // are gone finishes the cleanup.
+        if !self.rootless && self.hold_network_for_sidecars(id).await? {
+            return Ok(());
+        }
         let index = if self.rootless {
             None
         } else {
@@ -694,19 +715,21 @@ impl RuncGrill {
             netns::retire_address_forwarding_with_commands(&cleanup, network.container_ip)
                 .await
                 .map_err(io::Error::other)?;
-            netns::teardown_container_network_with_commands(&cleanup, &network)
-                .await
-                .map_err(io::Error::other)?;
-        } else if !self.rootless
-            && (tokio::fs::try_exists(netns::namespace_path(id)).await?
-                || tokio::fs::try_exists(
-                    Path::new("/sys/class/net").join(netns::host_veth_name(id)),
-                )
-                .await?)
-        {
-            return Err(io::Error::other(
+            netns::teardown_container_network_with_commands(
+                &cleanup,
+                &self.ip_batch_directory(),
+                &network,
+            )
+            .await
+            .map_err(io::Error::other)?;
+        } else if !self.rootless {
+            refuse_existing_resources(
+                &DirectCommandExecutor,
+                &[netns::namespace_path(id)],
+                Some(&netns::host_veth_name(id)),
                 "network resources have no owned address reservation",
-            ));
+            )
+            .await?;
         }
         self.port_handles.lock().await.remove(id);
         {
@@ -727,6 +750,73 @@ impl RuncGrill {
         cleanup.finish(exit_code).await?;
         self.ownership()?.contexts.lock().await.remove(id);
         Ok(())
+    }
+
+    /// Whether `id`'s network stays for a sidecar still running in it
+    /// (#1315), keeping its clock in `held_networks` ([`network_hold`]).
+    /// A sidecar that outlives every stop it could have been given is an
+    /// orphan nobody will stop, and its app's address mustn't stay reserved
+    /// for it for ever.
+    async fn hold_network_for_sidecars(&self, id: &InstanceId) -> io::Result<bool> {
+        let running = self.sidecars_still_running(id).await?;
+        let mut held = self.held_networks.lock().await;
+        let previous = held.remove(id);
+        match network_hold(previous, running, tokio::time::Instant::now()) {
+            Some(hold) => {
+                held.insert(id.clone(), hold);
+                Ok(true)
+            }
+            None => {
+                if running > 0 {
+                    crate::diag!(
+                        "runc: {id}: a sidecar still runs after {} min of its stop; releasing \
+                         its network anyway",
+                        SIDECAR_NETWORK_HOLD_LIMIT.as_secs() / 60
+                    );
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Whether a sidecar of `id` still runs in its network namespace: runc
+    /// holds state for one whose init process is alive (#1315). `runc run`
+    /// deletes a container's state when its process exits; a launcher that
+    /// died uncleanly can leave state naming a process that's gone, which
+    /// holds nothing. Returns how many run.
+    async fn sidecars_still_running(&self, id: &InstanceId) -> io::Result<usize> {
+        let prefix = crate::grill::oci::sidecar_instance_id(id, "").0;
+        let mut entries = match tokio::fs::read_dir(&self.state_dir).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        let mut running = 0;
+        while let Some(entry) = entries.next_entry().await? {
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(&prefix))
+            {
+                continue;
+            }
+            let state = entry.path().join("state.json");
+            // BLOCKING-OK: runc's small state file, then one procfs read
+            let live = tokio::task::spawn_blocking(move || {
+                std::fs::read(&state).is_ok_and(|json| {
+                    runc_state_names_a_live_process(
+                        &json,
+                        crate::grill::records::process_start_time,
+                    )
+                })
+            })
+            .await
+            .map_err(io::Error::other)?;
+            if live {
+                running += 1;
+            }
+        }
+        Ok(running)
     }
 
     /// Retire all admitted runtime work before releasing kernel resources.
@@ -1593,10 +1683,243 @@ fn container_processes(init: u32, launcher: u32) -> Vec<u32> {
     if own { members } else { vec![init] }
 }
 
+/// The longest one sidecar can hold its app's network (#1315): longer than
+/// any sidecar's own stop, a pre-stop command and a grace of at most an
+/// hour each, with time to spare. Sidecars stop in turn, so each gets this
+/// from when the one before it exited ([`network_hold`]).
+const SIDECAR_NETWORK_HOLD_LIMIT: Duration = Duration::from_secs(2 * 60 * 60 + 10 * 60);
+
+/// A network held for sidecars still running in it: since when the clock
+/// runs, and how many ran then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct NetworkHold {
+    since: tokio::time::Instant,
+    running: usize,
+}
+
+/// The hold after a look at `now` found `running` sidecars, `None` to
+/// release the network: none runs, or the one stopping now has held it
+/// for [`SIDECAR_NETWORK_HOLD_LIMIT`]. Sidecars stop in turn, so the clock
+/// starts again whenever one has exited since the last look: a second
+/// sidecar with long stop hooks gets its own limit, not what the first
+/// left of it (#3089).
+fn network_hold(
+    previous: Option<NetworkHold>,
+    running: usize,
+    now: tokio::time::Instant,
+) -> Option<NetworkHold> {
+    if running == 0 {
+        return None;
+    }
+    let since = match previous {
+        Some(previous) if running >= previous.running => previous.since,
+        _ => now,
+    };
+    (now.saturating_duration_since(since) < SIDECAR_NETWORK_HOLD_LIMIT)
+        .then_some(NetworkHold { since, running })
+}
+
+/// Whether runc's `state.json` names a process that's still the one runc
+/// started: its `init_process_pid` is alive with the `init_process_start`
+/// runc recorded. `start_of` reads a process's start time.
+fn runc_state_names_a_live_process(json: &[u8], start_of: impl Fn(u32) -> Option<u64>) -> bool {
+    let Ok(state) = serde_json::from_slice::<serde_json::Value>(json) else {
+        return false;
+    };
+    let pid = state["init_process_pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid > 0);
+    let start = state["init_process_start"].as_u64();
+    match (pid, start) {
+        (Some(pid), Some(start)) => start_of(pid) == Some(start),
+        _ => false,
+    }
+}
+
+/// Refuse with `conflict` when any of `paths` exists or `ip` shows link
+/// `veth` in this process's network namespace, and refuse too when `ip`
+/// can't say: an unconfirmed veth is never taken as absent.
+///
+/// The veth isn't looked for under `/sys/class/net`, which lists the links
+/// of the namespace that mounted sysfs: under `unshare --net`, as the OCI
+/// interruption gate runs Bun, a veth Bun's namespace still holds is
+/// missing there ([`netns::link_presence`]).
+async fn refuse_existing_resources(
+    executor: &impl RuntimeCommandExecutor,
+    paths: &[PathBuf],
+    veth: Option<&str>,
+    conflict: &str,
+) -> io::Result<()> {
+    for path in paths {
+        if tokio::fs::try_exists(path).await? {
+            return Err(io::Error::other(conflict.to_owned()));
+        }
+    }
+    let Some(veth) = veth else {
+        return Ok(());
+    };
+    match netns::link_presence(executor, veth).await {
+        netns::LinkPresence::Absent => Ok(()),
+        netns::LinkPresence::Present => Err(io::Error::other(conflict.to_owned())),
+        netns::LinkPresence::Unknown(reason) => Err(io::Error::other(format!(
+            "cannot confirm that {veth} is absent: {reason}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{container_processes, launcher_read_patience};
+    /// #3089: sidecars stop in turn, and each gets the whole limit from
+    /// when the one before it exited; one that never exits loses the
+    /// network once its own limit is up.
+    #[test]
+    fn each_sidecar_in_turn_gets_the_whole_network_hold() {
+        use super::{SIDECAR_NETWORK_HOLD_LIMIT as LIMIT, network_hold};
+        let start = tokio::time::Instant::now();
+        let first = network_hold(None, 2, start).expect("two run");
+        let almost = start + LIMIT - Duration::from_secs(1);
+        let still = network_hold(Some(first), 2, almost).expect("within the limit");
+        // The first has exited: the second's own stop begins.
+        let second = network_hold(Some(still), 1, almost).expect("one runs");
+        assert!(network_hold(Some(second), 1, almost + LIMIT / 2).is_some());
+        assert_eq!(network_hold(Some(second), 1, almost + LIMIT), None);
+        assert_eq!(network_hold(Some(second), 0, almost), None, "none runs");
+    }
+
+    /// #1315 (review): stale runc state, whose process died or whose pid
+    /// was reused, holds nothing; only the process runc started does.
+    #[test]
+    fn only_runc_state_naming_its_own_live_process_holds_a_network() {
+        let state =
+            br#"{"id":"web-0__sidecar-logs","init_process_pid":4242,"init_process_start":9001}"#;
+        let start_of = |pid: u32| (pid == 4242).then_some(9001);
+        assert!(super::runc_state_names_a_live_process(state, start_of));
+        assert!(
+            !super::runc_state_names_a_live_process(state, |_| None),
+            "it died"
+        );
+        assert!(
+            !super::runc_state_names_a_live_process(state, |_| Some(12)),
+            "its pid was reused"
+        );
+        assert!(!super::runc_state_names_a_live_process(b"{}", start_of));
+        assert!(!super::runc_state_names_a_live_process(
+            b"not json",
+            start_of
+        ));
+    }
+
+    use super::{container_processes, launcher_read_patience, refuse_existing_resources};
+    use crate::grill::command::{CommandOutput, RuntimeCommandExecutor};
+    use std::io;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
     use std::time::Duration;
+
+    /// Answers every command with one fixed result, and records it.
+    struct LinkShow {
+        answer: Result<(i32, &'static str), io::ErrorKind>,
+        queries: Mutex<Vec<String>>,
+    }
+
+    impl LinkShow {
+        fn answering(answer: Result<(i32, &'static str), io::ErrorKind>) -> Self {
+            Self {
+                answer,
+                queries: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl RuntimeCommandExecutor for LinkShow {
+        async fn output(&self, program: &str, arguments: &[&str]) -> io::Result<CommandOutput> {
+            // A short, non-async critical section: never held across an await.
+            self.queries
+                .lock()
+                .unwrap()
+                .push(format!("{program} {}", arguments.join(" ")));
+            let (code, stderr) = self.answer.map_err(io::Error::from)?;
+            Ok(CommandOutput {
+                exit_code: Some(code),
+                stdout: Vec::new(),
+                stderr: stderr.as_bytes().to_vec(),
+            })
+        }
+    }
+
+    const GONE: Result<(i32, &str), io::ErrorKind> = Ok((1, "Device \"veth-x\" does not exist.\n"));
+
+    /// Under `unshare --net`, `/sys/class/net` lists another namespace's
+    /// links, so a veth Bun's namespace still held looked absent there.
+    /// `ip` answers for Bun's own namespace, and a veth it shows is a
+    /// conflict.
+    #[tokio::test]
+    async fn a_veth_ip_shows_is_an_existing_resource() {
+        let commands = LinkShow::answering(Ok((0, "")));
+        let error = refuse_existing_resources(&commands, &[], Some("veth-x"), "conflict")
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "conflict");
+        assert_eq!(
+            *commands.queries.lock().unwrap(),
+            vec!["ip link show dev veth-x".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_veth_ip_says_does_not_exist_is_no_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let commands = LinkShow::answering(GONE);
+        refuse_existing_resources(
+            &commands,
+            &[tmp.path().join("absent")],
+            Some("veth-x"),
+            "conflict",
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Any other answer from `ip` proves nothing, so the caller refuses
+    /// rather than create over, or clean up past, a veth it can't see.
+    #[tokio::test]
+    async fn a_veth_ip_cannot_answer_for_refuses() {
+        for answer in [
+            Ok((255, "Cannot open netlink socket: Permission denied\n")),
+            Err(io::ErrorKind::NotFound),
+        ] {
+            let commands = LinkShow::answering(answer);
+            let error = refuse_existing_resources(&commands, &[], Some("veth-x"), "conflict")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("cannot confirm"), "{error}");
+            assert!(error.contains("veth-x"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_existing_path_is_a_conflict_without_asking_ip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let commands = LinkShow::answering(GONE);
+        let paths: Vec<PathBuf> = vec![tmp.path().join("absent"), tmp.path().to_path_buf()];
+        let error = refuse_existing_resources(&commands, &paths, Some("veth-x"), "conflict")
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "conflict");
+        assert!(commands.queries.lock().unwrap().is_empty());
+    }
+
+    /// A rootless runtime makes no host veth, so nothing asks `ip`.
+    #[tokio::test]
+    async fn no_veth_asks_nothing() {
+        let commands = LinkShow::answering(Ok((0, "")));
+        refuse_existing_resources(&commands, &[], None, "conflict")
+            .await
+            .unwrap();
+        assert!(commands.queries.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn the_default_stop_confirmation_leaves_no_room_to_ask_again() {

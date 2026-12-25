@@ -407,8 +407,67 @@ pub enum RaftRequest {
     OsRolloutUpdate {
         rollout: Box<crate::os::rollout::OsRollout>,
     },
+    /// Start, advance, cancel or hold a cold move of one replica (#657).
+    /// The state machine admits a request against desired state, and an
+    /// activation places the replica on its target in the same entry.
+    Move(Box<crate::moves::MoveChange>),
     /// Finish an OS rollout: archive it to history and clear the slot.
     OsRolloutClear { rollout_id: String },
+    /// Cordon a node for `reason`, set by `set_by` at `set_at_unix_ms`
+    /// (#2106): it takes no new work until every reason it holds is
+    /// cleared. Only a reason
+    /// [`crate::cluster::cordon::CordonReason::set_directly`] allows is
+    /// accepted; the bun upgrade, the OS rollout and the node-drain fault
+    /// write their own marks. A node holds one operator mark: a second
+    /// cordon replaces who set it and when.
+    ///
+    /// Refused for a node name that isn't one DNS label, a retired node, a
+    /// new node once the record holds
+    /// [`crate::cluster::cordon::MAX_CORDONED_NODES`], an empty or
+    /// over-long `set_by` or one with a control character, and a zero
+    /// time. The council can't see gossip membership when it applies an
+    /// entry, so whoever writes this checks the node is a member first.
+    ///
+    /// `POST /v1/nodes/{node}/cordon` (#656, `src/bun/api/drain.rs`) is
+    /// that writer: it takes `set_by` from the name of the request's
+    /// authenticated principal, never from the request body, stamps `set_at_unix_ms` from
+    /// the leader's clock as `DecommissionNode` does, and refuses a node
+    /// that isn't a gossip member.
+    Cordon {
+        node_id: String,
+        reason: crate::cluster::cordon::CordonReason,
+        set_by: String,
+        set_at_unix_ms: u64,
+    },
+    /// Clear one reason from a node's cordon, whoever set it: any operator's
+    /// uncordon clears the operator mark. The node stays cordoned while it
+    /// holds any other reason. Clearing a reason it doesn't hold changes
+    /// nothing.
+    ///
+    /// Clearing the operator's reason is `relish uncordon`, which puts the
+    /// node back into service, so the same entry also ends the node's drain
+    /// if it has one: it forgets the record and clears the drain mark
+    /// (#3098). One entry, so no crash leaves the node half put back.
+    Uncordon {
+        node_id: String,
+        reason: crate::cluster::cordon::CordonReason,
+    },
+    /// Start draining a node, or change a drain already running (#656):
+    /// the council records the drain and, in the same entry, cordons the
+    /// node for [`crate::cluster::cordon::CordonReason::Drain`], which moves
+    /// its work. With `force`, the replicas that can't move are recorded as
+    /// stopped, and stay stopped until the drain ends, which
+    /// [`RaftRequest::Uncordon`] does. Refused for a retired node.
+    DrainStart {
+        node_id: String,
+        set_by: String,
+        started_at_unix_secs: u64,
+        timeout_secs: u64,
+        force: bool,
+        /// Move volume apps cold (`--move-volumes`, #657).
+        #[serde(default)]
+        move_volumes: bool,
+    },
     /// Set how many voters the council grows to, cluster-wide. The node
     /// that bootstraps an appliance cluster commits it straight after the
     /// security state, so every later leader's reconciler reads the same
@@ -715,6 +774,15 @@ pub enum RaftRequest {
         rollout: Box<crate::os::rollout::OsRollout>,
         replaces: Option<ReplacesPaused>,
     },
+    /// The leader's rollout plan for this tick (#1776): per app, a rollout
+    /// started, steps finished, steps granted within the cluster-wide
+    /// budget, or the rollout completed. Each advance applies all or
+    /// nothing, and only to the record generation it was planned from, so
+    /// one planned by a leader that has since been replaced changes nothing.
+    /// Refused advances are named in a `Refused` answer; the others apply.
+    RolloutsAdvanced {
+        advances: Vec<crate::meat::deploy_types::RolloutAdvance>,
+    },
 }
 
 /// What a start does with the paused run it replaces, named by id so a
@@ -996,6 +1064,17 @@ pub struct DesiredState {
     /// Finished OS rollouts, newest last (bounded to 20).
     #[serde(default)]
     pub os_rollout_history: Vec<crate::os::rollout::OsRollout>,
+    /// Every cordoned node and each reason it's cordoned for, with who set
+    /// it (#2106). The bun upgrade, the OS rollout and the node-drain fault
+    /// write their marks in the entry that moves their own state; an
+    /// operator's goes through [`RaftRequest::Cordon`]. No serde default: a
+    /// snapshot that lost it would put work back on every cordoned node.
+    pub cordons: crate::cluster::cordon::Cordons,
+    /// Every node being drained, with who started it, its timeout and
+    /// what a forced drain stopped (#656). The state machine keeps the
+    /// cordon record's drain marks equal to its keys. No serde default,
+    /// for the same reason as `cordons`.
+    pub drains: std::collections::BTreeMap<String, crate::cluster::drain::DrainRecord>,
     /// The id counter task arrays, job runs and manifests share, so a new
     /// leader never hands out an id twice.
     pub batch_ids: crate::meat::batch_ids::BatchIds,
@@ -1070,6 +1149,10 @@ pub struct DesiredState {
     /// it would forget who holds the cluster's front door, and a new grant
     /// could then put the address on a second node.
     pub addresses: crate::address::FailoverAddresses,
+    /// Cold moves (#657): every move in flight, the last ones that ended,
+    /// and each moved replica's ownership epoch. No serde default: a
+    /// snapshot that lost it would forget which node may run a replica.
+    pub moves: crate::moves::Moves,
     /// Durable ownership of the single cluster-wide node-chaos slot.
     pub node_fault_reservations: crate::smoker::reservation::NodeFaultReservations,
     /// How many voters the council grows to, when the cluster was created
@@ -1805,6 +1888,7 @@ mod tests {
                 token_hash: [0xAB; 32],
             },
             RaftRequest::CreateApiToken(crate::sesame::types::ApiToken {
+                fault_grant: None,
                 name: "ci-deploy".to_string(),
                 token_hash: vec![1, 2, 3],
                 role: crate::sesame::types::ApiRole::Deployer,

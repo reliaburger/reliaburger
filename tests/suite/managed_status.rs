@@ -130,7 +130,9 @@ async fn managed_status_fails_for_missing_stopped_and_unreachable_nodes() {
             "managed-status phase={phase} child-spawned pid={pid} elapsed={:?}",
             started.elapsed()
         );
-        let waited = tokio::time::timeout(std::time::Duration::from_secs(15), child.wait()).await;
+        // A hang guard: relish's own probes give up after a few seconds, but a
+        // coverage relish on a busy host starts slowly (#2955).
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(60), child.wait()).await;
         let exit = match waited {
             Ok(Ok(status)) => status,
             error => {

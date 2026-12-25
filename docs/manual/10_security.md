@@ -91,16 +91,60 @@ The Bun API also has to listen on a routable address (`bun --listen
   (`192.168.0.17/24`; the error names `192.168.0.0/24`).
 - It's read at startup; there's no live reload.
 
-Container host ports (`[network] port_range`, 10000-32767 by default) answer
-only cluster members and the node itself. That holds for ports published to
-containers too, which the node's own containers can also reach. Clients
-outside the cluster reach apps through Wrapper's ingress ports instead.
+The host ports Bun publishes for workloads (drawn from `[network]
+port_range`, 10000-32767 by default) answer only cluster members and the node
+itself. That holds for ports published to containers too, which the node's
+own containers can also reach. Clients outside the cluster reach apps through
+Wrapper's ingress ports instead.
 
-The perimeter closes the whole range, including ports Bun never allocated.
-If another service on the node listens inside it (a monitoring agent on
-10050, memcached on 11211), clients outside the cluster can't reach it while
-Bun runs. Bun names each such listener in a warning when it starts. Move
-`[network] port_range` away from it, or move the service.
+The perimeter closes only the ports Bun has published, not the whole range.
+Bun adds a port to the perimeter before its workload starts and takes it out
+once the workload has gone, so a published port is never open to outsiders.
+If it can't add the port (`nft` fails, or the perimeter isn't loaded within 30
+seconds of Bun starting), that launch fails rather than start the workload
+unprotected: a deploy reports it, and a restart retries with its usual
+backoff.
+
+That changed in 0.4.1. Before it, a node whose perimeter never loaded ran its
+workloads anyway and printed only a warning. Now, if Bun's first load of the
+perimeter never succeeds (`nft` isn't installed, or the kernel rejects a rule,
+say on a kernel built without nftables sets), every workload with a host port
+inside `port_range` fails to start on that node, each after waiting 30
+seconds. Workloads with no published port, and host apps whose `port` is
+outside the range, still start. You see it three ways:
+
+- The deploy fails with `container default__web-0 failed to start: the
+  perimeter firewall wasn't in place within 30s to close host port 21007`.
+- Bun's log repeats `warning: firewall reconciliation failed:` with `nft`'s
+  own error, every few seconds, as it retries:
+
+  ```sh
+  journalctl -u bun | grep 'firewall reconciliation failed'
+  ```
+
+- `relish wtf` has no perimeter check of its own: it shows the app short of
+  replicas on that node, and the reason is in the two places above.
+
+Fix what `nft` complains about: install the `nftables` package so `nft` is on
+Bun's `PATH`, or, for a rejected rule, load the missing kernel modules
+(`sudo modprobe nf_tables`) or move to a kernel with nftables sets. Check with
+`sudo nft list tables`. Bun retries every tick, so no restart is needed: the
+next load that succeeds lets the waiting launches through, and the restart
+backoff starts the ones that already failed.
+Another service on the node that listens inside the range (a monitoring agent
+on 10050, memcached on 11211) keeps answering everyone, and Bun never hands
+out a port something already listens on. A host app (`exec` or `script`)
+listens on its own `port`: inside the range, the perimeter closes it like any
+other published port; outside it (8080, say), the perimeter leaves it alone,
+and clients outside the cluster can reach it there. To see the ports closed
+right now:
+
+```sh
+sudo nft list set ip reliaburger_fw published
+```
+
+After a crash, the restarted Bun rebuilds that list from the workloads it
+adopted before it publishes any new port.
 
 A graceful stop (`systemctl stop`) that stops every workload also removes the
 perimeter's nftables tables. After a crash, or a stop that left something
@@ -112,7 +156,7 @@ sudo nft delete table ip reliaburger_fw
 sudo nft delete table ip6 reliaburger_fw
 ```
 
-Bun never publishes a workload on one of its own ports, and its own ports keep
+Bun never publishes a workload on one of its own ports, so its own ports keep
 their usual policy inside the range. Put the API port there
 (`--listen 0.0.0.0:29117`, say) and `operator_cidrs` still reach it; put
 ingress there (`http_port = 28080`) and it answers everyone, as it would on 80.
@@ -142,7 +186,7 @@ bootstrap_peers = ["192.168.0.101", "192.168.0.102", "192.168.0.0/24"]
 
 ```sh
 relish token create --name ci-deploy --role deployer --namespaces shop
-relish token list      # name, role, times (UTC), last use and scope
+relish token list      # name, role, times (UTC), last use, scope and fault grant
 relish token rotate ci-deploy
 relish token revoke ci-deploy
 ```
@@ -294,11 +338,14 @@ caller and the end of the grace period.
 
 `relish token list` shows, for each token, its role, when it was created, when
 it expires (`never`, `(in 30d)` or `(expired)`), when it was **last used** and
-its **scope** (`all`, or `apps=… namespaces=…`). New columns are added on the
+its **scope** (`all`, or `apps=… namespaces=…`). The `FAULTS` column says
+`granted by <name>` for an agent token made with `--faults`, naming the person
+who made it, and `-` for every other token. New columns are added on the
 right, so a script that cuts the older ones out keeps working;
 `relish -o json token list` gives the same fields (`scope`, `expires_at`, `last_used` in Unix seconds, `null` for
-never) plus a `principal` id that matches the `principal` of that token's audit
-events.
+never; `fault_grant` with its `sponsor` and `sponsor_principal`, `null` without
+the grant) plus a `principal` id that matches the `principal` of that token's
+audit events.
 
 Last use is kept in memory on each node, not in the cluster's replicated state,
 so it's cheap. The node you ask collects every node's answer and shows the
@@ -475,6 +522,25 @@ may **propose** a change, and take a lease (see `working-with-an-ai-agent`).
 It can't apply, stop, delete or roll back anything itself. That's the
 boundary the cluster enforces: an agent using your admin token is you, as far
 as the cluster can tell.
+
+One exception, which you grant by name: `--faults` lets a deployer agent
+token scoped to `--namespaces` inject and clear workload faults there, for
+a game day, and nothing else:
+
+```sh
+relish token create --name holmes-chaos --agent --role deployer \
+  --namespaces shop-staging --faults --ttl 2h
+```
+
+You're its **sponsor**: the token records who made it, and every `fault.*`
+audit record from it carries `author_kind = "agent"` and `sponsor`, your
+token's name (and `sponsor_principal`, its credential id). The faults are
+held to rails no flag overrides: workload faults only, no safety-rail
+overrides, the node's `inject_agent_workload_faults` operation, a lease on
+the app or namespace, and at most 15 minutes, never past the token's
+expiry. Revoking the token clears every fault it injected, on every node
+(`fault.cleared-on-revoke`). `relish token list` shows the grant and its
+sponsor in its `FAULTS` column. `chaos` has the whole list.
 
 A proposal is a question for a person. The cluster writes everything you read
 about it from its own state, not the agent's words: a plain-language summary,
@@ -1098,6 +1164,19 @@ TIME (UTC)            NODE          WHO               KIND      ACTION          
 2026-10-31 09:12:04   node-2        alice             human     app.applied                 backend, frontend @default  10.0.0.9:51000
 ```
 
+A change you send to a node that isn't the leader goes on to the leader, which
+records it: one record, on the leader, under your token, with your address as
+`SOURCE`. It names the node you asked as `forwarded_from` and the leader as
+`forwarded_to`, and the table prints `forwarded by node-2 to node-1` under it.
+The leader believes a node forwarded the call only when that node's TLS
+certificate proves it, so a client can't hide a call by claiming it was
+forwarded. In a plaintext development cluster nothing proves it, and both nodes
+record the call. Each node keeps its own log, so a forwarded call's record is
+only on the node that was leader at the time: while that node is down,
+`relish audit --cluster` can't show it. Its `SOURCE` and `forwarded_from` are
+what the forwarding node said, while the principal and token name come from the
+token the leader checked itself.
+
 When the apps span namespaces, each name keeps its own: `api@payments,
 web@team-a`. The table shows eight names and then a count (`+17 more`), and
 `--output json` shows up to twenty. A record never holds more than twenty, so a
@@ -1111,7 +1190,7 @@ What's recorded:
 |------|---------|
 | Workloads | `app.applied`, `app.stopped`, `app.deleted`, `app.exec`, `app.exec_session_started`, `app.exec_session_ended`, `app.port_forward` (one per tunnelled connection, with its instance and port), `deploy.rolled_back`, `deploy.cancelled`, `snapshot.created`, `snapshot.restored`, `snapshot.deleted` |
 | Jobs and builds | `job.submitted`, `job.replayed`, `job.schedule_disabled`, `batch.submitted`, `array.submitted`, `batch.cancelled`, `build.submitted` |
-| The cluster | `upgrade.started`, `upgrade.aborted` (and `applied`, `resumed`, `rolled_back`, `cluster_rolled_back`), `node.decommissioned`, `council.elect`, `os.staged`, `os.rollout_started` (and `rollout_resumed`, `rollout_aborted`), `os.boot_logs_set`, `perimeter.admitted`, `logs.exported`, `test_lease.created`, `test_lease.released`, `test_lease.retired` |
+| The cluster | `upgrade.started`, `upgrade.aborted` (and `applied`, `resumed`, `rolled_back`, `cluster_rolled_back`), `node.decommissioned`, `node.cordoned`, `node.uncordoned`, `node.drain_started`, `council.elect`, `os.staged`, `os.rollout_started` (and `rollout_resumed`, `rollout_aborted`), `os.boot_logs_set`, `perimeter.admitted`, `logs.exported`, `test_lease.created`, `test_lease.released`, `test_lease.retired` |
 | Policies | `policy.denied`, `policy.deleted`; an apply that writes a policy is `app.applied` with the policy names under `policies` |
 | Trust | `token.created`, `token.revoked`, `token.rotated`, `token.expired_swept`, `join_token.created`, `join_token.revoked`, `secret.rotated`, `secret.rotation_finalised`, `secret.namespace_key_created`, `ca.rotation_prepared`, `ca.rotation_begun`, `ca.rotation_finalised`, `identity.signed` |
 | Chaos | `fault.injected`, `fault.cleared`, `fault.cleared-by-service`, `fault.cleared-all-workload`, `fault.cleared-in-scope`, `fault.expired` |

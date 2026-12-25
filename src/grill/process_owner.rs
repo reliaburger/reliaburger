@@ -484,7 +484,7 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
     // Spawn returns after the gate executable starts, before the user's code.
     // Its private stdin closes without activation if this owner dies here.
     channel.write_all(b"activate\n")?;
-    record.gate = Some(await_gate_report(channel));
+    record.gate = Some(await_gate_report(&channel, GATE_REPORT_TIMEOUT));
     persist(directory, record)?;
 
     let mut exit_code = None;
@@ -539,6 +539,13 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
             // exec's answer.
             if let (Some(None), Some(code)) = (exit_code, watch.missed_exit()) {
                 exit_code = Some(Some(code));
+            }
+            // A gate slower than the wait above has gone now, so whatever
+            // it said is on the channel: a missing program is a start
+            // failure, not the gate's exit 1 (#3074).
+            if exit_code.is_some() && record.gate == Some(GateReport::Unanswered) {
+                record.gate = Some(settle_gate_report(GateReport::Unanswered, &channel));
+                persist(directory, record)?;
             }
         }
         for drain in &mut drains {
@@ -687,23 +694,54 @@ fn wait_for_any(sources: &[std::os::fd::BorrowedFd<'_>], timeout: Duration) -> i
     Ok(())
 }
 
-/// Wait for the execution gate to say whether its `exec` worked: silence
-/// until the channel closes means it did. Never fails: a report the owner
-/// can't read is recorded as unanswered, the old assumption that the
-/// command runs.
-fn await_gate_report(channel: UnixStream) -> GateReport {
+/// Wait up to `timeout` for the execution gate to say whether its `exec`
+/// worked: silence until the channel closes means it did. Never fails: a
+/// gate that hasn't finished by then is recorded as unanswered, and
+/// [`settle_gate_report`] reads its answer once it has exited.
+fn await_gate_report(channel: &UnixStream, timeout: Duration) -> GateReport {
+    if channel.set_read_timeout(Some(timeout)).is_err() {
+        // macOS refuses a read timeout on a socket whose peer has closed
+        // (EINVAL): the gate has already reported and exited, so its whole
+        // answer is waiting and a read that can't block takes it (#3074).
+        return settle_gate_report(GateReport::Unanswered, channel);
+    }
     let mut bytes = Vec::new();
-    let read = channel
-        .set_read_timeout(Some(GATE_REPORT_TIMEOUT))
-        .and_then(|()| (&channel).take(GATE_REPORT_LIMIT).read_to_end(&mut bytes));
+    let read = channel.take(GATE_REPORT_LIMIT).read_to_end(&mut bytes);
     match read {
-        Ok(_) if bytes.is_empty() => GateReport::Closed,
-        Ok(_) => serde_json::from_slice(&bytes).unwrap_or_else(|error| GateReport::Failed {
-            errno: None,
-            reason: format!("unreadable execution gate report: {error}"),
-        }),
+        Ok(_) => parse_gate_report(&bytes),
         Err(_) => GateReport::Unanswered,
     }
+}
+
+/// The answer of a gate [`await_gate_report`] stopped waiting for, read
+/// after the gate's process has exited (#3074). Its copy of the channel is
+/// gone then, so the channel holds the whole report, or nothing if the
+/// gate handed over to its command. Never blocks: a channel something
+/// still holds open, or one that can't be read, leaves the report
+/// unanswered. Any other report is returned as it is.
+fn settle_gate_report(report: GateReport, channel: &UnixStream) -> GateReport {
+    if report != GateReport::Unanswered {
+        return report;
+    }
+    let mut bytes = Vec::new();
+    let read = channel
+        .set_nonblocking(true)
+        .and_then(|()| channel.take(GATE_REPORT_LIMIT).read_to_end(&mut bytes));
+    match read {
+        Ok(_) => parse_gate_report(&bytes),
+        Err(_) => GateReport::Unanswered,
+    }
+}
+
+/// A complete gate report: empty means the gate's `exec` worked.
+fn parse_gate_report(bytes: &[u8]) -> GateReport {
+    if bytes.is_empty() {
+        return GateReport::Closed;
+    }
+    serde_json::from_slice(bytes).unwrap_or_else(|error| GateReport::Failed {
+        errno: None,
+        reason: format!("unreadable execution gate report: {error}"),
+    })
 }
 
 /// Whether no process remains in the execution gate's process group.
@@ -768,18 +806,28 @@ pub(crate) fn remove_control_socket(record: &OwnerRecord) -> io::Result<()> {
 /// start another helper. A helper that still holds its own lock, or whose command
 /// still runs, keeps its directory.
 pub(crate) fn remove_leftovers(directory: &Path) -> io::Result<()> {
-    crate::sesame::identity::remove_abandoned_atomic_writes(directory)?;
+    // One entry that fails mustn't keep the rest (#3065): every entry is
+    // tried, and the first error is still returned.
+    let mut first_error = crate::sesame::identity::remove_abandoned_atomic_writes(directory).err();
     for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        let helper = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with("exec-"));
-        // `file_type` doesn't follow a symlink, so only a real directory
-        // is ever removed.
-        if helper && entry.file_type()?.is_dir() {
-            remove_finished_helper(&entry.path())?;
+        if let Err(error) = remove_leftover_entry(entry) {
+            first_error.get_or_insert(error);
         }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Remove one entry of a launch's directory if it's a finished helper's.
+fn remove_leftover_entry(entry: io::Result<std::fs::DirEntry>) -> io::Result<()> {
+    let entry = entry?;
+    let helper = entry
+        .file_name()
+        .to_str()
+        .is_some_and(|name| name.starts_with("exec-"));
+    // `file_type` doesn't follow a symlink, so only a real directory
+    // is ever removed.
+    if helper && entry.file_type()?.is_dir() {
+        remove_finished_helper(&entry.path())?;
     }
     Ok(())
 }
@@ -859,7 +907,7 @@ pub(crate) fn remove_socket(path: &Path) -> io::Result<()> {
 /// Reliaburger's own hierarchy, on rootful cgroup v2 Linux. The agent binds
 /// that cgroup to the workload's namespace before start, which is how
 /// namespace isolation holds host commands too. `None` elsewhere.
-fn workload_cgroup(spec: &super::oci::OciSpec) -> Option<PathBuf> {
+pub(crate) fn workload_cgroup(spec: &super::oci::OciSpec) -> Option<PathBuf> {
     if !cfg!(target_os = "linux")
         || !nix::unistd::geteuid().is_root()
         || !Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
@@ -943,7 +991,11 @@ pub fn run_execution_gate(directory: &Path) -> io::Result<()> {
             errno,
             reason: error.to_string(),
         };
-        let _ = serde_json::to_writer(&mut report, &failure);
+        // One write, so an owner that stopped waiting mid-report never
+        // reads half of it (#3074).
+        if let Ok(bytes) = serde_json::to_vec(&failure) {
+            let _ = report.write_all(&bytes);
+        }
     }
     Err(error)
 }
@@ -1492,6 +1544,65 @@ mod tests {
         assert_eq!(GateReport::Unanswered.start_failure(), None);
     }
 
+    /// #3074: on a loaded host the gate took longer than the owner's wait to
+    /// say its `exec` failed, so a missing program was answered as the
+    /// gate's exit 1. A report that comes after the wait is read once the
+    /// gate has gone.
+    #[test]
+    fn a_gate_report_that_comes_after_the_wait_is_read_once_the_gate_has_gone() {
+        let (owner, mut gate) = UnixStream::pair().unwrap();
+        let report = await_gate_report(&owner, Duration::from_millis(10));
+        assert_eq!(report, GateReport::Unanswered);
+        let failure = GateReport::Failed {
+            errno: Some(nix::libc::ENOENT),
+            reason: "No such file or directory (os error 2)".to_string(),
+        };
+        serde_json::to_writer(&mut gate, &failure).unwrap();
+        drop(gate);
+        assert_eq!(settle_gate_report(report, &owner), failure);
+    }
+
+    /// #3074: a gate that failed and exited before the owner began to wait
+    /// is still a start failure. macOS refuses to set a read timeout on a
+    /// socket whose peer has gone (EINVAL), and that refusal was taken for
+    /// a gate that never answered.
+    #[test]
+    fn a_gate_that_reported_and_exited_before_the_wait_is_still_heard() {
+        let (owner, mut gate) = UnixStream::pair().unwrap();
+        let failure = GateReport::Failed {
+            errno: Some(nix::libc::ENOENT),
+            reason: "No such file or directory (os error 2)".to_string(),
+        };
+        gate.write_all(&serde_json::to_vec(&failure).unwrap())
+            .unwrap();
+        drop(gate);
+        assert_eq!(await_gate_report(&owner, GATE_REPORT_TIMEOUT), failure);
+    }
+
+    /// A gate that handed over to its command after the wait closed the
+    /// channel with nothing on it: the command ran.
+    #[test]
+    fn a_gate_that_closed_after_the_wait_is_settled_as_closed() {
+        let (owner, gate) = UnixStream::pair().unwrap();
+        let report = await_gate_report(&owner, Duration::from_millis(10));
+        drop(gate);
+        assert_eq!(settle_gate_report(report, &owner), GateReport::Closed);
+    }
+
+    /// Settling never blocks: a channel something still holds open stays
+    /// unanswered, and a report the wait already read is kept as it was.
+    #[test]
+    fn settling_never_waits_and_keeps_an_answer_already_read() {
+        let (owner, _gate) = UnixStream::pair().unwrap();
+        let report = await_gate_report(&owner, Duration::from_millis(10));
+        assert_eq!(settle_gate_report(report, &owner), GateReport::Unanswered);
+        let (owner, gate) = UnixStream::pair().unwrap();
+        drop(gate);
+        let report = await_gate_report(&owner, GATE_REPORT_TIMEOUT);
+        assert_eq!(report, GateReport::Closed);
+        assert_eq!(settle_gate_report(report, &owner), GateReport::Closed);
+    }
+
     /// #2236: the owner answered one client per 10 ms turn. Status asks it
     /// three questions at once, so on a loaded host every status waited
     /// past its 500 ms deadline behind the others, and the abandoned
@@ -1543,13 +1654,14 @@ mod tests {
             .collect();
         // As slow as a client that sends nothing: one read timeout.
         let slow = Duration::from_millis(100);
-        let started = Instant::now();
         let served = serve_waiting_clients(&listener, |_| std::thread::sleep(slow)).unwrap();
-        let took = started.elapsed();
-        assert!(served < CLIENTS_PER_TURN, "served {served}");
-        // The budget, the client that started inside it, and slack for a
-        // loaded host: far short of 32 clients' 3.2 s.
-        assert!(took < TURN_BUDGET + slow * 3, "the turn took {took:?}");
+        // Count the clients, not the turn's wall time (#2955): each one
+        // starts at least 100 ms after the last, so only those starting at
+        // 0, 100 and 200 ms fit in the 250 ms budget. A loaded host's late
+        // wake-ups make that fewer, never more; a turn that ignored the
+        // budget serves all 32.
+        let fit = (TURN_BUDGET.as_millis() / slow.as_millis()) as usize + 1;
+        assert!(served <= fit, "served {served} of {CLIENTS_PER_TURN}");
         // The rest wait for the next turn rather than being dropped.
         let rest = serve_waiting_clients(&listener, |_| {}).unwrap();
         assert_eq!(served + rest, CLIENTS_PER_TURN);
@@ -1954,6 +2066,50 @@ mod tests {
         remove_leftovers(&launch).unwrap();
 
         assert_eq!(entries(&launch), ["owner.json"]);
+    }
+
+    /// One helper directory that can't be removed doesn't stop the sweep:
+    /// the rest still go, and the error is still reported (#3065). The
+    /// sweep used to stop at its first failing entry and leave every
+    /// entry after it.
+    #[test]
+    fn one_stuck_helper_does_not_keep_the_other_leftovers() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            // Root ignores the directory mode that makes the helper stick.
+            return;
+        }
+        let parent = tempfile::tempdir().unwrap();
+        let launch = owner_directory(
+            parent.path(),
+            "launch",
+            &unique_record(OwnerPhase::Retired { exit_code: Some(0) }),
+        );
+        let stuck = owner_directory(
+            &launch,
+            "exec-stuck",
+            &unique_record(OwnerPhase::Retired { exit_code: Some(0) }),
+        );
+        let locked = stuck.join("output");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("log"), b"x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // read_dir's order is the filesystem's, so enough finished helpers
+        // that some come after the stuck one.
+        for n in 0..20 {
+            owner_directory(
+                &launch,
+                &format!("exec-finished-{n}"),
+                &unique_record(OwnerPhase::Retired { exit_code: Some(0) }),
+            );
+        }
+        leave_crash_leftovers(&launch);
+
+        let result = remove_leftovers(&launch);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(result.is_err(), "the stuck helper's error was lost");
+        assert_eq!(entries(&launch), ["exec-stuck", "owner.json"]);
     }
 
     /// A helper whose owner still holds its lock, or whose command still

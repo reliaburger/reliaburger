@@ -2,11 +2,12 @@
 //! (#1707).
 //!
 //! A task begins a "turn" on the heartbeat, then blocks its worker thread
-//! in a synchronous sleep for longer than the stall threshold, as a worker
+//! in a blocking wait for longer than the stall threshold, as a worker
 //! stuck in a filesystem syscall would. The watchdog runs on its own
 //! `std::thread`, so it sees the stall while the worker is still stuck, and
 //! must write exactly one snapshot naming that thread.
 
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,10 +23,16 @@ fn a_blocked_worker_gets_exactly_one_snapshot_naming_its_thread() {
     let heartbeat = Arc::new(LoopHeartbeat::new());
     let blocks = Arc::new(Mutex::new(Vec::<String>::new()));
     let sink_blocks = Arc::clone(&blocks);
+    // The sink runs after the watchdog has read every thread, so the
+    // worker hears of the snapshot only once it has been taken.
+    let (snapshotted, snapshot_taken) = mpsc::channel::<()>();
     let watchdog = LoopWatchdog::spawn(
         Arc::clone(&heartbeat),
         WatchdogSettings::with_threshold(Duration::from_millis(750)),
-        move |block| sink_blocks.lock().unwrap().push(block.to_string()),
+        move |block| {
+            sink_blocks.lock().unwrap().push(block.to_string());
+            let _ = snapshotted.send(());
+        },
     )
     .unwrap();
 
@@ -39,8 +46,16 @@ fn a_blocked_worker_gets_exactly_one_snapshot_naming_its_thread() {
     runtime.block_on(async move {
         tokio::spawn(async move {
             turn_heartbeat.begin(LoopBranch::FollowUp, Some("consumer_sync/journal"));
-            // Deliberately blocks the worker, as the bug under hunt does.
-            std::thread::sleep(Duration::from_millis(1_500));
+            // Deliberately blocks the worker, as the bug under hunt does,
+            // until the watchdog has taken its snapshot: a fixed block could
+            // end before a starved watchdog looked (#2955). It is one wait
+            // that only the snapshot ends, so the snapshot always finds the
+            // worker asleep in `futex`. A loop of short sleeps (#3087) woke
+            // twenty times a second, and on a loaded runner a woken thread
+            // can wait for a CPU long enough for the snapshot to catch it
+            // runnable (`R`) between sleeps. The 60 s only catches a
+            // watchdog that never looks.
+            let _ = snapshot_taken.recv_timeout(Duration::from_secs(60));
             turn_heartbeat.finish();
         })
         .await
@@ -73,7 +88,7 @@ fn a_blocked_worker_gets_exactly_one_snapshot_naming_its_thread() {
             loop_line.contains(&format!(" {BLOCKED_WORKER} S ")),
             "{loop_line}"
         );
-        assert!(loop_line.contains("nanosleep("), "{loop_line}");
+        assert!(loop_line.contains(" syscall=futex("), "{loop_line}");
         assert!(
             block.contains(" loop-watchdog R [this watchdog]"),
             "{block}"

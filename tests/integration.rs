@@ -50,8 +50,10 @@ async fn health_check_healthy_app_transitions_to_running() {
     let config = TestHarness::config_for_test_app(test_app.port());
     harness.client.apply(&config).await.unwrap();
 
+    // A hang guard: the first probe passes about a second after the start,
+    // but a busy or instrumented host can stretch that (#2955).
     let status = harness
-        .wait_for_instance("testapp", Duration::from_secs(6), |status| {
+        .wait_for_instance("testapp", Duration::from_secs(30), |status| {
             status.is_ready()
         })
         .await;
@@ -728,7 +730,8 @@ async fn a_volume_app_is_refused_for_want_of_a_container_runtime() {
     // Status answers from the snapshot the agent loop publishes after each
     // turn, so the turn that failed the instance may not have published yet
     // when the apply returns (#1723).
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    // A hang guard: the failure is a state that never comes (#2955).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let statuses = harness.client.status().await.unwrap();
         assert_eq!(statuses[0].app_name, "volapp");
@@ -748,12 +751,15 @@ async fn a_volume_app_is_refused_for_want_of_a_container_runtime() {
 /// surge-first rollout started v2 while v1 still held the port, v2 exited
 /// with "Address already in use", and the health wait, asking that port,
 /// heard v1. A host app with a port rolls stop-first, so v2 gets the port.
+///
+/// #3030: the port is leased from the test range, not taken from `bind(0)`
+/// and released, which on macOS can leave another process's `127.0.0.1`
+/// listener answering on it. And v1 gets a generous wait to pass its health
+/// check, which on a loaded host includes `testapp`'s cold start, before a
+/// tight one for its answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_replica_host_app_with_a_fixed_port_redeploys() {
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    let port = reliaburger::testkit::ports::reserve_port_block(1).unwrap();
     // The pre-stop hook holds the old instance (and its port) for a second
     // once its retirement starts, so a replacement started beside it is
     // sure to find the port taken.
@@ -788,9 +794,31 @@ async fn one_replica_host_app_with_a_fixed_port_redeploys() {
     let harness = TestHarness::start().await;
 
     harness.client.apply(&version("v1")).await.unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    // A hang guard only: a healthy host returns at the first passing probe.
+    // 45 s leaves this test's own failure, with the node's status, inside
+    // nextest's termination.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    loop {
+        let ready = harness.client.status().await.is_ok_and(|instances| {
+            !instances.is_empty() && instances.iter().all(|instance| instance.is_ready())
+        });
+        if ready {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "v1 never became ready: {:?}",
+            harness.client.status().await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while served().await.as_deref() != Some("v1") {
-        assert!(tokio::time::Instant::now() < deadline, "v1 never served");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a ready v1 never served: {:?}",
+            harness.client.status().await
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
@@ -933,7 +961,9 @@ async fn kill_fault_actually_kills_the_instance() {
 
     // Wait until both replicas have live PIDs.
     let mut pids_before: Vec<u32> = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // Hang guards here and below: processes start and die in milliseconds, but
+    // a busy host can stretch that, and the failure is never (#2955).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while tokio::time::Instant::now() < deadline {
         pids_before = harness
             .client
@@ -957,6 +987,7 @@ async fn kill_fault_actually_kills_the_instance() {
 
     // Kill one of the two replicas — within the safety budget (one survives).
     let fault = FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::Kill { count: 1 },
@@ -976,7 +1007,7 @@ async fn kill_fault_actually_kills_the_instance() {
     // At least one of the original PIDs must be dead (the supervisor may
     // restart with a NEW pid, but the killed process is gone).
     let killed = {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut ok = false;
         while tokio::time::Instant::now() < deadline {
             // kill -0 to an old pid: an error means it's gone.
@@ -1017,7 +1048,8 @@ async fn wtf_puts_a_kill_on_the_app_it_hit_and_only_there() {
     )
     .unwrap();
     harness.client.apply(&config).await.unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // A hang guard: the failure is replicas that never start (#2955).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let running = harness
             .client
@@ -1038,6 +1070,7 @@ async fn wtf_puts_a_kill_on_the_app_it_hit_and_only_there() {
     }
 
     let fault = FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::Kill { count: 1 },
@@ -1104,11 +1137,13 @@ async fn network_fault_without_ebpf_is_rejected_not_faked() {
     )
     .unwrap();
     harness.client.apply(&config).await.unwrap();
+    // A hang guard: the failure is an instance that's never ready (#2955).
     harness
-        .wait_for_instance("svc", Duration::from_secs(2), |status| status.is_ready())
+        .wait_for_instance("svc", Duration::from_secs(30), |status| status.is_ready())
         .await;
 
     let fault = FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::Delay {

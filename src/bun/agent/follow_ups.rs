@@ -39,6 +39,10 @@ pub(super) enum FollowUp {
     NodePressure(super::node_pressure_work::PressureDone),
     /// A crashed sidecar was started again on its own, or wasn't (#1120).
     SidecarRelaunched(super::sidecars::Relaunched),
+    /// A sidecar's health probe ended (#1315).
+    SidecarProbed(super::sidecar_health::SidecarProbed),
+    /// The kill of a sidecar that failed its health check ended (#1315).
+    SidecarHealthKilled(super::sidecar_health::SidecarHealthKilled),
     /// A verified upgrade's commit that outlived its turn has landed (#1381).
     UpgradeCommitted(UpgradeCommit),
     /// The egress allowlists were re-resolved.
@@ -152,6 +156,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             }
             Ok((_, FollowUp::SidecarRelaunched(relaunched))) => {
                 self.finish_sidecar_relaunch(relaunched).await;
+            }
+            Ok((_, FollowUp::SidecarProbed(probed))) => {
+                self.finish_sidecar_probe(probed).await;
+            }
+            Ok((_, FollowUp::SidecarHealthKilled(killed))) => {
+                self.finish_sidecar_health_kill(killed);
             }
             Ok((_, FollowUp::UpgradeCommitted(commit))) => finish_upgrade_commit(commit),
             #[cfg(all(feature = "ebpf", target_os = "linux"))]
@@ -478,9 +488,6 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         }
     }
 
-    /// Apply `ruleset` for `inputs` with `nft`, off the loop. A test
-    /// that stalls the firewall stands in for `nft` entirely, so the harness
-    /// never rewrites the host's firewall.
     /// Apply a forward-path isolation ruleset with `nft`, off the loop.
     /// One apply runs at a time; a newer ruleset waits for it, and an
     /// unchanged one is not applied again.
@@ -500,13 +507,19 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.isolation_rules.applying = Some(task.id());
     }
 
+    /// Rebuild the perimeter off the loop: the `published` set renders
+    /// with the allocator's ports as they are when the apply takes its lock,
+    /// which `inputs.published` then records. A test that stalls the
+    /// firewall stands in for `nft` entirely, so the harness never rewrites
+    /// the host's firewall.
     pub(super) fn spawn_perimeter_apply(
         &mut self,
-        ruleset: String,
-        inputs: crate::firewall::rules::PerimeterInputs,
+        config: crate::firewall::rules::PerimeterConfig,
+        mut inputs: crate::firewall::rules::PerimeterInputs,
     ) {
         #[cfg(test)]
         let stalls = std::sync::Arc::clone(&self.loop_stalls);
+        let published = self.published_ports.clone();
         let task = self.follow_ups.spawn(async move {
             #[cfg(test)]
             if stalls.hold(super::LoopStall::Firewall).await {
@@ -515,7 +528,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     result: Ok(()),
                 };
             }
-            let result = crate::firewall::rules::apply_ruleset(&ruleset).await;
+            let nodes = inputs.nodes.clone();
+            let result = published
+                .rebuild(|ports| crate::firewall::rules::generate_ruleset(&config, &nodes, ports))
+                .await
+                .map(|ports| inputs.published = ports);
             FollowUp::FirewallApplied { inputs, result }
         });
         self.firewall_applying = Some(task.id());

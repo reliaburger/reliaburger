@@ -45,6 +45,8 @@ we know of.
   **The installer erases the largest built-in disk.** A blank one goes
   without asking; one that holds anything else is wiped only after you say
   yes at the `relish netboot` terminal, or name the machine with `--wipe`.
+  A disk that holds a node's data, once the machine is claimed or seeded,
+  is wiped only after your yes, whatever `--wipe` says.
 - **A router you control**, with a DHCP reservation for each machine, so each
   keeps the same address. Nodes find each other by address, and they need the
   router's default route to work out their own. Your home router will do.
@@ -104,7 +106,10 @@ fetches anything, here and in `relish os list` and `relish os upgrade`.
 
 To try a change to the image before it's released, take a CI lab build
 instead. The appliance workflow builds both architectures on every change,
-each run signed with a throwaway key of its own. For a lab day, start a run
+each run signed with the lab key: one key for every lab build, never trusted
+by a published image. (A run the lab key's secret doesn't reach, such as a
+fork's pull request, signs with a throwaway key of its own, and its job
+summary says so.) For a lab day, start a run
 by hand (Actions → Appliance image → Run workflow, with `publish` left off),
 so its artefacts last a week rather than a day. A pull request's run keeps
 them for a day, so download it the same day:
@@ -123,7 +128,7 @@ You only need the architecture of your machines. Each artefact holds:
 - iPXE and its boot script, in `netboot/`.
 
 The installer checks that signature before it writes anything. It carries the
-same run's public key. The x86_64 run also uploads `appliance-x86_64-next`,
+lab key's public half. The x86_64 run also uploads `appliance-x86_64-next`,
 the version to update to ("Updating a CI build").
 
 ## Serve them
@@ -135,8 +140,8 @@ directory. For a release from `relish image download --dir os`:
 sudo relish netboot os
 ```
 
-For a CI run's artefacts, name the run's throwaway key too, since they aren't
-signed with the release key:
+For a CI run's artefacts, name the lab key too, since they aren't signed with
+the release key. Every run carries its public half:
 
 ```sh
 sudo relish netboot art --key art/x86_64/spike-signing-key.pub.pem
@@ -216,7 +221,9 @@ installer again on its next network boot. When `--for` is up, relish waits
 up to 20 more minutes for installs still running. Next time that machine
 network-boots, it's told to boot its disk instead. Pass `--reinstall` to
 install over them again. Their disks then hold Reliaburger OS, which counts
-as a used disk: each one waits for your yes, or for its `--wipe`. Each
+as a used disk: each one waits for your yes, or for its `--wipe`, and one
+that has become a node waits for your yes ("A disk that holds a node",
+below). Each
 machine reinstalls once per run, so a machine whose firmware tries the
 network first boots its new install afterwards rather than installing
 again. The log says so: `exit (reinstalled already in this run)`.
@@ -338,6 +345,25 @@ setting for every port (often called PortFast or edge port). A port that
 spends thirty seconds listening before it forwards makes the firmware's
 network boot time out.
 
+The lab's `image/lab/run-lab.sh` claims the Wyses with an operator key of
+its own, made on the Mac on the first claim and kept in the lab folder as
+`operator-key/`. To move the lab to another release's bun, countersign that
+release's `bun-linux-x86_64` with it, then start the upgrade with the
+envelope it writes:
+
+```sh
+image/lab/countersign-bun.sh ~/wyse-lab/lab-v0.4.1 bun-linux-x86_64
+relish upgrade start --binary bun-linux-x86_64 --sig bun-linux-x86_64.lab.sig
+```
+
+The script reads the release's signature from `bun-linux-x86_64.sig` beside
+the binary, and leaves that file as it is. The bun still has to be signed by
+a release key the lab's bun trusts: a bun built from source has no such
+signature, and the nodes refuse it. For a published version, `relish
+upgrade start v0.4.1 --external-key ~/wyse-lab/lab-v0.4.1/operator-key/release.key`
+downloads and countersigns in one go. The key never leaves the Mac, and no
+image, CI run or release trusts it.
+
 ## Prepare the machines
 
 In each machine's firmware setup:
@@ -391,9 +417,10 @@ disk on its own. Before it writes anything, it reports what's on the disk to
 
 Type `y` and Enter to wipe it and install. Anything else, or no answer within
 10 minutes, leaves the disk as it was. The installer says so on the machine's
-console and powers it off. For the rest of that `relish netboot` run, the
-machine is told to boot its own disk and isn't asked again. Start `relish
-netboot` again to be asked again.
+console. If the disk holds Reliaburger OS, the installer boots it; anything
+else, such as ThinOS, and it powers the machine off after a minute. For the
+rest of that `relish netboot` run, the machine is told to boot its own disk
+and isn't asked again. Start `relish netboot` again to be asked again.
 
 A blank disk installs without a question. A disk that already holds
 Reliaburger OS doesn't install at all: the installer boots it, unless
@@ -411,14 +438,65 @@ sudo relish netboot os --mac 6c:4b:90:12:34:56 --wipe 6c:4b:90:12:34:56
 a terminal (from a script, or with its input redirected), there's nobody to
 ask, so it wipes only the disks of `--wipe` machines and leaves every other
 used disk alone. A machine that `--wipe` lists is never asked, terminal or
-not: the banner's "asks here first" line is for the machines it doesn't
-list. Every decision goes into its log:
+not, unless its disk holds a node (below): the banner's "asks here first"
+line is for the machines it doesn't list, and for nodes. Every decision goes
+into its log:
 
 ```
 21:04:17 http: 6c:4b:90:12:34:56: disk /dev/mmcblk0, 7.8 GB, gpt, 4 partitions: …: wiping it and installing (--wipe lists it)
 ```
 
 If several machines report at once, the questions come one at a time.
+
+### A disk that holds a node
+
+`--wipe` doesn't cover a machine that has become a node. Once a machine is
+claimed or seeded and its `node.toml` is written, it labels its data
+partition's filesystem `reliaburger-node` (the image ships it as
+`reliaburger-data`). The installer's report carries that label, and `relish
+netboot` then asks you, even for a machine that `--wipe` lists:
+
+```
+21:04:17 relish netboot: 8c:ec:4b:54:51:92: /dev/mmcblk0, 15.6 GB, gpt, 6 partitions: vfat "ESP", …, btrfs "reliaburger-node", …; it holds a Reliaburger node's data — wipe? [y/N]
+```
+
+Answer `y` only if you mean to take that node out of its cluster: a wipe
+loses its identity, its data and its volumes. Without a terminal, nobody can
+answer, so the disk is left alone:
+
+```
+21:04:17 http: 8c:ec:4b:54:51:92: disk /dev/mmcblk0, …: leaving it alone (it holds a node's data, and there's no terminal to ask on)
+```
+
+The installer then boots the node's own disk, so the node goes straight back
+to its cluster, with nobody at the machine. It puts the disk's boot entry
+first in the firmware's boot order, points the next boot at it and reboots,
+the same way it boots any disk that already holds Reliaburger OS:
+
+```
+reliaburger-install: /dev/mmcblk0 is untouched, and it holds Reliaburger OS; booting it (boot entry 0007, now first)
+```
+
+The node is gone from its cluster for as long as the network boot, the
+installer and the reboot take, so its replicas may move meanwhile. If
+the firmware won't take the boot entry, the installer powers the machine off
+after a minute instead, and you power it on again.
+
+A machine that's installed but never claimed holds nothing a reinstall would
+lose, so `--wipe` still wipes it without asking. The same rule holds without
+`relish netboot`: an installer booted by hand with `reliaburger.wipe=1`
+refuses a disk that holds a node, and boots it.
+
+The guard is best effort, so keep `--wipe` to the machines you mean to lose:
+
+- The label is set with `btrfs filesystem label`. If that fails, the node
+  keeps `reliaburger-data`, and `--wipe` erases it without asking. Bun tries
+  again on every start, and logs each failure as `can't label the data
+  volume reliaburger-node: …`.
+- Between `node.toml` being written and the label being set, there's a
+  short window in which the disk looks like any installed machine's.
+- A node removed from its cluster keeps the label. Reinstalling that
+  machine always needs your `y` at a terminal, `--wipe` or not.
 
 ### Watch the boot logs from your terminal
 
@@ -622,6 +700,15 @@ relish machines claim ~/home-cluster --create --name home \
   refused: four voters survive no more failures than three. A cluster with
   fewer machines than its size makes every machine a voter. `relish council`
   shows the size as `Size: up to 5 voters`.
+- `--external-signing-key ed25519:…` names your operator key for bun
+  upgrades, and every node puts it in its `[upgrades] external_signing_key`.
+  A cluster bun upgrade needs your signature beside the release's
+  ([Upgrading bun](12_operations.md#upgrading-bun)), so without the key the
+  machines still take OS updates but refuse every `relish upgrade start`.
+  `relish dev keygen --out ~/home-cluster-operator` makes a key pair and
+  prints the public half; keep the private half off the cluster. Machines
+  you add later trust the same key: relish keeps it in the cluster
+  directory's `fleet.json`.
 
 For each machine, relish shows the claim key it got and asks whether the
 machine's monitor shows the same:
@@ -838,6 +925,38 @@ monitor shows its dashboard ("The console", below).
 A machine only looks for a seed until it has one, and waits up to ten
 seconds for the stick. So a stick left in later changes nothing.
 
+## The keyboard and the screen
+
+An appliance has no login. Its monitor, on tty1, shows the console
+dashboard ("The console", below), and its keys (the tab numbers, the arrows,
+scrolling) work as usual. Beyond that, a keyboard plugged into it can do
+very little:
+
+- **Other consoles are blank.** Alt-F2 to Alt-F6 still switch, but there's
+  no login prompt on any of them. Root's password is locked, so there was
+  never a shell to get, and now there's no prompt to try.
+- **Ctrl-Alt-Del does nothing**, however many times you press it.
+- **Magic SysRq** does three things: Alt-SysRq-S syncs the disks, -U
+  remounts them read-only and -B reboots at once (SysRq is Print Screen on
+  most keyboards). On a node that's hung, with no login to restart it from,
+  S, U, then B is gentler on its data than pulling the plug, so it's the
+  one recovery the keyboard keeps on purpose. Everything else SysRq can do
+  (killing processes, dumping memory or tasks onto the screen) is off.
+- **The power button** shuts the node down cleanly.
+
+The serial port, on machines that have one, still shows a login prompt,
+as it always has: with root's password locked, it leads nowhere. SysRq on
+the serial line (a break, then the letter) has the same three keys.
+
+The SysRq setting only limits the keyboard. Root on the node can still use
+every SysRq function through `/proc/sysrq-trigger`, which is how the boot
+check forces a reboot when an ordinary one hangs.
+
+None of this is a security boundary. Anyone who can touch the machine can
+power it off, boot it from a USB stick or pull its disk, and read or change
+everything on it: physical access is still root. Keep the nodes somewhere
+only people you'd trust with the cluster can reach.
+
 ## Add machines later
 
 Claim them, without `--create`:
@@ -847,7 +966,7 @@ relish machines claim ~/home-cluster d8:9e:f3:12:34:59
 ```
 
 The new machine becomes `home-4`, with a join token the cluster mints for
-it. relish also asks every node to let the new machine's address through its
+it, and the operator key the cluster was created with, if it has one. relish also asks every node to let the new machine's address through its
 firewall for 15 minutes, so it can enrol even outside the `--network` you
 created the cluster with. Once it has joined, the cluster knows it, and
 relish's context lists it, so relish can reach the cluster through it when
@@ -1163,15 +1282,53 @@ relish os status
 `relish os upgrade` takes the newest release, or a version you name. The
 leader takes the nodes in turn: workers first, then the council (only while
 the others can keep a majority), and itself last. For each node it first
-moves the workloads it can elsewhere, then tells the node to update. The node
+drains it, with the same drain `relish drain` starts, then tells the node to
+update. The node
 downloads the release from GitHub, checks its signature against the key its
 own image carries and every file against the release's `SHA256SUMS`, checks
 that the UKI is built for its own architecture, writes it into the spare slot
-and reboots. Once it's healthy on the new version, the
-leader moves on. Apps with a managed volume or a host-path mount (a volume
-with a `source`) stay with their data and are back when the node is, a minute
-or two later. While a node drains and updates it takes no new work, and
-`relish nodes` and `relish status` say it's cordoned by the OS rollout.
+and reboots. Once it's healthy on the new version, and its boot is
+blessed, the leader ends the node's drain, uncordons it and moves on.
+
+The drain moves each replica the way `relish drain` does: the replacement
+starts on another node before the old one stops, and no app drops below its
+replica count less its `max_unavailable`
+([Taking a node out of service](12_operations.md#taking-a-node-out-of-service)).
+The scheduler leans towards nodes already on the new version, so between
+two nodes with about the same room the updated one takes the replacement,
+and most workloads move once per rollout. The leader reboots the node only
+once nothing that moves is left on it and the node's own report shows the
+old replicas stopped. While a node drains and updates it takes no new work,
+`relish nodes` and `relish status` say it's cordoned by the OS rollout and
+its drain, and `relish drain status <node>` shows what's still moving.
+`relish uncordon` ends a drain of your own on the node, but the rollout's
+drain stays (or comes back, in the same step) until the node is done;
+`relish os abort` ends that one. `relish drain status`, `relish wtf` and
+the timeline all say the drain is the rollout's and what the rollout does
+next, and none of them sends you to `relish uncordon`
+([draining](12_operations.md#taking-a-node-out-of-service)).
+
+**The drain doesn't cover volume apps yet.** An app with a managed volume or
+a host-path mount (a volume with a `source`) can't move until cold moves
+ship (#657). The drain names it as blocked, the rollout doesn't wait for it,
+and it stays with its data and goes down with the node for the reboot, a
+minute or two, as it did before drains. Plan for that downtime, or run more
+than one replica where the app allows it.
+
+A cluster with only one live node has nowhere to move anything, so the
+rollout reboots it without waiting on its drain, and its apps are down for
+the reboot.
+
+If the drain doesn't finish in 30 minutes (no room elsewhere for a replica,
+or a stop hook that runs longer), the rollout pauses and names what's left.
+It doesn't reboot the node under them. The node stays cordoned and its drain
+carries on, so you can make room or stop the app, and `relish os resume`
+gives the drain another 30 minutes. If it can't finish (an app with nowhere
+to go that you'd rather have down for a minute), `relish os resume
+--skip-drain <node>` reboots that node without waiting any more: what still
+runs there goes down with it, as before drains. It only works on a node
+whose drain has stalled, and the audit log records it
+(`os.rollout_resumed`, with `skip_drain`).
 
 If a node comes back on its old version, because the new one failed its boot
 check on both tries, or doesn't come back within 45 minutes, the rollout
@@ -1244,10 +1401,12 @@ from the new image; reinstall them to start clean.
 
 ### Updating a CI build
 
-A CI run's images trust only that run's throwaway key, so they can't update
-to a published release or to another run's build. So each x86_64 run also
-builds the next version, one build number on (`2026.41.7` → `2026.41.8`),
-signed with the same key, and uploads it as `appliance-x86_64-next`, laid out
+A CI run's images trust the lab key, so machines installed from one lab run
+take the next version from a later run's `appliance-x86_64-next` too, not
+only from their own run's. Published images never trust the lab key. Each
+x86_64 run also builds the next version, one build number on (`2026.41.7` →
+`2026.41.8`), signed with the same key, and uploads it as
+`appliance-x86_64-next`, laid out
 like a GitHub release beside a lab `os-channel.json` that names it. Serve it
 from your laptop, on the machines' network:
 
@@ -1256,9 +1415,10 @@ gh run download <run-id> -n appliance-x86_64-next -D next
 (cd next && python3 -m http.server 8000)
 ```
 
-The lab channel is signed with the run's throwaway key, not the release key,
-so relish refuses it unless you give it that key with `--key`. The run puts
-the public half beside the channel, as `next/lab-signing-key.pub.pem`:
+The lab channel is signed with the lab key, not the release key, so relish
+refuses it unless you give it that key with `--key`. The run puts the public
+half beside the channel, as `next/lab-signing-key.pub.pem`; it's the same
+file in every run, so you can keep one copy:
 
 ```sh
 channel=http://192.168.1.10:8000/releases/download/os-channel/os-channel.json
@@ -1271,7 +1431,7 @@ relish os status
 `relish os upgrade` rolls it out. relish checks the release's `SHA256SUMS`
 against the same key, for its bun's cluster formats. The nodes fetch the
 release from beside that channel and check it against the key their own
-image carries, which for a CI build is the same run's key.
+image carries, which for a CI build is the lab key.
 
 `--key` replaces the release keys rather than adding to them, and only for
 that one command: relish says so on stderr each time, and names the key file
@@ -1312,11 +1472,43 @@ next/lab-signing-key.pub.pem` works too, but the leader picks the node, and the 
 pauses once it falls back. Either way, it's a test: don't roll it
 across a cluster you care about.
 
+## When a node's network link doesn't come up
+
+Every boot writes down when its wired link came up, on the console and in
+the journal:
+
+```
+reliaburger-link-check: link up on enp1s0 (r8169), 34 s after the kernel started
+```
+
+If no wired port has a link a minute after the network service started, the
+node logs what the kernel sees of each port (its driver, carrier, speed,
+power state and the driver's kernel lines), then tries to bring one up: it
+takes each port down and up, then unbinds and binds its driver again, and
+says which of the two brought the link back, or that neither did. It's done
+in under two minutes, and it only acts when no wired port has a link, so a
+machine with a cable in one of two ports is left alone. If the link still
+doesn't come up, power the machine off and on again: on a Wyse 3040 that
+has fixed it, where replugging the cable didn't (#2245).
+
+To see what happened on the boot before, on a lab image over SSH:
+
+```sh
+journalctl -b -1 -u reliaburger-link-check
+```
+
+A node that showed `after binding its driver again` or `still no link` is
+worth an issue with that output: we haven't caught the Wyse failure that
+led to this since (#2583).
+
 ## What's missing
 
-- **A CI build can only update to its own next version.** Each run's images
-  trust only that run's throwaway key. Published releases update to each
-  other, and to anything the release key signs.
+- **A CI build signed with a throwaway key can only update to its own next
+  version.** That's a run the lab key's secret didn't reach, such as a fork's
+  pull request; its job summary says "Signed with the throwaway key". Runs
+  signed with the lab key update to each other's next versions. Published releases
+  update to each other, and to anything the release key signs, never to a
+  lab build.
 - **CI builds no next version for arm64**, only for x86_64.
 - **Secure Boot** has to be off.
 - **Raspberry Pis** aren't supported yet. A Pi boots through its own

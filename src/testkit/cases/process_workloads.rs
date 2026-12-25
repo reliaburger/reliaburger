@@ -270,7 +270,9 @@ mod tests {
             .collect();
         let mut config = run_config(&address);
         // The mock never reports the app running; only the lease matters.
-        config.timeout = Duration::from_millis(300);
+        // The lease request runs inside the deadline, so the deadline leaves
+        // a busy host room to make it (#2955).
+        config.timeout = Duration::from_millis(2_000);
 
         crate::testkit::runner::run(app_case, config).await.unwrap();
 

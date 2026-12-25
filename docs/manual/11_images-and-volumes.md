@@ -622,6 +622,93 @@ size is fixed when the volume is created: a deploy that changes it on an
 existing volume is refused, with a message naming the volume, because
 resizing isn't supported yet.
 
+### Removing a volume
+
+`relish stop` and `relish delete` leave an app's managed volumes where they
+are, on purpose: deleting an app by mistake shouldn't take its data with it.
+So a volume goes only when you name it. `relish volumes` lists every managed
+volume on every node, with the disk it takes, and whether an app still
+claims it:
+
+```sh
+relish volumes
+relish volumes --orphaned -n prod
+```
+
+```
+NODE    NAMESPACE  APP    VOLUME  DISK       STATE
+node-1  prod       db     /data   3.0 GiB    in use
+node-1  prod       old    /data   512.0 MiB  orphaned
+node-2  prod       db     /data   1.0 MiB    orphaned
+node-3  prod       batch  /data   2.0 GiB    stopped
+```
+
+A volume is orphaned when its app was deleted, when the app no longer
+declares that mount path, or when the app keeps its volume on other nodes now
+and this copy was left behind. Scaling a volume app down leaves copies behind
+this way: from three replicas to one, the two nodes it no longer runs on keep
+their copies, and they show as orphaned. Nothing removes them by itself, since
+scaling up again may use one. `relish wtf` reports each one as a
+`volume-orphaned` warning, with its node and size. A volume is `stopped` when
+its app is stopped (`relish stop`): the app still owns it, so `relish wtf`
+says nothing, but you may remove it, and the app then starts on an empty
+volume next time. A volume named like `/data.move-tombstone-m4-e2` is a
+`tombstone`: the old copy a move left on its source node (see "Moving a
+replica" in [Operations](12_operations.md)). The node removes it a day after
+the move completed, and keeps it while the move didn't complete, since it may
+be the only good copy; its line names the move, for `relish move status m4`.
+It isn't orphaned, so `--orphaned` and `relish wtf` leave it out, but you may
+remove it sooner. Remove one with:
+
+```sh
+relish volumes delete old /data -n prod --node node-1
+```
+
+The command asks before it removes anything:
+
+```
+Remove volume /data of prod/old on node-1? Its data is gone for good. [y/N]
+```
+
+For a stopped app's volume the question adds that the app starts on an empty
+volume next time, and so does the line printed once it's gone. Only `y` or
+`yes` goes ahead. `--yes` skips the question. A script or an agent has to
+pass it: with no terminal to ask at, or with `-o json`, the command refuses
+before it sends anything, with an error that says to pass `--yes`.
+
+The command names one volume: the app, the mount path exactly as the list
+prints it, and the node. There are no patterns and no "remove everything
+unused". `--node` can be left out when only one node holds that volume. The
+node that holds it makes the final call, whichever node you send the command
+to, and refuses (with a 409 naming the app and the node) while:
+
+- an app still declares the volume and is placed on that node;
+- the app isn't stopped but is waiting for room, and will start again on
+  that node, with this data (stop or delete the app first if you mean to
+  throw the data away);
+- the app declares the volume and the cluster records no node for it, as for
+  a daemon set, and it isn't stopped;
+- an instance of the app is still on the node, running or about to restart
+  (a stop that hasn't finished yet);
+- a deploy, a snapshot or a restore holds the app's volumes.
+
+It only removes what Bun made: a path with no provisioning record beside it,
+a path that runs through a symlink, a host path, or anything inside another
+volume is refused (a 404), and a mount path with `..`, a trailing slash or a
+doubled slash is refused as malformed (a 400). Nothing beside the volume is
+touched: not the app's other volumes, not a directory with a similar name,
+and not the volume's snapshots, which `relish snapshot delete` removes. A
+loop volume is unmounted and its image deleted; a Btrfs volume is deleted as
+a subvolume.
+
+Removing a volume needs a Deployer token that reaches the app's namespace,
+the same as `relish delete`, and `deploy` on the app under a `[permission]`
+block. Each removal is in the audit log as `volume.removed`, with who asked,
+when, the mount path, the node and the bytes freed (`relish audit --action
+volume.removed`). If Bun dies part-way through a removal, what's left is
+marked as being removed: `relish volumes` shows it as `removing`, nothing
+mounts it, and running the same `relish volumes delete` again finishes it.
+
 ### Host paths
 
 A `source` on a volume (mounted read-write) or on a `config_file` (read-only)

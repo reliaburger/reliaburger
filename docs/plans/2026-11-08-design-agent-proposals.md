@@ -474,7 +474,11 @@ work.
 
 ### Built-in rules (not policies, and no policy can lift them)
 
-1. An agent token never calls a mutating route. It proposes.
+1. An agent token never calls a mutating route. It proposes. (Amended in
+   0.4.1, #2845: an agent never changes desired state; a token a person
+   made for it with `--faults` may inject and clear self-expiring workload
+   faults in its namespaces, under the agent rails in
+   [chaos-smoker §8.1](../design/chaos-smoker.md#81-permission-model).)
 2. Nobody approves their own proposal, and no agent token approves, rejects
    or undoes anything directly.
 3. A policy never approves a `lossy` or `none`-reversibility proposal,

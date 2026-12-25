@@ -10,6 +10,10 @@
 #[path = "../tests/support/first_launch.rs"]
 pub(crate) mod first_launch;
 
+#[cfg(all(test, unix))]
+#[path = "../tests/support/process_scratch.rs"]
+pub(crate) mod process_scratch;
+
 #[cfg(test)]
 #[path = "../tests/support/test_cgroups.rs"]
 pub(crate) mod test_cgroups;
@@ -41,6 +45,7 @@ pub mod lettuce;
 mod macro_args;
 pub mod mayo;
 pub mod meat;
+pub mod moves;
 pub mod mustard;
 pub(crate) mod object_storage;
 #[cfg(test)]
@@ -61,5 +66,6 @@ pub mod sesame;
 pub mod smoker;
 pub mod testkit;
 pub mod tls_provider;
+pub mod units;
 pub mod upgrade;
 pub mod wrapper;

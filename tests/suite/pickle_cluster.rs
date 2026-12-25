@@ -16,6 +16,11 @@ use reliaburger::pickle::types::{Digest, ManifestCatalog};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
+/// A peer that refuses every connection at once: port 1, below every
+/// ephemeral range. A port bound and dropped can be handed to another
+/// process that answers for the "dead" peer (#1844, #3030).
+const DEAD_PORT: u16 = 1;
+
 /// A real Pickle registry serving over HTTP.
 struct Registry {
     state: PickleState,
@@ -878,11 +883,7 @@ async fn p2p_pull_spreads_across_holders() {
 /// alternate holder and succeeds.
 #[tokio::test]
 async fn p2p_pull_retries_alternate_holder() {
-    // A dead peer: bind, take the port, drop the listener.
-    let dead_port = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    let dead_port = DEAD_PORT;
 
     let real = Registry::start(2, false).await;
     let config_bytes = br#"{"architecture":"arm64"}"#.to_vec();
@@ -934,10 +935,7 @@ async fn p2p_pull_retries_alternate_holder() {
 /// fall back silently (the caller decides).
 #[tokio::test]
 async fn p2p_pull_fails_when_all_holders_unreachable() {
-    let dead_port = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    let dead_port = DEAD_PORT;
 
     let config_bytes = br#"{"architecture":"arm64"}"#.to_vec();
     let config_digest = compute_sha256(&config_bytes);
@@ -1220,10 +1218,7 @@ async fn pull_through_serves_stale_when_upstream_down() {
     use reliaburger::grill::image::ImageReference;
 
     // The upstream host is a dead port.
-    let dead_port = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    let dead_port = DEAD_PORT;
     let image = ImageReference::parse(&format!("127.0.0.1:{dead_port}/library/redis:v1")).unwrap();
     let cached_repo = format!("cache/127.0.0.1:{dead_port}/library/redis");
 

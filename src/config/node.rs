@@ -595,6 +595,14 @@ pub struct SecuritySection {
     /// deliberately-insecure local cluster.
     pub allow_insecure_cluster: bool,
 
+    /// Development only: move a replica's volumes (#657) on a cluster with
+    /// no node certificates. A volume is pulled over the source's API, and
+    /// without certificates the source can't tell which node asks, so a
+    /// volume move is refused unless this is set: on the leader for the
+    /// move to be admitted, and on the source for it to serve the volume.
+    /// Set it on every node of a development cluster, never in production.
+    pub allow_insecure_volume_transfer: bool,
+
     /// Development-only: shorten the node leaf and cluster-issued ingress leaf
     /// lifetimes to this many seconds, so a soak run sees many renewals a day
     /// instead of one every six months. Accepted only with
@@ -646,6 +654,7 @@ impl Default for SecuritySection {
             bootstrap_peers: Vec::new(),
             operator_cidrs: Vec::new(),
             allow_insecure_cluster: false,
+            allow_insecure_volume_transfer: false,
             leaf_lifetime_override_secs: None,
             tokens: TokensSection::default(),
             spec_redaction: SpecRedaction::default(),
@@ -2961,6 +2970,13 @@ mod tests {
         assert!(nc.security.identity_dir.is_none());
         assert!(nc.security.require_mtls, "clusters fail closed by default");
         assert!(!nc.security.allow_insecure_cluster);
+        assert!(!nc.security.allow_insecure_volume_transfer);
+    }
+
+    #[test]
+    fn moving_volumes_without_node_certificates_is_an_explicit_opt_in() {
+        let nc = NodeConfig::parse("[security]\nallow_insecure_volume_transfer = true\n").unwrap();
+        assert!(nc.security.allow_insecure_volume_transfer);
     }
 
     #[test]

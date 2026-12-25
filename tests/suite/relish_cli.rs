@@ -1055,7 +1055,9 @@ async fn relish_batch(endpoint: &str, jobs: &str) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hung_toml_job_times_out() {
     let harness = crate::batch::Harness::start().await;
-    let hang = "runtime = \"process\"\nexec = \"/bin/sleep\"\ncommand = [\"60\"]\ntask_timeout_secs = 1\nmax_attempts = 1\n";
+    // The command sleeps ten minutes, so the 50 s bound below tells a
+    // timeout from a wait with room for a busy host's slow `relish` (#2955).
+    let hang = "runtime = \"process\"\nexec = \"/bin/sleep\"\ncommand = [\"600\"]\ntask_timeout_secs = 1\nmax_attempts = 1\n";
     // The elapsed-time check below times the jobs, not `relish`'s first
     // launch, so pay that before the clock starts (#1149).
     crate::bun_process::first_launch_binaries();
@@ -1099,7 +1101,7 @@ async fn hung_toml_job_times_out() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    assert!(started.elapsed() < std::time::Duration::from_secs(50));
 }
 
 /// Run `relish agent ...` the way an agent's tool runner does: no terminal,

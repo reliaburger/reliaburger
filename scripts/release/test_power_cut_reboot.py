@@ -6,6 +6,11 @@ repository, so they check the driver's own decisions: which arguments it
 refuses, which VM it creates and from what, the lane order, stopping on the
 first failure, the summary's rule-of-three bounds and the clean-up. The lanes
 themselves only run on a real VM (docs/releasing.md, step 5).
+
+The lanes build their test binaries in the guest. `GuestBuildLinkerTests`
+checks that each of them sources `guest-rust-lld.sh` before its build, and
+runs that snippet with a fake `uname` and `rustc` to check when it picks
+rustup's rust-lld (#3198).
 """
 import json
 import os
@@ -21,6 +26,9 @@ HERE = Path(__file__).resolve().parent
 DRIVER = HERE / "qualify-power-cut-reboot.sh"
 TEMPLATE = HERE / "power-cut-vm.yaml"
 SIX_GIB = 6 * 1024 ** 3
+LINKER_SNIPPET = HERE / "guest-rust-lld.sh"
+LANES = ["qualify-storage-power-cut.sh", "qualify-oci-reboot.sh", "qualify-discovery-reboot.sh"]
+LINKER_VARIABLE = "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
 
 # A fake limactl: it logs every call, keeps the YAML it was asked to create a
 # VM from, lists FAKE_VMS, and answers the driver's guest check with facts
@@ -384,6 +392,88 @@ class PowerCutRebootTests(unittest.TestCase):
         self.assertEqual(self.standard("2", FAKE_FAIL="discovery-reboot:1").returncode, 1)
         for call in self.lima_calls():
             self.assertNotIn("reliaburger-test", call)
+
+
+class GuestBuildLinkerTests(unittest.TestCase):
+    """The guest builds link with rustup's rust-lld on arm64 Linux (#3198).
+
+    GNU ld was killed for memory linking `bun` in the 6 GiB guest; rust-lld
+    links it in far less.
+    """
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(os.path.realpath(temp.name))
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.sysroot = self.root / "sysroot"
+        self.gcc_ld = self.sysroot / "lib/rustlib/aarch64-unknown-linux-gnu/bin/gcc-ld"
+        self.gcc_ld.mkdir(parents=True)
+        self.script(self.bin / "rustc", f'[ "$1 $2" = "--print sysroot" ] && echo "{self.sysroot}"')
+        self.host("Linux", "aarch64")
+
+    def script(self, path, body):
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o755)
+
+    def host(self, system, machine):
+        self.script(self.bin / "uname",
+                    f'case "$1" in -s) echo {system};; -m) echo {machine};; *) echo {system};; esac')
+
+    def toolchain_has_rust_lld(self):
+        self.script(self.gcc_ld / "ld.lld", 'echo "LLD 21.1.0 (compatible with GNU linkers)"')
+
+    def source(self, **environment):
+        """Source the snippet the way the lanes do, and return (flags, output)."""
+        env = {key: value for key, value in os.environ.items() if key not in (LINKER_VARIABLE, "RUSTFLAGS")}
+        env.update(environment, PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}")
+        command = f'set -euo pipefail; source "$1"; echo "flags=${{{LINKER_VARIABLE}-unset}}"'
+        result = subprocess.run(["bash", "-c", command, "guest", str(LINKER_SNIPPET)],
+                                capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertTrue(lines[-1].startswith("flags="), result.stdout)
+        return lines[-1].removeprefix("flags="), "\n".join(lines[:-1])
+
+    def test_every_lane_sources_the_snippet_from_the_checkout_before_it_builds(self):
+        for name in LANES:
+            with self.subTest(name):
+                # The prepare heredoc: from entering the checkout to the build.
+                guest = (HERE / name).read_text().split("<<'GUEST'", 1)[1]
+                enter = guest.index('cd "$1"\n')
+                build = guest.index("cargo test ")
+                self.assertIn("source scripts/release/guest-rust-lld.sh\n", guest[enter:build])
+                self.assertNotIn("fuse-ld", guest, "the flags live in the snippet alone")
+
+    def test_arm64_linux_links_with_the_toolchains_rust_lld(self):
+        self.toolchain_has_rust_lld()
+        flags, output = self.source()
+        self.assertEqual(flags, f"-Clink-arg=-B{self.gcc_ld} -Clink-arg=-fuse-ld=lld")
+        # The lane's log says which linker the build used.
+        self.assertIn(str(self.gcc_ld / "ld.lld"), output)
+        self.assertIn("LLD 21.1.0", output)
+
+    def test_a_toolchain_without_rust_lld_keeps_the_default_linker(self):
+        flags, output = self.source()
+        self.assertEqual(flags, "unset")
+        self.assertIn("default linker", output)
+
+    def test_flags_already_in_the_environment_win(self):
+        self.toolchain_has_rust_lld()
+        self.assertEqual(self.source(**{LINKER_VARIABLE: "-Cmine"})[0], "-Cmine")
+        self.assertEqual(self.source(**{LINKER_VARIABLE: ""})[0], "")
+
+    def test_other_hosts_keep_the_default_linker(self):
+        self.toolchain_has_rust_lld()
+        for system, machine in [("Linux", "x86_64"), ("Darwin", "arm64")]:
+            with self.subTest(system=system, machine=machine):
+                self.host(system, machine)
+                self.assertEqual(self.source()[0], "unset")
+
+    def test_no_rustc_keeps_the_default_linker(self):
+        self.script(self.bin / "rustc", "exit 1")
+        self.assertEqual(self.source()[0], "unset")
 
 
 if __name__ == "__main__":

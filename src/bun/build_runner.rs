@@ -706,8 +706,12 @@ async fn lookup_build(state: &ApiState, build_id: u64) -> Option<BuildRecord> {
 /// fails, times out, or panics still leaves nothing behind. This is the
 /// RAII pattern (Resource Acquisition Is Initialisation) that C++ calls
 /// the same name; Rust makes it the default way to manage resources.
+///
+/// The last build to finish also removes the shared `base`, so a node
+/// keeps no empty directory in its `$TMPDIR` (#3151).
 struct ScopedDir {
     path: std::path::PathBuf,
+    base: std::path::PathBuf,
 }
 
 impl ScopedDir {
@@ -717,8 +721,22 @@ impl ScopedDir {
     fn new(base: &std::path::Path, build_id: u64) -> std::io::Result<Self> {
         let suffix: u64 = rand::random();
         let path = base.join(format!("{build_id}-{suffix:016x}"));
-        std::fs::create_dir_all(&path)?;
-        Ok(Self { path })
+        // Another build's drop may remove the empty base between
+        // `create_dir_all` making it and making `path` beneath it; then
+        // the directory is simply made again.
+        let mut attempts = 0;
+        loop {
+            match std::fs::create_dir_all(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound && attempts < 3 => {
+                    attempts += 1;
+                }
+                result => break result?,
+            }
+        }
+        Ok(Self {
+            path,
+            base: base.to_path_buf(),
+        })
     }
 
     fn path(&self) -> &std::path::Path {
@@ -733,15 +751,18 @@ impl Drop for ScopedDir {
     /// (#1871). Outside one there's no worker to stall.
     fn drop(&mut self) {
         let path = std::mem::take(&mut self.path);
+        let base = std::mem::take(&mut self.base);
+        let remove = move || {
+            let _ = std::fs::remove_dir_all(path);
+            // `remove_dir` only removes an empty directory, so the base
+            // stays while another build still has its directory there.
+            let _ = std::fs::remove_dir(base);
+        };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn_blocking(move || {
-                    let _ = std::fs::remove_dir_all(path);
-                });
+                runtime.spawn_blocking(remove);
             }
-            Err(_) => {
-                let _ = std::fs::remove_dir_all(&path);
-            }
+            Err(_) => remove(),
         }
     }
 }
@@ -2092,12 +2113,7 @@ mod tests {
             CouncilNodeInfo::new("127.0.0.1:9001".parse().unwrap(), "node-1".to_string()),
         )]);
         node.initialize(members).await.unwrap();
-        for _ in 0..40 {
-            if node.is_leader().await {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        crate::council::wait_until_leading(&node).await;
 
         let hierarchy =
             crate::sesame::ca::generate_ca_hierarchy("test-cluster", wrapping_ikm).unwrap();
@@ -2255,12 +2271,7 @@ mod tests {
             CouncilNodeInfo::new("127.0.0.1:9002".parse().unwrap(), "node-1".to_string()),
         )]);
         node.initialize(members).await.unwrap();
-        for _ in 0..40 {
-            if node.is_leader().await {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        crate::council::wait_until_leading(&node).await;
         let council = Arc::new(node);
 
         let cache = tokio::sync::Mutex::new(HashMap::new());
@@ -2336,7 +2347,8 @@ mod tests {
 
     #[test]
     fn scoped_dir_removes_itself_on_drop() {
-        let base = std::env::temp_dir().join("reliaburger-build-test");
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().join("reliaburger-build-test");
         let path = {
             let dir = ScopedDir::new(&base, 42).unwrap();
             let path = dir.path().to_path_buf();
@@ -2354,7 +2366,8 @@ mod tests {
     /// inline one has, whatever the tree's size or the disk's speed.
     #[test]
     fn dropping_a_scoped_dir_in_async_code_never_blocks_the_runtime() {
-        let base = std::env::temp_dir().join("reliaburger-build-test");
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().join("reliaburger-build-test");
         let dir = ScopedDir::new(&base, 1871).unwrap();
         let path = dir.path().to_path_buf();
         let sub = path.join("layer");
@@ -2376,9 +2389,32 @@ mod tests {
         assert!(deleted, "the dropped build directory was never deleted");
     }
 
+    /// #3151: the shared base under `$TMPDIR` goes with the last build, so
+    /// a node that has built something keeps no empty directory behind.
+    #[test]
+    fn the_last_scoped_dir_removes_its_base_on_drop() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().join("reliaburger-build-test");
+        drop(ScopedDir::new(&base, 3151).unwrap());
+        assert!(!base.exists(), "the empty base was left behind");
+    }
+
+    #[test]
+    fn a_scoped_dir_keeps_the_base_while_another_build_uses_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().join("reliaburger-build-test");
+        let first = ScopedDir::new(&base, 1).unwrap();
+        let second = ScopedDir::new(&base, 2).unwrap();
+        drop(first);
+        assert!(second.path().is_dir(), "a running build lost its directory");
+        drop(second);
+        assert!(!base.exists());
+    }
+
     #[test]
     fn scoped_dir_gives_concurrent_builds_distinct_paths() {
-        let base = std::env::temp_dir().join("reliaburger-build-test");
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().join("reliaburger-build-test");
         let a = ScopedDir::new(&base, 7).unwrap();
         let b = ScopedDir::new(&base, 7).unwrap();
         assert_ne!(a.path(), b.path(), "same build id must not share a dir");

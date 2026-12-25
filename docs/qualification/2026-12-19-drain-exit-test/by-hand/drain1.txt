@@ -1,0 +1,16 @@
+21:28:45
+21:28:45 rb-b61af60035e1-3: draining, 2 moving, 0 stopping, 2 blocked, 2 job runs holding work, 0 stopped
+21:28:47 rb-b61af60035e1-3: draining, 2 moving, 0 stopping, 2 blocked, 1 job run holding work, 0 stopped
+21:28:49 rb-b61af60035e1-3: draining, 1 moving, 1 stopping, 2 blocked, 1 job run holding work, 0 stopped
+21:28:53 rb-b61af60035e1-3: draining, 0 moving, 2 stopping, 2 blocked, 1 job run holding work, 0 stopped
+21:29:05 rb-b61af60035e1-3: draining, 0 moving, 1 stopping, 2 blocked, 1 job run holding work, 0 stopped
+21:29:15 rb-b61af60035e1-3: draining, 0 moving, 0 stopping, 2 blocked, 1 job run holding work, 0 stopped
+21:29:31 rb-b61af60035e1-3: timed out, 0 moving, 0 stopping, 2 blocked, 1 job run holding work, 0 stopped
+21:29:31 rb-b61af60035e1-3: timed out (started by token:093af60b03b8c60e104f9e330371210f72258bb38e0c90f2cff65e82b0422923, timed out 2026-12-19T21:29:30Z)
+21:29:31   blocked  default/db replica 0: keeps its data in a managed volume on this node
+21:29:31   blocked  default/files replica 0: keeps its data in a host path on this node
+21:29:31   job      run 2 (once): 1 chunk held, a single-attempt run, waited for until it finishes
+21:29:31   stays    default/ship replica 0: a daemon set runs on every node
+21:29:31 the timeout passed with work left; rb-b61af60035e1-3 stays cordoned and nothing blocked was stopped. `relish drain rb-b61af60035e1-3 --force` stops what can't move, or `relish uncordon rb-b61af60035e1-3` gives up
+21:29:31 error: rb-b61af60035e1-3 isn't drained: its timeout passed with 1 job run holding work there, 2 workloads that can't move; it stays cordoned (relish drain status rb-b61af60035e1-3)
+exit=1

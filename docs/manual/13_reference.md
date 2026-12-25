@@ -37,7 +37,7 @@ Reading the cluster:
 | `status` | the agent envelope (`relish.agent/v2`): `data.verdict`, `data.problems`, `data.lines`, `data.wtf` and `data.summary` (the `GET /v1/cluster/summary` answer), with `next` steps |
 | `apps` | one row per app: `namespace`, `app`, `state`, `desired`, `running`, `restarts`, `nodes`, `age_seconds`, `reason` |
 | `apps NAME`, `apps --instances` | one record per instance: `node`, `id`, `app_name`, `namespace`, `state`, `pid`, `restart_count`, `age_seconds`, `reason`, and its `sidecars` with their state and restarts |
-| `nodes` | one record per node: its gossip state and address, `version`, `cpu_percent`, `memory_percent`, `disk_percent`, `allocated`, `cordoned`, `cordoned_by` (`upgrade`, `os_rollout` or null), `disk_pressure` and `unanswered`; an empty list on a standalone node |
+| `nodes` | one record per node: its gossip state and address, `version`, `cpu_percent`, `memory_percent`, `disk_percent`, `allocated`, `cordoned`, `cordoned_by` (a list of `reason` (`operator`, `drain`, `upgrade`, `os_rollout` or `fault`) and `set_by`, empty when it isn't cordoned), `disk_pressure` and `unanswered`; an empty list on a standalone node |
 | `logs` | one object per line (JSON Lines): `at`, `node`, `instance`, `stream`, and the line in `text`, an `untrusted` object |
 | `events` | `events`, each with its `message` in an `untrusted` object, and `warnings` for the members that didn't answer |
 | `inspect` | `desired` (or `desired_error`), then each node's `answer`: its `instances`, or the `reason` it's missing |
@@ -84,12 +84,14 @@ Changing it:
 | `upgrade rollback`, `resume`, `abort` | the `change`, and the version or upgrade it was about |
 | `council recover`, `council re-enrol` | what was restored or removed, and the epochs |
 | `decommission-node` | the retirement record |
+| `cordon`, `uncordon` | the `node`, whether it's still `cordoned`, and `cordoned_by`, as `nodes` prints it |
+| `drain`, `drain status` | the drain: `node`, `phase` (`draining`, `drained`, `timed_out`), `set_by`, `owner` (`{"kind": "operator"}`, or `{"kind": "os_rollout", "rollout_id": ...}` for a node an OS rollout is draining), `started_at_unix_secs`, `deadline_unix_secs`, `force`, and the replicas it's `moving`, the `blocked` ones with their `blocker` (`managed_volume`, `host_path`), the ones it `stopped`, the daemon copies that `stays`, the `jobs` still holding work there, the replicas the node is still `stopping` after they moved or were forced, `job_chunks_running` (the job chunks the node says it still runs, held ones and requeued ones it's still stopping, as a list with one entry per run: `batch_id`, `job` (the job's name, or null for a bare task array) and `chunks`; empty when it runs none), and `awaiting_report` when there's no fresh report or task-sync answer from the node yet; `drain` prints it when it stops following |
 
 On your machine:
 
 | Command | What `-o json` prints |
 |---|---|
-| `lint` | `apps`, `jobs` and `warnings` |
+| `lint` | `apps`, `jobs`, `warnings` and `advice` |
 | `compile` | the `files` merged, the `warnings`, and the merged `config` |
 | `diff` | `added`, `modified` and `removed`, each with its `field_changes` |
 | `fmt` | the `path` and the `result` (`formatted`, or `ok` with `--check`) |
@@ -210,10 +212,29 @@ systemd service (`relish manual appliance`):
 | `bun appliance prepare` | prepare the node from its seed: install a create seed's files, or enrol and fetch the master key, then write `node.toml`. With no seed, wait to be claimed |
 | `bun appliance console` | the node's read-only dashboard on its terminal (tty1 on an appliance): status and the claim key while it's unclaimed, then metrics, workloads, the cluster, versions and logs |
 
+Two more are for an operator on a stopped node, as root. A stop keeps
+Bun's eBPF hooks pinned in `/sys/fs/bpf/reliaburger-<hash>`, so its workloads
+stay isolated until the next Bun adopts them; these are how they go away
+(the [Linux servers guide](https://github.com/reliaburger/reliaburger/blob/main/docs/linux-servers.md#10-removing-reliaburger-from-a-server)
+has the whole removal):
+
+| Command | What |
+|---------|------|
+| `bun retire` | remove this node's pinned eBPF hooks and maps, before deleting its data directory. Takes `--config`, or `--data DIR` for the data directory (then the cgroup comes from the data directory's own ownership record). Refuses while Bun runs on it; afterwards Bun won't start on that data directory again. `relish setup --ssh --remove` runs it |
+| `bun cleanup --orphans` | list every Bun pin directory on the host as live, stopped, orphaned (its data directory is provably gone), unverifiable (it can't be seen, for example because its disk is unmounted) or unrecorded, and remove only the orphaned ones, after asking; `--yes` doesn't ask. Each owner's record is in `/run/reliaburger/kernel-owners` |
+
 Host workloads require an explicit allowlist and `mount_isolation = false`;
 CPU/memory limits and container egress enforcement remain unavailable to them.
 While no API token exists, Bun refuses any `--listen` address that isn't a
 loopback IP.
+
+In a cluster, `--listen` must cover the node's `[network] advertise_address`:
+`0.0.0.0` (or `[::]`) or that address itself. Peers call the API there, and
+so does the node's own image pull, which asks the leader. A loopback
+listener on a routable node fails every image pull, so Bun warns at start-up
+and `relish wtf` reports `api-listen-misses-advertise`. On a first node
+that's expected until its first API token exists; then restart it with
+`--listen 0.0.0.0:9117`.
 
 ## Ports
 
@@ -233,7 +254,8 @@ UDP 67 (ProxyDHCP; not with `--mode-dhcp-proxy`), UDP 4011 (ProxyDHCP), UDP 69
 (TFTP) and TCP 8080 (HTTP, `--http-port`).
 
 On a clustered Linux node, Bun's perimeter firewall drops 9117, 9443–9445 and
-the host port range for anyone but cluster members, `[security]
+the host ports it has published (not the rest of the range) for anyone but
+cluster members, `[security]
 bootstrap_peers` (API and cluster ports) and `[security] operator_cidrs` (API
 port only). Loopback is always allowed.
 
@@ -318,7 +340,7 @@ is a field the node can't honour; nothing is silently dropped.
 | `owner` | The name of the API token of the controller that manages the app. Only that token or an admin may set it; `relish apply` and GitOps then leave the app alone, and `relish release` hands it back (see `writing-a-controller`) |
 | `health` | `protocol` (`http`, the default, `https`, `tcp` or `exec`), `path` (`http` and `https` only, and required there: starts with one `/`, no whitespace; a query string is fine), `command` (`exec` only, and required there: run inside the instance with its environment, passing on exit 0; on an `exec` or `script` app its program must be in `allowed_binaries`), `port` (default: the app's `port`), `interval` (10 s; at least 5 s for `exec`), `timeout` (5 s or `interval`, whichever is shorter; at most `interval`, and at most 60 s for `exec`), `startup_timeout` (300 s, or `initial_delay` plus `timeout` if longer; at least that), `threshold_unhealthy` (3 failures before traffic stops), `threshold_healthy` (1 pass before traffic starts again), `restart_after` (60 s, or `interval` if longer; at least `interval`), `restart` (`true`; `false` never restarts on health and refuses `restart_after`), `initial_delay` (0 s). No zeros; `interval`, `initial_delay`, `startup_timeout` and `restart_after` at most 86400 s |
 | `[[init]]` | `image` (default: the app's), `command` and `env` (on top of the app's; plain or `PROVIDER[name:path]`, no encrypted values); runs before the app with its env and mounts |
-| `[[sidecar]]` | `name` (a DNS label), `image` (default: the app's), `command`, `args`, `env` (on top of the app's; no encrypted values), `cpu`, `memory` and `pids` (default 4096). Runs beside each instance in its network namespace, after the init containers and before the app, and stops after it. Restarts on its own with a backoff up to a minute, and is adopted across a Bun restart. `relish apps NAME` lists it under its instance. Its requests add to the app's. Needs rootful runc; refused on `exec` and `script` apps and alongside an `egress` allowlist |
+| `[[sidecar]]` | `name` (a DNS label), `image` (default: the app's), `command`, `args`, `env` (on top of the app's; no encrypted values), `cpu`, `memory`, `pids` (default 4096), and its own `stop_signal`, `stop_grace`, `pre_stop` and `pre_stop_timeout`, as an app's. Runs beside each instance in its network namespace, after the init containers and before the app, and stops after it. Restarts on its own with a backoff up to a minute, and is adopted across a Bun restart. `relish apps NAME` lists it under its instance. Its requests add to the app's. Needs rootful runc; refused on `exec` and `script` apps. Held to the app's `egress` allowlist and namespace |
 | `[[config_file]]` | `path` and exactly one of `content` (a per-instance read-only copy) or `source` (a node file, allowlisted); not on `exec` or `script` apps |
 | `[[volumes]]` | `path`, and `source` (a node directory, allowlisted) or a managed volume with optional `size`; not on `exec` or `script` apps. A `size` needs root, and can't change once the volume exists |
 | `placement` | `required` and `preferred` node labels, `key=value`; `strategy`, `"spread"` (default: the emptiest node first) or `"pack"` (the fullest first) |
@@ -443,7 +465,7 @@ builds for tests and is ignored in a release build.
 | `[storage]` | data directories, `allowed_host_paths`, `audit_max_bytes` (see `security`), `[storage.snapshots]` (see `images-and-volumes`) |
 | `[resources]` | CPU and memory held back for the node itself: `reserved_cpu` (`"500m"`, or `"0.5"` cores), `reserved_memory` (`"512Mi"`); `gpu_enabled` (true: detect NVIDIA GPUs at startup); `profile` (`"standard"`, or `"lite"` for a 1 GiB node: a smaller metrics buffer and at most 256 open API connections; `relish setup --profile lite` writes it with 60 s metrics intervals) |
 | `[network]` | `advertise_address`, host `port_range` (default `{ start = 10000, end = 32767 }`, end exclusive: below Linux's ephemeral range; ports something on the host already listens on are skipped) |
-| `[security]` | `master_key_path`, `bootstrap_path` (the security bootstrap that seeds a brand-new cluster), `identity_dir` (default `{storage.data}/identity`: this node's certificate, key and CA chain, written by `relish init` and `relish join`), `require_mtls` (default `true`: `bun --cluster` refuses to start without an identity from `relish init` or `relish join`; `false` is the explicit plaintext opt-in, and single-node `bun` ignores it; a plaintext cluster with no master key takes a node's placement poll and rollout-failure report without a service token, and refuses the first API token with 409 "refusing to create the first API token: this plaintext cluster has no master key, …" until every node has the same `master_key_path`, see `security`), `allow_insecure_cluster` (default `false`: a plaintext node whose gossip address isn't loopback also needs `true`, or `bun --cluster` refuses to bind its cluster transports; `relish init --development-plaintext` writes both keys), `bootstrap_peers` (joining nodes through the perimeter), `operator_cidrs` (your networks to the API port only, see `security`), `leaf_lifetime_override_secs` (development only, see below), `[security.tokens] default_ttl` (the lifetime of a new deployer or read-only token, `"90d"` unless set; see `security`), `spec_redaction` (default `"secrets"`: an app's spec read, deploy history and the dashboard's env page hide secret-looking env values and show plain config; `"all"` hides every env value, and the strictest node an answer passes through wins, so set it on every node; see `security`) |
+| `[security]` | `master_key_path`, `bootstrap_path` (the security bootstrap that seeds a brand-new cluster), `identity_dir` (default `{storage.data}/identity`: this node's certificate, key and CA chain, written by `relish init` and `relish join`), `require_mtls` (default `true`: `bun --cluster` refuses to start without an identity from `relish init` or `relish join`; `false` is the explicit plaintext opt-in, and single-node `bun` ignores it; a plaintext cluster with no master key takes a node's placement poll and rollout-failure report without a service token, and refuses the first API token with 409 "refusing to create the first API token: this plaintext cluster has no master key, …" until every node has the same `master_key_path`, see `security`), `allow_insecure_cluster` (default `false`: a plaintext node whose gossip address isn't loopback also needs `true`, or `bun --cluster` refuses to bind its cluster transports; `relish init --development-plaintext` writes both keys), `allow_insecure_volume_transfer` (default `false`, development only: move an app's volumes on a cluster with no node certificates; without it such a move is refused, see `operations`; set it on every node), `bootstrap_peers` (joining nodes through the perimeter), `operator_cidrs` (your networks to the API port only, see `security`), `leaf_lifetime_override_secs` (development only, see below), `[security.tokens] default_ttl` (the lifetime of a new deployer or read-only token, `"90d"` unless set; see `security`), `spec_redaction` (default `"secrets"`: an app's spec read, deploy history and the dashboard's env page hide secret-looking env values and show plain config; `"all"` hides every env value, and the strictest node an answer passes through wins, so set it on every node; see `security`) |
 | `[ebpf]`, `[dns]` | the data plane (see `networking`); `[dns] upstream` defaults to the host's `/etc/resolv.conf` nameservers; `[dns] restrict_sources` (true: answer `.internal` names only to loopback and private-range clients; turn off only to debug); `[ebpf] program_dir` (unset: the programs built into `bun`; a directory overrides them, for development), `[ebpf] cgroup_path` (`/sys/fs/cgroup`: the cgroup v2 root the connect hook attaches to), `[ebpf] sweep_interval_secs` (60: how often the firewall and egress maps are reconciled with live instances; `0` turns the sweep off) |
 | `[ingress]` | `enabled` (false), `http_port` (80), `https_port` (443), `tls_cert` and `tls_key` (both or neither), `max_connections` (10,000 requests in flight, WebSockets included; past it, 503), `max_request_body_bytes` (10 MiB, for routes that set no `max_request_body`, and the most any route's may be; past it, 413), `request_body_budget_bytes` (256 MiB shared by the first MiB of every body being read; past it, 503), `max_open_connections` (32,768 connections across both listeners; past it, the connection is closed), `max_tls_handshakes_per_source` (16 TLS handshakes in progress from one client address; past it, the connection is dropped), `address_interface` (unset: a failover address goes on the interface with an address of the node's own on its segment; set it only when that can't be found; see `networking`, "An address that moves"). A request body that sends nothing for 30 s gets 408; a body over 1 MiB streams to the app. A response is cut after the route's `idle_timeout` with no byte from the app (see `networking`) |
 | `[images]` | registry, storage caps (`max_storage`, unlimited by default; `max_files`, 65,536 by default), tag retention (`keep_tags`, 50 newest tags per repository; 0 keeps every tag; see `images-and-volumes`), pull-through cache, mirrors, trust policy and upstream rules (see `security`), builds (`build_timeout_secs`, `max_context_bytes`, `build_cache_max_bytes`: 100 GiB, 2 GiB on a quickstart, 1 GiB on an appliance; see `images-and-volumes`), `registry_bind` (`"127.0.0.1"`: the address the registry listens on; a clustered node's explicit bind must cover its advertised address), `p2p_concurrency` (4 layers fetched at once per peer-to-peer pull), `pull_through` (true: external images go through the cluster's cache, so a later pull anywhere comes from a peer), `cache_recheck_secs` (3600: how long a cached upstream image is served before Pickle checks whether its tag moved) |
@@ -452,7 +474,7 @@ builds for tests and is ignored in a release build.
 | `[alerts]` | `evaluation_interval_secs` (30, not 0: how often the alert rules run), webhook destinations, and `[alerts.thresholds]`: `cpu_throttle` (90), `oom_risk` (95), `memory_high` (85, at most `oom_risk`) and `disk_high` (80), each a percentage above 0 and at most 100 (see `observability`) |
 | `[gitops]` | see `operations` |
 | `[upgrades]` | see `operations`; `binary_dir` (unset: the directory of the running binary, which holds the versioned binaries and the `bun` symlink), `boot_grace_secs` (30: how long a new binary must stay up after it answers `/v1/version` before the upgrade counts), `gossip_rejoin_secs` (60: how long it has to rejoin gossip, in a cluster, or to lead its own council if it had no live peer when the upgrade started), `max_boot_attempts` (2, not 0: boots on the new version before Bun reverts) |
-| `[smoker]`, `[testing]` | fault durations, `default_duration_secs` (600) and `max_duration_secs` (3600), where `0 < default <= max <= 86400`, and the fault and test policy (see `chaos`), including `[testing] max_lease_seconds` (3600, at most 86400: the longest test lease this node issues) |
+| `[smoker]`, `[testing]` | fault durations, `default_duration_secs` (600) and `max_duration_secs` (3600), where `0 < default <= max <= 86400`, and the fault and test policy (see `chaos`), including `[testing] max_lease_seconds` (3600, at most 86400: the longest test lease this node issues) and `allowed_operations`: `inject_workload_faults`, `inject_agent_workload_faults` (an agent token's faults, on top of the first), `alter_node_state`, `saturate_capacity`, `provision_isolated_workloads`, `probe_external_destination` |
 | `[process_workloads]` | `allowed_binaries` for `exec` workloads (empty: none; a `script` needs `/bin/sh`), which the scheduler also places by; host commands inherit only `PATH`, `HOME`, `LANG`, `LANGUAGE`, `TZ`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR` and `LC_*` from Bun |
 | `[secret_providers.NAME]` | `binary` (absolute), `timeout_secs` (5, at most 60), `max_output_bytes` (64 KiB, at most 1 MiB), `env`: the exec secret providers this node runs for `PROVIDER[NAME:path]` values, which the scheduler also places by (see `security`) |
 | `[reporting_tree]` | `report_interval_secs` (5, not 0), `stale_report_timeout_secs` (30: more than `report_interval_secs`, at most 86400), `stale_node_grace_secs` (300, not 0: how long a live node whose reports stopped keeps its replicas before they move; see `deploy-an-app`) |
@@ -631,11 +653,19 @@ See [getting started](00_getting-started.md) and [cluster basics](02_cluster-bas
   - `relish join-token list`: List join tokens: node id, expiry and whether each has been used
   - `relish join-token revoke <NODE_ID>`: Revoke every unused join token for a node id
 - `relish nodes`: List cluster nodes: gossip state, version, usage and what's allocated
+- `relish move [TARGET]`: Move one replica of an app, and its volumes, to another node (admin only): it stops on its node and starts fresh on the target, keeping its name, service and DNS. `move status` follows moves, `move cancel` stops one before it activates *(0.4.1, not in 0.4.0)*
+  - `relish move status [ID]`: One move, or every move the cluster keeps, newest first. Leads with the outcome: source, target, phase and what's unresolved *(0.4.1, not in 0.4.0)*
+  - `relish move cancel <ID>`: Cancel a move before it activates (admin only): the replica stays on its source. After activation the target's copy is the current one, and the council refuses *(0.4.1, not in 0.4.0)*
+  - `relish move resolve <ID>`: Release a move's hold on its replica after it activated (admin only): one that needs recovery, or one waiting on its target. The replica stays where it's placed and is scheduled as usual from then on *(0.4.1, not in 0.4.0)*
 - `relish council`: Show the council (Raft) on every node, or recover from full loss
   - `relish council status`: Show every node's view of the council (the default)
   - `relish council recover --data-dir <DATA_DIR>`: Recover a cluster whose entire council was lost
   - `relish council backups --from <FROM>`: List the sealed council backups at an object-store URL
   - `relish council re-enrol --data-dir <DATA_DIR>`: Re-enrol a voter fenced out by `council recover`
+- `relish cordon <NODE>`: Keep new work off a node; what it already runs stays *(0.4.1, not in 0.4.0)*
+- `relish drain [NODE]`: Empty a node for maintenance: cordon it, move what can restart elsewhere, and name what can't *(0.4.1, not in 0.4.0)*
+  - `relish drain status <NODE>`: Where a node's drain stands: what's moving, what blocks it, what a forced drain stopped, and the job work it waits for *(0.4.1, not in 0.4.0)*
+- `relish uncordon <NODE>`: Put a node back into service: end its drain and clear your cordon *(0.4.1, not in 0.4.0)*
 - `relish decommission-node --workloads-stopped --reason <REASON> <NODE_ID>`: Permanently retire a stopped or fenced node; return requires fresh enrolment
 - `relish uninstall`: Remove the CLI, its PATH link, the managed Lima tools and the image cache
 
@@ -722,7 +752,7 @@ See [working with an AI agent](16_working-with-an-ai-agent.md).
 - `relish agent`: Commands for LLM agents: one JSON envelope, bounded, never interactive
   - `relish agent guide`: How to use relish as an agent: the guide's core, with an index of the sections to fetch
   - `relish agent version`: This binary's version, commit, target and cluster formats
-  - `relish agent schema [guide|version|schema|source-version|source-tree|source-grep|source-show|source-extract|logs|spec|manual-search|manual-show|context|diagnose|explain|timeline|fault-list|upgrade-check|verify|report|patch-init|patch-build|patch-test|patch-try|patch-diff|patch-apply|patch-destroy|setup|lease-take|lease-renew|lease-release|propose|proposals|withdraw|undo|status|apply|exec|setup-remove|setup-ssh]`: The JSON Schema of the envelope and of each command's data
+  - `relish agent schema [guide|version|schema|source-version|source-tree|source-grep|source-show|source-extract|logs|spec|manual-search|manual-show|context|diagnose|explain|timeline|fault-list|fault-inject|fault-clear|upgrade-check|verify|report|patch-init|patch-build|patch-test|patch-try|patch-diff|patch-apply|patch-destroy|setup|lease-take|lease-renew|lease-release|propose|proposals|withdraw|undo|status|apply|exec|setup-remove|setup-ssh]`: The JSON Schema of the envelope and of each command's data
   - `relish agent source`: The source this binary was built from: search it, read it, extract it
     - `relish agent source version`: This binary's source: version, commit, digest, file count, and the commit every node runs
     - `relish agent source tree [PREFIX]`: Files with their size in bytes and their line count
@@ -738,8 +768,10 @@ See [working with an AI agent](16_working-with-an-ai-agent.md).
   - `relish agent diagnose`: Every finding with its evidence, read-only next steps, and pointers into the manual and the source
   - `relish agent explain [ID]`: What a finding means and where it's decided, or why the cluster made a decision: --restart, --placement, --refusal
   - `relish agent timeline`: What changed in a window: events, audit and deploys, newest first
-  - `relish agent fault`: Every active fault you may see, on every node, soonest to expire first
+  - `relish agent fault`: Smoker faults: list them; inject and clear them with a --faults agent token
     - `relish agent fault list`: Every active fault you may see, on every node, soonest to expire first
+    - `relish agent fault inject --namespace <NAMESPACE> --reason <REASON> <delay|drop|dns|kill|pause|cpu|memory> <APP>`: Inject a workload fault (a --faults agent token, under a lease) *(0.4.1, not in 0.4.0)*
+    - `relish agent fault clear [ID]`: Clear a fault, or every one in a namespace *(0.4.1, not in 0.4.0)*
   - `relish agent upgrade-check`: Whether the cluster can take the latest release: `ready`, `up_to_date`, `needs_fresh_cluster`, `blocked` or `unknown`
   - `relish agent verify`: Whether the cluster runs the published release, byte for byte: `verified`, `mismatch` or `unknown`
   - `relish agent report --title <TITLE> --what-happened <WHAT_HAPPENED> --expected <EXPECTED> --not-tested <NOT_TESTED> --caught-by <CAUGHT_BY> --out <OUT>`: Draft a redacted bug report for a human to post. Never posts
@@ -806,7 +838,7 @@ See [security and access](10_security.md).
 
 - `relish token`: Manage API tokens
   - `relish token create --name <NAME>`: Create a new API token
-  - `relish token list`: List all API tokens with their scope, expiry and last use
+  - `relish token list`: List all API tokens with their scope, expiry, last use and fault grant
   - `relish token revoke <NAME>`: Revoke an API token by name
   - `relish token rotate <NAME>`: Give a token a new secret under the same name. The old secret keeps working for the grace period, then stops
 - `relish secret`: Manage secrets (encrypt values for use in app configs)
@@ -836,6 +868,8 @@ See [images and volumes](11_images-and-volumes.md).
 - `relish images`: List images in the Pickle registry, or delete a tag
   - `relish images delete <REFERENCE>`: Delete a tag (`repository:tag`). The image stays pullable by digest until it has been untagged for `[images] gc_retain_days`; then it expires, unless an app or job pins it, and GC reclaims its layers
 - `relish build <PATH>`: Build an OCI image and push to Pickle
+- `relish volumes`: List the managed volumes on every node and whether an app still claims each, or remove one that no app does *(0.4.1, not in 0.4.0)*
+  - `relish volumes delete <APP> <VOLUME>`: Remove one managed volume, and its data, for good, after asking. Refused while an app is placed with it or waits to start on it; a stopped app's volume may go, and the app then starts on an empty one *(0.4.1, not in 0.4.0)*
 - `relish snapshot`: Manage volume snapshots (Btrfs-backed volumes only)
   - `relish snapshot create <APP>`: Snapshot an app's managed volumes
   - `relish snapshot list <APP>`: List an app's snapshots, newest first

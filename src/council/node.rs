@@ -104,6 +104,8 @@ pub struct CouncilNode {
     /// When this node, as leader, last answered each node's failover
     /// address renewal (#2109).
     address_contacts: tokio::sync::Mutex<crate::address::contacts::AddressContacts>,
+    /// What nodes have told this node, as leader, about their moves (#657).
+    move_reports: tokio::sync::Mutex<std::collections::BTreeSet<crate::moves::node::MoveReport>>,
     /// Master secret for unwrapping CA private keys (in-memory only).
     wrapping_ikm: Option<[u8; 32]>,
     /// The recovery fence (#424) and the Raft metrics as the rest of the node
@@ -150,6 +152,18 @@ pub struct CouncilNode {
     /// Test hook: leadership proofs running now, and the most ever at once.
     #[cfg(test)]
     proofs_in_flight: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64),
+    /// Test hook: how many times a request has had to wait on the quorum,
+    /// either a round [`Self::confirm_leadership`] failed and will retry or
+    /// a write handed to Raft, so a test can heal a partition once a
+    /// request is really waiting on it (#2955).
+    #[cfg(test)]
+    quorum_waits: watch::Sender<u64>,
+    /// Test hook: the longest [`Self::confirm_leadership`] may wait, in
+    /// microseconds, whatever `within` its caller passed; 0 means no cap. A
+    /// test whose leader can never prove it leads sets this, so each request
+    /// fails in a fraction of [`LEADER_CONFIRMATION`] (#2955).
+    #[cfg(test)]
+    confirmation_cap_micros: std::sync::atomic::AtomicU64,
 }
 
 /// Test hook: counts a leadership proof while it runs, including one a
@@ -246,6 +260,7 @@ impl CouncilNode {
             consumer_contacts: tokio::sync::Mutex::new(crate::onion::lease::ConsumerContacts::new(
                 std::time::Instant::now(),
             )),
+            move_reports: tokio::sync::Mutex::new(std::collections::BTreeSet::new()),
             address_contacts: tokio::sync::Mutex::new(
                 crate::address::contacts::AddressContacts::new(),
             ),
@@ -263,6 +278,10 @@ impl CouncilNode {
             leadership_proofs: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             proofs_in_flight: Default::default(),
+            #[cfg(test)]
+            quorum_waits: watch::Sender::new(0),
+            #[cfg(test)]
+            confirmation_cap_micros: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -317,6 +336,21 @@ impl CouncilNode {
                 epoch: snapshot.epoch,
                 newer_epoch,
             })
+    }
+
+    /// Test hook: watch how many times a request has waited on the quorum.
+    #[cfg(test)]
+    pub(crate) fn quorum_waits(&self) -> watch::Receiver<u64> {
+        self.quorum_waits.subscribe()
+    }
+
+    /// Test hook: from now on [`Self::confirm_leadership`] waits at most
+    /// `cap`, whatever its caller asked for.
+    #[cfg(test)]
+    pub(crate) fn cap_leader_confirmation(&self, cap: Duration) {
+        let micros = u64::try_from(cap.as_micros()).unwrap_or(u64::MAX);
+        self.confirmation_cap_micros
+            .store(micros, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Test hook: from now on every write and linearizable read hangs.
@@ -416,6 +450,8 @@ impl CouncilNode {
         if let Some(error) = self.fenced_error() {
             return Err(error);
         }
+        #[cfg(test)]
+        self.quorum_waits.send_modify(|waits| *waits += 1);
         // An entry no AppendEntries frame can carry would never replicate,
         // and every later commit would wait behind it (#2370).
         let bytes = super::types::json_len(&request);
@@ -483,6 +519,14 @@ impl CouncilNode {
     /// names another voter, or no leader at all, returns `false` straight
     /// away: it has nothing to confirm.
     pub async fn confirm_leadership(&self, within: std::time::Duration) -> bool {
+        #[cfg(test)]
+        let within = match self
+            .confirmation_cap_micros
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            0 => within,
+            cap => within.min(Duration::from_micros(cap)),
+        };
         let deadline = tokio::time::Instant::now() + within;
         let retry_pause = std::time::Duration::from_millis(self.raft.config().heartbeat_interval);
         loop {
@@ -499,6 +543,8 @@ impl CouncilNode {
             if !believes_it_leads || tokio::time::Instant::now() + retry_pause >= deadline {
                 return false;
             }
+            #[cfg(test)]
+            self.quorum_waits.send_modify(|waits| *waits += 1);
             tokio::time::sleep(retry_pause).await;
         }
     }
@@ -610,6 +656,14 @@ impl CouncilNode {
         &self,
     ) -> &tokio::sync::Mutex<crate::address::contacts::AddressContacts> {
         &self.address_contacts
+    }
+
+    /// The leader's volatile record of what nodes report about their moves
+    /// (#657). The report handler and the move loop both take this lock.
+    pub fn move_reports(
+        &self,
+    ) -> &tokio::sync::Mutex<std::collections::BTreeSet<crate::moves::node::MoveReport>> {
+        &self.move_reports
     }
 
     /// The Raft term this node currently knows.
@@ -1374,6 +1428,7 @@ mod tests {
             boot_id: "test-boot".into(),
             cleanup_after_unix_ms: 1,
             request: FaultRequest {
+                author: None,
                 workload: Default::default(),
                 task_index: None,
                 fault_type: FaultType::NodeKill {

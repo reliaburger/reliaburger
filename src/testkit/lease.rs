@@ -1137,12 +1137,55 @@ async fn retire_local_job(
 ) -> Result<(), String> {
     // Admission, cancellation and stops share the standalone apply gate.
     let _gate = service.apply_gate.clone().lock_owned().await;
-    let arrays = crate::bun::task_array_leader::read_standalone(service).await;
+    retire_job(
+        job_id,
+        || async {
+            crate::bun::task_array_leader::read_standalone(service)
+                .await
+                .into()
+        },
+        |write| async move {
+            crate::bun::task_array_leader::write_standalone(service, write)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        },
+    )
+    .await
+}
+
+/// Stop and forget one leased job through `read` and `write`, tolerating
+/// anyone else who retires it at the same time.
+///
+/// Two cleanups of one lease can overlap: a client's `DELETE` and the lease
+/// reaper both pick up a lease in `Cleaning` (#3117). Each builds its writes
+/// from its own snapshot, so the second `StopDefinition { forget }` finds no
+/// definition and fails. A prune can also drop a one-off definition between
+/// the snapshot and the write. Either way the job is already retired, which
+/// is all this function promises. So a failed write re-reads the state and
+/// fails only if that write is still needed.
+async fn retire_job<E, Read, ReadFuture, Write, WriteFuture>(
+    job_id: &AppId,
+    read: Read,
+    write: Write,
+) -> Result<(), E>
+where
+    Read: Fn() -> ReadFuture,
+    ReadFuture: std::future::Future<
+            Output = crate::council::types::Shared<crate::meat::task_array_store::TaskArrays>,
+        >,
+    Write: Fn(crate::meat::task_array_store::TaskArrayWrite) -> WriteFuture,
+    WriteFuture: std::future::Future<Output = Result<(), E>>,
+{
     let now = crate::meat::batch_ids::epoch_now_secs();
-    for write in job_retirement_writes(&arrays, job_id, now) {
-        crate::bun::task_array_leader::write_standalone(service, write)
-            .await
-            .map_err(|error| error.to_string())?;
+    let arrays = read().await;
+    for step in job_retirement_writes(&arrays, job_id, now) {
+        if let Err(error) = write(step.clone()).await {
+            let fresh = read().await;
+            if job_retirement_writes(&fresh, job_id, now).contains(&step) {
+                return Err(error);
+            }
+        }
     }
     Ok(())
 }
@@ -1195,18 +1238,20 @@ pub async fn cleanup_cluster_lease(
     for resource in &resources {
         match resource {
             LeasedResource::Job { job_id } => {
-                let arrays = council.desired_state().await.task_arrays;
-                let now = crate::meat::batch_ids::epoch_now_secs();
-                for write in job_retirement_writes(&arrays, job_id, now) {
-                    if let Err(error) = write_cluster_lease_request(
-                        council,
-                        crate::council::RaftRequest::TaskArray(Box::new(write)),
-                    )
-                    .await
-                    {
-                        record_cluster_cleanup_failure(council, lease_id, &error).await;
-                        return Err(error);
-                    }
+                if let Err(error) = retire_job(
+                    job_id,
+                    || async { council.desired_state().await.task_arrays },
+                    |write| {
+                        write_cluster_lease_request(
+                            council,
+                            crate::council::RaftRequest::TaskArray(Box::new(write)),
+                        )
+                    },
+                )
+                .await
+                {
+                    record_cluster_cleanup_failure(council, lease_id, &error).await;
+                    return Err(error);
                 }
             }
             LeasedResource::ApiToken { name, fingerprint } => {
@@ -1441,6 +1486,10 @@ pub fn spawn_cluster_lease_reaper(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How long a test waits for the expiry reaper, whose first tick is
+    /// immediate: one in-memory or file pass, so only a hang fails (#2955).
+    const REAPER_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
 
     fn lease(id: &str, now: u64, expires: u64) -> TestLease {
         TestLease::new(
@@ -1689,6 +1738,119 @@ mod tests {
         assert!(deployment.cancelled());
     }
 
+    /// Read and write one standalone task-array service, as a cleanup does,
+    /// for driving [`retire_job`] directly.
+    async fn standalone_write(
+        service: &crate::bun::task_array_leader::TaskArrayService,
+        write: crate::meat::task_array_store::TaskArrayWrite,
+    ) -> Result<(), String> {
+        crate::bun::task_array_leader::write_standalone(service, write)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    /// The client's `DELETE` and the lease reaper can clean one lease at the
+    /// same time (#3117). Both read the job before either writes, so both
+    /// send the same stop; the second finds the definition gone. Both still
+    /// succeed, because the job is retired either way.
+    #[tokio::test]
+    async fn two_overlapping_retirements_of_one_job_both_succeed() {
+        let namespace = "lease-race";
+        let service = leased_job_arrays(namespace).await;
+        let read = || async {
+            crate::bun::task_array_leader::read_standalone(&service)
+                .await
+                .into()
+        };
+        // Yield before each write, so the two retirements interleave: both
+        // snapshots come first, then both writes.
+        let write = |step| {
+            let service = &service;
+            async move {
+                tokio::task::yield_now().await;
+                standalone_write(service, step).await
+            }
+        };
+        for name in ["cron", "queued"] {
+            let job_id = AppId::new(name, namespace);
+            let (first, second) = tokio::join!(
+                retire_job(&job_id, read, write),
+                retire_job(&job_id, read, write)
+            );
+            assert_eq!(first, Ok(()), "{name}");
+            assert_eq!(second, Ok(()), "{name}");
+        }
+
+        let arrays = crate::bun::task_array_leader::read_standalone(&service).await;
+        assert!(arrays.jobs().definition(namespace, "cron").is_none());
+        let (_, deployment) = arrays.deployments().next().unwrap();
+        assert!(deployment.cancelled());
+    }
+
+    /// A prune drops a one-off definition nothing references. One that lands
+    /// between a cleanup's snapshot and its stop leaves nothing to stop, and
+    /// the cleanup succeeds (#3117).
+    #[tokio::test]
+    async fn a_prune_between_snapshot_and_stop_does_not_fail_the_retirement() {
+        use crate::meat::task_array_store::TaskArrayWrite;
+        let namespace = "lease-prune";
+        let service = leased_job_arrays(namespace).await;
+        let pruned = std::sync::atomic::AtomicBool::new(false);
+        let read = || async {
+            crate::bun::task_array_leader::read_standalone(&service)
+                .await
+                .into()
+        };
+        let write = |step| {
+            let service = &service;
+            let pruned = &pruned;
+            async move {
+                if !pruned.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    standalone_write(
+                        service,
+                        TaskArrayWrite::Prune {
+                            now_epoch_secs: crate::meat::batch_ids::epoch_now_secs(),
+                            retention_secs: 0,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let arrays = crate::bun::task_array_leader::read_standalone(service).await;
+                    assert!(arrays.jobs().definition(namespace, "cron").is_none());
+                }
+                standalone_write(service, step).await
+            }
+        };
+
+        assert_eq!(
+            retire_job(&AppId::new("cron", namespace), read, write).await,
+            Ok(())
+        );
+        assert!(pruned.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// A write that fails while the job still needs it fails the retirement,
+    /// so the lease stays `Cleaning` for a later attempt.
+    #[tokio::test]
+    async fn a_failed_write_the_job_still_needs_fails_the_retirement() {
+        let namespace = "lease-down";
+        let service = leased_job_arrays(namespace).await;
+        let read = || async {
+            crate::bun::task_array_leader::read_standalone(&service)
+                .await
+                .into()
+        };
+        let write = |_| async { Err::<(), _>("consensus unavailable".to_string()) };
+
+        assert_eq!(
+            retire_job(&AppId::new("cron", namespace), read, write).await,
+            Err("consensus unavailable".to_string())
+        );
+        let arrays = crate::bun::task_array_leader::read_standalone(&service).await;
+        assert!(arrays.jobs().definition(namespace, "cron").is_some());
+    }
+
     /// Without the task arrays a job lease can't prove its jobs stopped, so
     /// its record stays for a later attempt.
     #[tokio::test]
@@ -1751,7 +1913,9 @@ mod tests {
         let shutdown = tokio_util::sync::CancellationToken::new();
         let reaper =
             spawn_local_lease_reaper(store.clone(), tx, Some(service.clone()), shutdown.clone());
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        // The reaper's first tick is immediate, so this is one pass; the
+        // bound only catches a reaper that never finishes (#2955).
+        tokio::time::timeout(REAPER_HANG_GUARD, async {
             while store.get(&id).await.is_some() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
@@ -1924,7 +2088,9 @@ mod tests {
         let (commands, _receiver) = tokio::sync::mpsc::channel(1);
         let shutdown = tokio_util::sync::CancellationToken::new();
         let reaper = spawn_local_lease_reaper(store.clone(), commands, None, shutdown.clone());
-        let result = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        // A busy lease that blocked the pass would block every later pass
+        // too, so the bound only has to catch that hang (#2955).
+        let result = tokio::time::timeout(REAPER_HANG_GUARD, async {
             while store.get("b").await.is_some() {
                 tokio::task::yield_now().await;
             }
@@ -2042,7 +2208,9 @@ mod tests {
         let (command_tx, _command_rx) = tokio::sync::mpsc::channel(1);
         let shutdown = tokio_util::sync::CancellationToken::new();
         let task = spawn_local_lease_reaper(reopened.clone(), command_tx, None, shutdown.clone());
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        // A hang guard: the restarted reaper finishes the lease or never
+        // does (#2955).
+        tokio::time::timeout(REAPER_HANG_GUARD, async {
             loop {
                 if reopened.get("abc").await.is_none() {
                     break;

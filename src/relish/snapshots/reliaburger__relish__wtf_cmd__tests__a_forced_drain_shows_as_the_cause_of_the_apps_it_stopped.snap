@@ -1,0 +1,57 @@
+---
+source: src/relish/wtf_cmd.rs
+expression: "format!(\"{}\\n\\n--short\\n{}\\n\\n--explain\\n{}\\n\\n{}\",\nhuman(&report, WtfView::Table), human(&report, WtfView::Short),\nexplained(&report, \"services: critical\"),\nexplained(&report, \"cordons: warning\"))"
+---
+Reliaburger diagnosis: test (1 node)
+collected at unix 2000000
+
+CHECK                STATUS    SUMMARY
+services             critical  service db/default has no healthy backends
+cordons              warning   a forced drain of node node-3 holds 2 replica(s) stopped until it's uncordoned
+replicas             warning   app db/default runs 0 of 1 replicas (+1 more)
+nodes                ok
+builds               ok
+council              ok
+faults               ok
+disks                ok
+certificates         ok
+registry             ok
+tokens               ok
+namespace-isolation  ok
+backups              ok
+crashloops           ok
+orphaned-workloads   ok
+deploys              ok
+alerts               ok
+cpu-throttling       ok
+
+Summary: 1 critical, 3 warning, 0 unknown, 15 OK
+
+--short
+Summary: 1 critical, 3 warning, 0 unknown, 15 OK
+CRITICAL [no-backends] service db/default has no healthy backends (app.db/default)
+  caused by: [drain-forced-stops] node.node-3
+  next: the app isn't broken, a forced drain stopped it: its data is still on node-3, and `relish uncordon node-3` starts it there again once the maintenance is done (`relish drain status node-3` shows the drain)
+WARNING [drain-forced-stops] a forced drain of node node-3 holds 2 replica(s) stopped until it's uncordoned (node.node-3)
+  next: their data is still on node-3, and they start nowhere else: do the maintenance, then `relish uncordon node-3` starts them there again
+WARNING [under-replicated] app db/default runs 0 of 1 replicas (app.db/default)
+  caused by: [drain-forced-stops] node.node-3
+  next: the app isn't broken, a forced drain stopped it: its data is still on node-3, and `relish uncordon node-3` starts it there again once the maintenance is done (`relish drain status node-3` shows the drain)
+WARNING [under-replicated] app files/default runs 0 of 1 replicas (app.files/default)
+  caused by: [drain-forced-stops] node.node-3
+  next: the app isn't broken, a forced drain stopped it: its data is still on node-3, and `relish uncordon node-3` starts it there again once the maintenance is done (`relish drain status node-3` shows the drain)
+
+--explain
+services: critical
+  CRITICAL [no-backends] service db/default has no healthy backends (app.db/default)
+    0 of 0 backends are healthy for 1 desired replicas
+    caused by a forced drain of node node-3 (started by alice at 2026-12-19T21:28:45Z)
+    stopped: app db/default replica 0 (managed_volume): forced; it keeps its data in a managed volume on this node, and stays stopped until uncordon
+    next: the app isn't broken, a forced drain stopped it: its data is still on node-3, and `relish uncordon node-3` starts it there again once the maintenance is done (`relish drain status node-3` shows the drain)
+
+cordons: warning
+  WARNING [drain-forced-stops] a forced drain of node node-3 holds 2 replica(s) stopped until it's uncordoned (node.node-3)
+    started by alice at 2026-12-19T21:28:45Z
+    stopped: app db/default replica 0 (managed_volume): forced; it keeps its data in a managed volume on this node, and stays stopped until uncordon
+    stopped: app files/default replica 0 (host_path): forced; it keeps its data in a host path on this node, and stays stopped until uncordon
+    next: their data is still on node-3, and they start nowhere else: do the maintenance, then `relish uncordon node-3` starts them there again

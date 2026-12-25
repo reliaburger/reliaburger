@@ -104,6 +104,7 @@ mod logs;
 mod networking;
 mod node_pressure_work;
 mod off_loop_work;
+mod orphans;
 mod port_forward;
 mod producer_release;
 mod records;
@@ -113,6 +114,7 @@ mod retirement;
 mod routing;
 mod runtime_inventory;
 mod scale_in_place;
+mod sidecar_health;
 mod sidecars;
 mod signal_faults;
 mod startup_recovery;
@@ -280,13 +282,39 @@ pub fn app_stop_allowance(
         .map_or(std::time::Duration::ZERO, |grace| {
             grace.saturating_sub(node_grace)
         });
-    // A sidecar's stop: its state check, the signal and grace, then the
-    // force-kill and its exit check, each within one confirmation.
-    let sidecar = node_grace.saturating_add(confirmation_timeout.saturating_mul(4));
-    let sidecars = u32::try_from(spec.sidecar.len()).unwrap_or(u32::MAX);
+    // A sidecar's stop: its state check, its pre-stop command, the signal
+    // and its grace (the node's, or its own when longer), then the
+    // force-kill and its exit check, each within one confirmation (#1315).
+    let sidecars = spec
+        .sidecar
+        .iter()
+        .map(|sidecar| {
+            let policy = crate::grill::stop::StopPolicy::from_sidecar(sidecar);
+            let pre_stop = policy
+                .as_ref()
+                .and_then(|policy| policy.pre_stop.as_ref())
+                .map_or(std::time::Duration::ZERO, |pre_stop| pre_stop.timeout);
+            let grace = policy
+                .and_then(|policy| policy.grace)
+                .map_or(node_grace, |grace| grace.max(node_grace));
+            pre_stop
+                .saturating_add(grace)
+                .saturating_add(confirmation_timeout.saturating_mul(4))
+        })
+        .fold(
+            std::time::Duration::ZERO,
+            std::time::Duration::saturating_add,
+        );
+    // Once they're gone, one more ask releases the app's network (#1315).
+    let release = if spec.sidecar.is_empty() {
+        std::time::Duration::ZERO
+    } else {
+        confirmation_timeout
+    };
     pre_stop
         .saturating_add(longer_grace)
-        .saturating_add(sidecar.saturating_mul(sidecars))
+        .saturating_add(sidecars)
+        .saturating_add(release)
 }
 
 /// The longest Bun's own shutdown spends stopping its instances: the
@@ -318,17 +346,14 @@ pub struct InstanceStop {
     pub grace: std::time::Duration,
     /// Run inside the instance before the signal, within its own bound.
     pub pre_stop: Option<crate::grill::stop::PreStop>,
-    /// The instance's sidecars, stopped in turn once its own exit is
-    /// confirmed (#1120).
-    pub sidecars: Vec<InstanceId>,
-    /// Time each sidecar gets to exit after its stop signal.
-    pub sidecar_grace: std::time::Duration,
+    /// The instance's sidecars, each with its own stop (#1315), stopped in
+    /// turn once the instance's exit is confirmed (#1120).
+    pub sidecars: Vec<(InstanceId, InstanceStop)>,
 }
 
 impl InstanceStop {
     /// The stop an instance declared in `policy`, with the caller's
-    /// `default_grace` where it declares none. Its sidecars, if any, get
-    /// `default_grace` too.
+    /// `default_grace` where it declares none.
     pub fn for_policy(
         policy: Option<&crate::grill::stop::StopPolicy>,
         default_grace: std::time::Duration,
@@ -339,12 +364,12 @@ impl InstanceStop {
                 .unwrap_or(default_grace),
             pre_stop: policy.and_then(|policy| policy.pre_stop.clone()),
             sidecars: Vec::new(),
-            sidecar_grace: default_grace,
         }
     }
 
-    /// The same stop, followed by stopping `sidecars` (#1120).
-    pub fn with_sidecars(mut self, sidecars: Vec<InstanceId>) -> Self {
+    /// The same stop, followed by stopping each of `sidecars` its own way
+    /// (#1120, #1315).
+    pub fn with_sidecars(mut self, sidecars: Vec<(InstanceId, InstanceStop)>) -> Self {
         self.sidecars = sidecars;
         self
     }
@@ -418,13 +443,8 @@ pub async fn stop_runtime_instance<G: Grill>(
 ) -> Result<(), BunError> {
     stop_instance_alone(grill, id, stop, confirmation_timeout).await?;
     if !stop.sidecars.is_empty() {
-        sidecars::stop_sidecars(
-            grill,
-            &stop.sidecars,
-            stop.sidecar_grace,
-            confirmation_timeout,
-        )
-        .await;
+        sidecars::stop_sidecars(grill, &stop.sidecars, confirmation_timeout).await;
+        sidecars::release_parent_network(grill, id, confirmation_timeout).await;
     }
     Ok(())
 }
@@ -449,7 +469,7 @@ async fn stop_instance_alone<G: Grill>(
         .checked_add(stop.grace)
         .or_else(|| now.checked_add(crate::grill::stop::MAX_STOP_DURATION))
         .unwrap_or(now);
-    let signalled = ask_until_answered(grace_ends, |_left| async {
+    let asked = ask_until_answered(grace_ends, |_left| async {
         tokio::time::timeout(confirmation_timeout, grill.stop(id))
             .await
             .map_err(|_| BunError::StopUnconfirmed {
@@ -458,7 +478,14 @@ async fn stop_instance_alone<G: Grill>(
             })?
             .map_err(BunError::from)
     })
-    .await?;
+    .await;
+    let signalled = match asked {
+        // The runtime has no such instance: it never created it (a
+        // reservation a failed deploy kept) or forgot it once it retired.
+        // Nothing of it runs, so it's stopped (#3162).
+        Err(BunError::Grill(crate::grill::GrillError::NotFound { .. })) => return Ok(()),
+        asked => asked?,
+    };
     // The grace started at the first ask, so a late answer leaves only
     // what's left of it, and a grace spent asking goes straight to the kill.
     let grace_left = grace_ends.saturating_duration_since(tokio::time::Instant::now());
@@ -554,7 +581,13 @@ async fn kill_runtime_instance<G: Grill>(
                 .map_err(BunError::from)
         },
     )
-    .await?;
+    .await;
+    let killed = match killed {
+        // Nothing of an instance the runtime doesn't know is left to kill
+        // (#3162), as `sidecars::kill_unless_forgotten` says for a sidecar.
+        Err(BunError::Grill(crate::grill::GrillError::NotFound { .. })) => return Ok(()),
+        killed => killed?,
+    };
     if !killed {
         return Err(BunError::StopUnconfirmed {
             instance_id: id.clone(),
@@ -585,7 +618,11 @@ async fn observe_runtime_exit<G: Grill>(
     let observation = async {
         loop {
             match grill.state(id).await {
-                Ok(ContainerState::Stopped) => return Ok::<(), BunError>(()),
+                // An instance the runtime no longer knows has exited
+                // (#3162): its retirement forgot it, or it never ran.
+                Ok(ContainerState::Stopped) | Err(crate::grill::GrillError::NotFound { .. }) => {
+                    return Ok::<(), BunError>(());
+                }
                 Ok(_) | Err(crate::grill::GrillError::StateUnavailable { .. }) => {}
                 Err(error) => return Err(error.into()),
             }
@@ -956,8 +993,12 @@ pub struct BunAgent<G: Grill> {
     retired_discovery_services: std::collections::HashSet<crate::onion::service_id::ServiceId>,
     /// Perimeter firewall config. Disabled in rootless mode.
     perimeter_config: crate::firewall::rules::PerimeterConfig,
-    /// Last applied cluster-node set and join windows for firewall
-    /// reconciliation. `None` until the first apply, so a standalone node
+    /// The perimeter's `published` set, following the port allocator. Every
+    /// launch covers its host port here before the runtime creates it
+    /// (#2537).
+    published_ports: crate::firewall::published::PublishedPorts,
+    /// Last applied cluster-node set, join windows and published ports for
+    /// firewall reconciliation. `None` until the first apply, so a standalone node
     /// (empty set) still gets the firewall; comparing the set (not a count)
     /// catches node swaps (M18).
     last_firewall_inputs: Option<crate::firewall::rules::PerimeterInputs>,
@@ -1225,6 +1266,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // Deploy tasks drive their authoritative steps back through this
         // channel; the loop drains it in `run` (DEP4/codex-M3).
         let (deploy_ops_tx, deploy_ops_rx) = mpsc::channel(256);
+        let published_ports = crate::firewall::published::PublishedPorts::new(
+            port_allocator.clone(),
+            crate::firewall::published::Nft::default(),
+        );
         Self {
             supervisor: WorkloadSupervisor::new(grill, port_allocator),
             command_rx,
@@ -1316,6 +1361,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 enabled: false,
                 ..Default::default()
             },
+            published_ports,
             last_firewall_inputs: None,
             failover_addresses: None,
             address_handover: None,
@@ -1391,10 +1437,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         trust_domain: String,
     ) -> Self {
         let (deploy_ops_tx, deploy_ops_rx) = mpsc::channel(256);
-        // Capture the allocator's port range before it moves into the
-        // supervisor, so the perimeter firewall drops exactly the host ports
-        // Bun actually hands out (not a hardcoded 30000-31000 guess).
-        let host_port_range = port_allocator.range();
+        // The perimeter's set follows the allocator, so it closes exactly
+        // the host ports Bun hands out.
+        let published_ports = crate::firewall::published::PublishedPorts::new(
+            port_allocator.clone(),
+            crate::firewall::published::Nft::default(),
+        );
+        #[cfg(target_os = "linux")]
+        published_ports.set_enabled(!crate::grill::rootless::is_rootless());
         Self {
             supervisor: WorkloadSupervisor::new(grill, port_allocator),
             command_rx,
@@ -1482,21 +1532,17 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             discovery_reopen: None,
             retired_discovery_services: std::collections::HashSet::new(),
             #[cfg(target_os = "linux")]
-            perimeter_config: {
-                let mut cfg = if crate::grill::rootless::is_rootless() {
-                    crate::firewall::rules::PerimeterConfig::for_rootless()
-                } else {
-                    crate::firewall::rules::PerimeterConfig::default()
-                };
-                cfg.host_port_range = host_port_range;
-                cfg
+            perimeter_config: if crate::grill::rootless::is_rootless() {
+                crate::firewall::rules::PerimeterConfig::for_rootless()
+            } else {
+                crate::firewall::rules::PerimeterConfig::default()
             },
             #[cfg(not(target_os = "linux"))]
             perimeter_config: crate::firewall::rules::PerimeterConfig {
                 enabled: false,
-                host_port_range,
                 ..Default::default()
             },
+            published_ports,
             last_firewall_inputs: None,
             failover_addresses: None,
             address_handover: None,
@@ -1756,23 +1802,19 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     }
 
     /// Configure the actual protected listener ports, explicit enrolment peers
-    /// and operator networks allowed to the management port, and Bun's own
-    /// service ports, which keep their usual policy inside the host-port
-    /// range. This grants network reachability only; protocol authentication
-    /// still applies.
+    /// and operator networks allowed to the management port. This grants
+    /// network reachability only; protocol authentication still applies.
     pub fn configure_perimeter(
         &mut self,
         cluster_ports: Vec<u16>,
         management_port: u16,
         bootstrap_peers: Vec<String>,
         operator_cidrs: Vec<String>,
-        service_ports: Vec<u16>,
     ) {
         self.perimeter_config.cluster_ports = cluster_ports;
         self.perimeter_config.management_port = management_port;
         self.perimeter_config.bootstrap_peers = bootstrap_peers;
         self.perimeter_config.operator_cidrs = operator_cidrs;
-        self.perimeter_config.service_ports = service_ports;
         self.last_firewall_inputs = None;
     }
 
@@ -1799,6 +1841,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// shared host firewall (`with_cluster` enables it by default on Linux).
     pub fn set_perimeter_enabled(&mut self, enabled: bool) {
         self.perimeter_config.enabled = enabled;
+        self.published_ports.set_enabled(enabled);
     }
 
     /// Set this node's `[ingress] max_request_body_bytes`. A route asking for
@@ -2148,6 +2191,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             if !self.consumer_syncs.end_turn() {
                 self.start_consumer_refresh().await;
             }
+            // A state read or stop this turn may have killed a host
+            // workload whose owner had died (#3102).
+            self.record_orphan_stops().await;
             // Status readers answer from this, not by queueing for a turn.
             self.publish_status();
             self.turn_deadline = None;
@@ -2216,9 +2262,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.run_health_checks().await;
         self.begin_state_sweep();
         self.relaunch_due_sidecars();
+        self.probe_due_sidecars();
         self.drive_pending_restarts().await;
         self.expire_faults().await;
-        self.reconcile_firewall();
+        self.reconcile_firewall().await;
         if self.namespace_firewall_stale || self.delegated_network_changed() {
             self.sync_firewall_ebpf().await;
         }

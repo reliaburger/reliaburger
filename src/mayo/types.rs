@@ -209,8 +209,10 @@ mod tests {
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        assert!(s.timestamp <= now);
-        assert!(s.timestamp >= now - 1);
+        // Two reads of the wall clock: a preempted thread or an NTP step
+        // can put seconds between them, so allow a minute either way
+        // (#2955).
+        assert!(s.timestamp.abs_diff(now) <= 60, "{} vs {now}", s.timestamp);
     }
 
     #[test]

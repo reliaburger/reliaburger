@@ -55,13 +55,7 @@ async fn council(hierarchy: &ca::CaHierarchy, lead: bool) -> Arc<CouncilNode> {
         )]))
         .await
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !node.is_leader().await {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        crate::cluster_support::wait_until_leading(&node).await;
         node.write(RaftRequest::SecurityStateInit(Box::new(SecurityState {
             certificate_authorities: vec![
                 hierarchy.root.ca.clone(),
@@ -80,6 +74,7 @@ async fn council(hierarchy: &ca::CaHierarchy, lead: bool) -> Arc<CouncilNode> {
 
 fn token(name: &str) -> ApiToken {
     ApiToken {
+        fault_grant: None,
         name: name.into(),
         token_hash: name.as_bytes().to_vec(),
         role: ApiRole::Admin,

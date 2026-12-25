@@ -11,7 +11,7 @@ use reliaburger::grill::{InstanceId, OciSpec};
 
 #[path = "support/runc_residue.rs"]
 mod runc_residue;
-use runc_residue::TestNamespaces;
+use runc_residue::{TestNamespaces, link_exists};
 
 const NODE_INDEX: u16 = 32_766;
 const CONTAINER_INDEX: u16 = 500;
@@ -64,6 +64,7 @@ async fn owned_network_setup_and_forwarding_retire_through_the_generation() {
     let executor = create_executor(root.path(), &id).await;
     let network = netns::setup_container_network_with_commands(
         &executor,
+        &batch_directory(root.path()),
         &id,
         NODE_INDEX,
         CONTAINER_INDEX,
@@ -81,12 +82,16 @@ async fn owned_network_setup_and_forwarding_retire_through_the_generation() {
     netns::retire_address_forwarding_with_commands(&cleanup, network.container_ip)
         .await
         .unwrap();
-    netns::teardown_container_network_with_commands(&cleanup, &network)
-        .await
-        .unwrap();
+    netns::teardown_container_network_with_commands(
+        &cleanup,
+        &batch_directory(root.path()),
+        &network,
+    )
+    .await
+    .unwrap();
     cleanup.finish(None).await.unwrap();
     assert!(!network.namespace_path.exists());
-    assert!(!Path::new("/sys/class/net").join(network.host_veth).exists());
+    assert!(!link_exists(&network.host_veth));
     assert_eq!(
         journal(root.path()).inventory().await.unwrap()[0].phase,
         IntentPhase::Retired { exit_code: None }
@@ -126,9 +131,21 @@ async fn killed_network_caller_cannot_publish_a_veth_after_recovered_retirement(
     })
     .await
     .unwrap();
+    // A prefix of the batch ran: the namespace and the veth, but not the
+    // host end's address.
     assert!(planned.namespace_path.exists());
+    assert!(link_exists(&planned.host_veth));
+    assert!(!ip_output(&["-4", "address", "show", "dev", &planned.host_veth]).contains("inet"));
     child.kill().await.unwrap();
     child.wait().await.unwrap();
+    // The killed caller never unlinked its batch file. It stays in the
+    // node's own directory, which Bun clears at startup, not in /tmp.
+    let leftovers = std::fs::read_dir(batch_directory(root.path()))
+        .unwrap()
+        .count();
+    assert_eq!(leftovers, 1);
+    netns::remove_ip_batch_leftovers(&batch_directory(root.path())).unwrap();
+    assert!(!batch_directory(root.path()).exists());
     let journal = journal(root.path());
     let claim = journal
         .claim(&id, journal.observe(&id).await.unwrap())
@@ -140,18 +157,84 @@ async fn killed_network_caller_cannot_publish_a_veth_after_recovered_retirement(
             .unwrap(),
     );
     let cleanup = executor.seal(Duration::from_secs(15)).await.unwrap();
-    netns::teardown_container_network_with_commands(&cleanup, &planned)
-        .await
-        .unwrap();
+    netns::teardown_container_network_with_commands(
+        &cleanup,
+        &batch_directory(root.path()),
+        &planned,
+    )
+    .await
+    .unwrap();
     cleanup.finish(None).await.unwrap();
     std::fs::write(root.path().join("release"), "continue").unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!planned.namespace_path.exists());
-    assert!(!Path::new("/sys/class/net").join(planned.host_veth).exists());
+    assert!(!link_exists(&planned.host_veth));
     assert_eq!(
         journal.inventory().await.unwrap()[0].phase,
         IntentPhase::Retired { exit_code: None }
     );
+}
+
+/// What `ip args…` prints.
+fn ip_output(args: &[&str]) -> String {
+    let output = std::process::Command::new("ip")
+        .args(args)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// The node's private directory for `ip -batch` files, as a runc node
+/// keeps it beside its bundles.
+fn batch_directory(root: &Path) -> std::path::PathBuf {
+    root.join(".ip-batch")
+}
+
+/// A batch that fails part way leaves its prefix, as a sequence of single
+/// commands that failed at the same step did (#2621). Here a link already
+/// holds the veth's name, so the batch makes the namespace and stops at the
+/// veth. Teardown deletes both by name, and nothing is left.
+#[tokio::test]
+#[ignore = "requires root and ip; mutates isolated owned namespaces; run with make test-linux"]
+async fn a_batch_that_fails_part_way_is_torn_down_like_single_commands() {
+    assert!(nix::unistd::geteuid().is_root());
+    let root = tempfile::tempdir().unwrap();
+    let id = InstanceId(format!("rbtest-partial-net-{}", std::process::id()));
+    let _namespaces = TestNamespaces::instance(&id);
+    let planned = netns::planned_container_network(&id, NODE_INDEX, CONTAINER_INDEX).unwrap();
+    ip(&["link", "add", &planned.host_veth, "type", "dummy"]);
+    let executor = create_executor(root.path(), &id).await;
+    let error = netns::setup_container_network_with_commands(
+        &executor,
+        &batch_directory(root.path()),
+        &id,
+        NODE_INDEX,
+        CONTAINER_INDEX,
+        false,
+    )
+    .await
+    .err()
+    .expect("a taken veth name fails the setup");
+    assert!(error.to_string().contains("veth pair"), "{error}");
+    assert!(
+        planned.namespace_path.exists(),
+        "the batch's first line ran"
+    );
+    assert!(
+        !ip_output(&["-n", &format!("rb-{}", id.0), "link", "show", "eth0"]).contains("eth0"),
+        "the batch went past the line that failed"
+    );
+    let cleanup = executor.seal(Duration::from_secs(30)).await.unwrap();
+    netns::teardown_container_network_with_commands(
+        &cleanup,
+        &batch_directory(root.path()),
+        &planned,
+    )
+    .await
+    .unwrap();
+    cleanup.finish(None).await.unwrap();
+    assert!(!planned.namespace_path.exists());
+    assert!(!link_exists(&planned.host_veth));
 }
 
 /// Make network namespace `name` the way `ip netns add` does for a test
@@ -220,19 +303,22 @@ fn a_sweep_releases_the_namespace_of_a_test_that_died() {
     );
 }
 
-struct DelayedVeth {
+/// Runs the host side's `ip -batch` only part way, as a crash inside the
+/// batch leaves it (#2621): its first two lines, the namespace and the veth
+/// pair, and then, once the test releases it, the whole file.
+struct PartlyAppliedBatch {
     executor: ClaimedCommandExecutor,
     root: std::path::PathBuf,
 }
 
-impl RuntimeCommandExecutor for DelayedVeth {
+impl RuntimeCommandExecutor for PartlyAppliedBatch {
     async fn output(&self, program: &str, arguments: &[&str]) -> std::io::Result<CommandOutput> {
-        if program == "ip" && arguments.starts_with(&["link", "add"]) {
+        if program == "ip" && arguments.first() == Some(&"-batch") {
             let ready = self.root.join("ready");
             let release = self.root.join("release");
             let mut gated = vec![
                 "-c",
-                "ready=$1; release=$2; shift 2; touch \"$ready\"; attempts=0; while [ ! -f \"$release\" ]; do attempts=$((attempts+1)); [ \"$attempts\" -le 1000 ] || exit 1; sleep 0.02; done; exec ip \"$@\"",
+                "ready=$1; release=$2; file=$4; shift 2; head -n 2 \"$file\" | ip -batch - || exit 1; touch \"$ready\"; attempts=0; while [ ! -f \"$release\" ]; do attempts=$((attempts+1)); [ \"$attempts\" -le 1000 ] || exit 1; sleep 0.02; done; exec ip \"$@\"",
                 "fixture",
                 ready.to_str().unwrap(),
                 release.to_str().unwrap(),
@@ -253,12 +339,14 @@ async fn owned_network_fixture() {
     };
     let root = std::path::PathBuf::from(root);
     let id = InstanceId(std::env::var("RELIABURGER_NETWORK_ID").unwrap());
-    let executor = DelayedVeth {
+    let batch_directory = batch_directory(&root);
+    let executor = PartlyAppliedBatch {
         executor: create_executor(&root, &id).await,
         root,
     };
     netns::setup_container_network_with_commands(
         &executor,
+        &batch_directory,
         &id,
         NODE_INDEX,
         CONTAINER_INDEX,
@@ -313,10 +401,15 @@ async fn teardown_refuses_unknown_deletion_even_when_resources_currently_appear_
     };
     let network =
         netns::planned_container_network(&InstanceId("no-kernel-effects".into()), 1, 1).unwrap();
+    let root = tempfile::tempdir().unwrap();
     assert!(
-        netns::teardown_container_network_with_commands(&executor, &network)
-            .await
-            .is_err()
+        netns::teardown_container_network_with_commands(
+            &executor,
+            &batch_directory(root.path()),
+            &network
+        )
+        .await
+        .is_err()
     );
 }
 
@@ -557,7 +650,7 @@ fn operator_cidr_reaches_the_api_port_but_not_cluster_ports() {
         operator_cidrs: vec!["198.18.77.2/32".to_string()],
         ..PerimeterConfig::default()
     };
-    let ruleset = generate_ruleset(&config, &ClusterNodes::new()).unwrap();
+    let ruleset = generate_ruleset(&config, &ClusterNodes::new(), &Default::default()).unwrap();
     let mut nft = std::process::Command::new("ip")
         .args(["netns", "exec", &server_ns, "nft", "-f", "-"])
         .stdin(std::process::Stdio::piped())
@@ -829,11 +922,11 @@ fn published_ports_answer_members_only_and_rewrite_only_local_destinations() {
     let config = PerimeterConfig {
         management_port: 29117,
         operator_cidrs: vec![format!("{outsider}/32")],
-        // Ingress, also inside the range, answers everyone.
-        service_ports: vec![29117, 28080],
         ..PerimeterConfig::default()
     };
-    let ruleset = generate_ruleset(&config, &nodes).unwrap();
+    // Only the published port is in the set: ingress, also inside the
+    // range, answers everyone.
+    let ruleset = generate_ruleset(&config, &nodes, &[21000].into()).unwrap();
     let mut nft = std::process::Command::new("ip")
         .args(["netns", "exec", &node_ns, "nft", "-f", "-"])
         .stdin(std::process::Stdio::piped())
@@ -899,5 +992,133 @@ fn published_ports_answer_members_only_and_rewrite_only_local_destinations() {
         "(member→published port, outsider→published port, container→member's port, \
          operator→API port inside the range, \
          stranger→(ingress inside the range, API, published port))"
+    );
+}
+
+/// #2537: the perimeter closes the ports Bun has published and leaves the
+/// rest of `[network] port_range` to whoever listens there. Two workloads'
+/// ports, covered through the real `PublishedPorts` with `nft` inside a
+/// throwaway namespace, answer the cluster member and not the outsider; a
+/// host listener on a port nobody allocated answers both.
+///
+/// Then Bun "crashes": a new `PublishedPorts` starts from nothing, its
+/// allocator holding only the adopted workload's port. Its first rebuild
+/// keeps that port closed and lets the gone workload's port go.
+#[tokio::test]
+#[ignore = "requires root, ip and nft; applies the perimeter ruleset inside isolated namespaces; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
+async fn an_outsider_reaches_an_unused_port_in_the_range_but_not_the_published_ones() {
+    use reliaburger::firewall::published::{Nft, PublishedPorts};
+    use reliaburger::firewall::rules::{ClusterNodes, PerimeterConfig, generate_ruleset};
+    use reliaburger::grill::port::PortAllocator;
+    use std::net::Ipv4Addr;
+
+    assert!(nix::unistd::geteuid().is_root());
+    let pid = std::process::id();
+    let node_ns = format!("rbpub-node-{pid}");
+    let network_ns = format!("rbpub-net-{pid}");
+    let _cleanup = NamespaceCleanup(vec![node_ns.clone(), network_ns.clone()]);
+    let node_link = format!("rbpubn{pid}");
+    let network_link = format!("rbpubc{pid}");
+    for namespace in [&node_ns, &network_ns] {
+        ip(&["netns", "add", namespace]);
+        ip(&["-n", namespace, "link", "set", "lo", "up"]);
+    }
+    ip(&[
+        "link",
+        "add",
+        &node_link,
+        "netns",
+        &node_ns,
+        "type",
+        "veth",
+        "peer",
+        "name",
+        &network_link,
+        "netns",
+        &network_ns,
+    ]);
+    let node = Ipv4Addr::new(198, 18, 79, 1);
+    let member = Ipv4Addr::new(198, 18, 79, 2);
+    let outsider = Ipv4Addr::new(198, 18, 79, 3);
+    ip(&[
+        "-n",
+        &node_ns,
+        "addr",
+        "add",
+        "198.18.79.1/24",
+        "dev",
+        &node_link,
+    ]);
+    for address in ["198.18.79.2/24", "198.18.79.3/24"] {
+        ip(&[
+            "-n",
+            &network_ns,
+            "addr",
+            "add",
+            address,
+            "dev",
+            &network_link,
+        ]);
+    }
+    ip(&["-n", &node_ns, "link", "set", &node_link, "up"]);
+    ip(&["-n", &network_ns, "link", "set", &network_link, "up"]);
+
+    let nft = || {
+        Nft::with_command(
+            ["ip", "netns", "exec", &node_ns, "nft"]
+                .map(String::from)
+                .to_vec(),
+        )
+    };
+    let config = PerimeterConfig::default();
+    let nodes: ClusterNodes = [std::net::IpAddr::V4(member)].into();
+    let render = |ports: &std::collections::BTreeSet<u16>| generate_ruleset(&config, &nodes, ports);
+
+    let allocator = PortAllocator::new(21000, 21003).without_host_probe();
+    let published = PublishedPorts::new(allocator.clone(), nft());
+    published.set_enabled(true);
+    published.rebuild(render).await.unwrap();
+
+    // Two workloads publish their ports: each is covered before its
+    // listener exists, as a launch does.
+    let first = allocator.allocate().await.unwrap();
+    let second = allocator.allocate().await.unwrap();
+    published.cover(first).await.unwrap();
+    published.cover(second).await.unwrap();
+    let unused = (21000..21003)
+        .find(|port| ![first, second].contains(port))
+        .unwrap();
+    greeter(&node_ns, node, first, b'1');
+    greeter(&node_ns, node, second, b'2');
+    // Someone else's service, inside the range, on a port Bun never gave out.
+    greeter(&node_ns, node, unused, b'H');
+
+    let reach = |from: Ipv4Addr| {
+        in_namespace(&network_ns, move || {
+            [first, second, unused].map(|port| greeting_from(from, node, port))
+        })
+    };
+    assert_eq!(
+        (reach(outsider), reach(member)),
+        (
+            [None, None, Some(b'H')],
+            [Some(b'1'), Some(b'2'), Some(b'H')]
+        ),
+        "(outsider, member) → (first published, second published, unused)"
+    );
+
+    // A new Bun after a crash: only the first workload was adopted, so only
+    // its port is reserved. Covering a new port waits for the rebuild, which
+    // renders the adopted port and lets the gone workload's go.
+    let allocator = PortAllocator::new(21000, 21003).without_host_probe();
+    allocator.reserve(first).await.unwrap();
+    let restarted = PublishedPorts::new(allocator.clone(), nft());
+    restarted.set_enabled(true);
+    assert!(restarted.needs_rebuild());
+    assert_eq!(restarted.rebuild(render).await.unwrap(), [first].into());
+    assert_eq!(
+        reach(outsider),
+        [None, Some(b'2'), Some(b'H')],
+        "after the restart's rebuild: (adopted, released, unused)"
     );
 }
