@@ -269,14 +269,14 @@ def journal_check(text):
 def instances_check(instances, want):
     """I7: every desired app has exactly its replica count running, and nothing else of it runs.
 
-    An instance in any state but running or stopped (pending, failed,
-    unhealthy) means the app hasn't settled.
+    An instance in any state but ready or stopped (pending, failed,
+    not-ready) means the app hasn't settled.
     """
     running, other = {}, {}
     for instance in instances:
         app = instance.get("app_name")
         state = instance.get("state")
-        if state == "running":
+        if state == "ready":
             running[app] = running.get(app, 0) + 1
         elif state != "stopped":
             other.setdefault(app, []).append(state)

@@ -21,6 +21,11 @@
 //! council. They change no workload. A person, or a policy an admin wrote,
 //! approves a proposal, and nothing in `relish agent` can approve, reject or
 //! undo directly, so the worst an injected instruction can do is ask.
+//!
+//! [`CHAOS`] is the second, only under `relish mcp --chaos` (#2845): the
+//! fault commands, which change a workload. They're annotated destructive,
+//! so a client asks its person before each call, and the cluster holds them
+//! to the agent rails, under an agent token a person made with `--faults`.
 
 use std::any::TypeId;
 use std::collections::BTreeSet;
@@ -162,6 +167,17 @@ pub fn proposing(command: &str) -> Option<&'static Proposing> {
         .find(|entry| covers(entry.command, command))
 }
 
+/// The commands only `relish mcp --chaos` offers (#2845): they inject and
+/// clear workload faults, under an agent token a person made with
+/// `--faults`. Unlike [`PROPOSING`], they change a workload, so they're
+/// annotated destructive and a client asks its person before each call.
+pub const CHAOS: &[&str] = &["fault inject", "fault clear"];
+
+/// Whether `command` is one of the [`CHAOS`] commands.
+pub fn chaos(command: &str) -> bool {
+    CHAOS.iter().any(|entry| covers(entry, command))
+}
+
 /// Argument values `relish mcp` never passes, and why: `propose apply`
 /// reads a local TOML file, so through MCP it would read any file the
 /// server can.
@@ -273,6 +289,17 @@ pub fn derive_with(
     schema: &dyn Fn(&str) -> Option<Value>,
     propose: bool,
 ) -> Vec<ToolSpec> {
+    derive_selected(tree, schema, propose, false)
+}
+
+/// [`derive_with`], with the [`CHAOS`] commands and the lease tools they
+/// need too when `chaos` is set: `relish mcp --chaos`.
+pub fn derive_selected(
+    tree: clap::Command,
+    schema: &dyn Fn(&str) -> Option<Value>,
+    propose: bool,
+    chaos: bool,
+) -> Vec<ToolSpec> {
     let mut tree = tree;
     // Building copies global flags (`--max-bytes`, `source --offline`) into
     // every subcommand, so each leaf lists all the flags it accepts.
@@ -282,7 +309,12 @@ pub fn derive_with(
     leaves
         .into_iter()
         .filter(|(words, _)| exclusion(&words.join(" ")).is_none())
-        .filter(|(words, _)| propose || proposing(&words.join(" ")).is_none())
+        .filter(|(words, _)| {
+            let name = words.join(" ");
+            // An injection needs a lease, so `--chaos` brings the lease tools.
+            propose || proposing(&name).is_none() || (chaos && covers("lease", &name))
+        })
+        .filter(|(words, _)| chaos || !self::chaos(&words.join(" ")))
         .filter_map(|(words, command)| {
             let name = words.join(" ");
             let data = schema(&name)?;
@@ -332,11 +364,13 @@ fn tool_spec(words: &[String], command: &clap::Command, data: Value) -> ToolSpec
     tool.output_schema = Some(Arc::new(output_schema(data)));
     // A proposing tool writes a council record, never a workload, so it
     // isn't destructive; it isn't read-only or idempotent either.
-    let writes = proposing(&name).is_some_and(|entry| !entry.read_only);
+    // A chaos tool changes a workload: destructive, so a client asks first.
+    let destructive = chaos(&name);
+    let writes = destructive || proposing(&name).is_some_and(|entry| !entry.read_only);
     tool.annotations = Some(
         ToolAnnotations::with_title(format!("relish agent {name}"))
             .read_only(!writes)
-            .destructive(false)
+            .destructive(destructive)
             .idempotent(!writes)
             // The tool's world is this binary and the cluster it points at.
             .open_world(false),
@@ -512,6 +546,11 @@ fn output_schema(data: Value) -> JsonObject {
     };
     let definitions = data.remove("$defs");
     data.remove("$schema");
+    // Only an answer that can carry untrusted text gets the notice (#2829).
+    let untrusted = definitions
+        .as_ref()
+        .and_then(Value::as_object)
+        .is_some_and(|definitions| definitions.contains_key("Untrusted"));
     let mut schema = Map::new();
     if let Some(definitions) = definitions {
         schema.insert("$defs".into(), definitions);
@@ -520,14 +559,12 @@ fn output_schema(data: Value) -> JsonObject {
     schema.insert(
         "description".into(),
         json!(
-            "The relish.agent/v1 envelope. `ok` says whether the command answered: \
+            "The relish.agent/v2 envelope. `ok` says whether the command answered: \
              then `data` is the answer, otherwise `error` says why not."
         ),
     );
-    schema.insert(
-        "properties".into(),
-        json!({
-            "schema": {"const": "relish.agent/v1"},
+    let mut properties = json!({
+            "schema": {"const": "relish.agent/v2"},
             "command": {"type": "string"},
             "ok": {"type": "boolean"},
             "relish": {"type": "object", "description": "The build of relish that answered."},
@@ -536,8 +573,11 @@ fn output_schema(data: Value) -> JsonObject {
             "next": {"type": "array", "description": "Commands worth running next, each with run, why and read_only."},
             "warnings": {"type": "array", "items": {"type": "string"}},
             "error": {"type": "object", "description": "Why the command couldn't answer: code, message, endpoint, status, hint."}
-        }),
-    );
+    });
+    if untrusted && let Some(properties) = properties.as_object_mut() {
+        properties.insert("untrusted_notice".into(), json!({"type": "string"}));
+    }
+    schema.insert("properties".into(), properties);
     schema.insert(
         "required".into(),
         json!(["schema", "command", "ok", "relish"]),
@@ -563,14 +603,16 @@ pub struct Selection {
     pub namespace: Option<String>,
     /// Offer the [`PROPOSING`] tools too: `relish mcp --propose`.
     pub propose: bool,
+    /// Offer the [`CHAOS`] tools and the lease tools: `relish mcp --chaos`.
+    pub chaos: bool,
     /// Every tool's budget when a call names none: `relish mcp
     /// --max-bytes`. [`DEFAULT_MAX_BYTES`] when `None`.
     pub max_bytes: Option<ServerBudget>,
 }
 
 /// What `relish mcp --max-bytes` set: one budget for every tool, or, with
-/// `--max-bytes 0`, each command's own default (24 KiB, 80 KiB for
-/// `guide`, 40 KiB for `schema`), as the Claude Code plugin runs it.
+/// `--max-bytes 0`, each command's own default (24 KiB, 48 KiB for
+/// `schema`), as the Claude Code plugin runs it.
 /// Either way no call gets more than [`MAX_BYTES_CEILING`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerBudget {
@@ -595,7 +637,7 @@ impl ServerBudget {
 /// `relish mcp`'s budget when `--max-bytes` isn't given: 8 KiB, about 2,000
 /// tokens, for every tool.
 ///
-/// The `relish agent` commands default to 24 KiB (80 KiB for `guide`), which
+/// The `relish agent` commands default to 24 KiB, which
 /// a large model reads easily. A small local model copies a schema's
 /// `default` into its calls, and the largest it has seen, so the default is
 /// the budget it sends; at 24 KiB three answers fill an 8K-token window.
@@ -604,7 +646,7 @@ impl ServerBudget {
 pub const DEFAULT_MAX_BYTES: usize = 8 * 1024;
 
 /// The most a `relish mcp` call gets, whatever it asks for: 128 KiB, room
-/// for the whole guide (80 KiB) or the biggest schema (40 KiB), and an
+/// for the biggest schema (48 KiB) and then some, and an
 /// eighth of the megabyte a small model was seen asking for.
 pub const MAX_BYTES_CEILING: usize = 128 * 1024;
 

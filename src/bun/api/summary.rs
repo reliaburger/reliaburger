@@ -103,6 +103,7 @@ pub(super) async fn gather_cluster_summary_for(
     );
     let mut shares = vec![local];
     shares.extend(peers);
+    let permissions = permission_map(state).await;
     let leader = leader.map(|view| {
         let mut view = scope_leader_view(view, auth);
         if let Some(namespace) = namespace {
@@ -111,7 +112,7 @@ pub(super) async fn gather_cluster_summary_for(
         view
     });
     for share in &mut shares {
-        scope_node_summary(share, auth);
+        scope_node_summary(share, auth, &permissions);
         if let Some(namespace) = namespace {
             share.apps.retain(|app| app.namespace == namespace);
         }
@@ -406,23 +407,7 @@ async fn local_app_instances(state: &ApiState) -> Vec<AppInstances> {
         Ok(statuses) => statuses,
         Err(_) => return Vec::new(),
     };
-    let mut apps: std::collections::BTreeMap<(String, String), AppInstances> = Default::default();
-    for status in statuses {
-        let entry = apps
-            .entry((status.namespace.clone(), status.app_name.clone()))
-            .or_insert_with(|| AppInstances {
-                app: status.app_name.clone(),
-                namespace: status.namespace.clone(),
-                running: 0,
-                not_running: 0,
-            });
-        if status.state == "running" {
-            entry.running += 1;
-        } else {
-            entry.not_running += 1;
-        }
-    }
-    apps.into_values().collect()
+    crate::bun::summary::count_app_instances(statuses)
 }
 
 /// The Smoker faults this node holds.
@@ -533,7 +518,9 @@ async fn local_leader_view(state: &ApiState) -> Result<LeaderView, String> {
                 synced_at_unix_seconds: None,
                 error: None,
             },
+            front_door: crate::bun::summary::FrontDoorSection::default(),
             jobs: job_runs(state).await,
+            jobs_trimmed: jobs_trimmed(state).await,
             leases: Vec::new(),
             proposals: Vec::new(),
         });
@@ -556,12 +543,7 @@ async fn local_leader_view(state: &ApiState) -> Result<LeaderView, String> {
     let apps = super::node_info::council_app_evidence(&desired, Some(&live_names));
     let capacity = state.aggregated_rx.as_ref().map(|reports| {
         let reports = reports.borrow();
-        capacity_from_reports(
-            &live_names,
-            &reports,
-            desired.active_upgrade.as_ref(),
-            desired.os_rollout.as_ref(),
-        )
+        capacity_from_reports(&live_names, &reports, &desired.cordons)
     });
     let gitops = GitOpsSection {
         configured: desired.gitops_config.is_some(),
@@ -586,7 +568,9 @@ async fn local_leader_view(state: &ApiState) -> Result<LeaderView, String> {
         apps,
         upgrade_in_progress: desired.active_upgrade.is_some(),
         gitops,
+        front_door: crate::bun::summary::FrontDoorSection::of(&desired.addresses),
         jobs: job_runs(state).await,
+        jobs_trimmed: jobs_trimmed(state).await,
         leases: desired
             .agent_leases
             .live(now)
@@ -597,13 +581,12 @@ async fn local_leader_view(state: &ApiState) -> Result<LeaderView, String> {
 }
 
 /// Each live node's committed resources from its fresh state report, and
-/// whether a bun upgrade or an OS rollout has cordoned it. Nodes with no
+/// every reason the cordon record holds it for (#2106). Nodes with no
 /// fresh report are named, never counted as zero.
 pub(super) fn capacity_from_reports(
     live: &HashSet<String>,
     reports: &crate::reporting::aggregator::AggregatedState,
-    upgrade: Option<&crate::upgrade::types::ClusterUpgradeState>,
-    os_rollout: Option<&crate::os::rollout::OsRollout>,
+    cordons: &crate::cluster::cordon::Cordons,
 ) -> ClusterCapacity {
     let mut capacity = ClusterCapacity::default();
     let mut names: Vec<&String> = live.iter().collect();
@@ -619,7 +602,7 @@ pub(super) fn capacity_from_reports(
             continue;
         };
         let usage = &report.resource_usage;
-        let cordoned_by = crate::bun::summary::Cordon::of_node(name, upgrade, os_rollout);
+        let cordoned_by = cordons.of_node(name);
         capacity.nodes.push(NodeCapacity {
             node: name.clone(),
             cpu_allocated_millicores: u64::from(usage.cpu_used_millicores)
@@ -630,7 +613,7 @@ pub(super) fn capacity_from_reports(
             memory_total_mb: u64::from(usage.memory_total_mb),
             gpu_allocated: usage.gpu_used,
             gpu_total: usage.gpu_total,
-            cordoned: cordoned_by.is_some(),
+            cordoned: !cordoned_by.is_empty(),
             cordoned_by,
         });
     }
@@ -639,24 +622,37 @@ pub(super) fn capacity_from_reports(
 
 /// Every job run and scheduled definition the cluster keeps.
 async fn job_runs(state: &ApiState) -> Vec<JobRun> {
-    use crate::meat::task_array_state::TaskArrayStatus;
     let arrays = crate::bun::task_array_leader::read_task_arrays(state).await;
-    let mut runs = Vec::new();
-    for (id, run) in arrays.jobs().runs() {
-        let Some(record) = arrays.get(id) else {
+    job_runs_in(&arrays)
+}
+
+/// The runs in `arrays`, counted as `relish jobs` lists them: a manifest
+/// (`relish batch submit` with profiles) is one run, whatever its profiles;
+/// every other array (a job's run, or `relish run --batch`) is one; and
+/// every cron definition is a schedule. Counting only job runs left a
+/// finished batch out of `relish status` (#2557, gap 12).
+pub(super) fn job_runs_in(arrays: &crate::meat::task_array_store::TaskArrays) -> Vec<JobRun> {
+    let children: HashSet<u64> = arrays
+        .manifests()
+        .flat_map(|(_, manifest)| manifest.cohorts.iter().map(|(_, id)| *id))
+        .collect();
+    let mut runs: Vec<JobRun> = arrays
+        .manifests()
+        .map(|(_, manifest)| manifest_run(manifest, arrays))
+        .collect();
+    for (id, record) in arrays.iter() {
+        if children.contains(&id) {
             continue;
-        };
+        }
+        let name = arrays
+            .jobs()
+            .run(id)
+            .map_or_else(|| record.name.clone(), |run| run.name.clone());
         let summary = record.state.summary();
-        let state = match summary.status {
-            TaskArrayStatus::Running | TaskArrayStatus::Stopping => JobRunState::Running,
-            TaskArrayStatus::Succeeded => JobRunState::Succeeded,
-            TaskArrayStatus::Failed | TaskArrayStatus::CompletedWithFailures => JobRunState::Failed,
-            TaskArrayStatus::Cancelled => JobRunState::Cancelled,
-        };
         runs.push(JobRun {
-            name: run.name.clone(),
-            namespace: run.namespace.clone(),
-            state,
+            name,
+            namespace: record.namespace.clone(),
+            state: run_state(summary.status),
             tasks_queued: summary.queued,
             tasks_running: summary.held,
             finished_at_unix_seconds: record.terminal_at_epoch_secs,
@@ -679,6 +675,77 @@ async fn job_runs(state: &ApiState) -> Vec<JobRun> {
         });
     }
     runs
+}
+
+fn run_state(status: crate::meat::task_array_state::TaskArrayStatus) -> JobRunState {
+    use crate::meat::task_array_state::TaskArrayStatus;
+    match status {
+        TaskArrayStatus::Running | TaskArrayStatus::Stopping => JobRunState::Running,
+        TaskArrayStatus::Succeeded => JobRunState::Succeeded,
+        TaskArrayStatus::Failed | TaskArrayStatus::CompletedWithFailures => JobRunState::Failed,
+        TaskArrayStatus::Cancelled => JobRunState::Cancelled,
+    }
+}
+
+/// A manifest as one run: running while any profile runs, finished when
+/// the last one does, failed if any failed, cancelled only if all were.
+fn manifest_run(
+    manifest: &crate::meat::task_array_store::TaskManifest,
+    arrays: &crate::meat::task_array_store::TaskArrays,
+) -> JobRun {
+    let mut run = JobRun {
+        name: manifest.name.clone(),
+        namespace: manifest.namespace.clone(),
+        state: JobRunState::Succeeded,
+        tasks_queued: 0,
+        tasks_running: 0,
+        finished_at_unix_seconds: None,
+    };
+    let mut running = false;
+    let mut failed = false;
+    let mut cancelled = true;
+    let mut finished_at = Some(0);
+    for (_, id) in &manifest.cohorts {
+        let Some(record) = arrays.get(*id) else {
+            // A profile not registered yet hasn't finished.
+            running = true;
+            continue;
+        };
+        let summary = record.state.summary();
+        run.tasks_queued += summary.queued;
+        run.tasks_running += summary.held;
+        let state = run_state(summary.status);
+        running |= state == JobRunState::Running;
+        failed |= state == JobRunState::Failed;
+        cancelled &= state == JobRunState::Cancelled;
+        finished_at = finished_at
+            .zip(record.terminal_at_epoch_secs)
+            .map(|(latest, at)| latest.max(at));
+    }
+    run.state = if running {
+        JobRunState::Running
+    } else if failed {
+        JobRunState::Failed
+    } else if cancelled {
+        JobRunState::Cancelled
+    } else {
+        JobRunState::Succeeded
+    };
+    if !running {
+        run.finished_at_unix_seconds = finished_at;
+    }
+    run
+}
+
+/// The namespaces whose runs finished in the last hour may outnumber the
+/// finished runs the store keeps (#2643).
+async fn jobs_trimmed(state: &ApiState) -> Vec<String> {
+    let arrays = crate::bun::task_array_leader::read_task_arrays(state).await;
+    let now = crate::meat::batch_ids::epoch_now_secs();
+    arrays
+        .namespaces_trimmed_since(now.saturating_sub(crate::bun::summary::LAST_HOUR_SECONDS))
+        .into_iter()
+        .collect()
 }
 
 /// Trim the leader's view to what `auth` may see.
@@ -709,19 +776,30 @@ fn scope_leader_view(
 }
 
 /// Trim one node's share to what `auth` may see.
-fn scope_node_summary(share: &mut NodeSummary, auth: Option<&crate::sesame::auth::AuthContext>) {
+///
+/// A fault line stays exactly when `GET /v1/fault` would list the fault:
+/// its scope covers it and its `[permission]` block, if any, grants `fault`
+/// on it (#3019). That narrows an unscoped token with a block too. An app
+/// row holds instance counts, which `GET /v1/status` shows by scope alone,
+/// so the scope alone decides it here as well.
+fn scope_node_summary(
+    share: &mut NodeSummary,
+    auth: Option<&crate::sesame::auth::AuthContext>,
+    permissions: &std::collections::BTreeMap<String, crate::config::PermissionSpec>,
+) {
+    share.faults.retain(|fault| {
+        super::faults::fault_target_visible_to(
+            auth,
+            &fault.target,
+            fault.namespace.as_deref(),
+            permissions,
+        )
+    });
     if crate::sesame::auth::require_unscoped(auth).is_ok() {
         return;
     }
-    let visible = |app: &str, namespace: &str| {
-        crate::sesame::auth::authorize_scoped(auth, app, namespace).is_ok()
-    };
-    share.apps.retain(|app| visible(&app.app, &app.namespace));
-    share.faults.retain(|fault| {
-        fault
-            .namespace
-            .as_deref()
-            .is_some_and(|namespace| visible(&fault.target, namespace))
+    share.apps.retain(|app| {
+        crate::sesame::auth::authorize_scoped(auth, &app.app, &app.namespace).is_ok()
     });
     // Alerts and usage are cluster metrics; `assemble` drops those
     // sections for a scoped token, and these never leave the node.

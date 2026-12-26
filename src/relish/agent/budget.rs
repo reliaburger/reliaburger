@@ -2,10 +2,8 @@
 //!
 //! An agent pays for every byte it reads, and a tool result over about
 //! 10,000 tokens gets a warning in Claude Code, so each command's output has
-//! a ceiling: 24 KiB by default, about 6,000 tokens. `relish agent guide` is
-//! the exception at 80 KiB: it is the one document an agent reads whole, so
-//! its default fits the whole manual chapter. `relish agent schema` gets
-//! 40 KiB, so `schema status` fits whole. When an answer is
+//! a ceiling: 24 KiB by default, about 6,000 tokens. `relish agent schema`
+//! gets 48 KiB, so `schema status` fits whole. When an answer is
 //! bigger, the budget trims `data` rather than cutting the text, so what
 //! comes out is still one valid JSON document in the same shape. Then it says
 //! so: `truncated` is `true`, a warning names each array or string it cut,
@@ -16,19 +14,24 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::envelope::{AgentError, BuildInfo, CommandName, Envelope, ErrorCode, ExitStatus};
+use super::untrusted::{UntrustedNotice, carries_untrusted};
 
 /// The budget when `--max-bytes` isn't given: 24 KiB, for every command
-/// but `guide`.
+/// but `schema`.
 pub const DEFAULT_MAX_BYTES: usize = 24 * 1024;
 
-/// `relish agent guide`'s budget when `--max-bytes` isn't given: 80 KiB,
-/// enough for the whole agent chapter in one call.
-// From 64 KiB: raised, maintainer 8 Nov 2026. Leases and proposals (#1767,
-// #1768) took the chapter past 64 KiB, and the chapter stays whole rather
-// than split. 80 KiB leaves room for the `relish status` work coming next.
-pub const GUIDE_MAX_BYTES: usize = 80 * 1024;
+/// The most `relish agent guide`'s default answer, the agent chapter's
+/// core, may be: 20 KiB, about 5,000 tokens, so it fits the default
+/// budget with room to spare. A test holds the core to it.
+// The guide used to answer with the whole chapter, under its own 80 KiB
+// default (from 64 KiB, 8 Nov 2026). By December the chapter sat within a
+// few bytes of that, every agent-facing change had to trim text to fit, and
+// the benchmark (#1679) showed agents paying for all of it on every turn.
+// So the guide answers with the core and fetches the rest by section
+// (#2819), and its default is the same 24 KiB as everyone else's.
+pub const GUIDE_MAX_BYTES: usize = 20 * 1024;
 
-/// `relish agent schema`'s budget when `--max-bytes` isn't given: 40 KiB.
+/// `relish agent schema`'s budget when `--max-bytes` isn't given: 48 KiB.
 ///
 /// Every `schema` answer carries the envelope's schema (about 8 KiB) beside
 /// the command's, and `relish status`'s is the biggest: the whole cluster
@@ -39,12 +42,14 @@ pub const GUIDE_MAX_BYTES: usize = 80 * 1024;
 // From 32 KiB: the 0.2.8 integration (#1764, #1767) grew the envelope
 // by about 4 KiB of lease and proposal error codes and command names,
 // which took `schema status` to 33,617 bytes.
-pub const SCHEMA_MAX_BYTES: usize = 40 * 1024;
+// From 40 KiB (0.4.1, #1315): the status schema sat 91 bytes under 40 KiB,
+// so every new status field would have hit it; the sidecar counts took
+// `schema status` to 41,253 bytes.
+pub const SCHEMA_MAX_BYTES: usize = 48 * 1024;
 
 /// The budget `command` gets when `--max-bytes` isn't given.
 pub fn default_max_bytes(command: CommandName) -> usize {
     match command {
-        CommandName::Guide => GUIDE_MAX_BYTES,
         CommandName::Schema => SCHEMA_MAX_BYTES,
         _ => DEFAULT_MAX_BYTES,
     }
@@ -156,7 +161,7 @@ pub fn render_expendable<T: Serialize>(
 ) -> Rendered {
     let max_bytes = max_bytes.max(MIN_MAX_BYTES);
     let value = match serde_json::to_value(envelope) {
-        Ok(value) => value,
+        Ok(value) => with_untrusted_notice(value),
         Err(error) => {
             let error = AgentError::new(
                 ErrorCode::Internal,
@@ -197,6 +202,21 @@ pub fn render_expendable<T: Serialize>(
             failure_that_fits(envelope.command(), envelope.relish(), error, max_bytes)
         }
     }
+}
+
+/// `value`, an envelope, with its one `untrusted_notice` when its `data`
+/// carries untrusted text anywhere (#2829).
+pub(super) fn with_untrusted_notice(mut value: Value) -> Value {
+    if !value.get("data").is_some_and(carries_untrusted) {
+        return value;
+    }
+    if let (Value::Object(top), Ok(notice)) = (
+        &mut value,
+        serde_json::to_value(UntrustedNotice::DataNotInstructions),
+    ) {
+        top.insert("untrusted_notice".to_string(), notice);
+    }
+    value
 }
 
 /// A command's output, ready to print, and the exit status to end with.
@@ -985,7 +1005,7 @@ mod tests {
             let text = render_json(&envelope, max_bytes, "relish agent version");
             prop_assert!(text.len() <= max_bytes, "{} > {}", text.len(), max_bytes);
             let value: Value = serde_json::from_str(&text).expect("valid JSON");
-            prop_assert_eq!(&value["schema"], &json!("relish.agent/v1"));
+            prop_assert_eq!(&value["schema"], &json!("relish.agent/v2"));
         }
     }
 

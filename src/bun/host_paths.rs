@@ -10,8 +10,12 @@
 //! even when a listed prefix contains them.
 //!
 //! The check resolves symlinks, and the node then mounts the resolved path
-//! the check approved ([`ApprovedHostPath`]), not the path as written. A
-//! symlink swapped after the check therefore can't redirect the mount (#797).
+//! the check approved ([`ApprovedHostPath`]), not the path as written (#797).
+//! runc mounts it later, so just before each rootful launch the runtime
+//! opens that path without following any symlink and has runc mount what it
+//! opened, through a staging bind mount (`grill::host_mounts`): a symlink
+//! swapped in after the check fails the start instead of redirecting the
+//! mount (#2644).
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -85,6 +89,10 @@ pub struct HostPathPolicy {
     /// source on an NFS server that doesn't answer would (#2335).
     #[cfg(test)]
     stall: Option<std::time::Duration>,
+    /// A gate each check off the runtime waits at before it resolves, for a
+    /// test that decides when a hung source answers.
+    #[cfg(test)]
+    gate: Option<Arc<CheckGate>>,
     /// How many checks off the runtime started a blocking thread.
     #[cfg(test)]
     started: Arc<std::sync::atomic::AtomicUsize>,
@@ -320,8 +328,24 @@ impl HostPathPolicy {
         })
     }
 
-    /// Block for the test stall, if one is set, and count the check. Runs on
-    /// a blocking thread.
+    /// This policy, with every check off the runtime blocking until the
+    /// returned gate opens, as a source on a server that doesn't answer
+    /// would until it comes back. Dropping the gate opens it.
+    #[cfg(test)]
+    pub fn gated(self) -> (Self, CheckGateOpener) {
+        let gate = Arc::new(CheckGate::default());
+        let opener = CheckGateOpener(Arc::clone(&gate));
+        (
+            Self {
+                gate: Some(gate),
+                ..self
+            },
+            opener,
+        )
+    }
+
+    /// Block for the test stall or gate, if one is set, and count the
+    /// check. Runs on a blocking thread.
     fn stall_for_test(&self) {
         #[cfg(test)]
         {
@@ -330,7 +354,54 @@ impl HostPathPolicy {
             if let Some(stall) = self.stall {
                 std::thread::sleep(stall);
             }
+            if let Some(gate) = &self.gate {
+                gate.wait();
+            }
         }
+    }
+}
+
+/// A gate checks off the runtime wait at, opened once by a test
+/// ([`HostPathPolicy::gated`]).
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub struct CheckGate {
+    open: Mutex<bool>,
+    opened: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl CheckGate {
+    fn wait(&self) {
+        // A std mutex and condvar: this runs on a blocking thread.
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*open {
+            open = self
+                .opened
+                .wait(open)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Opens its [`CheckGate`] when told to or when dropped, so a failing test
+/// doesn't leave a blocking thread waiting for ever.
+#[cfg(test)]
+pub struct CheckGateOpener(Arc<CheckGate>);
+
+#[cfg(test)]
+impl CheckGateOpener {
+    /// Let every waiting and later check resolve.
+    pub fn open(&self) {
+        *self.0.open.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.0.opened.notify_all();
+    }
+}
+
+#[cfg(test)]
+impl Drop for CheckGateOpener {
+    fn drop(&mut self) {
+        self.open();
     }
 }
 
@@ -444,11 +515,14 @@ mod tests {
     /// #2335: a check stuck on a source that doesn't answer keeps it
     /// claimed after its caller gave up, and a second check of that source
     /// starts no thread of its own until the first returns.
+    ///
+    /// The check is held until the test opens its gate. A fixed 300 ms
+    /// stall let a runtime starved that long see it answer before the
+    /// caller's 20 ms timeout fired (#2955).
     #[tokio::test]
     async fn a_source_still_being_resolved_starts_no_second_check() {
         let root = tempfile::tempdir().unwrap();
-        let policy = policy(&[root.path()], &root.path().join("volumes"))
-            .stalling(std::time::Duration::from_millis(300));
+        let (policy, gate) = policy(&[root.path()], &root.path().join("volumes")).gated();
         let sources = vec![root.path().join("import")];
         let first = tokio::time::timeout(
             std::time::Duration::from_millis(20),
@@ -476,6 +550,7 @@ mod tests {
         assert_eq!(policy.checks_started(), 1);
 
         // Once the first thread returns, the source can be checked again.
+        gate.open();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while policy.approve_sources_off_runtime(&sources).await.is_err() {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;

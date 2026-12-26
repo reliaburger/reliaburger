@@ -42,8 +42,12 @@ def run_check(*arguments):
     return result.returncode, result.stdout.strip() + result.stderr.strip()
 
 
+# What the apply phase prints when both configs start the staged relish.
+APPLIED_DETAIL = "each config has a reliaburger entry running `relish mcp` (claude-code, codex)"
+
+
 def answer(command, data=None, **extra):
-    value = {"schema": "relish.agent/v1", "command": command, "ok": True,
+    value = {"schema": "relish.agent/v2", "command": command, "ok": True,
              "relish": {"version": "0.0.0"}, "data": data or {}, "truncated": False,
              "next": [], "warnings": []}
     value.update(extra)
@@ -81,7 +85,7 @@ FAKE_SERVER = textwrap.dedent("""\
             result = {"tools": [{"name": "version"}, {"name": "diagnose"}]}
         else:
             name = message["params"]["name"]
-            envelope = {"schema": "relish.agent/v1", "command": name,
+            envelope = {"schema": "relish.agent/v2", "command": name,
                         "ok": name != "fails", "arguments": message["params"]["arguments"]}
             result = {"isError": name == "fails", "content": [{"type": "text", "text": json.dumps(envelope)}]}
             if mode != "text-only":
@@ -212,7 +216,7 @@ class Checks(unittest.TestCase):
         self.assertEqual(run_check("envelope", good, "--command", "context")[0], 0)
         cases = {
             "2 lines on stdout": json.dumps(answer("context")) + "\n{}\n",
-            "ok is not true": json.dumps({"schema": "relish.agent/v1", "command": "context", "ok": False,
+            "ok is not true": json.dumps({"schema": "relish.agent/v2", "command": "context", "ok": False,
                                   "error": {"code": "forbidden", "message": "no"}}),
             "the answer has no next": json.dumps({k: v for k, v in answer("context").items() if k != "next"}),
             "schema": json.dumps(dict(answer("context"), schema="other")),
@@ -378,22 +382,30 @@ class Checks(unittest.TestCase):
                   for name in ("claude-code", "codex")]
         return self.file("setup.json", json.dumps(answer("setup", {"agents": agents, "applied": applied})))
 
-    def configure(self, home):
-        write(home, ".claude.json", {"mcpServers": {"reliaburger": {"command": "relish", "args": ["mcp"]}}})
-        write(home, ".codex/config.toml", '[mcp_servers.reliaburger]\nargs = ["mcp"]\ncommand = "relish"\n')
+    def relish(self):
+        """A stand-in for the staged install's relish, as setup's entries name it."""
+        path = write(self.path, "bin/relish", "#!/bin/sh\n")
+        os.chmod(path, 0o755)
+        return path
+
+    def configure(self, home, command):
+        write(home, ".claude.json", {"mcpServers": {"reliaburger": {"command": command, "args": ["mcp"]}}})
+        write(home, ".codex/config.toml", f'[mcp_servers.reliaburger]\nargs = ["mcp"]\ncommand = "{command}"\n')
 
     def test_setup_previews_then_writes_then_changes_nothing_then_removes(self):
         home = os.path.join(self.path, "home")
         os.mkdir(home)
+        relish = self.relish()
         preview = self.setup_answer("add", False, False)
         self.assertEqual(run_check("setup", preview, "--phase", "preview", "--home", home)[0], 0)
         self.assertEqual(run_check("setup", self.setup_answer("add", True, True), "--phase", "apply",
-                                   "--home", home)[0], 1, "no config files yet")
-        self.configure(home)
+                                   "--home", home, "--relish", relish)[0], 1, "no config files yet")
+        # Setup writes the absolute path of the relish that ran it (#2557).
+        self.configure(home, relish)
         self.assertIn("exists after a preview", run_check("setup", preview, "--phase", "preview",
                                                           "--home", home)[1])
         self.assertEqual(run_check("setup", self.setup_answer("add", True, True), "--phase", "apply",
-                                   "--home", home)[0], 0)
+                                   "--home", home, "--relish", relish)[0], 0)
         self.assertEqual(run_check("setup", self.setup_answer("unchanged", False, True), "--phase", "again",
                                    "--home", home)[0], 0)
         self.assertIn("not unchanged", run_check("setup", self.setup_answer("add", True, True), "--phase",
@@ -404,6 +416,31 @@ class Checks(unittest.TestCase):
         write(home, ".codex/config.toml", "")
         self.assertEqual(run_check("setup", self.setup_answer("remove", True, True), "--phase", "remove",
                                    "--home", home)[0], 0)
+
+    def test_an_entry_through_a_link_to_the_same_relish_passes(self):
+        home = os.path.join(self.path, "home")
+        relish = self.relish()
+        link = os.path.join(self.path, "on-path", "relish")
+        os.makedirs(os.path.dirname(link))
+        os.symlink(relish, link)
+        self.configure(home, link)
+        self.assertEqual(run_check("setup", self.setup_answer("add", True, True), "--phase", "apply",
+                                   "--home", home, "--relish", relish), (0, APPLIED_DETAIL))
+
+    def test_an_entry_for_another_relish_or_a_bare_name_fails(self):
+        # The 0.4.0 gate refused setup's absolute path (#3021); the check
+        # still refuses an entry that wouldn't start the relish under test.
+        home = os.path.join(self.path, "home")
+        relish = self.relish()
+        other = write(self.path, "elsewhere/relish", "#!/bin/sh\n")
+        for command, why in ((other, "not the staged relish"), ("relish", "not an absolute path"),
+                             (os.path.join(self.path, "missing", "relish"), "not the staged relish")):
+            with self.subTest(command=command):
+                self.configure(home, command)
+                status, detail = run_check("setup", self.setup_answer("add", True, True), "--phase", "apply",
+                                           "--home", home, "--relish", relish)
+                self.assertEqual(status, 1)
+                self.assertIn(why, detail)
 
     def test_a_preview_that_writes_fails(self):
         home = os.path.join(self.path, "home")

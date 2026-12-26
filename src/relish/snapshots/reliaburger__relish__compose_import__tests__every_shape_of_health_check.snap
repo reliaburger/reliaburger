@@ -13,7 +13,8 @@ protocol = "http"
 interval = 90
 timeout = 10
 threshold_unhealthy = 3
-initial_delay = 40
+startup_timeout = 310
+restart = false
 
 [app.curl-string]
 image = "ghcr.io/example/admin:2"
@@ -26,6 +27,7 @@ port = 9443
 protocol = "https"
 interval = 30
 timeout = 1
+restart = false
 
 [app.disabled]
 image = "ghcr.io/example/worker:2"
@@ -35,9 +37,34 @@ replicas = 1
 image = "ghcr.io/example/worker:2"
 replicas = 1
 
+[app.postgres]
+image = "postgres:17"
+replicas = 1
+
+[app.postgres.health]
+protocol = "exec"
+command = [
+    "/bin/sh",
+    "-c",
+    "pg_isready -U postgres",
+]
+interval = 5
+threshold_unhealthy = 5
+startup_timeout = 85
+restart = false
+
 [app.redis]
 image = "redis:7"
 replicas = 1
+
+[app.redis.health]
+protocol = "exec"
+command = [
+    "redis-cli",
+    "ping",
+]
+interval = 10
+restart = false
 
 [app.wget-shell]
 image = "nginx:1.27"
@@ -48,6 +75,7 @@ port = 80
 path = "/"
 protocol = "http"
 interval = 30
+restart = false
 
 # --- report ---
 Converted:
@@ -57,6 +85,7 @@ Converted:
   + service/redis → [app.redis]
   + service/disabled → [app.disabled]
   + service/none → [app.none]
+  + service/postgres → [app.postgres]
 
 Approximated (review recommended):
   ~ service/curl-list — healthcheck `curl -fsS http://localhost:8080/health` runs in the container; the node probes HTTP /health on port 8080 instead
@@ -64,9 +93,10 @@ Approximated (review recommended):
   ~ service/wget-shell — healthcheck `wget -q --spider http://127.0.0.1/ || exit 1` runs in the container; the node probes HTTP / on port 80 instead
   ~ service/wget-shell — ports 8081:80: the host port 8081 is not published; inside the cluster call it wget-shell:80, and from outside add [app.wget-shell.ingress] for HTTP
   ~ service/curl-string — healthcheck `curl --fail https://localhost:9443/status` runs in the container; the node probes HTTPS /status on port 9443 instead
+  ~ service/redis — healthcheck `redis-cli ping` runs in the container as an exec health check; like Compose, Reliaburger stops sending it traffic while it fails and doesn't restart it (restart = false)
   ~ service/redis — no ports or expose: Compose let other services reach it on any port, but Reliaburger routes only to an app's `port`, so set [app.redis] port if anything connects to it
   ~ service/disabled — no ports or expose: Compose let other services reach it on any port, but Reliaburger routes only to an app's `port`, so set [app.disabled] port if anything connects to it
   ~ service/none — no ports or expose: Compose let other services reach it on any port, but Reliaburger routes only to an app's `port`, so set [app.none] port if anything connects to it
-
-Dropped (no Reliaburger equivalent):
-  - service/redis healthcheck: `redis-cli ping` runs a command in the container; Reliaburger health checks are HTTP probes from the node, so add [health] path by hand if the app serves one
+  ~ service/postgres — healthcheck interval 2s is shorter than the 5s an exec health check allows; it's 5s
+  ~ service/postgres — healthcheck `pg_isready -U postgres` runs in the container as an exec health check; like Compose, Reliaburger stops sending it traffic while it fails and doesn't restart it (restart = false)
+  ~ service/postgres — no ports or expose: Compose let other services reach it on any port, but Reliaburger routes only to an app's `port`, so set [app.postgres] port if anything connects to it

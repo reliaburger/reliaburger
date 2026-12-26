@@ -28,7 +28,9 @@ fn a_reserved_address_stays_leased_against_other_processes_until_the_test_exits(
     if let Ok(port) = std::env::var(CHILD_PORT) {
         let port: u16 = port.parse().unwrap();
         assert!(
-            PortBlockReservation::try_reserve(port, 1).is_none(),
+            PortBlockReservation::try_reserve(port, 1)
+                .unwrap()
+                .is_none(),
             "another process leased {port} while its holder was still running"
         );
         return;
@@ -61,11 +63,19 @@ fn a_reserved_address_stays_leased_against_other_processes_until_the_test_exits(
 #[test]
 fn reserved_ports_and_blocks_stay_leased_until_the_test_exits() {
     for port in reserve_ports() {
-        assert!(PortBlockReservation::try_reserve(port, 1).is_none());
+        assert!(
+            PortBlockReservation::try_reserve(port, 1)
+                .unwrap()
+                .is_none()
+        );
     }
     let base = reserve_port_block(4);
     for port in base..base + 4 {
-        assert!(PortBlockReservation::try_reserve(port, 1).is_none());
+        assert!(
+            PortBlockReservation::try_reserve(port, 1)
+                .unwrap()
+                .is_none()
+        );
     }
 }
 
@@ -174,6 +184,55 @@ fn a_bun_started_by_the_shared_helpers_uses_the_test_workload_ports() {
     drop(bun);
 }
 
+/// The environment variable that turns this test binary into the child that
+/// tries, under a `$TMPDIR` of its own, to take a port another run holds.
+const OTHER_RUN_CHILD_PORT: &str = "RELIABURGER_TEST_PORTS_OTHER_RUN_PORT";
+
+/// A lease holds against a process whose `$TMPDIR` differs, as another
+/// run's does: each gated `make` target and each leak-guarded run gives its
+/// tests a private `$TMPDIR`. The lease files used to live under `$TMPDIR`
+/// (or `$RELIABURGER_SHARED_TMPDIR`, which only the leak guard set), so two
+/// `make test-cluster` runs side by side each leased from a directory of
+/// their own, handed out the same ports, and one run's node failed to start
+/// with "Address already in use" (#3141).
+#[test]
+fn a_lease_holds_against_a_run_with_another_temporary_directory() {
+    if let Ok(port) = std::env::var(OTHER_RUN_CHILD_PORT) {
+        let port: u16 = port.parse().unwrap();
+        assert!(
+            PortBlockReservation::try_reserve(port, 1)
+                .unwrap()
+                .is_none(),
+            "a run with another $TMPDIR leased {port} while its holder was still running"
+        );
+        return;
+    }
+    let port = reserve_port_block(1);
+    let own_temporary = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "test_ports::a_lease_holds_against_a_run_with_another_temporary_directory",
+            "--nocapture",
+        ])
+        .env(OTHER_RUN_CHILD_PORT, port.to_string())
+        .env("TMPDIR", own_temporary.path())
+        .env_remove("RELIABURGER_SHARED_TMPDIR")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
 /// The first port this host hands out for `bind(0)` and outgoing
 /// connections: Linux's `ip_local_port_range`, or macOS's `portrange`
 /// sysctls (the default range and the "high" one some sockets ask for).
@@ -215,4 +274,70 @@ fn the_lease_range_lies_below_this_hosts_ephemeral_ports() {
         "this host's ephemeral ports start at {first}, inside the lease range {TEST_PORTS:?}"
     );
     assert!(TEST_WORKLOAD_PORTS.end <= first);
+}
+
+/// The in-process wired nodes' agents hand workloads host ports from
+/// `TEST_WORKLOAD_PORTS`, as a test Bun does. They used to take them from
+/// their gossip port + 100 to + 400, inside the lease range, and probe each
+/// one with a bind on `0.0.0.0`: a placement test's agent could hold, for a
+/// moment or (through a child spawned meanwhile, #2597) much longer, a port
+/// another test had leased, and that test's next node failed to start with
+/// "Address already in use" (#3079).
+#[test]
+fn a_wired_nodes_agent_hands_workloads_no_port_from_the_lease_range() {
+    use crate::cluster_support::{PORTS_PER_WIRED_NODE, wired_node_port_allocator};
+    for gossip_port in (TEST_PORTS.start..TEST_PORTS.end - 3 * PORTS_PER_WIRED_NODE).step_by(7) {
+        let shares: Vec<(u16, u16)> = (0..3)
+            .map(|node| {
+                wired_node_port_allocator(gossip_port + node * PORTS_PER_WIRED_NODE).range()
+            })
+            .collect();
+        for &(start, end) in &shares {
+            assert!(
+                TEST_WORKLOAD_PORTS.start <= start && end <= TEST_WORKLOAD_PORTS.end && start < end,
+                "gossip port {gossip_port}'s node hands out {start}..{end}, outside {TEST_WORKLOAD_PORTS:?}"
+            );
+        }
+        // A test's three nodes never hand out the same port.
+        for (index, a) in shares.iter().enumerate() {
+            for b in &shares[index + 1..] {
+                assert!(a.1 <= b.0 || b.1 <= a.0, "{a:?} overlaps {b:?}");
+            }
+        }
+    }
+}
+
+/// `listening_port` stands in for an app on a port of the test's own: leased
+/// for the rest of the test process, and answering on loopback before it
+/// returns. Tests used to share fixed ports such as 8080, and a test lost
+/// its stand-in when the test that bound the port first ended (#3078).
+#[test]
+fn a_listening_port_is_leased_answers_and_is_the_tests_own() {
+    let first = crate::cluster_support::listening_port();
+    let second = crate::cluster_support::listening_port();
+    assert_ne!(first, second);
+    for port in [first, second] {
+        assert!(
+            TEST_PORTS.contains(&port),
+            "{port} is outside {TEST_PORTS:?}"
+        );
+        assert!(
+            PortBlockReservation::try_reserve(port, 1)
+                .unwrap()
+                .is_none(),
+            "{port} isn't leased"
+        );
+        std::net::TcpStream::connect(("127.0.0.1", port))
+            .unwrap_or_else(|error| panic!("nothing answers on {port}: {error}"));
+        // Asking again for a port the test listens on is fine.
+        crate::cluster_support::assert_listening(port);
+    }
+}
+
+/// An app port the test didn't get from `listening_port` is refused at
+/// once, so a fixed port can't creep back into a cluster test (#3078).
+#[test]
+#[should_panic(expected = "listening_port")]
+fn an_app_port_the_test_does_not_listen_on_is_refused() {
+    crate::cluster_support::assert_listening(8080);
 }

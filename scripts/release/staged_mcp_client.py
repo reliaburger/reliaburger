@@ -10,7 +10,7 @@ message a line, so the client needs only the standard library.
 
 It prints one JSON transcript on stdout: the server's `initialize` result,
 the tool names `tools/list` returned, and for each call its name, arguments,
-`isError` and the `relish.agent/v1` envelope it answered with (the
+`isError` and the `relish.agent/v2` envelope it answered with (the
 `structuredContent`). `staged_agent_check.py mcp` judges the transcript.
 
 It exits 0 when the server answered every request, and 1 when it didn't:

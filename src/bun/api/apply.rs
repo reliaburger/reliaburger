@@ -77,6 +77,65 @@ pub(super) const CAPACITY_PROBE_HEADER: &str = "x-reliaburger-capacity-probe";
 /// the same file again is safe, which is what the error says to do.
 pub(super) const APPLY_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The first app in `config` with a `tls = "acme"` route, by name.
+fn first_acme_app(config: &Config) -> Option<&String> {
+    config
+        .app
+        .iter()
+        .filter_map(|(name, spec)| Some((name, spec.ingress.as_ref()?)))
+        .find(|(_, ingress)| {
+            crate::wrapper::types::TlsMode::parse(ingress.tls.as_deref())
+                == Ok(crate::wrapper::types::TlsMode::Acme)
+        })
+        .map(|(name, _)| name)
+}
+
+fn acme_refused(error: String) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": error })),
+    )
+        .into_response()
+}
+
+/// Refuse a `tls = "acme"` route on a standalone node (#1667): it has no
+/// leader to order a certificate. A cluster node checks on the leader
+/// instead ([`acme_refusal_on_leader`]).
+fn acme_refusal_standalone(state: &ApiState, config: &Config) -> Option<Response> {
+    if state.council.is_some() {
+        return None;
+    }
+    let app = first_acme_app(config)?;
+    Some(acme_refused(format!(
+        "app {app:?} has tls = \"acme\", which needs a cluster: a standalone node has no \
+         leader to order certificates"
+    )))
+}
+
+/// Refuse a `tls = "acme"` route when the cluster has no ACME settings
+/// (#1667): no contact means no account, so the route could never get a
+/// certificate. Asked on the leader, after a follower forwards the apply,
+/// so a node with no Raft seat (and so no replica) doesn't refuse every
+/// `acme` route (review M3).
+async fn acme_refusal_on_leader(
+    council: &crate::council::CouncilNode,
+    config: &Config,
+) -> Option<Response> {
+    let app = first_acme_app(config)?;
+    let configured = council
+        .read_desired(|desired| desired.acme.settings.is_some())
+        .await;
+    if configured {
+        return None;
+    }
+    Some(acme_refused(format!(
+        "app {app:?} has tls = \"acme\", but the cluster has no ACME contact. Set \
+         [ingress] acme_contact (and acme_directory for a CA other than Let's Encrypt) \
+         in node.toml on the council nodes and restart them, or run `relish acme --set \
+         node.toml`. Use tls = \"cluster\" meanwhile"
+    )))
+}
+
 pub(super) async fn apply_handler(
     watch: Option<axum::Extension<crate::sesame::auth::CredentialWatch>>,
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
@@ -119,7 +178,7 @@ pub(super) async fn apply_handler(
     // write policies is refused first and their expressions never reach
     // the parser. The same check runs again below for permissions and
     // namespaces.
-    if !config.policy.is_empty()
+    if (!config.policy.is_empty() || !config.address.is_empty())
         && let Err(response) = authorize_operator_policy(&state, auth.as_deref()).await
     {
         return response;
@@ -137,6 +196,10 @@ pub(super) async fn apply_handler(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response();
+    }
+
+    if let Some(refusal) = acme_refusal_standalone(&state, &config) {
+        return refusal;
     }
 
     let rerun_jobs = match headers.get("x-reliaburger-rerun-jobs") {
@@ -199,6 +262,7 @@ pub(super) async fn apply_handler(
             || !config.namespace.is_empty()
             || !config.permission.is_empty()
             || !config.policy.is_empty()
+            || !config.address.is_empty()
             || !config.build.is_empty()
             || config
                 .app
@@ -243,6 +307,7 @@ pub(super) async fn apply_handler(
         if wrong_kind
             || !config.permission.is_empty()
             || !config.policy.is_empty()
+            || !config.address.is_empty()
             || !config.build.is_empty()
         {
             return lease_error_response(crate::testkit::lease::LeaseError::InvalidScope);
@@ -321,6 +386,7 @@ pub(super) async fn apply_handler(
     // affect other tenants.
     let operator_policy = !config.permission.is_empty()
         || !config.policy.is_empty()
+        || !config.address.is_empty()
         || (lease_id.is_none() && !config.namespace.is_empty());
     if operator_policy
         && let Err(response) = authorize_operator_policy(&state, auth.as_deref()).await
@@ -354,6 +420,34 @@ pub(super) async fn apply_handler(
             })),
         )
             .into_response();
+    }
+    // Failover addresses, the same (#2109): a cluster fact, held by a node
+    // the council picks.
+    if !config.address.is_empty() && (!config.job.is_empty() || state.council.is_none()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "addresses apply only to a cluster, in a manifest without jobs"
+            })),
+        )
+            .into_response();
+    }
+    if !config.address.is_empty()
+        && let Some(membership) = &state.membership
+    {
+        let nodes: Vec<(crate::meat::NodeId, std::net::IpAddr)> = membership
+            .read()
+            .await
+            .iter()
+            .map(|member| (member.node_id.clone(), member.address.ip()))
+            .collect();
+        if let Some(clash) = crate::address::types::node_address_clash(&config.address, &nodes) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": clash })),
+            )
+                .into_response();
+        }
     }
 
     // The record of this apply names the manifest's workloads and, when
@@ -473,6 +567,7 @@ pub(super) async fn apply_handler(
             || !config.namespace.is_empty()
             || !config.permission.is_empty()
             || !config.policy.is_empty()
+            || !config.address.is_empty()
             || !config.build.is_empty())
     {
         let response = cluster_apply(
@@ -485,6 +580,7 @@ pub(super) async fn apply_handler(
             capacity_admission.map(|extension| extension.0),
             binder.map(|extension| extension.0),
             auth.map(|extension| extension.0),
+            None,
         )
         .await;
         return crate::sesame::auth::end_with_credential(
@@ -758,10 +854,21 @@ pub(super) async fn cluster_apply(
     capacity_admission: Option<crate::cluster::capacity::CapacityAdmission>,
     binder: Option<ImageBinder>,
     auth: Option<crate::sesame::auth::AuthContext>,
+    revision_fence: Option<RevisionFence>,
 ) -> Response {
     // Follower? Forward to the leader rather than half-failing. The leader
     // binds images: a follower's binder (or lack of one) plays no part.
     if !crate::bun::leadership::leads(&council).await {
+        // A stored-spec change was built from this node's state, and a
+        // forwarded apply would write it without its fence. Its caller
+        // runs it again, and a follower forwards it whole (#2872).
+        if revision_fence.is_some() {
+            return unavailable_response(
+                "leadership moved while the change was being made; nothing was written, run \
+                 it again"
+                    .into(),
+            );
+        }
         let leader_url = match leader_api_url(&state, &council, &caller_headers).await {
             Ok(url) => url,
             Err(refusal) => return refusal.into_response(),
@@ -795,9 +902,12 @@ pub(super) async fn cluster_apply(
                 {
                     builder = builder.header(axum::http::header::CONTENT_TYPE, content_type);
                 }
-                builder
+                let headers = response.headers().clone();
+                let mut relayed = builder
                     .body(axum::body::Body::from_stream(response.bytes_stream()))
-                    .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+                    .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+                carry_leader_audit(&headers, &mut relayed);
+                relayed
             }
             Err(_) => (
                 StatusCode::GATEWAY_TIMEOUT,
@@ -812,6 +922,10 @@ pub(super) async fn cluster_apply(
             )
                 .into_response(),
         };
+    }
+
+    if let Some(refusal) = acme_refusal_on_leader(&council, &config).await {
+        return refusal;
     }
 
     // Permissions and builds may target a namespace an earlier apply
@@ -945,6 +1059,19 @@ pub(super) async fn cluster_apply(
         .iter()
         .map(|resource| crate::lettuce::types::managed_apply_warning(resource))
         .collect();
+    // A failover address no ingress node could hold goes in, with a
+    // warning: a node on its segment may join later (#2109). The leader
+    // knows each ingress node's segments from its renewals.
+    let address_warnings: Vec<String> = if config.address.is_empty() {
+        Vec::new()
+    } else {
+        let contacts = council.address_contacts().lock().await;
+        let reports: Vec<&crate::address::types::HolderReport> = contacts.reports().collect();
+        crate::address::types::off_segment_warnings(&config.address, &reports)
+            .into_iter()
+            .map(|warning| format!("warning: {warning}"))
+            .collect()
+    };
 
     // Someone else's agent lease on an app stops a person's apply, by
     // name, unless they asked to break it (#1686). A test lease's apply
@@ -988,6 +1115,9 @@ pub(super) async fn cluster_apply(
     let lease_state = state.clone();
     let lease_auth = auth.clone();
     tokio::spawn(async move {
+        // Moved in, so a stored-spec change holds its turn until the write
+        // is done (#2872).
+        let revision_fence = revision_fence;
         let mut config = config;
         let filled = admission.filled.iter().map(ToString::to_string);
         let policy_warnings = admission
@@ -997,6 +1127,7 @@ pub(super) async fn cluster_apply(
         for message in owner_notes
             .into_iter()
             .chain(gitops_warnings)
+            .chain(address_warnings)
             .chain(filled)
             .chain(policy_warnings)
             .chain(host_path_notes(&config))
@@ -1076,7 +1207,27 @@ pub(super) async fn cluster_apply(
                 }
                 _ => request.clone(),
             };
+            let write = match &revision_fence {
+                Some(fence) if app_id.as_ref() == Some(&fence.app_id) => fence.wrap(write),
+                _ => write,
+            };
             match council.write_within(APPLY_WRITE_TIMEOUT, write).await {
+                // Another write changed the app between the leader's read
+                // and this write. Writing the spec built from that read
+                // would undo it, so nothing is written (#2872).
+                Ok(crate::council::CouncilResponse::RevisionMoved) => {
+                    let _ = event_tx
+                        .send(ApplyEvent::Error {
+                            status: Some(StatusCode::CONFLICT.as_u16()),
+                            message: format!(
+                                "{describe} changed while this change was being made: another \
+                                 write committed first, and nothing was written; run it again \
+                                 to make the change on the app as it is now"
+                            ),
+                        })
+                        .await;
+                    return;
+                }
                 // A lease was taken, released or broken since the leader
                 // checked: check again, and stop if one is now in the way.
                 Ok(crate::council::CouncilResponse::LeaseGenerationMoved { .. }) => {
@@ -1227,6 +1378,26 @@ pub(super) async fn cluster_apply(
     Sse::new(stream)
         .keep_alive(axum::response::sse::KeepAlive::default())
         .into_response()
+}
+
+/// A stored-spec change's claim on its app (#2872): the revision the
+/// leader built the change from, and its turn on the leader's
+/// stored-spec lock, which is held until the write is done.
+pub(super) struct RevisionFence {
+    pub(super) app_id: crate::meat::AppId,
+    pub(super) revision: String,
+    pub(super) _turn: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl RevisionFence {
+    /// `write`, applied only while the app is still at the revision read.
+    fn wrap(&self, write: crate::council::RaftRequest) -> crate::council::RaftRequest {
+        crate::council::RaftRequest::RevisionFenced {
+            app_id: self.app_id.clone(),
+            revision: self.revision.clone(),
+            change: Box::new(write),
+        }
+    }
 }
 
 /// What `relish apply` says after committing an app whose current spec is
@@ -1654,6 +1825,10 @@ pub(super) fn describe_write(request: &crate::council::types::RaftRequest) -> St
         RaftRequest::TestLeaseNamespaceSpec { name, .. } => {
             format!("leased namespace {name}")
         }
+        RaftRequest::Address(change) => match change.as_ref() {
+            crate::address::AddressChange::Declare { name, .. } => format!("address {name}"),
+            _ => "address".to_string(),
+        },
         _ => "resource".to_string(),
     }
 }
@@ -1697,10 +1872,50 @@ impl IntoResponse for NoLeaderRoute {
     }
 }
 
+/// The address of the client whose request a node forwards to the leader,
+/// so the leader's audit record names who asked rather than the node in
+/// between (#3143). The leader believes it only from a peer whose TLS client
+/// certificate proves it is a node; from anyone else it is ignored.
+pub(crate) const FORWARDED_CLIENT_HEADER: &str = "x-reliaburger-forwarded-client";
+
+/// Set by the leader on its answer to a request a peer node forwarded, once
+/// the leader has recorded the request in its own audit log. Its value names
+/// the leader. The forwarding node then records nothing itself, so the
+/// action is in the trail once (#3143). A client can't use it to hide
+/// anything: the leader's record is already written, and a node reads it
+/// only on the leader's answer, never on a request.
+pub(crate) const LEADER_AUDITED_HEADER: &str = "x-reliaburger-audited-by";
+
+/// A response extension on an answer a node relayed from the leader: the
+/// leader says it recorded the request ([`LEADER_AUDITED_HEADER`]). The
+/// audit layer reads it; it never leaves the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuditedByLeader(pub(crate) String);
+
 /// Mark `request` as forwarded to the leader, so the node that receives it
-/// never forwards it again.
+/// never forwards it again, and pass on the address of the client being
+/// served, for the leader's audit record.
 pub(crate) fn mark_leader_forwarded(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    request.header(LEADER_FORWARDED_HEADER, "1")
+    let request = request.header(LEADER_FORWARDED_HEADER, "1");
+    match crate::bun::audit::caller_address() {
+        Some(client) => request.header(FORWARDED_CLIENT_HEADER, client.to_string()),
+        None => request,
+    }
+}
+
+/// Carry the leader's [`LEADER_AUDITED_HEADER`] from `upstream`, the headers
+/// of its answer, onto `relayed`, the response this node sends its caller,
+/// as an [`AuditedByLeader`] extension. Every relay of a leader's answer to
+/// an audited route calls it.
+pub(crate) fn carry_leader_audit(upstream: &reqwest::header::HeaderMap, relayed: &mut Response) {
+    if let Some(leader) = upstream
+        .get(LEADER_AUDITED_HEADER)
+        .and_then(|value| value.to_str().ok())
+    {
+        relayed
+            .extensions_mut()
+            .insert(AuditedByLeader(leader.to_string()));
+    }
 }
 
 /// The Raft id of the leader to forward a request to, or `None` when no

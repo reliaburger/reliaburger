@@ -655,6 +655,10 @@ relish token rotate <name> [--grace-hours 24]          # New secret; old one wor
 relish token revoke <name>          # Revoke a token by name
 relish join-token create --node-id <id> [--ttl 15m]   # One single-use node-enrolment token
 
+# Managed volumes (#2121)
+relish volumes [-n <ns>] [--orphaned]
+relish volumes delete <app> <mount-path> [-n <ns>] [--node <node>] [--yes]  # Asks first; --yes with -o json or no terminal
+
 # Volume snapshots (Btrfs-backed)
 relish snapshot create <app> [--volume <path>] [--name <name>] [-n <ns>]
 relish snapshot list <app> [-n <ns>]
@@ -705,7 +709,7 @@ relish fault drop <app> <percent> --acknowledge         # Fail percentage of con
 relish fault partition <app> --from <app> --acknowledge # Block traffic between apps
 relish fault dns <app> nxdomain --acknowledge           # DNS resolution failure
 relish fault bandwidth <app> <rate> --acknowledge       # Reserved; rejected until TC ships
-relish fault cpu <app> <percent> --acknowledge          # Consume CPU allocation
+relish fault cpu <app> <percent> --acknowledge          # Cap CPU allocation
 relish fault memory <app> <percent> --acknowledge       # Push memory toward memory.high
 relish fault disk-io <app> <rate> --acknowledge         # Throttle disk I/O
 relish fault kill <instance> --acknowledge              # Kill specific instance
@@ -731,7 +735,7 @@ relish test --filter <groups>               # Run specific test groups
 relish test --parallel <n>                  # Set concurrency level
 relish test --chaos                         # Run chaos suite (interactive confirmation)
 relish test --chaos --yes                   # Non-interactive consent for CI
-relish test --profile <profile>             # development/full-runc/full-apple/process-grill
+relish test --profile <profile>             # development/full-runc/full-apple/process-grill/move
 relish test --timeout <duration>            # Set test timeout
 relish test --output json                   # Machine-readable results
 relish test --namespace <rbtest-name>        # Prefix each case's reserved namespace
@@ -860,7 +864,7 @@ format, it exits with the agent envelope's code: 3 when it couldn't reach or
 authenticate to the cluster (refused connection, DNS, TLS, timeout, 401), 4
 when it was refused (403), 5 for anything else (a 500, an answer it couldn't
 parse). Human output says why on stderr; `-o json` and `-o yaml` print a
-failed envelope (#2013). `-o json` prints the agent envelope (`relish.agent/v1`, command
+failed envelope (#2013). `-o json` prints the agent envelope (`relish.agent/v2`, command
 `status`): `data.verdict`, `data.problems`, `data.lines`, `data.wtf` and
 `data.summary` (the summary endpoint's answer), with `next` steps.
 
@@ -913,16 +917,39 @@ One row per node: `NODE ADDRESS STATE COUNCIL LEADER VERSION CPU MEM DISK
 ALLOCATED`, problems first. `STATE` is the gossip state, with `cordoned` or
 `disk` (disk pressure, 85% or more) added, as in `alive,cordoned`.
 `ALLOCATED` is what the scheduler has placed there (`cpu 75% mem 25%`). Under
-the table, a line names each cordoned node and what cordoned it (the bun
-upgrade or the OS rollout, with the command that shows its progress), and a
+the table, a line names each cordoned node, every reason it's cordoned for
+(an operator, the bun upgrade, the OS rollout or a node-drain fault), who set
+each and when, and the commands that say more, and a
 line names each node that didn't answer and why. `--unhealthy` keeps nodes
 that aren't alive, are cordoned, are under disk pressure or didn't answer.
 `-o json` adds `version`, `cpu_percent`, `memory_percent`, `disk_percent`,
-`allocated`, `cordoned`, `cordoned_by` (`upgrade`, `os_rollout` or null),
-`disk_pressure` and `unanswered` to each node's record. `relish status`
-counts cordons on its `nodes` line by owner (`1 cordoned by the OS
-rollout`), and its JSON carries `cordoned_by_upgrade` and
-`cordoned_by_os_rollout` beside the `cordoned` total.
+`allocated`, `cordoned`, `cordoned_by` (a list of `reason`, `set_by` and `set_at_unix_ms`,
+empty when it isn't cordoned), `disk_pressure` and `unanswered` to each
+node's record. `relish status` counts cordons on its `nodes` line by reason
+(`1 cordoned by the OS rollout`), a node held for two reasons counted under
+both, and its JSON carries `cordoned_by_operator`, `cordoned_by_upgrade`,
+`cordoned_by_os_rollout` and `cordoned_by_fault` beside the `cordoned`
+total. All of it reads the council's one cordon record (#2106).
+
+**`relish cordon <node>`, `relish drain <node>`, `relish drain status <node>`, `relish uncordon <node>`**
+
+The maintenance verbs (#656), all through the leader and all needing an
+unscoped admin. Each takes the node's name as `relish nodes` lists it; a
+name no live node has is refused with the live nodes' names (the `node-N`
+that `relish local` accepts is its own shorthand for its VMs, not a cluster
+name). `cordon` writes the operator's cordon. `drain` cordons the
+node and moves what can move, surging each replica's replacement before it
+stops the old one; `--timeout` (default `30m`) sets when its status turns
+`timed_out`, `--force` stops what can't move and leaves its data, and
+`--no-wait` returns at once. Otherwise it prints a progress line whenever the
+status changes and stops when the node is drained (exit 0), times out, or has
+only blocked work left (both exit 1, the node still cordoned). `drain status`
+lists the replicas moving, blocked (with why), stopped by `--force`, the
+daemon copies that stay, the job runs still holding chunks there, and each
+run whose requeued chunks the node is still stopping, by run id and job
+name. The progress line names those runs too.
+`uncordon` ends the drain and clears the operator's cordon, and says which
+other reason still holds the node, if one does.
 
 **`relish apply <path>`**
 
@@ -1141,7 +1168,10 @@ There is no `--instance` flag and no `--no-follow` (following is opt-in).
 
 Lists the newest events across the cluster, oldest first (D36): the node relish
 talks to merges its own in-memory events with every live member's, through
-`GET /v1/events`, and names any member that didn't answer on stderr. `--app`
+`GET /v1/events`, and names any member that didn't answer on stderr. Each
+event names the node it's about (`node`) and the node that recorded it
+(`recorder`); events in one second sort by recorder, then sequence, so one
+node's keep their order (#3170). `--app`
 and `--severity` (at least `info`, `warning` or `critical`) filter on each
 node, and `--limit` (default 100) counts matching events. `-o json` prints the
 API's answer. It needs an unscoped token. There's no `--follow`; the TUI's
@@ -1266,6 +1296,23 @@ is how `relish agent explain` finds where an id is decided. `relish agent diagno
 finding, gives a caused finding `relish nodes --unhealthy` as its first next
 step, and starts the answer's `next` with the node that causes the most.
 
+Cordons and drains get a check of their own, `cordons` (#656). `wtf` reads
+the cordon record's marks from the leader's capacity view, as `relish nodes`
+does, and each draining node's `DrainStatus` from `GET
+/v1/nodes/{node}/drain`. A cordon, a drain moving work and a drained node are
+OK rows that say so (the check is one of `NOTE_CHECKS`). Three states that
+need a person's decision are warnings on the node: `drain-blocked` (workloads
+that can't move, each with its blocker as the API names it),
+`drain-timed-out` and `drain-forced-stops`. A drain an OS rollout owns
+(#661) raises neither `drain-blocked` nor operator advice: its row says what
+the rollout does next and points at `relish os status`, and
+`drain-timed-out` is raised only when the rollout has paused on it. The same pass in `causes.rs`
+names `drain-forced-stops` as the `cause` (relation `forced_drain`) of the
+`no-backends` and `under-replicated` findings of an app a forced drain
+stopped, and replaces their suggestion with `relish uncordon`; their
+severity doesn't change. `relish agent diagnose` gives all of them `relish
+drain status NODE` as their first next step.
+
 The agent answers that carry text an app wrote (`relish agent logs`,
 `timeline`, `context` and `diagnose`) replace its IP addresses after its
 secrets (#2810). One `Redactor` per answer maps each address to the name of
@@ -1277,6 +1324,19 @@ reports a `redactions` map of rule to count: the secret rules, and
 names them. The detector is the one `relish agent report` uses, so the
 two agree on what an address is. The human `relish logs` and `relish
 timeline` show addresses unchanged.
+
+The envelope is `relish.agent/v2` (#2829). An `untrusted` wrapper is
+`{"origin", "lines"}`, plus `truncated: true` and `line_bytes_max` only
+when something was left out or cut; the item around it names the app,
+namespace and instance. The reminder that the text is data, not
+instructions, is the envelope's `untrusted_notice`, set once by rendering
+when `data` holds any wrapper. In `data` and `error`, an `Option` that's
+`None` is left out rather than `null`, and so is an empty list or map that
+annotates an item (a finding's `details`, `strands`, `events` and `next`, a
+timeline entry's `details`, a decision's `evidence` and `related`); a list
+that is the answer (`findings`, `entries`, `items`) is printed even when
+empty. v1 printed every wrapper whole: in the benchmark the wrappers were a
+third of the agent JSON, and 83% of each was repeated boilerplate.
 
 `--app <app>` scopes the check to a single app for deeper, faster diagnosis. `--watch` runs continuously with 30-second refresh -- useful during deploys or incidents.
 
@@ -1401,7 +1461,12 @@ pointing at `relish apps APP --namespace NS`.
 **One-shot (`-o json`, and agents).** `POST /v1/exec/{app}/{namespace}` with
 `{"command": [...], "instance": "...", "timeout_seconds": N}` answers `200`
 with `{"output", "exit_code"}` whatever the code, and relish exits with that
-code (D34). Only failing to run the command is an HTTP error: `404` when this
+code (D34). A command the runtime couldn't start at all (a missing binary on
+an owned runtime, #2830) still answers `200`, with
+`"start_failure": {"errno": E, "reason": R}` beside the runtime's exit code;
+relish reports it as `ok: false` and exits `127` (ENOENT) or `126`. The field
+is absent for a command that ran. Otherwise only failing to run the command is an
+HTTP error: `404` when this
 node runs no running instance (the message names the node, then the nodes the
 app is placed on or that it's stopped, from its copy of the desired state,
 #2764), `504` when it outlives its limit, `500` otherwise. The
@@ -1438,12 +1503,13 @@ Once upgraded, the socket carries two kinds of message:
 | node → client | binary, first byte `1` | stdout bytes (the terminal's output with `tty`) |
 | node → client | binary, first byte `2` | stderr bytes (never with `tty`) |
 | node → client | text `{"type":"exit","code":C}` | the command exited, after all its output; `code` is `null` when a signal killed it |
+| node → client | text `{"type":"not_started","errno":E,"reason":R}` | the runtime couldn't start the command, so none of it ran (#2830): `errno` is the failed `exec`'s (`2` for ENOENT, `null` for a failure before `exec`) and `reason` its text; sent instead of `exit` |
 | node → client | text `{"type":"error","message":M}` | the session failed or the node ended it; the command has been killed |
 
 Control messages are a tagged serde enum (`bun::exec_wire::ClientControl`
 and `ServerControl`) that refuses unknown types and fields. The node sends
-`started`, then output as the command writes it, then exactly one `exit` or
-`error`, then closes. A client closing the socket, or going away, ends the
+`started`, then output as the command writes it, then exactly one `exit`,
+`not_started` or `error`, then closes. A client closing the socket, or going away, ends the
 session and the node kills the command. So do 30 minutes with no input and
 no output, and the token that opened the session being revoked or expiring
 (`error` says which). Every queue between the command and the socket is
@@ -1690,7 +1756,12 @@ Subsystems tested: scheduling, service discovery, deployments, health checks, se
 `--parallel <n>` controls concurrency. `--filter <groups>` selects specific
 subsystems. `--profile` selects `development`, `full-runc`, `full-apple` or
 `process-grill`; full profiles reject a missing required capability, timeout,
-unknown evidence or unconfirmed cleanup. `--output json` emits the
+unknown evidence or unconfirmed cleanup. `move` (#661) is a conformance
+profile: it runs the `moves` group and judges the run against a versioned
+manifest of required cases (`testkit::conformance::MOVE`, `move/1`), which
+the report's `conformance` section records as `conformant`, `partial` (a
+filtered run) or `not-conformant` with the cases missing or not passed;
+only `conformant` exits zero. `--output json` emits the
 schema-versioned report for CI. `--timeout <duration>` sets one inherited
 deadline per case.
 

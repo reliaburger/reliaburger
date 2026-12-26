@@ -59,6 +59,8 @@ async fn upgraded_ingress_connection_retires_and_a_new_connection_still_works() 
                     websocket: Some(true),
                     rate_limit_rps: None,
                     rate_limit_burst: None,
+                    idle_timeout: None,
+                    max_request_body: None,
                 },
             )]),
         )
@@ -93,13 +95,12 @@ async fn upgraded_ingress_connection_retires_and_a_new_connection_still_works() 
     tasks.spawn(async move { proxy.serve().await.unwrap() });
     let mut roots = rustls::RootCertStore::empty();
     roots.add(certificate).unwrap();
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let config =
+        rustls::ClientConfig::builder_with_provider(Arc::new(reliaburger::tls_provider::ring()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let mut stream = connector
         .connect(
@@ -118,7 +119,9 @@ async fn upgraded_ingress_connection_retires_and_a_new_connection_still_works() 
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(3601)).await;
     tokio::time::resume();
-    let result = tokio::time::timeout(Duration::from_secs(1), stream.read_u8()).await;
+    // A hang guard: once the lifetime has passed, the proxy closes the stream
+    // or never does (#2955).
+    let result = tokio::time::timeout(Duration::from_secs(10), stream.read_u8()).await;
     assert!(
         result.is_ok(),
         "an upgraded stream must retire within the connection lifetime"

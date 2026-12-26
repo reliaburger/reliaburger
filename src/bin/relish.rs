@@ -234,6 +234,14 @@ struct SetupOptions {
         conflicts_with_all = ["quickstart", "advertise", "api_port", "ingress_port", "development_binaries", "release_mirror"]
     )]
     remove: bool,
+    /// Trust a --ssh machine's SSH host key the first time this computer
+    /// meets it, and record it in your known_hosts (OpenSSH's
+    /// StrictHostKeyChecking=accept-new). Only a machine with no recorded
+    /// key: a key that changed since it was recorded is still refused, and so
+    /// is a known machine's key of another type. The report lists each
+    /// fingerprint: compare them with the machines' consoles.
+    #[arg(long, requires = "ssh", conflicts_with = "quickstart")]
+    accept_new_host_keys: bool,
 
     /// Accept the default answer to every question (non-interactive).
     #[arg(long)]
@@ -306,7 +314,7 @@ struct TestOptions {
     /// Confirm real fault injection without granting server authority.
     #[arg(long, requires = "chaos")]
     yes: bool,
-    /// Acceptance profile: development, full-runc, full-apple, process-grill.
+    /// Acceptance profile: development, full-runc, full-apple, process-grill, or move (conformance).
     #[arg(long, default_value = "development")]
     profile: String,
     /// Readable rbtest-* prefix; each case receives a unique suffix.
@@ -444,6 +452,15 @@ struct MetricsOptions {
     /// How far back to look (e.g. "90s", "15m", "1h").
     #[arg(long, default_value = "15m")]
     since: String,
+    /// A histogram percentile to show, from 0 to 1 (0.99 is p99).
+    /// Repeat for several; the default is p50, p95 and p99.
+    #[arg(long = "quantile", value_name = "Q", value_parser = reliaburger::relish::metrics_cmd::parse_quantile)]
+    quantile: Vec<f64>,
+    /// Latency against load: the window's whole minutes grouped by request
+    /// rate, with p50 and p99 for each rate band, from the app's latency
+    /// histogram (or the one `--name` names).
+    #[arg(long)]
+    by_load: bool,
 }
 
 // `relish init`, boxed to keep the generated `Command` parser
@@ -626,9 +643,10 @@ struct FaultDiskIoArgs {
 struct FaultCpuArgs {
     /// Target service name.
     target: String,
-    /// CPU consumption percentage (e.g. "50%").
+    /// Share of the service's CPU to take away (e.g. "50%" leaves it half).
     percentage: String,
-    /// Number of cores to stress.
+    /// Cores the percentage is counted from (default: as many as the
+    /// service has).
     #[arg(long)]
     cores: Option<u32>,
     /// Fault duration (default: 10m).
@@ -803,12 +821,13 @@ enum Command {
     /// Search exported Parquet log archives with SQL.
     #[command(name = "logs-search")]
     LogsSearch {
-        /// Path to exported Parquet directory.
+        /// An exported Parquet directory, or an s3:// or gs:// URL read with
+        /// this environment's credentials (AWS_* or GOOGLE_*).
         source: String,
         /// SQL query against the `logs` table.
         sql: String,
     },
-    /// Show every workload on every node, with its latest CPU, memory and CPU throttling.
+    /// Show every workload on every node, with its latest CPU, memory, CPU throttling and request rate beside p50 and p99.
     Top,
     /// Show an app's own Prometheus metrics, scraped by the nodes running it.
     ///
@@ -978,6 +997,52 @@ enum Command {
         #[arg(long)]
         unhealthy: bool,
     },
+    /// Keep new work off a node; what it already runs stays.
+    Cordon {
+        /// The node, as `relish nodes` names it.
+        node: String,
+    },
+    /// Empty a node for maintenance: cordon it, move what can restart
+    /// elsewhere, and name what can't.
+    ///
+    /// Each replica's replacement starts on another node before the old
+    /// one stops, so no app drops below its replica count less its
+    /// `max_unavailable`. An app whose data is on the node (a managed
+    /// volume or a host path) blocks the drain by name; `--force` stops it
+    /// and leaves its data where it is. Waits until the node is drained,
+    /// the timeout passes or only blocked work is left; only a drained
+    /// node exits 0. The node stays cordoned until `relish uncordon`. With
+    /// `--move-volumes`, apps with a managed volume move cold instead of
+    /// blocking it.
+    #[command(args_conflicts_with_subcommands = true, arg_required_else_help = true)]
+    Drain {
+        #[command(subcommand)]
+        action: Option<DrainAction>,
+        /// The node to drain.
+        node: Option<String>,
+        /// How long the drain may take before it counts as timed out (30m,
+        /// 1h, 90s). A timed-out drain leaves the node cordoned and stops
+        /// nothing.
+        #[arg(long, default_value = "30m")]
+        timeout: String,
+        /// Stop the workloads that can't move, leaving their data on the
+        /// node. They stay stopped until `relish uncordon`.
+        #[arg(long)]
+        force: bool,
+        /// Start the drain and return without following it.
+        #[arg(long)]
+        no_wait: bool,
+        /// Move apps with a managed volume cold: each stops, its volume
+        /// travels to another node, and it starts there (#657). Without it
+        /// they block the drain. A host path still blocks it.
+        #[arg(long)]
+        move_volumes: bool,
+    },
+    /// Put a node back into service: end its drain and clear your cordon.
+    Uncordon {
+        /// The node.
+        node: String,
+    },
     /// Permanently retire a stopped or fenced node; return requires fresh enrolment.
     DecommissionNode {
         /// Old cluster identity to retire permanently.
@@ -1005,7 +1070,8 @@ enum Command {
         #[arg(long)]
         namespace: Option<String>,
     },
-    /// Show ingress routing table.
+    /// Show the ingress routing table as the answering node serves it,
+    /// with each route's request body limit there.
     Routes,
     /// Inject faults for chaos testing (Smoker).
     Fault {
@@ -1021,6 +1087,18 @@ enum Command {
     /// What changed in a window, newest first: events (with the decisions
     /// they record), the audit log and an app's deploys.
     Timeline(Box<reliaburger::relish::agent::timeline::TimelineArgs>),
+    /// List the managed volumes on every node and whether an app still
+    /// claims each, or remove one that no app does.
+    Volumes {
+        #[command(subcommand)]
+        action: Option<VolumesAction>,
+        /// Only this namespace.
+        #[arg(short = 'n', long)]
+        namespace: Option<String>,
+        /// Only volumes no app claims.
+        #[arg(long)]
+        orphaned: bool,
+    },
     /// Manage volume snapshots (Btrfs-backed volumes only).
     Snapshot {
         #[command(subcommand)]
@@ -1204,6 +1282,17 @@ enum Command {
         #[command(subcommand)]
         action: GitopsAction,
     },
+    /// Show the cluster's ACME directory, contact and account, and each
+    /// `tls = "acme"` host's certificate dates and last failure (no keys),
+    /// or change the settings: with --set, replace them from a TOML file's
+    /// `[ingress]` section (admin only).
+    Acme {
+        /// A TOML file with an `[ingress]` section naming `acme_contact`,
+        /// such as a node's `node.toml`. Its `acme_ca_root` is read here and
+        /// sent as PEM.
+        #[arg(long, value_name = "FILE")]
+        set: Option<PathBuf>,
+    },
     /// List, take, renew, release or break leases on apps and namespaces,
     /// which keep agents and people from changing the same thing at once.
     Lease {
@@ -1228,6 +1317,29 @@ enum Command {
     Policy {
         #[command(subcommand)]
         action: PolicyAction,
+    },
+    /// Move one replica of an app, and its volumes, to another node (admin
+    /// only): it stops on its node and starts fresh on the target, keeping
+    /// its name, service and DNS. `move status` follows moves, `move cancel`
+    /// stops one before it activates.
+    #[command(args_conflicts_with_subcommands = true)]
+    Move {
+        #[command(subcommand)]
+        action: Option<MoveAction>,
+        /// The app, as NAMESPACE/APP (or APP in `default`).
+        target: Option<String>,
+        /// The node to move the replica to.
+        #[arg(long)]
+        to: Option<String>,
+        /// Which replica, by ordinal; may be left out when the app has one.
+        #[arg(long)]
+        replica: Option<u32>,
+    },
+    /// The cluster's failover addresses: who holds each, and moving or
+    /// removing one.
+    Addresses {
+        #[command(subcommand)]
+        action: Option<AddressesAction>,
     },
     /// Back up the cluster's root CA, check the backup, and rotate intermediates.
     Ca {
@@ -1292,12 +1404,20 @@ enum Command {
         /// spike-signing-key.pub.pem.
         #[arg(long, value_name = "PEM")]
         key: Option<PathBuf>,
-        /// Install again on machines that installed from here already.
+        /// Install again on machines that installed from here already,
+        /// once each in this run. A machine an earlier --reinstall run
+        /// installed in the last 24 hours gets exit instead, so starting
+        /// the same command again doesn't wipe and reinstall it twice.
         #[arg(long)]
         reinstall: bool,
+        /// With --reinstall, install again on the machines an earlier
+        /// --reinstall run installed in the last 24 hours too.
+        #[arg(long, requires = "reinstall")]
+        reinstall_again: bool,
         /// Wipe this machine's disk without asking if it isn't blank
-        /// (repeat for more). Other used disks are wiped only after a yes
-        /// at this terminal; with no terminal, they're left alone.
+        /// (repeat for more), unless it holds a node's data. Other used
+        /// disks, and a node's, are wiped only after a yes at this
+        /// terminal; with no terminal, they're left alone.
         #[arg(long = "wipe", value_name = "MAC", value_parser = parse_mac)]
         wipe: Vec<reliaburger::relish::netboot::MacAddress>,
         /// Which iPXE build PXE firmware gets: snp drives the network card
@@ -1638,8 +1758,13 @@ enum TokenAction {
         /// How long the agent token lives, e.g. 8h (at most 168h).
         #[arg(long, requires = "agent", value_parser = parse_agent_token_ttl)]
         ttl: Option<std::time::Duration>,
+        /// Let the agent token inject and clear workload faults in its
+        /// namespaces, under the agent rails (needs --agent, --role deployer
+        /// and --namespaces).
+        #[arg(long, requires_all = ["agent", "namespaces"])]
+        faults: bool,
     },
-    /// List all API tokens with their scope, expiry and last use.
+    /// List all API tokens with their scope, expiry, last use and fault grant.
     List,
     /// Revoke an API token by name.
     Revoke {
@@ -1713,9 +1838,9 @@ enum ClusterAction {
         #[arg(required = true, value_parser = parse_machine)]
         machines: Vec<(String, std::net::IpAddr)>,
     },
-    /// Write the cluster's apps, scheduled jobs, namespaces, permissions
-    /// and policies as `relish apply` TOML, to carry them to a fresh
-    /// cluster. Changes nothing on the cluster, and says what it left out.
+    /// Write the cluster's apps, scheduled jobs, namespaces, permissions,
+    /// policies and failover addresses as `relish apply` TOML, to carry
+    /// them to a fresh cluster. Changes nothing on the cluster, and says what it left out.
     ///
     /// It needs an Admin token for the whole cluster, and a cluster: a
     /// standalone node has nothing to export. To carry secrets, make a key
@@ -1845,7 +1970,12 @@ enum OsAction {
         set: Option<PathBuf>,
     },
     /// Carry on with a paused rollout, retrying the node that stopped it.
-    Resume,
+    Resume {
+        /// Reboot this node without waiting on its stalled drain any more:
+        /// what still runs there goes down with the node. Audited.
+        #[arg(long, value_name = "NODE")]
+        skip_drain: Option<String>,
+    },
     /// Stop the rollout; nodes keep the version they're on.
     Abort,
     /// Where each appliance sends its kernel and boot logs over UDP, or
@@ -1970,6 +2100,7 @@ async fn netboot(
     duration: std::time::Duration,
     key: Option<PathBuf>,
     reinstall: bool,
+    reinstall_again: bool,
     wipe: Vec<reliaburger::relish::netboot::MacAddress>,
     ipxe: reliaburger::relish::netboot::IpxeBuild,
     dhcp: reliaburger::relish::netboot::DhcpSetup,
@@ -1992,6 +2123,7 @@ async fn netboot(
         duration,
         keys,
         reinstall,
+        reinstall_again,
         wipe,
         ipxe,
         dhcp,
@@ -2062,6 +2194,16 @@ fn parse_join_token_ttl(value: &str) -> Result<u64, String> {
         return Err("TTL must be between 1s and 1h".to_string());
     }
     Ok(seconds)
+}
+
+#[derive(Subcommand)]
+enum DrainAction {
+    /// Where a node's drain stands: what's moving, what blocks it, what a
+    /// forced drain stopped, and the job work it waits for.
+    Status {
+        /// The node.
+        node: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2141,6 +2283,49 @@ enum GitopsAction {
     /// Turn GitOps off for the whole cluster (admin only; audited). What
     /// GitOps wrote stays in place.
     Disable,
+}
+
+#[derive(Subcommand)]
+enum MoveAction {
+    /// One move, or every move the cluster keeps, newest first. Leads with
+    /// the outcome: source, target, phase and what's unresolved.
+    Status {
+        /// The move's id, such as m3.
+        id: Option<String>,
+    },
+    /// Cancel a move before it activates (admin only): the replica stays
+    /// on its source. After activation the target's copy is the current
+    /// one, and the council refuses.
+    Cancel {
+        /// The move's id, such as m3.
+        id: String,
+    },
+    /// Release a move's hold on its replica after it activated (admin
+    /// only): one that needs recovery, or one waiting on its target. The
+    /// replica stays where it's placed and is scheduled as usual from then
+    /// on.
+    Resolve {
+        /// The move's id, such as m3.
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum AddressesAction {
+    /// Hand an address over to another node (admin only), gracefully:
+    /// the holder drains, gives it up, and the leader grants it on.
+    Move {
+        /// The address's name.
+        name: String,
+        /// The node to hand it to; the best eligible node when left out.
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Remove an address (admin only). Its holder gives it up first.
+    Remove {
+        /// The address's name.
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2606,6 +2791,30 @@ enum DevAction {
 }
 
 #[derive(Subcommand)]
+enum VolumesAction {
+    /// Remove one managed volume, and its data, for good, after asking.
+    /// Refused while an app is placed with it or waits to start on it; a
+    /// stopped app's volume may go, and the app then starts on an empty one.
+    Delete {
+        /// The app the volume was made for.
+        app: String,
+        /// The volume's container mount path, exactly as `relish volumes`
+        /// lists it (e.g. /data). No patterns.
+        volume: String,
+        /// Namespace (default: "default").
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+        /// The node that holds the copy to remove. Needed when several
+        /// nodes hold one; otherwise found from `relish volumes`.
+        #[arg(long)]
+        node: Option<String>,
+        /// Don't ask first (required with -o json or without a terminal).
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum SnapshotAction {
     /// Snapshot an app's managed volumes.
     Create {
@@ -2713,7 +2922,7 @@ enum FaultAction {
         #[command(flatten)]
         targeting: reliaburger::relish::fault::FaultTargeting,
     },
-    /// Consume CPU in a service's cgroup.
+    /// Cap a service's CPU, so it gets less than it's entitled to.
     Cpu(Box<FaultCpuArgs>),
     /// Push memory usage toward a service's limit.
     Memory {
@@ -2854,7 +3063,8 @@ async fn main() -> ExitCode {
             Err(error) => Err(error),
             Ok(source) if wait => {
                 use reliaburger::relish::apply_wait;
-                let timeout = timeout.unwrap_or(apply_wait::DEFAULT_TIMEOUT);
+                // Without --timeout the wait outlives the slowest app's
+                // rollout (apply_wait::default_timeout).
                 // Like `status`: a failure exits 3, 4 or 5, never 1, which
                 // means "applied, not ready in time".
                 return match apply_wait::run(&source, cli.output, break_lease, timeout).await {
@@ -2961,12 +3171,16 @@ async fn main() -> ExitCode {
                 ref namespace,
                 ref name,
                 ref since,
+                ref quantile,
+                by_load,
             } = *options;
             reliaburger::relish::metrics_cmd::metrics(
                 app,
                 namespace,
                 name.as_deref(),
                 since,
+                quantile,
+                by_load,
                 cli.output,
             )
             .await
@@ -3100,6 +3314,37 @@ async fn main() -> ExitCode {
         Command::Nodes { unhealthy } => {
             reliaburger::relish::nodes_cmd::run(unhealthy, cli.output).await
         }
+        Command::Cordon { node } => reliaburger::relish::drain_cmd::cordon(&node, cli.output).await,
+        Command::Uncordon { node } => {
+            reliaburger::relish::drain_cmd::uncordon(&node, cli.output).await
+        }
+        Command::Drain {
+            action: Some(DrainAction::Status { node }),
+            ..
+        } => reliaburger::relish::drain_cmd::status(&node, cli.output).await,
+        Command::Drain {
+            action: None,
+            node,
+            timeout,
+            force,
+            no_wait,
+            move_volumes,
+        } => match (node, reliaburger::relish::fault::parse_duration(&timeout)) {
+            (None, _) => Err(reliaburger::relish::RelishError::InvalidArgument {
+                argument: "node".into(),
+                reason: "name the node to drain: relish drain <node>".into(),
+            }),
+            (Some(_), Err(error)) => Err(error),
+            (Some(node), Ok(timeout)) => {
+                let options = reliaburger::relish::drain_cmd::DrainOptions {
+                    timeout,
+                    force,
+                    no_wait,
+                    move_volumes,
+                };
+                reliaburger::relish::drain_cmd::drain(&node, &options, cli.output).await
+            }
+        },
         Command::DecommissionNode {
             node_id,
             workloads_stopped,
@@ -3170,6 +3415,43 @@ async fn main() -> ExitCode {
             ref namespace,
         } => commands::resolve(name, namespace.as_deref(), cli.output).await,
         Command::Routes => commands::routes(cli.output).await,
+        Command::Volumes {
+            action: None,
+            ref namespace,
+            orphaned,
+        } => {
+            reliaburger::relish::volumes_cmd::list(
+                &reliaburger::relish::volumes_cmd::VolumesArgs {
+                    namespace: namespace.clone(),
+                    orphaned,
+                },
+                cli.output,
+            )
+            .await
+        }
+        Command::Volumes {
+            action:
+                Some(VolumesAction::Delete {
+                    ref app,
+                    ref volume,
+                    ref namespace,
+                    ref node,
+                    yes,
+                }),
+            ..
+        } => {
+            reliaburger::relish::volumes_cmd::delete(
+                &reliaburger::relish::volumes_cmd::DeleteArgs {
+                    app: app.clone(),
+                    namespace: namespace.clone(),
+                    path: volume.clone(),
+                    node: node.clone(),
+                    yes,
+                },
+                cli.output,
+            )
+            .await
+        }
         Command::Snapshot { ref action } => match action {
             SnapshotAction::Create {
                 app,
@@ -3631,6 +3913,8 @@ async fn main() -> ExitCode {
                 .map_err(Into::into)
                 .and_then(|report| reliaburger::relish::output::print_output(&report, cli.output)),
         },
+        Command::Acme { set: None } => commands::acme_status(cli.output).await,
+        Command::Acme { set: Some(path) } => commands::acme_set(&path, cli.output).await,
         Command::Gitops { action } => match &action {
             GitopsAction::Status => commands::gitops_status(cli.output).await,
             GitopsAction::Set { path } => commands::gitops_set(path, cli.output).await,
@@ -3670,6 +3954,48 @@ async fn main() -> ExitCode {
                 LeaseAction::Break { target } => lease_cmd::lease_break(target, cli.output).await,
             }
         }
+        Command::Move {
+            action,
+            target,
+            to,
+            replica,
+        } => match (&action, target.as_deref(), to.as_deref()) {
+            (Some(MoveAction::Status { id }), _, _) => {
+                reliaburger::relish::move_cmd::move_status(id.as_deref(), cli.output).await
+            }
+            (Some(MoveAction::Cancel { id }), _, _) => {
+                reliaburger::relish::move_cmd::move_cancel(id, cli.output).await
+            }
+            (Some(MoveAction::Resolve { id }), _, _) => {
+                reliaburger::relish::move_cmd::move_resolve(id, cli.output).await
+            }
+            // Only cold moves exist, so there's no --mode to pick one.
+            (None, Some(target), Some(to)) => {
+                reliaburger::relish::move_cmd::move_request(
+                    target,
+                    to,
+                    replica,
+                    reliaburger::moves::MoveMode::Cold,
+                    cli.output,
+                )
+                .await
+            }
+            (None, _, _) => Err(reliaburger::relish::RelishError::InvalidArgument {
+                argument: "TARGET".into(),
+                reason: "name the app and where it goes: relish move NAMESPACE/APP --to NODE"
+                    .into(),
+            }),
+        },
+        Command::Addresses { action } => match &action {
+            None => reliaburger::relish::addresses_cmd::addresses_list(cli.output).await,
+            Some(AddressesAction::Move { name, to }) => {
+                reliaburger::relish::addresses_cmd::addresses_move(name, to.as_deref(), cli.output)
+                    .await
+            }
+            Some(AddressesAction::Remove { name }) => {
+                reliaburger::relish::addresses_cmd::addresses_remove(name, cli.output).await
+            }
+        },
         Command::Policy { action } => match &action {
             PolicyAction::List => reliaburger::relish::policy_cmd::policy_list(cli.output).await,
             PolicyAction::Audit => reliaburger::relish::policy_cmd::policy_audit(cli.output).await,
@@ -3804,6 +4130,7 @@ async fn main() -> ExitCode {
                 inherit_permissions,
                 agent,
                 ttl,
+                faults,
             } => {
                 use reliaburger::relish::client::{TokenLifetime, TokenRequest};
                 let split = |list: &Option<String>| {
@@ -3825,6 +4152,7 @@ async fn main() -> ExitCode {
                         lifetime,
                         inherit_permissions: *inherit_permissions,
                         agent: *agent,
+                        faults: *faults,
                     },
                     cli.output,
                 )
@@ -4012,6 +4340,7 @@ async fn main() -> ExitCode {
             duration,
             key,
             reinstall,
+            reinstall_again,
             wipe,
             ipxe,
             mode_dhcp_proxy,
@@ -4032,6 +4361,7 @@ async fn main() -> ExitCode {
                 duration,
                 key,
                 reinstall,
+                reinstall_again,
                 wipe,
                 ipxe,
                 dhcp,
@@ -4070,7 +4400,9 @@ async fn main() -> ExitCode {
             OsAction::Settings { set: Some(path) } => {
                 reliaburger::relish::os::set_settings(&path, cli.output).await
             }
-            OsAction::Resume => reliaburger::relish::os::resume(cli.output).await,
+            OsAction::Resume { skip_drain } => {
+                reliaburger::relish::os::resume(skip_drain.as_deref(), cli.output).await
+            }
             OsAction::Abort => reliaburger::relish::os::abort(cli.output).await,
             OsAction::BootLogs { to, off, nodes } => {
                 reliaburger::relish::os::boot_logs(
@@ -4291,6 +4623,7 @@ async fn main() -> ExitCode {
                 timings,
                 profile,
                 remove,
+                accept_new_host_keys,
                 yes,
                 ref dir,
                 ref release_url,
@@ -4311,37 +4644,29 @@ async fn main() -> ExitCode {
                         name: name.unwrap_or_else(|| "servers".into()),
                         targets,
                         confirmed: yes,
+                        accept_new_host_keys,
                         output: cli.output,
                     })
                     .await,
                 );
             }
             if let Some(machines) = ssh {
-                let run = async {
-                    let targets = reliaburger::relish::quickstart::ssh::parse_targets(&machines)?;
-                    let advertise = advertise
-                        .iter()
-                        .flat_map(|list| list.split(','))
-                        .map(str::parse)
-                        .collect::<Result<Vec<std::net::Ipv4Addr>, _>>()?;
-                    reliaburger::relish::quickstart::server_runner::run(
-                        reliaburger::relish::quickstart::server_runner::Options {
-                            name: name.unwrap_or_else(|| "servers".into()),
-                            targets,
-                            advertise,
-                            api_port: api_port.unwrap_or(19117),
-                            ingress_port: ingress_port.unwrap_or(18080),
-                            development_binaries,
-                            release_mirror,
-                            profile: profile.into(),
-                            output: cli.output,
-                        },
-                    )
-                    .await
-                };
-                run.await.map_err(|error: anyhow::Error| {
-                    reliaburger::relish::RelishError::InitFailed(format!("{error:#}"))
-                })
+                use reliaburger::relish::quickstart::server_runner;
+                return finish_outcome(
+                    server_runner::run_command(server_runner::Request {
+                        machines,
+                        advertise: advertise.into_iter().collect(),
+                        name: name.unwrap_or_else(|| "servers".into()),
+                        api_port: api_port.unwrap_or(19117),
+                        ingress_port: ingress_port.unwrap_or(18080),
+                        development_binaries,
+                        release_mirror,
+                        profile: profile.into(),
+                        accept_new_host_keys,
+                        output: cli.output,
+                    })
+                    .await,
+                );
             } else if quickstart {
                 reliaburger::relish::quickstart::runner::run(
                     reliaburger::relish::quickstart::runner::Options {
@@ -4634,9 +4959,13 @@ fn output_support(command: &Command) -> OutputSupport {
         Command::Apply { .. }
         | Command::Council { .. }
         | Command::Images { .. }
+        | Command::Volumes { .. }
         | Command::Batch { .. }
         | Command::Gitops { .. }
+        | Command::Acme { .. }
         | Command::Policy { .. }
+        | Command::Addresses { .. }
+        | Command::Move { .. }
         | Command::Lease { .. }
         | Command::Proposal { .. }
         | Command::Undo { .. }
@@ -4649,6 +4978,9 @@ fn output_support(command: &Command) -> OutputSupport {
         | Command::Metrics(_)
         | Command::Nodes { .. }
         | Command::DecommissionNode { .. }
+        | Command::Cordon { .. }
+        | Command::Drain { .. }
+        | Command::Uncordon { .. }
         | Command::Resolve { .. }
         | Command::Audit(_)
         | Command::Events(_)
@@ -4826,6 +5158,7 @@ mod tests {
     /// Every top-level command that changes the cluster or local files.
     const MUTATING: &[&str] = &[
         "apply",
+        "move",
         "proposal",
         "undo",
         "exec",
@@ -4839,6 +5172,9 @@ mod tests {
         "release",
         "init",
         "decommission-node",
+        "cordon",
+        "drain",
+        "uncordon",
         "council",
         "join",
         "fault",
@@ -4849,11 +5185,15 @@ mod tests {
         "fmt",
         "import",
         "images",
+        // `volumes` lists, but `volumes delete` removes data for good.
+        "volumes",
         "build",
         "batch",
         "run",
         "secret",
         "gitops",
+        "acme",
+        "addresses",
         "policy",
         "lease",
         "ca",
@@ -5692,6 +6032,58 @@ mod tests {
     }
 
     #[test]
+    fn cordon_drain_and_uncordon_parse() {
+        assert!(matches!(
+            Cli::try_parse_from(["relish", "cordon", "node-2"])
+                .unwrap()
+                .command,
+            Some(Command::Cordon { ref node }) if node == "node-2"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["relish", "uncordon", "node-2"])
+                .unwrap()
+                .command,
+            Some(Command::Uncordon { ref node }) if node == "node-2"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["relish", "drain", "node-2", "--timeout", "5m", "--force"])
+                .unwrap()
+                .command,
+            Some(Command::Drain {
+                action: None,
+                node: Some(ref node),
+                ref timeout,
+                force: true,
+                no_wait: false,
+                move_volumes: false,
+            }) if node == "node-2" && timeout == "5m"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["relish", "drain", "node-2", "--move-volumes"])
+                .unwrap()
+                .command,
+            Some(Command::Drain {
+                action: None,
+                node: Some(ref node),
+                move_volumes: true,
+                force: false,
+                ..
+            }) if node == "node-2"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["relish", "drain", "status", "node-2"])
+                .unwrap()
+                .command,
+            Some(Command::Drain {
+                action: Some(DrainAction::Status { ref node }),
+                ..
+            }) if node == "node-2"
+        ));
+        // A drain names its node.
+        assert!(Cli::try_parse_from(["relish", "drain"]).is_err());
+    }
+
+    #[test]
     fn dashboard_accepts_a_port_and_headless_browser_mode() {
         let cli =
             Cli::try_parse_from(["relish", "dashboard", "--port", "18117", "--no-open"]).unwrap();
@@ -6418,6 +6810,17 @@ mod tests {
     }
 
     #[test]
+    fn acme_shows_or_sets() {
+        let cli = parse(&["relish", "acme", "--set", "node.toml"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Acme { set: Some(ref path) } if path == std::path::Path::new("node.toml")
+        ));
+        let cli = parse(&["relish", "acme", "-o", "json"]).unwrap();
+        assert!(matches!(cli.command, Command::Acme { set: None }));
+    }
+
+    #[test]
     fn gitops_subcommands_parse() {
         let cli = parse(&["relish", "gitops", "set", "node.toml"]).unwrap();
         assert!(matches!(
@@ -6779,6 +7182,27 @@ mod tests {
             Command::Setup(ref options) if options.remove && options.yes
         ));
         assert!(parse(&["relish", "setup", "--remove"]).is_err());
+        // #2557, gap 1: trusting a new host key goes with --ssh, building
+        // or removing, and nothing else.
+        for args in [
+            &["relish", "setup", "--ssh", "u@a", "--accept-new-host-keys"][..],
+            &[
+                "relish",
+                "setup",
+                "--ssh",
+                "u@a",
+                "--remove",
+                "--accept-new-host-keys",
+            ],
+        ] {
+            let cli = parse(args).unwrap();
+            assert!(matches!(
+                cli.command,
+                Command::Setup(ref options) if options.accept_new_host_keys
+            ));
+        }
+        assert!(parse(&["relish", "setup", "--quickstart", "--accept-new-host-keys"]).is_err());
+        assert!(parse(&["relish", "setup", "--accept-new-host-keys"]).is_err());
         assert!(parse(&["relish", "setup", "--quickstart", "--remove"]).is_err());
         for flag in [
             ["--advertise", "10.0.0.1"],
@@ -6821,10 +7245,10 @@ mod tests {
         );
     }
 
-    /// Every `relish ...` command quoted in backticks in `source`'s
-    /// non-test half, cut before its first argument placeholder or flag.
+    /// Every `relish ...` command quoted in backticks in `source`, outside
+    /// its `#[cfg(test)]` items, cut before its first argument placeholder or flag.
     fn quoted_relish_commands(source: &str) -> Vec<Vec<String>> {
-        let code = source.split("#[cfg(test)]").next().unwrap_or_default();
+        let code = reliaburger::relish::agent::source::production_lines(source).join("\n");
         code.match_indices("`relish ")
             .map(|(start, opening)| {
                 let rest = &code[start + opening.len()..];
@@ -7486,6 +7910,7 @@ mod tests {
             duration,
             key,
             reinstall,
+            reinstall_again,
             wipe,
             ipxe,
             mode_dhcp_proxy,
@@ -7505,6 +7930,7 @@ mod tests {
         assert!(macs.is_empty());
         assert_eq!(duration, std::time::Duration::from_secs(3600));
         assert_eq!((key, reinstall, trust_key), (None, false, None));
+        assert!(!reinstall_again);
         assert!(wipe.is_empty());
         assert_eq!(ipxe, reliaburger::relish::netboot::IpxeBuild::Snp);
         assert!(
@@ -7647,6 +8073,30 @@ mod tests {
         assert_eq!(wipe, ["52:54:00:12:34:56", "6c:4b:90:00:00:01"]);
     }
 
+    /// #2885: --reinstall-again overrides --reinstall's hold on machines a
+    /// recent --reinstall run installed, so it means nothing alone.
+    #[test]
+    fn netboot_reinstall_again_needs_reinstall() {
+        assert!(parse(&["relish", "netboot", "os", "--reinstall-again"]).is_err());
+        let cli = parse(&[
+            "relish",
+            "netboot",
+            "os",
+            "--reinstall",
+            "--reinstall-again",
+        ])
+        .unwrap();
+        let Command::Netboot {
+            reinstall,
+            reinstall_again,
+            ..
+        } = cli.command
+        else {
+            panic!("expected netboot");
+        };
+        assert!(reinstall && reinstall_again);
+    }
+
     #[test]
     fn netboot_refuses_a_bad_mac_a_bad_duration_and_both_interface_flags() {
         assert!(parse(&["relish", "netboot", "os", "--mac", "nope"]).is_err());
@@ -7711,6 +8161,12 @@ mod tests {
                     && options.namespace == "default"
                     && options.name.is_none()
                     && options.since == "15m"
+                    && !options.by_load
+        ));
+        let cli = parse(&["relish", "metrics", "web", "--by-load"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Metrics(ref options) if options.by_load
         ));
         let cli = parse(&[
             "relish",
@@ -8362,6 +8818,63 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn parse_volumes_commands() {
+        let cli = parse(&["relish", "volumes", "--orphaned", "-n", "prod"]).unwrap();
+        match cli.command {
+            Command::Volumes {
+                action: None,
+                namespace,
+                orphaned,
+            } => {
+                assert_eq!(namespace.as_deref(), Some("prod"));
+                assert!(orphaned);
+            }
+            _ => panic!("expected a volumes listing"),
+        }
+
+        let cli = parse(&[
+            "relish", "volumes", "delete", "web", "/data", "-n", "prod", "--node", "node-2",
+            "--yes",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Volumes {
+                action:
+                    Some(VolumesAction::Delete {
+                        app,
+                        volume,
+                        namespace,
+                        node,
+                        yes,
+                    }),
+                ..
+            } => {
+                assert_eq!(app, "web");
+                assert_eq!(volume, "/data");
+                assert_eq!(namespace, "prod");
+                assert_eq!(node.as_deref(), Some("node-2"));
+                assert!(yes);
+            }
+            _ => panic!("expected a volume delete"),
+        }
+        // Without --yes, the command asks (or refuses with nowhere to ask).
+        match parse(&["relish", "volumes", "delete", "web", "/data"])
+            .unwrap()
+            .command
+        {
+            Command::Volumes {
+                action: Some(VolumesAction::Delete { yes, .. }),
+                ..
+            } => assert!(!yes),
+            _ => panic!("expected a volume delete"),
+        }
+
+        // A removal names its volume: there is no "delete them all".
+        assert!(parse(&["relish", "volumes", "delete", "web"]).is_err());
+        assert!(parse(&["relish", "volumes", "delete"]).is_err());
     }
 
     #[test]

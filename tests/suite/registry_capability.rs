@@ -87,10 +87,11 @@ fn capability_counts_membership_and_under_replicated_layers() {
     )
     .unwrap();
     let catalog = ManifestCatalog {
-        layer_locations: vec![
+        layer_locations: [
             ("sha256:one".to_string(), BTreeSet::from([1, 2])),
             ("sha256:two".to_string(), BTreeSet::from([1])),
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
 

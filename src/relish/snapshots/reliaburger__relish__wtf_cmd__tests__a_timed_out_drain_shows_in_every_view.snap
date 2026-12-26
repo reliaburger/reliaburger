@@ -1,0 +1,43 @@
+---
+source: src/relish/wtf_cmd.rs
+expression: "format!(\"{}\\n\\n--short\\n{}\\n\\n--explain\\n{}\", human(&report, WtfView::Table),\nhuman(&report, WtfView::Short), explained(&report, \"cordons: warning\"))"
+---
+Reliaburger diagnosis: test (1 node)
+collected at unix 2000000
+
+CHECK                STATUS    SUMMARY
+cordons              warning   node node-3's drain timed out with work left; it stays cordoned
+nodes                ok
+builds               ok
+council              ok
+faults               ok
+disks                ok
+certificates         ok
+registry             ok
+tokens               ok
+namespace-isolation  ok
+backups              ok
+crashloops           ok
+orphaned-workloads   ok
+services             ok
+replicas             ok
+deploys              ok
+alerts               ok
+cpu-throttling       ok
+
+Summary: 0 critical, 1 warning, 0 unknown, 17 OK
+
+--short
+Summary: 0 critical, 1 warning, 0 unknown, 17 OK
+WARNING [drain-timed-out] node node-3's drain timed out with work left; it stays cordoned (node.node-3)
+  next: the timeout stopped nothing, and what can move carries on: `relish drain status node-3` lists what's left; `relish drain node-3 --force` stops what can't move and leaves its data on the node, or `relish uncordon node-3` gives up the drain
+
+--explain
+cordons: warning
+  WARNING [drain-timed-out] node node-3's drain timed out with work left; it stays cordoned (node.node-3)
+    started by alice at 2026-12-19T21:28:45Z, timed out 2026-12-19T21:29:30Z
+    left: 1 job run holding work there, 2 workloads that can't move
+    blocked: app db/default replica 0 (managed_volume): keeps its data in a managed volume on this node
+    blocked: app files/default replica 0 (host_path): keeps its data in a host path on this node
+    job run 11 (once): 1 chunk(s) held, a single-attempt run, waited for until it finishes
+    next: the timeout stopped nothing, and what can move carries on: `relish drain status node-3` lists what's left; `relish drain node-3 --force` stops what can't move and leaves its data on the node, or `relish uncordon node-3` gives up the drain

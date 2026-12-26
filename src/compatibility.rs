@@ -362,6 +362,11 @@ pub struct Compatibility {
 /// already keeps an older node out of the cluster (#710, #2682). Every
 /// container's OCI spec mounts its own `/dev/pts`, which `runc exec --tty`
 /// needs (#710).
+/// Each node leaf record carries `NodeLeafRecord::installed_generation`, and
+/// `RaftRequest::AcknowledgeNodeTrust` carries `leaf_generation`, the Node CA
+/// that signed the leaf the acknowledging node authenticated with, so a Node
+/// CA rotation finalises only once each node has shown its new leaf (#2720).
+///
 /// `relish port-forward` (#2111) adds routes and changes no existing format,
 /// so it needs no bump: `GET /v1/port-forward/{app}/{namespace}` and the
 /// `/v1/ws/port-forward/{app}/{namespace}` tunnel, which the node relay now
@@ -397,14 +402,208 @@ pub struct Compatibility {
 /// back now records the skip (#2879). An older node can't read the variants
 /// and applies the same entry differently; this release's state bump already
 /// keeps it out of the cluster.
+/// `GET /v1/version` carries an optional `runc_version`, and a process
+/// owner's exec answer an optional `runc_missed_exit` (#2897). Neither needs
+/// a bump: both are JSON read with missing fields defaulted and unknown ones
+/// ignored, and neither is stored.
+///
+/// The 0.4.0 train, "The front door" (64/80): one more bump on top of the
+/// one above, which shipped in 0.3.6. ACME certificates for the ingress
+/// (#1667): `DesiredState::acme` (settings, the sealed account, pending
+/// HTTP-01 challenges, issued certificates with sealed keys, and failure
+/// records) and the `RaftRequest::Acme` entry that changes it. The leader's
+/// `SecurityView` carries the ACME state, less the account, for nodes with
+/// no Raft seat (#2751), and only when the node's generation is behind.
+/// `AcmeState` records account failures and a CA pause, `AcmeAccount` the
+/// contact on file, and `AcmeChange` gains `AccountFailed`, `PauseCa` and
+/// `Forget` (review of #2740). Each Bun records the spec it last deployed
+/// for each app in `{records_dir}/apps/{namespace}__{app}.json`, which
+/// adoption reads after a restart (#2802); a node of an older state version
+/// never sees it, because this bump refuses that node's data directory.
+/// The image catalogue stores its tables as `BTreeMap`s, so they serialise
+/// in a fixed order, and `RaftRequest::PruneTag` untags what `[images]
+/// keep_tags` retention finds beyond a repository's newest tags (#2539). An
+/// older node can't read the entry or the reordered snapshot; this bump
+/// already keeps it out of the cluster.
+/// `StopPolicy::signal` is optional in every `OciSpec` (instance records,
+/// runtime intents, process owner records), left out when unset, and a
+/// runtime intent gains `image_stop_signal`, the image's `STOPSIGNAL`, left
+/// out when unset (#1309). The intent's own `version` stays 5: an older
+/// binary refuses an intent that carries the new field, and this bump
+/// already refuses its data directory.
+/// `RaftRequest::RevisionFenced` carries a stored-spec change (`relish
+/// scale`, `relish set env`) fenced on the app's revision, and
+/// `CouncilResponse::RevisionMoved` answers one built from a spec that has
+/// changed since (#2872). An older node can't read the entry; this bump
+/// already keeps it out of the cluster.
+/// The health lifecycle (#634): `HealthSpec`, inside every `AppSpec` in
+/// council state, instance records and `POST /v1/apply`, has an optional
+/// `path` (a `tcp` check has none), `protocol` values `tcp` and `exec`, and
+/// optional `command`, `startup_timeout`, `restart_after` and `restart`.
+/// An older node can't read a spec without a path or with the new
+/// protocols; this bump already keeps it out of the cluster. Each
+/// instance's status (`/v1/status`, the cluster status relay) also gains
+/// an optional `health` object and `runtime_state`, its `state` says
+/// `starting`, `ready` or `not-ready` where it said `health-wait`, `running`
+/// or `unhealthy` (an older reader counts no instance as running), and
+/// decisions gain the `health.*` rules
+/// and a `probe_output` evidence key: both additive JSON an older reader
+/// ignores, recorded here with the rest of #634.
+///
+/// Failover addresses (#2109): `DesiredState::addresses` (each declared
+/// address, its holder and generation, with no serde default) and the
+/// `RaftRequest::Address` entry that changes it; `[address.<name>]` in an
+/// applied config; the leader's `POST /v1/addresses/renew` and
+/// `/v1/addresses/release` between nodes; and `front_door` in the cluster
+/// summary's leader view. An older node can't read the entry or the
+/// snapshot; this bump already keeps it out of the cluster.
+///
+/// Reporting connections (#2605): a worker keeps one connection open to the
+/// leader's report listener and sends every report over it, each frame
+/// acknowledged before the next. A frame is unchanged, but a listener from
+/// before serves one frame a connection, so a newer worker would see each
+/// reused connection closed under it; and a newer listener checks the CRL
+/// per frame, which an older one, trusting its handshake, doesn't. This
+/// bump already keeps an older node out of the cluster. An open connection
+/// rechecks only the CRL and its leaf certificate's expiry before each
+/// frame, not a CA rotation: a worker whose CA was rotated out keeps
+/// reporting over a connection it already holds until the listener closes
+/// it, at most `SERVER_CONNECTION_MAX_AGE` (60 s) after it opened.
+///
+/// 0.4.1 (65/81): one bump for the whole release, made by its first wire or
+/// state change. Each later 0.4.1 change adds its line below this one.
+/// An agent token's fault grant (#2845): `ApiToken::fault_grant`, the
+/// person who minted it, in the council's security state; and a fault's
+/// `author` (its token's kind and an agent's sponsor) in `FaultRequest`,
+/// the fault registry's `FaultRule` and every `FaultSummary` nodes exchange
+/// when they route, list or clear faults.
+/// Managed-volume removal (#2121): `managed_volumes` and `stopped` in the
+/// desired-apps answer (`DesiredAppEvidence`), which a node reads before it
+/// removes a volume, and `retiring` in a volume's provisioning record. An
+/// older leader leaves `managed_volumes` out, which would read as no app
+/// declaring any volume, so its answer must never reach a newer node.
+/// A sidecar's own stop settings (#1315): `stop_signal`, `stop_grace`,
+/// `pre_stop` and `pre_stop_timeout` on `SidecarSpec`, in every applied
+/// config the council stores and every app spec nodes exchange, and the
+/// stop policy they make in a sidecar's runtime spec and adoption record.
+/// An older node refuses a spec with the fields; this bump already keeps
+/// it out of the cluster.
+/// A fault's type as data (#2353): `FaultSummary`, each row of `GET
+/// /v1/fault` and of a routed injection's answer, carries a required
+/// `kind`, the fault's `FaultType`, beside the `fault_type` text. The
+/// replica rail counts a peer's pauses and recent kills from it, and `relish
+/// wtf` and `relish agent` read what a fault does from it, instead of
+/// parsing the text. A list without `kind` doesn't decode, so a node from
+/// before can't hand the rail a list it would misread as "nothing out of
+/// service"; the 0.4.1 bump already keeps that node out of the cluster.
+/// Leader-coordinated rollouts (#1776): `AppRollouts::active`, `history`
+/// and `generation` in the council's rollout records, and the
+/// `RaftRequest::RolloutsAdvanced` entry that changes them. An older node
+/// can't read the entry; this bump already keeps it out of the cluster.
+/// Ended rollouts kept as summaries (#3077): `AppRollouts::history` holds
+/// `RolloutSummary` entries (id, version, kind, budget, times, outcome and
+/// step and node counts) instead of whole `ClusterRollout`s with their
+/// steps; and `GET /v1/deploys/history` serves them as `rollouts`, with the
+/// rollout in flight as `rollout_in_flight`.
+/// Cold moves (#657): `DesiredState::moves` (every move record and each
+/// moved replica's ownership epoch) and the `RaftRequest::Move` entry that
+/// changes it (`Resolve` and the `Released` phase from the step's review);
+/// `epochs`, `moves` and `move_generation` in `NodeAssignments`, and
+/// `POST /v1/moves/report` between nodes. A node's `move-fence.json` is new
+/// durable node state at schema 1, with the council generation it belongs
+/// to. Its follow-ups (#3099): `MoveChange::Request::council_id` and
+/// `Moves::council_id`, which `move_generation` now includes with the
+/// recovery id; and the fence's `left` list of councils it won't bind to
+/// again (until 30 answers in a row name one). `LocalDiagnosticSnapshot`
+/// carries the node's `move_fence` problem for `relish wtf`.
+/// Step 2 adds `MoveRecord::carries_volumes` and `volumes`, the
+/// `Imported`, `Importing` and `Refused` reports, the request's `transport`,
+/// `MoveChange::Progress` and `MoveRecord::imported_bytes`,
+/// each order's `volumes` and `peer`, and the node-to-node
+/// `GET /v1/moves/{id}/volumes[/chunk]` a target fetches a source's frozen
+/// copy over.
+/// Step 3 adds the source's tombstone ledger, `move-tombstones.json` in a
+/// node's state directory (schema 1).
+/// It also adds each file entry's `allocated` bytes and `size_bytes` to a
+/// volume manifest (under its digest), `size_bytes` to the import receipt,
+/// `MoveRecord::sized_volumes` and `MoveOrder::sized`, and drops the
+/// `SizedVolume` refusal: every backend moves. Step 4 adds
+/// `DrainRecord::move_volumes` and `RaftRequest::DrainStart::move_volumes`
+/// (`relish drain --move-volumes`), `DrainStatus::moving_cold`, and a
+/// `StepHolder::Move` step in an app's `rollouts.relocating` for every cold
+/// move, `DrainStatus::released` and `move_volumes`, and the `cause` of a
+/// move (`MoveChange::Request`, `MoveRecord`, each `moving_cold` entry):
+/// an operator, or a drain of a node.
+/// The import floor's review (#3138) adds the source's `Hashing` report and
+/// a `202 Accepted` answer from `GET /v1/moves/{id}/volumes`, and
+/// `MoveChange::Alive`, which moves a record's clock while its source hashes.
+///
+/// The cordon record (#2106): `DesiredState::cordons` (no serde default),
+/// each mark with its `set_by` and `set_at_unix_ms`, `RaftRequest::Cordon`
+/// and `Uncordon`, and `UnplacedReason::EveryNodeCordoned`. An older node
+/// can't read the entry or the snapshot; this bump already keeps it out.
+/// Drains (#656): `DesiredState::drains` (no serde default), the `drain`
+/// cordon reason, and `RaftRequest::DrainStart`; and
+/// `DrainStatus::stopping` and `awaiting_report`, which a follower relays
+/// from the leader's answer to `GET /v1/nodes/{node}/drain`.
+/// One budget for drains and rollouts (#3098): `AppRollouts::relocating`,
+/// the replica steps a drain (and later a move) holds, and
+/// `RolloutAdvance::relocate` and `relocated`, which grant and release them
+/// inside the `RolloutsAdvanced` entry. An older node would drop the steps
+/// from the entry and stop a drain's replicas with no leave; this bump
+/// already keeps it out of the cluster.
+/// Uncordon in one entry (#3098): `RaftRequest::Uncordon` of the operator's
+/// reason also ends the node's drain, and `RaftRequest::DrainEnd`, which
+/// earlier 0.4.1 train builds wrote, is gone. A council log holding one
+/// doesn't load; before 1.0 that cluster starts fresh.
+/// A drain's job work (#3098): `NodeSyncResponse::live_chunks`, a map
+/// from batch id to the chunks the node still runs, required in every
+/// node's answer to the leader's task sync, so a leader can't take an
+/// answer without it for "runs nothing"; and
+/// `DrainStatus::job_chunks_running`, one entry per run, relayed like the
+/// two above. Both were single numbers in the train's builds between
+/// #3125 and this change; a node from one of those can't sync with a
+/// leader from after it, or the other way round.
+/// Drains in the timeline (#659): the `drain` event kind, which nodes
+/// exchange in `GET /v1/events` and a follower can't decode before this
+/// release. Nothing durable carries it: the audit log never records one.
+/// Moves in the timeline (#659): the `move` event kind, exchanged and
+/// undecodable before this release in the same way, and as little durable.
+/// One record for a forwarded call (#3143): a follower's forward to the
+/// leader carries `x-reliaburger-forwarded-client`, and the leader's answer
+/// `x-reliaburger-audited-by` once it has recorded the call; a follower that
+/// gets it records nothing. Neither header changes what an older node does,
+/// and this bump already keeps one out of the cluster.
+/// An event's recorder (#3170): `ClusterEvent::recorder`, optional, on
+/// cluster-wide `GET /v1/events` answers and the live event stream, which
+/// order and deduplicate one node's events by it. A peer's own answer
+/// leaves it out, so an older peer's answer still merges.
+/// The OS rollout drains through drain records (#661): `OsNodePhase`
+/// gains `DrainStalled` and `OsNodeRecord` a required `skip_drain`, in
+/// `DesiredState::os_rollout` and `GET /v1/os/rollout`; `DrainRecord` a
+/// required `owner` (`DrainOwner`), which `DrainStatus` carries too, in
+/// `GET /v1/nodes/{node}/drain` (relayed from the leader) and `relish
+/// drain status -o json`. An older node can't read them.
+/// What a rollout is doing with a node it drains (#661, the review of
+/// #3196): `DrainStatus` gains `rollout_hold` (`RolloutHold`), in the same
+/// relayed `GET /v1/nodes/{node}/drain`, and `RolloutWait` gains
+/// `os_rollout`, in the app views and deploy history a leader answers.
+/// Both are computed on demand and never stored, and both are left out
+/// when there's nothing to say, so an operator's drain reads as before.
+/// A sidecar's own health check (#1315, #3089): `health` on `SidecarSpec`,
+/// in every applied config the council stores and every app spec nodes
+/// exchange, and `not_ready`, a new `SidecarState` in `/v1/status`
+/// instance rows. An older node refuses a spec with the field, and an older
+/// `relish` a status row with the state; the 0.4.1 bump already keeps that
+/// node out of the cluster.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with
 /// a regex.
 pub const CURRENT: Compatibility = Compatibility {
-    protocol: 63,
-    state: 79,
+    protocol: 65,
+    state: 81,
 };
 
 /// Name of the durable format stamp at the root of a node's data directory.

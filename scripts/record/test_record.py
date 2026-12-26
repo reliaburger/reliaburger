@@ -498,7 +498,9 @@ class Clusters(unittest.TestCase):
     def test_the_gym_can_make_the_recordings_cluster(self):
         # gym.run_once calls make_cluster(nodes, work_dir, scenario).
         import tempfile
-        directory = Path(tempfile.mkdtemp())
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        directory = Path(scratch.name)
         binaries = {"relish": "relish", "bun": "bun", "testapp": "testapp"}
         made = []
         make_cluster = recording.cluster_maker(directory, "act", 29400, binaries, made)
@@ -513,7 +515,9 @@ class Recorded(unittest.TestCase):
         import os
         import tempfile
         from unittest import mock
-        directory = Path(tempfile.mkdtemp())
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        directory = Path(scratch.name)
         bin_dir = directory / "bin"
         bin_dir.mkdir()
         for name, source in (("claude", FAKE_CLAUDE), ("asciinema", FAKE_ASCIINEMA)):

@@ -90,6 +90,17 @@ pub trait RuntimeCommandExecutor: Send + Sync {
         program: &str,
         arguments: &[&str],
     ) -> impl std::future::Future<Output = io::Result<CommandOutput>> + Send;
+
+    /// Run a command that only reads and changes nothing, such as
+    /// `nft list` or `runc state`. An executor may skip the durable record
+    /// a mutation needs (#2628); by default this is [`output`](Self::output).
+    fn query(
+        &self,
+        program: &str,
+        arguments: &[&str],
+    ) -> impl std::future::Future<Output = io::Result<CommandOutput>> + Send {
+        self.output(program, arguments)
+    }
 }
 
 /// Direct CLI execution for standalone callers without durable runtime ownership.
@@ -408,6 +419,25 @@ impl ClaimedCommandExecutor {
         .map_err(io::Error::other)?
     }
 
+    /// Record the image's stop signal (#1309) without cancellation
+    /// releasing the generation claim.
+    pub async fn record_image_stop_signal(
+        &self,
+        signal: crate::grill::stop::StopSignal,
+    ) -> io::Result<()> {
+        if self.cleanup {
+            return Err(io::Error::other("cleanup cannot record a stop signal"));
+        }
+        let mut guard = self.commands.clone().lock_owned().await;
+        tokio::spawn(async move {
+            let current = guard.take().ok_or_else(unavailable)?;
+            *guard = Some(current.record_image_stop_signal(signal).await?);
+            Ok(())
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
     /// Keep the claim through a durable, generation-matched release receipt.
     pub async fn release_network(
         &self,
@@ -487,6 +517,29 @@ impl RuntimeCommandExecutor for ClaimedCommandExecutor {
         })
         .await
         .map_err(io::Error::other)?
+    }
+
+    /// Admitted as [`output`](Self::output) is, but without a durable
+    /// command record; see [`IntentCommands::query`]. The mutex is held
+    /// throughout, so no mutation of this generation starts mid-read, and a
+    /// dropped caller releases it and kills the read.
+    async fn query(&self, program: &str, arguments: &[&str]) -> io::Result<CommandOutput> {
+        let arguments: Vec<String> = arguments.iter().map(|value| (*value).to_owned()).collect();
+        let guard = self.commands.lock().await;
+        let current = guard.as_ref().ok_or_else(unavailable)?;
+        let admitted = current.record().is_some_and(|record| {
+            if self.cleanup {
+                record.phase == IntentPhase::Retiring
+            } else {
+                record.phase == IntentPhase::Owned
+            }
+        });
+        if !admitted {
+            return Err(io::Error::other("runtime command admission is sealed"));
+        }
+        current
+            .query(Path::new(program), &arguments, COMMAND_TIMEOUT)
+            .await
     }
 }
 

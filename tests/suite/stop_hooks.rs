@@ -100,7 +100,7 @@ fn lines(path: &Path) -> Vec<String> {
 
 #[tokio::test]
 async fn an_owned_workload_gets_its_own_signal_after_its_pre_stop() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = crate::root_processes::tempdir_in("/tmp");
     let (log, ready) = (dir.path().join("log"), dir.path().join("ready"));
     // Written first thing by the hook, so a failure says whether it ever
     // started (#1794).
@@ -109,7 +109,7 @@ async fn an_owned_workload_gets_its_own_signal_after_its_pre_stop() {
     let id = InstanceId("default__owned-hooks-0".into());
     let bound = PRE_STOP_BOUND;
     let policy = StopPolicy {
-        signal: StopSignal::Int,
+        signal: Some(StopSignal::Int),
         grace: Some(Duration::from_secs(10)),
         pre_stop: Some(PreStop {
             command: vec![
@@ -158,13 +158,13 @@ async fn an_owned_workload_gets_its_own_signal_after_its_pre_stop() {
 
 #[tokio::test]
 async fn an_owned_workload_that_ignores_its_signal_is_killed_after_its_grace() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = crate::root_processes::tempdir_in("/tmp");
     let ready = dir.path().join("ready");
     let grill = runtime(&dir.path().join("owners"));
     let id = InstanceId("default__owned-stubborn-0".into());
     let grace = Duration::from_secs(1);
     let policy = StopPolicy {
-        signal: StopSignal::Usr1,
+        signal: Some(StopSignal::Usr1),
         grace: Some(grace),
         pre_stop: None,
     };
@@ -174,8 +174,10 @@ async fn an_owned_workload_that_ignores_its_signal_is_killed_after_its_grace() {
     );
     started(&grill, &id, &workload(&script, policy.clone()), &ready).await;
 
+    // A default far past the bound, so a busy host, whose execs have taken
+    // 12 s (#1794), can't blur the app's grace with the default (#2955).
     let begun = Instant::now();
-    let stop = InstanceStop::for_policy(Some(&policy), Duration::from_secs(30));
+    let stop = InstanceStop::for_policy(Some(&policy), Duration::from_secs(120));
     stop_runtime_instance(&grill, &id, &stop, CONFIRMATION)
         .await
         .unwrap();
@@ -183,8 +185,8 @@ async fn an_owned_workload_that_ignores_its_signal_is_killed_after_its_grace() {
 
     assert!(took >= grace, "killed before its grace ran out: {took:?}");
     assert!(
-        took < Duration::from_secs(15),
-        "the app's grace, not the 30s default, must apply: {took:?}"
+        took < Duration::from_secs(60),
+        "the app's grace, not the 120s default, must apply: {took:?}"
     );
     assert_eq!(grill.state(&id).await.unwrap(), ContainerState::Stopped);
 }

@@ -22,10 +22,18 @@
 # cloud-init instance: a NoCloud seed with a new instance-id, read on a real
 # reboot. Setup runs with -o json, and the run also checks that
 #
-#   0. cloud-init finishes, and the user logs in by key with BatchMode and
-#      runs sudo without a password;
-#   1. stdout is one JSON document with the fields the playbook quotes, and
-#      its teardown is the `setup --ssh ... --remove --yes` command;
+#   0. setup without --accept-new-host-keys stops at the first contact with
+#      `host_key_unknown`, exit 4, a hint naming the flag, and no machine
+#      touched (#2557, gap 1);
+#   1. stdout is one relish.agent envelope with the fields the playbook quotes, and
+#      its teardown is the `setup --ssh ... --remove --yes` command; with the
+#      flag, each node's host_key is newly accepted and holds the machine's
+#      own ED25519 fingerprint, read through Lima, as a console shows it;
+#   1b. then plain ssh works: cloud-init is done, and the user logs in by key
+#      with BatchMode and runs sudo without a password;
+#   3b. a machine whose host key changed is refused with `host_key_changed`,
+#      even with the flag, and its recorded key stays; the removal refuses a
+#      machine whose key isn't recorded with `host_key_unknown`;
 #   5. each `next` command succeeds and the `app` address answers;
 #   6. the teardown command removes the cluster from every machine (#2574):
 #      none has the unit, /etc/reliaburger, /var/lib/reliaburger, the
@@ -41,13 +49,23 @@
 #
 # The operator's ssh reaches each VM on Lima's forwarded port with Lima's
 # key, through a wrapper ssh first on PATH: the same job a user's
-# ~/.ssh/config does. Arguments after -- go to relish setup --ssh, for
-# example --development-binaries DIR or --release-mirror URL; without them
-# it installs the published release matching RELISH's version.
+# ~/.ssh/config does. With --agent-cloud-init it keeps host keys in a fresh
+# known_hosts of the run's own and checks them as ssh does by default, so
+# setup meets each machine for the first time, and setup runs with
+# --accept-new-host-keys; otherwise it skips host keys. Arguments after --
+# go to relish setup --ssh, for example --development-binaries DIR or
+# --release-mirror URL; without them it installs the published release
+# matching RELISH's version.
+#
+# As a gate lane (from 0.4.1), give --base-url URL (a staging pre-release's
+# download URL) and --qualified-digest SHA in place of --relish: it fetches
+# candidate.json, checks its digest, fetches the candidate's relish for this
+# host and checks it against candidate.json, and passes --release-mirror URL
+# to setup, so the nodes install the same candidate.
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 --relish PATH --record FILE [--machines N] [--ubuntu 24.04|26.04] [--agent-cloud-init] [--keep] [-- SETUP_OPTIONS...]" >&2
+    echo "usage: $0 (--relish PATH | --base-url URL [--qualified-digest SHA]) --record FILE [--machines N] [--ubuntu 24.04|26.04] [--agent-cloud-init] [--keep] [-- SETUP_OPTIONS...]" >&2
     exit 2
 }
 
@@ -57,6 +75,8 @@ refuse() {
 }
 
 relish=
+base_url=
+qualified_digest=
 record=
 keep=no
 agent=no
@@ -70,12 +90,19 @@ while [[ $# -gt 0 ]]; do
         --machines) [[ $# -ge 2 ]] || usage; machines=$2; shift 2 ;;
         --ubuntu) [[ $# -ge 2 ]] || usage; ubuntu=$2; shift 2 ;;
         --relish) [[ $# -ge 2 ]] || usage; relish=$2; shift 2 ;;
+        --base-url) [[ $# -ge 2 ]] || usage; base_url=${2%/}; shift 2 ;;
+        --qualified-digest) [[ $# -ge 2 ]] || usage; qualified_digest=$2; shift 2 ;;
         --record) [[ $# -ge 2 ]] || usage; record=$2; shift 2 ;;
         --) shift; setup_options=("$@"); break ;;
         *) usage ;;
     esac
 done
-[[ -n $relish && -n $record ]] || usage
+[[ -n $record && ( -n $relish || -n $base_url ) ]] || usage
+[[ -z $relish || -z $base_url ]] || refuse "--relish or --base-url, not both"
+[[ -z $base_url || $base_url == https://* ]] || refuse "the base URL must be HTTPS"
+[[ -z $qualified_digest || $qualified_digest =~ ^[0-9a-f]{64}$ ]] ||
+    refuse "--qualified-digest must be a SHA-256 in lowercase hex"
+[[ ! -e $record ]] || refuse "$record already exists; records are never overwritten"
 # The template names 24.04's cloud images; 26.04's (#1559) differ only in
 # the release's code name.
 case $ubuntu in
@@ -83,9 +110,8 @@ case $ubuntu in
     26.04) codename=resolute ;;
     *) refuse "--ubuntu takes 24.04 or 26.04, not $ubuntu" ;;
 esac
-[[ -x $relish ]] || refuse "$relish isn't an executable relish"
+[[ -n $base_url || -x $relish ]] || refuse "$relish isn't an executable relish"
 [[ $machines =~ ^[1-9][0-9]*$ ]] || refuse "--machines needs a whole number of machines, not $machines"
-[[ ! -e $record ]] || refuse "$record already exists; records are never overwritten"
 [[ -d $(dirname "$record") ]] || refuse "no directory $(dirname "$record") for the record"
 command -v limactl >/dev/null || refuse "limactl isn't installed"
 
@@ -105,6 +131,26 @@ if [[ $codename != noble ]]; then
 fi
 home=$work/home
 mkdir -p "$home" "$work/bin"
+candidate_digest=
+if [[ -n $base_url ]]; then
+    case $(uname -s)-$(uname -m) in
+        Darwin-arm64) asset="relish-macos-aarch64" ;;
+        Linux-x86_64) asset="relish-linux-x86_64" ;;
+        Linux-aarch64) asset="relish-linux-aarch64" ;;
+        *) refuse "no relish in a release for $(uname -s) $(uname -m)" ;;
+    esac
+    curl -fsSL --retry 3 -o "$work/candidate.json" "$base_url/candidate.json" ||
+        refuse "no candidate.json at $base_url"
+    candidate_digest=$(shasum -a 256 "$work/candidate.json" | awk '{print $1}')
+    [[ -z $qualified_digest || $candidate_digest == "$qualified_digest" ]] ||
+        refuse "candidate.json has SHA-256 $candidate_digest, not the qualified $qualified_digest"
+    curl -fsSL --retry 3 -o "$work/relish" "$base_url/$asset" || refuse "no $asset at $base_url"
+    chmod 755 "$work/relish"
+    python3 "$here/process_runtime.py" verify "$work/candidate.json" "$asset" "$work/relish" ||
+        refuse "the downloaded $asset isn't the candidate's"
+    relish=$work/relish
+    setup_options+=(--release-mirror "$base_url")
+fi
 login=$USER
 identity=${LIMA_HOME:-$HOME/.lima}/_config/user
 if [[ $agent == yes ]]; then
@@ -119,13 +165,25 @@ if [[ $agent == yes ]]; then
 fi
 
 # The wrapper: the operator's key, and no host-key prompts for VMs made a
-# minute ago.
+# minute ago. On the agent's path, host keys are checked as a person's ssh
+# checks them, against the run's own known_hosts, which starts empty
+# (RB_QUALIFY_KNOWN_HOSTS names another, for the removal's check).
+if [[ $agent == yes ]]; then
+    host_keys="-o UserKnownHostsFile=\${RB_QUALIFY_KNOWN_HOSTS:-$work/known_hosts} -o GlobalKnownHostsFile=/dev/null"
+else
+    host_keys="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+fi
 cat >"$work/bin/ssh" <<EOF
 #!/bin/sh
 exec /usr/bin/ssh -i "$identity" -o IdentitiesOnly=yes \\
-    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "\$@"
+    $host_keys -o LogLevel=ERROR "\$@"
 EOF
 chmod +x "$work/bin/ssh"
+# The harness's own logins before setup, which record no host key.
+harness_ssh() {
+    /usr/bin/ssh -i "$identity" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$@"
+}
 export PATH=$work/bin:$PATH
 
 failed=no
@@ -179,7 +237,7 @@ seed_agent_cloud_init() {
 wait_for_login() {
     local port=$1
     for _ in $(seq 1 100); do
-        ssh -o BatchMode=yes -o ConnectTimeout=5 -p "$port" "$login@127.0.0.1" true 2>/dev/null && return 0
+        harness_ssh -o BatchMode=yes -o ConnectTimeout=5 -p "$port" "$login@127.0.0.1" true 2>/dev/null && return 0
         sleep 3
     done
     return 1
@@ -218,20 +276,112 @@ for vm in "${vms[@]}"; do
     fi
 done
 
-# The playbook's own checks, from this computer: cloud-init done, then the
-# user logs in by key without a prompt and runs sudo without a password.
+# Before setup, the harness waits until each machine takes a login after its
+# reboot, without recording a key: setup must meet every machine first.
+if [[ $agent == yes && $failed == no ]]; then
+    for vm in "${vms[@]}"; do
+        wait_for_login "$(limactl list --format '{{.SSHLocalPort}}' "$vm")" ||
+            fail "login" "$vm never took a login as $login"
+    done
+fi
+
+targets=()
+addresses=()
+for vm in "${vms[@]}"; do
+    port=$(limactl list --format '{{.SSHLocalPort}}' "$vm")
+    target=$login@127.0.0.1:$port
+    targets+=("$target")
+    addresses+=("$(harness_ssh -p "$port" "$login@127.0.0.1" \
+        "ip -4 -o addr show scope global | awk 'NR == 1 { split(\$4, a, \"/\"); print a[1] }'")")
+done
+joined_targets=$(IFS=,; echo "${targets[*]}")
+joined_addresses=$(IFS=,; echo "${addresses[*]}")
+setup=("$relish" setup --ssh "$joined_targets" --advertise "$joined_addresses"
+    ${setup_options[@]+"${setup_options[@]}"})
+[[ $agent == no ]] || setup+=(-o json)
+# Fingerprints of the machine's host key as its console shows them, read
+# through Lima rather than ssh: `SHA256:... (ED25519)`, one a line.
+console_fingerprint() {
+    limactl shell "$1" ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub |
+        awk '{ print $2 " " $NF }'
+}
+
+# 0. Without --accept-new-host-keys, a machine this computer has never met
+# stops setup at once: its own code, exit 4, a hint naming the flag, and
+# nothing on any machine.
+if [[ $agent == yes && $failed == no ]]; then
+    status=0
+    RELIABURGER_HOME=$work/first "${setup[@]}" >"$work/unknown.json" 2>"$work/unknown.log" || status=$?
+    verdict=$(python3 -c 'import json, sys
+envelope = json.load(open(sys.argv[1]))
+error = envelope.get("error") or {}
+print(error.get("code"), "--accept-new-host-keys" in error.get("message", "") + error.get("hint", ""))' \
+        "$work/unknown.json" 2>&1 || true)
+    touched=no
+    for vm in "${vms[@]}"; do
+        limactl shell "$vm" test -e /etc/reliaburger && touched=yes
+    done
+    if [[ $status == 4 && $verdict == "host_key_unknown True" && $touched == no && ! -s $work/known_hosts ]]; then
+        pass "a new host key, without the flag" "exit 4, error.code host_key_unknown, the hint names --accept-new-host-keys, no machine touched and no key recorded"
+    else
+        fail "a new host key, without the flag" "exit $status, $verdict, touched $touched"
+    fi
+fi
+[[ $agent == no ]] || setup+=(--accept-new-host-keys)
+
+bun_pid() {
+    local port=${1##*:}
+    ssh -p "$port" "$login@127.0.0.1" 'systemctl show -p MainPID --value reliaburger'
+}
+
+# 1. Setup. With -o json the relish.agent envelope alone goes to stdout, with
+# the report's facts as data, and progress to stderr.
+: >"$work/setup.log"
+if [[ $failed == yes ]]; then
+    fail "setup --ssh" "not run: the machines weren't ready"
+elif [[ $agent == yes ]]; then
+    if RELIABURGER_HOME=$home "${setup[@]}" >"$work/setup.json" 2>"$work/setup.log"; then
+        pass "setup --ssh -o json" "exit 0, in $(python3 "$here/agent_setup.py" get "$work/setup.json" seconds 2>/dev/null || echo '?') s"
+        if problems=$(python3 "$here/agent_setup.py" check "$work/setup.json" --kind servers 2>&1); then
+            pass "the JSON report" "one relish.agent/v2 envelope on stdout (command setup ssh, ok true), data with nodes (each with ssh), api, app, context, back_up, root_backup and teardown {kind: command, run: setup --ssh ... --remove --yes}, next (each with read_only) and warnings"
+        else
+            fail "the JSON report" "$(tr '\n' ';' <<<"$problems")"
+        fi
+        mismatched=()
+        for index in "${!vms[@]}"; do
+            console=$(console_fingerprint "${vms[$index]}")
+            reported=$(python3 -c 'import json, sys
+node = json.load(open(sys.argv[1]))["data"]["nodes"][int(sys.argv[2])]
+key = node.get("host_key") or {}
+print(key.get("newly_accepted"), *key.get("fingerprints", []), sep="\n")' "$work/setup.json" "$index")
+            if [[ $(head -1 <<<"$reported") != True ]] || ! grep -qxF "$console" <<<"$reported"; then
+                mismatched+=("node $((index + 1)): console $console, report $(tr '\n' ' ' <<<"$reported")")
+            fi
+        done
+        if [[ ${#mismatched[@]} -eq 0 ]]; then
+            pass "host keys" "every node's host_key is newly_accepted and lists the ED25519 fingerprint its own /etc/ssh shows (read through Lima, as from a console)"
+        else
+            fail "host keys" "${mismatched[*]}"
+        fi
+    else
+        fail "setup --ssh -o json" "exit $?; see the log below"
+    fi
+elif RELIABURGER_HOME=$home "${setup[@]}" >"$work/setup.log" 2>&1; then
+    pass "setup --ssh" "$(grep -m1 'ready in' "$work/setup.log" || echo finished)"
+else
+    fail "setup --ssh" "exit $?; see the log below"
+fi
+
+# 1b. The playbook's own checks, from this computer, once setup has recorded
+# the host keys: cloud-init done, then the user logs in by key without a
+# prompt and runs sudo without a password.
 if [[ $agent == yes && $failed == no ]]; then
     waits=()
     logins=()
     for vm in "${vms[@]}"; do
         port=$(limactl list --format '{{.SSHLocalPort}}' "$vm")
         status=0
-        output=
-        if wait_for_login "$port"; then
-            output=$(ssh -o BatchMode=yes -p "$port" "$login@127.0.0.1" cloud-init status --wait 2>&1) || status=$?
-        else
-            status=255
-        fi
+        output=$(ssh -o BatchMode=yes -p "$port" "$login@127.0.0.1" cloud-init status --wait 2>&1) || status=$?
         # 2: finished, with only warnings.
         if [[ ($status == 0 || $status == 2) && $output == *"status: done"* ]]; then
             waits+=("$vm: exit $status")
@@ -250,47 +400,6 @@ if [[ $agent == yes && $failed == no ]]; then
     if [[ ${#logins[@]} -eq $machines ]]; then
         pass "key login and sudo" "$login logs in by key with BatchMode and runs sudo -n on every VM"
     fi
-fi
-
-targets=()
-addresses=()
-for vm in "${vms[@]}"; do
-    port=$(limactl list --format '{{.SSHLocalPort}}' "$vm")
-    target=$login@127.0.0.1:$port
-    targets+=("$target")
-    addresses+=("$(ssh -p "$port" "$login@127.0.0.1" \
-        "ip -4 -o addr show scope global | awk 'NR == 1 { split(\$4, a, \"/\"); print a[1] }'")")
-done
-joined_targets=$(IFS=,; echo "${targets[*]}")
-joined_addresses=$(IFS=,; echo "${addresses[*]}")
-setup=("$relish" setup --ssh "$joined_targets" --advertise "$joined_addresses"
-    ${setup_options[@]+"${setup_options[@]}"})
-[[ $agent == no ]] || setup+=(-o json)
-
-bun_pid() {
-    local port=${1##*:}
-    ssh -p "$port" "$login@127.0.0.1" 'systemctl show -p MainPID --value reliaburger'
-}
-
-# 1. Setup. With -o json the report alone goes to stdout, progress to stderr.
-: >"$work/setup.log"
-if [[ $failed == yes ]]; then
-    fail "setup --ssh" "not run: the machines weren't ready"
-elif [[ $agent == yes ]]; then
-    if RELIABURGER_HOME=$home "${setup[@]}" >"$work/setup.json" 2>"$work/setup.log"; then
-        pass "setup --ssh -o json" "exit 0, in $(python3 "$here/agent_setup.py" get "$work/setup.json" seconds 2>/dev/null || echo '?') s"
-        if problems=$(python3 "$here/agent_setup.py" check "$work/setup.json" --kind servers 2>&1); then
-            pass "the JSON report" "one document on stdout, with nodes (each with ssh), api, app, context, back_up, root_backup, next, teardown {kind: command, run: setup --ssh ... --remove --yes} and warnings"
-        else
-            fail "the JSON report" "$(tr '\n' ';' <<<"$problems")"
-        fi
-    else
-        fail "setup --ssh -o json" "exit $?; see the log below"
-    fi
-elif RELIABURGER_HOME=$home "${setup[@]}" >"$work/setup.log" 2>&1; then
-    pass "setup --ssh" "$(grep -m1 'ready in' "$work/setup.log" || echo finished)"
-else
-    fail "setup --ssh" "exit $?; see the log below"
 fi
 
 # 2. Status and diagnosis.
@@ -359,6 +468,51 @@ if [[ $failed == no ]]; then
         pass "a second operator" "refused at the machine checks; node 1's Bun kept pid $before"
     else
         fail "a second operator" "$(tail -3 "$work/other.log" | tr '\n' ' ')"
+    fi
+fi
+
+# 3b. A key that changed since setup recorded it is refused, with the flag
+# too, and the recorded one stays. Then node 1 gets its own keys back. And
+# the removal, from a computer that has recorded no key, refuses with
+# host_key_unknown rather than calling the machine unreachable.
+if [[ $agent == yes && $failed == no ]]; then
+    recorded=$(cat "$work/known_hosts")
+    limactl shell "${vms[0]}" sudo bash -c 'set -e
+        mkdir -p /root/rb-host-keys
+        cp -a /etc/ssh/ssh_host_* /root/rb-host-keys/
+        rm -f /etc/ssh/ssh_host_*
+        ssh-keygen -A >/dev/null
+        systemctl restart ssh' >"$work/rekey.log" 2>&1
+    status=0
+    RELIABURGER_HOME=$home "${setup[@]}" >"$work/changed.json" 2>"$work/changed.log" || status=$?
+    code=$(python3 -c 'import json, sys; print((json.load(open(sys.argv[1])).get("error") or {}).get("code"))' \
+        "$work/changed.json" 2>&1 || true)
+    limactl shell "${vms[0]}" sudo bash -c 'set -e
+        rm -f /etc/ssh/ssh_host_*
+        cp -a /root/rb-host-keys/* /etc/ssh/
+        rm -rf /root/rb-host-keys
+        systemctl restart ssh' >>"$work/rekey.log" 2>&1
+    if [[ $status == 4 && $code == host_key_changed && $(cat "$work/known_hosts") == "$recorded" ]]; then
+        pass "a changed host key" "node 1 with new host keys: setup with --accept-new-host-keys exits 4 with host_key_changed, and known_hosts is unchanged"
+    else
+        fail "a changed host key" "exit $status, code $code; see changed.log in $work"
+    fi
+    if ssh -o BatchMode=yes -p "${targets[0]##*:}" "$login@127.0.0.1" true; then
+        pass "node 1's keys back" "plain ssh logs in again with the recorded key"
+    else
+        fail "node 1's keys back" "ssh to node 1 still fails after restoring its keys; see rekey.log in $work"
+    fi
+    status=0
+    : >"$work/empty_known_hosts"
+    teardown=$(python3 "$here/agent_setup.py" get "$work/setup.json" teardown.run)
+    RB_QUALIFY_KNOWN_HOSTS=$work/empty_known_hosts PATH=$(dirname "$relish"):$PATH RELIABURGER_HOME=$home \
+        bash -c "${teardown% --yes} -o json" >"$work/remove-unknown.json" 2>/dev/null </dev/null || status=$?
+    code=$(python3 -c 'import json, sys; print((json.load(open(sys.argv[1])).get("error") or {}).get("code"))' \
+        "$work/remove-unknown.json" 2>&1 || true)
+    if [[ $status == 4 && $code == host_key_unknown ]]; then
+        pass "the removal meets an unknown key" "\`${teardown% --yes} -o json\` with no key recorded: exit 4, host_key_unknown, nothing removed"
+    else
+        fail "the removal meets an unknown key" "exit $status, code $code"
     fi
 fi
 
@@ -475,6 +629,7 @@ verdict=PASS
     printf '%s to %s. %s disposable Lima VMs from `scripts/release/ssh-setup-vm.yaml`, built into a cluster by `scripts/release/qualify-ssh-setup.sh`.\n\n' "$started" "$finished" "$machines"
     printf '| | |\n|---|---|\n'
     printf '| relish | `%s` |\n' "$("$relish" --version)"
+    [[ -z $base_url ]] || printf '| Candidate | `%s/candidate.json`, SHA-256 `%s` |\n' "$base_url" "$candidate_digest"
     printf '| Host | %s |\n' "$(sw_vers -productName 2>/dev/null || uname -s) $(sw_vers -productVersion 2>/dev/null || uname -r), $(uname -m)"
     printf '| Lima | %s |\n' "$(limactl --version)"
     printf '| Guests | Ubuntu %s |\n' "$ubuntu"

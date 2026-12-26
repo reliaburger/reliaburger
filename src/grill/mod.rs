@@ -11,6 +11,9 @@ pub mod capture;
 pub mod cgroup;
 pub mod command;
 pub mod exec_stream;
+// Only runc stages host paths; the unit tests run everywhere.
+#[cfg(any(target_os = "linux", test))]
+pub mod host_mounts;
 pub mod image;
 pub mod image_config;
 mod inventory;
@@ -48,6 +51,7 @@ pub mod rootless;
 #[cfg(target_os = "linux")]
 pub mod runc;
 pub mod runc_intent;
+pub mod runc_version;
 pub mod seccomp;
 pub mod snapshot;
 pub mod state;
@@ -223,8 +227,50 @@ impl fmt::Display for InstanceIdentity {
 pub struct ExecOutput {
     /// Standard output, then standard error.
     pub output: String,
-    /// The command's own exit code.
+    /// The command's own exit code. When `start_failure` is set, the code
+    /// is the runtime's, not the command's: the command never ran.
     pub exit_code: i32,
+    /// Why the command never started, when the runtime couldn't run it
+    /// (#2830). Absent for a command that ran, whatever its exit code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_failure: Option<StartFailure>,
+}
+
+/// Why an exec's command never started: the runtime's `exec` of it failed,
+/// so nothing of the command ran (#2830).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartFailure {
+    /// The OS error `exec` returned (`ENOENT`, `EACCES`, ...), or `None`
+    /// when the runtime failed before it got to `exec`.
+    #[serde(default)]
+    pub errno: Option<i32>,
+    /// What went wrong, for a person: the error's own text, such as
+    /// "No such file or directory" for `ENOENT`.
+    pub reason: String,
+}
+
+impl StartFailure {
+    /// A failure whose `exec` returned `errno`, with the system's text for
+    /// it as the reason.
+    pub fn from_errno(errno: i32) -> Self {
+        StartFailure {
+            errno: Some(errno),
+            reason: nix::errno::Errno::from_raw(errno).desc().to_string(),
+        }
+    }
+
+    /// Whether the command wasn't there: no such file at its path or on
+    /// `PATH` (`ENOENT`, or `ENOTDIR` for a path through a file).
+    pub fn not_found(&self) -> bool {
+        matches!(self.errno, Some(nix::libc::ENOENT | nix::libc::ENOTDIR))
+    }
+
+    /// The code a shell exits with for this failure: 127 for a command it
+    /// can't find, 126 for one it found but couldn't run.
+    pub fn shell_exit_code(&self) -> u8 {
+        if self.not_found() { 127 } else { 126 }
+    }
 }
 
 /// Errors from Grill operations.
@@ -419,6 +465,40 @@ pub struct RuntimeExecution {
     pub generation: RuntimeGeneration,
 }
 
+/// What Bun did with a host workload whose process owner had died (#3102).
+///
+/// The process runtime reports each one once, through
+/// [`Grill::take_orphan_stops`], so the agent can record it as a cluster
+/// event; the node's journal only ever had a line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanStop {
+    /// The launch whose owner died.
+    pub instance: InstanceId,
+    /// The workload's process group, as the dead owner recorded it.
+    pub process_group: u32,
+    /// Whether the workload got its stop signal first, or was killed at once.
+    pub graceful: bool,
+    /// What came of it.
+    pub outcome: OrphanOutcome,
+}
+
+/// How stopping an orphaned host workload ended (#3102).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrphanOutcome {
+    /// Its cgroup emptied and was removed, so the launch retired and the
+    /// instance can start again.
+    Killed {
+        /// The workload cgroup it was stopped through.
+        cgroup: std::path::PathBuf,
+    },
+    /// Bun couldn't stop it, so the workload may still run and the launch
+    /// stays unretired.
+    Refused {
+        /// Why, in words an operator can act on.
+        reason: String,
+    },
+}
+
 /// A durable runtime launch, written before user code can execute.
 #[derive(Debug, Clone)]
 pub struct RuntimeLaunch {
@@ -426,9 +506,9 @@ pub struct RuntimeLaunch {
     pub generation: RuntimeGeneration,
     /// Canonical workload identity.
     pub instance_id: InstanceId,
-    /// Specification committed for this generation. A retired Runc generation
-    /// keeps environment variable names only, so compare it with
-    /// [`RuntimeLaunch::launched`], never `==`.
+    /// Specification committed for this generation. A retired generation,
+    /// runc or process, keeps environment variable names only, so compare it
+    /// with [`RuntimeLaunch::launched`], never `==`.
     pub spec: OciSpec,
     /// Original address hold or release receipt from the same durable runtime intent.
     /// Process runtimes have no reusable container address and return None.
@@ -602,6 +682,18 @@ pub trait Grill: Send + Sync {
         }))
     }
 
+    /// Whether the runtime still holds `instance`'s network for a sidecar
+    /// running in it (#1315): the instance's own exit is confirmed, but on
+    /// rootful runc its namespace, interface and address stay until its
+    /// sidecars have exited, and asking for it again afterwards releases
+    /// them. Retirement doesn't forget an instance while this holds.
+    fn holds_network_for_sidecars(
+        &self,
+        _instance: &InstanceId,
+    ) -> impl std::future::Future<Output = bool> + Send {
+        std::future::ready(false)
+    }
+
     /// Which runtime kind this grill starts instances with. Recorded in
     /// instance records so adoption is routed to the right runtime.
     fn runtime_kind(&self) -> records::RuntimeKind {
@@ -738,6 +830,14 @@ pub trait Grill: Send + Sync {
         async move { Ok(self.pid(instance).await?.into_iter().collect()) }
     }
 
+    /// Take what this runtime did, since the last call, with workloads
+    /// whose process owner had died (#3102). Each is reported once, and a
+    /// refusal only once per workload however often it's asked again.
+    /// Runtimes without process owners have nothing to report.
+    fn take_orphan_stops(&self) -> Vec<OrphanStop> {
+        Vec::new()
+    }
+
     /// Get the runtime-assigned IP of a running instance's container, if any.
     ///
     /// Runtimes with per-container networking (runc netns, Apple container)
@@ -856,6 +956,28 @@ pub enum AnyGrill {
 }
 
 impl AnyGrill {
+    /// Remove what a crash or power loss left under the process runtime's
+    /// owners, as [`ProcessGrill::remove_owner_leftovers`] describes, and
+    /// the runc runtime's `ip -batch` files, as
+    /// [`runc::RuncGrill::remove_owner_leftovers`] does. Bun calls it once
+    /// at startup, before recovery.
+    pub async fn remove_owner_leftovers(&self) -> std::io::Result<()> {
+        match self {
+            Self::Process(runtime) => runtime.remove_owner_leftovers().await,
+            #[cfg(target_os = "linux")]
+            Self::Runc(runtime) => runtime.remove_owner_leftovers().await,
+            #[cfg(target_os = "linux")]
+            Self::Mixed(runtime) => {
+                // Each tidies its own directories, whatever the other found.
+                let container = runtime.container().remove_owner_leftovers().await;
+                let host = runtime.host().remove_owner_leftovers().await;
+                container.and(host)
+            }
+            #[allow(unreachable_patterns)]
+            _ => Ok(()),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub fn runc_runtime(&self) -> Option<&runc::RuncGrill> {
         match self {
@@ -1226,6 +1348,18 @@ impl Grill for AnyGrill {
         }
     }
 
+    async fn holds_network_for_sidecars(&self, instance: &InstanceId) -> bool {
+        match self {
+            AnyGrill::Process(g) => g.holds_network_for_sidecars(instance).await,
+            #[cfg(target_os = "linux")]
+            AnyGrill::Runc(g) => g.holds_network_for_sidecars(instance).await,
+            #[cfg(target_os = "linux")]
+            AnyGrill::Mixed(g) => g.holds_network_for_sidecars(instance).await,
+            #[cfg(target_os = "macos")]
+            AnyGrill::Apple(g) => g.holds_network_for_sidecars(instance).await,
+        }
+    }
+
     async fn workload_cgroup(&self, instance: &InstanceId) -> Result<Option<u64>, GrillError> {
         match self {
             AnyGrill::Process(g) => g.workload_cgroup(instance).await,
@@ -1247,6 +1381,18 @@ impl Grill for AnyGrill {
             AnyGrill::Mixed(g) => g.workload_pids(instance).await,
             #[cfg(target_os = "macos")]
             AnyGrill::Apple(g) => g.workload_pids(instance).await,
+        }
+    }
+
+    fn take_orphan_stops(&self) -> Vec<OrphanStop> {
+        match self {
+            AnyGrill::Process(g) => g.take_orphan_stops(),
+            #[cfg(target_os = "linux")]
+            AnyGrill::Runc(g) => g.take_orphan_stops(),
+            #[cfg(target_os = "linux")]
+            AnyGrill::Mixed(g) => g.take_orphan_stops(),
+            #[cfg(target_os = "macos")]
+            AnyGrill::Apple(g) => g.take_orphan_stops(),
         }
     }
 

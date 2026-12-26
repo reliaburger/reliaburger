@@ -29,11 +29,11 @@ pub struct ProxyState {
     /// whole lifetime of a request — including a WebSocket splice, which is
     /// released only when the splice ends, not at the 101 (ING2).
     pub connection_limit: Arc<Semaphore>,
-    pub client: reqwest::Client,
+    pub client: super::upstream::UpstreamClient,
     /// A client that never pools, for the one retry after a pooled
     /// connection turned out to be closed. It always dials a fresh socket, so
     /// the retry can't land on another stale connection from the same pool.
-    pub fresh_client: reqwest::Client,
+    pub fresh_client: super::upstream::UpstreamClient,
     /// Per-route, per-client-IP token buckets, sharded to avoid a single
     /// global lock (ING5: keyed on the route, not the IP alone).
     pub rate_limiter: ShardedRateLimiter,
@@ -43,6 +43,9 @@ pub struct ProxyState {
     /// counted in KiB. A request that would take the total past it is
     /// answered 503 before its body is read (#2381).
     pub request_body_budget: Arc<Semaphore>,
+    /// Slots for reading and dropping request bodies the proxy won't
+    /// forward, [`MAX_UNREAD_BODY_DRAINS`] of them (#2961).
+    pub unread_body_drains: Arc<Semaphore>,
     /// Shared drain tracker. When Bun retires an old backend it starts a
     /// drain here; the proxy bumps that instance's in-flight count around
     /// each forwarded request so Bun waits for it to reach zero before
@@ -54,6 +57,9 @@ pub struct ProxyState {
     pub view_lease: Option<Arc<crate::onion::lease::ViewLease>>,
     /// Rate-limits the line logged when a route has no routable backend.
     pub empty_pool_log: tokio::sync::Mutex<EmptyPoolLog>,
+    /// On a cluster node, the ACME state its replica has applied: the
+    /// HTTP-01 challenges the plain listener answers (#1667).
+    pub acme: Option<tokio::sync::watch::Receiver<Arc<super::acme::AcmeState>>>,
 }
 
 /// The shortest gap between two empty-pool lines for one route.
@@ -215,8 +221,14 @@ pub struct BoundProxy {
     pub https_addr: SocketAddr,
     http_listener: TcpListener,
     https_listener: TcpListener,
+    /// The same ports on `[::]`, IPv6 only, when the host has IPv6: a
+    /// failover address may be IPv6 (#2109). Backends stay IPv4.
+    http_listener_v6: Option<TcpListener>,
+    https_listener_v6: Option<TcpListener>,
     tls_acceptor: tokio_rustls::TlsAcceptor,
     file_cert_resolver: Option<Arc<super::tls::FileCertResolver>>,
+    /// The ACME certificates the listener serves and the state they follow.
+    acme_certificates: Option<(Arc<super::acme::AcmeCertificates>, super::acme::IngressAcme)>,
     /// Bounds concurrent TLS handshakes so a slow-handshake flood can't
     /// pile up tasks (ING2).
     handshake_limit: Arc<Semaphore>,
@@ -228,6 +240,11 @@ pub struct BoundProxy {
     open_connections: Arc<Semaphore>,
     connection_timeouts: ConnectionTimeouts,
     state: Arc<ProxyState>,
+    /// `max_connections`: the permits `state.connection_limit` started with.
+    request_capacity: usize,
+    /// Ends kept-alive connections during a failover address's handover
+    /// (#2109).
+    drain: crate::sesame::connection::ConnectionDrain,
     shutdown: CancellationToken,
 }
 
@@ -276,21 +293,40 @@ pub async fn bind_proxy_with_tls(
     view_lease: Option<Arc<crate::onion::lease::ViewLease>>,
     shutdown: CancellationToken,
 ) -> Result<BoundProxy, WrapperError> {
-    let client = crate::http_client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .read_timeout(std::time::Duration::from_secs(30))
-        .pool_max_idle_per_host(32)
-        .pool_idle_timeout(UPSTREAM_POOL_IDLE_TIMEOUT)
-        .build()
-        .map_err(|e| WrapperError::ProxyFailed(format!("failed to build http client: {e}")))?;
-    let fresh_client = crate::http_client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .read_timeout(std::time::Duration::from_secs(30))
-        .pool_max_idle_per_host(0)
-        .build()
-        .map_err(|e| WrapperError::ProxyFailed(format!("failed to build http client: {e}")))?;
+    bind_proxy_with_acme(
+        config,
+        routing_table,
+        drains,
+        cert_resolver,
+        None,
+        view_lease,
+        shutdown,
+    )
+    .await
+}
+
+/// [`bind_proxy_with_tls`], plus the cluster's ACME state (#1667).
+///
+/// With `acme`, the plain-HTTP listener answers
+/// `/.well-known/acme-challenge/<token>` for a token the leader put in
+/// council state, under the host it was issued for, and nothing else; and a
+/// `tls = "acme"` host is served the certificate council state holds for it,
+/// or the Ingress CA's leaf until there is one.
+pub async fn bind_proxy_with_acme(
+    config: WrapperConfig,
+    routing_table: Arc<RwLock<RoutingTable>>,
+    drains: Option<super::draining::SharedDrains>,
+    cert_resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
+    acme: Option<super::acme::IngressAcme>,
+    view_lease: Option<Arc<crate::onion::lease::ViewLease>>,
+    shutdown: CancellationToken,
+) -> Result<BoundProxy, WrapperError> {
+    // No read timeout on either client: each route's idle timeout bounds
+    // the wait for a response head and the gap between body chunks, so a
+    // model route can wait minutes where an ordinary app gives up after 30
+    // seconds (#1215).
+    let client = super::upstream::client(32, UPSTREAM_POOL_IDLE_TIMEOUT);
+    let fresh_client = super::upstream::client(0, UPSTREAM_POOL_IDLE_TIMEOUT);
 
     let state = Arc::new(ProxyState {
         routing_table,
@@ -302,9 +338,11 @@ pub async fn bind_proxy_with_tls(
         request_body_budget: Arc::new(Semaphore::new(
             budget_units(config.request_body_budget_bytes).min(Semaphore::MAX_PERMITS),
         )),
+        unread_body_drains: Arc::new(Semaphore::new(MAX_UNREAD_BODY_DRAINS)),
         drains,
         view_lease,
         empty_pool_log: Default::default(),
+        acme: acme.as_ref().map(|acme| acme.updates.clone()),
     });
 
     let http_listener = bind(config.http_port).await?;
@@ -331,6 +369,12 @@ pub async fn bind_proxy_with_tls(
         self_signed_key,
     )
     .map_err(|e| WrapperError::ProxyFailed(format!("failed to build TLS resolver: {e}")))?;
+    let acme_certificates =
+        acme.map(|acme| (Arc::new(super::acme::AcmeCertificates::default()), acme));
+    let resolver = match &acme_certificates {
+        Some((certificates, _)) => resolver.with_acme(Arc::clone(certificates)),
+        None => resolver,
+    };
     let tls_config = super::tls::build_tls_config_with_resolver(Arc::new(resolver))
         .map_err(|e| WrapperError::ProxyFailed(format!("failed to build TLS config: {e}")))?;
     let tls_acceptor = tokio_rustls::TlsAcceptor::from(tls_config);
@@ -341,10 +385,13 @@ pub async fn bind_proxy_with_tls(
     Ok(BoundProxy {
         http_addr,
         https_addr,
+        http_listener_v6: bind_v6(http_addr.port()),
+        https_listener_v6: bind_v6(https_addr.port()),
         http_listener,
         https_listener,
         tls_acceptor,
         file_cert_resolver,
+        acme_certificates,
         handshake_limit: Arc::new(Semaphore::new(config.max_tls_handshakes)),
         handshake_sources: HandshakeSources::new(config.max_tls_handshakes_per_source),
         handshake_timeout: config.tls_handshake_timeout,
@@ -352,6 +399,8 @@ pub async fn bind_proxy_with_tls(
             config.max_open_connections.min(Semaphore::MAX_PERMITS),
         )),
         connection_timeouts: ConnectionTimeouts::PRODUCTION,
+        request_capacity: state.connection_limit.available_permits(),
+        drain: crate::sesame::connection::ConnectionDrain::new(),
         state,
         shutdown,
     })
@@ -365,6 +414,34 @@ async fn bind(port: u16) -> Result<TcpListener, WrapperError> {
             addr,
             reason: e.to_string(),
         })
+}
+
+/// Bind `[::]:port` for IPv6 only, beside the IPv4 listener on the same
+/// port. `IPV6_V6ONLY` keeps IPv4 clients on the IPv4 listener, so their
+/// addresses stay plain IPv4 for `X-Forwarded-For` and the per-source
+/// limits. A host without IPv6 just has no second listener.
+fn bind_v6(port: u16) -> Option<TcpListener> {
+    let bound = (|| -> std::io::Result<TcpListener> {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        socket.set_only_v6(true)?;
+        socket.set_reuse_address(true)?;
+        socket.set_nonblocking(true)?;
+        let address: SocketAddr = (std::net::Ipv6Addr::UNSPECIFIED, port).into();
+        socket.bind(&address.into())?;
+        socket.listen(1024)?;
+        TcpListener::from_std(socket.into())
+    })();
+    match bound {
+        Ok(listener) => Some(listener),
+        Err(error) => {
+            crate::diag!("wrapper: no IPv6 listener on port {port}: {error}");
+            None
+        }
+    }
 }
 
 fn local_addr(listener: &TcpListener) -> Result<SocketAddr, WrapperError> {
@@ -381,6 +458,21 @@ impl BoundProxy {
     pub fn with_connection_timeouts(mut self, timeouts: ConnectionTimeouts) -> Self {
         self.connection_timeouts = timeouts;
         self
+    }
+
+    /// How many requests the proxy is serving at the moment it's asked: the
+    /// failover address handover waits for these before it gives the
+    /// address up (#2109).
+    pub fn in_flight(&self) -> Arc<dyn Fn() -> usize + Send + Sync> {
+        let limit = Arc::clone(&self.state.connection_limit);
+        let capacity = self.request_capacity;
+        Arc::new(move || capacity.saturating_sub(limit.available_permits()))
+    }
+
+    /// The switch that ends this proxy's kept-alive connections, so clients
+    /// reconnect while a failover address is handed over (#2109).
+    pub fn connection_drain(&self) -> crate::sesame::connection::ConnectionDrain {
+        self.drain.clone()
     }
 
     /// Serve both listeners until the shutdown token fires.
@@ -410,16 +502,61 @@ impl BoundProxy {
             .with_state(Arc::clone(&self.state));
 
         let plain_connections = Arc::clone(&self.open_connections);
+        let http_router_v6 = http_router.clone();
+        let drain = self.drain.clone();
         let http = async {
-            crate::sesame::connection::serve_router_plain_capped(
+            crate::sesame::connection::serve_router_plain_draining(
                 self.http_listener,
                 http_router,
                 self.connection_timeouts,
                 plain_connections,
+                &drain,
                 self.shutdown.clone(),
             )
             .await;
             Ok::<(), WrapperError>(())
+        };
+        let plain_connections_v6 = Arc::clone(&self.open_connections);
+        let http_v6 = async {
+            if let Some(listener) = self.http_listener_v6 {
+                crate::sesame::connection::serve_router_plain_draining(
+                    listener,
+                    http_router_v6,
+                    self.connection_timeouts,
+                    plain_connections_v6,
+                    &drain,
+                    self.shutdown.clone(),
+                )
+                .await;
+            }
+            Ok::<(), WrapperError>(())
+        };
+        let https_v6 = {
+            let listener = self.https_listener_v6;
+            let acceptor = self.tls_acceptor.clone();
+            let router = https_router.clone();
+            let admission = TlsAdmission {
+                open_connections: Arc::clone(&self.open_connections),
+                handshake_limit: Arc::clone(&self.handshake_limit),
+                handshake_sources: self.handshake_sources.clone(),
+            };
+            let timeouts = ConnectionTimeouts {
+                tls_handshake: self.handshake_timeout,
+                ..self.connection_timeouts
+            };
+            let shutdown = self.shutdown.clone();
+            let drain = self.drain.clone();
+            async move {
+                match listener {
+                    Some(listener) => {
+                        serve_tls(
+                            listener, acceptor, router, admission, timeouts, &drain, shutdown,
+                        )
+                        .await
+                    }
+                    None => Ok(()),
+                }
+            }
         };
 
         let https = serve_tls(
@@ -435,6 +572,7 @@ impl BoundProxy {
                 tls_handshake: self.handshake_timeout,
                 ..self.connection_timeouts
             },
+            &self.drain,
             self.shutdown.clone(),
         );
 
@@ -445,7 +583,16 @@ impl BoundProxy {
             }
             Ok::<(), WrapperError>(())
         };
-        tokio::try_join!(http, https, reload)?;
+        let acme = async {
+            match self.acme_certificates {
+                Some((certificates, acme)) => {
+                    certificates.follow(acme, self.shutdown.clone()).await
+                }
+                None => self.shutdown.cancelled().await,
+            }
+            Ok::<(), WrapperError>(())
+        };
+        tokio::try_join!(http, https, http_v6, https_v6, reload, acme)?;
         Ok(())
     }
 }
@@ -530,6 +677,7 @@ async fn serve_tls(
     router: axum::Router,
     admission: TlsAdmission,
     timeouts: ConnectionTimeouts,
+    drain: &crate::sesame::connection::ConnectionDrain,
     shutdown: CancellationToken,
 ) -> Result<(), WrapperError> {
     loop {
@@ -565,6 +713,7 @@ async fn serve_tls(
                     .layer(axum::Extension(axum::extract::ConnectInfo(remote)));
                 let acceptor = acceptor.clone();
                 let connection_shutdown = shutdown.clone();
+                let drain = tcp.local_addr().ok().map(|local| drain.watch(local.ip()));
                 tokio::spawn(async move {
                     let _connection_permit = connection_permit;
                     // Hold the handshake slots only until the handshake
@@ -581,14 +730,16 @@ async fn serve_tls(
                         _ => return,
                     };
                     use crate::sesame::connection::{
-                        LifetimeLimitedIo, MAX_TLS_CONNECTION_LIFETIME, serve_http_connection,
+                        LifetimeLimitedIo, MAX_TLS_CONNECTION_LIFETIME,
+                        serve_http_connection_with_drain,
                     };
                     let tls_stream = LifetimeLimitedIo::new(tls_stream, MAX_TLS_CONNECTION_LIFETIME);
-                    serve_http_connection(
+                    serve_http_connection_with_drain(
                         tls_stream,
                         router,
                         timeouts,
                         Some(MAX_TLS_CONNECTION_LIFETIME),
+                        drain,
                         connection_shutdown,
                     )
                     .await;
@@ -795,14 +946,117 @@ async fn no_backend(
     StatusCode::BAD_GATEWAY.into_response()
 }
 
-/// A request body held in memory, with the share of the body budget it uses.
-struct BufferedBody {
-    bytes: axum::body::Bytes,
-    /// Returned to [`ProxyState::request_body_budget`] when dropped.
+/// The most of a request body the proxy holds before it starts streaming
+/// the rest (#1215). A body that ends within it is forwarded whole, so a
+/// failover or a retry can send it again, and a slow upload captures no
+/// backend while it arrives (#2381). A longer one streams.
+const REQUEST_BODY_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// A request body as the proxy forwards it.
+enum RequestBody {
+    /// The whole body, held in memory, with the share of the body budget it
+    /// uses.
+    Whole {
+        bytes: axum::body::Bytes,
+        /// Returned to [`ProxyState::request_body_budget`] when dropped.
+        _budget: OwnedSemaphorePermit,
+    },
+    /// The first part of a body too long to hold, followed by the rest as
+    /// it arrives.
+    Streaming(StreamingBody),
+}
+
+/// What went wrong with a request body, as the client should hear it.
+///
+/// The proxy notices a streamed body's problem inside the upstream request,
+/// where all it can do is fail that request. It records the reason here, so
+/// the client gets 413 or 408 instead of a 502.
+#[derive(Default)]
+struct BodyProgress {
+    /// Set once, by the first problem.
+    refusal: std::sync::OnceLock<StatusCode>,
+    /// Woken on every chunk sent upstream, so the wait for the response
+    /// head counts a long upload as activity, not idleness.
+    activity: tokio::sync::Notify,
+}
+
+/// A request body too long to hold, on its way upstream.
+struct StreamingBody {
+    /// What arrived before the proxy gave up buffering. Sent first.
+    prefix: Option<axum::body::Bytes>,
+    /// The rest of the body, until the stream ends or fails.
+    rest: Option<axum::body::BodyDataStream>,
+    /// Bytes read from the client so far, the prefix included.
+    received: u64,
+    /// The route's body limit.
+    limit: u64,
+    /// How long the client may send nothing.
+    idle: std::time::Duration,
+    progress: Arc<BodyProgress>,
+    /// [`ProxyState::unread_body_drains`], for the rest of a body the
+    /// upstream request didn't take.
+    unread_drains: Arc<Semaphore>,
+    /// The prefix's share of the body budget, returned when the body ends.
     _budget: OwnedSemaphorePermit,
 }
 
-/// Read a whole request body into memory, within three limits (#2381).
+impl Drop for StreamingBody {
+    /// The upstream request can end with the client still sending: the
+    /// backend answered early, or the proxy gave up on it. Read and drop
+    /// the rest, so the client hears the answer instead of a reset (#2961).
+    fn drop(&mut self) {
+        if let Some(rest) = self.rest.take() {
+            discard_unread_body(rest, self.idle, &self.unread_drains);
+        }
+    }
+}
+
+impl StreamingBody {
+    /// The body as a stream of chunks. A chunk past the limit, a client
+    /// that goes quiet for the body deadline, or a broken client body fails
+    /// the stream, which fails the upstream request, and records why. The
+    /// rest of a body past the limit is read and dropped, so the client
+    /// reads its 413 (#2961).
+    fn into_stream(
+        self,
+    ) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send {
+        use futures_util::StreamExt;
+        futures_util::stream::unfold(self, |mut body| async move {
+            if let Some(prefix) = body.prefix.take() {
+                body.progress.activity.notify_one();
+                return Some((Ok(prefix), body));
+            }
+            let rest = body.rest.as_mut()?;
+            let refusal = match tokio::time::timeout(body.idle, rest.next()).await {
+                Ok(None) => {
+                    // Finished: nothing left for `Drop` to discard.
+                    drop(body.rest.take());
+                    return None;
+                }
+                Ok(Some(Ok(chunk))) => {
+                    body.received = body.received.saturating_add(chunk.len() as u64);
+                    if body.received <= body.limit {
+                        body.progress.activity.notify_one();
+                        return Some((Ok(chunk), body));
+                    }
+                    StatusCode::PAYLOAD_TOO_LARGE
+                }
+                Ok(Some(Err(_))) => StatusCode::BAD_REQUEST,
+                Err(_) => StatusCode::REQUEST_TIMEOUT,
+            };
+            let _ = body.progress.refusal.set(refusal);
+            if let Some(rest) = body.rest.take()
+                && refusal == StatusCode::PAYLOAD_TOO_LARGE
+            {
+                discard_unread_body(rest, body.idle, &body.unread_drains);
+            }
+            let error = std::io::Error::other(format!("request body refused: {refusal}"));
+            Some((Err(error), body))
+        })
+    }
+}
+
+/// Read a request body, within three limits (#2381, #1215).
 ///
 /// A body over `max_bytes` is answered 413, whether its `Content-Length`
 /// says so up front or it grows past the cap. A body that sends nothing for
@@ -811,13 +1065,84 @@ struct BufferedBody {
 /// `budget`: a request whose body won't fit in what's left is answered 503
 /// before any of it is read, so many clients together can't pin unbounded
 /// memory either.
+///
+/// Only the first [`REQUEST_BODY_BUFFER_BYTES`] are held. A body that ends
+/// within them comes back whole; a longer one comes back as a
+/// [`StreamingBody`], which applies the same limits to the rest as it flows.
+///
+/// A body refused with 413 or 503 is one the client is still sending, so
+/// the refusal hands back what is left of it, for the caller to discard
+/// after answering (#2961).
 async fn read_request_body(
     body: Body,
-    declared_length: Option<usize>,
-    max_bytes: usize,
+    declared_length: Option<u64>,
+    max_bytes: u64,
     idle: std::time::Duration,
     budget: &Arc<Semaphore>,
-) -> Result<BufferedBody, StatusCode> {
+    unread_drains: &Arc<Semaphore>,
+) -> Result<RequestBody, BodyRefusal> {
+    let mut stream = body.into_data_stream();
+    match buffer_request_body(&mut stream, declared_length, max_bytes, idle, budget).await {
+        Ok(Buffered::Whole { bytes, permit }) => Ok(RequestBody::Whole {
+            bytes,
+            _budget: permit,
+        }),
+        Ok(Buffered::Partial { buffer, permit }) => Ok(RequestBody::Streaming(StreamingBody {
+            received: buffer.len() as u64,
+            prefix: Some(axum::body::Bytes::from(buffer)),
+            rest: Some(stream),
+            limit: max_bytes,
+            idle,
+            progress: Arc::default(),
+            unread_drains: Arc::clone(unread_drains),
+            _budget: permit,
+        })),
+        Err(status) => {
+            let unsent = matches!(
+                status,
+                StatusCode::PAYLOAD_TOO_LARGE | StatusCode::SERVICE_UNAVAILABLE
+            );
+            Err(BodyRefusal {
+                status,
+                unread: unsent.then_some(stream),
+            })
+        }
+    }
+}
+
+/// A request body the proxy won't forward.
+struct BodyRefusal {
+    /// What the client is told.
+    status: StatusCode,
+    /// The rest of a body the client is still sending, when it is worth
+    /// reading and dropping so the client hears the refusal.
+    unread: Option<axum::body::BodyDataStream>,
+}
+
+/// How much of a request body [`buffer_request_body`] read.
+enum Buffered {
+    /// All of it.
+    Whole {
+        bytes: axum::body::Bytes,
+        permit: OwnedSemaphorePermit,
+    },
+    /// The first [`REQUEST_BODY_BUFFER_BYTES`] or a little more; the rest is
+    /// still in the stream.
+    Partial {
+        buffer: Vec<u8>,
+        permit: OwnedSemaphorePermit,
+    },
+}
+
+/// Hold the start of a request body, within the limits
+/// [`read_request_body`] describes.
+async fn buffer_request_body(
+    stream: &mut axum::body::BodyDataStream,
+    declared_length: Option<u64>,
+    max_bytes: u64,
+    idle: std::time::Duration,
+    budget: &Arc<Semaphore>,
+) -> Result<Buffered, StatusCode> {
     use futures_util::StreamExt;
 
     if declared_length.is_some_and(|length| length > max_bytes) {
@@ -829,20 +1154,29 @@ async fn read_request_body(
             .try_acquire_many_owned(units)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
     };
-    // Reserve what the client declared before reading a byte of it. A body
-    // with no length (chunked) reserves as it grows.
-    let mut held_units = budget_units(declared_length.unwrap_or(0));
+    // Reserve what the client declared, up to what will be buffered, before
+    // reading a byte of it. A body with no length (chunked) reserves as it
+    // grows.
+    let reserved = declared_length
+        .map(|length| usize::try_from(length).unwrap_or(usize::MAX))
+        .unwrap_or(0)
+        .min(REQUEST_BODY_BUFFER_BYTES);
+    let mut held_units = budget_units(reserved);
     let mut permit = take(held_units)?;
     let mut buffer = Vec::new();
-    let mut stream = body.into_data_stream();
-    loop {
+    while buffer.len() <= REQUEST_BODY_BUFFER_BYTES {
         let chunk = match tokio::time::timeout(idle, stream.next()).await {
             Err(_) => return Err(StatusCode::REQUEST_TIMEOUT),
-            Ok(None) => break,
+            Ok(None) => {
+                return Ok(Buffered::Whole {
+                    bytes: axum::body::Bytes::from(buffer),
+                    permit,
+                });
+            }
             Ok(Some(Err(_))) => return Err(StatusCode::BAD_REQUEST),
             Ok(Some(Ok(chunk))) => chunk,
         };
-        if buffer.len() + chunk.len() > max_bytes {
+        if (buffer.len() + chunk.len()) as u64 > max_bytes {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
         buffer.extend_from_slice(&chunk);
@@ -852,10 +1186,113 @@ async fn read_request_body(
             held_units = needed_units;
         }
     }
-    Ok(BufferedBody {
-        bytes: axum::body::Bytes::from(buffer),
-        _budget: permit,
-    })
+    Ok(Buffered::Partial { buffer, permit })
+}
+
+/// How long the proxy goes on reading a request body it won't forward,
+/// after it has answered (#2961).
+const UNREAD_BODY_LINGER: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The most of a request body it won't forward that the proxy reads and
+/// drops. Enough for an honest client that overshot a limit by a few MiB;
+/// a longer body is reset, as it was before #2961.
+const UNREAD_BODY_LINGER_BYTES: u64 = 8 * 1024 * 1024;
+
+/// How many unread bodies a node reads and drops at once. A drain outlives
+/// its request, so neither the request permits nor the body budget count
+/// it, and a client opening many connections that each declare a huge
+/// body could otherwise leave a drain, and an open socket, behind on every
+/// one. Past the cap the body is dropped and the client reset, as before
+/// #2961; 64 covers honest overshoots on a busy node.
+const MAX_UNREAD_BODY_DRAINS: usize = 64;
+
+/// Read and drop what is left of a request body the proxy won't forward,
+/// in the background, for at most [`UNREAD_BODY_LINGER`] and
+/// [`UNREAD_BODY_LINGER_BYTES`], and no longer than `idle` between chunks.
+/// Each drain holds one of `slots` until it ends; with none free, the body
+/// is dropped at once. True if a drain started.
+///
+/// Closing a connection with request bytes still unread makes the kernel
+/// reset it, and a client still writing its body then sees the reset
+/// instead of the answer the proxy has already sent: a 413, a 503, or a
+/// backend's early answer (#2961). Reading on keeps the connection open
+/// until the client has finished sending, as nginx's lingering close does.
+/// The task ends with the connection, or at the bounds, so it needs no
+/// shutdown signal of its own.
+fn discard_unread_body(
+    mut rest: axum::body::BodyDataStream,
+    idle: std::time::Duration,
+    slots: &Arc<Semaphore>,
+) -> bool {
+    // A body dropped while the runtime shuts down has no client left to
+    // read an answer, and `tokio::spawn` would panic without a runtime.
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return false;
+    };
+    let Ok(slot) = Arc::clone(slots).try_acquire_owned() else {
+        return false;
+    };
+    runtime.spawn(async move {
+        use futures_util::StreamExt;
+        // Held until the drain ends, however it ends.
+        let _slot = slot;
+        let drain = async {
+            let mut discarded: u64 = 0;
+            while discarded < UNREAD_BODY_LINGER_BYTES {
+                match tokio::time::timeout(idle, rest.next()).await {
+                    Ok(Some(Ok(chunk))) => {
+                        discarded = discarded.saturating_add(chunk.len() as u64);
+                    }
+                    _ => return,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(UNREAD_BODY_LINGER, drain).await;
+    });
+    true
+}
+
+/// The upstream sent nothing for the route's idle timeout.
+struct UpstreamIdle;
+
+/// Send `request` and wait for the response head, for as long as there is
+/// activity: the clock restarts at every request-body chunk `activity`
+/// announces, and runs out after `idle` without one (#1215).
+async fn send_within_idle(
+    client: &super::upstream::UpstreamClient,
+    request: Request<Body>,
+    idle: std::time::Duration,
+    activity: Option<&tokio::sync::Notify>,
+) -> Result<Result<Response<hyper::body::Incoming>, super::upstream::UpstreamError>, UpstreamIdle> {
+    let send = client.request(request);
+    tokio::pin!(send);
+    loop {
+        let progressed = async {
+            match activity {
+                Some(activity) => activity.notified().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            result = &mut send => return Ok(result),
+            _ = progressed => continue,
+            _ = tokio::time::sleep(idle) => return Err(UpstreamIdle),
+        }
+    }
+}
+
+/// The key authorisation for an HTTP-01 challenge request, when council
+/// state holds that token for that host. Copied out of the borrow at once,
+/// so no watch borrow is held across anything else.
+fn acme_challenge_answer(state: &ProxyState, host: &str, path: &str) -> Option<String> {
+    if !path.starts_with(super::acme::state::CHALLENGE_PATH_PREFIX) {
+        return None;
+    }
+    let acme = state.acme.as_ref()?;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    acme.borrow()
+        .challenge_answer(host, path, now)
+        .map(str::to_string)
 }
 
 /// Route and proxy a single request.
@@ -895,12 +1332,32 @@ async fn do_proxy(
         BackendScope::Cluster
     };
 
+    // An ACME HTTP-01 challenge the leader committed is answered here, on
+    // the plain listener only, before routing: the host's route is TLS and
+    // would redirect it, and the CA doesn't follow a redirect to a
+    // certificate it hasn't issued yet (#1667).
+    if !over_tls && let Some(answer) = acme_challenge_answer(state, &host, &path) {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(axum::http::header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from(answer))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
     // Everything that can refuse the request without its body: an unknown
     // host, a TLS route over plain HTTP, the rate limit. A WebSocket sends
     // no body, so it picks and captures its one backend here, under the
     // read lock. A plain request captures its backend only once its body
     // has arrived, so a slow upload holds no drain open (#2381).
-    let (route_allows_ws, tls_required, route_key, rate_limit, ws_capture) = {
+    let (
+        route_allows_ws,
+        tls_required,
+        route_key,
+        rate_limit,
+        ws_capture,
+        idle_timeout,
+        body_limit,
+    ) = {
         let table = state.routing_table.read().await;
         let route = match table.lookup(&host, &path) {
             Some(r) => r,
@@ -920,6 +1377,8 @@ async fn do_proxy(
             route.route_key(),
             route.rate_limit.clone(),
             ws_capture,
+            route.idle_timeout,
+            route.body_limit(state.max_request_body_bytes as u64),
         )
     };
 
@@ -974,28 +1433,65 @@ async fn do_proxy(
         .await;
     }
 
-    // Buffer the body once so it can be replayed against a failover backend
-    // on a pure connection failure. The cap answers 413 (ING3), the idle
-    // deadline 408, and the shared budget 503 (#2381).
+    // Buffer the first MiB of the body. A body that ends within it can be
+    // replayed against a failover backend on a pure connection failure; a
+    // longer one streams (#1215). The route's limit answers 413 (ING3), the
+    // idle deadline 408, and the shared budget 503 (#2381).
     let (parts, body) = req.into_parts();
     let declared_length = parts
         .headers
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<usize>().ok());
-    let buffered = match read_request_body(
+        .and_then(|value| value.parse::<u64>().ok());
+    let request_body = match read_request_body(
         body,
         declared_length,
-        state.max_request_body_bytes,
+        body_limit,
         listener.request_body_idle,
         &state.request_body_budget,
+        &state.unread_body_drains,
     )
     .await
     {
-        Ok(buffered) => buffered,
-        Err(status) => return status.into_response(),
+        Ok(request_body) => request_body,
+        Err(BodyRefusal { status, unread }) => {
+            // A client waiting for `100 Continue` hasn't sent its body, and
+            // reading would ask it to (#2961).
+            let expects_continue = parts
+                .headers
+                .get(axum::http::header::EXPECT)
+                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+            if let Some(unread) = unread
+                && !expects_continue
+            {
+                discard_unread_body(
+                    unread,
+                    listener.request_body_idle,
+                    &state.unread_body_drains,
+                );
+            }
+            return status.into_response();
+        }
     };
-    let body_bytes = &buffered.bytes;
+    // Held until the proxy answers: it carries the whole body's budget share.
+    let (upstream_body, progress, _whole_body) = match request_body {
+        RequestBody::Whole { bytes, _budget } => (UpstreamBody::Whole(bytes), None, Some(_budget)),
+        RequestBody::Streaming(streaming) => {
+            let progress = Arc::clone(&streaming.progress);
+            (
+                UpstreamBody::Streaming(Arc::new(tokio::sync::Mutex::new(Some(streaming)))),
+                Some(progress),
+                None,
+            )
+        }
+    };
+    let activity = progress.as_ref().map(|progress| &progress.activity);
+    // The status a refused streamed body earns, in place of a 502.
+    let refusal = || {
+        progress
+            .as_ref()
+            .and_then(|progress| progress.refusal.get().copied())
+    };
 
     // Now pick and capture the backends, under the read lock again: the
     // table may have changed while the body arrived.
@@ -1056,19 +1552,25 @@ async fn do_proxy(
         }
         forward_headers.push((name.clone(), value.clone()));
     }
+    let content_length = match &upstream_body {
+        // The buffered body is the truth about its length, whatever framing
+        // the client used.
+        UpstreamBody::Whole(bytes) => (!bytes.is_empty()
+            || parts
+                .headers
+                .contains_key(axum::http::header::CONTENT_LENGTH))
+        .then_some(bytes.len() as u64),
+        // A streamed body keeps the client's framing: its length if it sent
+        // one (hyper has held the client to it), chunked if not.
+        UpstreamBody::Streaming(_) => declared_length,
+    };
     let upstream = UpstreamRequest {
         method: &parts.method,
         forward_headers: &forward_headers,
         view: &view,
         request_id: &request_id,
-        body: body_bytes,
-        // The buffered body is the truth about its length, whatever framing
-        // the client used.
-        content_length: (!body_bytes.is_empty()
-            || parts
-                .headers
-                .contains_key(axum::http::header::CONTENT_LENGTH))
-        .then_some(body_bytes.len()),
+        body: &upstream_body,
+        content_length,
     };
 
     // Try the primary, then failover candidates — but only re-send on a *pure
@@ -1093,33 +1595,48 @@ async fn do_proxy(
             None => continue,
         };
 
-        let (upstream_req, body_sent) = upstream.build(&state.client, &upstream_uri);
-        let mut sent = tokio::select! {
+        let (upstream_req, body_sent) = upstream.build(&upstream_uri);
+        let Some(upstream_req) = upstream_req else {
+            continue;
+        };
+        let (upstream_req, mut exchange) = super::upstream::watch(upstream_req);
+        let sent = tokio::select! {
             biased;
             _ = super::draining::wait_for_termination(&terminate) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            result = upstream_req.send() => result,
+            result = send_within_idle(&state.client, upstream_req, idle_timeout, activity) => result,
+        };
+        let Ok(mut sent) = sent else {
+            return StatusCode::GATEWAY_TIMEOUT.into_response();
         };
         // A pooled keep-alive connection the backend had already closed fails
         // before any response arrives. Send it once more on a fresh
         // connection, but only when the backend can't have acted on it: the
-        // method is idempotent, or the body never left the proxy (#322).
+        // method is idempotent, or the body never left the proxy (#322). A
+        // streamed body can go again only if it never left (#1215).
         if let Err(e) = &sent
             && is_closed_connection(e)
-            && (parts.method.is_idempotent()
-                || (!body_bytes.is_empty() && !body_sent.load(Ordering::SeqCst)))
+            && upstream.body.can_resend(&parts.method, &body_sent)
         {
-            let (retry_req, _) = upstream.build(&state.fresh_client, &upstream_uri);
-            sent = tokio::select! {
+            let (retry_req, _) = upstream.build(&upstream_uri);
+            let Some(retry_req) = retry_req else {
+                break;
+            };
+            let (retry_req, retry_exchange) = super::upstream::watch(retry_req);
+            exchange = retry_exchange;
+            let retried = tokio::select! {
                 biased;
                 _ = super::draining::wait_for_termination(&terminate) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                result = retry_req.send() => result,
+                result = send_within_idle(&state.fresh_client, retry_req, idle_timeout, activity) => result,
             };
+            let Ok(retried) = retried else {
+                return StatusCode::GATEWAY_TIMEOUT.into_response();
+            };
+            sent = retried;
         }
         match sent {
             Ok(resp) => {
-                let status =
-                    StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-                let mut response = Response::builder().status(status);
+                exchange.answered(&resp);
+                let mut response = Response::builder().status(resp.status());
 
                 // Copy end-to-end response headers only. Drop hop-by-hop headers
                 // and the upstream framing headers (`Content-Length` /
@@ -1146,16 +1663,30 @@ async fn do_proxy(
                 // client stops polling its body (ING2/DEP5/§5.5). Only this
                 // backend's drain holds or cancels the stream (T1.7): it is
                 // the only one captured.
-                let stream =
-                    guarded_body_stream(resp.bytes_stream(), permit, drain_guard, terminate);
+                let stream = guarded_body_stream(
+                    Body::new(resp.into_body()).into_data_stream(),
+                    idle_timeout,
+                    permit,
+                    drain_guard,
+                    terminate,
+                );
                 return response
                     .body(Body::from_stream(stream))
                     .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
             }
             Err(e) => {
-                // Retry only on a pure connection failure with a candidate left.
-                // Anything else (timeout, mid-body error) returns 502 unretried.
-                if e.is_connect() && idx + 1 < candidates.len() {
+                // A streamed body the proxy refused part-way fails the
+                // request; the client hears why, not a 502.
+                if let Some(status) = refusal() {
+                    return status.into_response();
+                }
+                // Retry only on a pure connection failure with a candidate
+                // left, and a body still in hand. Anything else (timeout,
+                // mid-body error) returns 502 unretried.
+                if e.is_connect()
+                    && idx + 1 < candidates.len()
+                    && upstream.body.can_fail_over(&body_sent)
+                {
                     continue;
                 }
                 break;
@@ -1177,21 +1708,51 @@ struct UpstreamRequest<'a> {
     forward_headers: &'a [(axum::http::HeaderName, axum::http::HeaderValue)],
     view: &'a ClientView,
     request_id: &'a str,
-    body: &'a axum::body::Bytes,
-    /// `Content-Length` to send, if any. Set from the buffered body.
-    content_length: Option<usize>,
+    body: &'a UpstreamBody,
+    /// `Content-Length` to send, if any.
+    content_length: Option<u64>,
+}
+
+/// A request body, as each upstream attempt sends it.
+enum UpstreamBody {
+    /// Held whole: every attempt sends its own copy.
+    Whole(axum::body::Bytes),
+    /// Streaming: the first attempt that starts reading it takes it, and no
+    /// later attempt can send it again.
+    Streaming(Arc<tokio::sync::Mutex<Option<StreamingBody>>>),
+}
+
+impl UpstreamBody {
+    /// Whether a request that may have reached a closed pooled connection
+    /// can go again: the backend can't have acted on it, and the proxy
+    /// still has the body.
+    fn can_resend(&self, method: &axum::http::Method, body_sent: &AtomicBool) -> bool {
+        let sent = body_sent.load(Ordering::SeqCst);
+        match self {
+            UpstreamBody::Whole(bytes) => method.is_idempotent() || (!bytes.is_empty() && !sent),
+            UpstreamBody::Streaming(_) => !sent,
+        }
+    }
+
+    /// Whether a request whose connection never opened can go to another
+    /// backend: always for a whole body, and for a streamed one only if it
+    /// was never read.
+    fn can_fail_over(&self, body_sent: &AtomicBool) -> bool {
+        match self {
+            UpstreamBody::Whole(_) => true,
+            UpstreamBody::Streaming(_) => !body_sent.load(Ordering::SeqCst),
+        }
+    }
 }
 
 impl UpstreamRequest<'_> {
     /// Build one attempt against `uri`. The returned flag turns true once
     /// the HTTP client starts reading the body, which is the proxy's only
     /// evidence of whether the body may have reached the backend.
-    fn build(
-        &self,
-        client: &reqwest::Client,
-        uri: &Uri,
-    ) -> (reqwest::RequestBuilder, Arc<AtomicBool>) {
-        let mut request = client.request(self.method.clone(), uri.to_string());
+    fn build(&self, uri: &Uri) -> (Option<Request<Body>>, Arc<AtomicBool>) {
+        let mut request = Request::builder()
+            .method(self.method.clone())
+            .uri(uri.clone());
         for (name, value) in self.forward_headers {
             request = request.header(name, value);
         }
@@ -1213,26 +1774,43 @@ impl UpstreamRequest<'_> {
             request = request.header(axum::http::header::CONTENT_LENGTH, length);
         }
         let body_sent = Arc::new(AtomicBool::new(false));
-        if !self.body.is_empty() {
-            let body = self.body.clone();
-            let flag = Arc::clone(&body_sent);
-            // `stream::once` runs the async block on the first poll, so the
-            // flag records the moment the client begins writing the body.
-            let stream = futures_util::stream::once(async move {
-                flag.store(true, Ordering::SeqCst);
-                Ok::<_, std::io::Error>(body)
-            });
-            request = request.body(reqwest::Body::wrap_stream(stream));
+        let flag = Arc::clone(&body_sent);
+        // The header names and values were valid on the way in, so building
+        // fails only on a URI the caller has already parsed.
+        match self.body {
+            UpstreamBody::Whole(bytes) if !bytes.is_empty() => {
+                let body = bytes.clone();
+                // `stream::once` runs the async block on the first poll, so the
+                // flag records the moment the client begins writing the body.
+                let stream = futures_util::stream::once(async move {
+                    flag.store(true, Ordering::SeqCst);
+                    Ok::<_, std::io::Error>(body)
+                });
+                (request.body(Body::from_stream(stream)).ok(), body_sent)
+            }
+            UpstreamBody::Whole(_) => (request.body(Body::empty()).ok(), body_sent),
+            UpstreamBody::Streaming(slot) => {
+                use futures_util::StreamExt;
+                let slot = Arc::clone(slot);
+                // The first poll takes the body out of the shared slot, so
+                // only one attempt ever reads it; the flag says it's gone.
+                let stream = futures_util::stream::once(async move {
+                    flag.store(true, Ordering::SeqCst);
+                    slot.lock().await.take()
+                })
+                .filter_map(std::future::ready)
+                .flat_map(StreamingBody::into_stream);
+                (request.body(Body::from_stream(stream)).ok(), body_sent)
+            }
         }
-        (request, body_sent)
     }
 }
 
 /// Whether an upstream error means the connection closed before the backend
 /// sent a response head: EOF or a reset on a socket the pool handed out.
 /// Connect failures and timeouts are handled elsewhere and don't count.
-fn is_closed_connection(error: &reqwest::Error) -> bool {
-    if error.is_connect() || error.is_timeout() {
+fn is_closed_connection(error: &super::upstream::UpstreamError) -> bool {
+    if error.is_connect() {
         return false;
     }
     let mut source = std::error::Error::source(error);
@@ -1264,15 +1842,13 @@ fn is_closed_connection(error: &reqwest::Error) -> bool {
 /// the backend guard until completion, cancellation or response-body drop.
 fn guarded_body_stream<S>(
     mut inner: S,
+    idle: std::time::Duration,
     permit: OwnedSemaphorePermit,
     drain_guard: Option<DrainGuard>,
     terminate: Vec<CancellationToken>,
 ) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>>
 where
-    S: futures_util::Stream<Item = Result<axum::body::Bytes, reqwest::Error>>
-        + Unpin
-        + Send
-        + 'static,
+    S: futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin + Send + 'static,
 {
     // A bounded pump can observe cancellation even when a slow client stops
     // polling its response body. Buffered bytes carry no backend reference.
@@ -1287,7 +1863,15 @@ where
                     return Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "ingress drain cancelled the upstream response"));
                 },
                 _ = tx.closed() => break,
-                chunk = inner.next() => chunk,
+                chunk = tokio::time::timeout(idle, inner.next()) => chunk,
+            };
+            // A backend that sends nothing for the route's idle timeout is
+            // cut off, and the client sees the stream fail (#1215).
+            let Ok(chunk) = chunk else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the upstream response went idle",
+                ));
             };
             let Some(chunk) = chunk else {
                 break;
@@ -1489,6 +2073,99 @@ pub(crate) fn build_upstream_uri(backend: &std::net::SocketAddr, request_uri: &U
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2109: a failover address may be IPv6, so the listeners answer on
+    /// `[::]` as well as `0.0.0.0`, on the same ports.
+    #[tokio::test]
+    async fn the_listeners_answer_over_ipv6_on_the_same_ports() {
+        if std::net::TcpListener::bind("[::1]:0").is_err() {
+            eprintln!("skipping: this host has no IPv6 loopback");
+            return;
+        }
+        let shutdown = CancellationToken::new();
+        let bound = bind_proxy(
+            WrapperConfig {
+                http_port: 0,
+                https_port: 0,
+                ..WrapperConfig::default()
+            },
+            Arc::new(RwLock::new(RoutingTable::new())),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(bound.http_addr.is_ipv4());
+        let (http_port, https_port) = (bound.http_addr.port(), bound.https_addr.port());
+        tokio::spawn(async move {
+            bound.serve().await.ok();
+        });
+        let answer = reqwest::Client::new()
+            .get(format!("http://[::1]:{http_port}/"))
+            .header("host", "nobody.test")
+            .send()
+            .await
+            .unwrap();
+        assert!(answer.status().is_client_error(), "{}", answer.status());
+        tokio::net::TcpStream::connect(("::1", https_port))
+            .await
+            .unwrap();
+        shutdown.cancel();
+    }
+
+    /// #2109: the handover's drain reaches the ingress listeners: a client's
+    /// kept-alive connection closes, so its next request opens a new one,
+    /// which reaches the address's next holder.
+    #[tokio::test]
+    async fn draining_closes_the_ingress_kept_alive_connections() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let shutdown = CancellationToken::new();
+        let bound = bind_proxy(
+            WrapperConfig {
+                http_port: 0,
+                https_port: 0,
+                ..WrapperConfig::default()
+            },
+            Arc::new(RwLock::new(RoutingTable::new())),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let drain = bound.connection_drain();
+        let http_port = bound.http_addr.port();
+        tokio::spawn(async move {
+            bound.serve().await.ok();
+        });
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", http_port))
+            .await
+            .unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: nobody.test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = vec![0u8; 4096];
+        let read = client.read(&mut answer).await.unwrap();
+        assert!(read > 0);
+        let mut byte = [0u8; 1];
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                client.read(&mut byte)
+            )
+            .await
+            .is_err(),
+            "closed before draining started"
+        );
+        drain.start("127.0.0.1".parse().unwrap());
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_end(&mut rest),
+        )
+        .await
+        .expect("still open while draining");
+        assert!(closed.is_ok());
+        shutdown.cancel();
+    }
 
     #[test]
     fn build_upstream_uri_with_path() {
@@ -1768,6 +2445,8 @@ mod tests {
                     websocket: None,
                     rate_limit_rps: None,
                     rate_limit_burst: None,
+                    idle_timeout: None,
+                    max_request_body: None,
                 },
             );
         }
@@ -1877,6 +2556,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -2053,6 +2734,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -2170,6 +2853,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -2232,10 +2917,9 @@ mod tests {
         use std::net::Ipv4Addr;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // A dead port: bind then drop so connects are refused.
-        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_port = dead.local_addr().unwrap().port();
-        drop(dead);
+        // A dead port that refuses connects: port 1. One bound and dropped
+        // can be handed to another process that answers (#1844, #3030).
+        let dead_port = crate::refused_address::refused_address().port();
 
         // A live backend that answers 200.
         let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2292,6 +2976,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -2373,6 +3059,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -2424,8 +3112,8 @@ mod tests {
         let location = resp.headers().get("location").unwrap().to_str().unwrap();
         assert_eq!(location, format!("https://secure.test:{https_port}/panel"));
 
-        // ACME isn't implemented in v1, so its well-known path is not a
-        // plaintext escape hatch. It follows the same fail-closed redirect.
+        // A challenge path with no token in council state is not a plaintext
+        // escape hatch: it follows the same fail-closed redirect (#1667).
         let url =
             format!("http://127.0.0.1:{http_port}/.well-known/acme-challenge/not-a-responder");
         let resp = client
@@ -2440,6 +3128,132 @@ mod tests {
             location,
             "https://secure.test/.well-known/acme-challenge/not-a-responder"
         );
+
+        shutdown.cancel();
+    }
+
+    /// #1667: the plain listener answers an HTTP-01 challenge the leader
+    /// committed, for its own host only, and the TLS listener never does.
+    #[tokio::test]
+    async fn the_plain_listener_answers_only_committed_acme_challenges() {
+        use crate::wrapper::acme::state::{AcmeChallenge, CHALLENGE_PATH_PREFIX};
+        use crate::wrapper::acme::{AcmeChange, AcmeSettings, AcmeState};
+
+        const TOKEN: &str = "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA";
+        let mut service_map = crate::onion::service_map::ServiceMap::new();
+        service_map
+            .register_app("web", "default", 80, None)
+            .unwrap();
+        let mut ingress = std::collections::HashMap::new();
+        ingress.insert(
+            ("default".to_string(), "web".to_string()),
+            crate::config::app::IngressSpec {
+                host: "shop.example.com".to_string(),
+                path: None,
+                tls: Some("acme".to_string()),
+                websocket: None,
+                rate_limit_rps: None,
+                rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
+            },
+        );
+        let mut table = RoutingTable::new();
+        table.rebuild(&service_map, &ingress).unwrap();
+
+        let mut acme = AcmeState::default();
+        for change in [
+            AcmeChange::Settings {
+                settings: AcmeSettings {
+                    directory: "https://127.0.0.1:14000/dir".to_string(),
+                    contact: "ops@example.com".to_string(),
+                    directory_roots_pem: None,
+                },
+                seed: true,
+            },
+            AcmeChange::AddChallenge {
+                token: TOKEN.to_string(),
+                challenge: AcmeChallenge {
+                    host: "shop.example.com".to_string(),
+                    key_authorization: format!("{TOKEN}.thumbprint"),
+                    expires_at_unix: i64::MAX,
+                },
+            },
+        ] {
+            acme.apply(&change).unwrap();
+        }
+        let (acme_tx, acme_rx) = tokio::sync::watch::channel(Arc::new(AcmeState::default()));
+
+        let shutdown = CancellationToken::new();
+        let bound = bind_proxy_with_acme(
+            WrapperConfig {
+                http_port: 0,
+                https_port: 0,
+                ..WrapperConfig::default()
+            },
+            Arc::new(RwLock::new(table)),
+            None,
+            None,
+            Some(crate::wrapper::acme::IngressAcme {
+                updates: acme_rx,
+                wrapping_key: None,
+            }),
+            None,
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let http_port = bound.http_addr.port();
+        let https_port = bound.https_addr.port();
+        tokio::spawn(async move {
+            bound.serve().await.ok();
+        });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let challenge = format!("http://127.0.0.1:{http_port}{CHALLENGE_PATH_PREFIX}{TOKEN}");
+        let get = |url: String, host: &'static str| {
+            let client = client.clone();
+            async move {
+                let response = client.get(url).header("host", host).send().await.unwrap();
+                (response.status().as_u16(), response.text().await.unwrap())
+            }
+        };
+
+        // Not yet applied on this node: the TLS route redirects as always.
+        assert_eq!(get(challenge.clone(), "shop.example.com").await.0, 308);
+
+        acme_tx.send_replace(Arc::new(acme));
+        let (status, body) = get(challenge.clone(), "shop.example.com").await;
+        assert_eq!(status, 200);
+        assert_eq!(body, format!("{TOKEN}.thumbprint"));
+        assert_eq!(get(challenge.clone(), "shop.example.com:80").await.0, 200);
+
+        // Another host, or an unknown token, gets normal routing.
+        assert_eq!(get(challenge.clone(), "other.example.com").await.0, 404);
+        let unknown = format!(
+            "http://127.0.0.1:{http_port}{CHALLENGE_PATH_PREFIX}unknown-token-unknown-token"
+        );
+        assert_eq!(get(unknown, "shop.example.com").await.0, 308);
+
+        // The TLS listener never answers a challenge.
+        let tls_client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .resolve(
+                "shop.example.com",
+                SocketAddr::from(([127, 0, 0, 1], https_port)),
+            )
+            .build()
+            .unwrap();
+        let response = tls_client
+            .get(format!(
+                "https://shop.example.com:{https_port}{CHALLENGE_PATH_PREFIX}{TOKEN}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(response.status().as_u16(), 200);
 
         shutdown.cancel();
     }
@@ -2480,6 +3294,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -2551,6 +3367,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -2572,6 +3390,24 @@ mod tests {
         sock
     }
 
+    /// Sweep `drains` until a drain finishes, for up to `bound`, and return
+    /// what finished. A drain's release runs on a spawned task, so it can
+    /// take a few sweeps, and a busy host more: a fixed count of 10 ms sweeps
+    /// failed a correct drain when that task ran late (#2955).
+    async fn completions_within(
+        drains: &crate::wrapper::draining::SharedDrains,
+        bound: std::time::Duration,
+    ) -> Vec<String> {
+        let started = tokio::time::Instant::now();
+        loop {
+            let completed = drains.check_completions().await;
+            if !completed.is_empty() || started.elapsed() >= bound {
+                return completed;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     /// Poll until `condition` holds, for up to five seconds.
     async fn eventually(mut condition: impl FnMut() -> bool) -> bool {
         for _ in 0..250 {
@@ -2581,6 +3417,37 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         condition()
+    }
+
+    /// A body that stays open until its sender is dropped.
+    fn open_body() -> (
+        tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>,
+        axum::body::BodyDataStream,
+    ) {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let stream = tokio_stream::wrappers::ReceiverStream::new(receiver);
+        (sender, Body::from_stream(stream).into_data_stream())
+    }
+
+    /// #2961: drains of unread bodies outlive their requests, so they count
+    /// against a node-wide cap of their own. Past it, the body is dropped
+    /// (and the client reset) instead, and every drain gives its slot back
+    /// when it ends.
+    #[tokio::test]
+    async fn unread_body_drains_stop_at_the_cap_and_give_their_slots_back() {
+        let drains = Arc::new(Semaphore::new(2));
+        let idle = std::time::Duration::from_secs(30);
+        let mut senders = Vec::new();
+        let mut started = Vec::new();
+        for _ in 0..3 {
+            let (sender, body) = open_body();
+            senders.push(sender);
+            started.push(discard_unread_body(body, idle, &drains));
+        }
+        assert_eq!(started, [true, true, false]);
+        assert_eq!(drains.available_permits(), 0);
+        drop(senders);
+        assert!(eventually(|| drains.available_permits() == 2).await);
     }
 
     /// #2381: a body that stops arriving is answered 408 once it has been
@@ -2728,14 +3595,8 @@ mod tests {
                 timeout: Duration::from_secs(30),
             })
             .await;
-        let mut completed = Vec::new();
-        for _ in 0..30 {
-            completed = drains.check_completions().await;
-            if !completed.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        // Held open, the drain would last its 30 s deadline (#2955).
+        let completed = completions_within(&drains, Duration::from_secs(10)).await;
         assert_eq!(
             completed,
             vec!["default__web-0".to_string()],
@@ -2796,6 +3657,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         )]);
         let mut table = RoutingTable::new();
@@ -2905,6 +3768,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -2962,8 +3827,9 @@ mod tests {
         use tokio::io::AsyncReadExt;
 
         // Long enough that the refused request below lands well inside it,
-        // even on a loaded runner.
-        const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(2);
+        // even on a loaded runner: at 2 s, a busy host's request came after
+        // the deadline had reclaimed the slots (#2955).
+        const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
 
         let routing_table = Arc::new(RwLock::new(RoutingTable::new()));
         let shutdown = CancellationToken::new();
@@ -2985,6 +3851,17 @@ mod tests {
             bound.serve().await.ok();
         });
 
+        // The proxy serves a self-signed `localhost` certificate. The client
+        // is built before the stalled sockets start the deadline's clock:
+        // building a rustls client is slow under coverage (#2955).
+        let client = crate::http_client::builder()
+            .danger_accept_invalid_certs(true)
+            .pool_max_idle_per_host(0)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let url = format!("https://127.0.0.1:{https_port}/");
+
         // The listener accepts in arrival order, so these two take both slots
         // before the real client below connects.
         let mut stalled = Vec::new();
@@ -2995,15 +3872,6 @@ mod tests {
                     .unwrap(),
             );
         }
-
-        // The proxy serves a self-signed `localhost` certificate.
-        let client = crate::http_client::builder()
-            .danger_accept_invalid_certs(true)
-            .pool_max_idle_per_host(0)
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap();
-        let url = format!("https://127.0.0.1:{https_port}/");
 
         let refused = client.get(&url).header("host", "web.test").send().await;
         assert!(
@@ -3204,6 +4072,8 @@ mod tests {
                 websocket: Some(true),
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -3298,8 +4168,10 @@ mod tests {
         // Close the WebSocket; the permit frees and a new request succeeds
         // (404 because /other has no backend body, but not 503).
         drop(ws);
+        // A hang guard: the permit frees or never does (#2955).
         let mut ok = None;
-        for _ in 0..50 {
+        let freed_by = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < freed_by {
             tokio::time::sleep(Duration::from_millis(20)).await;
             if let Ok(resp) = client.get(&url).header("host", "ws.test").send().await {
                 let code = resp.status().as_u16();
@@ -3334,9 +4206,15 @@ mod tests {
         let notify = polled.clone();
         let inner = futures_util::stream::repeat_with(move || {
             notify.notify_one();
-            Ok::<_, reqwest::Error>(axum::body::Bytes::from_static(b"chunk"))
+            Ok::<_, axum::Error>(axum::body::Bytes::from_static(b"chunk"))
         });
-        let body = guarded_body_stream(inner, permit, Some(guard), tokens);
+        let body = guarded_body_stream(
+            inner,
+            crate::wrapper::routing::DEFAULT_IDLE_TIMEOUT,
+            permit,
+            Some(guard),
+            tokens,
+        );
         tokio::time::timeout(Duration::from_secs(2), polled.notified())
             .await
             .unwrap();
@@ -3414,6 +4292,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -3457,23 +4337,21 @@ mod tests {
         };
 
         // Retire the candidate the stream never used, with a short deadline.
+        // The deadline is what a drain that waited on the other backend
+        // would finish at; the sweep stops a second short of it, which
+        // leaves a busy host room to run the release task (#2955).
+        let deadline = Duration::from_secs(3);
+        let drain_started = tokio::time::Instant::now();
         drains
             .start_drain(&DrainCommand {
                 app_name: "web".to_string(),
                 instance_id: unused.to_string(),
-                timeout: Duration::from_millis(600),
+                timeout: deadline,
             })
             .await;
         // Its drain has nothing in flight, so it finishes within a few sweeps
         // (the release runs on a spawned task), well before its deadline.
-        let mut completed = Vec::new();
-        for _ in 0..30 {
-            completed = drains.check_completions().await;
-            if !completed.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let completed = completions_within(&drains, deadline - Duration::from_secs(1)).await;
         assert_eq!(
             completed,
             vec![unused.to_string()],
@@ -3481,7 +4359,7 @@ mod tests {
         );
 
         // Past that deadline, the healthy stream still completes in full.
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        tokio::time::sleep_until(drain_started + deadline + Duration::from_millis(100)).await;
         assert!(drains.check_completions().await.is_empty());
         finish.notify_waiters();
         let body = tokio::time::timeout(Duration::from_secs(2), response.bytes())
@@ -3563,28 +4441,26 @@ mod tests {
             "default__web-a"
         };
 
+        // The deadline is what a drain that waited on the other backend
+        // would finish at; the sweep stops a second short of it, which
+        // leaves a busy host room to run the release task (#2955).
+        let deadline = Duration::from_secs(3);
+        let drain_started = tokio::time::Instant::now();
         drains
             .start_drain(&DrainCommand {
                 app_name: "web".to_string(),
                 instance_id: unused.to_string(),
-                timeout: Duration::from_millis(600),
+                timeout: deadline,
             })
             .await;
-        let mut completed = Vec::new();
-        for _ in 0..30 {
-            completed = drains.check_completions().await;
-            if !completed.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let completed = completions_within(&drains, deadline - Duration::from_secs(1)).await;
         assert_eq!(
             completed,
             vec![unused.to_string()],
             "an unused failover candidate's drain waited on a request to another backend"
         );
 
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        tokio::time::sleep_until(drain_started + deadline + Duration::from_millis(100)).await;
         drains.check_completions().await;
         finish.notify_waiters();
         let response = tokio::time::timeout(Duration::from_secs(5), request)
@@ -3686,6 +4562,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -3762,14 +4640,8 @@ mod tests {
         release_backend.notify_one();
         // Poll: the proxy's decrement runs on a spawned task after the guard
         // drops, so give it a moment.
-        let mut completed = Vec::new();
-        for _ in 0..50 {
-            completed = drains.check_completions().await;
-            if !completed.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        // A hang guard: the drain completes or never does (#2955).
+        let completed = completions_within(&drains, Duration::from_secs(10)).await;
         assert_eq!(
             completed,
             vec!["default__web-0".to_string()],
@@ -3832,6 +4704,15 @@ mod tests {
     }
 
     async fn proxy_for_one_backend_using(port: u16, fresh: bool) -> (String, CancellationToken) {
+        proxy_for_one_backend_idle(port, fresh, None).await
+    }
+
+    /// As [`proxy_for_one_backend_using`], with the route's `idle_timeout`.
+    async fn proxy_for_one_backend_idle(
+        port: u16,
+        fresh: bool,
+        idle_timeout: Option<&str>,
+    ) -> (String, CancellationToken) {
         use crate::onion::types::BackendInstance;
 
         let mut service_map = crate::onion::service_map::ServiceMap::new();
@@ -3860,6 +4741,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: idle_timeout.map(str::to_string),
+                max_request_body: None,
             },
         );
         let mut table = RoutingTable::new();
@@ -4005,6 +4888,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         )]);
         let mut table = RoutingTable::new();
@@ -4067,6 +4952,8 @@ mod tests {
         assert_eq!(landing_requests.load(Ordering::SeqCst), 0);
         backend_task.abort();
     }
+    /// A response that keeps sending outlives thirty seconds and many times
+    /// its route's 5 s idle timeout: the clock is per gap, not per response.
     async fn assert_active_response_outlives_thirty_seconds(fresh: bool) {
         use std::time::Duration;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4088,7 +4975,7 @@ mod tests {
             }),
         );
         let backend = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let (url, shutdown) = proxy_for_one_backend_using(port, fresh).await;
+        let (url, shutdown) = proxy_for_one_backend_idle(port, fresh, Some("5s")).await;
         let response = reqwest::Client::new()
             .get(url)
             .header("host", "web.test")
@@ -4096,7 +4983,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.headers()["content-type"], "text/event-stream");
-        let body = tokio::time::timeout(Duration::from_secs(40), response.text())
+        // A hang guard over 34 s of real one-second beats, inside nextest's
+        // 60 s kill: 40 s left a busy host's timer overshoot 6 s (#2955).
+        let body = tokio::time::timeout(Duration::from_secs(55), response.text())
             .await
             .unwrap()
             .expect("healthy stream was aborted");
@@ -4115,6 +5004,8 @@ mod tests {
         assert_active_response_outlives_thirty_seconds(true).await;
     }
 
+    /// A backend that goes silent, before its head or mid-body, is given up
+    /// on after its route's idle timeout.
     async fn assert_upstream_inactivity_is_bounded(fresh: bool) {
         use futures_util::StreamExt;
         use std::time::Duration;
@@ -4136,7 +5027,7 @@ mod tests {
                 }),
             );
         let backend = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let (url, shutdown) = proxy_for_one_backend_using(port, fresh).await;
+        let (url, shutdown) = proxy_for_one_backend_idle(port, fresh, Some("5s")).await;
         let client = reqwest::Client::new();
         let headers = async {
             let response = client
@@ -4145,7 +5036,7 @@ mod tests {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
         };
         let body = async {
             let mut response = client
@@ -4160,7 +5051,8 @@ mod tests {
                 "stalled stream never timed out"
             );
         };
-        tokio::time::timeout(Duration::from_secs(35), async {
+        // The route's 5 s idle timeout, with room for a loaded machine.
+        tokio::time::timeout(Duration::from_secs(15), async {
             tokio::join!(headers, body);
         })
         .await

@@ -11,11 +11,15 @@ use reliaburger::relish::client::BunClient;
 
 #[path = "support/bun_process.rs"]
 mod bun_process;
+// What the host-reboot case compares; the portable suite tests it (#3200).
+#[cfg(feature = "ebpf")]
+#[path = "support/discovery_obligations.rs"]
+mod discovery_obligations;
 #[path = "support/fixture_dir.rs"]
 mod fixture_dir;
-#[path = "support/root_processes.rs"]
-mod root_processes;
+// `bun_process` includes `root_processes.rs` itself (#3017).
 use bun_process::PortBlockReservation;
+use bun_process::root_processes;
 
 /// Whether recovery left `state`'s instance retired. Once it has, the agent
 /// may already have asked the runtime to forget the instance (#738), which
@@ -187,6 +191,7 @@ impl Drop for RootCleanup {
             remove_leaked_cgroups(&suffix);
             remove_leaked_networks(&suffix);
         }
+        remove_perimeter_unless_a_bun_runs();
         // Last, once nothing runs from the root: a rootful Bun's identity
         // tmpfs stay mounted beneath it after the process dies, and while
         // they do the root can't be removed (#780).
@@ -368,6 +373,64 @@ fn remove_leaked_networks(suffix: &str) {
     }
 }
 
+/// Remove the perimeter's `reliaburger_fw` tables that the test's Bun
+/// loaded, unless some Bun still runs.
+///
+/// A Bun stopped for good removes them itself, once nothing runs (#2479).
+/// These tests SIGKILL it, and a killed Bun leaves them on purpose: they
+/// guard host ports of containers that outlive it, and the next Bun takes
+/// them over. No Bun comes after the test, so they'd stay in the host's
+/// namespace until a reboot. The tables have one host-wide name, so another
+/// Bun anywhere on the host may be using them; then they stay.
+fn remove_perimeter_unless_a_bun_runs() {
+    if bun_running() {
+        return;
+    }
+    let Ok(mut nft) = std::process::Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    else {
+        return;
+    };
+    if let Some(mut stdin) = nft.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(reliaburger::firewall::rules::removal_ruleset().as_bytes());
+    }
+    match nft.wait_with_output() {
+        Ok(output) if !output.status.success() => eprintln!(
+            "test cleanup: cannot remove the perimeter tables: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+        _ => {}
+    }
+}
+
+/// Whether any process on the host runs a `bun` executable.
+fn bun_running() -> bool {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| std::fs::read_link(entry.path().join("exe")).ok())
+        .any(|exe| {
+            exe.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_bun_executable)
+        })
+}
+
+/// Whether a `/proc/<pid>/exe` file name is a Bun binary. An owned install
+/// runs the versioned file `bun-vX.Y.Z` that the `bun` symlink points at, and
+/// `/proc` resolves the link, so the bare name alone misses it. The kernel
+/// adds ` (deleted)` once an upgrade has replaced the file on disk.
+fn is_bun_executable(name: &str) -> bool {
+    let name = name.strip_suffix(" (deleted)").unwrap_or(name);
+    name == "bun" || name.starts_with("bun-v")
+}
+
 /// The container addresses the host routes through a veth.
 fn routed_addresses(veth: &str) -> Vec<std::net::Ipv4Addr> {
     let Ok(output) = std::process::Command::new("ip")
@@ -513,6 +576,15 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 phase=$(cat "$root/phase")
 arguments=" $* "
+# Network setup and teardown run as `ip [options] -batch FILE` (#2621), so
+# the commands the phases wait for are that file's lines, not the argv.
+if [[ '{program}' == ip ]]; then
+    previous=''
+    for argument in "$@"; do
+        if [[ $previous == -batch ]]; then arguments+=" $(tr '\n' ' ' < "$argument") "; fi
+        previous=$argument
+    done
+fi
 if [[ '{program}' == runc && "$arguments" == *' run '* ]]; then
     previous=''
     for argument in "$@"; do
@@ -838,10 +910,29 @@ enabled = true
     .unwrap();
 }
 
+/// Start BusyBox's web server on the app's port, in the background. It binds
+/// the port before it detaches, so the port accepts by the time the next
+/// command runs.
+#[cfg(feature = "ebpf")]
+const LISTEN_ON_APP_PORT: &str = "/bin/busybox httpd -p 8080 -h /work";
+
+/// A service app: [`manifest`]'s workload, published on port 8080 and
+/// listening there. An app with a `port` and no `[health]` takes traffic
+/// only once that port accepts a connection (#634), so one that never
+/// listened would never be ready or resolve to a healthy backend.
 #[cfg(feature = "ebpf")]
 fn durable_app(name: &str) -> Config {
     let mut config = manifest(false, name);
-    config.app.get_mut(name).unwrap().port = Some(8080);
+    let app = config.app.get_mut(name).unwrap();
+    app.port = Some(8080);
+    app.command = vec![
+        "/bin/busybox".into(),
+        "sh".into(),
+        "-c".into(),
+        format!(
+            "{LISTEN_ON_APP_PORT}; printf 'main\\n' >> /work/main; trap 'exit 0' TERM; while :; do /bin/busybox sleep 1; done"
+        ),
+    ];
     config
 }
 
@@ -957,13 +1048,7 @@ async fn service_cgroup_kill_of_bun_and_owners_retires_the_launch_and_redeploys(
     std::fs::remove_file(root.join("shared/main")).unwrap();
     recovered.client.apply(&durable_app(&name)).await.unwrap();
     wait_file(&root.join("shared/main")).await;
-    let running = recovered.client.status().await.unwrap();
-    assert!(
-        running
-            .iter()
-            .any(|instance| instance.app_name == name && instance.state == "running"),
-        "{running:?}"
-    );
+    wait_ready(&recovered.client, &name).await;
     recovered.client.stop(&name, "default").await.unwrap();
     recovered.crash().await;
     // A helper Bun started just before the crash (an `nft` apply, say)
@@ -995,8 +1080,12 @@ async fn automatic_restart_bun_death_before_adoption_retires_the_unrecorded_succ
     let name = name.as_str();
     let mut config = durable_app(name);
     config.app.get_mut(name).unwrap().command = vec![
-        "/bin/busybox".into(), "sh".into(), "-c".into(),
-        "printf 'main\\n' >> /work/main; while [ ! -f /work/exit ]; do /bin/busybox sleep 0.1; done; /bin/busybox rm /work/exit; exit 7".into(),
+        "/bin/busybox".into(),
+        "sh".into(),
+        "-c".into(),
+        format!(
+            "{LISTEN_ON_APP_PORT}; printf 'main\\n' >> /work/main; while [ ! -f /work/exit ]; do /bin/busybox sleep 0.1; done; /bin/busybox rm /work/exit; exit 7"
+        ),
     ];
     let mut node = Node::start(&root).await;
     node.client.apply(&config).await.unwrap();
@@ -1130,7 +1219,11 @@ fn a_fixed_api_port_stays_out_of_reach_of_other_tests_while_bun_is_offline() {
     assert_eq!(listen.port(), reservation.base);
     // Linux hands out ephemeral ports from 32768 up.
     assert!(listen.port() < 32768, "{listen} is an ephemeral port");
-    assert!(PortBlockReservation::try_reserve(listen.port(), 1).is_none());
+    assert!(
+        PortBlockReservation::try_reserve(listen.port(), 1)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[cfg(feature = "ebpf")]
@@ -1486,6 +1579,30 @@ async fn normal_clustered_bun_recovers_enrolled_consumer_before_adoption() {
     );
     drop(journal);
     retire_kernel(&root);
+}
+
+/// Wait for `name` to have a ready instance. The workload is ready once its
+/// implicit TCP check connects to its port (#634), a probe or two after it
+/// starts, not as soon as it writes its marker.
+#[cfg(feature = "ebpf")]
+async fn wait_ready(client: &BunClient, name: &str) {
+    let mut last = vec![];
+    let ready = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            if let Ok(running) = client.status().await {
+                if running
+                    .iter()
+                    .any(|instance| instance.app_name == name && instance.is_ready())
+                {
+                    return;
+                }
+                last = running;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(ready.is_ok(), "{name} never became ready: {last:?}");
 }
 
 #[cfg(feature = "ebpf")]
@@ -1950,12 +2067,16 @@ async fn actual_bun_kernel_discovery_host_reboot() {
             let reference: reliaburger::grill::runc_intent::NetworkReference =
                 serde_json::from_value(proof["reference"].clone()).unwrap();
             assert!(!reliaburger::grill::netns::namespace_path(&reference.instance_id).exists());
+            // Bun isn't running yet, so this is the file as the power cut
+            // left it. Prepare's copy raced the first health probe, whose
+            // result isn't an obligation (#3200).
+            let after_cut: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(root.join("data/discovery/discovery.json")).unwrap(),
+            )
+            .unwrap();
             assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(
-                    &std::fs::read(root.join("data/discovery/discovery.json")).unwrap()
-                )
-                .unwrap(),
-                proof["discovery"],
+                discovery_obligations::durable_obligations(&after_cut),
+                discovery_obligations::durable_obligations(&proof["discovery"]),
                 "reboot erased durable discovery obligations"
             );
             let mut node = Node::start(root).await;
@@ -2023,5 +2144,15 @@ async fn actual_bun_kernel_discovery_host_reboot() {
             retire_kernel(root);
         }
         phase => panic!("unknown reboot phase {phase}"),
+    }
+}
+
+#[test]
+fn bun_running_counts_the_versioned_binary_an_owned_install_runs() {
+    for name in ["bun", "bun (deleted)", "bun-v0.4.1", "bun-v0.4.1 (deleted)"] {
+        assert!(is_bun_executable(name), "{name} is a Bun binary");
+    }
+    for name in ["bunny", "bun-helper", "relish", "runc", "bun (deleted) x"] {
+        assert!(!is_bun_executable(name), "{name} is not a Bun binary");
     }
 }

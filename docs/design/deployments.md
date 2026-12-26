@@ -15,24 +15,36 @@ This subsystem is cross-cutting. It doesn't live in a single component; it coord
 > Bun performs the actual local rolling replacement, bounded by the app's
 > `[deploy]` table *per node*.
 >
-> The leader releases a spec change one node at a time (decision D10-C): its
-> `/v1/placements/{node}` answer hands the new spec to the first node, by node
-> id, that hasn't converged on it, and holds every later node on the app's last
-> fully rolled-out spec (`held = true`) until that node reports its share
-> healthy on the new one. Progress comes from the nodes' state reports (each
-> reconciler's converged version, `StateReport::rollouts`, plus instance
-> health), never from leader-held state, so a new leader resumes where the old
-> one stopped. The council holds only `DesiredState::rollouts`: per app, the
-> last ten distinct specs that rolled out healthy everywhere
-> (`RolloutReleased`) and the spec whose rollout failed (`RolloutFailed`,
-> decision D11-B). A node whose rollout aborts posts `/v1/rollouts/failed` to
-> the leader; the leader stops releasing that spec until a different one is
-> applied. A held node keeps what it runs: it starts the held spec only as a
-> first placement, or after it lost its share (a pending entry with no live
-> instance, after a restart or power cut, #2700), and follows a scale change
-> only of the version it already runs. A node reports only for itself: over mTLS the report's `node` must
-> match the caller's certificate identity, as for placements. Full leader-coordinated rollouts, with one cluster-wide surge and
-> unavailable budget, remain the target described below.
+> The leader coordinates each rollout with one cluster-wide budget held in
+> Raft (#1776, building on #692's decision D10-C). When an app's spec
+> changes, the leader starts a rollout in `AppRollouts::active` (the
+> version, the budget from the app's `[deploy]` table read for the whole
+> cluster, and the steps) and grants nodes steps, in node-id order, while
+> the budget lasts (`plan_advance` in `src/cluster/rollout.rs`). It commits
+> every change (`RaftRequest::RolloutsAdvanced`) before its
+> `/v1/placements/{node}` answer hands the new spec to the node; every node
+> without a step, that runs something of the app, is held on the app's last
+> fully rolled-out spec (`held = true`). A step finishes when its node
+> reports its share healthy on the step's version. Progress still comes
+> from the nodes' state reports (each reconciler's converged version,
+> `StateReport::rollouts`, plus instance health); the council holds the
+> plan and the ledger, so a new leader carries on with the same steps and
+> never grants the budget twice. A newer spec supersedes the rollout in
+> flight, and a rollback is a rollout that spends the same budget (§3.2).
+> Besides `active`, the council keeps per app the last ten ended rollouts
+> (`history`), the last ten distinct specs that rolled out healthy
+> everywhere (`RolloutReleased`) and the spec whose rollout failed
+> (`RolloutFailed`, decision D11-B). A node whose rollout aborts posts
+> `/v1/rollouts/failed` to the leader; the leader grants no new step for
+> that spec until a different one is applied. A held node keeps what it
+> runs: it starts the held spec only as a first placement, or after it lost
+> its share (a pending entry with no live instance, after a restart or
+> power cut, #2700), and follows a scale change only of the version it
+> already runs. A node reports only for itself: over mTLS the report's
+> `node` must match the caller's certificate identity, as for placements.
+> Each node still rolls its own share with the app's `[deploy]` table; the
+> leader grants a step only when that table's numbers for the node's share
+> fit in what's left of the cluster's budget.
 >
 > We expose each node's real work through a separate `DeployOperation`: a
 > stable ID, target set, current phase/target, timestamps and explicit terminal
@@ -49,7 +61,7 @@ This subsystem is cross-cutting. It doesn't live in a single component; it coord
 When an App's image changes (via `git push` through Lettuce or `relish deploy` via CLI), Reliaburger performs a rolling deployment. The system replaces instances one at a time (or in batches governed by `max_surge`), ensuring that at every step in the process, at least the configured number of healthy replicas are serving traffic. The sequence for each instance is:
 
 1. Start a new instance with the new image version on the target node (using a new dynamically allocated host port).
-2. Wait for the health check to pass within `health_timeout`.
+2. Wait for the health check to pass within `health_timeout`, or, when that's unset, within the app's `[health] startup_timeout` when the app writes one; else 60 s, or the time its check needs to pass once if that's longer. An app with a `port` and no `[health]` waits its implicit TCP check's whole 300 s window for the port to accept, since it never opted into a check and a slow starter mustn't roll back on every deploy; an app with neither waits 60 s for its process (#634). `DeployConfig::health_wait` decides; rolling, blue-green and the rollback all use it, and so does the reconciler's terminal timeout.
 3. Add the new instance to Wrapper's routing pool and Onion's service map.
 4. Remove the old instance from Wrapper's routing pool and Onion's service map.
 5. Wait for in-flight requests to drain (up to `drain_timeout`).
@@ -164,15 +176,33 @@ The deploy lifecycle is modeled as an explicit state machine. Each deploy has ex
 
 ### 3.2 Leader-Node Coordination
 
-The leader doesn't send commands to nodes. Each node rolls its own share of an app with the app's `[deploy]` table, and the leader releases a spec change one node at a time (`src/cluster/rollout.rs`, #692):
+The leader doesn't send commands to nodes. Each node rolls its own share of an app with the app's `[deploy]` table, and the leader decides which nodes may roll, spending one budget for the whole app (`src/cluster/rollout.rs`, #692, #1776):
 
-1. The leader publishes placements. The first node (by node id) that doesn't run the new spec yet gets it; every node after it keeps the last spec that rolled out everywhere.
-2. Each node's placement reconciler polls the leader's `GET /v1/placements/{node}` and converges on what it finds there: it starts the new instances, health-checks them, and retires the old ones with draining (§3.4).
-3. Each node reports to the leader over the reporting connection which version it last converged on and whether its instances are healthy.
-4. When that node reports its share healthy on the new spec, the leader releases the spec to the next node.
-5. If a node's rollout fails, its reconciler posts a `RolloutFailureReport` to the leader's `POST /v1/rollouts/failed`, and the leader marks the spec `RolloutFailed`.
+1. When an app's spec changes, the leader's next tick starts a rollout: `AppRollouts::active` in Raft, with the target version (`rollout_fingerprint`), its kind (`deploy`, or `rollback` for a version that rolled out everywhere before) and its budget. The budget is the app's `[deploy]` `max_surge` and `max_unavailable` as `DeployConfig::for_app` reads them (so a managed-volume app rolls stop-first), counted across the whole cluster.
+2. The same tick grants steps. A node that runs something other than the target, has reported lately and has no step in flight gets one, in node-id order, if what its step spends fits in what's left of the budget. A rolling step spends the node's `[deploy]` numbers capped at its share; a blue-green step spends its whole share as surge, and when that's more than `max_surge` it runs alone. Unavailability counts, per node, the larger of the step's and the replicas already down there, and a step that would raise the total past `max_unavailable` waits. One that doesn't raise it (its node is already down by at least what it spends) may go ahead when failures have spent the budget, but only alone, so a broken replica doesn't wedge the rollout that fixes it and a health check that flaps on every node at once can't roll them all together.
+3. The leader commits the tick's changes for every app in one `RolloutsAdvanced` entry. Each app's advance names the record generation it was planned from and applies all or nothing; the state machine refuses a stale one, one for a spec that's no longer current, and one whose steps would spend more surge than the budget.
+4. The leader publishes placements: a node gets the new spec if it runs it already, runs nothing of the app yet (a first placement costs no capacity), or holds a step. Every other node keeps the last spec that rolled out everywhere (`held = true`).
+5. Each node's placement reconciler polls the leader's `GET /v1/placements/{node}` and converges on what it finds there: it starts the new instances, health-checks them, and retires the old ones with draining (§3.4). It reports to the leader over the reporting connection which version it last converged on and whether its instances are healthy.
+6. A step finishes when its node reports its share healthy on the step's version, or is no longer placed. The budget it spent is free for the next node. A node that reports nothing of the app is mid-way through a stop-first step (or lost its share and starts the current version as a first placement), so its step goes on.
+7. An app that never released a version (its first spec never ran healthy everywhere) is gated only while some node reports a healthy share of another version (#2951). With nothing serving, its next spec reaches every node at once, outside the budget.
+8. A drain's moves are counted in the same ledger (#3098), each planner against its own ceiling (the rollout's `for_app`, the drain's `from_spec`). The record holds a `ReplicaStep` for each replica a drain may stop (`AppRollouts::relocating`), granted and released in the same `RolloutsAdvanced` entry and needing no rollout in flight. `plan_advance` counts what they spend as replicas down, and gives no step to a node a drain is emptying of the app while that move is under way: its replicas reach the new version as first placements on other nodes. The scheduler design doc, §7.7, has the drain's side.
+8. When every node runs the target healthy and no step is in flight, the rollout ends `Completed` and moves to `AppRollouts::history` (the last ten per app). Separately, the leader commits `RolloutReleased`, which makes the spec the newest rollback target.
+9. If a node's rollout fails, its reconciler posts a `RolloutFailureReport` to the leader's `POST /v1/rollouts/failed`, and the leader marks the spec `RolloutFailed`. No new step goes to it.
 
-So placements go down over the HTTP API, and state comes up over the reporting connection, which carries reports upward only. Deploy progress isn't persisted in Raft: Raft holds only each app's rollout targets (the last specs that rolled out everywhere) and its `RolloutFailed` mark. A new leader reads each node's converged version and health from its reports and carries on from there (see Section 7: Failure Modes).
+**Superseding.** A newer spec of the same app supersedes the rollout in flight at once:
+
+- the old rollout ends `Superseded` (or `Failed`, if its version was marked `RolloutFailed`) and goes into the history;
+- a new rollout starts for the newest spec, with its own budget;
+- a node's deploy can't be interrupted safely, so steps still in flight move to the new rollout re-targeted at the newest spec, keeping their grant time and spending the larger of what they spent and what a step to the new version costs. The node is handed the newest spec at once: one still rolling the old version rolls on to the new one when it's done, inside the same step, and one that halted half-way (`auto_rollback = false`, or a revert that failed) deploys it. Before the review of #1776 a carried step kept its old version, and a halted node, handed nothing, held the budget for good: a fix or a rollback reached no node;
+- a step ends only when its node reports its share healthy on the step's version, or leaves the placement. No timer ends one, so planning reads no wall clock and two leaders whose clocks disagree plan the same. A step of a version marked `RolloutFailed` waits for the next spec, which re-targets it;
+- a carried step ends only once the leader has had two reports from its node since it first saw the carried step, and never in the advance that carries it (#3081). A rollback re-targets a step at the version the node ran before, and the report the leader holds may predate the node picking up its old step: ended on it, the node would deploy with no step. The count lives in the leader's memory (`CarriedReports`), keyed by each report's monotonic receive deadline; a new leader starts it empty, which only delays. It relies on a node mid-deploy reporting nothing converged for the app, so the reconciler publishes the app's pending state before it asks the agent to deploy (#3116); before, it went on naming the version it ran before until the deploy ended. And one reconcile cycle no longer deploys a later app from an answer a fresher poll has replaced;
+- a node whose report shows nothing of the app is handed the current spec held, as a first placement only (`Release::FirstPlacement`, #3081). A report can lag a replica the node has just started; held, that node waits for a step instead of rolling outside the budget;
+- a step held by a node that is out of the cluster names the node in `relish history`, `relish wtf` (`rollout-waiting`) and so `relish agent context`, with the remedy: bring it back, or `relish decommission-node` so its replicas move (#3082);
+- the council checks only new steps against the budget, by the planner's rule; what carried steps spend never blocks a start, a finish or a completion, so lowering `max_surge` across a supersede is applied, and nothing new is granted until the carried steps finish;
+- no rollout starts for the version the last one completed with (a node briefly stale or unhealthy before `RolloutReleased` lands), nor for a version marked failed with nothing in flight (an app whose first version failed);
+- applying the last rolled-out spec again while a rollout is in flight is a rollback: it is gated, and spends the same budget, like any other rollout.
+
+So placements go down over the HTTP API, state comes up over the reporting connection, and the plan and the ledger live in Raft. A new leader waits out its learning period, reads the steps from the council and the progress from the reports, and carries on: it grants nothing a step in flight already spends, so it never doubles a rollout (see Section 7: Failure Modes).
 
 ### 3.3 Wrapper Routing Pool Updates During Transition
 
@@ -716,6 +746,10 @@ When a new instance fails its health check, the system automatically reverts all
 
 **Shipped (0.2.1, #692):** each node reverts its own share. If no old instance had retired yet, the node stops the replacements and the old instances carry on. If some had, it starts previous-spec instances for the ordinals no old instance holds, under the same `max_surge`/`max_unavailable` budget, and retires a healthy replacement only once one of them is healthy. It never ends below `min(healthy new + remaining old, replicas)`: if the previous spec can't come back, the healthy replacements keep serving and the result is `Halted` with the reason. Before #692 the abort killed healthy replacements and never restarted retired old instances, so a stop-first volume app with one replica could end with none. In a cluster, the node then reports the failure to the leader, which commits `RolloutFailed` for that spec (D11-B). The leader doesn't revert the desired spec in Raft, because GitOps would only apply it again; it stops releasing the failed spec to further nodes, and `relish status`, `relish wtf` and the desired-apps API show where and why. Re-applying the identical spec keeps the mark, and `relish apply` warns that it isn't retried; any other spec clears it, a scale change included (#929).
 
+**Replicas that never became healthy (0.4.1, #2951):** rollback exists to keep a working version serving and to bring it back. When every replica a node's deploy would replace has never been ready (`WorkloadInstance::became_ready`, set the first time an instance reaches `Running` and kept through restarts; an adopted instance with a health check earns it again with a passing probe after the restart, one without counts as ready), none is stopping, and none is on its first attempt and still waiting for its first healthy probe (that one may yet become ready, so it's rolled over; one that has restarted, or is left in `Preparing` or `Starting` by a start that failed partway, counts as never ready), the node replaces them in place instead of rolling over them: `Replacing::NeverReady` in `src/bun/agent/deploy_worker.rs` runs the rolling path stop-first over the whole share (`max_surge = 0`, `max_unavailable` = the share, `auto_rollback = false`), whatever the app's strategy. So a retried first deploy whose first start failed needs no room for two, and a fix applied over a broken first version doesn't start beside it. If the replacement fails too, it's discarded and nothing is rolled back. When the deploy retried the version the replicas ran (the reconciler's retry of a first deploy, #2950), it fails as a first deploy does: an `Error`, no `RolloutAborted`, and the leader marks nothing. A new version that fails in place sends `RolloutAborted { rolled_back: false }`, so the leader marks it `RolloutFailed` and grants it no more steps; otherwise a #1776 step would wait on the node for ever. Either way the next retry starts the share fresh. The check is made once, before anything stops: a restarted replica that passes its first probe meanwhile is stopped with the rest, a cost of one just-ready replica for a replacement's length. A share with even one replica that was ready once rolls as before.
+
+The leader's cluster-wide budget (Section 3.2) treats such a node's step like any other. Its replicas already count as down (the leader counts a node's unhealthy replicas against `max_unavailable`), so stopping them adds no unavailability, and the step may run past a spent budget, alone. The leader still charges the step the app's surge, which the node won't use: it can't tell a replica that never became healthy from one that failed since, so it over-reserves. Whether nodes should report never-ready shares so the leader can charge them no surge is an open question. While an app has no version that rolled out everywhere, `rollout_gate` gates it only if some node reports a healthy share of another version. Those replicas serve, and a stop-first app with one replica per node would otherwise stop them all at once, so their nodes hold on the new spec (keeping what they run) until the leader grants them steps within the budget. A first deploy (every share empty) and a fix over shares that never became healthy stay ungated, so every node gets the spec at once. Gating those would turn every first deploy into a rollout. The leader therefore reads reports for apps that never released a version (`may_gate`); steady state still reads none.
+
 ```
 Failure detected at step 2 (auto_rollback = true):
   State: web-4 (v2, healthy), web-5 (v2, FAILED health check), web-3 (v1, healthy)
@@ -734,15 +768,33 @@ Result: web-1' (v1, Node A), web-2' (v1, Node B), web-3 (v1, Node C)
 
 ### 5.3 Deploy History Tracking
 
-There are three shipped histories. Bun's `DeployOperation` store describes the
+There are four shipped histories. Bun's `DeployOperation` store describes the
 worker which really ran: it stays visible after the SSE consumer disconnects
 and records `unknown` if that worker disappears without a terminal event. The
 per-app `DeployHistoryEntry` list on each node describes deploys, retries and
 aborts with their specs, capped at fifty per app and lost on restart. The
 council's `AppRollouts::released` list holds the last ten distinct specs that
 rolled out healthy on every node; cluster rollback reads it, so `relish
-rollback` survives every node restarting. None of them should be confused with
-the Raft-backed design below, which remains the target architecture.
+rollback` survives every node restarting. And from 0.4.1 (#1776) the council
+keeps each app's cluster-wide rollouts: `active`, with every node's step
+(when it was granted, what it spent and when it finished), and
+`AppRollouts::history`, the last ten that ended, each as a `RolloutSummary`
+(kind, version, budget, times, outcome, and how many steps on how many
+nodes; #3077), since the record is cloned every tick and a daemon app's
+rollout can take a thousand steps. `relish history` prints them under the
+per-node table (`rollouts` and `in_flight` in `-o json`). The leader turns
+every change it reads in the committed record into `deploy` events
+(`RolloutObserver`, #3076), which `relish events` and the timeline show; an
+advance whose write timed out but committed later still gets its events.
+The events are a view, not the record: a new leader's first read is its
+baseline, so what changed before it led has none, and when more than one
+advance commits between two reads some are missing (a step granted and
+finished in between keeps only its finish, a rollout that started and
+ended in between only "started" and "completed", and the finished steps
+of a rollout superseded in between, or trimmed past `ROLLOUT_STEPS_KEPT`,
+none). None of them
+should be confused with the Raft-backed design below, which remains the
+target architecture.
 
 Every deploy is recorded in the per-app deploy history stored in Raft. The history includes:
 
@@ -913,6 +965,8 @@ pre_stop_timeout = "20s"    # default 30s, 1s to 1h
 
 **Who sends the signal.** Each runtime reads the signal from the spec it holds: `ProcessGrill` signals the process group itself or asks the process owner, which reads its launch spec; runc runs `runc kill <id> <SIGNAL>` from the runtime intent; Apple Container runs `container kill --signal <SIGNAL>`, not `container stop`, which would kill the workload after its own 5 s default and cut every longer `stop_grace` short (#1435). Every runtime's `stop` only signals; Bun waits out the grace and sends the kill. Every graceful stop, including a Bun shutdown, therefore sends the app's signal, and `Grill::stop` keeps its one-argument shape.
 
+**The image's signal (#1309).** An app that sets no `stop_signal` gets its image's `StopSignal` (the Dockerfile's `STOPSIGNAL`), then SIGTERM, as Docker and Kubernetes do. So `StopPolicy::signal` is an `Option`: `None` means the app left it to the image, and `Some(SIGTERM)` means it chose SIGTERM over whatever the image says. Only runc pulls images, and it pulls them after it has published the runtime intent, so the intent's `spec` can't carry the image's signal. `ImageConfig` reads `StopSignal`, `ImageConfig::stop_signal_for` decides whether there's one to record (the app names none, and the image asks for something other than SIGTERM), and `owned_create` records it in the intent as `image_stop_signal` before the container starts. `RuntimeIntent::stop_signal` resolves app, then image, then SIGTERM, and `owned_stop` sends that. Because it's in the intent, an instance adopted after a Bun restart or upgrade still gets its image's signal. The image's value may be a name or a Linux number; one outside `StopSignal::ALL` (systemd's `SIGRTMIN+3`, or `SIGKILL`) is logged at create and the stop sends SIGTERM, rather than refusing an image Docker would run. Apple Container and host workloads don't read it: host workloads have no image, and the Apple adapter is deferred.
+
 **Who runs the sequence.** `bun::agent::stop_runtime_instance` runs the four steps, each with its own bound:
 
 1. `pre_stop` through `Grill::exec`, within `pre_stop_timeout`. A non-zero exit, a refused exec or an overrun is logged and the stop carries on. Dropping the exec future ends the command (the owner closes it; the plain process runtime spawns it with `kill_on_drop`).
@@ -924,7 +978,7 @@ Operator stops and retirements (`app_exit_wait`) read each instance's policy fro
 
 **Validation.** The signal and durations parse into `StopSignal` and `StopDuration`, so an unknown signal, a number, `SIGKILL`, a zero or an over-an-hour duration is a TOML parse error with the field's line. `validate_app` refuses a `pre_stop_timeout` without a `pre_stop`, an empty program, and, on an `exec` or `script` app, a program that isn't an absolute path. Such an app's pre-stop runs on the host, so it joins the app's host binaries for placement (`WorkloadRequirements::host_binaries`) and for the node's `allowed_binaries` check.
 
-**Deadlines.** The placement reconciler's deploy deadline adds `pre_stop_timeout` and `stop_grace` per replica. Its retirement deadline is still sized for the default grace; a longer stop overruns it, is retried on the next pass and joins the pending stop.
+**Deadlines.** The placement reconciler's deploy deadline adds `pre_stop_timeout` and `stop_grace` per replica. Its retirement deadline (`retirement_deadline`) starts from `retire_timeout`, sized for the node's 10 s grace by `bun::agent::stop_completion_bound`, and adds `bun::agent::app_stop_allowance`: the whole `pre_stop_timeout`, the part of `stop_grace` beyond 10 s, and one stop per sidecar (the node's grace and four confirmation timeouts), since sidecars stop one at a time after their app (#1309). It reads the spec from the assignment's `Applied` fingerprint, which is the serialised `AppSpec`. A `Pending` assignment has no spec, so it keeps the base deadline; a long stop there still overruns, is retried and joins the pending stop. That happens only for an assignment whose deploy never finished or whose instances weren't all running when the node restarted. Bun's own shutdown has a separate cap: 20 s for every stop on the node, inside the units' 30 s `TimeoutStopSec`.
 
 **Kubernetes.** `relish import` maps `terminationGracePeriodSeconds`, `lifecycle.stopSignal` and an exec `lifecycle.preStop` to the three fields and warns about the difference in how the bound works; `relish export` maps them back. `pre_stop_timeout` has no Kubernetes field.
 
@@ -1135,8 +1189,9 @@ functions, one per kind of change:
   active `use` with its own `owner` and `namespace` as parameters and the
   apply endpoint expands it. The 0.2.4 exit test runs it on three nodes
   (`tests/cluster_failover.rs`), failing over when the node under the active
-  member is killed, with Postgres replaced by a `sleep` stand-in because the
-  fixture runs host processes.
+  member is killed, with Postgres replaced by a stand-in (Python's HTTP
+  server on the app's port, so it passes the implicit readiness check)
+  because the fixture runs host processes.
 
 ---
 
@@ -1324,7 +1379,7 @@ health_timeout = "60s"
 | `strategy` | `"rolling"` or `"blue-green"` | `"rolling"` | Deploy strategy |
 | `max_surge` | integer | `1` | Maximum extra instances during rolling update. Higher values trade resources for speed. An app with a managed volume always rolls with `max_surge = 0` (and `max_unavailable` at least 1, blue-green included), since old and new instances would share the volume. So does a host app (`exec` or `script`) with a `port`, since it listens on that port on the node itself and a replacement beside the old instance couldn't bind it (#2599). |
 | `drain_timeout` | duration string | `"30s"` | How long to wait for in-flight connections to complete before force-stopping |
-| `health_timeout` | duration string | `"60s"` | How long to wait for a new instance's health check endpoint to return success |
+| `health_timeout` | duration string | the app's `startup_timeout` (`"60s"` with no check) | How long to wait for a new instance to become ready |
 | `auto_rollback` | boolean | `true` | `true`: actively revert all upgraded instances on failure. `false`: halt and leave the mixed old/new state for the operator to decide. |
 | `autoscale.metric` | `"cpu"` or `"memory"` | (none) | Metric to scale on. Autoscaling is disabled if this section is absent. Any other value fails validation; `"memory"` also requires a `memory` request. |
 | `autoscale.target` | string (`"70%"` or `"0.7"`) | (required if autoscale set) | Target utilisation of the per-replica request (of one core for CPU with no request) |
@@ -1346,6 +1401,8 @@ health_timeout = "60s"
 
 In a cluster either outcome marks the app `RolloutFailed` (Section 5.2), so the leader stops releasing the spec to further nodes.
 
+A deploy over replicas that never became healthy replaces them in place. A failed retry of the same version is a failed deploy, not a `RolloutFailed` mark; a new version that fails there is marked as above (Section 5.2, #2951).
+
 **Detection:** Bun on the target node performs the health check (HTTP GET to the configured health endpoint). If the endpoint returns a non-2xx status or the connection times out for the entire `health_timeout` duration, the instance is considered unhealthy. Bun reports this to the leader in its next report.
 
 ### 7.2 Node Failure Mid-Deploy
@@ -1360,7 +1417,7 @@ In a cluster either outcome marks the app `RolloutFailed` (Section 5.2), so the 
 
 **Mitigation (original design):** deploy state persisted in Raft after every phase transition, so a new leader could resume from the last committed phase.
 
-**Shipped (0.2.1):** there is no leader-held deploy state to persist. A node's own rollout carries on whatever happens to the leader, and a new leader reads each node's converged version and health from its reports and releases the next node from there (`new_leader_resumes_node_by_node_release_from_reports`).
+**Shipped (0.2.1, then 0.4.1):** a node's own rollout carries on whatever happens to the leader. From 0.4.1 (#1776) the rollout's plan and ledger are in Raft: the steps already granted, and the budget they spend. A new leader reads them from the council, reads each node's converged version and health from its reports, and grants new steps only from what's left (`a_new_leader_carries_on_from_the_councils_record`; the cluster test `a_rollout_finishes_once_through_a_leader_kill` in `tests/placement.rs`). A step on a node that dies stays in flight until the scheduler moves its replicas, which ends it (`a_rollout_waiting_on_a_stale_node_moves_on_after_the_grace`).
 
 ### 7.3 Drain Timeout Exceeded
 

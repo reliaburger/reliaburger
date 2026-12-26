@@ -405,7 +405,7 @@ class Status(Snapshots):
     """`relish apps --instances` shows helper running, its count steady."""
 
     def status(self, helper, app_restarts=0, fault_window=False):
-        instance = dict(node="rb-a-1", id="default__soak-kitchen-0", app_name="soak-kitchen", state="running",
+        instance = dict(node="rb-a-1", id="default__soak-kitchen-0", app_name="soak-kitchen", state="ready",
                         restart_count=app_restarts)
         if helper is not None:
             instance["sidecars"] = [helper]
@@ -613,9 +613,9 @@ sleep() {{ :; }}
         self.assertNotIn("kitchen-probe-rb-a-3.txt", files)
 
     def test_each_node_is_probed_through_its_own_api_not_relish_exec(self):
-        # `relish exec` runs on the lowest-named node with an instance,
-        # whichever node it's sent to (#2682): every node would read node 1's
-        # host path. A node's own /v1/exec runs only its local instance.
+        # `relish exec` falls back to another node's instance when the node
+        # it's sent to has none running (#2682), and the probe would read that
+        # node's host path. A node's own /v1/exec runs only its local instance.
         result, log, files = self.run_hooks('mkdir -p "$evidence/snap"\nfeature_kitchen_collect "$evidence/snap" heavy')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("rel_on", log)

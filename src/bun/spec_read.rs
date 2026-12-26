@@ -183,12 +183,8 @@ pub(crate) fn redact_spec(
         redact_text(script, &format!("{prefix}.script"), redactions);
     }
     // A probe or route path can carry a query string, `?token=…`.
-    if let Some(health) = &mut spec.health {
-        redact_text(
-            &mut health.path,
-            &format!("{prefix}.health.path"),
-            redactions,
-        );
+    if let Some(path) = spec.health.as_mut().and_then(|health| health.path.as_mut()) {
+        redact_text(path, &format!("{prefix}.health.path"), redactions);
     }
     if let Some(path) = spec
         .ingress
@@ -216,6 +212,18 @@ pub(crate) fn redact_spec(
         redact_env(&mut sidecar.env, &format!("{path}.env"), mode, redactions);
         redact_words(&mut sidecar.command, &format!("{path}.command"), redactions);
         redact_words(&mut sidecar.args, &format!("{path}.args"), redactions);
+        redact_words(
+            &mut sidecar.pre_stop,
+            &format!("{path}.pre_stop"),
+            redactions,
+        );
+        if let Some(probe) = sidecar
+            .health
+            .as_mut()
+            .and_then(|health| health.path.as_mut())
+        {
+            redact_text(probe, &format!("{path}.health.path"), redactions);
+        }
     }
     spec
 }
@@ -818,7 +826,8 @@ mod tests {
              pre_stop = ['drain', '--api-key', 'k3y']\n\
              [[app.web.init]]\nimage = 'migrate:v1'\ncommand = ['migrate', '--secret', 's3cret']\n\
              [[app.web.sidecar]]\nname = 'proxy'\nimage = 'proxy:v1'\n\
-             command = ['proxy', '-token', 't0ken']\nargs = ['--access-key', 'AKIA']\n",
+             command = ['proxy', '-token', 't0ken']\nargs = ['--access-key', 'AKIA']\n\
+             pre_stop = ['ship', '--token', 'sh1p']\n",
         );
         let view = app_spec_view(&desired, &id, SpecRedaction::Secrets).unwrap();
         assert_eq!(
@@ -833,9 +842,11 @@ mod tests {
         assert_eq!(view.spec.init[0].command, ["migrate", "--secret", REDACTED]);
         assert_eq!(view.spec.sidecar[0].command, ["proxy", "-token", REDACTED]);
         assert_eq!(view.spec.sidecar[0].args, ["--access-key", REDACTED]);
+        // #1315: a sidecar's own pre-stop command, as an app's.
+        assert_eq!(view.spec.sidecar[0].pre_stop, ["ship", "--token", REDACTED]);
         let json = serde_json::to_string(&view).unwrap();
         for secret in [
-            "hunter2", "hunter3", "abc123", "k3y", "s3cret", "t0ken", "AKIA",
+            "hunter2", "hunter3", "abc123", "k3y", "s3cret", "t0ken", "AKIA", "sh1p",
         ] {
             assert!(!json.contains(secret), "{secret} leaked: {json}");
         }
@@ -881,10 +892,30 @@ mod tests {
                 .health
                 .unwrap()
                 .path
+                .unwrap()
                 .starts_with("/healthz?token=")
         );
         assert!(view.redacted.contains(&"spec.health.path".to_string()));
         assert!(view.redacted.contains(&"spec.ingress.path".to_string()));
+    }
+
+    /// #1315: a sidecar's probe path can carry a token as its app's can.
+    #[test]
+    fn a_token_in_a_sidecars_health_path_is_redacted() {
+        let token = format!("rbrg_{}", "c".repeat(40));
+        let (desired, id) = desired_with(&format!(
+            "[app.web]\nimage = 'web:v1'\n[[app.web.sidecar]]\nname = 'proxy'\n\
+             [app.web.sidecar.health]\npath = '/ready?token={token}'\nport = 9901\n"
+        ));
+        let view = app_spec_view(&desired, &id, SpecRedaction::Secrets).unwrap();
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(!json.contains(&token), "{json}");
+        assert!(
+            view.redacted
+                .contains(&"spec.sidecar.proxy.health.path".to_string()),
+            "{:?}",
+            view.redacted
+        );
     }
 
     #[test]

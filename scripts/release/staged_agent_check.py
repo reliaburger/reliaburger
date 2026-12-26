@@ -19,7 +19,8 @@ table, and exits 0 for PASS or 1 for FAIL. Usage errors exit 2.
     mcp FILE --mode read|refused
     mcp-token FILE         `relish token list -o json` holds relish mcp's own token
     report DIR ANSWER --planted VALUE...
-    setup FILE --phase preview|apply|again|remove --home H [--agents A,B]
+    setup FILE --phase preview|apply|again|remove --home H [--relish PATH]
+                [--agents A,B]
     gym DIR
     timeline FILE --app APP
 
@@ -27,12 +28,13 @@ Only the standard library, so it runs wherever the staged install runs.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 import time
 import tomllib
 
-ENVELOPE_SCHEMA = "relish.agent/v1"
+ENVELOPE_SCHEMA = "relish.agent/v2"
 GYM_SCHEMA = "reliaburger.gym.report/v1"
 # `relish agent`'s default answer budget (24 KiB), from the manual's "Byte budgets".
 DEFAULT_BUDGET = 24 * 1024
@@ -389,7 +391,7 @@ def setup(args):
         elif args.phase == "apply":
             if not all(change.get("written") for change in changes):
                 problems.append(f"{name}: not every change written")
-            problem = configured(home, name)
+            problem = starts_relish(home, name, args.relish)
             if problem:
                 problems.append(problem)
         elif args.phase == "again":
@@ -398,7 +400,7 @@ def setup(args):
         else:
             if statuses != {"remove"} or not all(change.get("written") for change in changes):
                 problems.append(f"{name}: statuses {sorted(statuses)}, not every entry removed")
-            if configured(home, name) is None:
+            if mcp_entry(home, name)[0] is not None:
                 problems.append(f"{name}: {SETUP_FILES[name]} still runs `relish mcp`")
     if args.phase in ("apply", "remove") and data.get("applied") is not True:
         problems.append("applied is not true")
@@ -414,18 +416,40 @@ def setup(args):
     }[args.phase] + f" ({', '.join(args.agents)})"
 
 
-def configured(home, name):
-    """None when NAME's config runs `relish mcp` as `reliaburger`, else why not."""
+def mcp_entry(home, name):
+    """NAME's `reliaburger` entry when it runs `mcp`, and why not when it doesn't."""
     path = home / SETUP_FILES[name]
     try:
         text = path.read_text()
         config = tomllib.loads(text) if path.suffix == ".toml" else json.loads(text)
     except (OSError, ValueError) as error:
-        return f"{name}: cannot read {SETUP_FILES[name]}: {error}"
+        return None, f"{name}: cannot read {SETUP_FILES[name]}: {error}"
     servers = config.get("mcp_servers" if name == "codex" else "mcpServers") or {}
     entry = servers.get("reliaburger") or {}
-    if entry.get("command") != "relish" or entry.get("args", [])[:1] != ["mcp"]:
-        return f"{name}: {SETUP_FILES[name]} has no reliaburger entry running `relish mcp`"
+    if not entry.get("command") or entry.get("args", [])[:1] != ["mcp"]:
+        return None, f"{name}: {SETUP_FILES[name]} has no reliaburger entry running `relish mcp`"
+    return entry, None
+
+
+def starts_relish(home, name, relish):
+    """None when NAME's config starts RELISH's `mcp`, else why not.
+
+    `relish agent setup` writes an absolute path, the relish PATH finds when
+    that's the running binary and the running binary's own path otherwise
+    (#2557), so the entry must name the staged relish's file, by any path."""
+    entry, problem = mcp_entry(home, name)
+    if problem:
+        return problem
+    command = str(entry["command"])
+    where = f"{name}: {SETUP_FILES[name]} runs {command!r}"
+    if not os.path.isabs(command):
+        return f"{where}, not an absolute path"
+    try:
+        same = os.path.samefile(command, relish)
+    except OSError:
+        same = False
+    if not same:
+        return f"{where}, not the staged relish {relish}"
     return None
 
 
@@ -566,6 +590,7 @@ def parser():
     sub.add_argument("file")
     sub.add_argument("--phase", choices=("preview", "apply", "again", "remove"), required=True)
     sub.add_argument("--home", required=True)
+    sub.add_argument("--relish", help="the relish the apply phase's entries must start")
     sub.add_argument("--agents", type=lambda text: text.split(","), default=list(SETUP_FILES))
     sub.set_defaults(run=setup)
 
@@ -586,6 +611,8 @@ def main(argv=None):
         unknown = [name for name in args.agents if name not in SETUP_FILES]
         if unknown:
             parser().error(f"no config path known for {', '.join(unknown)}")
+    if getattr(args, "phase", None) == "apply" and not args.relish:
+        parser().error("--phase apply needs --relish")
     try:
         print(args.run(args))
     except Fail as error:

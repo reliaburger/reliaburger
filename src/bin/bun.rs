@@ -159,6 +159,41 @@ enum Command {
         #[arg(long, default_value = "64")]
         alloc_mib: usize,
     },
+    /// Remove this node's pinned eBPF hooks and maps, as part of taking
+    /// Reliaburger off the machine.
+    ///
+    /// Run it as root after stopping Bun and its workloads, and before
+    /// deleting the data directory. A stop keeps the pins on purpose, so
+    /// surviving workloads stay isolated and the next Bun adopts them; this
+    /// is the step that ends that. It refuses while a Bun runs on the data
+    /// directory. Afterwards no Bun starts on that data directory again:
+    /// delete it.
+    Retire {
+        /// The data directory to retire, instead of `[storage] data` from
+        /// `--config`. Without `--config`, the cgroup comes from the data
+        /// directory's own ownership record.
+        #[arg(long)]
+        data: Option<PathBuf>,
+    },
+    /// Find leftover pinned eBPF hooks on this host and remove the orphaned ones.
+    ///
+    /// Lists every /sys/fs/bpf/reliaburger-* directory with who owns it:
+    /// live (a running Bun), stopped (kept for the next start), orphaned
+    /// (its data directory is provably gone), unverifiable (its data
+    /// directory can't be seen, perhaps unmounted) or unrecorded. Removes
+    /// only the orphaned ones, after asking. Run it as root.
+    Cleanup {
+        /// Remove orphaned pins. Required: it's the only cleanup there is.
+        #[arg(long, required = true)]
+        orphans: bool,
+        /// Remove them without asking.
+        #[arg(long)]
+        yes: bool,
+        /// Look at this pin directory only. For tests, which must not sweep
+        /// other tests' pins.
+        #[arg(long, hide = true)]
+        pin_directory: Option<PathBuf>,
+    },
     /// Internal node-pressure worker. Not part of Bun's public CLI.
     #[command(name = "__node-pressure-helper", hide = true)]
     NodePressureHelper {
@@ -191,6 +226,34 @@ enum ApplianceCommand {
     /// metrics, workloads, the cluster, versions and logs. Read-only.
     /// reliaburger-console.service runs it on tty1.
     Console,
+}
+
+/// Warn about pins another Bun left under bpffs, next to this Bun's `own`
+/// pin directory. Their hooks stay attached and act on every connect, and
+/// one whose data directory was deleted has no owner that will ever remove
+/// them (#3025).
+#[cfg(all(feature = "ebpf", target_os = "linux"))]
+fn warn_about_foreign_pins(own: &std::path::Path) {
+    let Some(bpffs) = own.parent() else {
+        return;
+    };
+    match reliaburger::onion::ebpf::loader::foreign_pin_directories(bpffs, own) {
+        Ok(foreign) => {
+            for path in foreign {
+                reliaburger::diag!(
+                    "bun: warning: {} holds eBPF hooks another Bun pinned; they stay attached \
+                     and see every connect on this host. If no other Bun runs here, nothing \
+                     owns them: remove them with `sudo rm -r {}`",
+                    path.display(),
+                    path.display()
+                );
+            }
+        }
+        Err(error) => reliaburger::diag!(
+            "bun: cannot look for other Buns' eBPF pins under {}: {error}",
+            bpffs.display()
+        ),
+    }
 }
 
 /// The address `[network] advertise_address` names, as an address or the
@@ -310,11 +373,14 @@ fn cluster_params_from_config(
 /// Assemble Pickle's live listener, membership and catalogue evidence.
 /// `self_id` always counts as live: this node's own copies can answer.
 /// `needs_mtls` says the cluster is plaintext, so the registry can't forward.
+/// `api_listen_mismatch` says the API listener misses the advertise address,
+/// so replication can't reach this node's own API either (#3032).
 #[allow(clippy::too_many_arguments)]
 async fn current_registry_capability(
     bind: reliaburger::pickle::capability::RegistryBindPlan,
     tls: bool,
     needs_mtls: bool,
+    api_listen_mismatch: Option<reliaburger::pickle::capability::ApiListenMismatch>,
     p2p_enabled: bool,
     redundancy_target: u32,
     membership: Option<
@@ -341,6 +407,7 @@ async fn current_registry_capability(
     };
     reliaburger::pickle::capability::RegistryCapabilityEvidence {
         needs_mtls,
+        api_listen_mismatch,
         ..reliaburger::pickle::capability::registry_capability_evidence(
             bind,
             true,
@@ -524,6 +591,12 @@ const SECURITY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from
 /// from hanging shutdown.
 const FINAL_ROLLUP_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long shutdown waits, after the agent has stopped, for the council's
+/// stop: Raft's shutdown, then one pointer write and its fsync (#3017). The
+/// stop began with the agent's, so this is extra time only on a slow disk;
+/// it only stops a wedged one from hanging shutdown.
+const COUNCIL_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Wait for the next security refresh: the tick, or a change to the API
 /// tokens this node's replica applied, whichever comes first. Before the
 /// wake-up, a token created on the leader was refused here as "invalid
@@ -643,6 +716,19 @@ async fn reserve_api_socket(listen: &str) -> anyhow::Result<tokio::net::TcpSocke
         }
     }
     Err(last_error).with_context(|| format!("failed to bind Bun API on {listen}"))
+}
+
+/// Bind Pickle's registry listener.
+///
+/// A taken port must say which listener and address it was: a bare
+/// "Address already in use" left a failed upgrade boot with nothing to go on
+/// (#3080).
+async fn bind_registry_listener(
+    address: std::net::SocketAddr,
+) -> anyhow::Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(address)
+        .await
+        .with_context(|| format!("failed to bind the Pickle registry on {address}"))
 }
 
 /// Keep the public listener closed while a joining node receives Raft credentials.
@@ -879,6 +965,35 @@ fn main() -> anyhow::Result<()> {
             return reliaburger::grill::process_owner::run_owner_generation(directory, generation)
                 .map_err(Into::into);
         }
+        // Operator steps on a stopped node: no runtime, no agent.
+        Some(Command::Retire { data }) => {
+            return retire_kernel_policy(
+                cli.config.as_deref(),
+                data.as_deref(),
+                &mut std::io::stdout(),
+            );
+        }
+        Some(Command::Cleanup {
+            orphans: _,
+            yes,
+            pin_directory,
+        }) => {
+            use reliaburger::onion::kernel_owners;
+            use std::io::IsTerminal;
+            let host = CleanupHost {
+                bpffs: std::path::Path::new(kernel_owners::BPFFS_ROOT),
+                prefix: kernel_owners::PIN_PREFIX,
+                records: std::path::Path::new(kernel_owners::RECORD_DIRECTORY),
+                only: pin_directory.as_deref(),
+                terminal: std::io::stdin().is_terminal(),
+            };
+            return cleanup_orphaned_pins(
+                &host,
+                *yes,
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout(),
+            );
+        }
         Some(Command::ProcessExecutionGate { directory }) => {
             return reliaburger::grill::process_owner::run_execution_gate(directory)
                 .map_err(Into::into);
@@ -935,8 +1050,9 @@ fn main() -> anyhow::Result<()> {
     if let Err(error) = reliaburger::diag::start() {
         eprintln!("bun: warning: diagnostics write directly to stderr: {error}");
     }
-    // Before any worker runs: a page of Bun's code that the kernel evicts
-    // under memory pressure holds whichever worker runs it next (#2726).
+    // A page of Bun's code that isn't in memory holds whichever worker runs
+    // it next (#2726). The lock reads all of it in on a thread of its own,
+    // started before any worker, so startup doesn't wait for the disk.
     // Only the node agent: the testapp and appliance steps have no loop.
     // node.toml can turn it off (#2757); run_agent reads the file again
     // below and refuses one that doesn't parse.
@@ -947,8 +1063,16 @@ fn main() -> anyhow::Result<()> {
     let runtime = reliaburger::bun::runtime_threads::agent_runtime()
         .map_err(|error| anyhow::anyhow!("failed to construct Tokio runtime: {error}"))?;
     let result = runtime.block_on(run_agent(cli));
-    // The tasks the runtime stops on its way down may still print.
-    drop(runtime);
+    // Bounded: a wedged blocking task mustn't keep a Bun that has taken
+    // SIGTERM running for good (#3017). The tasks the runtime stops on its
+    // way down may still print.
+    let patience = reliaburger::bun::runtime_threads::SHUTDOWN_PATIENCE;
+    if reliaburger::bun::runtime_threads::shut_down(runtime, patience) {
+        reliaburger::diag!(
+            "bun: blocking work was still running {patience:?} after the agent stopped; \
+             exiting without it"
+        );
+    }
     reliaburger::diag::flush(reliaburger::diag::FLUSH_PATIENCE);
     result
 }
@@ -1055,6 +1179,215 @@ async fn storage_directory(configured: &std::path::Path, label: &str) -> anyhow:
     prepare_storage_directory(configured, &fallback, label).await
 }
 
+/// `bun retire`: remove this node's pinned eBPF hooks and maps (#3033).
+///
+/// Claims `<data>/kernel-policy` (a running Bun holds it, so this refuses
+/// rather than pull hooks from under one), unpins every link and map through
+/// the same retirement the kernel tests cover, removes the owner record and
+/// the then-empty pin directory. Without `--config` the cgroup comes from
+/// the ownership manifest, so `--data` alone works on any node.
+fn retire_kernel_policy(
+    config: Option<&std::path::Path>,
+    data: Option<&std::path::Path>,
+    out: &mut dyn std::io::Write,
+) -> anyhow::Result<()> {
+    use reliaburger::onion::kernel_owners;
+    let loaded = match config {
+        Some(path) => Some(
+            NodeConfig::from_file(path)
+                .map_err(|e| anyhow::anyhow!("failed to load config: {e}"))?,
+        ),
+        None => None,
+    };
+    let configured_data = loaded
+        .as_ref()
+        .map(|config| config.storage.data.clone())
+        .unwrap_or_else(|| NodeConfig::default().storage.data);
+    let data = data.unwrap_or(&configured_data);
+    let state = data.join("kernel-policy");
+    if !state.try_exists()? {
+        writeln!(
+            out,
+            "bun: {} holds no kernel policy; nothing to retire",
+            data.display()
+        )?;
+        return Ok(());
+    }
+    let data = std::fs::canonicalize(data)
+        .with_context(|| format!("cannot resolve {}", data.display()))?;
+    let state = data.join("kernel-policy");
+    if kernel_owners::owner_lock_held(&state)
+        .with_context(|| format!("cannot check who holds {}", state.display()))?
+    {
+        anyhow::bail!(
+            "a running Bun holds {}; stop it first (systemctl stop reliaburger)",
+            data.display()
+        );
+    }
+    let cgroup = match &loaded {
+        Some(config) => config.ebpf.cgroup_path.clone(),
+        None => kernel_owners::recorded_cgroup(&state)
+            .with_context(|| format!("cannot read the cgroup from {}", state.display()))?,
+    };
+    let pins = kernel_owners::pin_directory_for(&data);
+    retire_pins(&cgroup, &state, &pins)?;
+    writeln!(
+        out,
+        "bun: retired the eBPF hooks and maps of {} ({}); delete the data directory next",
+        data.display(),
+        pins.display()
+    )?;
+    Ok(())
+}
+
+#[cfg(all(feature = "ebpf", target_os = "linux"))]
+fn retire_pins(
+    cgroup: &std::path::Path,
+    state: &std::path::Path,
+    pins: &std::path::Path,
+) -> anyhow::Result<()> {
+    use reliaburger::onion::ebpf::loader::OnionEbpf;
+    let retired = OnionEbpf::retire_owned_state(cgroup, state, pins).map_err(|error| {
+        anyhow::anyhow!(
+            "cannot retire the kernel policy in {}: {error}",
+            state.display()
+        )
+    });
+    finish_retirement(retired, state, pins)
+}
+
+/// Remove the empty pin directory once retirement has unpinned everything:
+/// when it succeeded, or when it failed only after the manifest said
+/// `Retired` (removing the owner record). Any other failure leaves it, so a
+/// Bun that started in between keeps the directory it's about to pin into
+/// (#3055).
+#[cfg_attr(not(all(feature = "ebpf", target_os = "linux")), allow(dead_code))]
+fn finish_retirement(
+    retired: anyhow::Result<()>,
+    state: &std::path::Path,
+    pins: &std::path::Path,
+) -> anyhow::Result<()> {
+    if retired.is_ok() || reliaburger::onion::kernel_owners::retirement_finished(state) {
+        let removed = match std::fs::remove_dir(pins) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        };
+        retired?;
+        return removed.with_context(|| format!("cannot remove {}", pins.display()));
+    }
+    retired
+}
+
+#[cfg(not(all(feature = "ebpf", target_os = "linux")))]
+fn retire_pins(
+    _cgroup: &std::path::Path,
+    state: &std::path::Path,
+    _pins: &std::path::Path,
+) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "{} holds kernel policy, and this bun has no Linux eBPF support to retire it",
+        state.display()
+    )
+}
+
+/// Where `bun cleanup` looks, and who answers its question.
+struct CleanupHost<'a> {
+    /// The BPF filesystem, and the prefix of Bun's pin directories in it.
+    bpffs: &'a std::path::Path,
+    prefix: &'a str,
+    /// The owner record directory.
+    records: &'a std::path::Path,
+    /// Only this pin directory (hidden `--pin-directory`): a test cleans up
+    /// its own pins without sweeping its neighbours'.
+    only: Option<&'a std::path::Path>,
+    /// Whether stdin is a terminal someone can answer on.
+    terminal: bool,
+}
+
+/// `bun cleanup --orphans`: list every Bun pin directory on this host with
+/// its owner, and remove the orphaned ones (#3033).
+fn cleanup_orphaned_pins(
+    host: &CleanupHost<'_>,
+    confirmed: bool,
+    input: &mut dyn std::io::BufRead,
+    out: &mut dyn std::io::Write,
+) -> anyhow::Result<()> {
+    use reliaburger::onion::kernel_owners::{self, PinOwner};
+    let directories = match host.only {
+        Some(directory) => vec![directory.to_path_buf()],
+        None => kernel_owners::list_pin_directories(host.bpffs, host.prefix)
+            .context("cannot list the eBPF pin directories")?,
+    };
+    let found = kernel_owners::survey_directories(host.records, directories);
+    if found.is_empty() {
+        writeln!(out, "bun: no Reliaburger eBPF pins on this host")?;
+        return Ok(());
+    }
+    for (directory, owner) in &found {
+        writeln!(out, "{}  {owner}", directory.display())?;
+        match owner {
+            PinOwner::Unrecorded => writeln!(
+                out,
+                "    if no Bun on this host made these, remove them with: sudo rm -r {}",
+                directory.display()
+            )?,
+            PinOwner::Unverifiable { data_directory } => writeln!(
+                out,
+                "    if {} is really gone, not just unmounted, remove these with: sudo rm -r {}",
+                data_directory.display(),
+                directory.display()
+            )?,
+            _ => {}
+        }
+    }
+    let orphans: Vec<_> = found
+        .iter()
+        .filter(|(_, owner)| matches!(owner, PinOwner::Orphaned { .. }))
+        .map(|(directory, _)| directory)
+        .collect();
+    if orphans.is_empty() {
+        writeln!(out, "bun: no orphaned pins to remove")?;
+        return Ok(());
+    }
+    if !confirmed {
+        if !host.terminal {
+            anyhow::bail!(
+                "{} orphaned pin directories; rerun with --yes to remove them",
+                orphans.len()
+            );
+        }
+        write!(
+            out,
+            "Remove {} orphaned pin directories? [y/N] ",
+            orphans.len()
+        )?;
+        out.flush()?;
+        let mut answer = String::new();
+        input.read_line(&mut answer)?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            writeln!(out, "bun: nothing removed")?;
+            return Ok(());
+        }
+    }
+    let mut failed = 0;
+    for directory in orphans {
+        // Checked again under the record's lock: a Bun may have started.
+        match kernel_owners::remove_orphan(host.records, directory) {
+            Ok(PinOwner::Orphaned { .. }) => writeln!(out, "removed {}", directory.display())?,
+            Ok(owner) => writeln!(out, "kept {}  {owner}", directory.display())?,
+            Err(error) => {
+                failed += 1;
+                writeln!(out, "cannot remove {}: {error}", directory.display())?;
+            }
+        }
+    }
+    if failed > 0 {
+        anyhow::bail!("{failed} orphaned pin directories could not be removed");
+    }
+    Ok(())
+}
+
 /// Count this boot against an in-flight self-upgrade, and exec the previous
 /// version if the new one has used up its attempts (#2415).
 ///
@@ -1124,6 +1457,12 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 .map_err(|e| anyhow::anyhow!("console: {e}")),
         };
     }
+
+    // Catch SIGUSR2 first, before anything slow: its default action ends the
+    // process, and an operator may send it as soon as Bun's pid exists
+    // (#2946). The points themselves start once the shutdown token does.
+    #[cfg(unix)]
+    let malloc_point_requests = reliaburger::bun::malloc_trim::listen_for_points();
 
     // Resolve the running version from the real executable path (not argv[0]):
     // in debug builds a `.version` sidecar next to the binary can override it,
@@ -1343,6 +1682,10 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         config.runtime.stop_confirmation_timeout(),
     )
     .await?;
+    // Housekeeping before recovery: a failure leaves files, never a workload.
+    if let Err(error) = runtime.remove_owner_leftovers().await {
+        reliaburger::diag!("bun: cannot tidy runtime owner leftovers: {error}");
+    }
     #[cfg(target_os = "linux")]
     let (durable_discovery, durable_kernel) = match &runtime {
         AnyGrill::Runc(runtime) if runtime.is_rootless() => {
@@ -1398,6 +1741,16 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // there's nothing to bind to a digest at apply (F03 U1, decision 5).
     let runtime_pulls_images = !matches!(runtime, AnyGrill::Process(_));
     let runtime_version = runtime_version(runtime_kind).await;
+    // A runc that can lose a fast exec's exit (runc#5208) works, because
+    // the exec helper answers for it, but the node's log should say so
+    // once (#2897). `relish wtf` says it too.
+    if matches!(runtime_kind, "runc" | "runc+process")
+        && let Some(note) = runtime_version
+            .as_deref()
+            .and_then(reliaburger::grill::runc_version::fast_exec_exit_note)
+    {
+        reliaburger::diag!("bun: note: {note}");
+    }
     let host_kernel = host_kernel().await;
     // Image-store handle for installing the cluster P2P image source
     // once the registry and catalog exist — the runtime is selected
@@ -1422,6 +1775,16 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     tokio::spawn(reliaburger::bun::malloc_trim::run_malloc_trim_loop(
         shutdown.clone(),
     ));
+    // `kill -USR2` asks for malloc_stats and a trim now (#2946). The
+    // handler went in at the top of run_agent; signals since then wait.
+    #[cfg(unix)]
+    if let Some(requests) = malloc_point_requests {
+        tokio::spawn(reliaburger::bun::malloc_trim::run_point_loop(
+            requests,
+            shutdown.clone(),
+            reliaburger::bun::malloc_trim::point_now,
+        ));
+    }
     let readiness = reliaburger::bun::readiness::ReadinessTracker::new();
     for name in ["agent", "api", "registry"] {
         readiness.register(name, true).await;
@@ -1456,8 +1819,8 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
 
     // Create the agent (extract deploy history handle before spawning).
     // In cluster mode, start the cluster runtime (gossip, …) and build the
-    // agent with a real ClusterHandle. `_cluster_runtime` holds resources
-    // that must outlive the agent; it drops at the end of main.
+    // agent with a real ClusterHandle. `held_cluster_runtime` holds resources
+    // that must outlive the agent; shutdown waits for its council to stop.
     let agent_shutdown = shutdown.clone();
     // Channel carrying container log lines from the agent's per-instance
     // forwarders into the LogStore (drained below, once the store exists).
@@ -1487,7 +1850,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // Why the council's Raft core stopped, when it stops on its own (#480).
     // Set once by the watchdog below; bun then shuts down and exits non-zero.
     let raft_failure: Arc<std::sync::OnceLock<String>> = Arc::new(std::sync::OnceLock::new());
-    let _cluster_runtime;
+    let mut held_cluster_runtime;
     // Cloned out of the ClusterHandle before it's moved into the agent, so the
     // API router can expose council-backed endpoints (JWKS, tokens, secrets).
     let mut api_council: Option<Arc<reliaburger::council::CouncilNode>> = None;
@@ -1504,6 +1867,9 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     let mut expected_council = None;
     // Address peers use for this node, captured before ClusterParams moves.
     let mut registry_cluster_advertise = None;
+    // The API listener, when it doesn't cover the advertised API address
+    // (#3032). Cluster mode only: a standalone node advertises nothing.
+    let mut api_listen_mismatch = None;
     // Peer API addresses for cross-node fan-out and apply forwarding.
     let mut api_membership: Option<Arc<RwLock<Vec<api::NodeMembershipInfo>>>> = None;
     let mut api_known_members: Option<api::KnownMembers> = None;
@@ -1526,6 +1892,16 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         // Advertised via the gossip directory (12b.2): peers reach this
         // node's API at the port it actually listens on, not a derived one.
         params.api_port = api_port;
+        // Peers, and this node's own Pickle replication, call the API at the
+        // advertise address. A first node must listen on loopback until its
+        // first token exists, so warn rather than refuse.
+        api_listen_mismatch = reliaburger::pickle::capability::ApiListenMismatch::check(
+            api_socket.local_addr()?,
+            params.gossip_addr.ip(),
+        );
+        if let Some(mismatch) = api_listen_mismatch {
+            reliaburger::diag!("bun: WARNING — {mismatch}");
+        }
 
         // Mode matrix: with require_mtls set, a node must have an identity on
         // disk before it can speak the internal transports. Refuse to start
@@ -1605,7 +1981,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             cluster_runtime.directory_rx.clone(),
             cluster_runtime.roster_rx.clone(),
         ));
-        _cluster_runtime = Some(cluster_runtime);
+        held_cluster_runtime = Some(cluster_runtime);
         BunAgent::with_cluster(
             runtime,
             port_allocator,
@@ -1615,7 +1991,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             config.cluster.name.clone(),
         )
     } else {
-        _cluster_runtime = None;
+        held_cluster_runtime = None;
         BunAgent::new(runtime, port_allocator, cmd_rx, agent_shutdown)
     };
     let mut events = reliaburger::bun::events::EventStore::new();
@@ -1635,6 +2011,11 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     }
     let event_store = Arc::new(RwLock::new(events));
     agent.set_event_store(Arc::clone(&event_store));
+    // Each node caps every route's request body at its own setting, and the
+    // agent says so when a route asks for more (#1215).
+    if config.ingress.enabled {
+        agent.set_ingress_body_cap(config.ingress.max_request_body_bytes as u64);
+    }
     let loop_meter = agent.loop_meter();
     // A std thread that snapshots every Bun thread when a loop turn stalls
     // (#1707). It lives as long as this binding: to the end of the run.
@@ -1716,9 +2097,6 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         api_port,
         config.security.bootstrap_peers.clone(),
         config.security.operator_cidrs.clone(),
-        // Bun's own listeners keep their usual policy inside the host-port
-        // range.
-        config.service_ports(),
     );
     agent.set_smoker_config(config.smoker.to_smoker_config());
     agent.set_node_leaf_lifetime(config.security.node_leaf_lifetime());
@@ -1826,12 +2204,11 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         {
             use reliaburger::onion::ebpf::loader::OnionEbpf;
             let loaded = if durable_kernel {
-                use sha2::{Digest, Sha256};
                 // BLOCKING-OK: startup, before the agent loop or any workload runs
                 let directory = std::fs::canonicalize(&data_base)?;
-                let identity = Sha256::digest(directory.as_os_str().as_encoded_bytes());
-                let pins =
-                    PathBuf::from(format!("/sys/fs/bpf/reliaburger-{}", hex::encode(identity)));
+                let pins = reliaburger::onion::kernel_owners::pin_directory_for(&directory);
+                // BLOCKING-OK: startup, one directory listing on bpffs
+                warn_about_foreign_pins(&pins);
                 let cgroup = config.ebpf.cgroup_path.clone();
                 let program = config.ebpf.resolve_program_dir();
                 tokio::task::spawn_blocking(move || {
@@ -1928,12 +2305,21 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     > = None;
 
     let mut capacity_admission = None;
+    let mut address_link: Option<reliaburger::bun::addresses::HttpLeaderLink> = None;
+    let mut address_handover: Option<reliaburger::bun::addresses::HandoverHandle> = None;
     // L1 orchestration: the leader schedules desired apps into
     // placements, every node keeps a fresh peer-API table, and every
     // node reconciles its instances against its assignments.
+    // The leader's loop judges a drain by the API's members and the
+    // task-array service, which are built further down; it gets the handle
+    // now and they go in once they exist (#659).
+    let drain_view = reliaburger::cluster::orchestrate::DrainView::default();
     if let Some((membership_rx, metrics_rx, aggregated_rx, directory_rx, roster_rx)) = orchestration
     {
         upgrade_membership_rx = Some(membership_rx.clone());
+        // The autoscaler leaves starting instances out of its averages
+        // (#634), and the reports say which they are.
+        let autoscaler_reports = aggregated_rx.clone();
         if let Some(council) = &api_council {
             capacity_admission = Some(reliaburger::cluster::orchestrate::spawn_leader_scheduler(
                 Arc::clone(council),
@@ -1944,6 +2330,13 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     reconstruction: config.reconstruction.clone(),
                     stale_node_grace: std::time::Duration::from_secs(
                         config.reporting_tree.stale_node_grace_secs,
+                    ),
+                    drain_view: drain_view.clone(),
+                    volume_transport: reliaburger::moves::serving::VolumeTransferPolicy::transport(
+                        Some(&reliaburger::moves::serving::VolumeTransferPolicy {
+                            allow_insecure: config.security.allow_insecure_volume_transfer,
+                        }),
+                        cluster_http.scheme() == "https",
                     ),
                 },
                 Some(readiness.clone()),
@@ -1956,6 +2349,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 reliaburger::cluster::orchestrate::spawn_autoscaler(
                     Arc::clone(council),
                     Arc::clone(rollup_store),
+                    autoscaler_reports.clone(),
                     std::time::Duration::from_secs(30),
                     Some(Arc::clone(&event_store)),
                     shutdown.clone(),
@@ -2013,7 +2407,8 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 };
                 // Live members for fan-out; every known member for the relay,
                 // fault reversal and the nodes listing, which must reach and
-                // report a node-killed peer.
+                // report a node-killed peer, and for the log query, which
+                // asks suspect members too and names a dead one (#2926).
                 let live: Vec<api::NodeMembershipInfo> = roster
                     .iter()
                     .filter(|member| member.state == NodeState::Alive)
@@ -2061,6 +2456,34 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     api_port as i32 - config.cluster.raft_port as i32,
                 ),
             );
+            // Failover addresses (#2109): every node runs the leader's
+            // loop, and an ingress node renews with whoever leads.
+            if let Some(council) = &api_council {
+                tokio::spawn(reliaburger::bun::addresses::run_address_leader(
+                    Arc::clone(council),
+                    reliaburger::meat::NodeId(node_name.clone()),
+                    shutdown.clone(),
+                ));
+                // Cold moves (#657): every node runs the leader's loop.
+                tokio::spawn(reliaburger::bun::moves::run_move_leader(
+                    Arc::clone(council),
+                    membership_rx.clone(),
+                    shutdown.clone(),
+                ));
+            }
+            address_link = Some(reliaburger::bun::addresses::HttpLeaderLink::new(
+                cluster_http.clone().with_bearer(service_token.clone()),
+                metrics_rx.clone(),
+                directory_rx.clone(),
+                api_port as i32 - config.cluster.raft_port as i32,
+            ));
+            // The reconciler checks it before a source stops anything (#657).
+            reliaburger::moves::serving::set_transfer_policy(
+                &node_name,
+                reliaburger::moves::serving::VolumeTransferPolicy {
+                    allow_insecure: config.security.allow_insecure_volume_transfer,
+                },
+            );
             reliaburger::cluster::orchestrate::spawn_placement_reconciler(
                 node_name.clone(),
                 metrics_rx,
@@ -2077,36 +2500,23 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     }
 
     // Appliance OS updates (W6): on an appliance, the slot this node stages
-    // updates into, and the leader's rollout loop beside the orchestrator.
+    // updates into. The leader's rollout loop starts with the task-array
+    // service, below.
     match reliaburger::upgrade::keys::release_keys(&config.upgrades) {
         Ok(keys) => {
             if let Some(slot) = reliaburger::os::slot::OsSlot::detect(keys) {
                 reliaburger::os::slot::install(slot);
                 // An appliance is named after its node, nodes claimed
-                // before 0.3.5 included (#2604).
+                // before 0.3.5 included (#2604), and its data volume says
+                // it holds a node, so netboot asks before wiping it (#2885).
                 tokio::task::spawn_blocking(|| {
-                    reliaburger::appliance::prepare::name_host(
-                        &reliaburger::appliance::Paths::system(),
-                    )
+                    let paths = reliaburger::appliance::Paths::system();
+                    reliaburger::appliance::prepare::name_host(&paths);
+                    reliaburger::appliance::prepare::mark_node_disk(&paths);
                 });
             }
         }
         Err(error) => reliaburger::diag!("bun: OS updates disabled: {error}"),
-    }
-    if let (Some(council), Some(membership_rx)) =
-        (api_council.clone(), upgrade_membership_rx.clone())
-    {
-        let control = reliaburger::os::rollout::HttpOsControl::new(
-            cluster_http.clone(),
-            service_token.clone(),
-        );
-        tokio::spawn(reliaburger::os::rollout::run_rollout(
-            council,
-            control,
-            node_name.clone(),
-            membership_rx,
-            shutdown.clone(),
-        ));
     }
 
     // Rolling-upgrade orchestrator: dormant unless this node is the Raft
@@ -2288,6 +2698,51 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             node_name.clone(),
             shutdown.clone(),
         );
+        // Leader-only: the cluster's ACME client (#1667). It seeds the
+        // cluster's settings from this node's [ingress] and orders
+        // certificates for `tls = "acme"` routes. Followers tick and wait.
+        // Reads `acme_ca_root` from disk: off the runtime (review L9).
+        let acme_ingress = config.ingress.clone();
+        let acme_local = match tokio::task::spawn_blocking(move || acme_ingress.acme_settings())
+            .await
+        {
+            Ok(Ok(settings)) => settings,
+            Ok(Err(error)) => {
+                reliaburger::diag!(
+                    "bun: WARNING: ignoring this node's [ingress] ACME settings: {error}"
+                );
+                None
+            }
+            Err(error) => {
+                reliaburger::diag!("bun: WARNING: reading the [ingress] ACME settings: {error}");
+                None
+            }
+        };
+        // Before the CA validates, the leader checks every node's plain
+        // ingress listener answers the challenge, seatless nodes included
+        // (#2751). Nodes advertise their API address over gossip; the
+        // ingress listens on the same address, on this cluster's port.
+        let acme_probe = registry_directory.clone().and_then(|directory| {
+            let http_port = config.ingress.http_port;
+            reliaburger::bun::acme::IngressProbe::new(move || {
+                directory
+                    .borrow()
+                    .endpoints
+                    .values()
+                    .map(|endpoints| {
+                        std::net::SocketAddr::new(endpoints.api_address.ip(), http_port)
+                    })
+                    .collect()
+            })
+            .map_err(|error| reliaburger::diag!("bun: WARNING: no ACME ingress probe: {error}"))
+            .ok()
+        });
+        tokio::spawn(reliaburger::bun::acme::run_acme_loop(
+            Arc::clone(council),
+            acme_local,
+            acme_probe,
+            shutdown.clone(),
+        ));
         // Leader-only: drop tokens a day past their expiry, never the last
         // Admin (F05 I2). Followers tick too, and do nothing.
         tokio::spawn(reliaburger::bun::token_sweep::run_token_sweep_loop(
@@ -2506,16 +2961,87 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 None => None,
             };
         ingress_cluster_tls_ready = ingress_resolver.is_some();
-        let bound = reliaburger::wrapper::proxy::bind_proxy_with_tls(
+        // Every node answers the leader's ACME challenges on port 80 from
+        // its own replica (#1667).
+        let acme_updates =
+            api_council
+                .as_ref()
+                .map(|council| reliaburger::wrapper::acme::IngressAcme {
+                    updates: council.acme_updates(),
+                    wrapping_key: council.wrapping_ikm().copied(),
+                });
+        let bound = reliaburger::wrapper::proxy::bind_proxy_with_acme(
             wrapper_config,
             routing_table,
             Some(drains),
             ingress_resolver,
+            acme_updates,
             Some(agent.view_lease_handle()),
             ingress_shutdown,
         )
         .await
         .map_err(|e| anyhow::anyhow!("failed to bind ingress listeners: {e}"))?;
+        // An ingress node in a cluster may hold a failover address (#2109).
+        if let Some(link) = address_link.take() {
+            let (declared_tx, declared_rx) =
+                tokio::sync::watch::channel(std::collections::BTreeSet::new());
+            agent.follow_failover_addresses(
+                declared_rx,
+                vec![bound.http_addr.port(), bound.https_addr.port()],
+            );
+            let view_lease = agent.view_lease_handle();
+            let mut settings = reliaburger::bun::addresses::HolderSettings::new(
+                reliaburger::meat::NodeId(node_name.clone()),
+            );
+            settings.address_interface = config.ingress.address_interface.clone();
+            // A stalled agent loop is reported apart: the Wrapper still
+            // serves, so the leader moves the address only to a node that
+            // can take it.
+            let loop_stalled = reliaburger::bun::addresses::stalled_loop_check(
+                loop_meter.heartbeat(),
+                reliaburger::bun::addresses::STALLED_LOOP_UNREADY,
+            );
+            settings.unready = Arc::new(move || {
+                (view_lease.is_enforced() && !view_lease.is_valid())
+                    .then(|| "this node's view of the cluster has lapsed".to_string())
+            });
+            settings.stalled = loop_stalled;
+            settings.in_flight = bound.in_flight();
+            settings.connection_drain = Some(bound.connection_drain());
+            settings.ingress_http_port = Some(bound.http_addr.port());
+            settings.declared = Some(Arc::new(declared_tx));
+            #[cfg(target_os = "linux")]
+            let (handover, _) = {
+                if reliaburger::grill::rootless::is_rootless() {
+                    settings.cannot_hold = Some(
+                        "Bun runs rootless: holding an address needs CAP_NET_ADMIN and CAP_NET_RAW"
+                            .to_string(),
+                    );
+                }
+                reliaburger::bun::addresses::spawn_address_holder(
+                    reliaburger::bun::addresses::HolderTask::new(
+                        settings,
+                        link,
+                        Arc::new(reliaburger::address::layer::LinuxLayer::new()),
+                    ),
+                    shutdown.clone(),
+                )
+            };
+            #[cfg(not(target_os = "linux"))]
+            let (handover, _) = {
+                settings.cannot_hold = Some("failover addresses need Linux".to_string());
+                reliaburger::bun::addresses::spawn_address_holder(
+                    reliaburger::bun::addresses::HolderTask::new(
+                        settings,
+                        link,
+                        Arc::new(reliaburger::address::layer::UnsupportedLayer),
+                    ),
+                    shutdown.clone(),
+                )
+            };
+            agent.set_address_handover(handover.clone());
+            address_handover = Some(handover);
+        }
         service_endpoints.ingress_http = Some(format!("http://{}", bound.http_addr));
         service_endpoints.ingress_https = Some(format!("https://{}", bound.https_addr));
         reliaburger::diag_stdout!(
@@ -2592,7 +3118,6 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // Clamp to ≥1s: a zero period makes `tokio::time::interval` panic (OBS4).
     let collection_interval = config.metrics.collection_interval_secs.max(1);
     let collection_shutdown = shutdown.clone();
-    let metrics_flush_rows = config.resources.profile.metrics_flush_rows();
     let collection_cmd_tx = cmd_tx.clone();
     let collection_node = node_name.clone();
     let collection_loop_meter = Arc::clone(&loop_meter);
@@ -2613,7 +3138,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(collection_interval));
         let mut flush_schedule = reliaburger::mayo::flush_schedule::FlushSchedule::new(
             reliaburger::mayo::flush_schedule::METRICS_FLUSH_INTERVAL,
-            metrics_flush_rows,
+            reliaburger::mayo::flush_schedule::METRICS_FLUSH_ROWS,
             std::time::Instant::now(),
         );
         loop {
@@ -3293,8 +3818,39 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         .with_storage(&data_base)
         .await?,
     );
+    // A clustered node's leader loop can now tell when a draining node has
+    // emptied: which members have gone, and the chunks each still runs.
+    if let Some(known_members) = &api_known_members {
+        drain_view.set(known_members.clone(), Some(Arc::clone(&task_arrays)));
+    }
     if let Some(node) = &task_arrays.node {
         job_capabilities_tx.send_replace(Some(node.job_capabilities()));
+    }
+    // The leader's OS rollout loop (W6), beside the orchestrator. It reads
+    // the task-array leader's live job-chunk counts, so it's spawned once
+    // that service exists (#661, #3098).
+    if let (Some(council), Some(membership_rx), Some(aggregated_rx), Some(known_members)) = (
+        api_council.clone(),
+        upgrade_membership_rx.clone(),
+        api_aggregated_rx.clone(),
+        api_known_members.clone(),
+    ) {
+        let control = reliaburger::os::rollout::HttpOsControl::new(
+            cluster_http.clone(),
+            service_token.clone(),
+        );
+        tokio::spawn(reliaburger::os::rollout::run_rollout(
+            council,
+            control,
+            node_name.clone(),
+            reliaburger::os::rollout::LeaderViews {
+                membership_rx,
+                aggregated_rx,
+                task_arrays: Arc::clone(&task_arrays),
+                known_members,
+            },
+            shutdown.clone(),
+        ));
     }
     // A job lease's cleanup stops and forgets its jobs in these arrays.
     let local_lease_reaper = reliaburger::testkit::lease::spawn_local_lease_reaper(
@@ -3341,7 +3897,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         registry_cluster_advertise,
     )
     .map_err(|error| anyhow::anyhow!("invalid Pickle registry listener: {error}"))?;
-    let pickle_listener = tokio::net::TcpListener::bind(registry_bind.listen_addr).await?;
+    let pickle_listener = bind_registry_listener(registry_bind.listen_addr).await?;
     registry_bind.listen_addr = pickle_listener.local_addr()?;
     let registry_addr = registry_bind.listen_addr;
     service_endpoints.registry = Some(format!("{registry_scheme}://{registry_addr}"));
@@ -3410,6 +3966,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         token_lifetime: config.security.token_lifetime(),
         profile: config.resources.profile,
         spec_redaction: config.security.spec_redaction,
+        app_scrape_interval_secs: config.metrics.app_scrape_interval_secs,
     };
 
     // Enable workload-JWT bearer authentication when the cluster has an OIDC
@@ -3526,6 +4083,12 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         Some(status_reader),
         Some(Arc::clone(&task_arrays)),
     );
+    // Whether this node moves volumes without node certificates (#657, S2-4),
+    // as source and leader (the reconciler reads the same value).
+    let transfer_policy = reliaburger::moves::serving::VolumeTransferPolicy {
+        allow_insecure: config.security.allow_insecure_volume_transfer,
+    };
+    let app = app.layer(axum::Extension(transfer_policy));
     let app = match &registry_forwarder {
         Some(forwarder) => app.layer(axum::Extension(
             reliaburger::pickle::authority::RegistryReadAuthority {
@@ -3533,6 +4096,12 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 node_id: reliaburger::cluster::identity::raft_id_from_name(&node_name),
             },
         )),
+        None => app,
+    };
+    // An upgrade hands this node's failover addresses over before its exec
+    // (#2109).
+    let app = match &address_handover {
+        Some(handover) => app.layer(axum::Extension(handover.clone())),
         None => app,
     };
     let app = match capacity_admission {
@@ -3641,6 +4210,15 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         }
         None => None,
     };
+    // A lite node caps the connections its API holds open (#2561); a
+    // standard node's semaphore has every permit tokio allows, so no cap.
+    let api_connections = Arc::new(tokio::sync::Semaphore::new(
+        config
+            .resources
+            .profile
+            .api_max_connections()
+            .unwrap_or(tokio::sync::Semaphore::MAX_PERMITS),
+    ));
     let server_handle = reliaburger::bun::readiness::spawn_owned(
         "api",
         true,
@@ -3652,20 +4230,22 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             let timeouts = reliaburger::sesame::connection::ConnectionTimeouts::PRODUCTION;
             match api_acceptor {
                 Some(acceptor) => {
-                    reliaburger::sesame::connection::serve_router_over_tls(
+                    reliaburger::sesame::connection::serve_router_over_tls_capped(
                         listener,
                         acceptor,
                         app,
                         timeouts,
+                        api_connections,
                         server_shutdown,
                     )
                     .await
                 }
                 None => {
-                    reliaburger::sesame::connection::serve_router_plain(
+                    reliaburger::sesame::connection::serve_router_plain_capped(
                         listener,
                         app,
                         timeouts,
+                        api_connections,
                         server_shutdown,
                     )
                     .await
@@ -3840,15 +4420,23 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // The registry replication/P2P client presents the internal service token
     // as a bearer: Pickle authorises node-to-node writes by that token, not by
     // the client certificate, so it is required even under mTLS (M2).
+    //
+    // Under mTLS it follows the node's live identity, as `cluster_http` does,
+    // and starts a new connection pool when the node renews its leaf, so no
+    // P2P pull, replica copy or heal request goes out on a connection that
+    // handshook with a leaf from a retired Node CA (#2770). Its users take a
+    // client from it per request rather than keeping one.
     let registry_client = match &api_identity {
-        Some(identity) => reliaburger::sesame::mtls::build_live_cluster_http_client(
-            identity,
+        Some(identity) => reliaburger::cluster::ClusterHttp::live_with_default_bearer(
+            identity.clone(),
             crl_refresh.clone().unwrap_or_default(),
             service_token.as_deref(),
         )
         .map_err(|e| anyhow::anyhow!("failed to build registry mTLS client: {e}"))?,
-        None => reliaburger::sesame::mtls::build_bearer_http_client(service_token.as_deref())
-            .map_err(|e| anyhow::anyhow!("failed to build registry client: {e}"))?,
+        None => reliaburger::cluster::ClusterHttp::plaintext_with_client(
+            reliaburger::sesame::mtls::build_bearer_http_client(service_token.as_deref())
+                .map_err(|e| anyhow::anyhow!("failed to build registry client: {e}"))?,
+        ),
     };
 
     // Cluster-first image pulls (Phase 12 C2): the grill consults the
@@ -3942,6 +4530,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 registry_bind,
                 registry_over_tls,
                 registry_needs_mtls,
+                api_listen_mismatch,
                 registry_p2p_enabled,
                 config.images.redundancy,
                 replication_membership.as_ref(),
@@ -3975,6 +4564,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                             registry_bind,
                             registry_over_tls,
                             registry_needs_mtls,
+                            api_listen_mismatch,
                             registry_p2p_enabled,
                             registry_redundancy,
                             registry_evidence_membership.as_ref(),
@@ -4075,6 +4665,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         let gc_retain =
             std::time::Duration::from_secs(u64::from(config.images.gc_retain_days) * 86_400);
         let gc_shutdown = shutdown.clone();
+        let gc_keep_tags = config.images.tag_retention();
         let gc_config = GcConfig {
             retain_days: config.images.gc_retain_days,
             node_id: node_raft_id,
@@ -4119,7 +4710,27 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     }
                 };
 
-                // Expiry first (#697): untagged manifests older than
+                // Tag retention first (#2539): tags beyond each
+                // repository's newest `keep_tags` lose their tag, so the
+                // expiry below picks their images up `gc_retain_days` later.
+                if let Some(keep) = gc_keep_tags {
+                    match gc_registry
+                        .prune_tags(
+                            reliaburger::pickle::types::unix_millis(std::time::SystemTime::now()),
+                            keep,
+                            &active,
+                        )
+                        .await
+                    {
+                        Ok(pruned) if !pruned.is_empty() => {
+                            reliaburger::diag_stdout!("bun: untagged {} old tag(s)", pruned.len());
+                        }
+                        Ok(_) => {}
+                        Err(error) => reliaburger::diag!("bun: tag retention will retry: {error}"),
+                    }
+                }
+
+                // Expiry next (#697): untagged manifests older than
                 // `gc_retain_days` leave the catalogue (through Raft on the
                 // leader, locally standalone), so this sweep can reclaim
                 // their layers. Images running here count as pinned.
@@ -4253,7 +4864,8 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     &live,
                     redundancy,
                     10,
-                    &client,
+                    // Per tick, so a tick after a renewal starts a new pool.
+                    &client.client(),
                 )
                 .await;
 
@@ -4291,6 +4903,17 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             tokio::signal::ctrl_c().await.ok();
         }
         reliaburger::diag_stdout!("\nbun: received shutdown signal");
+        // Hand any failover address over while Wrapper and the council
+        // still run, so the next node takes it in a couple of seconds
+        // instead of after the lease (#2109).
+        if let Some(handover) = &address_handover {
+            handover
+                .hand_over(
+                    reliaburger::address::ReleaseReason::Stopping,
+                    reliaburger::bun::addresses::HANDOVER_WAIT,
+                )
+                .await;
+        }
         signal_shutdown.cancel();
     });
 
@@ -4322,16 +4945,36 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     if let Err(e) = reliaburger::ketchup::log_store::flush_shared(&log_store).await {
         reliaburger::diag!("bun: final log flush error: {e}");
     }
-    // The rollup flush task writes its own final flush on cancellation. Wait
-    // for it, or the process could exit first and lose up to ten minutes of
-    // rollups (#2587); bounded, so a wedged disk can't hang shutdown.
-    if let Some(handle) = rollup_flush_handle
-        && tokio::time::timeout(FINAL_ROLLUP_FLUSH_TIMEOUT, handle)
-            .await
-            .is_err()
-    {
-        reliaburger::diag!("bun: final rollup flush did not finish in time");
-    }
+    // The rollup flush task writes its own final flush on cancellation, and
+    // the council's stop writes its last committed pointer (#2437); both
+    // began when shutdown was cancelled. Wait for them here: main's runtime
+    // teardown is bounded, and a write it cuts off is lost, up to ten minutes
+    // of rollups (#2587) or the pointer `relish council recover` replays to
+    // (#3017). Each wait is bounded too, so only a wedged disk is left to
+    // that teardown.
+    let rollup_flushed = async {
+        if let Some(handle) = rollup_flush_handle
+            && tokio::time::timeout(FINAL_ROLLUP_FLUSH_TIMEOUT, handle)
+                .await
+                .is_err()
+        {
+            reliaburger::diag!("bun: final rollup flush did not finish in time");
+        }
+    };
+    let council_stopped = async {
+        if let Some(cluster_runtime) = &mut held_cluster_runtime
+            && !cluster_runtime
+                .council_stop
+                .wait(COUNCIL_STOP_TIMEOUT)
+                .await
+        {
+            reliaburger::diag!(
+                "bun: the council did not stop in time; its last committed pointer may not be on disk"
+            );
+        }
+    };
+    tokio::join!(rollup_flushed, council_stopped);
+    drop(held_cluster_runtime);
     reliaburger::diag_stdout!("bun: shutdown complete");
     if let Some(reason) = raft_failure.get() {
         anyhow::bail!("council Raft core stopped: {reason}");
@@ -4750,15 +5393,296 @@ mod tests {
 
     #[tokio::test]
     async fn fixed_api_port_is_reserved_with_address_reuse_for_restarts() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // Leased: a port from `bind(0)` is released before the reservation
+        // binds it, and can be another process's by then (#3030).
+        let port = reliaburger::testkit::ports::reserve_port_block(1).unwrap();
         let socket = reserve_api_socket(&format!("127.0.0.1:{port}"))
             .await
             .unwrap();
         assert!(socket.reuseaddr().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_taken_registry_port_names_the_registry_and_its_address() {
+        let holder = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = holder.local_addr().unwrap();
+        let error = bind_registry_listener(address).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("failed to bind the Pickle registry on {address}")
+        );
+        let source = error.root_cause().downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(source.kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    #[test]
+    fn cleanup_needs_orphans_and_retire_takes_a_data_directory() {
+        let error = Cli::try_parse_from(["bun", "cleanup"]).err().unwrap();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        let cli = Cli::try_parse_from(["bun", "cleanup", "--orphans", "--yes"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cleanup {
+                orphans: true,
+                yes: true,
+                pin_directory: None
+            })
+        ));
+        let cli = Cli::try_parse_from(["bun", "retire", "--data", "/srv/rb"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Retire { data: Some(ref data) }) if data == std::path::Path::new("/srv/rb")
+        ));
+        let cli = Cli::try_parse_from(["bun", "--config", "/etc/n.toml", "retire"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Retire { data: None })));
+        assert_eq!(cli.config.unwrap(), PathBuf::from("/etc/n.toml"));
+    }
+
+    #[test]
+    fn retiring_a_data_directory_with_no_kernel_policy_does_nothing() {
+        let data = tempfile::tempdir().unwrap();
+        let mut out = Vec::new();
+        retire_kernel_policy(None, Some(data.path()), &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("nothing to retire"), "{out}");
+    }
+
+    /// A running Bun holds the ownership lock: retire says so, instead of a
+    /// claim error, and touches nothing.
+    #[test]
+    fn retire_refuses_while_a_bun_holds_the_data_directory() {
+        let data = tempfile::tempdir().unwrap();
+        let state = data.path().join("kernel-policy");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::write(state.join("owner.lock"), "").unwrap();
+        let _held = reliaburger::file_lock::FileLock::try_lock(
+            std::fs::File::open(state.join("owner.lock")).unwrap(),
+        )
+        .unwrap();
+        let error = retire_kernel_policy(None, Some(data.path()), &mut Vec::new())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("a running Bun holds"), "{error}");
+    }
+
+    /// Without `--config`, the cgroup comes from the manifest; with no
+    /// manifest to read, retire says so rather than guess a default.
+    #[test]
+    fn retire_without_config_needs_the_manifests_cgroup() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir(data.path().join("kernel-policy")).unwrap();
+        let error = format!(
+            "{:#}",
+            retire_kernel_policy(None, Some(data.path()), &mut Vec::new()).unwrap_err()
+        );
+        assert!(error.contains("cannot read the cgroup"), "{error}");
+        assert!(!error.contains("stop"), "{error}");
+    }
+
+    /// A host in a temporary directory with one orphaned pin directory and
+    /// one stopped one.
+    struct PinHost {
+        root: tempfile::TempDir,
+    }
+
+    impl PinHost {
+        fn new() -> Self {
+            use reliaburger::onion::kernel_owners::claim_record;
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(root.path().join("bpf")).unwrap();
+            for name in ["gone", "kept"] {
+                let pins = root.path().join("bpf").join(format!("reliaburger-{name}"));
+                std::fs::create_dir(&pins).unwrap();
+                std::fs::write(pins.join("onion_connect_link"), "pin").unwrap();
+                let state = root.path().join(name).join("kernel-policy");
+                std::fs::create_dir_all(&state).unwrap();
+                std::fs::write(
+                    state.join("owner.json"),
+                    serde_json::json!({ "pin_directory": pins }).to_string(),
+                )
+                .unwrap();
+                drop(claim_record(&root.path().join("records"), &pins, &state).unwrap());
+            }
+            std::fs::remove_dir_all(root.path().join("gone")).unwrap();
+            Self { root }
+        }
+
+        fn pins(&self, name: &str) -> PathBuf {
+            self.root
+                .path()
+                .join("bpf")
+                .join(format!("reliaburger-{name}"))
+        }
+
+        fn run(
+            &self,
+            confirmed: bool,
+            terminal: bool,
+            answer: &str,
+        ) -> (anyhow::Result<()>, String) {
+            self.run_only(None, confirmed, terminal, answer)
+        }
+
+        fn run_only(
+            &self,
+            only: Option<&std::path::Path>,
+            confirmed: bool,
+            terminal: bool,
+            answer: &str,
+        ) -> (anyhow::Result<()>, String) {
+            let bpffs = self.root.path().join("bpf");
+            let records = self.root.path().join("records");
+            let host = CleanupHost {
+                bpffs: &bpffs,
+                prefix: "reliaburger-",
+                records: &records,
+                only,
+                terminal,
+            };
+            let mut out = Vec::new();
+            let result = cleanup_orphaned_pins(&host, confirmed, &mut answer.as_bytes(), &mut out);
+            (result, String::from_utf8(out).unwrap())
+        }
+    }
+
+    #[test]
+    fn cleanup_with_no_terminal_and_no_yes_refuses_and_removes_nothing() {
+        let host = PinHost::new();
+        let (result, out) = host.run(false, false, "");
+        assert!(result.unwrap_err().to_string().contains("--yes"));
+        assert!(out.contains("orphaned") && out.contains("stopped"), "{out}");
+        assert!(host.pins("gone").exists());
+    }
+
+    #[test]
+    fn cleanup_asks_and_a_no_keeps_everything() {
+        let host = PinHost::new();
+        let (result, out) = host.run(false, true, "n\n");
+        result.unwrap();
+        assert!(
+            out.contains("Remove 1 orphaned pin directories? [y/N]"),
+            "{out}"
+        );
+        assert!(out.contains("nothing removed"), "{out}");
+        assert!(host.pins("gone").exists());
+    }
+
+    #[test]
+    fn cleanup_removes_only_the_orphan_on_a_yes() {
+        let host = PinHost::new();
+        let (result, out) = host.run(false, true, "y\n");
+        result.unwrap();
+        assert!(
+            out.contains(&format!("removed {}", host.pins("gone").display())),
+            "{out}"
+        );
+        assert!(!host.pins("gone").exists());
+        assert!(host.pins("kept").join("onion_connect_link").exists());
+    }
+
+    #[test]
+    fn cleanup_with_yes_removes_without_asking() {
+        let host = PinHost::new();
+        let (result, out) = host.run(true, false, "");
+        result.unwrap();
+        assert!(!out.contains("[y/N]"), "{out}");
+        assert!(!host.pins("gone").exists());
+    }
+
+    /// One orphan that can't be removed fails the command, after trying
+    /// the rest.
+    #[test]
+    fn cleanup_reports_a_removal_that_failed() {
+        let host = PinHost::new();
+        std::fs::create_dir(host.pins("gone").join("nested")).unwrap();
+        let (result, out) = host.run(true, false, "");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("1 orphaned pin directories could not be removed")
+        );
+        assert!(out.contains("cannot remove"), "{out}");
+    }
+
+    /// The hidden `--pin-directory` looks at that directory only.
+    #[test]
+    fn cleanup_of_one_pin_directory_leaves_the_others() {
+        let host = PinHost::new();
+        let (result, out) = host.run_only(Some(&host.pins("kept")), true, false, "");
+        result.unwrap();
+        assert!(!out.contains("reliaburger-gone"), "{out}");
+        assert!(out.contains("no orphaned pins"), "{out}");
+        assert!(host.pins("gone").exists());
+        let (result, out) = host.run_only(Some(&host.pins("gone")), true, false, "");
+        result.unwrap();
+        assert!(out.contains("removed"), "{out}");
+        assert!(!host.pins("gone").exists());
+    }
+
+    /// Pins whose data directory can't be seen are kept, with the way out
+    /// for when it really is gone (#3055).
+    #[test]
+    fn cleanup_says_how_to_remove_unverifiable_pins_by_hand() {
+        let host = PinHost::new();
+        let record = host.root.path().join("records/reliaburger-gone");
+        let mut written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        written["devices"] = serde_json::json!([1, 2, 2]);
+        std::fs::write(&record, serde_json::to_vec(&written).unwrap()).unwrap();
+        let (result, out) = host.run(true, false, "");
+        result.unwrap();
+        assert!(out.contains("unverifiable"), "{out}");
+        assert!(
+            out.contains(&format!(
+                "is really gone, not just unmounted, remove these with: sudo rm -r {}",
+                host.pins("gone").display()
+            )),
+            "{out}"
+        );
+        assert!(host.pins("gone").exists());
+    }
+
+    #[test]
+    fn a_finished_retirement_removes_the_empty_pin_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let pins = root.path().join("pins");
+        std::fs::create_dir(&pins).unwrap();
+        finish_retirement(Ok(()), &root.path().join("state"), &pins).unwrap();
+        assert!(!pins.exists());
+    }
+
+    /// A failure before the manifest says Retired leaves the pin directory:
+    /// a Bun starting in that moment is about to pin into it (#3055).
+    #[test]
+    fn a_failed_retirement_keeps_the_pin_directory_unless_retired() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("kernel-policy");
+        std::fs::create_dir(&state).unwrap();
+        let pins = root.path().join("pins");
+        std::fs::create_dir(&pins).unwrap();
+        let failed = || Err(anyhow::anyhow!("claim refused"));
+        std::fs::write(state.join("owner.json"), r#"{"phase":"Preparing"}"#).unwrap();
+        assert!(finish_retirement(failed(), &state, &pins).is_err());
+        assert!(pins.exists());
+        // Only the owner record was left: the pins are gone, so is the
+        // directory, and the error still says what failed.
+        std::fs::write(state.join("owner.json"), r#"{"phase":"Retired"}"#).unwrap();
+        let error = finish_retirement(failed(), &state, &pins).unwrap_err();
+        assert!(error.to_string().contains("claim refused"));
+        assert!(!pins.exists());
+    }
+
+    #[test]
+    fn cleanup_with_nothing_pinned_says_so() {
+        let host = PinHost::new();
+        std::fs::remove_dir_all(host.root.path().join("bpf")).unwrap();
+        let (result, out) = host.run(false, false, "");
+        result.unwrap();
+        assert!(out.contains("no Reliaburger eBPF pins"), "{out}");
     }
 
     /// A misspelt runtime is refused by clap, before Bun does any work.
@@ -5199,8 +6123,10 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             incoming.write().await.push(token);
         };
+        // The test proves the listener waits, not how fast: 1 s against a
+        // 100 ms poll left a busy host little room (#2955).
         let (result, ()) = tokio::join!(
-            await_api_credentials(&store, "0.0.0.0:9117", std::time::Duration::from_secs(1)),
+            await_api_credentials(&store, "0.0.0.0:9117", std::time::Duration::from_secs(10)),
             replicate
         );
         result.unwrap();
@@ -5450,7 +6376,7 @@ mod tests {
     #[test]
     fn development_plaintext_init_sets_the_insecure_cluster_ack() {
         let dir = tempfile::tempdir().unwrap();
-        let operator = age::x25519::Identity::generate();
+        let operator = reliaburger::sesame::age_classic::generate_identity();
         reliaburger::relish::commands::init_with_security(
             dir.path(),
             "dev",
@@ -5537,7 +6463,7 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate).unwrap();
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            reliaburger::tls_provider::ring(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

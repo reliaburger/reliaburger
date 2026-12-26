@@ -122,7 +122,7 @@ The state machine applies it: stores the manifest, creates the tag→digest mapp
 
 ## Garbage collection
 
-Disk space isn't infinite. Cleanup comes in two steps, and keeping them apart is the point. **Expiry** decides an *image* is gone: a manifest that has had no tag for `gc_retain_days` (default 7) leaves the Raft catalogue, unless an app or job pins it. **GC** then deletes *blobs* nothing references any more, with three safety rails:
+Disk space isn't infinite. Cleanup comes in two steps, and keeping them apart is the point. **Expiry** decides an *image* is gone: a manifest that has had no tag for `gc_retain_days` (default 7) leaves the Raft catalogue, unless an app or job pins it. Tags themselves don't last for ever either: each repository keeps its newest `keep_tags` (default 50), and older ones lose their tag and expire the same way. **GC** then deletes *blobs* nothing references any more, with three safety rails:
 
 1. **Reference protection.** A blob any catalogued manifest references is never deleted. The Raft state machine checks this when it approves a deletion, not just the node that asked.
 2. **Sole-copy protection.** A blob is deleted from a node only while some other node also holds it. You can't accidentally destroy the last copy.
@@ -404,7 +404,144 @@ pub fn approve_app<'a>(&self, spec: &'a AppSpec) -> Result<Cow<'a, AppSpec>, Hos
 
 The agent calls this through `WorkloadSupervisor::approve_host_paths` right before it builds each OCI spec: for a fresh instance, and for every rolling or blue-green replacement. That second call site fixed a hole of its own. Replacements never went through `admit_app`, so adding a `source` to an app that was already running skipped the allowlist entirely. Now there is one rule: no OCI spec for an app is built from a `source` the policy hasn't just approved.
 
-That shrinks the race without closing it. The mounted path has no symlinks when it's checked, but runc mounts it by name later, after the image pull, and again on every restart, which reuses the stored spec. If someone with write access to an allowlisted directory replaces a directory on the resolved path with a symlink in between (or creates a source that didn't exist yet as one), the kernel still follows it. Closing that would mean opening the source component by component without following links (`openat2` with `RESOLVE_NO_SYMLINKS`) and handing runc the open file descriptor instead of a name, which runc's bundle format doesn't offer. We accept the remainder: it needs write access inside a directory the operator chose to trust, and the refusals that matter, another tenant's volume and the node's own secrets, hold for the path that's checked.
+That shrank the race without closing it. The mounted path had no symlinks when it was checked, but runc mounted it by name later, after the image pull, and again on every restart, which reuses the stored spec. If someone with write access to an allowlisted directory replaced a directory on the resolved path with a symlink in between (or created a source that didn't exist yet as one), the kernel followed it. For a while we accepted that, and the manual said so. Then the features review decided the row couldn't be Ready with a documented hole in it (#2644).
+
+The textbook fix is to stop passing names. Open the path once, without following links, check what you opened, and mount *that*: the open file descriptor, not a string the kernel resolves again. Linux has two ways to open without following links. `openat2(2)` with `RESOLVE_NO_SYMLINKS` does it in one call, from kernel 5.6. The older way is to walk the path yourself, one `openat(2)` per component, each with `O_NOFOLLOW`. The trouble is the second half: runc's bundle format is a JSON file of mount *paths*, and there's no field for "this descriptor".
+
+There is a path that names a descriptor, though. Every open file a process holds shows up as `/proc/<pid>/fd/<n>`, and those entries aren't ordinary symlinks. The kernel calls them magic links: resolving one doesn't read a name and look it up again, it jumps straight to the file the descriptor refers to, wherever it lives now and whatever has been renamed since. So the first version of the fix wrote Bun's own `/proc/<pid>/fd/<n>` into `config.json` as the mount's source and held the descriptor open while runc started. The unit tests passed. The swapped-symlink test on a real runc passed too, because the swap now failed the start. And the plain happy-path test failed:
+
+```text
+error mounting "/proc/498688/fd/11" to rootfs at "/work": ... flags=MS_BIND: invalid argument
+```
+
+runc does its mounts from `runc init`, which runs in the container's new mount namespace. A descriptor Bun opened points at a mount in *Bun's* namespace, and the kernel refuses to bind-mount from a mount that isn't in the caller's own namespace. That's an `EINVAL` with no further explanation, and no unit test on a Mac was ever going to find it.
+
+So the fix takes the other route the issue suggested. Bun can bind from its own descriptor, because Bun is in Bun's namespace. Just before `runc run`, `grill::host_mounts` opens each approved source, bind-mounts `/proc/self/fd/<n>` onto a staging point inside the instance's bundle (`host-paths/<mount index>`), and rewrites that mount's `source` in `config.json` to the staging point. runc still mounts by name, but now the name is in a directory only root can write, and what's mounted there is the object Bun opened. When runc reports the container running (or gone), Bun detaches the staging points. The container keeps its mount, which is its own copy in its own namespace.
+
+The walk is plain `nix` calls:
+
+```rust
+let directory = REFERENCE | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+let mut current = open("/", directory, Mode::empty()).map_err(failed)?;
+let last = names.len().saturating_sub(1);
+for (index, name) in names.iter().enumerate() {
+    let mut flags = REFERENCE | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    if index < last {
+        flags |= OFlag::O_DIRECTORY;
+    }
+    current = openat(&current, *name, flags, Mode::empty()).map_err(failed)?;
+}
+let kind = fstat(&current).map_err(failed)?.st_mode & SFlag::S_IFMT.bits();
+if kind == SFlag::S_IFLNK.bits() {
+    return Err(PinError::Symlink { path: path.to_path_buf() });
+}
+Ok(current)
+```
+
+`REFERENCE` is `O_PATH` on Linux: a descriptor that names the object without opening it for reading, so Bun can pin a directory it couldn't list. `O_NOFOLLOW` refuses a symlink as the last component and `O_DIRECTORY` makes every earlier one a real directory, so a link anywhere on the path fails the walk. One trap: with `O_PATH`, `O_NOFOLLOW` doesn't fail on a symlink, it opens the link itself. Hence the `fstat` at the end.
+
+Look at the line `current = openat(&current, ...)`. In C this is a leak waiting to happen: you'd need a `close(prev)` after every step, and on every error path. Here `current` is an `OwnedFd`, which closes its descriptor when it's dropped. Assigning the new one drops the old, and `?` returning early drops whatever is held at that moment. The borrow `&current` is fine as an argument because `openat` only needs it for the duration of the call (its parameter is `impl AsFd`, "anything that can lend a descriptor"); the compiler checks that the borrow ends before the assignment replaces it.
+
+The staging points have to outlive the call that makes them, and then go away. That's a job for `Drop` again. `StagedSources` holds the list of mount points, and its `Drop` detaches each one, so the launch only has to keep it alive for as long as runc needs it:
+
+```rust
+let _staged = match stage_host_paths(runtime.rootless, bundle, sources).await? {
+    Ok(staged) => staged,
+    Err(error) => {
+        return Ok(Some(RuncRunFailure::Failed(error.to_string())));
+    }
+};
+```
+
+Note `_staged`, not `_`. A binding named `_staged` is a real variable that lives to the end of the block, and the leading underscore only tells the compiler we never read it. A bare `_` isn't a binding at all: the value would be dropped on the spot, detaching every staging point before runc ran, and each mount would fail. It's the same distinction that bites people with lock guards (`let _ = mutex.lock()` unlocks straight away).
+
+`Drop` doesn't run if Bun is killed, though, and a staging point left mounted inside a bundle is a trap: `std::fs::remove_dir_all` doesn't stop at mount points, so removing that bundle would walk into the operator's directory and delete it. Forgetting a retired bundle now detaches whatever is under `host-paths` first, and staging a new launch detaches anything left at its staging point before mounting there.
+
+The staging code takes the mount itself as a parameter, `bind: impl FnMut(&OwnedFd, &Path)`, and production passes `bind_descriptor`, the one function that calls `mount(2)`. That's what lets the unit tests run without root, on a Mac, and it's what lets them put the swap exactly where the race was: inside `bind`, after the open and before the mount.
+
+Why not `openat2`? It would save a few syscalls and give us `RESOLVE_BENEATH` for free, but the walk works on every kernel Bun supports and on macOS, where the unit tests run, and it doesn't need `RESOLVE_BENEATH`: the path it walks is the one the policy already approved, so getting there without a symlink means getting to the approved place. And why not leave the paths alone and only check again just before runc runs? Because that's the same race with a shorter window. Any check that ends in a name has a gap after it.
+
+That last point is also the honest limit of the fix. Rootless Bun can't mount anything, so it can't stage. On a rootless node it does exactly the check we just called a shorter window: it re-opens each path without following links a moment before `runc run`, fails the start if one has become a symlink, and leaves runc to mount by name. The gap is now milliseconds instead of an image pull, but it's still there, and the manual says so.
+
+Two other details. Only the mounts the spec records in `host_path_sources` are staged: the node's own bind mounts (managed volumes, inline config files, the identity directory) live in directories no tenant can write. And a refused stage is a failed start with the path in its reason, not a refused app. The restarts that follow ask the policy about the stored path again, and either the policy refuses it or the open fails once more, since that path still runs through a link, until a deploy resolves the source afresh. That's deliberate: the approved path is the one thing we know was checked, and quietly following the new link on a restart would be the old race back again.
+
+The tests replay the race in order. `a_directory_swapped_for_a_symlink_after_the_check_is_never_staged` has the policy approve `allowed/data`, swaps that directory for a link to a `secret` directory the policy refuses, and expects staging to fail with nothing bound and `config.json` unchanged. `what_is_mounted_is_the_directory_that_was_opened_not_what_the_name_holds_later` swaps inside `bind` and checks that `bind` was still handed the approved directory's device and inode. On Linux, `runc_never_mounts_a_host_path_swapped_for_a_symlink_after_the_check` in `tests/owned_runc.rs` runs the real thing: it creates a container, swaps the directory between create and start, and checks that the container never wrote into `secret`. Before the fix that test failed, because the container wrote straight through the link. `runc_mounts_an_approved_host_path_through_a_staging_point_it_then_detaches` is the one that caught the namespace problem: the container reads the approved directory, the staging point is gone from the node's mount table once the start returns, and a file written after that still reaches the container. `forgetting_a_bundle_detaches_a_leftover_staging_point_before_removing_it` mounts a leftover staging point by hand, forgets the bundle, and checks the operator's file is still there.
+
+## Letting a volume go
+
+Everything so far is about keeping a volume. `relish stop` keeps it, so the app finds its data when it comes back. `relish delete` keeps it too, because deleting the wrong app is an easy typo and its database shouldn't go with it. That leaves a gap ([#2121](https://github.com/reliaburger/reliaburger/issues/2121)): once an app really is gone, nothing removes its volume. The only way out was `rm -rf` on the node, which is exactly the kind of command that takes the wrong directory with it.
+
+So removal is its own command, and it has to be explicit in four ways. It names one volume: app, namespace, mount path and node. It asks first. It only removes what Bun made. And it refuses while any app still has a claim on that copy.
+
+### Who still claims it?
+
+A managed volume lives on one node, and the council only knows that indirectly. `last_placed_nodes` (from earlier in this chapter) remembers where a stopped app ran, and `relish delete` clears it. So the question "does anything still use this volume?" is answered from the desired state, one copy at a time, by a pure function:
+
+```rust
+pub fn volume_ownership(
+    apps: &[DesiredAppEvidence],
+    node: &str,
+    namespace: &str,
+    app: &str,
+    path: &str,
+) -> VolumeOwnership
+```
+
+`VolumeOwnership` has three variants, two of which hold enums of their own. `Claimed` holds a `VolumeClaim`: the app is placed on that node, or it's waiting for room and will start there again, or it declares the volume and the cluster records no node for it (a standalone node, or a daemon set), so this copy may be the one it mounts. `Unclaimed` holds why not: the app was deleted, it no longer declares that mount path, or it keeps its volume on other nodes now and this copy was left behind. Each variant carries what its message needs, such as the node or the list of homes, so the refusal can say "prod/web is placed on node-2" without a second lookup. When in doubt the answer is `Claimed`. A removal that's refused can be retried; a removal that shouldn't have happened can't be undone.
+
+The third variant, `Stopped { node }`, is the one we got wrong at first. Our first version counted a stopped app's volume as claimed, because `relish stop` keeps the app's placement history and the app starts on that node again with its data. That's true, but it left no way to clear out a stopped app's data short of deleting the app. The maintainer's call was to allow it: a stopped app's volume may be removed, and the app then starts on an empty volume next time. It's still refused while the scheduler places a replica on the node, which covers a stop that hasn't reached the node yet. Why a variant of its own rather than another `VolumeClaim` or `Unclaimed` reason? Because it's neither. It isn't orphaned, so `relish wtf` mustn't warn about it, and it isn't refused, so the node mustn't answer 409. With its own variant, every `match` on `VolumeOwnership` has to decide what a stopped app means, and the compiler points at each one we forget. The desired-apps answer grew a `stopped` flag for it, from the council's `stopped_apps` set; a standalone node says an app is stopped when it has instances and `relish stop` stopped every one of them.
+
+Being pure is what lets one rule serve three callers. The node that holds the volume asks it before it removes anything. `relish volumes` asks it to fill its STATE column. `relish wtf` asks it to find the volumes no app owns and reports each as `volume-orphaned`, with its node and size. They can't drift apart, because there's only one of them. The desired-apps answer every node can already get from the leader grew one field for it, `managed_volumes`, the mount paths an app's spec declares. Without it a node could tell that `prod/web` exists, but not whether `prod/web` still wants `/data` or moved on to `/pgdata`.
+
+`relish volumes` shows a stopped app's volume as `stopped`, with a line saying it may be removed and what that means.
+
+The desired state can't see everything, though. An app deleted a moment ago may still have an instance stopping on the node. So the node's agent checks its own instances too, on the agent loop, and then reserves the app's volumes with the same `VolumeMaintenance` lease a snapshot restore takes. We added a third `VolumeOperation`, `Remove`, and renamed the old `restoring` question to `blocking_start`, which answers with the operation that's blocking, `Restore` or `Remove`, as an `Option`. A deploy or a restart that arrives mid-removal is refused with "volumes of prod/web are being removed", the same way one arriving mid-restore is told the volumes are being restored.
+
+### Only what Bun made
+
+The request travels the way snapshot requests do. Whichever node receives it forwards it to the node named, under the caller's own credential, marked so that node never forwards it again. The node that holds the volume does all the checking: a node that only passes the request on knows nothing about the disk at the other end.
+
+On that node, `VolumeManager::retire_managed_volume` reuses the path walk from "Which directories are Bun's?" above, in its checking mode, and adds three refusals of its own. The mount path must be spelled exactly as the listing prints it: `/data/`, `//data` and `/./data` all name `/data` to a path parser, and a command that destroys data should name its target, not something that normalises to it. The directory above the volume must not be a volume itself, because whatever lies inside one, a planted `x.volume.json` included, is its container's to write. And the volume must have its provisioning record. A host path never has one, since it lives outside the volumes directory, and an absolute host path given as the mount path just names a directory below the app that doesn't exist. Nothing is expanded anywhere: `/*` is a volume called `*`, and there isn't one.
+
+Then comes the order of the writes, which is the part a crash tests. The record is what tells provisioning a volume exists, so deleting the data first and the record last would leave, after a crash in between, a record with no volume behind it, and the next deploy would happily hand the container a path that isn't there. Deleting the record first is worse: the data would sit there with nothing to say whose it is. So the record gains a flag, and the removal sets it before it touches anything:
+
+```rust
+#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+retiring: bool,
+```
+
+`skip_serializing_if` takes the path of a function from `&T` to `bool`. `std::ops::Not::not` is the function behind the `!` operator, so for a `bool` field it means "skip it when it's false": records written before the flag existed, and every record that isn't being removed, stay byte-for-byte what they were. While the flag is set, provisioning refuses the volume, and running the same removal again finishes the job. The removal then deletes the storage the way its backend needs (unmount and delete the image for a loop volume, `btrfs subvolume delete` for a subvolume, `remove_dir_all` for a plain directory), then the record, then any directories that held nothing else.
+
+A crash is hard to stage in a unit test, but a failure part-way is easy, and it tests the same order. `a_removal_that_fails_part_way_leaves_the_record_marked` puts a read-only directory inside the volume, so `remove_dir_all` fails on the file inside it, and then checks that the record says `retiring`, that provisioning refuses the volume, and that a second removal finishes it. Our first version of this test only wrote the flag by hand and deleted the data itself, so it still passed when the removal never set the flag at all. Root ignores the read-only bit, so the test skips itself when it runs as root.
+
+`remove_dir_all` looks like the dangerous one, and it would be if it followed symlinks. It doesn't: it removes a symlink it finds inside the tree, not what the link points at. It used to check that and then act on it a moment later, so swapping a directory for a symlink in between could make it delete outside the tree ([CVE-2022-21658](https://blog.rust-lang.org/2022/01/20/cve-2022-21658.html)); since Rust 1.58.1 it opens each directory without following links, so there's no gap to race. A mount inside the directory is another matter, since deleting files below a mount point deletes them from the mounted filesystem. So before it removes anything, the removal reads the node's mount table and refuses a volume with anything mounted inside it, other than a loop volume's own image.
+
+### Asking first
+
+`relish volumes delete` asks before it removes anything: "Remove volume /data of prod/web on node-2? Its data is gone for good. [y/N]". When the app is stopped, the question adds that it starts on an empty volume next time, because that's the part an operator could miss. Only `y` or `yes` goes ahead.
+
+Our first version didn't ask. The selection is already explicit, we reasoned, and a prompt makes the command interactive. The maintainer wanted the question anyway, with `--yes` to skip it, the shape `relish proposal approve` and `relish undo` already have. A script or an agent has no terminal to answer at, so with no terminal, or with `-o json`, the command refuses before it sends a single request, with an error that says to pass `--yes`:
+
+```rust
+pub fn must_ask(
+    yes: bool,
+    output: OutputFormat,
+    terminal: bool,
+    action: &str,
+) -> Result<bool, RelishError>
+```
+
+It decides from plain values rather than looking at the terminal itself, so a test can try every combination. The question itself is `confirm`, which writes to any `impl std::io::Write` and reads from any `impl std::io::BufRead`. In the command those are standard output and a locked standard input; in a test they are a `Vec<u8>` and a byte string, since `&[u8]` implements `BufRead`. `impl Trait` in argument position is a generic parameter without a name: the function is compiled once for each type it's called with, as a Go generic would be, and no trait object is involved. Reading a line from standard input blocks, so the command runs `confirm` inside `tokio::task::spawn_blocking`, which keeps it off the async runtime's worker threads.
+
+### Why a Deployer
+
+Removing a volume needs a Deployer token that reaches the app's namespace, and `deploy` on the app under a `[permission]` block. We considered Admin. But `relish delete` is a Deployer's, and so is `relish snapshot restore`, which overwrites the same data. Asking for more here would push a team that owns a namespace to borrow an admin token for its own clean-up, which is worse than trusting it with its own data. The audit log records every removal as `volume.removed`: who, when, the mount path, the node and the bytes freed, which the handler adds with `audit::annotate` because the audit layer only knows the route.
+
+### What it's for next
+
+A scale-down is the first thing that leaves copies behind. Scale a volume app from three replicas to one and the scheduler drops two placements; `volume_homes` then names only the node it kept, so the copies on the other two read as `LeftBehind`. The maintainer wanted those flagged rather than kept quietly, so `relish volumes --orphaned` lists them and `relish wtf` warns about them. `a_scale_down_leaves_the_dropped_replicas_volumes_behind` runs the scheduler's real pass for that scale-down and asks `volume_ownership` about every node. Nothing removes them by itself: scaling back up may want one of them again.
+
+Cold moves ([#657](https://github.com/reliaburger/reliaburger/issues/657)) and drains ([#656](https://github.com/reliaburger/reliaburger/issues/656)) come next in 0.4.1, and both lean on this rule. A drain is the easy one. A volume app it waits for stays placed on the drained node, so its copy stays `Claimed`, and one a forced drain stops reads as `Stopped`, which only an explicit removal clears. A move is harder. It copies an app's volume to another node and keeps the source copy for a while, in case the move has to be undone. Once the app's placement points at the target, the source copy looks exactly like one a scale-down left: `LeftBehind`. If nothing else changed, an operator could remove it while the move still needs it, and a target still filling would look orphaned too. So a move has to claim both copies through `volume_ownership` until it's done with them, from its own record in the desired state. That's a `TODO(#657)` on the function today, because moves don't exist yet. Clearing the tombstone afterwards needs nothing new: `retire_managed_volume` doesn't care why a volume is unclaimed, only that the caller has decided, so it's this same call with the move's retention deciding when.
 
 ## Under the hood: key patterns
 
@@ -432,35 +569,63 @@ pub fn write_blob(&self, data: &[u8], expected_digest: &Digest) -> Result<(), Pi
 
 Validate the digest *before* writing. The data hits disk only after verification passes. If we wrote first and checked after, a crash between write and check would leave a corrupt blob. Failure-first validation is a pattern worth internalising.
 
-### Upsert with Vec, not HashMap
+### From a Vec of pairs to a BTreeMap
 
-The `ManifestCatalog` stores manifests as `Vec<(String, ImageManifest)>` instead of `HashMap`. Why? Raft state must serialise deterministically. `HashMap` iterates in an undefined order — serialise it twice and you might get different bytes, which breaks Raft's log comparison. `Vec` preserves insertion order and serialises identically every time.
+The first `ManifestCatalog` stored its tables as `Vec<(String, ImageManifest)>`, `Vec<(String, String)>` and so on, not as `HashMap`s. Why? Raft state must serialise deterministically. `HashMap` iterates in an undefined order: serialise it twice and you might get different bytes, which breaks Raft's log comparison. A `Vec` keeps insertion order and serialises the same every time. Every lookup was a linear scan, and at the dozens of images a small cluster holds, that's fine.
 
-The trade-off is O(n) lookups instead of O(1). With thousands of images, you'd want a `BTreeMap` (deterministic order). With dozens — which is the realistic case for a single cluster's registry — a linear scan is faster because it avoids the overhead of tree rebalancing and hashing.
+"Dozens of images" is an assumption, and a CI pipeline that tags every build `app:<git sha>` breaks it: tagged images never expired, so the catalogue only grew (#2427). Two costs grew with it and didn't need to. GC asked `layer_holders` about every local blob, and each answer was a linear scan of `layer_locations`, so a sweep cost blobs times entries. And each push cloned the catalogue twice and wrote it to disk pretty-printed. 0.3.4 took the fixes that didn't change the stored format: one holder lookup per sweep, one clone per push, compact JSON.
+
+0.4.0 changes the format anyway, so the tables themselves changed (#2539):
 
 ```rust
-pub fn apply_manifest_commit(&mut self, commit: &ManifestCommit) {
-    let digest_str = commit.manifest.digest.0.clone();
-    let tag_key = format!("{}:{}", commit.manifest.repository, commit.tag);
+pub struct ManifestCatalog {
+    pub repository_owners: BTreeMap<String, String>,
+    /// Per-repository manifest rows, keyed `repository@digest`.
+    pub manifests: BTreeMap<String, ImageManifest>,
+    /// Keyed `repository:tag`: the digest, and when the tag was pushed.
+    pub tags: BTreeMap<String, TagRecord>,
+    /// Keyed by blob digest.
+    pub layer_locations: BTreeMap<String, BTreeSet<u64>>,
+    pub untagged_at: BTreeMap<String, u64>,
+}
+```
 
-    // Remove old tag pointing to a different digest
-    self.tags.retain(|(k, _)| k != &tag_key);
-    self.tags.push((tag_key, digest_str.clone()));
+A `BTreeMap` is a sorted map: a B-tree, the structure databases use for indexes. Lookups cost O(log n), and iteration always walks the keys in order, so two replicas that applied the same entries serialise the same bytes whatever order the pushes arrived in. That's the guarantee the `Vec` gave us, without the scans. If you know Go, it's the map you wish `map` was when you range over it. Python's `dict` keeps insertion order, which is the `Vec`'s guarantee, not this one: two dicts with the same keys inserted in a different order iterate differently. `a_catalogue_serialises_the_same_whatever_the_push_order` commits three pushes in three orders and compares the JSON.
 
-    // Upsert: add tag to existing manifest, or insert new
-    if let Some((_, existing)) = self.manifests.iter_mut().find(|(d, _)| d == &digest_str) {
-        existing.tags.insert(commit.tag.clone());
-    } else {
-        let mut manifest = commit.manifest.clone();
-        manifest.tags.insert(commit.tag.clone());
-        self.manifests.push((digest_str, manifest));
+Sorted keys buy a second thing: prefix scans. A manifest's key is `repository@digest`, and `@` can't appear in a repository name, so every row of `web` sits between `web@` and the first key that doesn't start with it. `range` finds the start in O(log n), and `take_while` stops at the end:
+
+```rust
+fn with_prefix<'a, V>(
+    map: &'a BTreeMap<String, V>,
+    prefix: &'a str,
+) -> impl Iterator<Item = (&'a String, &'a V)> + 'a {
+    map.range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+        .take_while(move |(key, _)| key.starts_with(prefix))
+}
+```
+
+Two bits of syntax there. `'a` is a lifetime: it says the iterator borrows from the map and the prefix, so it can't outlive either, and the compiler checks every caller against that. `range::<str, _>` is a "turbofish", explicit type arguments on a call. The map's keys are `String`, but we search with a `&str`: `String` implements `Borrow<str>`, so a `BTreeMap<String, V>` can be searched with a borrowed `str` without allocating a `String` for it. We have to name `str` because the compiler can't work out which borrowed form we mean.
+
+Applying a push now reads like what it does:
+
+```rust
+let previous = self
+    .tags
+    .insert(tag_key(repository, &commit.tag), record);
+if let Some(previous) = previous {
+    let key = manifest_key(repository, &previous.digest);
+    if let Some(manifest) = self.manifests.get_mut(&key)
+        && manifest.tags.remove(&commit.tag)
+        && !has_real_tag(manifest)
+    {
+        self.untagged_at.entry(key).or_insert(committed_at);
     }
 }
 ```
 
-The `retain` + `push` pattern for updating the tag list is idiomatic Rust for "replace if exists, insert if not" on a `Vec`. It's not the most efficient approach, but it's clear and correct. At registry scale (hundreds of tags, not millions), clarity wins.
+`insert` returns the value it replaced, so moving a tag tells us which manifest lost it, with no scan of the repository's manifests. `if let ... && ...` is a let chain (Rust 2024): the pattern must match *and* the conditions hold, and the bindings from the pattern are in scope for the conditions after it. The old manifest only loses the tag. A pull may already have verified and pinned its digest, so it stays in the catalogue until expiry.
 
-"Hundreds of tags" is an assumption, and a CI pipeline that tags every build `app:<git sha>` breaks it: tagged images never expire, so the catalogue only grows (#2427). Two costs grew with it and didn't need to. GC asked `layer_holders` about every local blob, and each answer was a linear scan of `layer_locations`, so a sweep cost blobs times entries. It now builds a lookup once with `holder_index`, a `HashMap<&str, &BTreeSet<u64>>` whose keys and values borrow from the catalogue instead of copying it. In Go terms it's a map of pointers into a slice that the compiler promises won't change while the map exists. And each push cloned the catalogue twice and wrote it to disk pretty-printed. It now keeps one clone for rollback, changes the guarded catalogue in place, and writes compact JSON. Re-typing the tables themselves as `BTreeMap`s, which keep the deterministic order Raft needs, changes the stored format, so it waits for a release that changes the format anyway. So does tag retention, which would let old build tags expire.
+The catalogue is part of every Raft snapshot and of `catalog.json`, so this is a durable-state change, and Bun refuses state from the release before. Before 1.0 we don't migrate: start a fresh cluster. The alternative was to keep the vectors on disk and convert with `#[serde(with = ...)]` adapters on the way in and out. That's code to maintain for a format nobody would need once 1.0 sets one.
 
 That joined key, `repository:tag`, only works while it splits one way. For a long time the registry took the repository as whatever came before `/manifests/` in the URL and the tag as whatever came after, so a hand-made push of tag `x:y` to `team/app` and of tag `y` to `team/app:x` produced the same key, and the second quietly replaced the first (#2413). Stock clients never send such names, because the OCI distribution spec has a grammar for them: lowercase path components joined by single `.`, `_`, `__` or runs of `-`, and tags of letters, digits, `_`, `.` and `-` that can't start with `.` or `-`. `dispatch_v2` now checks both before anything else reads the name, answering 400 `NAME_INVALID` or `TAG_INVALID`. `apply_manifest_commit` checks again and drops a commit that fails, the same way on every replica, so a name that reaches Raft by some other path can't collide either. Two kinds of name the cluster makes for itself pass by rule rather than by grammar: the `_buildcontext` scratch repository, and pull-through cache copies under `cache/`, whose upstream host may carry a port.
 
@@ -945,7 +1110,7 @@ The `move` closure takes ownership of the bytes, so nothing is borrowed across t
 
 Peer replication follows the OCI upload dance: POST to start an upload, read the `Location` header, PUT the blob there. The old code followed whatever absolute URL the peer returned. A compromised peer could therefore hand back `Location: http://attacker.example/collect` and make *this* node PUT the blob bytes — which may be a secret-bearing image — straight to the attacker. That's a textbook SSRF.
 
-`resolve_same_origin_location` constrains the redirect to the peer's own origin: a relative path is resolved against the peer's base URL; an absolute URL is accepted only if its scheme, host, and port all match; a protocol-relative `//host/…` (which quietly swaps the host) is refused outright. The PUT never leaves for anywhere but the peer we were already talking to. Peer body reads are bounded too — a hard cap and the request timeout, so a hostile peer can't stream an unbounded body to exhaust memory or hold the connection open with a slow trickle.
+`resolve_same_origin_location` constrains the redirect to the peer's own origin: a relative path is resolved against the peer's base URL; an absolute URL is accepted only if its scheme, host, and port all match; a protocol-relative `//host/…` (which quietly swaps the host) is refused outright. The PUT never leaves for anywhere but the peer we were already talking to. Peer body reads are bounded too: a hard cap, an idle timeout and a throughput floor (*A big layer on a slow peer*, below), so a hostile peer can't stream an unbounded body to exhaust memory or hold the connection open with a slow trickle.
 
 There was a subtler memory hole behind that hard cap. The pull *enforced* the cap but still buffered the whole blob in a `Vec` before writing it — up to two gigabytes per layer, multiplied by every concurrent pull. The cap stopped a single hostile peer; it did nothing about a handful of honest large pulls landing at once. So the pull now streams: chunks go straight to the upload temp as they arrive, a running SHA-256 hashes them on the way past, and once the digest checks out the temp is committed into the blob store by an atomic rename — no re-read, no second copy. Peak memory per pull is one network chunk, whatever the layer's size. (The push handlers still buffered their request bodies at this point; the release hardening below fixed that too.)
 
@@ -1014,6 +1179,23 @@ reads discard their partial upload; abandoned sessions remain subject to expiry.
 Both PATCH and PUT reject expired sessions and repository mismatches. These
 limits bound active request processing, not total temporary disk usage; storage
 quotas and the expiry sweep still matter.
+
+One thing the chunk handler didn't look at for a long time was where a chunk
+said it belonged. The OCI spec lets a client label each `PATCH` with
+`Content-Range: <start>-<end>`, and says a chunk that arrives out of order must
+get 416 (Range Not Satisfiable). Pickle ignored the header and appended
+whatever came. Now picture a client whose 202 got lost on the way back: it
+resends the same chunk, Pickle appends it a second time, and the push carries
+on happily until the final `PUT`, where the digest doesn't match and the whole
+layer has to start again. `check_content_range` now runs before a single byte
+is written. It compares the chunk's start with the size of the upload file,
+and on a mismatch answers 416 with a `Range: 0-<held - 1>` header, so the
+client knows where to resume. The session survives the refusal. A `PATCH`
+without the header is a streamed upload, and still appends. The parser accepts
+the OCI spelling (`0-4`) and RFC 9110's (`bytes 0-4/*`), and returns
+`Option<(u64, u64)>`: `?` works on an `Option` too, returning `None` from the
+function at the first part that doesn't parse, just as it returns the error
+from a function that gives back a `Result` (#2539).
 
 The regression test sends half a body, waits until those bytes reach the upload
 file, and only then sends the rest. An implementation that buffers until EOF
@@ -1825,10 +2007,8 @@ The fix is a definition. An image's **effective holders** are the recorded holde
 
 ```rust
 pub fn effective_holders(&self, digest: &str, live: &BTreeSet<u64>) -> BTreeSet<u64> {
-    self.layer_locations
-        .iter()
-        .find(|(d, _)| d == digest)
-        .map(|(_, holders)| holders.intersection(live).copied().collect())
+    self.holders(digest)
+        .map(|holders| holders.intersection(live).copied().collect())
         .unwrap_or_default()
 }
 ```
@@ -1844,6 +2024,50 @@ Once you count live copies, *Lost* falls out almost for free. The design doc alw
 Heal had a second habit the audit didn't like: it pulled every missing layer onto the *leader* and pushed onwards from there. With `redundancy = 2` that made the leader a holder of every image in the cluster. It filled its `max_storage` first, and from then on every heal failed at the pull step while the followers had room to spare.
 
 Now the leader only plans. It picks targets among live nodes without a full copy, putting itself last, and sends each one `POST /v2/<name>/replicas/<digest>` with the holders it may copy from. The target pulls each blob straight from a holder, checks every digest, and confirms its own copy through Raft, the same `ConfirmImageCopy` a deploy's pull uses. The leader copies only when it's the chosen target. The route answers only the cluster's service principal, so nobody outside the cluster can point a node at an arbitrary URL. `heal_copies_from_holder_to_target_without_the_leader` runs three registries and counts the requests the leader's registry receives: zero.
+
+### A big layer on a slow peer
+
+How long should a peer get to hand over one blob? For a long time the answer was 30 seconds, for the whole blob. `pull_layers_parallel` and `copy_image_from` both passed `Duration::from_secs(30)`, and the pull wrapped the request and every chunk read in one `timeout_at` that deadline set. On a LAN with SSDs that's plenty. A Wyse node's eMMC sustains about 10 MB/s, though, so any layer over about 300 MB could never finish, and a failed pull starts again from byte 0. Heal tried, failed, tried again next tick, and failed the same way. The image stayed on one node, and when that node died the image was lost ([#2773](https://github.com/reliaburger/reliaburger/issues/2773)).
+
+The upstream path had already met this problem (*A layer is a stream, not a buffer*, above): a layer attempt there fails after 60 seconds of silence, not after a fixed time. Peer pulls now work the same way. Their patience is a small `Copy` struct, so it travels by value into every spawned fetch task with no cloning:
+
+```rust
+#[derive(Debug, Clone, Copy)]
+pub struct PeerTransferLimits {
+    pub idle: Duration,
+    pub min_bytes_per_second: u64,
+    pub floor_grace: Duration,
+}
+```
+
+`idle` (30 seconds) bounds each wait: for the response headers, then for every chunk. A peer that keeps sending can take as long as it needs. A peer that stops is dropped 30 seconds after its last byte, and the next holder gets a turn.
+
+An idle timeout alone has a hole, though. A peer (broken, or hostile) that sends one byte every 29 seconds never trips it, and at that rate a 2 GiB layer would take about 2,000 years. So there's a floor as well: once `floor_grace` (30 seconds) has passed, the average rate since the request started must stay at or above 64 KiB/s, the same floor the upstream path uses. That's far below anything a working peer manages, and it still bounds the worst case: the largest blob a peer may send, 2 GiB, gets about nine hours, not for ever. We chose an average over the whole transfer rather than a sliding window because the 2 GiB cap already bounds the burst-then-trickle trick, and the average needs no state beyond a byte count and a start time.
+
+Both limits fold into one deadline per read. Given the bytes received so far, the floor is broken at `started + floor_grace + received / floor`, so each wait ends at the earlier of that and `now + idle`:
+
+```rust
+fn deadline(&self) -> (tokio::time::Instant, TransferStall) {
+    let now = tokio::time::Instant::now();
+    let idle = now.checked_add(self.limits.idle).unwrap_or(now);
+    let Some(floor) = self.floor_deadline() else {
+        return (idle, TransferStall::Idle);
+    };
+    if floor < idle {
+        (floor, TransferStall::BelowFloor)
+    } else {
+        (idle, TransferStall::Idle)
+    }
+}
+```
+
+Returning the reason with the instant means the error can say which limit fired: `peer blob timed out: no bytes for 30s after N bytes`, or `peer blob fell below the throughput floor: N bytes in T, under 65536 bytes/s`. `checked_add` returns `None` instead of panicking when an `Instant` would overflow, which only an absurd configured limit could cause. `floor_deadline` does its division in `u128` nanoseconds, so a large byte count can't overflow either, and a floor of zero turns it off.
+
+The three tests inject their own limits (250 ms idle, 2,000 B/s) and a stand-in peer that paces its chunks with `tokio::time::sleep`, so they finish in about a second. `steady_slow_peer_finishes_a_blob_that_outlasts_the_idle_timeout` streams 80 KiB in twenty chunks 50 ms apart, four idle windows in all, and the pull completes. Under the old code, with the same 250 ms as a whole-blob deadline, it failed. `peer_that_stalls_mid_blob_fails_within_the_idle_timeout` sends two chunks and goes quiet, and the pull gives up between one and four idle windows later with no upload left on disk. `peer_trickling_below_the_throughput_floor_fails` sends a byte every 200 ms, never idle for long, and fails on the floor.
+
+That last test flaked once on a heavily loaded Mac ([#3110](https://github.com/reliaburger/reliaburger/issues/3110)), and the way it failed shows a rule the code follows without saying so. `wait` hands the deadline to `tokio::time::timeout_at`, and a `Timeout` polls the future it wraps before it looks at its timer. So when a chunk is already waiting, the read wins, however far past the deadline the clock is. The floor judges the peer only while the pull is actually waiting for it. That's the behaviour we want: bytes that have arrived prove the peer kept up, and a node too busy to read them shouldn't blame the peer for its own backlog. The test used to send its bytes 20 ms apart, and under load the pull spent about 30 ms on each one, writing it through the blocking pool and touching the upload session. It never waited, so the floor never fired, and it read the whole body and failed on the digest instead. Now the gap is ten times that per-byte cost, and the peer goes silent after 20 bytes, so the pull has to wait on it within seconds, however slow the host. Two paused-clock tests in `pull.rs` state the rule outright: `floor_never_blames_the_peer_for_bytes_already_waiting` and `floor_cuts_a_transfer_that_waits_on_a_peer_behind_its_schedule`.
+
+One bound remains. A heal copy runs inside `REPLICA_TIMEOUT`, five minutes for all of an image's blobs, because the leader waits for each target in turn. At 10 MB/s that's about 3 GB per image: a big improvement on 300 MB a layer, but not unlimited. Lifting it means the leader must stop waiting for copies, and that's part of the model-weights work in [#1213](https://github.com/reliaburger/reliaburger/issues/1213), along with resuming a peer pull from the bytes already on disk.
 
 ### An image leaves by losing its tags
 
@@ -1871,6 +2095,44 @@ pub fn image_pin_digest(image: &str) -> Option<&str> {
 `rsplit_once` splits at the *last* `@` and gives back `Option<(&str, &str)>`, both halves borrowed from `image`: no allocation, and the lifetime in the signature says the result lives as long as the input does. `map` keeps the right half, and `filter` turns an `Option` into `None` when the predicate fails, so a reference with a stray `@` but no digest pins nothing.
 
 Deleting by digest answers `405 UNSUPPORTED`. The OCI spec allows a registry to refuse, and refusing keeps one rule: an image leaves by losing its tags, and only after the retention window. That window is your undo. An untagged image stays pullable by digest for a week by default, and `relish rollback` can still reach it.
+
+### Old tags have to go too
+
+Expiry has a blind spot, and #2427 found it. An image leaves by losing its tags, but a CI pipeline that tags every build `web:<git sha>` never moves a tag and never deletes one. Fifty builds a day is eighteen thousand tagged images a year, none of them untagged, none of them expiring. The catalogue grew, and so did the disk.
+
+So each repository now keeps its newest N tags, `[images] keep_tags`, 50 by default. On every GC tick, before expiry, the leader plans to untag the rest, oldest first, and expiry takes their images `gc_retain_days` later. Retention doesn't delete anything itself. It only feeds the path that already knew how to delete safely.
+
+"Newest" needed a clock per tag. Until now the catalogue only knew when an *image* arrived, and that's the wrong age for a tag: push `latest` back onto last month's image and the tag is minutes old, however old its image. So a tag's value grew from a digest string into a record:
+
+```rust
+pub struct TagRecord {
+    pub digest: String,
+    pub tagged_at_unix_ms: u64,
+}
+```
+
+The time is the pushing entry's `pushed_at`, so every replica stores the same number. `apply_manifest_commit` already had it as `committed_at`, for the untagging clock; the tag gets it too.
+
+Planning is a sort. `real_tags_by_repository` walks the tag table once, groups by repository, and sorts each group's `(tagged_at, tag)` tuples. Rust compares tuples element by element, like Python, so ties on time break by name and two leaders would plan the same list. Everything before the newest `keep` is a candidate:
+
+```rust
+let beyond = tags.len().saturating_sub(keep_count);
+for &(tagged_at, tag) in &tags[..beyond] {
+```
+
+`saturating_sub` stops at zero instead of wrapping around: a repository with fewer tags than `keep` has none beyond it, not four billion. And `&tags[..beyond]` is a slice, a borrowed view of the first `beyond` elements, with no copy. `for &(tagged_at, tag) in` destructures each borrowed tuple in the loop header, copying out the `u64` and the `&str`.
+
+The candidates then go through the same refusal check apply will run. A tag stays when:
+
+- an app, init container, sidecar, rollback target, job or task array names it. `TagPins::pin_image` records every repository suffix of every image name, so `node1:5050/team/web:v1` pins `team/web:v1` and `web:v1`, and a name with no tag pins `latest`. It can't tell a registry host from a repository component, so it keeps a tag or two more than it strictly must, never fewer;
+- its image, or any blob the image references, is pinned by digest: an apply stores `web:v1@sha256:…`, and an active upgrade pins its binaries;
+- it was pushed again since the plan, or is now among its repository's newest `keep` because others went.
+
+A pinned tag doesn't take one of the newest N places either. If the oldest tag of a repository runs in production, the 50 newest builds still stay, and the repository holds 51.
+
+The planned untagging travels as its own Raft request, `PruneTag`, not as the `DeleteTag` an operator sends. A `DeleteTag` is an instruction: delete this tag. A `PruneTag` is a proposal with its evidence attached (the tag's push time, the keep count), and the state machine rechecks it against desired state at the moment it applies, the way `ExpireManifest` does. Between the leader's plan and the commit, someone can push the tag again or deploy an app that uses it. With a bare `DeleteTag` we'd untag it anyway. The tests are `tags_beyond_the_keep_count_are_planned_for_untagging_oldest_first`, `retention_never_plans_a_tag_an_app_or_upgrade_pins`, `a_planned_untagging_is_refused_when_the_tag_changed_since` and, through the state machine, `prune_tag_refuses_a_tag_an_app_or_an_upgrade_pins`.
+
+`keep_tags = 0` turns retention off. In the config that's a plain `u32`, because TOML has no way to spell "none". The code never sees the zero: `ImagesSection::tag_retention` turns it into `Option<NonZeroU32>`, and the planner takes a `NonZeroU32`. That type can't hold zero, so "keep none of them" can't be asked for by accident, and `Option<NonZeroU32>` is the same four bytes as a `u32`: the compiler uses the impossible zero to mean `None`.
 
 ### A plaintext cluster has no registry
 
@@ -1922,6 +2184,29 @@ pub fn record(&mut self, result: &Result<(), PickleError>) -> Option<String> {
 That left one awkward consequence. Pickle is also the pull-through cache for Docker Hub, and the image store asks it first for every short name such as `nginx:1.27`. On a plaintext cluster that question fails with "the registry needs mTLS", and nothing falls back to Docker Hub directly. So a plaintext cluster with a container runtime couldn't run short-name images at all, and `relish dev` clusters were plaintext.
 
 We could have added the fallback on plaintext clusters only. We didn't (#870). The no-fallback rule exists so a cluster never quietly bypasses its own cache and image policy, and a rule with an "except when security is off" clause is a strange rule. We fixed the cause instead: clusters are mTLS by default now (chapter 4 has the details), `relish dev create` enrols every VM, and plaintext survives only as the explicit `relish init --development-plaintext`. On such a cluster you name the registry host in full (`ghcr.io/...`), or you don't use short names.
+
+### A node that can't reach itself
+
+The forwarder asks the leader at the API address the gossip directory advertises: the node's `advertise_address` and the port Bun bound. On a one-node cluster the leader is the node itself, so every image pull calls its own API over the network. A tester following the Linux guide found the catch ([#3032](https://github.com/reliaburger/reliaburger/issues/3032)). A first node must start with `--listen 127.0.0.1:9117`, because Bun refuses a routable listener while no API token exists. Between that step and the one that opens the listener, every job failed with `replication failed: error sending request for url (https://192.168.5.15:9117/v1/registry/query)`. The URL was right there in the log, but "my node can't reach itself" isn't the first thing anyone reads into it.
+
+We could have taught the forwarder to call the leader over loopback when the leader is itself. That fixes one caller. Peers enrol through the same address, fan out through it and forward applies to it, so a node listening on loopback while it advertises `192.168.5.15` is broken for all of them, and quietly patching Pickle would hide that. Changing Bun's default listener was out too: the loopback default is what keeps a token-less API off the network.
+
+So Bun names the mismatch where it happens. At start-up, once it has bound the API socket and knows the advertised address, it compares the two:
+
+```rust
+pub fn check(listen: SocketAddr, advertised: IpAddr) -> Option<Self> {
+    let covered = match listen.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => advertised.is_ipv4(),
+        IpAddr::V6(ip) if ip.is_unspecified() => true,
+        ip => ip == advertised,
+    };
+    ...
+}
+```
+
+A `match` arm can carry a guard, the `if` after the pattern: `IpAddr::V4(ip) if ip.is_unspecified()` matches only an IPv4 wildcard, and anything else falls through to the next arm. `[::]` covers both families because Bun opens IPv6 sockets dual-stack, the Linux and macOS default. Any specific address, loopback included, covers only itself: a socket bound to `127.0.0.1` doesn't answer `127.0.0.2`.
+
+A mismatch is a warning, not a refusal, because the first node goes through it on purpose. Bun logs both addresses, what will fail and the `--listen` that fixes it. The mismatch also rides in the registry's capability evidence, next to `needs_mtls`, so `relish wtf` raises `api-listen-misses-advertise` on that node until it's fixed. The guide now says, at the loopback step, not to run anything until the listener is open.
 
 ## Tests
 

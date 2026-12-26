@@ -1560,7 +1560,8 @@ mod tests {
         assert!(runner.singleton_instance(42).is_some());
         drop(binding);
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), work)
+            // Hang guards: retirement comes or never does (#2955).
+            tokio::time::timeout(Duration::from_secs(10), work)
                 .await
                 .unwrap()
                 .unwrap()
@@ -1683,8 +1684,8 @@ mod tests {
 
     #[test]
     fn encrypted_templates_decrypt_only_with_the_execution_namespaces_keys() {
-        let identity = age::x25519::Identity::generate();
-        let other = age::x25519::Identity::generate();
+        let identity = crate::sesame::age_classic::generate_identity();
+        let other = crate::sesame::age_classic::generate_identity();
         let sealed = crate::sesame::secret::encrypt_secret(
             "private-token",
             &identity.to_public().to_string(),
@@ -2031,7 +2032,8 @@ mod tests {
         );
         assert_eq!(runner.slots.lock().unwrap().len(), 255);
         runtime.release_creates(1);
-        let result = tokio::time::timeout(Duration::from_secs(2), running)
+        // A hang guard: the attempt retires or never does (#2955).
+        let result = tokio::time::timeout(Duration::from_secs(10), running)
             .await
             .unwrap()
             .unwrap();
@@ -2080,7 +2082,8 @@ mod tests {
         assert!(!running.is_finished());
         assert_eq!(runner.slots.lock().unwrap().len(), 255);
         runtime.set_state(&id, ContainerState::Stopped);
-        tokio::time::timeout(Duration::from_secs(2), running)
+        // A hang guard: the attempt retires or never does (#2955).
+        tokio::time::timeout(Duration::from_secs(10), running)
             .await
             .unwrap()
             .unwrap();

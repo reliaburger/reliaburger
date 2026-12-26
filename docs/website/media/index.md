@@ -16,7 +16,7 @@ Every talk and workshop, newest first. Click through the slides, keep the PDF, w
 
      #### Zero to hero with Claude: a Reliaburger workshop
 
-     New workshop for 0.3.6 · Mark Pawlikowski · 17 slides
+     New workshop for 0.3.6 · Mark Pawlikowski · 19 slides
 
      [SLIDES](https://reliaburger.com/assets/media/zero-to-hero-with-claude/) [PDF - LAPTOP](https://reliaburger.com/assets/media/zero-to-hero-with-claude/zero-to-hero-with-claude.pdf) [PDF - PHONE](https://reliaburger.com/assets/media/zero-to-hero-with-claude/zero-to-hero-with-claude-split.pdf)
 
@@ -116,7 +116,7 @@ Every talk and workshop, newest first. Click through the slides, keep the PDF, w
 
      SREday Amsterdam · Miko Pawlikowski · 21 slides
 
-     [SLIDES](https://reliaburger.com/assets/media/2026-11-02-sreday-amsterdam/2026-11-02-sreday-amsterdam.pdf)
+     [SLIDES](https://reliaburger.com/assets/media/2026-11-02-sreday-amsterdam/2026-11-02-sreday-amsterdam.pdf) [VIDEO](https://youtu.be/VgMly97JUNg)
 
 18.  2 November 2026
 
@@ -206,7 +206,7 @@ Every talk and workshop, newest first. Click through the slides, keep the PDF, w
 
 ## Use them
 
-The slides are plain web pages: a click moves forward, and a click on a command copies it. Present them, remix them, or build your own deck with [the same generator](https://github.com/reliaburger/reliaburger/tree/main/marketing/slides). Giving a Reliaburger talk? [Tell us](https://reliaburger.com/feedback/) and it goes on this page.
+The slides are plain web pages: a click moves forward, and a click on a command copies it. Present them, remix them, or build your own deck with [the same generator](https://github.com/FranticAerobics/felineinvaders/tree/main/reliaburger/slides). Giving a Reliaburger talk? [Tell us](https://reliaburger.com/feedback/) and it goes on this page.
 
 ---
 

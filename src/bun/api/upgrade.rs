@@ -8,6 +8,7 @@ use super::*;
 pub(super) async fn upgrade_apply_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     connection: Option<axum::Extension<crate::sesame::connection::ConnectionClosed>>,
+    handover: Option<axum::Extension<crate::bun::addresses::HandoverHandle>>,
     State(state): State<ApiState>,
     body: String,
 ) -> Response {
@@ -26,13 +27,30 @@ pub(super) async fn upgrade_apply_handler(
     };
 
     let answer_delivered = connection.map(|axum::Extension(closed)| closed);
-    match ask_agent(&state.cmd_tx, |response| AgentCommand::UpgradeApply {
+    // The exec closes the Wrapper's connections anyway, so hand any failover
+    // address over first, while the next node can take it at once (#2109).
+    // The failover address holder loop's handle, when Bun started one (#2109).
+    let handover = handover.map(|axum::Extension(handover)| handover);
+    if let Some(handover) = &handover {
+        handover
+            .hand_over(
+                crate::address::ReleaseReason::Upgrading,
+                crate::bun::addresses::HANDOVER_WAIT,
+            )
+            .await;
+    }
+    let answer = ask_agent(&state.cmd_tx, |response| AgentCommand::UpgradeApply {
         directive,
         response,
         answer_delivered,
     })
-    .await
+    .await;
+    if !matches!(answer, Ok(Ok(())))
+        && let Some(handover) = &handover
     {
+        handover.resume().await;
+    }
+    match answer {
         Ok(Ok(())) => exec_follows(serde_json::json!({ "status": "upgrading" })),
         Ok(Err(crate::bun::BunError::Upgrade(
             error @ crate::upgrade::UpgradeError::AlreadyRunning { .. },
@@ -102,6 +120,7 @@ pub(super) async fn upgrade_status_handler(
 pub(super) async fn upgrade_rollback_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     connection: Option<axum::Extension<crate::sesame::connection::ConnectionClosed>>,
+    handover: Option<axum::Extension<crate::bun::addresses::HandoverHandle>>,
     State(state): State<ApiState>,
     body: String,
 ) -> Response {
@@ -129,13 +148,28 @@ pub(super) async fn upgrade_rollback_handler(
     };
 
     let answer_delivered = connection.map(|axum::Extension(closed)| closed);
-    match ask_agent(&state.cmd_tx, |response| AgentCommand::UpgradeRollback {
+    // The failover address holder loop's handle, when Bun started one (#2109).
+    let handover = handover.map(|axum::Extension(handover)| handover);
+    if let Some(handover) = &handover {
+        handover
+            .hand_over(
+                crate::address::ReleaseReason::Upgrading,
+                crate::bun::addresses::HANDOVER_WAIT,
+            )
+            .await;
+    }
+    let answer = ask_agent(&state.cmd_tx, |response| AgentCommand::UpgradeRollback {
         version: request.version,
         response,
         answer_delivered,
     })
-    .await
+    .await;
+    if !matches!(answer, Ok(Ok(())))
+        && let Some(handover) = &handover
     {
+        handover.resume().await;
+    }
+    match answer {
         Ok(Ok(())) => exec_follows(serde_json::json!({ "status": "rolling back" })),
         Ok(Err(e)) => (
             StatusCode::CONFLICT,
@@ -235,24 +269,22 @@ pub(super) async fn forward_upgrade_to_leader(
     let exchange = async {
         let response = request.send().await?;
         let status = response.status().as_u16();
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .cloned();
+        let headers = response.headers().clone();
         let body = response.bytes().await?;
-        Ok::<_, reqwest::Error>((status, content_type, body))
+        Ok::<_, reqwest::Error>((status, headers, body))
     };
     let response = match tokio::time::timeout(UPGRADE_FORWARD_TIMEOUT, exchange).await {
-        Ok(Ok((status, content_type, body))) => {
+        Ok(Ok((status, headers, body))) => {
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
             let mut response = (status, body).into_response();
-            if let Some(content_type) = content_type
+            if let Some(content_type) = headers.get(reqwest::header::CONTENT_TYPE)
                 && let Ok(value) = axum::http::HeaderValue::from_bytes(content_type.as_bytes())
             {
                 response
                     .headers_mut()
                     .insert(axum::http::header::CONTENT_TYPE, value);
             }
+            carry_leader_audit(&headers, &mut response);
             response
         }
         Ok(Err(error)) => (

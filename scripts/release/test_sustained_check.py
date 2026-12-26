@@ -13,6 +13,7 @@ import textwrap
 import threading
 import time
 import unittest
+import unittest.mock
 
 import soak_slo
 import sustained_check as checker
@@ -55,6 +56,13 @@ listen 0.0.0.0:9117
 lease default__web-0
 disk logs 20
 """
+
+
+# The host-side veth Bun names for an instance (`host_veth_name` in
+# src/grill/netns.rs), as the soak's inventory lists it.
+WEB_0_VETH = checker.job_soak_inventory.veth("default__web-0")
+WEB_1_VETH = checker.job_soak_inventory.veth("default__web-1")
+CTL_CGROUP = "cgroup soak-ctl/ctl/0\n"
 
 
 class Evidence(unittest.TestCase):
@@ -132,6 +140,39 @@ class WriterAndRedis(Evidence):
     def test_redis_counter_below_an_earlier_tail_fails(self):
         self.evaluate(self.snapshot(**{"redis__log_txt": "INCR 41\nINCR 42\n"}))
         code, verdict = self.evaluate(self.snapshot(**{"redis__log_txt": "ERR Could not connect\nINCR 3\nINCR 4\n"}))
+        self.assertIn("redis-log-order", self.failures(verdict))
+
+    PARTIAL = "warning: no logs from node rb-a-2: not in the membership table\n"
+
+    def test_a_dip_in_a_view_that_left_a_node_out_is_info_and_keeps_the_baseline(self):
+        # 0.3.6 jobs final, 12 Dec 2026: node 1's fan-out left node 2 out, and
+        # the tail was the client's old run on node 1 (#2926).
+        self.evaluate(self.snapshot(**{"redis__log_txt": "INCR 15178\nINCR 15179\n"}))
+        code, verdict = self.evaluate(self.snapshot(ts=NOW + 6, **{
+            "redis__log_txt": self.PARTIAL + "INCR 13376\nINCR 13377\n"}))
+        self.assertEqual(self.failures(verdict), [])
+        detail = next(item["detail"] for item in verdict["findings"] if item["check"] == "redis-log-order")
+        self.assertIn("rb-a-2", detail)
+        # The baseline didn't move: a complete view still below 15179 fails.
+        _, verdict = self.evaluate(self.snapshot(ts=NOW + 36, **{"redis__log_txt": "INCR 13400\n"}))
+        self.assertIn("redis-log-order", self.failures(verdict))
+
+    def test_a_complete_view_after_a_partial_one_is_judged_against_the_old_baseline(self):
+        self.evaluate(self.snapshot(**{"redis__log_txt": "INCR 15179\n"}))
+        self.evaluate(self.snapshot(ts=NOW + 6, **{"redis__log_txt": self.PARTIAL + "INCR 13377\n"}))
+        _, verdict = self.evaluate(self.snapshot(ts=NOW + 36, **{"redis__log_txt": "INCR 15212\n"}))
+        self.assertEqual(self.failures(verdict), [])
+
+    def test_a_view_that_stays_partial_past_the_grace_period_fails(self):
+        self.evaluate(self.snapshot(**{"redis__log_txt": "INCR 15179\n"}))
+        _, verdict = self.evaluate(self.snapshot(ts=NOW + 6, **{"redis__log_txt": self.PARTIAL + "INCR 13377\n"}))
+        self.assertEqual(self.failures(verdict), [])
+        late = NOW + 6 + checker.PARTIAL_LOG_VIEW_GRACE + 1
+        _, verdict = self.evaluate(self.snapshot(ts=late, **{"redis__log_txt": self.PARTIAL + "INCR 13377\n"}))
+        self.assertIn("redis-log-order", self.failures(verdict))
+
+    def test_a_partial_view_going_backwards_within_a_run_still_fails(self):
+        _, verdict = self.evaluate(self.snapshot(**{"redis__log_txt": self.PARTIAL + "INCR 42\nINCR 41\n"}))
         self.assertIn("redis-log-order", self.failures(verdict))
 
     def test_one_instance_on_two_nodes_is_ordered_per_node(self):
@@ -801,7 +842,7 @@ class Leaks(Evidence):
             "inventory__rb-a-1_txt": INVENTORY + "runc default__api-0__sidecar-helper\n"}))
         self.assertIn("leak-runc", self.failures(verdict))
 
-    def test_extra_veths_beyond_new_instances_are_leaks(self):
+    def test_a_veth_named_for_no_instance_is_a_leak(self):
         _, verdict = self.evaluate(self.snapshot(**{
             "status_json": [{"node": "rb-a-1", "id": "default__web-0"}],
             "inventory__rb-a-1_txt": INVENTORY + "veth veth-2\n"}))
@@ -810,8 +851,114 @@ class Leaks(Evidence):
     def test_a_new_instance_may_bring_its_own_veth(self):
         _, verdict = self.evaluate(self.snapshot(**{
             "status_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-1", "id": "default__web-1"}],
-            "inventory__rb-a-1_txt": INVENTORY + "veth veth-2\nrunc default__web-1\n"}))
+            "inventory__rb-a-1_txt": INVENTORY + f"veth {WEB_1_VETH}\nrunc default__web-1\n"}))
         self.assertEqual(self.failures(verdict), [])
+
+    def test_an_instance_placed_while_the_inventories_were_read_is_not_a_leak(self):
+        # The instance list is read before the per-node inventories and again
+        # after them; an autoscaler placed web-1 in between (#2925).
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}],
+            "status__after_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-1", "id": "default__web-1"}],
+            "inventory__rb-a-1_txt": INVENTORY + f"veth {WEB_1_VETH}\nrunc default__web-1\nnetns rb-default__web-1\nlease default__web-1\n"}))
+        self.assertEqual(self.failures(verdict), [])
+
+    def test_a_container_in_neither_instance_list_is_still_a_leak(self):
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}],
+            "status__after_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-1", "id": "default__web-1"}],
+            "inventory__rb-a-1_txt": INVENTORY + f"veth {WEB_1_VETH}\nveth veth-3\nrunc default__old-0\nnetns rb-default__old-0\n"}))
+        self.assertIn("leak-runc", self.failures(verdict))
+        self.assertIn("leak-netns", self.failures(verdict))
+        # web-1 brings one veth, not two.
+        self.assertIn("leak-veth", self.failures(verdict))
+
+    def test_an_instance_in_either_list_may_own_its_veth(self):
+        # An instance retired between the two reads still had its veth when
+        # its node's inventory was read.
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-1", "id": "default__web-1"}],
+            "status__after_json": [{"node": "rb-a-1", "id": "default__web-0"}],
+            "inventory__rb-a-1_txt": INVENTORY + f"veth {WEB_1_VETH}\nrunc default__web-1\n"}))
+        self.assertEqual(self.failures(verdict), [])
+
+    def host_app_baseline(self):
+        """A baseline where rb-a-1 runs web-0, with its veth, and the host
+        app ctl-0, which has a cgroup but no network namespace and so no
+        veth. Returns the node's inventory without ctl-0."""
+        status = [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-1", "id": "soak-ctl__ctl-0"},
+                  {"node": "rb-a-2", "id": "default__api-0"}]
+        inventory = INVENTORY.replace("veth veth-1", f"veth {WEB_0_VETH}")
+        baseline = self.snapshot(kind="baseline", **{
+            "status_json": status, "inventory__rb-a-1_txt": inventory + CTL_CGROUP,
+            "inventory__rb-a-2_txt": INVENTORY.replace("web", "api"), "inventory__rb-a-3_txt": "boot b3\n"})
+        checker.record_baseline(self.evidence, baseline)
+        return inventory
+
+    def test_a_host_instance_leaving_the_node_does_not_shrink_the_veth_allowance(self):
+        # #3210: the soak's host script app has no veth. A power-off moved it
+        # off its node, the count-based allowance fell by one, and the node
+        # read "15 present, at most 14 expected" for the rest of the run.
+        inventory = self.host_app_baseline()
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-2", "id": "soak-ctl__ctl-0"}],
+            "inventory__rb-a-1_txt": inventory}))
+        self.assertEqual(self.failures(verdict), [])
+
+    def test_a_veth_named_for_no_instance_is_still_a_leak_beside_a_host_instance(self):
+        inventory = self.host_app_baseline()
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-1", "id": "soak-ctl__ctl-0"}],
+            "inventory__rb-a-1_txt": inventory + CTL_CGROUP + "veth veth-00deadbeef\n"}))
+        self.assertEqual(self.failures(verdict), ["leak-veth"])
+        detail = [item["detail"] for item in verdict["findings"] if item["check"] == "leak-veth"]
+        self.assertEqual(detail, ["veth-00deadbeef has no instance"])
+
+    def test_a_baseline_instances_veth_is_a_leak_once_the_instance_has_left(self):
+        # The baseline excuses what was there before the run, but an
+        # instance's veth only for as long as the instance is on the node.
+        inventory = self.host_app_baseline()
+        _, verdict = self.evaluate(self.snapshot(**{
+            "status_json": [{"node": "rb-a-2", "id": "default__web-0"}, {"node": "rb-a-1", "id": "soak-ctl__ctl-0"}],
+            "inventory__rb-a-1_txt": CTL_CGROUP + inventory.replace("runc default__web-0\n", "")
+                                                           .replace("netns rb-default__web-0\n", "")
+                                                           .replace("cgroup default/web/0\n", "")
+                                                           .replace("lease default__web-0\n", "")}))
+        self.assertEqual(self.failures(verdict), ["leak-veth"])
+
+    def test_a_replay_shows_which_recorded_leaks_the_fixed_checker_still_finds(self):
+        # #3210: the harness-artefact rule wants the failing run's snapshots
+        # replayed through the fixed checker.
+        inventory = self.host_app_baseline()
+        moved = [{"node": "rb-a-1", "id": "default__web-0"}, {"node": "rb-a-2", "id": "soak-ctl__ctl-0"}]
+        artefact = self.snapshot(**{"status_json": moved, "inventory__rb-a-1_txt": inventory})
+        (artefact / "verdict.json").write_text(json.dumps({"findings": [
+            {"check": "leak-veth", "severity": "fail", "target": "rb-a-1", "detail": "1 present, at most 0 expected"}]}))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = checker.main(["replay-leaks", str(self.evidence)])
+        self.assertEqual(code, 0)
+        self.assertIn(f"{artefact.name}: recorded leak-veth rb-a-1: 1 present, at most 0 expected", output.getvalue())
+        self.assertIn("1 recorded leak failure(s) in 1 snapshot(s); the checker now finds 0 in those snapshots", output.getvalue())
+
+        real = self.snapshot(**{"status_json": moved, "inventory__rb-a-1_txt": inventory + "veth veth-00deadbeef\n"})
+        (real / "verdict.json").write_text(json.dumps({"findings": [
+            {"check": "leak-veth", "severity": "fail", "target": "rb-a-1", "detail": "2 present, at most 0 expected"}]}))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = checker.main(["replay-leaks", str(self.evidence)])
+        self.assertEqual(code, 1)
+        self.assertIn(f"{real.name}: now leak-veth rb-a-1: veth-00deadbeef has no instance", output.getvalue())
+        self.assertIn("2 recorded leak failure(s) in 2 snapshot(s); the checker now finds 1 in those snapshots", output.getvalue())
+
+    def test_a_replay_changes_nothing_in_the_evidence(self):
+        inventory = self.host_app_baseline()
+        self.snapshot(**{"status_json": [{"node": "rb-a-1", "id": "default__web-0"}], "inventory__rb-a-1_txt": inventory})
+        before = {path: path.read_bytes() for path in self.evidence.rglob("*") if path.is_file()}
+        with contextlib.redirect_stdout(io.StringIO()):
+            checker.main(["replay-leaks", str(self.evidence)])
+        after = {path: path.read_bytes() for path in self.evidence.rglob("*") if path.is_file()}
+        self.assertEqual(before, after)
 
     def test_new_listeners_and_bpf_pins_are_leaks(self):
         _, verdict = self.evaluate(self.snapshot(**{
@@ -2657,13 +2804,16 @@ class CapturedState(Evidence):
         self.assertEqual(json.loads(out.read_text())[0]["failure_state"], self.STATE)
 
     def test_the_journal_window_never_shrinks_below_fifteen_minutes(self):
+        # The checker's clock is fixed: read twice, a busy host could put
+        # more than the old 5 s of slack between the reads (#2955).
+        now = 1_795_148_235
         report = self.evidence / "pulse.json"
-        recent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 120))
+        recent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 120))
         report.write_text(self.report().replace("2026-11-20T04:17:43Z", recent))
-        before = int(time.time())
-        name, since = checker.write_test_states(report, self.evidence / "captured-state.json").split()
+        with unittest.mock.patch.object(checker.time, "time", return_value=now):
+            name, since = checker.write_test_states(report, self.evidence / "captured-state.json").split()
         self.assertEqual(name, "captured-state.json")
-        self.assertLessEqual(int(since.lstrip("@")), before - 900 + 5)
+        self.assertEqual(since, f"@{now - 900}")
 
     def test_a_report_without_captures_writes_nothing(self):
         report = self.evidence / "pulse.json"
@@ -3198,11 +3348,12 @@ bun_mem_heap_kb 92058
 bun_mem_arena_kb 89907
 bun_mem_other_anon_kb 717
 @@ attach
+via gdb
 start 1794571200.250
 Attaching to process 1813
 $1 = 1
 [Inferior 1 (process 1813) detached]
-gdb_exit 0
+exit 0
 end 1794571202.750
 @@ after
 bun_pid 1813
@@ -3226,6 +3377,13 @@ max mmap regions =         12
 max mmap bytes   =    3667824
 """
 
+# The same point taken with SIGUSR2 rather than gdb (#2946).
+SIGNAL_REPORT = (MALLOC_REPORT
+                 .replace("via gdb\n", "via signal\n")
+                 .replace("Attaching to process 1813\n$1 = 1\n[Inferior 1 (process 1813) detached]\n", "")
+                 .replace("@@ stats\n", "@@ stats\nbun: malloc point on SIGUSR2: malloc_stats above, "
+                          "malloc_trim took 21 ms, released memory: yes\n"))
+
 
 class MallocPoints(Evidence):
     """#1417, the 0.2.8 memory run: at hours 6, 12, 18 and 24 the harness
@@ -3233,11 +3391,11 @@ class MallocPoints(Evidence):
     it can (malloc_trim), through gdb, so the record can say whether the
     growth is live heap or malloc's high-water mark."""
 
-    def point(self, node="rb-a-2", hour=6, report=MALLOC_REPORT):
-        path = self.evidence / f"malloc-{node}-{hour}.txt"
+    def point(self, node="rb-a-2", hour=6, report=MALLOC_REPORT, after=None):
+        path = self.evidence / f"malloc-{node}-{hour}-{after}.txt"
         path.write_text(report)
-        return checker.main(["malloc-point", str(self.evidence), "--node", node, "--hour", str(hour),
-                             "--report", str(path)])
+        when = ["--after", after] if after else ["--hour", str(hour)]
+        return checker.main(["malloc-point", str(self.evidence), "--node", node, *when, "--report", str(path)])
 
     def rows(self):
         return [json.loads(line) for line in (self.evidence / "malloc.jsonl").read_text().splitlines()]
@@ -3257,7 +3415,8 @@ class MallocPoints(Evidence):
     def test_a_point_appends_one_row_with_rss_before_and_after_the_trim(self):
         self.assertEqual(self.point(), 0)
         [row] = self.rows()
-        self.assertEqual((row["node"], row["hour"], row["pid"], row["gdb_exit"]), ("rb-a-2", 6, 1813, 0))
+        self.assertEqual((row["node"], row["hour"], row["pid"], row["exit"]), ("rb-a-2", 6, 1813, 0))
+        self.assertEqual((row["via"], row["after_fault"]), ("gdb", None))
         self.assertEqual((row["attach_start"], row["attach_end"]), (1794571200.25, 1794571202.75))
         self.assertEqual((row["before"]["rss_kb"], row["after"]["rss_kb"]), (271776, 180000))
         self.assertEqual((row["before"]["heap_kb"], row["after"]["arena_kb"]), (92058, 50000))
@@ -3269,13 +3428,126 @@ class MallocPoints(Evidence):
         self.assertEqual((event["target"], event["ts"], event["duration"]), ("rb-a-2", 1794571200, 3))
 
     def test_a_point_whose_gdb_failed_is_kept_and_says_so(self):
-        report = MALLOC_REPORT.replace("gdb_exit 0", "gdb_exit 1").split("@@ stats")[0] + "@@ stats\n"
+        report = MALLOC_REPORT.replace("exit 0", "exit 1").split("@@ stats")[0] + "@@ stats\n"
         self.assertEqual(self.point(report=report), 0)
         [row] = self.rows()
-        self.assertEqual(row["gdb_exit"], 1)
+        self.assertEqual(row["exit"], 1)
         self.assertIsNone(row["in_use_bytes"])
         text = "\n".join(checker.malloc_points.section(self.evidence))
         self.assertIn("gdb exited 1", text)
+
+    def test_a_signal_point_after_a_slow_disk_fault_is_kept_beside_the_hour_points(self):
+        # #2946: after a node-slow-fsync hold the harness sends Bun SIGUSR2,
+        # which prints malloc_stats and trims, before leak-rss judges the node.
+        self.assertEqual(self.point(report=SIGNAL_REPORT, after="node-slow-fsync-3"), 0)
+        [row] = self.rows()
+        self.assertEqual((row["via"], row["exit"], row["hour"], row["after_fault"]),
+                         ("signal", 0, None, "node-slow-fsync-3"))
+        self.assertEqual((row["before"]["rss_kb"], row["after"]["rss_kb"]), (271776, 180000))
+        self.assertEqual(row["in_use_bytes"], 113000000)
+        [event] = [item for item in checker.read_events(self.evidence) if item["phase"] == "diagnostic:malloc-trim"]
+        self.assertIn("after node-slow-fsync-3", event["detail"])
+        text = "\n".join(checker.malloc_points.section(self.evidence))
+        self.assertIn("| rb-a-2 | after node-slow-fsync-3 | signal | 1813 |", text)
+        # The hour points still fall due as before.
+        self.assertEqual(self.due(NOW + 6 * 3600), "6")
+
+    def test_a_signal_point_that_failed_is_a_harness_error(self):
+        # #2946 review: leak-rss would then judge a node nobody trimmed, so
+        # the failed point must show beside the run's harness errors.
+        for exit_code, after in ((124, "node-slow-fsync-3"), (3, "node-slow-fsync-6"), (0, "node-slow-fsync-9")):
+            self.point(report=SIGNAL_REPORT.replace("exit 0", f"exit {exit_code}"), after=after)
+        errors = [item for item in checker.read_events(self.evidence) if item["phase"] == "harness-error"]
+        # Exit 3 is an older Bun that doesn't catch SIGUSR2: not sent, by design.
+        self.assertEqual([item["detail"] for item in errors],
+                         ["rb-a-2 after node-slow-fsync-3: the SIGUSR2 malloc point exited 124, so leak-rss "
+                          "judged this node untrimmed"])
+        self.assertEqual(errors[0]["target"], "malloc-point")
+        text = "\n".join(checker.malloc_points.section(self.evidence))
+        self.assertIn("- rb-a-2, after node-slow-fsync-3: signal exited 124", text)
+        self.assertIn("- rb-a-2, after node-slow-fsync-6: Bun doesn't catch SIGUSR2, so no point was taken", text)
+
+    def run_guest_signal_point(self, caught, journal_line):
+        """sustained/malloc-point.sh's signal branch, with systemctl,
+        journalctl, kill and date stubbed and a fake /proc."""
+        import subprocess
+        temp = Path(self.temp.name)
+        proc = temp / "proc" / "4242"
+        proc.mkdir(parents=True, exist_ok=True)
+        (proc / "status").write_text(f"Name:\tbun\nSigCgt:\t{caught}\n")
+        sent = temp / "kills.txt"
+        stubs = (f"bun_memory_awk='{{}}'\nmalloc_via=signal\nproc={temp / 'proc'}\npoint_wait=2\n"
+                 "systemctl() { echo 4242; }\n"
+                 f"journalctl() {{ printf '%s\\n' {journal_line!r}; }}\n"
+                 f"kill() {{ echo \"$*\" >> {sent}; }}\n"
+                 "date() { echo 1794571200.25; }\n"
+                 "sleep() { :; }\n")
+        guest = (Path(__file__).parent / "sustained" / "malloc-point.sh").read_text()
+        result = subprocess.run(["bash", "-s"], input=stubs + guest, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        attach = checker.malloc_points.sections(result.stdout)["attach"]
+        return attach, sent.read_text() if sent.exists() else ""
+
+    def test_the_guest_script_does_not_signal_a_bun_that_would_die_of_it(self):
+        attach, sent = self.run_guest_signal_point("0000000180004002", "")
+        self.assertIn("exit 3", attach)
+        self.assertIn("does not catch SIGUSR2", attach)
+        self.assertEqual(sent, "")
+
+    def test_the_guest_script_gives_up_when_bun_never_logs_its_point(self):
+        attach, sent = self.run_guest_signal_point("0000000000004a02", "bun: something else")
+        self.assertEqual(sent.strip(), "-USR2 4242")
+        self.assertIn("exit 124", attach)
+
+    def test_the_guest_script_reports_bun_s_line_once_it_appears(self):
+        line = "bun: malloc point on SIGUSR2: malloc_stats above, malloc_trim took 3 ms, released memory: yes"
+        attach, sent = self.run_guest_signal_point("0000000000004a02", line)
+        self.assertEqual(sent.strip(), "-USR2 4242")
+        self.assertIn(line, attach)
+        self.assertIn("exit 0", attach)
+
+    def test_a_signal_point_excuses_no_failure(self):
+        # SIGUSR2 doesn't stop Bun the way a gdb attach does.
+        self.point(report=SIGNAL_REPORT, after="node-slow-fsync-3")
+        failures = [{"number": "1", "ts": 1794571200 + 1, "check": "agent-loop-turn", "detail": "slow"}]
+        excused = checker.malloc_points.excuse(failures, checker.malloc_points.read(self.evidence))
+        self.assertEqual(excused[0].get("disposition", "open"), "open")
+
+    def test_a_bun_that_does_not_catch_sigusr2_is_not_sent_it(self):
+        # SIGUSR2's default action ends the process: an older Bun, say mid
+        # upgrade walk, must not get it.
+        import re
+        import subprocess
+        guest = (Path(__file__).parent / "sustained" / "malloc-point.sh").read_text()
+        function = re.search(r"^catches_usr2\(\) \{\n.*?^\}\n", guest, re.S | re.M).group(0)
+        status = Path(self.temp.name) / "status"
+        for caught, expected in (("0000000000004a02", 0), ("0000000180004002", 1), ("0000000000000800", 0)):
+            status.write_text(f"Name:\tbun\nSigCgt:\t{caught}\n")
+            result = subprocess.run(["bash", "-c", function + 'catches_usr2 "$1"', "_", str(status)], timeout=30)
+            self.assertEqual(result.returncode, expected, caught)
+        status.write_text("Name:\tbun\n")
+        self.assertEqual(subprocess.run(["bash", "-c", function + 'catches_usr2 "$1"', "_", str(status)],
+                                        timeout=30).returncode, 1)
+        subprocess.run(["bash", "-n", str(Path(__file__).parent / "sustained" / "malloc-point.sh")], check=True)
+
+    def test_a_slow_fsync_hold_takes_a_signal_point_before_its_settle(self):
+        script = (Path(__file__).parent / "qualify-sustained.sh").read_text()
+        slot = script[script.index("\nslot_node_fault() {"):]
+        slot = slot[:slot.index("\n}\n")]
+        removed = slot.index('node_fault_script "$kind" stop')
+        point = slot.index('malloc_point_after "$node" "node-$kind-$node_fault_index"')
+        self.assertLess(removed, point)
+        self.assertLess(point, slot.index('settle "fault:node-$kind"'))
+        self.assertIn('[ "$kind" != slow-fsync ] ||', slot[removed:point + 80])
+        function = script[script.index("malloc_point_after() {"):]
+        function = function[:function.index("\n}\n")]
+        self.assertIn("malloc_via=signal", function)
+        self.assertIn("--after", function)
+        # The record says once per run that the harness trimmed the throttled
+        # node, as install_gdb does for the day tier's points (#2946 review).
+        self.assertIn("meta deviations+", function)
+        self.assertIn('[ "$malloc_after_recorded" = true ] ||', function)
+        self.assertIn("malloc_after_recorded=false", script)
 
     def due(self, now, warm=("rb-a-1", "rb-a-2", "rb-a-3")):
         state = checker.load_state(self.evidence)
@@ -3309,7 +3581,7 @@ class MallocPoints(Evidence):
         self.point()
         text = "\n".join(checker.malloc_points.section(self.evidence))
         self.assertIn("## malloc_stats and malloc_trim", text)
-        self.assertIn("| rb-a-2 | 6 | 1813 | 2026-11-13 12:00:00 | 2.5 s | 265.4 | 175.8 | 89.6 | 89.9 → 39.1 | "
+        self.assertIn("| rb-a-2 | hour 6 | gdb | 1813 | 2026-11-13 12:00:00 | 2.5 s | 265.4 | 175.8 | 89.6 | 89.9 → 39.1 | "
                       "87.8 → 48.8 | 107.8 | 181.2 |", text)
         self.assertIn("- rb-a-2, hour 6: arena 0 57.2 of 89.9 MiB in use; arena 1 47.7 of 87.8 MiB in use", text)
 
@@ -3327,7 +3599,7 @@ class MallocPoints(Evidence):
 
     def test_a_run_whose_only_failure_is_an_attach_renders_pass(self):
         Record.write_run(self, failures=["agent loop turn over budget"])
-        row = dict(node="rb-a-2", hour=6, pid=1, attach_start=NOW + 90, attach_end=NOW + 92, gdb_exit=0,
+        row = dict(node="rb-a-2", hour=6, pid=1, attach_start=NOW + 90, attach_end=NOW + 92, exit=0, via="gdb",
                    before={}, after={}, arenas=[], system_bytes=None, in_use_bytes=None)
         checker.malloc_points.append(self.evidence, row)
         record = self.evidence / "record.md"

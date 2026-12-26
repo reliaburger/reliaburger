@@ -55,6 +55,8 @@ fn routes(entries: &[(&str, &str)]) -> Arc<RwLock<RoutingTable>> {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
     }
@@ -184,7 +186,7 @@ async fn leaf_without_sni(address: SocketAddr) -> Vec<u8> {
 }
 
 async fn handshake(address: SocketAddr, host: &str, send_sni: bool) -> Vec<u8> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(reliaburger::tls_provider::ring());
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .unwrap()

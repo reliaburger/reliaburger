@@ -1,0 +1,1326 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1324" viewBox="0 0 1400 1324" font-family="monospace" font-size="11">
+<rect width="100%" height="100%" fill="#fbfbf6"/>
+<text x="700.0" y="20" text-anchor="middle" font-size="15">v0.3.3: host jobs, Bun only, on-CPU</text>
+<text x="10" y="40" font-size="11">total 4,705 samples; frames under 0.2% hidden; hover for detail</text>
+<g><title>all (4,705 samples, 100.00%)</title><rect x="10.0" y="1298" width="1379.5" height="15" fill="rgb(254,101,73)" rx="1"/>
+<text x="12.0" y="1310">all</text>
+</g>
+<g><title>rb-bun (12 samples, 0.26%)</title><rect x="10.3" y="1282" width="3.0" height="15" fill="rgb(228,88,48)" rx="1"/>
+</g>
+<g><title>[libc.so.6] (12 samples, 0.26%)</title><rect x="10.3" y="1266" width="3.0" height="15" fill="rgb(230,86,47)" rx="1"/>
+</g>
+<g><title>[libc.so.6] (12 samples, 0.26%)</title><rect x="10.3" y="1250" width="3.0" height="15" fill="rgb(230,86,47)" rx="1"/>
+</g>
+<g><title>&lt;std::sys::thread::unix::Thread&gt;::new::thread_start (12 samples, 0.26%)</title><rect x="10.3" y="1234" width="3.0" height="15" fill="rgb(227,110,69)" rx="1"/>
+</g>
+<g><title>&lt;std::thread::lifecycle::spawn_unchecked&lt;&lt;rayon_core::registry::DefaultSpawn as rayon_core::registry::ThreadSpawn&gt;::spawn::{closure}, ()&gt;::{closure} as core::ops::function::FnOnce&lt;()&gt;&gt;::call_once::{shim} (12 samples, 0.26%)</title><rect x="10.3" y="1218" width="3.0" height="15" fill="rgb(208,120,70)" rx="1"/>
+</g>
+<g><title>std::sys::backtrace::__rust_begin_short_backtrace&lt;&lt;rayon_core::registry::DefaultSpawn as rayon_core::registry::ThreadSpawn&gt;::spawn::{closure}, ()&gt; (12 samples, 0.26%)</title><rect x="10.3" y="1202" width="3.0" height="15" fill="rgb(212,133,78)" rx="1"/>
+</g>
+<g><title>&lt;rayon_core::registry::ThreadBuilder&gt;::run (12 samples, 0.26%)</title><rect x="10.3" y="1186" width="3.0" height="15" fill="rgb(219,180,78)" rx="1"/>
+</g>
+<g><title>&lt;rayon_core::registry::WorkerThread&gt;::wait_until_cold (12 samples, 0.26%)</title><rect x="10.3" y="1170" width="3.0" height="15" fill="rgb(243,126,75)" rx="1"/>
+</g>
+<g><title>tokio-rt-worker (4,692 samples, 99.72%)</title><rect x="13.8" y="1282" width="1375.7" height="15" fill="rgb(222,138,68)" rx="1"/>
+<text x="15.8" y="1294">tokio-rt-worker</text>
+</g>
+<g><title>[libc.so.6] (4,692 samples, 99.72%)</title><rect x="13.8" y="1266" width="1375.7" height="15" fill="rgb(230,86,47)" rx="1"/>
+<text x="15.8" y="1278">[libc.so.6]</text>
+</g>
+<g><title>[libc.so.6] (4,692 samples, 99.72%)</title><rect x="13.8" y="1250" width="1375.7" height="15" fill="rgb(230,86,47)" rx="1"/>
+<text x="15.8" y="1262">[libc.so.6]</text>
+</g>
+<g><title>&lt;std::sys::thread::unix::Thread&gt;::new::thread_start (4,692 samples, 99.72%)</title><rect x="13.8" y="1234" width="1375.7" height="15" fill="rgb(227,110,69)" rx="1"/>
+<text x="15.8" y="1246">&lt;std::sys::thread::unix::Thread&gt;::new::thread_start</text>
+</g>
+<g><title>&lt;std::thread::lifecycle::spawn_unchecked&lt;&lt;tokio::runtime::blocking::pool::Spawner&gt;::spawn_thread::{closure}, ()&gt;::{closure} as core::ops::function::FnOnce&lt;()&gt;&gt;::call_once::{shim} (4,692 samples, 99.72%)</title><rect x="13.8" y="1218" width="1375.7" height="15" fill="rgb(239,130,75)" rx="1"/>
+<text x="15.8" y="1230">&lt;std::thread::lifecycle::spawn_unchecked&lt;&lt;tokio::runtime::blocking::pool::Spawner&gt;::spawn_thread::{closure}, ()&gt;::{closure} as core::ops::function::FnOnce&lt;()&gt;&gt;::call_once::{shim}</text>
+</g>
+<g><title>std::sys::backtrace::__rust_begin_short_backtrace&lt;&lt;tokio::runtime::blocking::pool::Spawner&gt;::spawn_thread::{closure}, ()&gt; (4,692 samples, 99.72%)</title><rect x="13.8" y="1202" width="1375.7" height="15" fill="rgb(215,116,49)" rx="1"/>
+<text x="15.8" y="1214">std::sys::backtrace::__rust_begin_short_backtrace&lt;&lt;tokio::runtime::blocking::pool::Spawner&gt;::spawn_thread::{closure}, ()&gt;</text>
+</g>
+<g><title>tokio::runtime::task::raw::poll&lt;tokio::runtime::blocking::task::BlockingTask&lt;&lt;reliaburger::grill::process_control::ProcessControl&gt;::run&lt;reliaburger::grill::process_owner::OwnerRecord, &lt;reliaburger::grill::process_control::ProcessControl&gt;::status::{closure}::{closure}&gt;::{closure}::{closure}&gt;, tokio::runtime::blocking::schedule::BlockingSchedule&gt; (15 samples, 0.32%)</title><rect x="20.0" y="1186" width="3.9" height="15" fill="rgb(242,154,47)" rx="1"/>
+</g>
+<g><title>&lt;reliaburger::grill::process_control::ProcessControl&gt;::inspect_status (15 samples, 0.32%)</title><rect x="20.0" y="1170" width="3.9" height="15" fill="rgb(248,190,64)" rx="1"/>
+</g>
+<g><title>tokio::runtime::task::raw::poll&lt;tokio::runtime::blocking::task::BlockingTask&lt;reliaburger::bun::task_ledger::commit::{closure}::{closure}&gt;, tokio::runtime::blocking::schedule::BlockingSchedule&gt; (18 samples, 0.38%)</title><rect x="25.0" y="1186" width="4.8" height="15" fill="rgb(245,116,69)" rx="1"/>
+</g>
+<g><title>&lt;reliaburger::bun::task_ledger::Ledger&gt;::flush (18 samples, 0.38%)</title><rect x="25.0" y="1170" width="4.8" height="15" fill="rgb(233,107,49)" rx="1"/>
+</g>
+<g><title>&lt;reliaburger::bun::task_result_index::TaskResultIndex&gt;::put (11 samples, 0.23%)</title><rect x="25.0" y="1154" width="2.7" height="15" fill="rgb(245,153,59)" rx="1"/>
+</g>
+<g><title>tokio::runtime::task::raw::poll&lt;tokio::runtime::blocking::task::BlockingTask&lt;tokio::runtime::scheduler::multi_thread::worker::maybe_move_runtime::{closure}::{closure}&gt;, tokio::runtime::blocking::schedule::BlockingSchedule&gt; (4,636 samples, 98.53%)</title><rect x="30.2" y="1186" width="1359.3" height="15" fill="rgb(246,100,46)" rx="1"/>
+<text x="32.2" y="1198">tokio::runtime::task::raw::poll&lt;tokio::runtime::blocking::task::BlockingTask&lt;tokio::runtime::scheduler::multi_thread::worker::maybe_move_runtime::{closure}::{closure}&gt;, tokio::runtime::blocking::schedule:..</text>
+</g>
+<g><title>tokio::runtime::scheduler::multi_thread::worker::run (4,636 samples, 98.53%)</title><rect x="30.2" y="1170" width="1359.3" height="15" fill="rgb(239,181,53)" rx="1"/>
+<text x="32.2" y="1182">tokio::runtime::scheduler::multi_thread::worker::run</text>
+</g>
+<g><title>&lt;std::sys::pal::unix::time::Timespec&gt;::now (13 samples, 0.28%)</title><rect x="30.2" y="1154" width="3.3" height="15" fill="rgb(242,186,69)" rx="1"/>
+</g>
+<g><title>clock_gettime (13 samples, 0.28%)</title><rect x="30.2" y="1138" width="3.3" height="15" fill="rgb(250,109,71)" rx="1"/>
+</g>
+<g><title>__kernel_clock_gettime (12 samples, 0.26%)</title><rect x="30.2" y="1122" width="3.0" height="15" fill="rgb(212,96,46)" rx="1"/>
+</g>
+<g><title>[[vdso]] (12 samples, 0.26%)</title><rect x="30.2" y="1106" width="3.0" height="15" fill="rgb(251,141,63)" rx="1"/>
+</g>
+<g><title>&lt;tokio::runtime::scheduler::multi_thread::worker::Context&gt;::park_internal (349 samples, 7.42%)</title><rect x="34.6" y="1154" width="101.9" height="15" fill="rgb(220,120,50)" rx="1"/>
+<text x="36.6" y="1166">&lt;tokio::runti..</text>
+</g>
+<g><title>&lt;parking_lot::condvar::Condvar&gt;::wait_until_internal (43 samples, 0.91%)</title><rect x="36.1" y="1138" width="12.1" height="15" fill="rgb(225,80,57)" rx="1"/>
+</g>
+<g><title>syscall (43 samples, 0.91%)</title><rect x="36.1" y="1122" width="12.1" height="15" fill="rgb(217,175,75)" rx="1"/>
+</g>
+<g><title>el0t_64_sync (39 samples, 0.83%)</title><rect x="36.1" y="1106" width="10.9" height="15" fill="rgb(235,98,63)" rx="1"/>
+</g>
+<g><title>el0t_64_sync_handler (39 samples, 0.83%)</title><rect x="36.1" y="1090" width="10.9" height="15" fill="rgb(220,85,42)" rx="1"/>
+</g>
+<g><title>el0_svc (39 samples, 0.83%)</title><rect x="36.1" y="1074" width="10.9" height="15" fill="rgb(215,151,76)" rx="1"/>
+</g>
+<g><title>do_el0_svc (31 samples, 0.66%)</title><rect x="36.1" y="1058" width="8.6" height="15" fill="rgb(218,174,40)" rx="1"/>
+</g>
+<g><title>el0_svc_common.constprop.0 (31 samples, 0.66%)</title><rect x="36.1" y="1042" width="8.6" height="15" fill="rgb(230,117,62)" rx="1"/>
+</g>
+<g><title>invoke_syscall (30 samples, 0.64%)</title><rect x="36.1" y="1026" width="8.3" height="15" fill="rgb(247,138,71)" rx="1"/>
+</g>
+<g><title>__arm64_sys_futex (28 samples, 0.60%)</title><rect x="36.1" y="1010" width="7.7" height="15" fill="rgb(210,125,77)" rx="1"/>
+</g>
+<g><title>do_futex (28 samples, 0.60%)</title><rect x="36.1" y="994" width="7.7" height="15" fill="rgb(228,138,51)" rx="1"/>
+</g>
+<g><title>futex_wait (27 samples, 0.57%)</title><rect x="36.1" y="978" width="7.4" height="15" fill="rgb(215,163,77)" rx="1"/>
+</g>
+<g><title>__futex_wait (26 samples, 0.55%)</title><rect x="36.1" y="962" width="7.1" height="15" fill="rgb(213,123,55)" rx="1"/>
+</g>
+<g><title>futex_wait_queue (24 samples, 0.51%)</title><rect x="36.1" y="946" width="6.5" height="15" fill="rgb(253,105,54)" rx="1"/>
+</g>
+<g><title>schedule (21 samples, 0.45%)</title><rect x="36.4" y="930" width="5.7" height="15" fill="rgb(208,127,57)" rx="1"/>
+</g>
+<g><title>finish_task_switch.isra.0 (12 samples, 0.26%)</title><rect x="39.0" y="914" width="3.0" height="15" fill="rgb(241,109,59)" rx="1"/>
+</g>
+<g><title>&lt;tokio::runtime::time::Driver&gt;::park_internal (287 samples, 6.10%)</title><rect x="50.5" y="1138" width="83.7" height="15" fill="rgb(208,93,70)" rx="1"/>
+<text x="52.5" y="1150">&lt;tokio::ru..</text>
+</g>
+<g><title>&lt;tokio::runtime::time::Driver&gt;::park_thread_timeout (266 samples, 5.65%)</title><rect x="51.4" y="1122" width="77.5" height="15" fill="rgb(222,102,71)" rx="1"/>
+<text x="53.4" y="1134">&lt;tokio::r..</text>
+</g>
+<g><title>&lt;tokio::runtime::io::driver::Driver&gt;::turn (263 samples, 5.59%)</title><rect x="51.4" y="1106" width="76.6" height="15" fill="rgb(216,120,50)" rx="1"/>
+<text x="53.4" y="1118">&lt;tokio::r..</text>
+</g>
+<g><title>&lt;mio::poll::Poll&gt;::poll (251 samples, 5.33%)</title><rect x="51.4" y="1090" width="73.1" height="15" fill="rgb(210,93,48)" rx="1"/>
+<text x="53.4" y="1102">&lt;mio::pol..</text>
+</g>
+<g><title>epoll_pwait (250 samples, 5.31%)</title><rect x="51.6" y="1074" width="72.8" height="15" fill="rgb(243,128,53)" rx="1"/>
+<text x="53.6" y="1086">epoll_pwait</text>
+</g>
+<g><title>el0t_64_sync (235 samples, 4.99%)</title><rect x="52.2" y="1058" width="68.4" height="15" fill="rgb(235,98,63)" rx="1"/>
+<text x="54.2" y="1070">el0t_64_..</text>
+</g>
+<g><title>el0t_64_sync_handler (235 samples, 4.99%)</title><rect x="52.2" y="1042" width="68.4" height="15" fill="rgb(220,85,42)" rx="1"/>
+<text x="54.2" y="1054">el0t_64_..</text>
+</g>
+<g><title>el0_svc (233 samples, 4.95%)</title><rect x="52.8" y="1026" width="67.8" height="15" fill="rgb(215,151,76)" rx="1"/>
+<text x="54.8" y="1038">el0_svc</text>
+</g>
+<g><title>do_el0_svc (214 samples, 4.55%)</title><rect x="52.8" y="1010" width="62.3" height="15" fill="rgb(218,174,40)" rx="1"/>
+<text x="54.8" y="1022">do_el0_..</text>
+</g>
+<g><title>el0_svc_common.constprop.0 (214 samples, 4.55%)</title><rect x="52.8" y="994" width="62.3" height="15" fill="rgb(230,117,62)" rx="1"/>
+<text x="54.8" y="1006">el0_svc..</text>
+</g>
+<g><title>get_random_u16 (11 samples, 0.23%)</title><rect x="52.8" y="978" width="2.7" height="15" fill="rgb(231,186,69)" rx="1"/>
+</g>
+<g><title>invoke_syscall (202 samples, 4.29%)</title><rect x="56.0" y="978" width="58.7" height="15" fill="rgb(247,138,71)" rx="1"/>
+<text x="58.0" y="990">invoke..</text>
+</g>
+<g><title>__arm64_sys_epoll_pwait (197 samples, 4.19%)</title><rect x="56.0" y="962" width="57.3" height="15" fill="rgb(219,132,75)" rx="1"/>
+<text x="58.0" y="974">__arm6..</text>
+</g>
+<g><title>do_epoll_pwait.part.0 (195 samples, 4.14%)</title><rect x="56.0" y="946" width="56.7" height="15" fill="rgb(229,140,76)" rx="1"/>
+<text x="58.0" y="958">do_epo..</text>
+</g>
+<g><title>do_epoll_wait (194 samples, 4.12%)</title><rect x="56.3" y="930" width="56.4" height="15" fill="rgb(233,199,47)" rx="1"/>
+<text x="58.3" y="942">do_epo..</text>
+</g>
+<g><title>ep_poll (184 samples, 3.91%)</title><rect x="58.7" y="914" width="53.5" height="15" fill="rgb(219,115,44)" rx="1"/>
+<text x="60.7" y="926">ep_poll</text>
+</g>
+<g><title>ep_send_events (31 samples, 0.66%)</title><rect x="59.3" y="898" width="8.6" height="15" fill="rgb(219,167,65)" rx="1"/>
+</g>
+<g><title>schedule_hrtimeout_range (137 samples, 2.91%)</title><rect x="68.7" y="898" width="39.7" height="15" fill="rgb(209,134,70)" rx="1"/>
+<text x="70.7" y="910">sche..</text>
+</g>
+<g><title>schedule_hrtimeout_range_clock (136 samples, 2.89%)</title><rect x="69.0" y="882" width="39.4" height="15" fill="rgb(238,118,42)" rx="1"/>
+<text x="71.0" y="894">sche..</text>
+</g>
+<g><title>schedule (131 samples, 2.78%)</title><rect x="70.4" y="866" width="37.9" height="15" fill="rgb(208,127,57)" rx="1"/>
+<text x="72.4" y="878">sch..</text>
+</g>
+<g><title>__schedule (30 samples, 0.64%)</title><rect x="70.7" y="850" width="8.3" height="15" fill="rgb(209,168,45)" rx="1"/>
+</g>
+<g><title>finish_task_switch.isra.0 (30 samples, 0.64%)</title><rect x="70.7" y="834" width="8.3" height="15" fill="rgb(241,109,59)" rx="1"/>
+</g>
+<g><title>finish_task_switch.isra.0 (100 samples, 2.13%)</title><rect x="79.5" y="850" width="28.8" height="15" fill="rgb(241,109,59)" rx="1"/>
+<text x="81.5" y="862">fi..</text>
+</g>
+<g><title>&lt;tokio::time::clock::Clock&gt;::now (15 samples, 0.32%)</title><rect x="130.0" y="1122" width="3.9" height="15" fill="rgb(235,115,54)" rx="1"/>
+</g>
+<g><title>&lt;std::time::Instant&gt;::elapsed (12 samples, 0.26%)</title><rect x="130.5" y="1106" width="3.0" height="15" fill="rgb(236,106,66)" rx="1"/>
+</g>
+<g><title>&lt;std::sys::pal::unix::time::Timespec&gt;::now (12 samples, 0.26%)</title><rect x="130.5" y="1090" width="3.0" height="15" fill="rgb(242,186,69)" rx="1"/>
+</g>
+<g><title>clock_gettime (12 samples, 0.26%)</title><rect x="130.5" y="1074" width="3.0" height="15" fill="rgb(250,109,71)" rx="1"/>
+</g>
+<g><title>__kernel_clock_gettime (10 samples, 0.21%)</title><rect x="130.5" y="1058" width="2.4" height="15" fill="rgb(212,96,46)" rx="1"/>
+</g>
+<g><title>[[vdso]] (10 samples, 0.21%)</title><rect x="130.5" y="1042" width="2.4" height="15" fill="rgb(251,141,63)" rx="1"/>
+</g>
+<g><title>&lt;tokio::runtime::scheduler::multi_thread::worker::Context&gt;::run_task (4,236 samples, 90.03%)</title><rect x="137.0" y="1154" width="1241.9" height="15" fill="rgb(250,151,44)" rx="1"/>
+<text x="139.0" y="1166">&lt;tokio::runtime::scheduler::multi_thread::worker::Context&gt;::run_task</text>
+</g>
+<g><title>&lt;parking_lot::condvar::Condvar&gt;::notify_one_slow (30 samples, 0.64%)</title><rect x="137.0" y="1138" width="8.3" height="15" fill="rgb(205,97,78)" rx="1"/>
+</g>
+<g><title>syscall (25 samples, 0.53%)</title><rect x="138.5" y="1122" width="6.8" height="15" fill="rgb(217,175,75)" rx="1"/>
+</g>
+<g><title>el0t_64_sync (21 samples, 0.45%)</title><rect x="138.5" y="1106" width="5.7" height="15" fill="rgb(235,98,63)" rx="1"/>
+</g>
+<g><title>el0t_64_sync_handler (21 samples, 0.45%)</title><rect x="138.5" y="1090" width="5.7" height="15" fill="rgb(220,85,42)" rx="1"/>
+</g>
+<g><title>el0_svc (21 samples, 0.45%)</title><rect x="138.5" y="1074" width="5.7" height="15" fill="rgb(215,151,76)" rx="1"/>
+</g>
+<g><title>do_el0_svc (15 samples, 0.32%)</title><rect x="138.5" y="1058" width="3.9" height="15" fill="rgb(218,174,40)" rx="1"/>
+</g>
+<g><title>el0_svc_common.constprop.0 (15 samples, 0.32%)</title><rect x="138.5" y="1042" width="3.9" height="15" fill="rgb(230,117,62)" rx="1"/>
+</g>
+<g><title>invoke_syscall (15 samples, 0.32%)</title><rect x="138.5" y="1026" width="3.9" height="15" fill="rgb(247,138,71)" rx="1"/>
+</g>
+<g><title>__arm64_sys_futex (15 samples, 0.32%)</title><rect x="138.5" y="1010" width="3.9" height="15" fill="rgb(210,125,77)" rx="1"/>
+</g>
+<g><title>do_futex (15 samples, 0.32%)</title><rect x="138.5" y="994" width="3.9" height="15" fill="rgb(228,138,51)" rx="1"/>
+</g>
+<g><title>futex_wake (14 samples, 0.30%)</title><rect x="138.5" y="978" width="3.6" height="15" fill="rgb(209,132,55)" rx="1"/>
+</g>
+<g><title>wake_up_q (12 samples, 0.26%)</title><rect x="138.8" y="962" width="3.0" height="15" fill="rgb(247,163,52)" rx="1"/>
+</g>
+<g><title>try_to_wake_up (11 samples, 0.23%)</title><rect x="139.1" y="946" width="2.7" height="15" fill="rgb(214,105,74)" rx="1"/>
+</g>
+<g><title>tokio::runtime::task::raw::poll&lt;&lt;reliaburger::bun::task_executor::TaskPool&lt;reliaburger::bun::task_array_node::NodeRunner&gt;&gt;::resume_chunk_streaming::{closure}::{closure}, alloc::sync::Arc&lt;tokio::runtime::scheduler::multi_thread::handle::Handle&gt;&gt; (3,628 samples, 77.11%)</title><rect x="150.8" y="1138" width="1063.6" height="15" fill="rgb(238,196,52)" rx="1"/>
+<text x="152.8" y="1150">tokio::runtime::task::raw::poll&lt;&lt;reliaburger::bun::task_executor::TaskPool&lt;reliaburger::bun::task_array_node::NodeRunner&gt;&gt;::resume_chunk_streaming::{closure}::..</text>
+</g>
+<g><title>&lt;reliaburger::bun::task_executor::TaskPool&lt;reliaburger::bun::task_array_node::NodeRunner&gt;&gt;::resume_chunk_streaming::{closure}::{closure} (3,521 samples, 74.84%)</title><rect x="150.8" y="1122" width="1032.2" height="15" fill="rgb(232,190,66)" rx="1"/>
+<text x="152.8" y="1134">&lt;reliaburger::bun::task_executor::TaskPool&lt;reliaburger::bun::task_array_node::NodeRunner&gt;&gt;::resume_chunk_streaming::{closure}::{closure}</text>
+</g>
+<g><title>&lt;alloc::raw_vec::RawVecInner&lt;_&gt;&gt;::reserve::do_reserve_and_handle&lt;alloc::alloc::Global&gt; (10 samples, 0.21%)</title><rect x="152.3" y="1106" width="2.4" height="15" fill="rgb(222,140,71)" rx="1"/>
+</g>
+<g><title>&lt;reliaburger::bun::task_executor::TaskPool&lt;reliaburger::bun::task_array_node::NodeRunner&gt;&gt;::resume_chunk_streaming::{closure}::{closure} (32 samples, 0.68%)</title><rect x="155.2" y="1106" width="8.9" height="15" fill="rgb(232,190,66)" rx="1"/>
+</g>
+<g><title>&lt;reliaburger::bun::task_runtime::OwnedRunner&lt;reliaburger::grill::AnyGrill&gt; as reliaburger::bun::task_executor::TaskRunner&gt;::run::{closure} (3,356 samples, 71.33%)</title><rect x="164.6" y="1106" width="983.8" height="15" fill="rgb(229,155,44)" rx="1"/>
+<text x="166.6" y="1118">&lt;reliaburger::bun::task_runtime::OwnedRunner&lt;reliaburger::grill::AnyGrill&gt; as reliaburger::bun::task_executor::TaskRunner&gt;::run::{closure}</text>
+</g>
+<g><title>&lt;reliaburger::bun::reusable_executor::pool::ReusablePool&lt;reliaburger::grill::AnyGrill&gt;&gt;::run&lt;&lt;reliaburger::bun::task_runtime::OwnedRunner&lt;reliaburger::grill::AnyGrill&gt;&gt;::resolve_template::{closure}, &lt;reliaburger::bun::task_runtime::OwnedRunner&lt;reliaburger::grill::AnyGrill&gt; as reliaburger::bun::task_executor::TaskRunner&gt;::run::{closure}::{closure}&gt;::{closure} (3,315 samples, 70.46%)</title><rect x="165.2" y="1090" width="971.8" height="15" fill="rgb(224,188,71)" rx="1"/>
+<text x="167.2" y="1102">&lt;reliaburger::bun::reusable_executor::pool::ReusablePool&lt;reliaburger::grill::AnyGrill&gt;&gt;::run&lt;&lt;reliaburger::bun::task_runtime::OwnedRunner&lt;reliabu..</text>
+</g>
+<g><title>&lt;alloc::collections::btree::map::BTreeMap&lt;_, _, _&gt; as core::clone::Clone&gt;::clone::clone_subtree&lt;alloc::string::String, alloc::string::String, alloc::alloc::Global&gt; (28 samples, 0.60%)</title><rect x="165.2" y="1074" width="7.7" height="15" fill="rgb(252,139,78)" rx="1"/>
+</g>
+<g><title>&lt;alloc::string::String as core::clone::Clone&gt;::clone (23 samples, 0.49%)</title><rect x="166.3" y="1058" width="6.2" height="15" fill="rgb(222,176,41)" rx="1"/>
+</g>
+<g><title>malloc (18 samples, 0.38%)</title><rect x="167.5" y="1042" width="4.8" height="15" fill="rgb(212,162,62)" rx="1"/>
+</g>
+<g><title>[libc.so.6] (10 samples, 0.21%)</title><rect x="167.5" y="1026" width="2.4" height="15" fill="rgb(230,86,47)" rx="1"/>
+</g>
+<g><title>&lt;alloc::collections::btree::map::BTreeMap&lt;alloc::string::String, reliaburger::config::types::EnvValue&gt;&gt;::insert (15 samples, 0.32%)</title><rect x="174.3" y="1074" width="3.9" height="15" fill="rgb(233,144,76)" rx="1"/>
+</g>
+<g><title>&lt;alloc::string::String as core::clone::Clone&gt;::clone (24 samples, 0.51%)</title><rect x="178.7" y="1074" width="6.5" height="15" fill="rgb(222,176,41)" rx="1"/>
+</g>
+<g><title>malloc (14 samples, 0.30%)</title><rect x="181.3" y="1058" width="3.6" height="15" fill="rgb(212,162,62)" rx="1"/>
+</g>
+<g><title>&lt;core::iter::adapters::map::Map&lt;alloc::collections::btree::map::IntoIter&lt;alloc::string::String, alloc::string::String&gt;, &lt;reliaburger::bun::reusable_executor::pool::ReusablePool&lt;reliaburger::grill::AnyGrill&gt;&gt;::run&lt;&lt;reliaburger::bun::task_runtime::OwnedRunner&lt;reliaburger::grill::AnyGrill&gt;&gt;::resolve_template::{closure}, &lt;reliaburger::bun::task_runtime::OwnedRunner&lt;reliaburger::grill::AnyGrill&gt; as reliaburger::bun::task_executor::TaskRunner&gt;::run::{closure}::{closure}&gt;::{closure}::{closure}&gt; as core::iter::traits::iterator::Iterator&gt;::collect&lt;alloc::vec::Vec&lt;alloc::string::String&gt;&gt; (101 samples, 2.15%)</title><rect x="186.6" y="1074" width="29.1" height="15" fill="rgb(234,174,68)" rx="1"/>
+<text x="188.6" y="1086">&lt;c..</text>
+</g>
+<g><title>&lt;core::iter::adapters::map::Map&lt;alloc::collections::btree::map::IntoIter&lt;alloc::string::String, alloc::string::String&gt;, &lt;reliaburger::bun::reusable_executor::pool::ReusablePool&lt;reliaburger::grill::AnyGrill&gt;&gt;::run&lt;&lt;reliaburger::bun::task_runtime::OwnedRunner&lt;reliaburger::grill::AnyGrill&gt;&gt;::resolve_template::{closure}, &lt;reliaburger::bun::task_runtime::OwnedRunner&lt;reliaburger::grill::AnyGrill&gt; as reliaburger::bun::task_executor::TaskRunner&gt;::run::{closure}::{closure}&gt;::{closure}::{closure}&gt; as core::iter::traits::iterator::Iterator&gt;::collect&lt;alloc::vec::Vec&lt;alloc::string::String&gt;&gt; (14 samples, 0.30%)</title><rect x="187.7" y="1058" width="3.6" height="15" fill="rgb(234,174,68)" rx="1"/>
+</g>
+<g><title>alloc::fmt::format::format_inner (67 samples, 1.42%)</title><rect x="192.1" y="1058" width="19.2" height="15" fill="rgb(243,186,56)" rx="1"/>
+</g>
+<g><title>core::fmt::write (64 samples, 1.36%)</title><rect x="192.7" y="1042" width="18.3" height="15" fill="rgb(210,107,49)" rx="1"/>
+</g>
+<g><title>&lt;alloc::string::String as core::fmt::Write&gt;::write_str (50 samples, 1.06%)</title><rect x="193.9" y="1026" width="14.2" height="15" fill="rgb(253,112,59)" rx="1"/>
+</g>
+<g><title>&lt;alloc::raw_vec::RawVecInner&lt;_&gt;&gt;::reserve::do_reserve_and_handle&lt;alloc::alloc::Global&gt; (36 samples, 0.77%)</title><rect x="193.9" y="1010" width="10.1" height="15" fill="rgb(222,140,71)" rx="1"/>
+</g>
+<g><title>&lt;alloc::raw_vec::RawVecInner&gt;::finish_grow (29 samples, 0.62%)</title><rect x="194.2" y="994" width="8.0" height="15" fill="rgb(217,142,46)" rx="1"/>
+</g>
+<g><title>realloc (20 samples, 0.43%)</title><rect x="196.5" y="978" width="5.4" height="15" fill="rgb(246,113,67)" rx="1"/>
+</g>
+<g><title>[libc.so.6] (15 samples, 0.32%)</title><rect x="196.5" y="962" width="3.9" height="15" fill="rgb(230,86,47)" rx="1"/>
+</g>
+<g><title>[libc.so.6] (11 samples, 0.23%)</title><rect x="196.5" y="946" width="2.7" height="15" fill="rgb(230,86,47)" rx="1"/>
+</g>
+<g><title>[libc.so.6] (13 samples, 0.28%)</title><rect x="204.5" y="1010" width="3.3" height="15" fill="rgb(230,86,47)" rx="1"/>
+</g>
+<g><title>cfree (11 samples, 0.23%)</title><rect x="211.8" y="1058" width="2.7" height="15" fill="rgb(207,133,68)" rx="1"/>
+</g>
+<g><title>&lt;reliaburger::bun::execution_budget::ExecutionBudget&gt;::has_waiters (21 samples, 0.45%)</title><rect x="216.5" y="1074" width="5.7" height="15" fill="rgb(207,187,59)" rx="1"/>
+</g>
+<g><title>&lt;std::sys::pal::unix::time::Timespec&gt;::now (17 samples, 0.36%)</title><rect x="217.7" y="1058" width="4.5" height="15" fill="rgb(242,186,69)" rx="1"/>
+</g>
+<g><title>clock_gettime (17 samples, 0.36%)</title><rect x="217.7" y="1042" width="4.5" height="15" fill="rgb(250,109,71)" rx="1"/>
+</g>
+<g><title>__kernel_clock_gettime (17 samples, 0.36%)</title><rect x="217.7" y="1026" width="4.5" height="15" fill="rgb(212,96,46)" rx="1"/>
+</g>
+<g><title>[[vdso]] (17 samples, 0.36%)</title><rect x="217.7" y="1010" width="4.5" height="15" fill="rgb(251,141,63)" rx="1"/>
+</g>
+<g><title>&lt;reliaburger::bun::live_attempts::AttemptListing as core::ops::drop::Drop&gt;::drop (16 samples, 0.34%)</title><rect x="222.6" y="1074" width="4.2" height="15" fill="rgb(245,135,75)" rx="1"/>
+</g>
+<g><title>&lt;reliaburger::bun::live_attempts::LiveAttempts&gt;::register (15 samples, 0.32%)</title><rect x="228.8" y="1074" width="3.9" height="15" fill="rgb(250,172,50)" rx="1"/>
+</g>
+<g><title>malloc (10 samples, 0.21%)</title><rect x="230.3" y="1058" width="2.4" height="15" fill="rgb(212,162,62)" rx="1"/>
+</g>
+<g><title>&lt;reliaburger::bun::reusable_executor::ExecutorKey&gt;::new (54 samples, 1.15%)</title><rect x="235.3" y="1074" width="15.3" height="15" fill="rgb(237,182,46)" rx="1"/>
+</g>
+<g><title>&lt;reliaburger::config::job::JobSpec as core::clone::Clone&gt;::clone (15 samples, 0.32%)</title><rect x="236.4" y="1058" width="3.9" height="15" fill="rgb(208,107,51)" rx="1"/>
+</g>
+<g><title>&lt;reliaburger::config::job::JobSpec as serde_core::ser::Serialize&gt;::serialize&lt;&amp;mut serde_json::ser::Serializer&lt;&amp;mut alloc::vec::Vec&lt;u8&gt;&gt;&gt; (25 samples, 0.53%)</title><rect x="240.8" y="1058" width="6.8" height="15" fill="rgb(242,136,71)" rx="1"/>
+</g>
+<g><title>&lt;reliaburger::bun::reusable_executor::pool::CommandLogs&gt;::new (28 samples, 0.60%)</title><rect x="252.3" y="1074" width="7.7" height="15" fill="rgb(228,140,43)" rx="1"/>
+</g>
+<g><title>&lt;alloc::string::String as core::clone::Clone&gt;::clone (11 samples, 0.23%)</title><rect x="252.3" y="1058" width="2.7" height="15" fill="rgb(222,176,41)" rx="1"/>
+</g>
+<g><title>&lt;reliaburger::bun::reusable_executor::pool::ReusablePool&lt;reliaburger::grill::AnyGrill&gt;&gt;::run&lt;&lt;reliaburger::bun::task_runtime::OwnedRunner&lt;reliaburger::grill::AnyGrill&gt;&gt;::resolve_template::{closure}, &lt;reliaburger::bun::task_runtime::OwnedRunner&lt;reliaburger::grill::AnyGrill&gt; as reliaburger::bun::task_executor::TaskRunner&gt;::run::{closure}::{closure}&gt;::{closure} (47 samples, 1.00%)</title><rect x="260.5" y="1074" width="13.3" height="15" fill="rgb(224,188,71)" rx="1"/>
+</g>
+<g><title>&lt;reliaburger::bun::reusable_executor::timings::Timer as core::ops::drop::Drop&gt;::drop (14 samples, 0.30%)</title><rect x="274.3" y="1074" width="3.6" height="15" fill="rgb(252,95,70)" rx="1"/>
+</g>
+<g><title>&lt;std::time::Instant&gt;::elapsed (10 samples, 0.21%)</title><rect x="274.6" y="1058" width="2.4" height="15" fill="rgb(236,106,66)" rx="1"/>
+</g>
+<g><title>&lt;std::sys::pal::unix::time::Timespec&gt;::now (10 samples, 0.21%)</title><rect x="274.6" y="1042" width="2.4" height="15" fill="rgb(242,186,69)" rx="1"/>
+</g>
+<g><title>&lt;reliaburger::bun::task_namespace::TaskNamespacePolicy&gt;::check::{closure} (511 samples, 10.86%)</title><rect x="278.4" y="1074" width="149.4" height="15" fill="rgb(234,186,44)" rx="1"/>
+<text x="280.4" y="1086">&lt;reliaburger::bun::t..</text>
+</g>
+<g><title>&lt;reliaburger::onion::ebpf::loader::ownership::Ownership&gt;::attached (320 samples, 6.80%)</title><rect x="279.5" y="1058" width="93.4" height="15" fill="rgb(236,127,75)" rx="1"/>
+<text x="281.5" y="1070">&lt;reliaburger..</text>
+</g>
+<g><title>__close (57 samples, 1.21%)</title><rect x="282.2" y="1042" width="16.2" height="15" fill="rgb(252,141,58)" rx="1"/>
+</g>
+<g><title>el0t_64_sync (50 samples, 1.06%)</title><rect x="282.5" y="1026" width="14.2" height="15" fill="rgb(235,98,63)" rx="1"/>
+</g>
+<g><title>el0t_64_sync_handler (50 samples, 1.06%)</title><rect x="282.5" y="1010" width="14.2" height="15" fill="rgb(220,85,42)" rx="1"/>
+</g>
+<g><title>el0_svc (50 samples, 1.06%)</title><rect x="282.5" y="994" width="14.2" height="15" fill="rgb(215,151,76)" rx="1"/>
+</g>
+<g><title>do_el0_svc (40 samples, 0.85%)</title><rect x="282.5" y="978" width="11.2" height="15" fill="rgb(218,174,40)" rx="1"/>
+</g>
+<g><title>el0_svc_common.constprop.0 (39 samples, 0.83%)</title><rect x="282.5" y="962" width="10.9" height="15" fill="rgb(230,117,62)" rx="1"/>
+</g>
+<g><title>invoke_syscall (36 samples, 0.77%)</title><rect x="282.8" y="946" width="10.1" height="15" fill="rgb(247,138,71)" rx="1"/>
+</g>
+<g><title>__arm64_sys_close (34 samples, 0.72%)</title><rect x="282.8" y="930" width="9.5" height="15" fill="rgb(236,146,79)" rx="1"/>
+</g>
+<g><title>__fput_sync (30 samples, 0.64%)</title><rect x="282.8" y="914" width="8.3" height="15" fill="rgb(215,173,78)" rx="1"/>
+</g>
+<g><title>__fput (27 samples, 0.57%)</title><rect x="282.8" y="898" width="7.4" height="15" fill="rgb(207,80,67)" rx="1"/>
+</g>
+<g><title>dput (10 samples, 0.21%)</title><rect x="283.4" y="882" width="2.4" height="15" fill="rgb(231,192,79)" rx="1"/>
+</g>
+<g><title>alloc::fmt::format::format_inner (10 samples, 0.21%)</title><rect x="298.9" y="1042" width="2.4" height="15" fill="rgb(243,186,56)" rx="1"/>
+</g>
+<g><title>core::fmt::write (10 samples, 0.21%)</title><rect x="298.9" y="1026" width="2.4" height="15" fill="rgb(210,107,49)" rx="1"/>
+</g>
+<g><title>reliaburger::onion::ebpf::loader::ownership::kernel::link_info (86 samples, 1.83%)</title><rect x="303.9" y="1042" width="24.7" height="15" fill="rgb(219,94,70)" rx="1"/>
+<text x="305.9" y="1054">r..</text>
+</g>
+<g><title>syscall (84 samples, 1.79%)</title><rect x="303.9" y="1026" width="24.1" height="15" fill="rgb(217,175,75)" rx="1"/>
+<text x="305.9" y="1038">s..</text>
+</g>
+<g><title>el0t_64_sync (58 samples, 1.23%)</title><rect x="303.9" y="1010" width="16.5" height="15" fill="rgb(235,98,63)" rx="1"/>
+</g>
+<g><title>el0t_64_sync_handler (58 samples, 1.23%)</title><rect x="303.9" y="994" width="16.5" height="15" fill="rgb(220,85,42)" rx="1"/>
+</g>
+<g><title>el0_svc (58 samples, 1.23%)</title><rect x="303.9" y="978" width="16.5" height="15" fill="rgb(215,151,76)" rx="1"/>
+</g>
+<g><title>do_el0_svc (43 samples, 0.91%)</title><rect x="303.9" y="962" width="12.1" height="15" fill="rgb(218,174,40)" rx="1"/>
+</g>
+<g><title>el0_svc_common.constprop.0 (42 samples, 0.89%)</title><rect x="303.9" y="946" width="11.8" height="15" fill="rgb(230,117,62)" rx="1"/>
+</g>
+<g><title>invoke_syscall (42 samples, 0.89%)</title><rect x="303.9" y="930" width="11.8" height="15" fill="rgb(247,138,71)" rx="1"/>
+</g>
+<g><title>__arm64_sys_bpf (35 samples, 0.74%)</title><rect x="303.9" y="914" width="9.8" height="15" fill="rgb(235,134,55)" rx="1"/>
+</g>
+<g><title>__sys_bpf (34 samples, 0.72%)</title><rect x="303.9" y="898" width="9.5" height="15" fill="rgb(243,86,42)" rx="1"/>
+</g>
+<g><title>bpf_obj_get_info_by_fd (29 samples, 0.62%)</title><rect x="304.8" y="882" width="8.0" height="15" fill="rgb(236,111,66)" rx="1"/>
+</g>
+<g><title>bpf_link_get_info_by_fd.isra.0 (17 samples, 0.36%)</title><rect x="305.7" y="866" width="4.5" height="15" fill="rgb(217,158,44)" rx="1"/>
+</g>
+<g><title>bpf_cgroup_link_fill_link_info (12 samples, 0.26%)</title><rect x="306.5" y="850" width="3.0" height="15" fill="rgb(233,133,75)" rx="1"/>
+</g>
+<g><title>mutex_lock (11 samples, 0.23%)</title><rect x="306.5" y="834" width="2.7" height="15" fill="rgb(249,194,54)" rx="1"/>
+</g>
+<g><title>__mutex_lock_slowpath (11 samples, 0.23%)</title><rect x="306.5" y="818" width="2.7" height="15" fill="rgb(238,88,53)" rx="1"/>
+</g>
+<g><title>mutex_spin_on_owner (10 samples, 0.21%)</title><rect x="306.5" y="802" width="2.4" height="15" fill="rgb(242,82,75)" rx="1"/>
+</g>
+<g><title>reliaburger::onion::ebpf::loader::ownership::kernel::open_link (151 samples, 3.21%)</title><rect x="329.1" y="1042" width="43.8" height="15" fill="rgb(253,148,61)" rx="1"/>
+<text x="331.1" y="1054">reli..</text>
+</g>
+<g><title>syscall (146 samples, 3.10%)</title><rect x="330.6" y="1026" width="42.3" height="15" fill="rgb(217,175,75)" rx="1"/>
+<text x="332.6" y="1038">sysc..</text>
+</g>
+<g><title>el0t_64_sync (138 samples, 2.93%)</title><rect x="330.9" y="1010" width="40.0" height="15" fill="rgb(235,98,63)" rx="1"/>
+<text x="332.9" y="1022">el0t..</text>
+</g>
+<g><title>el0t_64_sync_handler (138 samples, 2.93%)</title><rect x="330.9" y="994" width="40.0" height="15" fill="rgb(220,85,42)" rx="1"/>
+<text x="332.9" y="1006">el0t..</text>
+</g>
+<g><title>el0_svc (138 samples, 2.93%)</title><rect x="330.9" y="978" width="40.0" height="15" fill="rgb(215,151,76)" rx="1"/>
+<text x="332.9" y="990">el0_..</text>
+</g>
+<g><title>do_el0_svc (129 samples, 2.74%)</title><rect x="330.9" y="962" width="37.3" height="15" fill="rgb(218,174,40)" rx="1"/>
+<text x="332.9" y="974">do_..</text>
+</g>
+<g><title>el0_svc_common.constprop.0 (128 samples, 2.72%)</title><rect x="330.9" y="946" width="37.0" height="15" fill="rgb(230,117,62)" rx="1"/>
+<text x="332.9" y="958">el0..</text>
+</g>
+<g><title>invoke_syscall (124 samples, 2.64%)</title><rect x="332.0" y="930" width="35.9" height="15" fill="rgb(247,138,71)" rx="1"/>
+<text x="334.0" y="942">inv..</text>
+</g>
+<g><title>__arm64_sys_bpf (120 samples, 2.55%)</title><rect x="332.0" y="914" width="34.7" height="15" fill="rgb(235,134,55)" rx="1"/>
+<text x="334.0" y="926">__a..</text>
+</g>
+<g><title>__sys_bpf (115 samples, 2.44%)</title><rect x="332.6" y="898" width="33.2" height="15" fill="rgb(243,86,42)" rx="1"/>
+<text x="334.6" y="910">__s..</text>
+</g>
+<g><title>bpf_obj_get_user (110 samples, 2.34%)</title><rect x="333.5" y="882" width="31.8" height="15" fill="rgb(215,170,53)" rx="1"/>
+<text x="335.5" y="894">bp..</text>
+</g>
+<g><title>bpf_link_new_fd (33 samples, 0.70%)</title><rect x="333.5" y="866" width="9.2" height="15" fill="rgb(236,155,62)" rx="1"/>
+</g>
+<g><title>anon_inode_getfd (33 samples, 0.70%)</title><rect x="333.5" y="850" width="9.2" height="15" fill="rgb(236,123,50)" rx="1"/>
+</g>
+<g><title>__anon_inode_getfile (28 samples, 0.60%)</title><rect x="333.5" y="834" width="7.7" height="15" fill="rgb(247,188,79)" rx="1"/>
+</g>
+<g><title>alloc_file_pseudo (28 samples, 0.60%)</title><rect x="333.5" y="818" width="7.7" height="15" fill="rgb(211,172,73)" rx="1"/>
+</g>
+<g><title>alloc_file (11 samples, 0.23%)</title><rect x="333.5" y="802" width="2.7" height="15" fill="rgb(239,137,48)" rx="1"/>
+</g>
+<g><title>alloc_empty_file (11 samples, 0.23%)</title><rect x="333.5" y="786" width="2.7" height="15" fill="rgb(238,172,68)" rx="1"/>
+</g>
+<g><title>d_alloc_pseudo (13 samples, 0.28%)</title><rect x="336.7" y="802" width="3.3" height="15" fill="rgb(229,89,75)" rx="1"/>
+</g>
+<g><title>__d_alloc (13 samples, 0.28%)</title><rect x="336.7" y="786" width="3.3" height="15" fill="rgb(230,195,42)" rx="1"/>
+</g>
+<g><title>kmem_cache_alloc_lru (13 samples, 0.28%)</title><rect x="336.7" y="770" width="3.3" height="15" fill="rgb(226,86,47)" rx="1"/>
+</g>
+<g><title>user_path_at_empty (69 samples, 1.47%)</title><rect x="345.2" y="866" width="19.7" height="15" fill="rgb(208,88,40)" rx="1"/>
+<text x="347.2" y="878">u..</text>
+</g>
+<g><title>filename_lookup (58 samples, 1.23%)</title><rect x="345.2" y="850" width="16.5" height="15" fill="rgb(243,112,49)" rx="1"/>
+</g>
+<g><title>path_lookupat (56 samples, 1.19%)</title><rect x="345.2" y="834" width="15.9" height="15" fill="rgb(246,106,44)" rx="1"/>
+</g>
+<g><title>link_path_walk.part.0.constprop.0 (45 samples, 0.96%)</title><rect x="345.5" y="818" width="12.7" height="15" fill="rgb(219,167,57)" rx="1"/>
+</g>
+<g><title>inode_permission (12 samples, 0.26%)</title><rect x="345.5" y="802" width="3.0" height="15" fill="rgb(210,154,54)" rx="1"/>
+</g>
+<g><title>walk_component (19 samples, 0.40%)</title><rect x="350.8" y="802" width="5.1" height="15" fill="rgb(239,189,59)" rx="1"/>
+</g>
+<g><title>reliaburger::sesame::firewall::maps::read_firewall_state (174 samples, 3.70%)</title><rect x="376.9" y="1058" width="50.5" height="15" fill="rgb(218,117,44)" rx="1"/>
+<text x="378.9" y="1070">relia..</text>
+</g>
+<g><title>aya::sys::bpf::unit_sys_bpf (58 samples, 1.23%)</title><rect x="378.7" y="1042" width="16.5" height="15" fill="rgb(209,166,52)" rx="1"/>
+</g>
+<g><title>aya::sys::syscall (58 samples, 1.23%)</title><rect x="378.7" y="1026" width="16.5" height="15" fill="rgb(219,176,43)" rx="1"/>
+</g>
+<g><title>syscall (57 samples, 1.21%)</title><rect x="379.0" y="1010" width="16.2" height="15" fill="rgb(217,175,75)" rx="1"/>
+</g>
+<g><title>el0t_64_sync (48 samples, 1.02%)</title><rect x="379.0" y="994" width="13.6" height="15" fill="rgb(235,98,63)" rx="1"/>
+</g>
+<g><title>el0t_64_sync_handler (48 samples, 1.02%)</title><rect x="379.0" y="978" width="13.6" height="15" fill="rgb(220,85,42)" rx="1"/>
+</g>
+<g><title>el0_svc (48 samples, 1.02%)</title><rect x="379.0" y="962" width="13.6" height="15" fill="rgb(215,151,76)" rx="1"/>
+</g>
+<g><title>do_el0_svc (39 samples, 0.83%)</title><rect x="379.0" y="946" width="10.9" height="15" fill="rgb(218,174,40)" rx="1"/>
+</g>
+<g><title>el0_svc_common.constprop.0 (39 samples, 0.83%)</title><rect x="379.0" y="930" width="10.9" height="15" fill="rgb(230,117,62)" rx="1"/>
+</g>
+<g><title>invoke_syscall (37 samples, 0.79%)</title><rect x="379.3" y="914" width="10.4" height="15" fill="rgb(247,138,71)" rx="1"/>
+</g>
+<g><title>__arm64_sys_bpf (34 samples, 0.72%)</title><rect x="379.3" y="898" width="9.5" height="15" fill="rgb(235,134,55)" rx="1"/>
+</g>
+<g><title>__sys_bpf (28 samples, 0.60%)</title><rect x="379.3" y="882" width="7.7" height="15" fill="rgb(243,86,42)" rx="1"/>
+</g>
+<g><title>map_lookup_elem (22 samples, 0.47%)</title><rect x="380.2" y="866" width="6.0" height="15" fill="rgb(244,153,47)" rx="1"/>
+</g>
+<g><title>reliaburger::sesame::firewall::maps::read_cgroup_source_entry (35 samples, 0.74%)</title><rect x="396.0" y="1042" width="9.8" height="15" fill="rgb(235,158,42)" rx="1"/>
+</g>
+<g><title>aya::sys::bpf::unit_sys_bpf (34 samples, 0.72%)</title><rect x="396.0" y="1026" width="9.5" height="15" fill="rgb(209,166,52)" rx="1"/>
+</g>
+<g><title>aya::sys::syscall (32 samples, 0.68%)</title><rect x="396.6" y="1010" width="8.9" height="15" fill="rgb(219,176,43)" rx="1"/>
+</g>
+<g><title>syscall (32 samples, 0.68%)</title><rect x="396.6" y="994" width="8.9" height="15" fill="rgb(217,175,75)" rx="1"/>
+</g>
+<g><title>el0t_64_sync (28 samples, 0.60%)</title><rect x="396.6" y="978" width="7.7" height="15" fill="rgb(235,98,63)" rx="1"/>
+</g>
+<g><title>el0t_64_sync_handler (28 samples, 0.60%)</title><rect x="396.6" y="962" width="7.7" height="15" fill="rgb(220,85,42)" rx="1"/>
+</g>
+<g><title>el0_svc (27 samples, 0.57%)</title><rect x="396.9" y="946" width="7.4" height="15" fill="rgb(215,151,76)" rx="1"/>
+</g>
+<g><title>do_el0_svc (15 samples, 0.32%)</title><rect x="396.9" y="930" width="3.9" height="15" fill="rgb(218,174,40)" rx="1"/>
+</g>
+<g><title>el0_svc_common.constprop.0 (15 samples, 0.32%)</title><rect x="396.9" y="914" width="3.9" height="15" fill="rgb(230,117,62)" rx="1"/>
+</g>
+<g><title>invoke_syscall (13 samples, 0.28%)</title><rect x="397.5" y="898" width="3.3" height="15" fill="rgb(247,138,71)" rx="1"/>
+</g>
+<g><title>__arm64_sys_bpf (10 samples, 0.21%)</title><rect x="397.5" y="882" width="2.4" height="15" fill="rgb(235,134,55)" rx="1"/>
+</g>
+<g><title>__sys_bpf (10 samples, 0.21%)</title><rect x="397.5" y="866" width="2.4" height="15" fill="rgb(243,86,42)" rx="1"/>
+</g>
+<g><title>reliaburger::sesame::firewall::maps::read_firewall_action (71 samples, 1.51%)</title><rect x="406.3" y="1042" width="20.3" height="15" fill="rgb(237,100,63)" rx="1"/>
+<text x="408.3" y="1054">r..</text>
+</g>
+<g><title>aya::sys::bpf::unit_sys_bpf (68 samples, 1.45%)</title><rect x="406.3" y="1026" width="19.4" height="15" fill="rgb(209,166,52)" rx="1"/>
+<text x="408.3" y="1038">a..</text>
+</g>
+<g><title>aya::sys::syscall (66 samples, 1.40%)</title><rect x="406.8" y="1010" width="18.9" height="15" fill="rgb(219,176,43)" rx="1"/>
+</g>
+<g><title>syscall (65 samples, 1.38%)</title><rect x="407.1" y="994" width="18.6" height="15" fill="rgb(217,175,75)" rx="1"/>
+</g>
+<g><title>el0t_64_sync (56 samples, 1.19%)</title><rect x="407.1" y="978" width="15.9" height="15" fill="rgb(235,98,63)" rx="1"/>
+</g>
+<g><title>el0t_64_sync_handler (56 samples, 1.19%)</title><rect x="407.1" y="962" width="15.9" height="15" fill="rgb(220,85,42)" rx="1"/>
+</g>
+<g><title>el0_svc (56 samples, 1.19%)</title><rect x="407.1" y="946" width="15.9" height="15" fill="rgb(215,151,76)" rx="1"/>
+</g>
+<g><title>do_el0_svc (41 samples, 0.87%)</title><rect x="407.1" y="930" width="11.5" height="15" fill="rgb(218,174,40)" rx="1"/>
+</g>
+<g><title>el0_svc_common.constprop.0 (41 samples, 0.87%)</title><rect x="407.1" y="914" width="11.5" height="15" fill="rgb(230,117,62)" rx="1"/>
+</g>
+<g><title>invoke_syscall (41 samples, 0.87%)</title><rect x="407.1" y="898" width="11.5" height="15" fill="rgb(247,138,71)" rx="1"/>
+</g>
+<g><title>__arm64_sys_bpf (34 samples, 0.72%)</title><rect x="407.1" y="882" width="9.5" height="15" fill="rgb(235,134,55)" rx="1"/>
+</g>
+<g><title>__sys_bpf (30 samples, 0.64%)</title><rect x="407.4" y="866" width="8.3" height="15" fill="rgb(243,86,42)" rx="1"/>
+</g>
+<g><title>map_lookup_elem (26 samples, 0.55%)</title><rect x="407.7" y="850" width="7.1" height="15" fill="rgb(244,153,47)" rx="1"/>
+</g>
+<g><title>vmemdup_user (13 samples, 0.28%)</title><rect x="411.5" y="834" width="3.3" height="15" fill="rgb(239,84,77)" rx="1"/>
+</g>
+<g><title>&lt;std::path::Path&gt;::_join (32 samples, 0.68%)</title><rect x="428.3" y="1074" width="8.9" height="15" fill="rgb(219,156,44)" rx="1"/>
+</g>
+<g><title>&lt;alloc::raw_vec::RawVecInner&lt;_&gt;&gt;::reserve::do_reserve_and_handle&lt;alloc::alloc::Global&gt; (23 samples, 0.49%)</title><rect x="428.3" y="1058" width="6.2" height="15" fill="rgb(222,140,71)" rx="1"/>
+</g>
+<g><title>&lt;alloc::raw_vec::RawVecInner&gt;::finish_grow (20 samples, 0.43%)</title><rect x="428.8" y="1042" width="5.4" height="15" fill="rgb(217,142,46)" rx="1"/>
+</g>
+<g><title>realloc (18 samples, 0.38%)</title><rect x="428.8" y="1026" width="4.8" height="15" fill="rgb(246,113,67)" rx="1"/>
+</g>
+<g><title>[libc.so.6] (11 samples, 0.23%)</title><rect x="428.8" y="1010" width="2.7" height="15" fill="rgb(230,86,47)" rx="1"/>
+</g>
+<g><title>&lt;std::sys::pal::unix::time::Timespec&gt;::now (20 samples, 0.43%)</title><rect x="437.9" y="1074" width="5.4" height="15" fill="rgb(242,186,69)" rx="1"/>
+</g>
+<g><title>clock_gettime (20 samples, 0.43%)</title><rect x="437.9" y="1058" width="5.4" height="15" fill="rgb(250,109,71)" rx="1"/>
+</g>
+<g><title>__kernel_clock_gettime (19 samples, 0.40%)</title><rect x="437.9" y="1042" width="5.1" height="15" fill="rgb(212,96,46)" rx="1"/>
+</g>
+<g><title>[[vdso]] (19 samples, 0.40%)</title><rect x="437.9" y="1026" width="5.1" height="15" fill="rgb(251,141,63)" rx="1"/>
+</g>
+<g><title>&lt;tokio::io::util::write_all::WriteAll&lt;tokio::net::unix::stream::UnixStream&gt; as core::future::future::Future&gt;::poll (213 samples, 4.53%)</title><rect x="443.8" y="1074" width="62.0" height="15" fill="rgb(254,100,78)" rx="1"/>
+<text x="445.8" y="1086">&lt;tokio:..</text>
+</g>
+<g><title>&lt;tokio::net::unix::stream::UnixStream&gt;::poll_write_priv (210 samples, 4.46%)</title><rect x="444.4" y="1058" width="61.1" height="15" fill="rgb(251,199,67)" rx="1"/>
+<text x="446.4" y="1070">&lt;tokio:..</text>
+</g>
+<g><title>&lt;&amp;mio::net::uds::stream::UnixStream as std::io::Write&gt;::write (207 samples, 4.40%)</title><rect x="444.4" y="1042" width="60.2" height="15" fill="rgb(246,135,78)" rx="1"/>
+<text x="446.4" y="1054">&lt;&amp;mio::..</text>
+</g>
+<g><title>&lt;&amp;std::os::unix::net::stream::UnixStream as std::io::Write&gt;::write (206 samples, 4.38%)</title><rect x="444.4" y="1026" width="59.9" height="15" fill="rgb(224,94,68)" rx="1"/>
+<text x="446.4" y="1038">&lt;&amp;std::..</text>
+</g>
+<g><title>__send (205 samples, 4.36%)</title><rect x="444.4" y="1010" width="59.6" height="15" fill="rgb(225,100,46)" rx="1"/>
+<text x="446.4" y="1022">__send</text>
+</g>
+<g><title>el0t_64_sync (194 samples, 4.12%)</title><rect x="444.4" y="994" width="56.4" height="15" fill="rgb(235,98,63)" rx="1"/>
+<text x="446.4" y="1006">el0t_6..</text>
+</g>
+<g><title>el0t_64_sync_handler (194 samples, 4.12%)</title><rect x="444.4" y="978" width="56.4" height="15" fill="rgb(220,85,42)" rx="1"/>
+<text x="446.4" y="990">el0t_6..</text>
+</g>
+<g><title>el0_svc (193 samples, 4.10%)</title><rect x="444.7" y="962" width="56.1" height="15" fill="rgb(215,151,76)" rx="1"/>
+<text x="446.7" y="974">el0_svc</text>
+</g>
+<g><title>do_el0_svc (179 samples, 3.80%)</title><rect x="444.7" y="946" width="52.0" height="15" fill="rgb(218,174,40)" rx="1"/>
+<text x="446.7" y="958">do_el..</text>
+</g>
+<g><title>el0_svc_common.constprop.0 (179 samples, 3.80%)</title><rect x="444.7" y="930" width="52.0" height="15" fill="rgb(230,117,62)" rx="1"/>
+<text x="446.7" y="942">el0_s..</text>
+</g>
+<g><title>invoke_syscall (179 samples, 3.80%)</title><rect x="444.7" y="914" width="52.0" height="15" fill="rgb(247,138,71)" rx="1"/>
+<text x="446.7" y="926">invok..</text>
+</g>
+<g><title>__arm64_sys_sendto (177 samples, 3.76%)</title><rect x="444.7" y="898" width="51.4" height="15" fill="rgb(205,186,46)" rx="1"/>
+<text x="446.7" y="910">__arm..</text>
+</g>
+<g><title>__sys_sendto (177 samples, 3.76%)</title><rect x="444.7" y="882" width="51.4" height="15" fill="rgb(226,198,42)" rx="1"/>
+<text x="446.7" y="894">__sys..</text>
+</g>
+<g><title>__sock_sendmsg (175 samples, 3.72%)</title><rect x="445.0" y="866" width="50.8" height="15" fill="rgb(221,198,79)" rx="1"/>
+<text x="447.0" y="878">__soc..</text>
+</g>
+<g><title>unix_stream_sendmsg (173 samples, 3.68%)</title><rect x="445.3" y="850" width="50.2" height="15" fill="rgb(251,196,49)" rx="1"/>
+<text x="447.3" y="862">unix_..</text>
+</g>
+<g><title>sock_alloc_send_pskb (29 samples, 0.62%)</title><rect x="447.6" y="834" width="8.0" height="15" fill="rgb(225,119,42)" rx="1"/>
+</g>
+<g><title>alloc_skb_with_frags (25 samples, 0.53%)</title><rect x="447.9" y="818" width="6.8" height="15" fill="rgb(234,129,73)" rx="1"/>
+</g>
+<g><title>__alloc_skb (25 samples, 0.53%)</title><rect x="447.9" y="802" width="6.8" height="15" fill="rgb(211,107,56)" rx="1"/>
+</g>
+<g><title>kmem_cache_alloc_node (14 samples, 0.30%)</title><rect x="450.8" y="786" width="3.6" height="15" fill="rgb(219,137,71)" rx="1"/>
+</g>
+<g><title>sock_def_readable (136 samples, 2.89%)</title><rect x="456.1" y="834" width="39.4" height="15" fill="rgb(250,111,46)" rx="1"/>
+<text x="458.1" y="846">sock..</text>
+</g>
+<g><title>__wake_up_sync_key (126 samples, 2.68%)</title><rect x="456.1" y="818" width="36.5" height="15" fill="rgb(250,110,69)" rx="1"/>
+<text x="458.1" y="830">__w..</text>
+</g>
+<g><title>_raw_spin_unlock_irqrestore (10 samples, 0.21%)</title><rect x="493.1" y="818" width="2.4" height="15" fill="rgb(231,106,41)" rx="1"/>
+</g>
+<g><title>&lt;tokio_util::sync::cancellation_token::WaitForCancellationFuture as core::future::future::Future&gt;::poll (31 samples, 0.66%)</title><rect x="510.7" y="1074" width="8.6" height="15" fill="rgb(229,124,55)" rx="1"/>
+</g>
+<g><title>&lt;tokio::sync::notify::Notified as core::future::future::Future&gt;::poll (19 samples, 0.40%)</title><rect x="510.7" y="1058" width="5.1" height="15" fill="rgb(236,148,64)" rx="1"/>
+</g>
+<g><title>&lt;tokio::sync::notify::NotifiedProject&gt;::poll_notified (15 samples, 0.32%)</title><rect x="511.6" y="1042" width="3.9" height="15" fill="rgb(216,137,43)" rx="1"/>
+</g>
+<g><title>[libc.so.6] (16 samples, 0.34%)</title><rect x="519.8" y="1074" width="4.2" height="15" fill="rgb(230,86,47)" rx="1"/>
+</g>
+<g><title>core::ptr::drop_glue&lt;alloc::vec::Vec&lt;alloc::string::String&gt;&gt; (10 samples, 0.21%)</title><rect x="529.1" y="1074" width="2.4" height="15" fill="rgb(246,176,43)" rx="1"/>
+</g>
+<g><title>core::ptr::drop_glue&lt;reliaburger::config::job::JobSpec&gt; (32 samples, 0.68%)</title><rect x="533.8" y="1074" width="8.9" height="15" fill="rgb(222,95,73)" rx="1"/>
+</g>
+<g><title>cfree (10 samples, 0.21%)</title><rect x="533.8" y="1058" width="2.4" height="15" fill="rgb(207,133,68)" rx="1"/>
+</g>
+<g><title>core::ptr::drop_glue&lt;alloc::collections::btree::map::IntoIter&lt;alloc::string::String, reliaburger::config::types::EnvValue&gt;&gt; (20 samples, 0.43%)</title><rect x="536.8" y="1058" width="5.4" height="15" fill="rgb(213,104,54)" rx="1"/>
+</g>
+<g><title>cfree (13 samples, 0.28%)</title><rect x="537.7" y="1042" width="3.3" height="15" fill="rgb(207,133,68)" rx="1"/>
+</g>
+<g><title>[libc.so.6] (10 samples, 0.21%)</title><rect x="537.7" y="1026" width="2.4" height="15" fill="rgb(230,86,47)" rx="1"/>
+</g>
+<g><title>core::ptr::drop_glue&lt;reliaburger::grill::oci::OciProcess&gt; (27 samples, 0.57%)</title><rect x="543.2" y="1074" width="7.4" height="15" fill="rgb(246,141,56)" rx="1"/>
+</g>
+<g><title>cfree (25 samples, 0.53%)</title><rect x="543.2" y="1058" width="6.8" height="15" fill="rgb(207,133,68)" rx="1"/>
+</g>
+<g><title>[libc.so.6] (19 samples, 0.40%)</title><rect x="543.2" y="1042" width="5.1" height="15" fill="rgb(230,86,47)" rx="1"/>
+</g>
+<g><title>getegid (21 samples, 0.45%)</title><rect x="551.4" y="1074" width="5.7" height="15" fill="rgb(213,100,58)" rx="1"/>
+</g>
+<g><title>el0t_64_sync (16 samples, 0.34%)</title><rect x="551.4" y="1058" width="4.2" height="15" fill="rgb(235,98,63)" rx="1"/>
+</g>
+<g><title>el0t_64_sync_handler (16 samples, 0.34%)</title><rect x="551.4" y="1042" width="4.2" height="15" fill="rgb(220,85,42)" rx="1"/>
+</g>
+<g><title>el0_svc (16 samples, 0.34%)</title><rect x="551.4" y="1026" width="4.2" height="15" fill="rgb(215,151,76)" rx="1"/>
+</g>
+<g><title>geteuid (24 samples, 0.51%)</title><rect x="557.6" y="1074" width="6.5" height="15" fill="rgb(207,101,53)" rx="1"/>
+</g>
+<g><title>el0t_64_sync (15 samples, 0.32%)</title><rect x="557.6" y="1058" width="3.9" height="15" fill="rgb(235,98,63)" rx="1"/>
+</g>
+<g><title>el0t_64_sync_handler (15 samples, 0.32%)</title><rect x="557.6" y="1042" width="3.9" height="15" fill="rgb(220,85,42)" rx="1"/>
+</g>
+<g><title>el0_svc (15 samples, 0.32%)</title><rect x="557.6" y="1026" width="3.9" height="15" fill="rgb(215,151,76)" rx="1"/>
+</g>
+<g><title>reliaburger::bun::reusable_executor::pool::wait_empty_task::{closure} (600 samples, 12.75%)</title><rect x="564.9" y="1074" width="175.5" height="15" fill="rgb(214,158,64)" rx="1"/>
+<text x="566.9" y="1086">reliaburger::bun::reusab..</text>
+</g>
+<g><title>&lt;std::path::Path&gt;::_join (11 samples, 0.23%)</title><rect x="567.3" y="1058" width="2.7" height="15" fill="rgb(219,156,44)" rx="1"/>
+</g>
+<g><title>std::fs::read_to_string::inner (568 samples, 12.07%)</title><rect x="574.3" y="1058" width="166.1" height="15" fill="rgb(251,129,58)" rx="1"/>
+<text x="576.3" y="1070">std::fs::read_to_string..</text>
+</g>
+<g><title>&lt;std::sys::fs::unix::File&gt;::open_c (310 samples, 6.59%)</title><rect x="575.2" y="1042" width="90.4" height="15" fill="rgb(205,110,64)" rx="1"/>
+<text x="577.2" y="1054">&lt;std::sys::..</text>
+</g>
+<g><title>open64 (308 samples, 6.55%)</title><rect x="575.8" y="1026" width="89.8" height="15" fill="rgb(231,83,40)" rx="1"/>
+<text x="577.8" y="1038">open64</text>
+</g>
+<g><title>el0t_64_sync (299 samples, 6.35%)</title><rect x="575.8" y="1010" width="87.2" height="15" fill="rgb(235,98,63)" rx="1"/>
+<text x="577.8" y="1022">el0t_64_sync</text>
+</g>
+<g><title>el0t_64_sync_handler (299 samples, 6.35%)</title><rect x="575.8" y="994" width="87.2" height="15" fill="rgb(220,85,42)" rx="1"/>
+<text x="577.8" y="1006">el0t_64_syn..</text>
+</g>
+<g><title>el0_svc (299 samples, 6.35%)</title><rect x="575.8" y="978" width="87.2" height="15" fill="rgb(215,151,76)" rx="1"/>
+<text x="577.8" y="990">el0_svc</text>
+</g>
+<g><title>do_el0_svc (287 samples, 6.10%)</title><rect x="575.8" y="962" width="83.7" height="15" fill="rgb(218,174,40)" rx="1"/>
+<text x="577.8" y="974">do_el0_svc</text>
+</g>
+<g><title>el0_svc_common.constprop.0 (285 samples, 6.06%)</title><rect x="575.8" y="946" width="83.1" height="15" fill="rgb(230,117,62)" rx="1"/>
+<text x="577.8" y="958">el0_svc_co..</text>
+</g>
+<g><title>invoke_syscall (282 samples, 5.99%)</title><rect x="576.4" y="930" width="82.2" height="15" fill="rgb(247,138,71)" rx="1"/>
+<text x="578.4" y="942">invoke_sys..</text>
+</g>
+<g><title>__arm64_sys_openat (280 samples, 5.95%)</title><rect x="576.4" y="914" width="81.6" height="15" fill="rgb(208,105,41)" rx="1"/>
+<text x="578.4" y="926">__arm64_sy..</text>
+</g>
+<g><title>do_sys_openat2 (279 samples, 5.93%)</title><rect x="576.4" y="898" width="81.3" height="15" fill="rgb(211,169,50)" rx="1"/>
+<text x="578.4" y="910">do_sys_ope..</text>
+</g>
+<g><title>do_filp_open (263 samples, 5.59%)</title><rect x="576.4" y="882" width="76.6" height="15" fill="rgb(212,182,66)" rx="1"/>
+<text x="578.4" y="894">do_filp_o..</text>
+</g>
+<g><title>path_openat (261 samples, 5.55%)</title><rect x="577.0" y="866" width="76.1" height="15" fill="rgb(235,180,71)" rx="1"/>
+<text x="579.0" y="878">path_openat</text>
+</g>
+<g><title>alloc_empty_file (50 samples, 1.06%)</title><rect x="577.0" y="850" width="14.2" height="15" fill="rgb(238,172,68)" rx="1"/>
+</g>
+<g><title>kmem_cache_alloc (41 samples, 0.87%)</title><rect x="578.7" y="834" width="11.5" height="15" fill="rgb(228,174,63)" rx="1"/>
+</g>
+<g><title>obj_cgroup_charge (38 samples, 0.81%)</title><rect x="579.3" y="818" width="10.6" height="15" fill="rgb(220,168,78)" rx="1"/>
+</g>
+<g><title>refill_obj_stock (16 samples, 0.34%)</title><rect x="582.8" y="802" width="4.2" height="15" fill="rgb(217,177,43)" rx="1"/>
+</g>
+<g><title>do_open (51 samples, 1.08%)</title><rect x="591.6" y="850" width="14.5" height="15" fill="rgb(254,194,54)" rx="1"/>
+</g>
+<g><title>vfs_open (42 samples, 0.89%)</title><rect x="594.0" y="834" width="11.8" height="15" fill="rgb(227,110,69)" rx="1"/>
+</g>
+<g><title>do_dentry_open (41 samples, 0.87%)</title><rect x="594.0" y="818" width="11.5" height="15" fill="rgb(239,121,77)" rx="1"/>
+</g>
+<g><title>kernfs_fop_open (15 samples, 0.32%)</title><rect x="595.1" y="802" width="3.9" height="15" fill="rgb(212,199,47)" rx="1"/>
+</g>
+<g><title>path_get (15 samples, 0.32%)</title><rect x="600.4" y="802" width="3.9" height="15" fill="rgb(232,142,66)" rx="1"/>
+</g>
+<g><title>mntget (12 samples, 0.26%)</title><rect x="601.0" y="786" width="3.0" height="15" fill="rgb(247,90,60)" rx="1"/>
+</g>
+<g><title>link_path_walk.part.0.constprop.0 (127 samples, 2.70%)</title><rect x="606.9" y="850" width="36.7" height="15" fill="rgb(219,167,57)" rx="1"/>
+<text x="608.9" y="862">lin..</text>
+</g>
+<g><title>inode_permission (46 samples, 0.98%)</title><rect x="607.5" y="834" width="13.0" height="15" fill="rgb(210,154,54)" rx="1"/>
+</g>
+<g><title>kernfs_iop_permission (14 samples, 0.30%)</title><rect x="608.0" y="818" width="3.6" height="15" fill="rgb(216,90,70)" rx="1"/>
+</g>
+<g><title>kernfs_refresh_inode (23 samples, 0.49%)</title><rect x="612.2" y="818" width="6.2" height="15" fill="rgb(243,99,63)" rx="1"/>
+</g>
+<g><title>walk_component (48 samples, 1.02%)</title><rect x="624.2" y="834" width="13.6" height="15" fill="rgb(239,189,59)" rx="1"/>
+</g>
+<g><title>lookup_fast (28 samples, 0.60%)</title><rect x="625.9" y="818" width="7.7" height="15" fill="rgb(220,191,76)" rx="1"/>
+</g>
+<g><title>step_into (14 samples, 0.30%)</title><rect x="634.2" y="818" width="3.6" height="15" fill="rgb(238,133,60)" rx="1"/>
+</g>
+<g><title>open_last_lookups (15 samples, 0.32%)</title><rect x="644.4" y="850" width="3.9" height="15" fill="rgb(223,150,56)" rx="1"/>
+</g>
+<g><title>terminate_walk (13 samples, 0.28%)</title><rect x="649.1" y="850" width="3.3" height="15" fill="rgb(246,170,50)" rx="1"/>
+</g>
+<g><title>getname (11 samples, 0.23%)</title><rect x="654.4" y="882" width="2.7" height="15" fill="rgb(210,126,52)" rx="1"/>
+</g>
+<g><title>getname_flags.part.0 (10 samples, 0.21%)</title><rect x="654.4" y="866" width="2.4" height="15" fill="rgb(236,120,70)" rx="1"/>
+</g>
+<g><title>__close (49 samples, 1.04%)</title><rect x="666.7" y="1042" width="13.9" height="15" fill="rgb(252,141,58)" rx="1"/>
+</g>
+<g><title>el0t_64_sync (47 samples, 1.00%)</title><rect x="666.7" y="1026" width="13.3" height="15" fill="rgb(235,98,63)" rx="1"/>
+</g>
+<g><title>el0t_64_sync_handler (47 samples, 1.00%)</title><rect x="666.7" y="1010" width="13.3" height="15" fill="rgb(220,85,42)" rx="1"/>
+</g>
+<g><title>el0_svc (46 samples, 0.98%)</title><rect x="667.0" y="994" width="13.0" height="15" fill="rgb(215,151,76)" rx="1"/>
+</g>
+<g><title>do_el0_svc (37 samples, 0.79%)</title><rect x="667.0" y="978" width="10.4" height="15" fill="rgb(218,174,40)" rx="1"/>
+</g>
+<g><title>el0_svc_common.constprop.0 (37 samples, 0.79%)</title><rect x="667.0" y="962" width="10.4" height="15" fill="rgb(230,117,62)" rx="1"/>
+</g>
+<g><title>invoke_syscall (36 samples, 0.77%)</title><rect x="667.0" y="946" width="10.1" height="15" fill="rgb(247,138,71)" rx="1"/>
+</g>
+<g><title>__arm64_sys_close (36 samples, 0.77%)</title><rect x="667.0" y="930" width="10.1" height="15" fill="rgb(236,146,79)" rx="1"/>
+</g>
+<g><title>__fput_sync (34 samples, 0.72%)</title><rect x="667.0" y="914" width="9.5" height="15" fill="rgb(215,173,78)" rx="1"/>
+</g>
+<g><title>__fput (33 samples, 0.70%)</title><rect x="667.0" y="898" width="9.2" height="15" fill="rgb(207,80,67)" rx="1"/>
+</g>
+<g><title>kernfs_fop_release (20 samples, 0.43%)</title><rect x="667.0" y="882" width="5.4" height="15" fill="rgb(236,86,72)" rx="1"/>
+</g>
+<g><title>seq_release (10 samples, 0.21%)</title><rect x="669.6" y="866" width="2.4" height="15" fill="rgb(246,131,40)" rx="1"/>
+</g>
+<g><title>kmem_cache_free (13 samples, 0.28%)</title><rect x="672.9" y="882" width="3.3" height="15" fill="rgb(229,146,61)" rx="1"/>
+</g>
+<g><title>__memcg_slab_free_hook (13 samples, 0.28%)</title><rect x="672.9" y="866" width="3.3" height="15" fill="rgb(221,177,56)" rx="1"/>
+</g>
+<g><title>arch_local_irq_save (12 samples, 0.26%)</title><rect x="672.9" y="850" width="3.0" height="15" fill="rgb(226,91,48)" rx="1"/>
+</g>
+<g><title>std::io::default_read_to_end&lt;std::fs::File&gt; (137 samples, 2.91%)</title><rect x="682.8" y="1042" width="39.7" height="15" fill="rgb(226,138,68)" rx="1"/>
+<text x="684.8" y="1054">std:..</text>
+</g>
+<g><title>read (40 samples, 0.85%)</title><rect x="684.9" y="1026" width="11.2" height="15" fill="rgb(248,166,65)" rx="1"/>
+</g>
+<g><title>el0t_64_sync (31 samples, 0.66%)</title><rect x="684.9" y="1010" width="8.6" height="15" fill="rgb(235,98,63)" rx="1"/>
+</g>
+<g><title>el0t_64_sync_handler (31 samples, 0.66%)</title><rect x="684.9" y="994" width="8.6" height="15" fill="rgb(220,85,42)" rx="1"/>
+</g>
+<g><title>el0_svc (31 samples, 0.66%)</title><rect x="684.9" y="978" width="8.6" height="15" fill="rgb(215,151,76)" rx="1"/>
+</g>
+<g><title>do_el0_svc (17 samples, 0.36%)</title><rect x="684.9" y="962" width="4.5" height="15" fill="rgb(218,174,40)" rx="1"/>
+</g>
+<g><title>el0_svc_common.constprop.0 (17 samples, 0.36%)</title><rect x="684.9" y="946" width="4.5" height="15" fill="rgb(230,117,62)" rx="1"/>
+</g>
+<g><title>invoke_syscall (17 samples, 0.36%)</title><rect x="684.9" y="930" width="4.5" height="15" fill="rgb(247,138,71)" rx="1"/>
+</g>
+<g><title>__arm64_sys_read (11 samples, 0.23%)</title><rect x="684.9" y="914" width="2.7" height="15" fill="rgb(240,102,78)" rx="1"/>
+</g>
+<g><title>ksys_read (11 samples, 0.23%)</title><rect x="684.9" y="898" width="2.7" height="15" fill="rgb(249,157,57)" rx="1"/>
+</g>
+<g><title>std::io::default_read_to_end::small_probe_read&lt;std::fs::File&gt; (86 samples, 1.83%)</title><rect x="696.6" y="1026" width="24.7" height="15" fill="rgb(224,142,51)" rx="1"/>
+<text x="698.6" y="1038">s..</text>
+</g>
+<g><title>read (78 samples, 1.66%)</title><rect x="698.4" y="1010" width="22.4" height="15" fill="rgb(248,166,65)" rx="1"/>
+<text x="700.4" y="1022">r..</text>
+</g>
+<g><title>el0t_64_sync (68 samples, 1.45%)</title><rect x="699.9" y="994" width="19.4" height="15" fill="rgb(235,98,63)" rx="1"/>
+<text x="701.9" y="1006">e..</text>
+</g>
+<g><title>el0t_64_sync_handler (68 samples, 1.45%)</title><rect x="699.9" y="978" width="19.4" height="15" fill="rgb(220,85,42)" rx="1"/>
+<text x="701.9" y="990">e..</text>
+</g>
+<g><title>el0_svc (68 samples, 1.45%)</title><rect x="699.9" y="962" width="19.4" height="15" fill="rgb(215,151,76)" rx="1"/>
+<text x="701.9" y="974">e..</text>
+</g>
+<g><title>do_el0_svc (56 samples, 1.19%)</title><rect x="699.9" y="946" width="15.9" height="15" fill="rgb(218,174,40)" rx="1"/>
+</g>
+<g><title>el0_svc_common.constprop.0 (56 samples, 1.19%)</title><rect x="699.9" y="930" width="15.9" height="15" fill="rgb(230,117,62)" rx="1"/>
+</g>
+<g><title>invoke_syscall (53 samples, 1.13%)</title><rect x="700.1" y="914" width="15.0" height="15" fill="rgb(247,138,71)" rx="1"/>
+</g>
+<g><title>__arm64_sys_read (52 samples, 1.11%)</title><rect x="700.1" y="898" width="14.8" height="15" fill="rgb(240,102,78)" rx="1"/>
+</g>
+<g><title>ksys_read (52 samples, 1.11%)</title><rect x="700.1" y="882" width="14.8" height="15" fill="rgb(249,157,57)" rx="1"/>
+</g>
+<g><title>vfs_read (47 samples, 1.00%)</title><rect x="701.6" y="866" width="13.3" height="15" fill="rgb(240,90,55)" rx="1"/>
+</g>
+<g><title>kernfs_fop_read_iter (44 samples, 0.94%)</title><rect x="701.6" y="850" width="12.4" height="15" fill="rgb(215,165,45)" rx="1"/>
+</g>
+<g><title>seq_read_iter (43 samples, 0.91%)</title><rect x="701.9" y="834" width="12.1" height="15" fill="rgb(213,173,53)" rx="1"/>
+</g>
+<g><title>kernfs_seq_show (17 samples, 0.36%)</title><rect x="702.5" y="818" width="4.5" height="15" fill="rgb(247,175,78)" rx="1"/>
+</g>
+<g><title>cgroup_seqfile_show (17 samples, 0.36%)</title><rect x="702.5" y="802" width="4.5" height="15" fill="rgb(233,95,60)" rx="1"/>
+</g>
+<g><title>cgroup_events_show (16 samples, 0.34%)</title><rect x="702.5" y="786" width="4.2" height="15" fill="rgb(223,95,73)" rx="1"/>
+</g>
+<g><title>seq_printf (15 samples, 0.32%)</title><rect x="702.5" y="770" width="3.9" height="15" fill="rgb(221,112,42)" rx="1"/>
+</g>
+<g><title>kvmalloc_node (24 samples, 0.51%)</title><rect x="707.5" y="818" width="6.5" height="15" fill="rgb(224,94,50)" rx="1"/>
+</g>
+<g><title>__kmalloc_node (14 samples, 0.30%)</title><rect x="707.5" y="802" width="3.6" height="15" fill="rgb(229,94,73)" rx="1"/>
+</g>
+<g><title>std::sys::fs::unix::try_statx (61 samples, 1.30%)</title><rect x="723.0" y="1042" width="17.4" height="15" fill="rgb(238,141,76)" rx="1"/>
+</g>
+<g><title>statx (60 samples, 1.28%)</title><rect x="723.0" y="1026" width="17.1" height="15" fill="rgb(229,122,70)" rx="1"/>
+</g>
+<g><title>el0t_64_sync (50 samples, 1.06%)</title><rect x="723.0" y="1010" width="14.2" height="15" fill="rgb(235,98,63)" rx="1"/>
+</g>
+<g><title>el0t_64_sync_handler (50 samples, 1.06%)</title><rect x="723.0" y="994" width="14.2" height="15" fill="rgb(220,85,42)" rx="1"/>
+</g>
+<g><title>el0_svc (50 samples, 1.06%)</title><rect x="723.0" y="978" width="14.2" height="15" fill="rgb(215,151,76)" rx="1"/>
+</g>
+<g><title>do_el0_svc (46 samples, 0.98%)</title><rect x="723.0" y="962" width="13.0" height="15" fill="rgb(218,174,40)" rx="1"/>
+</g>
+<g><title>el0_svc_common.constprop.0 (46 samples, 0.98%)</title><rect x="723.0" y="946" width="13.0" height="15" fill="rgb(230,117,62)" rx="1"/>
+</g>
+<g><title>invoke_syscall (42 samples, 0.89%)</title><rect x="724.2" y="930" width="11.8" height="15" fill="rgb(247,138,71)" rx="1"/>
+</g>
+<g><title>__arm64_sys_statx (39 samples, 0.83%)</title><rect x="724.2" y="914" width="10.9" height="15" fill="rgb(238,100,48)" rx="1"/>
+</g>
+<g><title>do_statx (28 samples, 0.60%)</title><rect x="724.2" y="898" width="7.7" height="15" fill="rgb(252,123,70)" rx="1"/>
+</g>
+<g><title>vfs_statx (25 samples, 0.53%)</title><rect x="725.1" y="882" width="6.8" height="15" fill="rgb(229,118,62)" rx="1"/>
+</g>
+<g><title>filename_lookup (10 samples, 0.21%)</title><rect x="725.4" y="866" width="2.4" height="15" fill="rgb(243,112,49)" rx="1"/>
+</g>
+<g><title>vfs_getattr (10 samples, 0.21%)</title><rect x="729.5" y="866" width="2.4" height="15" fill="rgb(229,185,61)" rx="1"/>
+</g>
+<g><title>reliaburger::bun::reusable_executor::protocol::cleanup&lt;tokio::net::unix::stream::UnixStream&gt;::{closure} (170 samples, 3.61%)</title><rect x="740.9" y="1074" width="49.4" height="15" fill="rgb(248,170,75)" rx="1"/>
+<text x="742.9" y="1086">relia..</text>
+</g>
+<g><title>&lt;tokio::net::unix::stream::UnixStream&gt;::poll_write_priv (167 samples, 3.55%)</title><rect x="741.5" y="1058" width="48.5" height="15" fill="rgb(251,199,67)" rx="1"/>
+<text x="743.5" y="1070">&lt;toki..</text>
+</g>
+<g><title>&lt;&amp;mio::net::uds::stream::UnixStream as std::io::Write&gt;::write (164 samples, 3.49%)</title><rect x="741.5" y="1042" width="47.6" height="15" fill="rgb(246,135,78)" rx="1"/>
+<text x="743.5" y="1054">&lt;&amp;mio..</text>
+</g>
+<g><title>&lt;&amp;std::os::unix::net::stream::UnixStream as std::io::Write&gt;::write (164 samples, 3.49%)</title><rect x="741.5" y="1026" width="47.6" height="15" fill="rgb(224,94,68)" rx="1"/>
+<text x="743.5" y="1038">&lt;&amp;std..</text>
+</g>
+<g><title>__send (164 samples, 3.49%)</title><rect x="741.5" y="1010" width="47.6" height="15" fill="rgb(225,100,46)" rx="1"/>
+<text x="743.5" y="1022">__send</text>
+</g>
+<g><title>el0t_64_sync (142 samples, 3.02%)</title><rect x="742.1" y="994" width="41.1" height="15" fill="rgb(235,98,63)" rx="1"/>
+<text x="744.1" y="1006">el0t..</text>
+</g>
+<g><title>el0t_64_sync_handler (142 samples, 3.02%)</title><rect x="742.1" y="978" width="41.1" height="15" fill="rgb(220,85,42)" rx="1"/>
+<text x="744.1" y="990">el0t..</text>
+</g>
+<g><title>el0_svc (142 samples, 3.02%)</title><rect x="742.1" y="962" width="41.1" height="15" fill="rgb(215,151,76)" rx="1"/>
+<text x="744.1" y="974">el0_..</text>
+</g>
+<g><title>do_el0_svc (119 samples, 2.53%)</title><rect x="742.1" y="946" width="34.4" height="15" fill="rgb(218,174,40)" rx="1"/>
+<text x="744.1" y="958">do_..</text>
+</g>
+<g><title>el0_svc_common.constprop.0 (119 samples, 2.53%)</title><rect x="742.1" y="930" width="34.4" height="15" fill="rgb(230,117,62)" rx="1"/>
+<text x="744.1" y="942">el0..</text>
+</g>
+<g><title>invoke_syscall (117 samples, 2.49%)</title><rect x="742.7" y="914" width="33.8" height="15" fill="rgb(247,138,71)" rx="1"/>
+<text x="744.7" y="926">inv..</text>
+</g>
+<g><title>__arm64_sys_sendto (114 samples, 2.42%)</title><rect x="742.7" y="898" width="32.9" height="15" fill="rgb(205,186,46)" rx="1"/>
+<text x="744.7" y="910">__a..</text>
+</g>
+<g><title>__sys_sendto (112 samples, 2.38%)</title><rect x="742.7" y="882" width="32.4" height="15" fill="rgb(226,198,42)" rx="1"/>
+<text x="744.7" y="894">__..</text>
+</g>
+<g><title>__sock_sendmsg (108 samples, 2.30%)</title><rect x="742.7" y="866" width="31.2" height="15" fill="rgb(221,198,79)" rx="1"/>
+<text x="744.7" y="878">__..</text>
+</g>
+<g><title>unix_stream_sendmsg (97 samples, 2.06%)</title><rect x="745.0" y="850" width="28.0" height="15" fill="rgb(251,196,49)" rx="1"/>
+<text x="747.0" y="862">un..</text>
+</g>
+<g><title>skb_copy_datagram_from_iter (13 samples, 0.28%)</title><rect x="745.3" y="834" width="3.3" height="15" fill="rgb(245,133,50)" rx="1"/>
+</g>
+<g><title>__check_object_size (11 samples, 0.23%)</title><rect x="745.9" y="818" width="2.7" height="15" fill="rgb(219,125,70)" rx="1"/>
+</g>
+<g><title>__check_object_size.part.0 (11 samples, 0.23%)</title><rect x="745.9" y="802" width="2.7" height="15" fill="rgb(249,104,64)" rx="1"/>
+</g>
+<g><title>check_heap_object (11 samples, 0.23%)</title><rect x="745.9" y="786" width="2.7" height="15" fill="rgb(251,156,49)" rx="1"/>
+</g>
+<g><title>sock_alloc_send_pskb (61 samples, 1.30%)</title><rect x="749.4" y="834" width="17.4" height="15" fill="rgb(225,119,42)" rx="1"/>
+</g>
+<g><title>alloc_skb_with_frags (60 samples, 1.28%)</title><rect x="749.4" y="818" width="17.1" height="15" fill="rgb(234,129,73)" rx="1"/>
+</g>
+<g><title>__alloc_skb (60 samples, 1.28%)</title><rect x="749.4" y="802" width="17.1" height="15" fill="rgb(211,107,56)" rx="1"/>
+</g>
+<g><title>kmalloc_reserve (19 samples, 0.40%)</title><rect x="749.7" y="786" width="5.1" height="15" fill="rgb(238,88,55)" rx="1"/>
+</g>
+<g><title>__kmalloc_node_track_caller (15 samples, 0.32%)</title><rect x="749.7" y="770" width="3.9" height="15" fill="rgb(234,197,47)" rx="1"/>
+</g>
+<g><title>kmem_cache_alloc_node (37 samples, 0.79%)</title><rect x="755.3" y="786" width="10.4" height="15" fill="rgb(219,137,71)" rx="1"/>
+</g>
+<g><title>obj_cgroup_charge (35 samples, 0.74%)</title><rect x="755.6" y="770" width="9.8" height="15" fill="rgb(220,168,78)" rx="1"/>
+</g>
+<g><title>refill_obj_stock (19 samples, 0.40%)</title><rect x="758.2" y="754" width="5.1" height="15" fill="rgb(217,177,43)" rx="1"/>
+</g>
+<g><title>sock_def_readable (19 samples, 0.40%)</title><rect x="767.3" y="834" width="5.1" height="15" fill="rgb(250,111,46)" rx="1"/>
+</g>
+<g><title>__wake_up_sync_key (16 samples, 0.34%)</title><rect x="767.3" y="818" width="4.2" height="15" fill="rgb(250,110,69)" rx="1"/>
+</g>
+<g><title>reliaburger::bun::reusable_executor::protocol::command (32 samples, 0.68%)</title><rect x="790.8" y="1074" width="8.9" height="15" fill="rgb(212,105,41)" rx="1"/>
+</g>
+<g><title>&lt;core::slice::iter::Iter&lt;alloc::string::String&gt; as core::iter::traits::iterator::Iterator&gt;::any{closure} (11 samples, 0.23%)</title><rect x="794.3" y="1058" width="2.7" height="15" fill="rgb(249,199,67)" rx="1"/>
+</g>
+<g><title>reliaburger::bun::reusable_executor::protocol::receive&lt;tokio::net::unix::stream::UnixStream&gt;::{closure} (1,015 samples, 21.57%)</title><rect x="800.2" y="1074" width="297.2" height="15" fill="rgb(221,133,58)" rx="1"/>
+<text x="802.2" y="1086">reliaburger::bun::reusable_executor::protoc..</text>
+</g>
+<g><title>&lt;tokio::io::util::read_int::ReadU8&lt;&amp;mut tokio::net::unix::stream::UnixStream&gt; as core::future::future::Future&gt;::poll (233 samples, 4.95%)</title><rect x="800.2" y="1058" width="67.8" height="15" fill="rgb(219,174,58)" rx="1"/>
+<text x="802.2" y="1070">&lt;tokio::..</text>
+</g>
+<g><title>&lt;tokio::net::unix::stream::UnixStream&gt;::poll_read_priv (228 samples, 4.85%)</title><rect x="801.6" y="1042" width="66.4" height="15" fill="rgb(236,105,49)" rx="1"/>
+<text x="803.6" y="1054">&lt;tokio::..</text>
+</g>
+<g><title>&lt;&amp;mio::net::uds::stream::UnixStream as std::io::Read&gt;::read (212 samples, 4.51%)</title><rect x="801.6" y="1026" width="61.7" height="15" fill="rgb(249,174,58)" rx="1"/>
+<text x="803.6" y="1038">&lt;&amp;mio::..</text>
+</g>
+<g><title>&lt;&amp;std::os::unix::net::stream::UnixStream as std::io::Read&gt;::read (212 samples, 4.51%)</title><rect x="801.6" y="1010" width="61.7" height="15" fill="rgb(228,97,78)" rx="1"/>
+<text x="803.6" y="1022">&lt;&amp;std::..</text>
+</g>
+<g><title>recv (203 samples, 4.31%)</title><rect x="803.4" y="994" width="59.0" height="15" fill="rgb(220,82,42)" rx="1"/>
+<text x="805.4" y="1006">recv</text>
+</g>
+<g><title>el0t_64_sync (140 samples, 2.98%)</title><rect x="804.9" y="978" width="40.6" height="15" fill="rgb(235,98,63)" rx="1"/>
+<text x="806.9" y="990">el0t..</text>
+</g>
+<g><title>el0t_64_sync_handler (140 samples, 2.98%)</title><rect x="804.9" y="962" width="40.6" height="15" fill="rgb(220,85,42)" rx="1"/>
+<text x="806.9" y="974">el0t..</text>
+</g>
+<g><title>el0_svc (140 samples, 2.98%)</title><rect x="804.9" y="946" width="40.6" height="15" fill="rgb(215,151,76)" rx="1"/>
+<text x="806.9" y="958">el0_..</text>
+</g>
+<g><title>do_el0_svc (93 samples, 1.98%)</title><rect x="804.9" y="930" width="26.8" height="15" fill="rgb(218,174,40)" rx="1"/>
+<text x="806.9" y="942">do..</text>
+</g>
+<g><title>el0_svc_common.constprop.0 (89 samples, 1.89%)</title><rect x="804.9" y="914" width="25.6" height="15" fill="rgb(230,117,62)" rx="1"/>
+<text x="806.9" y="926">e..</text>
+</g>
+<g><title>get_random_u16 (10 samples, 0.21%)</title><rect x="804.9" y="898" width="2.4" height="15" fill="rgb(231,186,69)" rx="1"/>
+</g>
+<g><title>invoke_syscall (73 samples, 1.55%)</title><rect x="807.8" y="898" width="20.9" height="15" fill="rgb(247,138,71)" rx="1"/>
+<text x="809.8" y="910">i..</text>
+</g>
+<g><title>__arm64_sys_recvfrom (56 samples, 1.19%)</title><rect x="807.8" y="882" width="15.9" height="15" fill="rgb(229,183,46)" rx="1"/>
+</g>
+<g><title>__sys_recvfrom (52 samples, 1.11%)</title><rect x="807.8" y="866" width="14.8" height="15" fill="rgb(225,111,56)" rx="1"/>
+</g>
+<g><title>sock_recvmsg (35 samples, 0.74%)</title><rect x="808.1" y="850" width="9.8" height="15" fill="rgb(223,199,77)" rx="1"/>
+</g>
+<g><title>unix_stream_recvmsg (31 samples, 0.66%)</title><rect x="809.3" y="834" width="8.6" height="15" fill="rgb(238,117,49)" rx="1"/>
+</g>
+<g><title>unix_stream_read_generic (21 samples, 0.45%)</title><rect x="811.3" y="818" width="5.7" height="15" fill="rgb(225,108,41)" rx="1"/>
+</g>
+<g><title>unix_stream_read_actor (13 samples, 0.28%)</title><rect x="812.5" y="802" width="3.3" height="15" fill="rgb(215,178,61)" rx="1"/>
+</g>
+<g><title>skb_copy_datagram_iter (12 samples, 0.26%)</title><rect x="812.8" y="786" width="3.0" height="15" fill="rgb(251,117,67)" rx="1"/>
+</g>
+<g><title>__skb_datagram_iter (11 samples, 0.23%)</title><rect x="812.8" y="770" width="2.7" height="15" fill="rgb(208,198,72)" rx="1"/>
+</g>
+<g><title>simple_copy_to_iter (11 samples, 0.23%)</title><rect x="812.8" y="754" width="2.7" height="15" fill="rgb(250,110,69)" rx="1"/>
+</g>
+<g><title>sockfd_lookup_light (13 samples, 0.28%)</title><rect x="818.3" y="850" width="3.3" height="15" fill="rgb(242,191,46)" rx="1"/>
+</g>
+<g><title>__fdget (13 samples, 0.28%)</title><rect x="818.3" y="834" width="3.3" height="15" fill="rgb(220,101,73)" rx="1"/>
+</g>
+<g><title>__fget_light (13 samples, 0.28%)</title><rect x="818.3" y="818" width="3.3" height="15" fill="rgb(232,112,49)" rx="1"/>
+</g>
+<g><title>&lt;tokio::net::unix::stream::UnixStream&gt;::poll_read_priv (776 samples, 16.49%)</title><rect x="868.5" y="1058" width="227.1" height="15" fill="rgb(236,105,49)" rx="1"/>
+<text x="870.5" y="1070">&lt;tokio::net::unix::stream::UnixS..</text>
+</g>
+<g><title>&lt;&amp;mio::net::uds::stream::UnixStream as std::io::Read&gt;::read (767 samples, 16.30%)</title><rect x="868.5" y="1042" width="224.5" height="15" fill="rgb(249,174,58)" rx="1"/>
+<text x="870.5" y="1054">&lt;&amp;mio::net::uds::stream::UnixStr..</text>
+</g>
+<g><title>&lt;&amp;std::os::unix::net::stream::UnixStream as std::io::Read&gt;::read (766 samples, 16.28%)</title><rect x="868.5" y="1026" width="224.2" height="15" fill="rgb(228,97,78)" rx="1"/>
+<text x="870.5" y="1038">&lt;&amp;std::os::unix::net::stream::Un..</text>
+</g>
+<g><title>recv (764 samples, 16.24%)</title><rect x="869.1" y="1010" width="223.6" height="15" fill="rgb(220,82,42)" rx="1"/>
+<text x="871.1" y="1022">recv</text>
+</g>
+<g><title>el0t_64_sync (725 samples, 15.41%)</title><rect x="870.3" y="994" width="212.1" height="15" fill="rgb(235,98,63)" rx="1"/>
+<text x="872.3" y="1006">el0t_64_sync</text>
+</g>
+<g><title>el0t_64_sync_handler (725 samples, 15.41%)</title><rect x="870.3" y="978" width="212.1" height="15" fill="rgb(220,85,42)" rx="1"/>
+<text x="872.3" y="990">el0t_64_sync_handler</text>
+</g>
+<g><title>el0_svc (725 samples, 15.41%)</title><rect x="870.3" y="962" width="212.1" height="15" fill="rgb(215,151,76)" rx="1"/>
+<text x="872.3" y="974">el0_svc</text>
+</g>
+<g><title>do_el0_svc (689 samples, 14.64%)</title><rect x="870.3" y="946" width="201.6" height="15" fill="rgb(218,174,40)" rx="1"/>
+<text x="872.3" y="958">do_el0_svc</text>
+</g>
+<g><title>el0_svc_common.constprop.0 (688 samples, 14.62%)</title><rect x="870.3" y="930" width="201.3" height="15" fill="rgb(230,117,62)" rx="1"/>
+<text x="872.3" y="942">el0_svc_common.constprop.0</text>
+</g>
+<g><title>invoke_syscall (674 samples, 14.33%)</title><rect x="871.4" y="914" width="197.2" height="15" fill="rgb(247,138,71)" rx="1"/>
+<text x="873.4" y="926">invoke_syscall</text>
+</g>
+<g><title>__arm64_sys_recvfrom (643 samples, 13.67%)</title><rect x="871.4" y="898" width="188.1" height="15" fill="rgb(229,183,46)" rx="1"/>
+<text x="873.4" y="910">__arm64_sys_recvfrom</text>
+</g>
+<g><title>__sys_recvfrom (636 samples, 13.52%)</title><rect x="871.4" y="882" width="186.0" height="15" fill="rgb(225,111,56)" rx="1"/>
+<text x="873.4" y="894">__sys_recvfrom</text>
+</g>
+<g><title>sock_recvmsg (629 samples, 13.37%)</title><rect x="871.4" y="866" width="184.0" height="15" fill="rgb(223,199,77)" rx="1"/>
+<text x="873.4" y="878">sock_recvmsg</text>
+</g>
+<g><title>unix_stream_recvmsg (627 samples, 13.33%)</title><rect x="871.7" y="850" width="183.4" height="15" fill="rgb(238,117,49)" rx="1"/>
+<text x="873.7" y="862">unix_stream_recvmsg</text>
+</g>
+<g><title>unix_stream_read_generic (626 samples, 13.30%)</title><rect x="871.7" y="834" width="183.1" height="15" fill="rgb(225,108,41)" rx="1"/>
+<text x="873.7" y="846">unix_stream_read_generic</text>
+</g>
+<g><title>consume_skb (604 samples, 12.84%)</title><rect x="872.0" y="818" width="176.7" height="15" fill="rgb(212,179,58)" rx="1"/>
+<text x="874.0" y="830">consume_skb</text>
+</g>
+<g><title>kfree_skbmem (39 samples, 0.83%)</title><rect x="872.0" y="802" width="10.9" height="15" fill="rgb(213,121,40)" rx="1"/>
+</g>
+<g><title>kmem_cache_free (38 samples, 0.81%)</title><rect x="872.0" y="786" width="10.6" height="15" fill="rgb(229,146,61)" rx="1"/>
+</g>
+<g><title>__memcg_slab_free_hook (32 samples, 0.68%)</title><rect x="872.0" y="770" width="8.9" height="15" fill="rgb(221,177,56)" rx="1"/>
+</g>
+<g><title>obj_cgroup_uncharge (26 samples, 0.55%)</title><rect x="872.6" y="754" width="7.1" height="15" fill="rgb(216,149,41)" rx="1"/>
+</g>
+<g><title>skb_release_data (66 samples, 1.40%)</title><rect x="883.5" y="802" width="18.9" height="15" fill="rgb(211,143,51)" rx="1"/>
+</g>
+<g><title>skb_free_head (66 samples, 1.40%)</title><rect x="883.5" y="786" width="18.9" height="15" fill="rgb(207,192,62)" rx="1"/>
+</g>
+<g><title>kfree (62 samples, 1.32%)</title><rect x="884.6" y="770" width="17.7" height="15" fill="rgb(254,129,55)" rx="1"/>
+</g>
+<g><title>__memcg_slab_free_hook (49 samples, 1.04%)</title><rect x="884.6" y="754" width="13.9" height="15" fill="rgb(221,177,56)" rx="1"/>
+</g>
+<g><title>obj_cgroup_uncharge (44 samples, 0.94%)</title><rect x="885.2" y="738" width="12.4" height="15" fill="rgb(216,149,41)" rx="1"/>
+</g>
+<g><title>refill_obj_stock (33 samples, 0.70%)</title><rect x="888.2" y="722" width="9.2" height="15" fill="rgb(217,177,43)" rx="1"/>
+</g>
+<g><title>__rcu_read_lock (25 samples, 0.53%)</title><rect x="888.2" y="706" width="6.8" height="15" fill="rgb(206,127,52)" rx="1"/>
+</g>
+<g><title>skb_release_head_state (499 samples, 10.61%)</title><rect x="902.8" y="802" width="145.9" height="15" fill="rgb(236,173,65)" rx="1"/>
+<text x="904.8" y="814">skb_release_head_state</text>
+</g>
+<g><title>unix_destruct_scm (498 samples, 10.58%)</title><rect x="902.8" y="786" width="145.6" height="15" fill="rgb(241,199,42)" rx="1"/>
+<text x="904.8" y="798">unix_destruct_scm</text>
+</g>
+<g><title>sock_wfree (497 samples, 10.56%)</title><rect x="902.8" y="770" width="145.3" height="15" fill="rgb(229,143,63)" rx="1"/>
+<text x="904.8" y="782">sock_wfree</text>
+</g>
+<g><title>unix_write_space (496 samples, 10.54%)</title><rect x="902.8" y="754" width="145.0" height="15" fill="rgb(239,123,55)" rx="1"/>
+<text x="904.8" y="766">unix_write_space</text>
+</g>
+<g><title>__wake_up_sync_key (454 samples, 9.65%)</title><rect x="902.8" y="738" width="132.7" height="15" fill="rgb(250,110,69)" rx="1"/>
+<text x="904.8" y="750">__wake_up_sync_key</text>
+</g>
+<g><title>_raw_spin_unlock_irqrestore (40 samples, 0.85%)</title><rect x="1036.0" y="738" width="11.2" height="15" fill="rgb(231,106,41)" rx="1"/>
+</g>
+<g><title>unix_stream_read_actor (12 samples, 0.26%)</title><rect x="1051.8" y="818" width="3.0" height="15" fill="rgb(215,178,61)" rx="1"/>
+</g>
+<g><title>skb_copy_datagram_iter (12 samples, 0.26%)</title><rect x="1051.8" y="802" width="3.0" height="15" fill="rgb(251,117,67)" rx="1"/>
+</g>
+<g><title>__skb_datagram_iter (10 samples, 0.21%)</title><rect x="1051.8" y="786" width="2.4" height="15" fill="rgb(208,198,72)" rx="1"/>
+</g>
+<g><title>simple_copy_to_iter (10 samples, 0.21%)</title><rect x="1051.8" y="770" width="2.4" height="15" fill="rgb(250,110,69)" rx="1"/>
+</g>
+<g><title>get_random_u16 (20 samples, 0.43%)</title><rect x="1060.3" y="898" width="5.4" height="15" fill="rgb(231,186,69)" rx="1"/>
+</g>
+<g><title>reliaburger::bun::task_executor::wait_deadline::{closure} (11 samples, 0.23%)</title><rect x="1097.9" y="1074" width="2.7" height="15" fill="rgb(213,112,57)" rx="1"/>
+</g>
+<g><title>reliaburger::grill::oci::job_process (64 samples, 1.36%)</title><rect x="1101.1" y="1074" width="18.3" height="15" fill="rgb(206,88,40)" rx="1"/>
+</g>
+<g><title>alloc::fmt::format::format_inner (44 samples, 0.94%)</title><rect x="1105.5" y="1058" width="12.4" height="15" fill="rgb(243,186,56)" rx="1"/>
+</g>
+<g><title>core::fmt::write (44 samples, 0.94%)</title><rect x="1105.5" y="1042" width="12.4" height="15" fill="rgb(210,107,49)" rx="1"/>
+</g>
+<g><title>&lt;alloc::string::String as core::fmt::Write&gt;::write_str (38 samples, 0.81%)</title><rect x="1105.8" y="1026" width="10.6" height="15" fill="rgb(253,112,59)" rx="1"/>
+</g>
+<g><title>&lt;alloc::raw_vec::RawVecInner&lt;_&gt;&gt;::reserve::do_reserve_and_handle&lt;alloc::alloc::Global&gt; (32 samples, 0.68%)</title><rect x="1105.8" y="1010" width="8.9" height="15" fill="rgb(222,140,71)" rx="1"/>
+</g>
+<g><title>&lt;alloc::raw_vec::RawVecInner&gt;::finish_grow (26 samples, 0.55%)</title><rect x="1107.0" y="994" width="7.1" height="15" fill="rgb(217,142,46)" rx="1"/>
+</g>
+<g><title>realloc (16 samples, 0.34%)</title><rect x="1109.3" y="978" width="4.2" height="15" fill="rgb(246,113,67)" rx="1"/>
+</g>
+<g><title>[libc.so.6] (12 samples, 0.26%)</title><rect x="1109.3" y="962" width="3.0" height="15" fill="rgb(230,86,47)" rx="1"/>
+</g>
+<g><title>reliaburger::grill::process::host_environment_over (60 samples, 1.28%)</title><rect x="1119.9" y="1074" width="17.1" height="15" fill="rgb(231,110,51)" rx="1"/>
+</g>
+<g><title>&lt;alloc::collections::btree::map::BTreeMap&lt;alloc::string::String, alloc::string::String&gt;&gt;::insert (26 samples, 0.55%)</title><rect x="1119.9" y="1058" width="7.1" height="15" fill="rgb(233,188,71)" rx="1"/>
+</g>
+<g><title>memcmp (12 samples, 0.26%)</title><rect x="1123.1" y="1042" width="3.0" height="15" fill="rgb(250,134,43)" rx="1"/>
+</g>
+<g><title>malloc (22 samples, 0.47%)</title><rect x="1129.3" y="1058" width="6.0" height="15" fill="rgb(212,162,62)" rx="1"/>
+</g>
+<g><title>[libc.so.6] (16 samples, 0.34%)</title><rect x="1129.3" y="1042" width="4.2" height="15" fill="rgb(230,86,47)" rx="1"/>
+</g>
+<g><title>&lt;reliaburger::bun::task_runtime::OwnedRunner&lt;reliaburger::grill::AnyGrill&gt; as reliaburger::bun::task_executor::TaskRunner&gt;::run::{closure} (23 samples, 0.49%)</title><rect x="1137.5" y="1090" width="6.2" height="15" fill="rgb(229,155,44)" rx="1"/>
+</g>
+<g><title>&lt;reliaburger::bun::task_runtime::OwnedRunner&lt;reliaburger::grill::AnyGrill&gt;&gt;::resolve_template::{closure} (13 samples, 0.28%)</title><rect x="1144.2" y="1090" width="3.3" height="15" fill="rgb(209,89,68)" rx="1"/>
+</g>
+<g><title>&lt;std::time::Instant&gt;::elapsed (10 samples, 0.21%)</title><rect x="1150.1" y="1106" width="2.4" height="15" fill="rgb(236,106,66)" rx="1"/>
+</g>
+<g><title>&lt;std::sys::pal::unix::time::Timespec&gt;::now (10 samples, 0.21%)</title><rect x="1150.1" y="1090" width="2.4" height="15" fill="rgb(242,186,69)" rx="1"/>
+</g>
+<g><title>clock_gettime (10 samples, 0.21%)</title><rect x="1150.1" y="1074" width="2.4" height="15" fill="rgb(250,109,71)" rx="1"/>
+</g>
+<g><title>__kernel_clock_gettime (10 samples, 0.21%)</title><rect x="1150.1" y="1058" width="2.4" height="15" fill="rgb(212,96,46)" rx="1"/>
+</g>
+<g><title>[[vdso]] (10 samples, 0.21%)</title><rect x="1150.1" y="1042" width="2.4" height="15" fill="rgb(251,141,63)" rx="1"/>
+</g>
+<g><title>&lt;tokio_util::sync::cancellation_token::WaitForCancellationFuture as core::future::future::Future&gt;::poll (13 samples, 0.28%)</title><rect x="1156.5" y="1106" width="3.3" height="15" fill="rgb(229,124,55)" rx="1"/>
+</g>
+<g><title>&lt;tokio::sync::notify::Notified as core::future::future::Future&gt;::poll (13 samples, 0.28%)</title><rect x="1156.5" y="1090" width="3.3" height="15" fill="rgb(236,148,64)" rx="1"/>
+</g>
+<g><title>&lt;tokio::sync::notify::NotifiedProject&gt;::poll_notified (13 samples, 0.28%)</title><rect x="1156.5" y="1074" width="3.3" height="15" fill="rgb(216,137,43)" rx="1"/>
+</g>
+<g><title>__aarch64_cas8_acq_rel (11 samples, 0.23%)</title><rect x="1156.8" y="1058" width="2.7" height="15" fill="rgb(236,125,52)" rx="1"/>
+</g>
+<g><title>core::ptr::drop_glue&lt;reliaburger::bun::task_executor::TaskInvocation&gt; (33 samples, 0.70%)</title><rect x="1163.0" y="1106" width="9.2" height="15" fill="rgb(209,160,40)" rx="1"/>
+</g>
+<g><title>cfree (30 samples, 0.64%)</title><rect x="1163.0" y="1090" width="8.3" height="15" fill="rgb(207,133,68)" rx="1"/>
+</g>
+<g><title>[libc.so.6] (21 samples, 0.45%)</title><rect x="1163.0" y="1074" width="5.7" height="15" fill="rgb(230,86,47)" rx="1"/>
+</g>
+<g><title>reliaburger::meat::task_array::expand_argv (16 samples, 0.34%)</title><rect x="1175.3" y="1106" width="4.2" height="15" fill="rgb(206,130,73)" rx="1"/>
+</g>
+<g><title>reliaburger::meat::task_array::task_env (12 samples, 0.26%)</title><rect x="1180.0" y="1106" width="3.0" height="15" fill="rgb(205,96,43)" rx="1"/>
+</g>
+<g><title>&lt;tokio::runtime::task::core::Core&lt;&lt;reliaburger::bun::task_executor::TaskPool&lt;reliaburger::bun::task_array_node::NodeRunner&gt;&gt;::resume_chunk_streaming::{closure}::{closure}, alloc::sync::Arc&lt;tokio::runtime::scheduler::current_thread::Handle&gt;&gt;&gt;::set_stage (90 samples, 1.91%)</title><rect x="1183.5" y="1122" width="25.9" height="15" fill="rgb(245,163,60)" rx="1"/>
+<text x="1185.5" y="1134">&lt;..</text>
+</g>
+<g><title>[libc.so.6] (88 samples, 1.87%)</title><rect x="1184.1" y="1106" width="25.3" height="15" fill="rgb(230,86,47)" rx="1"/>
+<text x="1186.1" y="1118">[..</text>
+</g>
+<g><title>tokio::runtime::task::raw::poll&lt;reliaburger::bun::task_array_node::run_chunk::{closure}, alloc::sync::Arc&lt;tokio::runtime::scheduler::multi_thread::handle::Handle&gt;&gt; (508 samples, 10.80%)</title><rect x="1222.5" y="1138" width="148.5" height="15" fill="rgb(221,187,56)" rx="1"/>
+<text x="1224.5" y="1150">tokio::runtime::task..</text>
+</g>
+<g><title>reliaburger::bun::task_array_node::run_chunk::{closure} (505 samples, 10.73%)</title><rect x="1222.8" y="1122" width="147.6" height="15" fill="rgb(231,163,45)" rx="1"/>
+<text x="1224.8" y="1134">reliaburger::bun::ta..</text>
+</g>
+<g><title>&lt;reliaburger::bun::task_executor::TaskPool&lt;reliaburger::bun::task_array_node::NodeRunner&gt;&gt;::resume_chunk_streaming::{closure} (487 samples, 10.35%)</title><rect x="1223.4" y="1106" width="142.3" height="15" fill="rgb(239,122,57)" rx="1"/>
+<text x="1225.4" y="1118">&lt;reliaburger::bun::..</text>
+</g>
+<g><title>&lt;reliaburger::bun::task_executor::TaskPool&lt;reliaburger::bun::task_array_node::NodeRunner&gt;&gt;::resume_chunk_streaming::{closure} (11 samples, 0.23%)</title><rect x="1223.4" y="1090" width="2.7" height="15" fill="rgb(239,122,57)" rx="1"/>
+</g>
+<g><title>&lt;tokio_util::sync::cancellation_token::WaitForCancellationFuture as core::future::future::Future&gt;::poll (27 samples, 0.57%)</title><rect x="1233.4" y="1090" width="7.4" height="15" fill="rgb(229,124,55)" rx="1"/>
+</g>
+<g><title>&lt;tokio::sync::notify::Notified as core::future::future::Future&gt;::poll (22 samples, 0.47%)</title><rect x="1233.4" y="1074" width="6.0" height="15" fill="rgb(236,148,64)" rx="1"/>
+</g>
+<g><title>&lt;tokio::sync::notify::NotifiedProject&gt;::poll_notified (20 samples, 0.43%)</title><rect x="1234.0" y="1058" width="5.4" height="15" fill="rgb(216,137,43)" rx="1"/>
+</g>
+<g><title>__aarch64_cas8_acq_rel (15 samples, 0.32%)</title><rect x="1235.1" y="1042" width="3.9" height="15" fill="rgb(236,125,52)" rx="1"/>
+</g>
+<g><title>[libc.so.6] (229 samples, 4.87%)</title><rect x="1241.3" y="1090" width="66.7" height="15" fill="rgb(230,86,47)" rx="1"/>
+<text x="1243.3" y="1102">[libc.so..</text>
+</g>
+<g><title>__rustc::__rdl_alloc (102 samples, 2.17%)</title><rect x="1309.6" y="1090" width="29.4" height="15" fill="rgb(250,167,77)" rx="1"/>
+<text x="1311.6" y="1102">__..</text>
+</g>
+<g><title>posix_memalign (101 samples, 2.15%)</title><rect x="1309.6" y="1074" width="29.1" height="15" fill="rgb(222,86,72)" rx="1"/>
+<text x="1311.6" y="1086">po..</text>
+</g>
+<g><title>[libc.so.6] (100 samples, 2.13%)</title><rect x="1309.6" y="1058" width="28.8" height="15" fill="rgb(230,86,47)" rx="1"/>
+<text x="1311.6" y="1070">[l..</text>
+</g>
+<g><title>[libc.so.6] (96 samples, 2.04%)</title><rect x="1309.6" y="1042" width="27.7" height="15" fill="rgb(230,86,47)" rx="1"/>
+<text x="1311.6" y="1054">[l..</text>
+</g>
+<g><title>[libc.so.6] (94 samples, 2.00%)</title><rect x="1309.6" y="1026" width="27.1" height="15" fill="rgb(230,86,47)" rx="1"/>
+<text x="1311.6" y="1038">[l..</text>
+</g>
+<g><title>[libc.so.6] (61 samples, 1.30%)</title><rect x="1309.6" y="1010" width="17.4" height="15" fill="rgb(230,86,47)" rx="1"/>
+</g>
+<g><title>tokio::runtime::task::raw::drop_join_handle_slow&lt;&lt;reliaburger::bun::task_executor::TaskPool&lt;reliaburger::bun::task_array_node::NodeRunner&gt;&gt;::resume_chunk_streaming::{closure}::{closure}, alloc::sync::Arc&lt;tokio::runtime::scheduler::multi_thread::handle::Handle&gt;&gt; (37 samples, 0.79%)</title><rect x="1344.2" y="1090" width="10.4" height="15" fill="rgb(205,145,56)" rx="1"/>
+</g>
+<g><title>&lt;tokio::runtime::task::core::Core&lt;&lt;reliaburger::bun::task_executor::TaskPool&lt;reliaburger::bun::task_array_node::NodeRunner&gt;&gt;::resume_chunk_streaming::{closure}::{closure}, alloc::sync::Arc&lt;tokio::runtime::scheduler::current_thread::Handle&gt;&gt;&gt;::set_stage (30 samples, 0.64%)</title><rect x="1344.2" y="1074" width="8.3" height="15" fill="rgb(245,163,60)" rx="1"/>
+</g>
+<g><title>[libc.so.6] (29 samples, 0.62%)</title><rect x="1344.5" y="1058" width="8.0" height="15" fill="rgb(230,86,47)" rx="1"/>
+</g>
+<g><title>tokio::runtime::task::raw::try_read_output&lt;&lt;reliaburger::bun::task_executor::TaskPool&lt;reliaburger::bun::task_array_node::NodeRunner&gt;&gt;::resume_chunk_streaming::{closure}::{closure}, alloc::sync::Arc&lt;tokio::runtime::scheduler::current_thread::Handle&gt;&gt; (38 samples, 0.81%)</title><rect x="1355.1" y="1090" width="10.6" height="15" fill="rgb(246,108,71)" rx="1"/>
+</g>
+<g><title>[libc.so.6] (38 samples, 0.81%)</title><rect x="1355.1" y="1074" width="10.6" height="15" fill="rgb(230,86,47)" rx="1"/>
+</g>
+<g><title>reliaburger::bun::task_array_node::run_chunk::{closure} (12 samples, 0.26%)</title><rect x="1367.4" y="1106" width="3.0" height="15" fill="rgb(231,163,45)" rx="1"/>
+</g>
+<g><title>tokio::runtime::task::raw::poll&lt;reliaburger::sesame::connection::serve_tls_connection&lt;&lt;std::time::SystemTime&gt;::now&gt;::{closure}, alloc::sync::Arc&lt;tokio::runtime::scheduler::multi_thread::handle::Handle&gt;&gt; (21 samples, 0.45%)</title><rect x="1372.4" y="1138" width="5.7" height="15" fill="rgb(251,122,65)" rx="1"/>
+</g>
+<g><title>reliaburger::sesame::connection::serve_tls_connection&lt;&lt;std::time::SystemTime&gt;::now&gt;::{closure} (21 samples, 0.45%)</title><rect x="1372.4" y="1122" width="5.7" height="15" fill="rgb(254,192,42)" rx="1"/>
+</g>
+<g><title>reliaburger::sesame::connection::serve_http_connection&lt;reliaburger::sesame::connection::LifetimeLimitedIo&lt;tokio_rustls::server::TlsStream&lt;tokio::net::tcp::stream::TcpStream&gt;&gt;&gt;::{closure} (20 samples, 0.43%)</title><rect x="1372.4" y="1106" width="5.4" height="15" fill="rgb(217,117,64)" rx="1"/>
+</g>
+<g><title>&lt;hyper_util::server::conn::auto::UpgradeableConnection&lt;hyper_util::rt::tokio::TokioIo&lt;reliaburger::sesame::connection::StallGuardedIo&lt;reliaburger::sesame::connection::LifetimeLimitedIo&lt;tokio_rustls::server::TlsStream&lt;tokio::net::tcp::stream::TcpStream&gt;&gt;&gt;&gt;, hyper_util::service::glue::TowerToHyperService&lt;axum::routing::Router&gt;, hyper_util::rt::tokio::TokioExecutor&gt; as core::future::future::Future&gt;::poll (20 samples, 0.43%)</title><rect x="1372.4" y="1090" width="5.4" height="15" fill="rgb(251,135,53)" rx="1"/>
+</g>
+<g><title>&lt;hyper::proto::h1::dispatch::Dispatcher&lt;hyper::proto::h1::dispatch::Server&lt;hyper_util::service::glue::TowerToHyperService&lt;axum::routing::Router&gt;, hyper::body::incoming::Incoming&gt;, axum_core::body::Body, hyper_util::common::rewind::Rewind&lt;hyper_util::rt::tokio::TokioIo&lt;reliaburger::sesame::connection::StallGuardedIo&lt;reliaburger::sesame::connection::LifetimeLimitedIo&lt;tokio_rustls::server::TlsStream&lt;tokio::net::tcp::stream::TcpStream&gt;&gt;&gt;&gt;&gt;, hyper::proto::h1::role::Server&gt;&gt;::poll_write (18 samples, 0.38%)</title><rect x="1372.7" y="1074" width="4.8" height="15" fill="rgb(217,100,41)" rx="1"/>
+</g>
+<g><title>&lt;hyper::proto::h1::dispatch::Server&lt;hyper_util::service::glue::TowerToHyperService&lt;axum::routing::Router&gt;, hyper::body::incoming::Incoming&gt; as hyper::proto::h1::dispatch::Dispatch&gt;::poll_msg (18 samples, 0.38%)</title><rect x="1372.7" y="1058" width="4.8" height="15" fill="rgb(214,173,48)" rx="1"/>
+</g>
+<g><title>&lt;hyper_util::service::glue::TowerToHyperServiceFuture&lt;axum::routing::Router, http::request::Request&lt;hyper::body::incoming::Incoming&gt;&gt; as core::future::future::Future&gt;::poll (18 samples, 0.38%)</title><rect x="1372.7" y="1042" width="4.8" height="15" fill="rgb(223,179,51)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (16 samples, 0.34%)</title><rect x="1373.0" y="1026" width="4.2" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt;, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (16 samples, 0.34%)</title><rect x="1373.0" y="1010" width="4.2" height="15" fill="rgb(220,99,48)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (16 samples, 0.34%)</title><rect x="1373.0" y="994" width="4.2" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt;, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (15 samples, 0.32%)</title><rect x="1373.0" y="978" width="3.9" height="15" fill="rgb(220,99,48)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (15 samples, 0.32%)</title><rect x="1373.0" y="962" width="3.9" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt;, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="946" width="3.6" height="15" fill="rgb(220,99,48)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="930" width="3.6" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt;, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="914" width="3.6" height="15" fill="rgb(220,99,48)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="898" width="3.6" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt;, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="882" width="3.6" height="15" fill="rgb(220,99,48)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="866" width="3.6" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt;, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="850" width="3.6" height="15" fill="rgb(220,99,48)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="834" width="3.6" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt;, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="818" width="3.6" height="15" fill="rgb(220,99,48)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="802" width="3.6" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt;, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="786" width="3.6" height="15" fill="rgb(220,99,48)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="770" width="3.6" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt;, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="754" width="3.6" height="15" fill="rgb(220,99,48)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="738" width="3.6" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt;, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="722" width="3.6" height="15" fill="rgb(220,99,48)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="706" width="3.6" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt;, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="690" width="3.6" height="15" fill="rgb(220,99,48)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="674" width="3.6" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt;, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="658" width="3.6" height="15" fill="rgb(220,99,48)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="642" width="3.6" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt;, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="626" width="3.6" height="15" fill="rgb(220,99,48)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="610" width="3.6" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt;, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="594" width="3.6" height="15" fill="rgb(220,99,48)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (14 samples, 0.30%)</title><rect x="1373.0" y="578" width="3.6" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt;, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="562" width="2.4" height="15" fill="rgb(220,99,48)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="546" width="2.4" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::middleware::from_fn::ResponseFuture, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="530" width="2.4" height="15" fill="rgb(249,175,58)" rx="1"/>
+</g>
+<g><title>&lt;axum::middleware::map_response::ResponseFuture as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="514" width="2.4" height="15" fill="rgb(231,183,51)" rx="1"/>
+</g>
+<g><title>&lt;axum::middleware::from_fn::FromFn&lt;reliaburger::bun::api::internal::refuse_retired_tls_peer, reliaburger::bun::api::ApiState, axum::routing::route::Route, (axum::extract::state::State&lt;reliaburger::bun::api::ApiState&gt;, http::request::Request&lt;axum_core::body::Body&gt;)&gt; as tower_service::Service&lt;http::request::Request&lt;axum_core::body::Body&gt;&gt;&gt;::call::{closure} (10 samples, 0.21%)</title><rect x="1374.2" y="498" width="2.4" height="15" fill="rgb(214,121,45)" rx="1"/>
+</g>
+<g><title>&lt;axum::middleware::from_fn::Next&gt;::run::{closure} (10 samples, 0.21%)</title><rect x="1374.2" y="482" width="2.4" height="15" fill="rgb(247,83,47)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt;&gt; as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="466" width="2.4" height="15" fill="rgb(226,96,41)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="450" width="2.4" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::middleware::from_fn::ResponseFuture, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="434" width="2.4" height="15" fill="rgb(249,175,58)" rx="1"/>
+</g>
+<g><title>&lt;axum::middleware::map_response::ResponseFuture as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="418" width="2.4" height="15" fill="rgb(231,183,51)" rx="1"/>
+</g>
+<g><title>&lt;axum::middleware::from_fn::FromFn&lt;reliaburger::bun::api::keep_node_routes_node_only, (), axum::routing::route::Route, (http::request::Request&lt;axum_core::body::Body&gt;)&gt; as tower_service::Service&lt;http::request::Request&lt;axum_core::body::Body&gt;&gt;&gt;::call::{closure} (10 samples, 0.21%)</title><rect x="1374.2" y="402" width="2.4" height="15" fill="rgb(233,157,57)" rx="1"/>
+</g>
+<g><title>&lt;axum::middleware::from_fn::Next&gt;::run::{closure} (10 samples, 0.21%)</title><rect x="1374.2" y="386" width="2.4" height="15" fill="rgb(247,83,47)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt;&gt; as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="370" width="2.4" height="15" fill="rgb(226,96,41)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="354" width="2.4" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::middleware::map_response::ResponseFuture, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="338" width="2.4" height="15" fill="rgb(241,178,68)" rx="1"/>
+</g>
+<g><title>&lt;axum::middleware::map_response::ResponseFuture as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="322" width="2.4" height="15" fill="rgb(231,183,51)" rx="1"/>
+</g>
+<g><title>&lt;axum::middleware::map_response::MapResponse&lt;reliaburger::bun::api::ui::forbid_framing, (), axum::routing::route::Route, ()&gt; as tower_service::Service&lt;http::request::Request&lt;axum_core::body::Body&gt;&gt;&gt;::call::{closure} (10 samples, 0.21%)</title><rect x="1374.2" y="306" width="2.4" height="15" fill="rgb(231,142,51)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="290" width="2.4" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::middleware::from_fn::ResponseFuture, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="274" width="2.4" height="15" fill="rgb(249,175,58)" rx="1"/>
+</g>
+<g><title>&lt;axum::middleware::map_response::ResponseFuture as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="258" width="2.4" height="15" fill="rgb(231,183,51)" rx="1"/>
+</g>
+<g><title>&lt;axum::middleware::from_fn::FromFn&lt;reliaburger::bun::api::audit::refusal_layer, reliaburger::bun::api::ApiState, axum::routing::route::Route, (axum::extract::state::State&lt;reliaburger::bun::api::ApiState&gt;, http::request::Request&lt;axum_core::body::Body&gt;)&gt; as tower_service::Service&lt;http::request::Request&lt;axum_core::body::Body&gt;&gt;&gt;::call::{closure} (10 samples, 0.21%)</title><rect x="1374.2" y="242" width="2.4" height="15" fill="rgb(253,85,55)" rx="1"/>
+</g>
+<g><title>&lt;axum::middleware::from_fn::Next&gt;::run::{closure} (10 samples, 0.21%)</title><rect x="1374.2" y="226" width="2.4" height="15" fill="rgb(247,83,47)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt;&gt; as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="210" width="2.4" height="15" fill="rgb(226,96,41)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="194" width="2.4" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::middleware::from_fn::ResponseFuture, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="178" width="2.4" height="15" fill="rgb(249,175,58)" rx="1"/>
+</g>
+<g><title>&lt;axum::middleware::map_response::ResponseFuture as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="162" width="2.4" height="15" fill="rgb(231,183,51)" rx="1"/>
+</g>
+<g><title>&lt;axum::middleware::from_fn::FromFn&lt;reliaburger::sesame::auth::auth_middleware, reliaburger::sesame::auth::AuthState, axum::routing::route::Route, (axum::extract::state::State&lt;reliaburger::sesame::auth::AuthState&gt;, http::request::Request&lt;axum_core::body::Body&gt;)&gt; as tower_service::Service&lt;http::request::Request&lt;axum_core::body::Body&gt;&gt;&gt;::call::{closure} (10 samples, 0.21%)</title><rect x="1374.2" y="146" width="2.4" height="15" fill="rgb(244,86,62)" rx="1"/>
+</g>
+<g><title>&lt;axum::middleware::from_fn::Next&gt;::run::{closure} (10 samples, 0.21%)</title><rect x="1374.2" y="130" width="2.4" height="15" fill="rgb(247,83,47)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt;&gt; as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="114" width="2.4" height="15" fill="rgb(226,96,41)" rx="1"/>
+</g>
+<g><title>&lt;axum::routing::route::RouteFuture&lt;core::convert::Infallible&gt; as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="98" width="2.4" height="15" fill="rgb(224,144,74)" rx="1"/>
+</g>
+<g><title>&lt;axum::util::MapIntoResponseFuture&lt;tower::util::map_err::MapErrFuture&lt;axum::middleware::from_fn::ResponseFuture, &lt;core::convert::Infallible as core::convert::Into&lt;core::convert::Infallible&gt;&gt;::into&gt;&gt; as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="82" width="2.4" height="15" fill="rgb(249,175,58)" rx="1"/>
+</g>
+<g><title>&lt;axum::middleware::map_response::ResponseFuture as core::future::future::Future&gt;::poll (10 samples, 0.21%)</title><rect x="1374.2" y="66" width="2.4" height="15" fill="rgb(231,183,51)" rx="1"/>
+</g>
+<g><title>&lt;axum::middleware::from_fn::FromFn&lt;reliaburger::bun::api::audit::audit_layer, reliaburger::bun::api::ApiState, axum::routing::route::Route, (axum::extract::state::State&lt;reliaburger::bun::api::ApiState&gt;, http::request::Request&lt;axum_core::body::Body&gt;)&gt; as tower_service::Service&lt;http::request::Request&lt;axum_core::body::Body&gt;&gt;&gt;::call::{closure} (10 samples, 0.21%)</title><rect x="1374.2" y="50" width="2.4" height="15" fill="rgb(244,187,51)" rx="1"/>
+</g>
+<g><title>tokio::runtime::scheduler::multi_thread::worker::run (25 samples, 0.53%)</title><rect x="1382.7" y="1154" width="6.8" height="15" fill="rgb(239,181,53)" rx="1"/>
+</g>
+</svg>

@@ -8,7 +8,7 @@
 /// independently (D3/codex-M1). Their VIPs and service-map entries are
 /// already namespace-distinct, so the routing table only needs the
 /// namespaced key to look each one up.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -85,7 +85,40 @@ pub struct PathRoute {
     /// TLS mode for this route. Anything other than [`TlsMode::Disabled`]
     /// means plain-HTTP requests get redirected to HTTPS (ING1).
     pub tls_mode: TlsMode,
+    /// How long the backend may send nothing, before its response head or
+    /// between two body chunks, before the proxy gives up on it (#1215).
+    pub idle_timeout: Duration,
+    /// Largest request body the route asks to accept, in bytes. `None`
+    /// leaves it to the node's `max_request_body_bytes`, which also caps it:
+    /// see [`PathRoute::body_limit`].
+    pub max_request_body: Option<u64>,
 }
+
+/// The idle timeout of a route that sets none: 60 seconds, as nginx's
+/// `proxy_read_timeout` and an AWS load balancer's idle timeout (#1215,
+/// decided 9 Dec 2026). Long enough for an ordinary app's slow query, short
+/// enough that a hung backend frees its connection within a minute.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A route whose `max_request_body` asks for more than this node's
+/// `max_request_body_bytes` allows, so the node serves it with its own cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodyLimitClamp {
+    /// The app's namespace.
+    pub namespace: String,
+    /// The app the route belongs to.
+    pub app_name: String,
+    /// The route's host.
+    pub host: String,
+    /// The limit the route asked for, in bytes.
+    pub requested: u64,
+    /// The node's cap, which the route gets instead, in bytes.
+    pub node_cap: u64,
+}
+
+/// The longest idle timeout a route may set. An hour is also the most an
+/// ingress TLS connection lives, so a longer wait could never finish.
+pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// A stable key identifying a route for per-route rate limiting.
 ///
@@ -101,6 +134,14 @@ pub struct RouteKey {
 }
 
 impl PathRoute {
+    /// The largest request body this route accepts on a node whose
+    /// `max_request_body_bytes` is `node_cap`: the route's own limit, but
+    /// never more than the node allows (#1215).
+    pub fn body_limit(&self, node_cap: u64) -> u64 {
+        self.max_request_body
+            .map_or(node_cap, |limit| limit.min(node_cap))
+    }
+
     /// Whether a backend is routable: healthy per the service map *and* passing
     /// Wrapper's own active probes.
     fn is_routable(b: &Backend) -> bool {
@@ -234,6 +275,9 @@ impl CertificateModes {
 pub struct RoutingTable {
     routes: HashMap<String, Vec<PathRoute>>,
     certificate_modes: Arc<CertificateModes>,
+    /// Body-limit clamps already reported, as (namespace, app, host,
+    /// requested bytes), so a rebuild doesn't report them again.
+    reported_body_clamps: HashSet<(String, String, String, u64)>,
 }
 
 impl RoutingTable {
@@ -242,6 +286,7 @@ impl RoutingTable {
         Self {
             routes: HashMap::new(),
             certificate_modes: Arc::new(CertificateModes::new()),
+            reported_body_clamps: HashSet::new(),
         }
     }
 
@@ -260,6 +305,42 @@ impl RoutingTable {
         other.inherit_round_robin(self);
         self.routes = other.routes;
         self.publish_certificate_modes();
+    }
+
+    /// The routes whose `max_request_body` exceeds `node_cap` and haven't
+    /// been returned before. A route that stops exceeding it is forgotten,
+    /// so it's returned again if it comes back (#1215).
+    pub fn take_new_body_clamps(&mut self, node_cap: u64) -> Vec<BodyLimitClamp> {
+        let mut current = HashSet::new();
+        let mut fresh = Vec::new();
+        for (host, routes) in &self.routes {
+            for route in routes {
+                let Some(requested) = route.max_request_body else {
+                    continue;
+                };
+                if requested <= node_cap {
+                    continue;
+                }
+                let key = (
+                    route.namespace.clone(),
+                    route.app_name.clone(),
+                    host.clone(),
+                    requested,
+                );
+                if !self.reported_body_clamps.contains(&key) {
+                    fresh.push(BodyLimitClamp {
+                        namespace: route.namespace.clone(),
+                        app_name: route.app_name.clone(),
+                        host: host.clone(),
+                        requested,
+                        node_cap,
+                    });
+                }
+                current.insert(key);
+            }
+        }
+        self.reported_body_clamps = current;
+        fresh
     }
 
     fn publish_certificate_modes(&self) {
@@ -291,6 +372,7 @@ impl RoutingTable {
         let previous = RoutingTable {
             routes: std::mem::take(&mut self.routes),
             certificate_modes: Arc::new(CertificateModes::new()),
+            reported_body_clamps: HashSet::new(),
         };
         let mut rejected = Vec::new();
 
@@ -353,7 +435,10 @@ impl RoutingTable {
     }
 
     /// List all routes as summary info.
-    pub fn list_routes(&self) -> Vec<RouteInfo> {
+    ///
+    /// `node_cap` is this node's `[ingress] max_request_body_bytes`, when it
+    /// serves ingress; each route then reports the body limit it enforces.
+    pub fn list_routes(&self, node_cap: Option<u64>) -> Vec<RouteInfo> {
         let mut result = Vec::new();
         for (host, routes) in &self.routes {
             for route in routes {
@@ -365,6 +450,8 @@ impl RoutingTable {
                     healthy_backends: route.healthy_count(),
                     total_backends: route.backends.len(),
                     websocket: route.websocket,
+                    body_limit: node_cap.map(|cap| route.body_limit(cap)),
+                    max_request_body: route.max_request_body,
                 });
             }
         }
@@ -579,7 +666,7 @@ fn summarise(rejected: &[RejectedRoute]) -> String {
 /// matches no route. The HTTPS redirect builds its target from the routed
 /// Host, keeping the name and swapping a port for the HTTPS listener's
 /// (#2471), so only a well-formed one may reach it.
-fn normalise_host(host: &str) -> String {
+pub(crate) fn normalise_host(host: &str) -> String {
     let host = host.trim().to_lowercase();
     let (name, tail) = if let Some(rest) = host.strip_prefix('[') {
         // Bracketed IPv6: keep everything up to and including the closing
@@ -638,6 +725,8 @@ fn build_path_route(
     let tls_mode = TlsMode::parse(ingress.tls.as_deref()).map_err(|e| e.to_string())?;
 
     let rate_limit = build_rate_limit(ingress.rate_limit_rps, ingress.rate_limit_burst)?;
+    let idle_timeout = parse_idle_timeout(ingress.idle_timeout.as_deref())?;
+    let max_request_body = parse_body_limit(ingress.max_request_body.as_deref())?;
 
     Ok(PathRoute {
         host: host.to_string(),
@@ -649,6 +738,8 @@ fn build_path_route(
         websocket: ingress.websocket.unwrap_or(false),
         rate_limit,
         tls_mode,
+        idle_timeout,
+        max_request_body,
     })
 }
 
@@ -657,12 +748,14 @@ fn build_path_route(
 ///
 /// Config validation calls this so `relish apply` and `relish lint` refuse a
 /// route every node would skip. Returns the reason the route is invalid.
-/// The certificate mode for one host's routes: `explicit` beats `cluster`,
-/// and either beats plain HTTP.
+/// The certificate mode for one host's routes: `explicit` beats `acme`,
+/// `acme` beats `cluster`, and any of them beats plain HTTP.
 fn mode_for(routes: &[PathRoute]) -> TlsMode {
     let modes = || routes.iter().map(|route| route.tls_mode);
     if modes().any(|mode| mode == TlsMode::Explicit) {
         TlsMode::Explicit
+    } else if modes().any(|mode| mode == TlsMode::Acme) {
+        TlsMode::Acme
     } else if modes().any(|mode| mode == TlsMode::Cluster) {
         TlsMode::Cluster
     } else {
@@ -671,9 +764,89 @@ fn mode_for(routes: &[PathRoute]) -> TlsMode {
 }
 
 pub fn validate_ingress(ingress: &IngressSpec) -> Result<(), String> {
-    TlsMode::parse(ingress.tls.as_deref()).map_err(|e| e.to_string())?;
+    let mode = TlsMode::parse(ingress.tls.as_deref()).map_err(|e| e.to_string())?;
+    if mode == TlsMode::Acme {
+        acme_host(ingress)?;
+    }
     build_rate_limit(ingress.rate_limit_rps, ingress.rate_limit_burst)?;
+    parse_idle_timeout(ingress.idle_timeout.as_deref())?;
+    parse_body_limit(ingress.max_request_body.as_deref())?;
     Ok(())
+}
+
+/// The name an ACME CA would issue a `tls = "acme"` route's certificate
+/// for: its host, lower case and without a port. An HTTP-01 order needs one
+/// DNS name, so a wildcard, an IP address or a single label is refused.
+pub fn acme_host(ingress: &IngressSpec) -> Result<String, String> {
+    let host = normalise_host(&ingress.host);
+    if crate::wrapper::acme::state::is_valid_host(&host)
+        && host.parse::<std::net::Ipv4Addr>().is_err()
+    {
+        Ok(host)
+    } else {
+        Err(format!(
+            "tls = \"acme\" needs a DNS name such as shop.example.com as its host, not {:?}: \
+             an ACME CA issues HTTP-01 certificates for names only, and no wildcards",
+            ingress.host
+        ))
+    }
+}
+
+/// The hosts of every `tls = "acme"` route in `ingresses`, as the leader
+/// orders certificates for them. Routes that don't validate are skipped:
+/// apply refused them, so none should be here. A host that also has a
+/// `tls = "explicit"` route is served the operator's pair, which outranks
+/// ACME, so no certificate is ordered for it (review L10).
+pub fn acme_hosts<'a>(
+    ingresses: impl IntoIterator<Item = &'a IngressSpec>,
+) -> std::collections::BTreeSet<String> {
+    let ingresses: Vec<&IngressSpec> = ingresses.into_iter().collect();
+    let explicit: std::collections::BTreeSet<String> = ingresses
+        .iter()
+        .filter(|ingress| TlsMode::parse(ingress.tls.as_deref()) == Ok(TlsMode::Explicit))
+        .map(|ingress| normalise_host(&ingress.host))
+        .collect();
+    ingresses
+        .into_iter()
+        .filter(|ingress| TlsMode::parse(ingress.tls.as_deref()) == Ok(TlsMode::Acme))
+        .filter_map(|ingress| acme_host(ingress).ok())
+        .filter(|host| !explicit.contains(host))
+        .collect()
+}
+
+/// Parse a route's `idle_timeout`: a whole number of seconds, minutes or
+/// hours (`"90s"`, `"10m"`, `"1h"`), above zero and at most
+/// [`MAX_IDLE_TIMEOUT`]. Unset is [`DEFAULT_IDLE_TIMEOUT`].
+fn parse_idle_timeout(value: Option<&str>) -> Result<Duration, String> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_IDLE_TIMEOUT);
+    };
+    let timeout = crate::meat::deploy_types::parse_duration(value).ok_or_else(|| {
+        format!("idle_timeout {value:?} is not a duration such as \"90s\", \"10m\" or \"1h\"")
+    })?;
+    if timeout.is_zero() {
+        return Err("idle_timeout must be greater than zero".to_string());
+    }
+    if timeout > MAX_IDLE_TIMEOUT {
+        return Err(format!(
+            "idle_timeout {value:?} is longer than the 1h maximum"
+        ));
+    }
+    Ok(timeout)
+}
+
+/// Parse a route's `max_request_body`: a byte count with an optional
+/// binary suffix (`"512Mi"`, `"2Gi"`), above zero.
+fn parse_body_limit(value: Option<&str>) -> Result<Option<u64>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let bytes = crate::config::types::parse_byte_size(value)
+        .map_err(|e| format!("max_request_body {value:?}: {e}"))?;
+    if bytes == 0 {
+        return Err("max_request_body must be greater than zero".to_string());
+    }
+    Ok(Some(bytes))
 }
 
 /// Validate and build a rate-limit config.
@@ -1032,6 +1205,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1118,6 +1293,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         configs.insert(
@@ -1129,6 +1306,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1237,6 +1416,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1278,6 +1459,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1294,12 +1477,48 @@ mod tests {
         let mut table = RoutingTable::new();
         table.rebuild(&map, &configs).unwrap();
 
-        let routes = table.list_routes();
+        let routes = table.list_routes(None);
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].host, "myapp.com");
         assert_eq!(routes[0].app_name, "web");
         assert_eq!(routes[0].total_backends, 2);
         assert_eq!(routes[0].healthy_backends, 2);
+    }
+
+    /// #1215: the route list shows each route's effective body limit on
+    /// this node (its own limit under the node's cap) next to the limit
+    /// it asked for, so a clamped route is visible without the event log.
+    #[test]
+    fn listed_routes_carry_the_effective_body_limit() {
+        let mut map = ServiceMap::new();
+        map.register_app("big", "default", 8000, None).unwrap();
+        map.register_app("plain", "default", 8001, None).unwrap();
+        let mut big = spec_with_path("big.example.com", "/");
+        big.max_request_body = Some("256Mi".to_string());
+        let configs = HashMap::from([
+            (ns_key("default", "big"), big),
+            (
+                ns_key("default", "plain"),
+                spec_with_path("plain.example.com", "/"),
+            ),
+        ]);
+        let mut table = RoutingTable::new();
+        table.rebuild(&map, &configs).unwrap();
+        let cap = 10 * 1024 * 1024;
+
+        let routes = table.list_routes(Some(cap));
+        let route = |host: &str| routes.iter().find(|r| r.host == host).unwrap();
+        assert_eq!(route("big.example.com").body_limit, Some(cap));
+        assert_eq!(
+            route("big.example.com").max_request_body,
+            Some(256 * 1024 * 1024)
+        );
+        assert_eq!(route("plain.example.com").body_limit, Some(cap));
+        assert_eq!(route("plain.example.com").max_request_body, None);
+
+        // A node that serves no ingress has no limit to report.
+        let routes = table.list_routes(None);
+        assert!(routes.iter().all(|r| r.body_limit.is_none()));
     }
 
     #[test]
@@ -1343,6 +1562,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
         configs.insert(
@@ -1354,6 +1575,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1383,6 +1606,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1407,6 +1632,8 @@ mod tests {
                 websocket: Some(true),
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1432,6 +1659,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: Some(100),
                 rate_limit_burst: Some(200),
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1444,6 +1673,120 @@ mod tests {
         assert_eq!(rl.burst, 200);
     }
 
+    /// #1215: a route carries its own idle timeout and body limit, and one
+    /// that sets neither gets the default timeout and no limit of its own
+    /// (the proxy then uses the node's).
+    #[test]
+    fn idle_timeout_and_body_limit_from_ingress_spec() {
+        let mut map = ServiceMap::new();
+        map.register_app("model", "default", 8000, None).unwrap();
+        map.register_app("web", "default", 8080, None).unwrap();
+
+        let mut model = spec_with_path("model.example.com", "/");
+        model.idle_timeout = Some("10m".to_string());
+        model.max_request_body = Some("512Mi".to_string());
+        let configs = HashMap::from([
+            (ns_key("default", "model"), model),
+            (
+                ns_key("default", "web"),
+                spec_with_path("web.example.com", "/"),
+            ),
+        ]);
+        let mut table = RoutingTable::new();
+        table.rebuild(&map, &configs).unwrap();
+
+        let model = table.lookup("model.example.com", "/").unwrap();
+        assert_eq!(model.idle_timeout, Duration::from_secs(600));
+        assert_eq!(model.max_request_body, Some(512 * 1024 * 1024));
+        let web = table.lookup("web.example.com", "/").unwrap();
+        assert_eq!(web.idle_timeout, DEFAULT_IDLE_TIMEOUT);
+        assert_eq!(web.max_request_body, None);
+    }
+
+    /// #1215, decided 9 Dec 2026: a route that sets no idle timeout waits
+    /// 60 seconds, as nginx and an AWS load balancer do.
+    #[test]
+    fn a_route_without_an_idle_timeout_waits_sixty_seconds() {
+        let mut map = ServiceMap::new();
+        map.register_app("web", "default", 8080, None).unwrap();
+        let configs = HashMap::from([(
+            ns_key("default", "web"),
+            spec_with_path("web.example.com", "/"),
+        )]);
+        let mut table = RoutingTable::new();
+        table.rebuild(&map, &configs).unwrap();
+        let web = table.lookup("web.example.com", "/").unwrap();
+        assert_eq!(web.idle_timeout, Duration::from_secs(60));
+    }
+
+    /// #1215, decided 9 Dec 2026: the node's `max_request_body_bytes` is a
+    /// ceiling. A route's own limit applies below it, never above.
+    #[test]
+    fn a_route_body_limit_never_exceeds_the_node_cap() {
+        let mut map = ServiceMap::new();
+        map.register_app("big", "default", 8000, None).unwrap();
+        map.register_app("small", "default", 8001, None).unwrap();
+        map.register_app("plain", "default", 8002, None).unwrap();
+        let mut big = spec_with_path("big.example.com", "/");
+        big.max_request_body = Some("256Mi".to_string());
+        let mut small = spec_with_path("small.example.com", "/");
+        small.max_request_body = Some("2Mi".to_string());
+        let configs = HashMap::from([
+            (ns_key("default", "big"), big),
+            (ns_key("default", "small"), small),
+            (
+                ns_key("default", "plain"),
+                spec_with_path("plain.example.com", "/"),
+            ),
+        ]);
+        let mut table = RoutingTable::new();
+        table.rebuild(&map, &configs).unwrap();
+        let cap = 10 * 1024 * 1024;
+        let limit = |host: &str| table.lookup(host, "/").unwrap().body_limit(cap);
+        assert_eq!(limit("big.example.com"), cap);
+        assert_eq!(limit("small.example.com"), 2 * 1024 * 1024);
+        assert_eq!(limit("plain.example.com"), cap);
+    }
+
+    /// A clamped route is reported once, however often the table is
+    /// rebuilt, and again only after it stopped being clamped or asked for
+    /// a different limit.
+    #[test]
+    fn a_clamped_route_is_reported_once_per_limit() {
+        let mut map = ServiceMap::new();
+        map.register_app("big", "default", 8000, None).unwrap();
+        let spec = |limit: &str| {
+            let mut big = spec_with_path("big.example.com", "/");
+            big.max_request_body = Some(limit.to_string());
+            HashMap::from([(ns_key("default", "big"), big)])
+        };
+        let cap = 10 * 1024 * 1024;
+        let mut table = RoutingTable::new();
+
+        table.rebuild(&map, &spec("256Mi")).unwrap();
+        let first = table.take_new_body_clamps(cap);
+        assert_eq!(
+            first,
+            vec![BodyLimitClamp {
+                namespace: "default".to_string(),
+                app_name: "big".to_string(),
+                host: "big.example.com".to_string(),
+                requested: 256 * 1024 * 1024,
+                node_cap: cap,
+            }]
+        );
+        table.rebuild(&map, &spec("256Mi")).unwrap();
+        assert!(table.take_new_body_clamps(cap).is_empty());
+
+        table.rebuild(&map, &spec("512Mi")).unwrap();
+        assert_eq!(table.take_new_body_clamps(cap).len(), 1);
+
+        table.rebuild(&map, &spec("1Mi")).unwrap();
+        assert!(table.take_new_body_clamps(cap).is_empty());
+        table.rebuild(&map, &spec("512Mi")).unwrap();
+        assert_eq!(table.take_new_body_clamps(cap).len(), 1);
+    }
+
     fn spec_with_path(host: &str, path: &str) -> IngressSpec {
         IngressSpec {
             host: host.to_string(),
@@ -1452,6 +1795,8 @@ mod tests {
             websocket: None,
             rate_limit_rps: None,
             rate_limit_burst: None,
+            idle_timeout: None,
+            max_request_body: None,
         }
     }
 
@@ -1542,6 +1887,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: Some(0),
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1567,6 +1914,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: Some(u32::MAX),
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1585,16 +1934,17 @@ mod tests {
             IngressSpec {
                 host: "myapp.com".to_string(),
                 path: None,
-                tls: Some("acme".to_string()),
+                tls: Some("letsencrypt".to_string()),
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
         let mut table = RoutingTable::new();
-        // `acme` is not implemented, so the route is rejected rather than
-        // served in plaintext (ING1).
+        // An unknown mode is rejected rather than served in plaintext (ING1).
         assert!(table.rebuild(&map, &configs).is_err());
         assert!(table.lookup("myapp.com", "/").is_none());
     }
@@ -1614,6 +1964,8 @@ mod tests {
                 websocket: None,
                 rate_limit_rps: None,
                 rate_limit_burst: None,
+                idle_timeout: None,
+                max_request_body: None,
             },
         );
 
@@ -1638,6 +1990,10 @@ mod tests {
             ("cluster-only", "cluster.com", "/", Some("cluster")),
             ("cluster-api", "partly.com", "/api", Some("cluster")),
             ("plain-root", "partly.com", "/", None),
+            ("acme-root", "public.com", "/", Some("acme")),
+            ("cluster-admin", "public.com", "/admin", Some("cluster")),
+            ("acme-api", "both.com", "/api", Some("acme")),
+            ("explicit-root", "both.com", "/", Some("explicit")),
         ] {
             map.register_app(app, "default", 8080, None).unwrap();
             configs.insert(
@@ -1658,7 +2014,34 @@ mod tests {
             Some(TlsMode::Cluster)
         );
         assert_eq!(table.certificate_mode("partly.com"), Some(TlsMode::Cluster));
+        // A publicly trusted certificate also serves clients that trust the
+        // cluster root, so `acme` beats `cluster`; the operator's pair still
+        // beats both (#1667).
+        assert_eq!(table.certificate_mode("public.com"), Some(TlsMode::Acme));
+        assert_eq!(table.certificate_mode("both.com"), Some(TlsMode::Explicit));
         assert_eq!(table.certificate_mode("unknown.com"), None);
+    }
+
+    /// Review L10: a host whose `explicit` route outranks its `acme` one is
+    /// never ordered for.
+    #[test]
+    fn acme_hosts_leave_out_hosts_an_explicit_route_outranks() {
+        let specs: Vec<IngressSpec> = [
+            ("public.com", "/", "acme"),
+            ("both.com", "/api", "acme"),
+            ("Both.com", "/", "explicit"),
+            ("cluster.com", "/", "cluster"),
+        ]
+        .into_iter()
+        .map(|(host, path, tls)| IngressSpec {
+            tls: Some(tls.to_string()),
+            ..spec_with_path(host, path)
+        })
+        .collect();
+        assert_eq!(
+            acme_hosts(specs.iter()).into_iter().collect::<Vec<_>>(),
+            ["public.com"]
+        );
     }
 
     /// The TLS resolver keeps the handle it took at bind time, so a rebuild
@@ -2012,14 +2395,40 @@ mod tests {
         assert_eq!(routable, 1);
     }
 
+    /// Three refused probes take it out. The test waits for that, not a
+    /// fixed 300 ms in which a busy host might not fit three (#2955).
     #[tokio::test]
     async fn a_backend_that_refuses_connections_is_taken_out_of_rotation() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let routable =
-            routable_after_probing(one_backend_table(port), Duration::from_millis(300)).await;
-        assert_eq!(routable, 0);
+        // Port 1 refuses at once: a port from `bind(0)`, once dropped, can be
+        // handed to another process that answers (#1844, #3030).
+        let port = crate::refused_address::refused_address().port();
+        let table = Arc::new(RwLock::new(one_backend_table(port)));
+        let shutdown = CancellationToken::new();
+        let probes = tokio::spawn(run_health_probes(
+            table.clone(),
+            HealthProbeConfig {
+                interval: Duration::from_millis(20),
+                timeout: Duration::from_millis(200),
+                ..Default::default()
+            },
+            shutdown.clone(),
+        ));
+        let taken_out = tokio::time::timeout(Duration::from_secs(10), async {
+            while table
+                .read()
+                .await
+                .lookup("web.test", "/")
+                .unwrap()
+                .healthy_count()
+                != 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        shutdown.cancel();
+        probes.await.unwrap();
+        assert!(taken_out.is_ok(), "a refusing backend stayed routable");
     }
 
     /// A listener that accepts connections and never answers them, so every
@@ -2072,8 +2481,11 @@ mod tests {
             shutdown.clone(),
         ));
         let started = tokio::time::Instant::now();
-        // One probe at a time took 8 x 200 ms = 1.6 s for this sweep.
-        let all_out = tokio::time::timeout(Duration::from_millis(800), async {
+        // One probe at a time took 8 x 200 ms = 1.6 s for this sweep, and
+        // can't take less, so 1.5 s still tells the two apart. It leaves a
+        // busy host seven times the 200 ms one sweep takes, where 800 ms
+        // left four (#2955).
+        let all_out = tokio::time::timeout(Duration::from_millis(1500), async {
             while table
                 .read()
                 .await

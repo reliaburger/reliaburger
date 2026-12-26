@@ -121,6 +121,124 @@ pub struct NodeView {
     pub counters: NodeArrayCounters,
 }
 
+/// How many chunks each node last said it still runs, by run, as this
+/// leader heard it (#3098). A drain reads it to know when the drained node has
+/// stopped the chunks the drain took back, which the council's state can't
+/// say: there, a requeued chunk left the node the moment it was requeued.
+///
+/// A node's count is unknown from the moment a call goes out to it until
+/// it answers, with one exception. A call may tell a node about chunks it
+/// isn't running, and the node may start them, so until it answers, the
+/// older count may be too low.
+///
+/// The exception is a call that tells the node it holds nothing, after an
+/// answer to a call that told it the same. A node starts only chunks a
+/// call lists, so that call can start none, and the answer stands while it
+/// is out. That is all a drained node needs: without it, its status read
+/// `draining` for the length of every call (#3134).
+///
+/// It doesn't stretch to a non-empty set, though an earlier version said
+/// so. A node can be told a chunk and not start it (it lacks the run's
+/// template, it has no room, its ledger won't open), answer "nothing
+/// running", and then start the chunk on the next call that names the
+/// same set. An answer that stood through that call would say "nothing"
+/// while the chunk ran.
+///
+/// Answers belong to one leadership term. A node that loses and regains
+/// leadership didn't hear what its nodes were told in between, so a new
+/// term starts with none. Unknown is never read as "runs nothing".
+#[derive(Debug, Default)]
+pub struct LiveChunkCounts {
+    /// The term these answers were heard in; `None` before the first.
+    term: Option<u64>,
+    nodes: HashMap<NodeId, NodeChunkCount>,
+}
+
+/// One node's entry in [`LiveChunkCounts`].
+#[derive(Debug, Default)]
+struct NodeChunkCount {
+    /// What the last call sent told the node it holds. One call is out per
+    /// node at a time, so this is the call the next answer answers.
+    told: HeldSet,
+    /// The node's chunks by run (batch id), by its last answer, and what
+    /// the call it answered told it; `None` while the answer is unknown.
+    answer: Option<(HeldSet, BTreeMap<u64, u64>)>,
+}
+
+impl LiveChunkCounts {
+    /// Keep only what was heard in `term`: entering another term forgets
+    /// every answer. Returns whether the term changed.
+    pub fn enter_term(&mut self, term: u64) -> bool {
+        if self.term == Some(term) {
+            return false;
+        }
+        self.nodes.clear();
+        self.term = Some(term);
+        true
+    }
+
+    /// A call went out to `node`, telling it that it holds `held`.
+    pub fn asked(&mut self, node: &NodeId, held: &HeldSet) {
+        let count = self.nodes.entry(node.clone()).or_default();
+        // The answer stands only when it answered "you hold nothing" and
+        // this call says the same: only then can the node start nothing.
+        let stands = held.is_empty()
+            && count
+                .answer
+                .as_ref()
+                .is_some_and(|(answered, _)| answered.is_empty());
+        if !stands {
+            count.answer = None;
+        }
+        count.told = held.clone();
+    }
+
+    /// `node` answered its call: it still runs `live_chunks`, by run. An
+    /// answer from a node with no call on record is dropped: the node was
+    /// forgotten while its call was out (it left the leader's targets), and
+    /// nothing says what that call told it.
+    pub fn answered(&mut self, node: &NodeId, live_chunks: BTreeMap<u64, u64>) {
+        if let Some(count) = self.nodes.get_mut(node) {
+            count.answer = Some((count.told.clone(), live_chunks));
+        }
+    }
+
+    /// How many chunks `node` still runs, by run, or `None` when this
+    /// leader can't say: it hasn't heard from the node, or a call that
+    /// might start a chunk is out. An empty map is a node known to run
+    /// nothing.
+    pub fn of(&self, node: &NodeId) -> Option<&BTreeMap<u64, u64>> {
+        let (_, live_chunks) = self.nodes.get(node)?.answer.as_ref()?;
+        Some(live_chunks)
+    }
+
+    /// [`Self::of`], for a reader in `term`: `None` when these answers were
+    /// heard in another term, which the leader loop hasn't caught up with.
+    pub fn of_in_term(&self, node: &NodeId, term: u64) -> Option<&BTreeMap<u64, u64>> {
+        if self.term != Some(term) {
+            return None;
+        }
+        self.of(node)
+    }
+
+    /// Whether `node` is known to run nothing, so a leader with nothing to
+    /// tell it needn't call it.
+    pub fn idle(&self, node: &NodeId) -> bool {
+        self.of(node).is_some_and(BTreeMap::is_empty)
+    }
+
+    /// Forget every node but `nodes`.
+    pub fn retain(&mut self, nodes: &[NodeId]) {
+        self.nodes.retain(|node, _| nodes.contains(node));
+    }
+
+    /// Forget everything: this node stopped leading.
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+        self.term = None;
+    }
+}
+
 /// Task-array settings, the node executor and the leader's in-memory
 /// view, shared by the API handlers and the leader loop.
 pub struct TaskArrayService {
@@ -156,6 +274,8 @@ pub struct TaskArrayService {
     local_ids: Mutex<crate::meat::batch_ids::BatchIds>,
     /// What each node last said about each array, by batch id.
     views: Mutex<HashMap<u64, BTreeMap<NodeId, NodeView>>>,
+    /// How many chunks each node last said it still runs.
+    live_chunks: Mutex<LiveChunkCounts>,
     rates: Mutex<HashMap<u64, super::task_rates::RateSample>>,
     /// Where the leader sends failed and unknown-outcome run notifications.
     pub(crate) job_notifier: Option<crate::mayo::webhook::WebhookDispatcher>,
@@ -219,6 +339,7 @@ impl TaskArrayService {
             local: Mutex::new(TaskArrays::default()),
             local_ids: Mutex::new(crate::meat::batch_ids::BatchIds::default()),
             views: Mutex::new(HashMap::new()),
+            live_chunks: Mutex::new(LiveChunkCounts::default()),
             rates: Mutex::new(HashMap::new()),
             job_notifier: None,
         }
@@ -302,6 +423,19 @@ impl TaskArrayService {
             .get(&batch_id)
             .map(|views| views.values().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// How many chunks `node` still runs, by run (batch id), by its answer
+    /// to this leader's last sync call, or `None` when this node can't say
+    /// (see [`LiveChunkCounts::of`]). Only a leader can. `term` is the
+    /// council's current term ([`leader_term`]): answers heard in another
+    /// term aren't this leader's to vouch for.
+    pub async fn live_chunks_on(&self, node: &NodeId, term: u64) -> Option<BTreeMap<u64, u64>> {
+        self.live_chunks
+            .lock()
+            .await
+            .of_in_term(node, term)
+            .cloned()
     }
 }
 
@@ -1396,75 +1530,16 @@ pub struct TickInputs<'a> {
     /// [`REFUSALS_BEFORE_REQUEUE`] ticks running (see [`RefusedReports`]).
     /// Their chunks go back to the queue like a refusing holder's.
     pub stuck: BTreeSet<(u64, NodeId)>,
-    /// Nodes that take no new work this tick (see [`withheld_nodes`]): a
+    /// Nodes that take no new work this tick (see
+    /// [`super::withheld::withheld_causes`]): a
     /// drained or unready node, or one a rollout has cordoned. They get no
     /// new chunks; the chunks they already hold still run, and their
     /// results still count (#2754).
     pub withheld: BTreeSet<NodeId>,
-}
-
-/// Nodes that take no new job work, for the same reasons the scheduler
-/// keeps new app replicas off them (#2754): the node's own readiness
-/// evidence says it isn't ready (a Smoker `node-drain` withdraws it), its
-/// egress enforcement is degraded, its certificate has been retired, or a
-/// bun upgrade or OS rollout has cordoned it. `unready` holds the nodes
-/// [`unready_in`] lists. A node with no report yet isn't withheld: jobs don't
-/// stall while reports catch up after a leader change, and a node that
-/// is really gone stops answering syncs anyway.
-pub fn withheld_nodes(
-    targets: &[NodeId],
-    unready: &BTreeSet<NodeId>,
-    desired: Option<&crate::council::types::DesiredState>,
-) -> BTreeSet<NodeId> {
-    targets
-        .iter()
-        .filter(|node| {
-            unready.contains(*node)
-                || desired.is_some_and(|desired| {
-                    desired
-                        .security_state
-                        .crl
-                        .retired_nodes
-                        .contains_key(&node.0)
-                        || super::summary::Cordon::of_node(
-                            &node.0,
-                            desired.active_upgrade.as_ref(),
-                            desired.os_rollout.as_ref(),
-                        )
-                        .is_some()
-                })
-        })
-        .cloned()
-        .collect()
-}
-
-/// The nodes whose latest reports, as the leader aggregated them, say
-/// they aren't ready: a readiness report that says not ready, or a
-/// capability report with degraded egress enforcement. These are the
-/// app scheduler's two readiness signals (`SchedulerNodeState::ready`).
-/// A node with neither report isn't listed.
-pub fn unready_in(aggregated: &crate::reporting::aggregator::AggregatedState) -> BTreeSet<NodeId> {
-    let not_ready = aggregated
-        .readiness
-        .iter()
-        .filter(|(_, report)| !report.evidence.ready)
-        .map(|(node, _)| node.clone());
-    let egress_degraded = aggregated
-        .capabilities
-        .iter()
-        .filter(|(_, report)| report.egress_degraded)
-        .map(|(node, _)| node.clone());
-    not_ready.chain(egress_degraded).collect()
-}
-
-/// [`unready_in`] the leader's aggregated reports. Empty off the leader or
-/// before any report.
-fn unready_nodes(state: &ApiState) -> BTreeSet<NodeId> {
-    let Some(aggregated) = &state.aggregated_rx else {
-        return BTreeSet::new();
-    };
-    // One borrow, released at the end of the statement.
-    unready_in(&aggregated.borrow())
+    /// Nodes being drained (#656). A run that replays at least once has
+    /// its chunks there taken back, like a lost holder's; a single-attempt
+    /// run's are left to finish, and the drain waits for them.
+    pub drained: BTreeSet<NodeId>,
 }
 
 /// Ticks in a row a holder may report a chunk the state refuses before
@@ -1604,6 +1679,15 @@ pub fn plan_tick_reporting(
             .cloned()
             .collect();
         lost.extend(stuck);
+        if replay_unknown {
+            let draining: Vec<NodeId> = record
+                .state
+                .holders()
+                .filter(|node| inputs.drained.contains(*node) && !lost.contains(node))
+                .cloned()
+                .collect();
+            lost.extend(draining);
+        }
         for node in lost {
             if replay_unknown {
                 writes.push(TaskArrayWrite::Requeue {
@@ -1641,6 +1725,8 @@ pub fn plan_tick_reporting(
 /// What the leader loop remembers between ticks.
 #[derive(Default)]
 struct LeaderMemory {
+    /// The term this memory was gathered in (`None` while not leading).
+    term: Option<u64>,
     /// When this node became leader (`None` while it isn't).
     since: Option<Instant>,
     /// When each node last answered a sync.
@@ -1758,7 +1844,7 @@ async fn is_leading(state: &ApiState) -> bool {
 }
 
 /// Every node to sync, with its API URL (`None` for this node).
-async fn sync_targets(state: &ApiState) -> Vec<(NodeId, Option<String>)> {
+pub(crate) async fn sync_targets(state: &ApiState) -> Vec<(NodeId, Option<String>)> {
     let self_name = state
         .node_name
         .clone()
@@ -2009,7 +2095,16 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
     if !is_leading(state).await {
         *memory = LeaderMemory::default();
         state.task_arrays.rates.lock().await.clear();
+        state.task_arrays.live_chunks.lock().await.clear();
         return;
+    }
+    // A node that lost and regained leadership between two ticks (parked
+    // in a slow write, say) never saw a tick as a follower. It is a new
+    // leader all the same.
+    let term = leader_term(state);
+    let new_term = state.task_arrays.live_chunks.lock().await.enter_term(term);
+    if enter_term(memory, term) || new_term {
+        state.task_arrays.rates.lock().await.clear();
     }
     super::job_apply::settle(state).await;
     fire_due_schedules(state, &mut memory.cron_cursor, &mut memory.cron).await;
@@ -2047,22 +2142,41 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
     // first, so those nodes are free to be called again now.
     let mut arrived = memory.calls.gather_ready();
     let mut told: HashMap<NodeId, HeldSet> = HashMap::new();
-    // Built with the state's lock released (#2444).
-    for (node, url, mut request) in round.plan.requests(targets, &memory.templates) {
-        told.insert(node.clone(), held_chunks(&request));
-        if memory.calls.is_waiting_on(&node) {
-            continue;
+    {
+        // Held over the loop only: nothing in it awaits.
+        let mut live = state.task_arrays.live_chunks.lock().await;
+        live.retain(&target_nodes);
+        // Before this tick's calls go out, so each answer is paired with
+        // the call it answers.
+        note_live_chunks(&mut live, &arrived);
+        // Built with the state's lock released (#2444).
+        for (node, url, mut request) in round.plan.requests(targets, &memory.templates) {
+            let held = held_chunks(&request);
+            told.insert(node.clone(), held.clone());
+            if memory.calls.is_waiting_on(&node) {
+                continue;
+            }
+            request.version = round.version;
+            // A node still stopping chunks of a run that has since ended
+            // is called until it says they're gone (#3098): its last
+            // answer would otherwise stand, and a drain would wait on it
+            // for ever.
+            if request.arrays.is_empty()
+                && memory.last_known.get(&node) == Some(&round.known)
+                && live.idle(&node)
+            {
+                continue;
+            }
+            memory.templates.mark(&node, &request);
+            let known = round.known.clone();
+            live.asked(&node, &held);
+            start_sync(state, &mut memory.calls, node, url, request, known);
         }
-        request.version = round.version;
-        if request.arrays.is_empty() && memory.last_known.get(&node) == Some(&round.known) {
-            continue;
-        }
-        memory.templates.mark(&node, &request);
-        let known = round.known.clone();
-        start_sync(state, &mut memory.calls, node, url, request, known);
     }
     let deadline = tokio::time::Instant::now() + sync_deadline(state.task_arrays.sync_interval);
-    arrived.extend(memory.calls.gather_until(deadline).await);
+    let answered = memory.calls.gather_until(deadline).await;
+    note_live_chunks(&mut *state.task_arrays.live_chunks.lock().await, &answered);
+    arrived.extend(answered);
     let mut answers: Vec<(NodeId, NodeSyncResponse)> = Vec::new();
     for SyncAnswer {
         node,
@@ -2111,7 +2225,7 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
     // slow sync mustn't let the other nodes' refusals fail the run.
     let silence = state.task_arrays.silence_timeout;
     let eligible = eligible_nodes(&target_nodes, &memory.failing, Instant::now(), silence);
-    let unready = unready_nodes(state);
+    let unready = super::withheld::unready_nodes(state);
     let last_heard = memory.last_heard.clone();
     let now_epoch_secs = crate::meat::batch_ids::epoch_now_secs();
     // Plan under the state's read lock: nothing is copied but each array's
@@ -2135,7 +2249,13 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
             now_epoch_secs,
             eligible,
             stuck,
-            withheld: withheld_nodes(&target_nodes, &unready, view.desired),
+            withheld: super::withheld::withheld_causes(&target_nodes, &unready, view.desired)
+                .into_keys()
+                .collect(),
+            drained: view
+                .desired
+                .map(|desired| desired.drains.keys().map(NodeId::new).collect())
+                .unwrap_or_default(),
         };
         let mut refused = Vec::new();
         let writes = plan_tick_reporting(view.arrays, budget.as_mut(), &inputs, &mut refused);
@@ -2175,6 +2295,38 @@ async fn leader_tick(state: &ApiState, memory: &mut LeaderMemory) {
         // The entry may still commit; the next tick's requests carry
         // whatever it granted.
         Err(error) => crate::diag!("bun: task arrays: tick write failed: {error}"),
+    }
+}
+
+/// The council's current term, which every leadership stint has to
+/// itself; a standalone node has one term for ever.
+pub fn leader_term(state: &ApiState) -> u64 {
+    state
+        .council
+        .as_ref()
+        .map_or(0, |council| council.current_term())
+}
+
+/// Start `memory` afresh unless it was gathered in `term`: what an earlier
+/// stint told its nodes and heard from them says nothing about what
+/// another leader did in between. Returns whether it started afresh.
+fn enter_term(memory: &mut LeaderMemory, term: u64) -> bool {
+    if memory.term == Some(term) {
+        return false;
+    }
+    *memory = LeaderMemory {
+        term: Some(term),
+        ..LeaderMemory::default()
+    };
+    true
+}
+
+/// Record what each node that answered says it still runs.
+fn note_live_chunks(live: &mut LiveChunkCounts, answers: &[SyncAnswer]) {
+    for SyncAnswer { node, answer, .. } in answers {
+        if let Ok(response) = answer {
+            live.answered(node, response.live_chunks.clone());
+        }
     }
 }
 
@@ -2237,9 +2389,11 @@ async fn send_new_grants(
     if !is_leading(state).await {
         return;
     }
+    let mut live = state.task_arrays.live_chunks.lock().await;
     for (node, url, mut request) in follow_ups(told, requests, calls) {
         request.version = version;
         templates.mark(&node, &request);
+        live.asked(&node, &held_chunks(&request));
         start_sync(state, calls, node, url, request, known.clone());
     }
 }
@@ -2870,6 +3024,7 @@ mod tests {
     /// chunk it holds finished.
     fn answer_for(arrays: &TaskArrays, node: &NodeId, slots: u32) -> NodeSyncResponse {
         NodeSyncResponse {
+            live_chunks: BTreeMap::new(),
             arrays: arrays
                 .active()
                 .map(|(batch_id, record)| ArrayProgress {
@@ -2906,6 +3061,7 @@ mod tests {
             eligible: answers.iter().map(|(node, _)| node.clone()).collect(),
             stuck: BTreeSet::new(),
             withheld: BTreeSet::new(),
+            drained: BTreeSet::new(),
         }
     }
 
@@ -3020,114 +3176,50 @@ mod tests {
         assert!(!grants.is_empty());
     }
 
-    /// The app scheduler counts degraded egress enforcement as not ready,
-    /// so job grants must too; a node with no report isn't listed.
+    /// #656: a drain takes back a bulk array's chunks from the drained
+    /// node, at the next attempt, so another node runs them. A cordon alone
+    /// (withheld, not drained) leaves them, as the test above shows.
     #[test]
-    fn unready_nodes_are_those_reporting_not_ready_or_degraded_egress() {
-        use crate::reporting::aggregator::AggregatedState;
-        use crate::reporting::types::{NodeCapabilityReport, NodeReadinessReport};
+    fn a_drained_node_gives_back_a_bulk_arrays_chunks() {
+        let mut arrays = running_arrays(1);
+        let heard = HashMap::new();
+        let first = [
+            (node("a"), answer_for(&arrays, &node("a"), 10)),
+            (node("b"), answer_for(&arrays, &node("b"), 10)),
+        ];
+        for entry in tick_entries(plan_tick(&arrays, None, &inputs(&first, &heard))) {
+            arrays.apply(&entry, || 0).unwrap();
+        }
+        assert!(arrays.get(1).unwrap().state.held_by(&node("a")).is_some());
 
-        let readiness = |name: &str, ready: bool| {
-            (
-                node(name),
-                NodeReadinessReport {
-                    node_id: node(name),
-                    evidence: crate::bun::readiness::NodeReadinessEvidence {
-                        ready,
-                        observed_at_unix_ms: 1,
-                        subsystems: Vec::new(),
-                    },
-                },
-            )
-        };
-        let capability = |name: &str, egress_degraded: bool| {
-            (
-                node(name),
-                NodeCapabilityReport {
-                    node_id: node(name),
-                    capabilities: Default::default(),
-                    egress_enforcement: Vec::new(),
-                    egress_degraded,
-                    egress_affected_workloads: Vec::new(),
-                },
-            )
-        };
-        let aggregated = AggregatedState {
-            readiness: HashMap::from([
-                readiness("drained", false),
-                readiness("fenced", true),
-                readiness("ready", true),
-            ]),
-            capabilities: HashMap::from([
-                capability("fenced", true),
-                capability("ready", false),
-                capability("unreported-readiness", true),
-            ]),
-            ..Default::default()
-        };
-        assert_eq!(
-            unready_in(&aggregated),
-            BTreeSet::from([
-                node("drained"),
-                node("fenced"),
-                node("unreported-readiness")
-            ])
+        // "a" is still running its chunks: it answers with none finished.
+        let mut still_running = answer_for(&arrays, &node("a"), 0);
+        for progress in &mut still_running.arrays {
+            progress.finished.clear();
+        }
+        let answers = [
+            (node("a"), still_running),
+            (node("b"), answer_for(&arrays, &node("b"), 10)),
+        ];
+        let mut drained = inputs(&answers, &heard);
+        drained.withheld = BTreeSet::from([node("a")]);
+        drained.drained = BTreeSet::from([node("a")]);
+        let writes = plan_tick(&arrays, None, &drained);
+        assert!(
+            writes.iter().any(|write| matches!(
+                write,
+                TaskArrayWrite::Requeue { batch_id: 1, node: from, .. } if *from == node("a")
+            )),
+            "{writes:?}"
         );
-        assert!(unready_in(&AggregatedState::default()).is_empty());
-    }
-
-    #[test]
-    fn withheld_nodes_are_the_unready_the_retired_and_the_cordoned() {
-        use crate::os::rollout::{OsNodePhase, plan};
-
-        let targets: Vec<NodeId> = ["drained", "retired", "rolling", "ready", "unreported"]
-            .into_iter()
-            .map(node)
-            .collect();
-        let unready = BTreeSet::from([node("drained")]);
-        let mut desired = crate::council::types::DesiredState::default();
-        desired.security_state.crl.retired_nodes.insert(
-            "retired".into(),
-            crate::cluster::retirement::NodeRetirement {
-                node_id: "retired".into(),
-                retired_by: "operator".into(),
-                reason: "powered off".into(),
-                retired_at_unix_ms: 30,
-                released_placements: Default::default(),
-                released_registry_writers: Default::default(),
-                released_node_fault: None,
-                released_endpoint_consumer: false,
-            },
-        );
-        let mut rollout = plan(
-            "os-1",
-            "2026.42.0",
-            "https://example/os-channel.json",
-            "ready",
-            vec![
-                ("rolling".into(), "a".into(), false, "2026.41.0".into()),
-                ("ready".into(), "b".into(), true, "2026.41.0".into()),
-            ],
-            0,
-        );
-        rollout.nodes[0].phase = OsNodePhase::Draining;
-        desired.os_rollout = Some(rollout);
-
-        assert_eq!(
-            withheld_nodes(&targets, &unready, Some(&desired)),
-            BTreeSet::from([node("drained"), node("retired"), node("rolling")])
-        );
-        // Without the desired state (a standalone node) only readiness counts.
-        assert_eq!(
-            withheld_nodes(&targets, &unready, None),
-            BTreeSet::from([node("drained")])
-        );
+        assert!(!granted_to(&writes).contains(&node("a")));
     }
 
     /// A node's answer refusing every running array for `reason`;
     /// `for_good` says whether the refusal is the node's configuration.
     fn refusal_for(arrays: &TaskArrays, reason: &str, for_good: bool) -> NodeSyncResponse {
         NodeSyncResponse {
+            live_chunks: BTreeMap::new(),
             arrays: arrays
                 .active()
                 .map(|(batch_id, _)| ArrayProgress {
@@ -3506,6 +3598,7 @@ mod tests {
         }
         let attempt = arrays.get(1).unwrap().state.attempt_of(ChunkId(0));
         let short = NodeSyncResponse {
+            live_chunks: BTreeMap::new(),
             arrays: vec![progress(0, vec![done(0, attempt, 9)])],
         };
         let answers = [(node("a"), short)];
@@ -3610,6 +3703,7 @@ mod tests {
         assert!(plan.runs.iter().all(|run| run.shared.template.is_none()));
         // A node that lost a template (it restarted) gets it back.
         let unknown = NodeSyncResponse {
+            live_chunks: BTreeMap::new(),
             arrays: vec![ArrayProgress {
                 template_unknown: true,
                 ..refused_progress(3, "no copy")
@@ -4030,7 +4124,11 @@ mod tests {
         // node learnt of it from the next tick's request, a whole interval
         // later. With one tick and no second for an hour, the tasks run
         // only if the grant goes out in the tick that commits it.
-        let data = tempfile::tempdir().unwrap();
+        // Not a `TempDir`: a node sync the stopped leader loop gave up on
+        // keeps running on its blocking thread, and would create
+        // `task-arrays/control.fence` again after this body deleted it
+        // (#3119, as #3039).
+        let data = crate::process_scratch::ScratchDir::new();
         let executed = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (service, shutdown) = one_tick_leader(data.path(), Arc::clone(&executed), 40).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -4068,6 +4166,175 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    /// What a call tells a node it holds: these chunks of run 1, at
+    /// attempt 1.
+    fn holding(chunks: &[u32]) -> HeldSet {
+        chunks.iter().map(|chunk| (1, ChunkId(*chunk), 1)).collect()
+    }
+
+    /// #3098: a leader that hasn't heard from a node can't say what it
+    /// runs, and neither can one with a call out that might start a chunk.
+    /// A drain must not take either for "nothing".
+    #[test]
+    fn a_nodes_live_chunk_count_is_unknown_until_it_answers_what_it_was_last_told() {
+        let mut live = LiveChunkCounts::default();
+        let a = node("a");
+        assert_eq!(live.of(&a), None, "never called");
+        live.asked(&a, &holding(&[0, 1]));
+        assert_eq!(live.of(&a), None, "the first call is out");
+        let two = BTreeMap::from([(1, 2)]);
+        live.answered(&a, two.clone());
+        assert_eq!(live.of(&a), Some(&two), "which runs, not a sum");
+        assert!(!live.idle(&a));
+
+        // A grant: the node may start a chunk the old count doesn't have.
+        live.asked(&a, &holding(&[0, 1, 2]));
+        assert_eq!(live.of(&a), None, "the count may be too low");
+        live.answered(&a, BTreeMap::from([(1, 3)]));
+
+        // A requeue: the count is from before it, and isn't read as current.
+        live.asked(&a, &holding(&[]));
+        assert_eq!(live.of(&a), None, "a count from before the requeue");
+        assert!(!live.idle(&a));
+        // The node says it is still stopping one of them.
+        let one = BTreeMap::from([(1, 1)]);
+        live.answered(&a, one.clone());
+        assert_eq!(live.of(&a), Some(&one));
+
+        // A call that told it something new and got no answer: it may have
+        // acted on it. Telling it "nothing" again doesn't bring the old
+        // answer back.
+        live.asked(&a, &holding(&[5]));
+        assert_eq!(live.of(&a), None);
+        live.asked(&a, &holding(&[]));
+        assert_eq!(live.of(&a), None, "nothing vouches for the old answer now");
+        live.answered(&a, BTreeMap::new());
+        assert!(live.idle(&a), "known to run nothing");
+
+        live.asked(&node("b"), &holding(&[]));
+        live.answered(&node("b"), BTreeMap::new());
+        live.retain(&[node("b")]);
+        assert_eq!(live.of(&a), None, "it left the cluster");
+        live.clear();
+        assert_eq!(live.of(&node("b")), None, "this node stopped leading");
+    }
+
+    /// The integration check of #3134 saw a drained node's status flap to
+    /// `draining` whenever the leader had a call out to it. A node told it
+    /// holds nothing can start nothing, so an answer to such a call stands
+    /// while the next one, which says the same, is out.
+    #[test]
+    fn a_call_that_tells_a_node_it_holds_nothing_leaves_its_answer_standing() {
+        let mut live = LiveChunkCounts::default();
+        let a = node("a");
+        live.asked(&a, &holding(&[]));
+        live.answered(&a, BTreeMap::new());
+        for _round in 0..3 {
+            live.asked(&a, &holding(&[]));
+            assert!(live.idle(&a), "a call is out, and it still runs nothing");
+            live.answered(&a, BTreeMap::new());
+            assert!(live.idle(&a));
+        }
+        // Still stopping a chunk taken back: that count stands too, and
+        // can only fall.
+        let one = BTreeMap::from([(1, 1)]);
+        live.answered(&a, one.clone());
+        live.asked(&a, &holding(&[]));
+        assert_eq!(live.of(&a), Some(&one));
+        // A failed call that told it nothing changes nothing either.
+        live.asked(&a, &holding(&[]));
+        assert_eq!(live.of(&a), Some(&one));
+    }
+
+    /// The review of #3153: "a call that names the same chunks can't raise
+    /// the count" was wrong. A node can be told a chunk and not start it
+    /// (no template yet, no room, a ledger that won't open) and answer
+    /// that it runs nothing. The next call names the same chunk, this time
+    /// with the template, and the node starts it. If that call is slow and
+    /// the drain requeues the chunk meanwhile, the council holds nothing
+    /// for the node, and an answer left standing would let its drain read
+    /// `drained` while the chunk runs. So any call that names a chunk makes
+    /// the count unknown until it is answered.
+    #[test]
+    fn a_call_that_names_a_chunk_makes_the_count_unknown_though_the_last_named_it_too() {
+        let mut live = LiveChunkCounts::default();
+        let a = node("a");
+        // c1 tells the node it holds chunk 0, without the run's template:
+        // it starts nothing, and says so.
+        live.asked(&a, &holding(&[0]));
+        live.answered(&a, BTreeMap::new());
+        assert!(live.idle(&a));
+        // c2 names the same chunk, with the template. The node may start
+        // it, and c2 hasn't answered.
+        live.asked(&a, &holding(&[0]));
+        assert_eq!(live.of(&a), None, "the node may be starting chunk 0");
+        assert!(!live.idle(&a));
+        // The drain requeues the chunk. No call goes out while c2 is, so
+        // nothing changes here, and the count stays unknown.
+        assert_eq!(live.of(&a), None);
+        // c2 answers: the node runs the chunk it was told to give back.
+        live.answered(&a, BTreeMap::from([(1, 1)]));
+        // The next call tells it that it holds nothing: unknown again,
+        // since its answer covered a call that named a chunk.
+        live.asked(&a, &holding(&[]));
+        assert_eq!(live.of(&a), None);
+        live.answered(&a, BTreeMap::new());
+        assert!(live.idle(&a));
+    }
+
+    /// The review of #3153: answers belong to one term. A leader that lost
+    /// and regained leadership between two ticks (parked in a slow write)
+    /// never cleared them as a follower, and a "holds nothing, runs
+    /// nothing" from the old term would stand into the new one, where
+    /// another leader may have granted the node chunks in between.
+    #[test]
+    fn a_new_term_forgets_the_answers_of_the_last() {
+        let mut live = LiveChunkCounts::default();
+        let a = node("a");
+        assert!(live.enter_term(3), "the first term");
+        live.asked(&a, &holding(&[]));
+        live.answered(&a, BTreeMap::new());
+        assert!(!live.enter_term(3), "the same term keeps what it heard");
+        assert!(live.idle(&a));
+        assert_eq!(live.of_in_term(&a, 3), Some(&BTreeMap::new()));
+        // A reader in the next term, before the leader loop has ticked
+        // in it, gets nothing.
+        assert_eq!(live.of_in_term(&a, 4), None);
+        assert!(live.enter_term(4));
+        assert_eq!(live.of(&a), None, "nothing heard in term 4 yet");
+        assert_eq!(live.of_in_term(&a, 4), None);
+
+        // The loop's own memory starts afresh too.
+        let mut memory = LeaderMemory::default();
+        assert!(enter_term(&mut memory, 3));
+        memory.last_known.insert(a.clone(), vec![1]);
+        memory.last_heard.insert(a.clone(), Instant::now());
+        assert!(!enter_term(&mut memory, 3));
+        assert_eq!(memory.last_known.len(), 1);
+        assert!(enter_term(&mut memory, 4));
+        assert!(memory.last_known.is_empty() && memory.last_heard.is_empty());
+        assert_eq!(memory.term, Some(4));
+    }
+
+    /// The review of #3153: a node dropped from the leader's targets while
+    /// its call was out has no record of what that call told it. Its late
+    /// answer isn't paired with "told nothing", which the next
+    /// told-nothing call would then let stand.
+    #[test]
+    fn a_late_answer_from_a_forgotten_node_is_dropped() {
+        let mut live = LiveChunkCounts::default();
+        let a = node("a");
+        live.asked(&a, &holding(&[0]));
+        live.retain(&[]);
+        live.answered(&a, BTreeMap::new());
+        assert_eq!(live.of(&a), None, "nothing says what that call told it");
+        // It rejoins, and is told it holds nothing while a chunk from the
+        // forgotten call may still run: unknown until it answers this.
+        live.asked(&a, &holding(&[]));
+        assert_eq!(live.of(&a), None);
+        assert!(!live.idle(&a));
     }
 
     #[test]

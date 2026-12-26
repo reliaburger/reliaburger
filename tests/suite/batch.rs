@@ -108,7 +108,11 @@ impl Harness {
         let deploy_history = agent.deploy_history_handle();
         let status_reader = agent.status_reader();
 
-        let job_data = tempfile::tempdir().unwrap();
+        // Not a `TempDir`: the leader loop outlives the agent by up to one
+        // tick, and its last write to `job-state/jobs.json` raced the
+        // directory's removal, which then gave up with the directory not
+        // empty (#3039). The process's exit removes this.
+        let job_data = crate::process_scratch::ScratchDir::new();
         let runner = agent.delegated_task_runner(job_data.path()).unwrap();
         let node = reliaburger::bun::task_array_node::TaskArrayNode::new(
             reliaburger::bun::task_array_node::TaskArrayNodeConfig {
@@ -258,7 +262,6 @@ impl Harness {
                 .with_graceful_shutdown(async move { server_shutdown.cancelled().await })
                 .await
                 .ok();
-            drop(job_data);
         });
 
         let base_url = format!("http://127.0.0.1:{port}");
@@ -329,12 +332,7 @@ async fn single_node_leader() -> Arc<CouncilNode> {
     node.initialize(members).await.unwrap();
 
     let node = Arc::new(node);
-    for _ in 0..40 {
-        if node.is_leader().await {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    crate::cluster_support::wait_until_leading(&node).await;
     node
 }
 
@@ -599,6 +597,8 @@ async fn a_previous_named_run_cannot_complete_a_new_batch_before_dispatch_acknow
                         data_on_node: false,
                         sidecars: Vec::new(),
                         reason: None,
+                        health: None,
+                        runtime_state: None,
                     }]);
                     let _ = observed_tx.send(()).await;
                 }
@@ -777,6 +777,7 @@ async fn fault_kill_on_a_process_job_retries_it() {
     let batch_id = response["batch_id"].as_u64().unwrap();
 
     let kill = reliaburger::smoker::types::FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: reliaburger::smoker::types::FaultType::Kill { count: 1 },
@@ -1075,10 +1076,12 @@ async fn assert_cluster_prerequisite_gate(exit_code: i32, overlap: bool) {
         [&reliaburger::meat::AppId::new("api", "default")]
         .image
         .clone();
+    // The refusal is the verdict; the bound only catches a hang, since an
+    // apply over HTTP and Raft can take seconds on a busy host (#2955).
     let overlapping_result = if overlap {
         Some(
             tokio::time::timeout(
-                Duration::from_secs(3),
+                Duration::from_secs(30),
                 harness
                     .client
                     .apply(&Config::parse("[app.api]\nimage='competing'\n").unwrap()),
@@ -1162,13 +1165,7 @@ async fn follower_forwarding_cannot_bypass_a_failed_cluster_prerequisite() {
         )]))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !councils[0].is_leader().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    crate::cluster_support::wait_until_leading(&councils[0]).await;
     councils[0]
         .add_learner(
             2,
@@ -1289,13 +1286,7 @@ async fn assert_handover_keeps_an_uncertain_prerequisite_claim(mode: &str) {
         )]))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !councils[0].is_leader().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    crate::cluster_support::wait_until_leading(&councils[0]).await;
     councils[0]
         .add_learner(
             2,
@@ -1352,7 +1343,8 @@ async fn assert_handover_keeps_an_uncertain_prerequisite_claim(mode: &str) {
         .change_membership(std::collections::BTreeSet::from([2]))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // Node 2 has to win an election of its own: a hang guard (#2955).
+    tokio::time::timeout(Duration::from_secs(60), async {
         while !councils[1].is_leader().await {
             tokio::task::yield_now().await;
         }
@@ -1392,11 +1384,13 @@ async fn assert_handover_keeps_an_uncertain_prerequisite_claim(mode: &str) {
     // A conservative hook's lost holder is an unknown outcome, so the same
     // operation first stays pending and then reports that outcome (#774).
     // Wait well past the silence so "same" checks the settled answer instead
-    // of racing it; a conflicting claim must still refuse promptly.
+    // of racing it. A conflicting claim refuses whether or not the silence
+    // has run out, so its bound only catches a hang: an apply over HTTP and
+    // Raft can take seconds on a busy host (#2955).
     let window = if mode == "same" {
-        Duration::from_secs(15)
+        Duration::from_secs(45)
     } else {
-        Duration::from_secs(3)
+        Duration::from_secs(30)
     };
     let retry = tokio::time::timeout(window, new_leader.client.apply(&config)).await;
     // Release before assertions so even unchanged production's erroneous

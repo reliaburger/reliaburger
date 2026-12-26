@@ -681,3 +681,75 @@ async fn inventory_leaves_out_intents_forgotten_while_it_reads() {
         reads.await.unwrap().unwrap();
     }
 }
+
+/// #1309: the image's `STOPSIGNAL` is only known once the image is pulled,
+/// after the intent is published, so the runtime records it beside the
+/// intent. It survives recovery, so a stop after a Bun restart still sends
+/// it, and an app's own `stop_signal` still wins over it.
+#[tokio::test]
+async fn an_image_stop_signal_survives_recovery_and_yields_to_the_apps_own() {
+    use reliaburger::grill::stop::{StopPolicy, StopSignal};
+    let root = tempfile::tempdir().unwrap();
+    let journal = IntentJournal::new(root.path().join("intents"), configuration(root.path()));
+    let id = InstanceId("default__nginx-0".into());
+    let claim = journal
+        .claim(&id, None)
+        .await
+        .unwrap()
+        .publish(&spec("nginx"))
+        .await
+        .unwrap();
+    assert_eq!(claim.record().unwrap().stop_signal(), StopSignal::Term);
+    let claim = claim
+        .record_image_stop_signal(StopSignal::Quit)
+        .await
+        .unwrap();
+    assert_eq!(claim.record().unwrap().stop_signal(), StopSignal::Quit);
+    drop(claim);
+
+    let recovered = journal.inventory().await.unwrap().remove(0);
+    assert_eq!(recovered.image_stop_signal, Some(StopSignal::Quit));
+    assert_eq!(recovered.stop_signal(), StopSignal::Quit);
+
+    let mut own = recovered.clone();
+    own.spec.stop = Some(StopPolicy {
+        signal: Some(StopSignal::Term),
+        grace: None,
+        pre_stop: None,
+    });
+    assert_eq!(
+        own.stop_signal(),
+        StopSignal::Term,
+        "the app's own stop_signal beats the image's"
+    );
+}
+
+/// A retired generation runs nothing, so nothing may record a stop signal
+/// for it.
+#[tokio::test]
+async fn a_retired_intent_refuses_an_image_stop_signal() {
+    use reliaburger::grill::stop::StopSignal;
+    let root = tempfile::tempdir().unwrap();
+    let journal = IntentJournal::new(root.path().join("intents"), configuration(root.path()));
+    let id = InstanceId("default__retired-0".into());
+    let claim = journal
+        .claim(&id, None)
+        .await
+        .unwrap()
+        .publish(&spec("first"))
+        .await
+        .unwrap()
+        .retire(Some(0))
+        .await
+        .unwrap();
+    assert!(
+        claim
+            .record_image_stop_signal(StopSignal::Quit)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        journal.inventory().await.unwrap()[0].image_stop_signal,
+        None
+    );
+}

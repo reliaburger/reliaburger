@@ -1,0 +1,15 @@
+01:30:20Z load 18.71 > 4, waiting
+01:30:50Z load 13.49 > 4, waiting
+01:31:20Z load 10.55 > 4, waiting
+01:31:50Z load 7.70 > 4, waiting
+01:32:20Z load 6.55 > 4, waiting
+01:32:50Z load 4.82 > 4, waiting
+01:33:20Z load 4.05 > 4, waiting
+QUIET taken 2026-12-16T01:33:50Z load 3.32
+start 1000 2026-12-16T01:33:50Z load 3.32
+1000 done rc=0 after 197 s
+1000 resets(admission)=0 reset-lines=0
+start 500 2026-12-16T01:37:07Z load 11.07
+500 done rc=0 after 150 s
+500 resets(admission)=0 reset-lines=0
+end 2026-12-16T01:39:37Z cleanup done (QUIET mine=1)

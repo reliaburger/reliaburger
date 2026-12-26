@@ -38,6 +38,7 @@ fn cluster(nodes: usize) -> ClusterStateCache {
             allocated: Resources::new(2000 + used * 500, (4 + used * 2) * GIB, 0),
             labels: BTreeMap::from([("zone".to_string(), format!("z{}", index % 3))]),
             ready: true,
+            cordoned: false,
             // The benchmark's apps run images, which only a node with a
             // container runtime takes (#914).
             capabilities: reliaburger::meat::cluster_state::NodeCapabilities {

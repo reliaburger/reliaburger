@@ -15,10 +15,15 @@
 pub mod applied;
 pub mod capacity;
 pub mod consumer;
+pub mod cordon;
 pub mod deploy_backoff;
 pub mod directory;
+pub mod drain;
+pub mod drain_events;
 pub mod http;
 pub mod identity;
+pub mod move_events;
+pub mod move_guard;
 pub mod orchestrate;
 pub mod placement_index;
 pub mod producer;

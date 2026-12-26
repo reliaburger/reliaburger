@@ -596,6 +596,19 @@ impl ProcessGrill {
         }
     }
 
+    /// Remove what a crash or power loss left in the owners' directories:
+    /// stale unpublished preparations, and each finished launch's abandoned
+    /// write temporaries and unused exec helper directories (#2363). Bun
+    /// calls it once at startup, before recovery. Nothing a live launch or
+    /// a live exec helper uses is touched. Without an owner there's nothing
+    /// to tidy.
+    pub async fn remove_owner_leftovers(&self) -> std::io::Result<()> {
+        match &self.control {
+            Some(control) => control.remove_leftovers().await,
+            None => Ok(()),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn executor_directory(&self) -> Result<PathBuf, GrillError> {
         self.log_dir
@@ -735,6 +748,15 @@ impl Default for ProcessGrill {
 }
 
 impl super::Grill for ProcessGrill {
+    /// What the owners' control did with workloads whose owner had died
+    /// (#3102). A runtime without owners has none.
+    fn take_orphan_stops(&self) -> Vec<super::OrphanStop> {
+        self.control
+            .as_ref()
+            .map(ProcessControl::take_orphan_stops)
+            .unwrap_or_default()
+    }
+
     /// The owned execution gate joins the spec's cgroup before it runs the
     /// command, on rootful cgroup v2 Linux.
     fn places_host_processes(&self) -> bool {
@@ -1027,10 +1049,10 @@ impl super::Grill for ProcessGrill {
 
     async fn stop(&self, instance: &InstanceId) -> Result<(), GrillError> {
         if let Some(control) = &self.control {
-            return control
-                .signal(instance, false)
-                .await
-                .map_err(|error| owner_signal_error(instance, error));
+            return match control.signal(instance, false).await {
+                Ok(()) => Ok(()),
+                Err(error) => Err(owned_signal_failure(control, instance, error).await),
+            };
         }
         let mut procs = self.processes.lock().await;
         let entry = procs
@@ -1078,10 +1100,10 @@ impl super::Grill for ProcessGrill {
 
     async fn kill(&self, instance: &InstanceId) -> Result<(), GrillError> {
         if let Some(control) = &self.control {
-            return control
-                .signal(instance, true)
-                .await
-                .map_err(|error| owner_signal_error(instance, error));
+            return match control.signal(instance, true).await {
+                Ok(()) => Ok(()),
+                Err(error) => Err(owned_signal_failure(control, instance, error).await),
+            };
         }
         let mut procs = self.processes.lock().await;
         let entry = procs
@@ -1341,6 +1363,31 @@ impl super::Grill for ProcessGrill {
         }))
     }
 
+    /// An owned host workload's cgroup v2 identity, where the owner's gate
+    /// placed it in its instance's own cgroup (#3202). A Bun restart matches
+    /// it against the namespace binding recorded at launch before it adopts
+    /// the app. `None` without owners, off rootful cgroup v2, for a launch
+    /// that isn't running, and while its gate hasn't reported joining the
+    /// cgroup.
+    async fn workload_cgroup(&self, instance: &InstanceId) -> Result<Option<u64>, GrillError> {
+        let Some(control) = &self.control else {
+            return Ok(None);
+        };
+        // The owner answers for a live launch, so its pid is the workload's.
+        let record = control
+            .status_if_present(instance)
+            .await
+            .map_err(|error| owner_error(instance, error))?
+            .ok_or_else(|| GrillError::NotFound {
+                instance: instance.clone(),
+            })?;
+        let control = control.clone();
+        tokio::task::spawn_blocking(move || control.workload_cgroup_id(&record))
+            .await
+            .map_err(|error| owner_error(instance, error))?
+            .map_err(|error| owner_error(instance, error))
+    }
+
     async fn log_stem(&self, instance: &InstanceId) -> Option<PathBuf> {
         if let Some(control) = &self.control {
             return control.log_stem(instance).ok();
@@ -1458,6 +1505,7 @@ impl super::Grill for ProcessGrill {
             output: result,
             // A signal-killed command has no code; report a plain failure.
             exit_code: status.code().unwrap_or(1),
+            start_failure: None,
         })
     }
 
@@ -1652,6 +1700,27 @@ impl super::Grill for ProcessGrill {
     }
 }
 
+/// What a failed signal to `instance`'s process owner means. An owner
+/// that isn't there at all, because its instance was never created here or
+/// was forgotten after it retired, is `NotFound`, as runc answers for a
+/// container it doesn't know: nothing of it runs, so a stop has nothing to
+/// do. It used to be a failed stop, "No such file or directory", which a
+/// deploy's retirement retried for as long as the deploy did (#3162).
+async fn owned_signal_failure(
+    control: &ProcessControl,
+    instance: &InstanceId,
+    error: std::io::Error,
+) -> GrillError {
+    if error.kind() == std::io::ErrorKind::NotFound
+        && matches!(control.owner_absent(instance).await, Ok(true))
+    {
+        return GrillError::NotFound {
+            instance: instance.clone(),
+        };
+    }
+    owner_signal_error(instance, error)
+}
+
 /// A process owner's failure to signal `instance`, as the stop sees it.
 ///
 /// An owner that didn't answer in time (its request timeout, `TimedOut`) or
@@ -1675,7 +1744,7 @@ fn owner_signal_error(instance: &InstanceId, error: std::io::Error) -> GrillErro
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::grill::Grill;
     use crate::grill::oci::{OciLinux, OciProcess, OciRoot, OciSpec, OciUser};
@@ -2189,7 +2258,9 @@ mod tests {
     async fn a_slow_log_open_does_not_hold_up_other_instances() {
         let dir = tempfile::tempdir().unwrap();
         let mut grill = ProcessGrill::with_log_dir(dir.path().to_path_buf());
-        let stall = std::time::Duration::from_millis(800);
+        // A long stall, so half of it is a wide margin for a state read on
+        // a busy host: 400 ms of an 800 ms stall wasn't (#2955).
+        let stall = std::time::Duration::from_secs(5);
         grill.log_open_stall = Some(stall);
         let slow = InstanceId("slow-0".to_string());
         let other = InstanceId("other-0".to_string());
@@ -2429,6 +2500,116 @@ mod tests {
         assert_eq!(resolved.unwrap().output.trim(), "found");
     }
 
+    /// #634: an exec health check on the process runtime runs with the
+    /// workload's own environment, so a check that reads its settings
+    /// (a port, a password file) sees what the workload does.
+    #[tokio::test]
+    async fn an_exec_health_check_runs_with_the_workloads_environment() {
+        use std::time::Duration;
+        let grill = ProcessGrill::new();
+        let id = InstanceId("exec-probe-env-1".to_string());
+        let mut spec = sleep_spec("30");
+        spec.process.env = vec!["DB_READY=yes".into(), "PATH=/usr/bin:/bin".into()];
+        grill.create(&id, &spec).await.unwrap();
+        grill.start(&id).await.unwrap();
+        let check = |script: &str| crate::bun::health::HealthCheckConfig {
+            kind: crate::bun::health::ProbeKind::Exec {
+                command: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            },
+            interval: Duration::from_secs(10),
+            timeout: Duration::from_secs(5),
+            threshold_unhealthy: 3,
+            threshold_healthy: 1,
+            initial_delay: Duration::ZERO,
+            startup_timeout: Duration::from_secs(300),
+            restart_after: Some(Duration::from_secs(60)),
+        };
+        let slots = crate::bun::probe::ExecSlots::new(1, 1);
+        let target = crate::bun::probe::ProbeTarget {
+            grill: &grill,
+            instance: &id,
+            host: "127.0.0.1",
+            exec_slots: &slots,
+            slot_patience: Duration::from_secs(60),
+        };
+        let ready =
+            crate::bun::probe::probe_instance(&check("test \"$DB_READY\" = yes"), &target).await;
+        let not_ready =
+            crate::bun::probe::probe_instance(&check("echo not yet; exit 3"), &target).await;
+        grill.kill(&id).await.unwrap();
+        assert_eq!(
+            ready.unwrap().status,
+            crate::bun::health::HealthStatus::Healthy
+        );
+        let not_ready = not_ready.unwrap();
+        assert_eq!(
+            not_ready.status,
+            crate::bun::health::HealthStatus::Unhealthy
+        );
+        assert_eq!(not_ready.output.as_deref(), Some("exited 3: not yet"));
+    }
+
+    /// #634: an exec health check that hangs fails at its timeout, and its
+    /// command is gone soon after: a hung check every ten seconds mustn't
+    /// leave a process behind each time.
+    #[tokio::test]
+    async fn a_hanging_exec_health_check_leaves_no_process_behind() {
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let pid_file = root.path().join("probe.pid");
+        let grill = ProcessGrill::new();
+        let id = InstanceId("exec-probe-hang-1".to_string());
+        grill.create(&id, &sleep_spec("30")).await.unwrap();
+        grill.start(&id).await.unwrap();
+        let config = crate::bun::health::HealthCheckConfig {
+            kind: crate::bun::health::ProbeKind::Exec {
+                command: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!("echo $$ > {}; exec sleep 30", pid_file.display()),
+                ],
+            },
+            interval: Duration::from_secs(10),
+            timeout: Duration::from_secs(1),
+            threshold_unhealthy: 3,
+            threshold_healthy: 1,
+            initial_delay: Duration::ZERO,
+            startup_timeout: Duration::from_secs(300),
+            restart_after: Some(Duration::from_secs(60)),
+        };
+        let slots = crate::bun::probe::ExecSlots::new(1, 1);
+        let target = crate::bun::probe::ProbeTarget {
+            grill: &grill,
+            instance: &id,
+            host: "127.0.0.1",
+            exec_slots: &slots,
+            slot_patience: Duration::from_secs(60),
+        };
+        let report = crate::bun::probe::probe_instance(&config, &target).await;
+        assert_eq!(
+            report.unwrap().status,
+            crate::bun::health::HealthStatus::Timeout
+        );
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut alive = true;
+        while alive && std::time::Instant::now() < deadline {
+            alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+            if alive {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        grill.kill(&id).await.unwrap();
+        assert!(
+            !alive,
+            "the hung check's command {pid} outlived its timeout"
+        );
+    }
+
     /// #2392: past 1 MiB an exec's output is cut, and the caller gets the
     /// first mebibyte and a marker, not an error and nothing.
     #[tokio::test]
@@ -2539,12 +2720,18 @@ mod tests {
             .collect()
     }
 
-    /// Every line `follow_logs` produces for `id` when it resumes at
-    /// `resume`, until the capture goes quiet: what a forwarder reads.
+    /// The lines `follow_logs` produces for `id` when it resumes at
+    /// `resume`: the first `expected` of them, then any more that follow
+    /// within a short quiet window. What a forwarder reads.
+    ///
+    /// The count, not a quiet spell, ends the read: an 800 ms quiet window
+    /// ended it before a busy host's first read landed (#2955). A forwarder
+    /// that re-read old lines still fails, as they come first.
     async fn lines_read_resuming(
         grill: &ProcessGrill,
         id: &InstanceId,
         resume: crate::ketchup::types::CaptureOffsets,
+        expected: usize,
     ) -> Vec<crate::ketchup::types::CapturedLine> {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
         let follower = grill.clone();
@@ -2552,8 +2739,15 @@ mod tests {
         let task =
             tokio::spawn(async move { follower.follow_logs(&follow_id, sender, &resume).await });
         let mut lines = Vec::new();
+        while lines.len() < expected {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(30), receiver.recv())
+                .await
+                .expect("the follower never read the expected lines")
+                .expect("the follower ended while its instance ran");
+            lines.push(line);
+        }
         while let Ok(Some(line)) =
-            tokio::time::timeout(std::time::Duration::from_millis(800), receiver.recv()).await
+            tokio::time::timeout(std::time::Duration::from_millis(300), receiver.recv()).await
         {
             lines.push(line);
         }
@@ -2651,7 +2845,7 @@ mod tests {
             || crate::ketchup::log_store::LogStore::new(store_dir.path().to_path_buf());
 
         let mut store = open_store();
-        let first = lines_read_resuming(&grill, &id, store.capture_offsets()).await;
+        let first = lines_read_resuming(&grill, &id, store.capture_offsets(), 3).await;
         assert_eq!(first.len(), 3);
         for line in first {
             assert!(store.ingest(&client_record(&id, line)));
@@ -2666,7 +2860,7 @@ mod tests {
             .unwrap();
         std::io::Write::write_all(&mut capture_file, b"ACK 4\nACK 5\n").unwrap();
         let mut store = open_store();
-        let resumed = lines_read_resuming(&grill, &id, store.capture_offsets()).await;
+        let resumed = lines_read_resuming(&grill, &id, store.capture_offsets(), 2).await;
         let read: Vec<&str> = resumed.iter().map(|line| line.line.as_str()).collect();
         assert_eq!(read, ["ACK 4", "ACK 5"], "the forwarder re-read old lines");
         for line in resumed {
@@ -2682,7 +2876,7 @@ mod tests {
         // Truncated while Bun was down: everything in it is new.
         std::fs::write(&capture, "ACK 6\n").unwrap();
         let mut store = open_store();
-        let after_truncation = lines_read_resuming(&grill, &id, store.capture_offsets()).await;
+        let after_truncation = lines_read_resuming(&grill, &id, store.capture_offsets(), 1).await;
         let read: Vec<&str> = after_truncation
             .iter()
             .map(|line| line.line.as_str())
@@ -3740,6 +3934,57 @@ mod tests {
         );
     }
 
+    /// #3162: a stop or kill of an instance this runtime never created, or
+    /// has forgotten, finds no process owner. That's `NotFound`, as runc
+    /// answers for a container it doesn't know, never a failed stop: the
+    /// retirement loop retried "failed to stop: No such file or directory"
+    /// for as long as the deploy kept trying.
+    #[tokio::test]
+    async fn owned_stop_and_kill_of_an_instance_never_created_answer_not_found() {
+        let root = tempfile::tempdir().unwrap();
+        let grill = ProcessGrill::with_owner(root.path().join("owners"), "/bin/false".into());
+        let id = InstanceId("default__never-created-0".to_string());
+
+        let stopped = grill.stop(&id).await;
+        assert!(
+            matches!(stopped, Err(GrillError::NotFound { .. })),
+            "{stopped:?}"
+        );
+        let killed = grill.kill(&id).await;
+        assert!(
+            matches!(killed, Err(GrillError::NotFound { .. })),
+            "{killed:?}"
+        );
+        // A root that holds other owners answers the same.
+        std::fs::create_dir_all(root.path().join("owners")).unwrap();
+        let stopped = grill.stop(&id).await;
+        assert!(
+            matches!(stopped, Err(GrillError::NotFound { .. })),
+            "{stopped:?}"
+        );
+    }
+
+    /// #3162 review: a stop that finds no owner now counts as stopped, so a
+    /// prepare that a dropped deploy left queued can publish its `Prepared`
+    /// generation after that stop. Nothing started it, and no owner holds
+    /// its lock, so the next create replaces it instead of refusing "previous
+    /// process generation has not retired" for ever.
+    #[tokio::test]
+    async fn owned_create_replaces_a_prepared_generation_nothing_started() {
+        let root = tempfile::tempdir().unwrap();
+        let grill = ProcessGrill::with_owner(root.path().join("owners"), "/bin/false".into());
+        let id = InstanceId("default__queued-0".to_string());
+        let spec = spec_with_args(vec!["/bin/sleep".into(), "60".into()]);
+        grill.create(&id, &spec).await.unwrap();
+        let first = grill.launch_generation(&id).await.unwrap();
+
+        grill.create(&id, &spec).await.unwrap();
+
+        let second = grill.launch_generation(&id).await.unwrap();
+        assert_ne!(first, second, "the stale generation was kept");
+        assert_eq!(grill.state(&id).await.unwrap(), ContainerState::Pending);
+    }
+
     #[tokio::test]
     async fn owned_create_refuses_a_missing_binary_before_preparing_a_generation() {
         let root = tempfile::tempdir().unwrap();
@@ -3951,5 +4196,102 @@ mod tests {
         let problem = refused_launch(grill.create(&id, &spec).await.unwrap_err());
         assert_eq!(problem, super::super::LaunchProblem::NoCommand);
         assert_eq!(problem.to_string(), "no command to run");
+    }
+
+    /// A runtime without owners places no host process in a cgroup, so it
+    /// has no workload cgroup to report.
+    #[tokio::test]
+    async fn an_unowned_runtime_reports_no_workload_cgroup() {
+        let grill = ProcessGrill::new();
+        let id = InstanceId("default__web-0".to_string());
+        grill.create(&id, &sleep_spec("60")).await.unwrap();
+        grill.start(&id).await.unwrap();
+
+        let reported = grill.workload_cgroup(&id).await;
+        grill.kill(&id).await.unwrap();
+
+        assert_eq!(reported.unwrap(), None);
+    }
+
+    /// An instance no owner holds is unknown, as runc answers for a
+    /// container it never created (#3202).
+    #[tokio::test]
+    async fn the_workload_cgroup_of_an_instance_never_created_is_not_found() {
+        let root = tempfile::tempdir().unwrap();
+        let grill = ProcessGrill::with_owner(root.path().join("owners"), "/bin/false".into());
+        let id = InstanceId("default__never-created-0".to_string());
+
+        let reported = grill.workload_cgroup(&id).await;
+
+        assert!(
+            matches!(reported, Err(GrillError::NotFound { .. })),
+            "{reported:?}"
+        );
+    }
+
+    /// Kills what's left in a test's workload cgroup and removes it, and
+    /// its app's directory, when the test ends, pass or fail.
+    #[cfg(target_os = "linux")]
+    pub(crate) struct TestWorkloadCgroup(pub(crate) PathBuf);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for TestWorkloadCgroup {
+        fn drop(&mut self) {
+            let _ = std::fs::write(self.0.join("cgroup.kill"), "1");
+            for _ in 0..200 {
+                if std::fs::remove_dir(&self.0).is_ok() || !self.0.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if let Some(app) = self.0.parent() {
+                let _ = std::fs::remove_dir(app);
+            }
+        }
+    }
+
+    /// An owned host workload's spec that joins its instance's own cgroup
+    /// under `app`, and that cgroup's guard.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn owned_cgroup_spec(app: &str) -> (OciSpec, TestWorkloadCgroup) {
+        let mut spec = spec_with_args(vec!["/bin/sleep".into(), "600".into()]);
+        spec.linux.cgroups_path = Some(format!("/reliaburger/default/{app}/0"));
+        let cgroup = PathBuf::from(format!("/sys/fs/cgroup/reliaburger/default/{app}/0"));
+        (spec, TestWorkloadCgroup(cgroup))
+    }
+
+    /// #3202, on a real cgroup v2 tree as root. A Bun restart adopts a host
+    /// app only when the runtime reports the cgroup its namespace binding
+    /// names. The process runtime reported none, so every restart on such a
+    /// node killed its host apps and exited once. Now a running owned host
+    /// workload reports its own cgroup's inode, and a stopped one none.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Linux root and cgroup v2 (RELIABURGER_CGROUP_TESTS=1); run with make test-linux"]
+    async fn an_owned_host_workload_reports_its_own_cgroup_inode() {
+        use std::os::unix::fs::MetadataExt;
+        assert!(
+            std::env::var("RELIABURGER_CGROUP_TESTS").is_ok(),
+            "run via `make test-linux` (needs RELIABURGER_CGROUP_TESTS=1)"
+        );
+        let root = tempfile::tempdir().unwrap();
+        let owner =
+            crate::testkit::bun_binary::bun_binary().unwrap_or_else(|error| panic!("{error}"));
+        let grill = ProcessGrill::with_owner(root.path().join("owners"), owner);
+        assert!(grill.places_host_processes(), "needs rootful cgroup v2");
+        let app = format!("cgroupid{}", std::process::id());
+        let id = InstanceId(format!("default__{app}-0"));
+        let (spec, cgroup) = owned_cgroup_spec(&app);
+        grill.create(&id, &spec).await.unwrap();
+        grill.start(&id).await.unwrap();
+
+        let running = grill.workload_cgroup(&id).await;
+        let expected = std::fs::metadata(&cgroup.0).map(|metadata| metadata.ino());
+        grill.stop(&id).await.unwrap();
+        wait_for_state(&grill, &id, ContainerState::Stopped).await;
+        let stopped = grill.workload_cgroup(&id).await;
+
+        assert_eq!(running.unwrap(), Some(expected.unwrap()));
+        assert_eq!(stopped.unwrap(), None);
     }
 }

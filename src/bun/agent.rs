@@ -74,7 +74,6 @@ use crate::reporting::worker::CollectSnapshotRequest;
 
 use super::BunError;
 use super::loop_meter::LoopBranch;
-use super::probe::probe_health;
 use super::supervisor::{WorkloadInstance, WorkloadSupervisor};
 
 // The loop's work, one concern per file. Each child module adds methods
@@ -105,6 +104,7 @@ mod logs;
 mod networking;
 mod node_pressure_work;
 mod off_loop_work;
+mod orphans;
 mod port_forward;
 mod producer_release;
 mod records;
@@ -114,6 +114,7 @@ mod retirement;
 mod routing;
 mod runtime_inventory;
 mod scale_in_place;
+mod sidecar_health;
 mod sidecars;
 mod signal_faults;
 mod startup_recovery;
@@ -260,6 +261,62 @@ pub fn stop_completion_bound(confirmation_timeout: std::time::Duration) -> std::
     std::time::Duration::from_secs(STOP_GRACE_SECS) * 2 + confirmation_timeout * 3
 }
 
+/// How much longer than [`stop_completion_bound`] retiring one of `spec`'s
+/// instances may take (#1309): the whole `pre_stop` bound, the part of
+/// `stop_grace` beyond the node's own grace, and a stop of each sidecar,
+/// which follow the app one at a time. A `stop_grace` shorter than the
+/// node's adds nothing: the bound never shrinks below the node's.
+pub fn app_stop_allowance(
+    spec: &crate::config::app::AppSpec,
+    confirmation_timeout: std::time::Duration,
+) -> std::time::Duration {
+    let node_grace = std::time::Duration::from_secs(STOP_GRACE_SECS);
+    let policy = crate::grill::stop::StopPolicy::from_app(spec);
+    let pre_stop = policy
+        .as_ref()
+        .and_then(|policy| policy.pre_stop.as_ref())
+        .map_or(std::time::Duration::ZERO, |pre_stop| pre_stop.timeout);
+    let longer_grace = policy
+        .as_ref()
+        .and_then(|policy| policy.grace)
+        .map_or(std::time::Duration::ZERO, |grace| {
+            grace.saturating_sub(node_grace)
+        });
+    // A sidecar's stop: its state check, its pre-stop command, the signal
+    // and its grace (the node's, or its own when longer), then the
+    // force-kill and its exit check, each within one confirmation (#1315).
+    let sidecars = spec
+        .sidecar
+        .iter()
+        .map(|sidecar| {
+            let policy = crate::grill::stop::StopPolicy::from_sidecar(sidecar);
+            let pre_stop = policy
+                .as_ref()
+                .and_then(|policy| policy.pre_stop.as_ref())
+                .map_or(std::time::Duration::ZERO, |pre_stop| pre_stop.timeout);
+            let grace = policy
+                .and_then(|policy| policy.grace)
+                .map_or(node_grace, |grace| grace.max(node_grace));
+            pre_stop
+                .saturating_add(grace)
+                .saturating_add(confirmation_timeout.saturating_mul(4))
+        })
+        .fold(
+            std::time::Duration::ZERO,
+            std::time::Duration::saturating_add,
+        );
+    // Once they're gone, one more ask releases the app's network (#1315).
+    let release = if spec.sidecar.is_empty() {
+        std::time::Duration::ZERO
+    } else {
+        confirmation_timeout
+    };
+    pre_stop
+        .saturating_add(longer_grace)
+        .saturating_add(sidecars)
+        .saturating_add(release)
+}
+
 /// The longest Bun's own shutdown spends stopping its instances: the
 /// graceful budget, then a kill round for the apps and one for their
 /// sidecars. A harness that SIGTERMs Bun and kills it sooner cuts the
@@ -289,17 +346,14 @@ pub struct InstanceStop {
     pub grace: std::time::Duration,
     /// Run inside the instance before the signal, within its own bound.
     pub pre_stop: Option<crate::grill::stop::PreStop>,
-    /// The instance's sidecars, stopped in turn once its own exit is
-    /// confirmed (#1120).
-    pub sidecars: Vec<InstanceId>,
-    /// Time each sidecar gets to exit after its stop signal.
-    pub sidecar_grace: std::time::Duration,
+    /// The instance's sidecars, each with its own stop (#1315), stopped in
+    /// turn once the instance's exit is confirmed (#1120).
+    pub sidecars: Vec<(InstanceId, InstanceStop)>,
 }
 
 impl InstanceStop {
     /// The stop an instance declared in `policy`, with the caller's
-    /// `default_grace` where it declares none. Its sidecars, if any, get
-    /// `default_grace` too.
+    /// `default_grace` where it declares none.
     pub fn for_policy(
         policy: Option<&crate::grill::stop::StopPolicy>,
         default_grace: std::time::Duration,
@@ -310,12 +364,12 @@ impl InstanceStop {
                 .unwrap_or(default_grace),
             pre_stop: policy.and_then(|policy| policy.pre_stop.clone()),
             sidecars: Vec::new(),
-            sidecar_grace: default_grace,
         }
     }
 
-    /// The same stop, followed by stopping `sidecars` (#1120).
-    pub fn with_sidecars(mut self, sidecars: Vec<InstanceId>) -> Self {
+    /// The same stop, followed by stopping each of `sidecars` its own way
+    /// (#1120, #1315).
+    pub fn with_sidecars(mut self, sidecars: Vec<(InstanceId, InstanceStop)>) -> Self {
         self.sidecars = sidecars;
         self
     }
@@ -389,13 +443,8 @@ pub async fn stop_runtime_instance<G: Grill>(
 ) -> Result<(), BunError> {
     stop_instance_alone(grill, id, stop, confirmation_timeout).await?;
     if !stop.sidecars.is_empty() {
-        sidecars::stop_sidecars(
-            grill,
-            &stop.sidecars,
-            stop.sidecar_grace,
-            confirmation_timeout,
-        )
-        .await;
+        sidecars::stop_sidecars(grill, &stop.sidecars, confirmation_timeout).await;
+        sidecars::release_parent_network(grill, id, confirmation_timeout).await;
     }
     Ok(())
 }
@@ -420,7 +469,7 @@ async fn stop_instance_alone<G: Grill>(
         .checked_add(stop.grace)
         .or_else(|| now.checked_add(crate::grill::stop::MAX_STOP_DURATION))
         .unwrap_or(now);
-    let signalled = ask_until_answered(grace_ends, |_left| async {
+    let asked = ask_until_answered(grace_ends, |_left| async {
         tokio::time::timeout(confirmation_timeout, grill.stop(id))
             .await
             .map_err(|_| BunError::StopUnconfirmed {
@@ -429,7 +478,14 @@ async fn stop_instance_alone<G: Grill>(
             })?
             .map_err(BunError::from)
     })
-    .await?;
+    .await;
+    let signalled = match asked {
+        // The runtime has no such instance: it never created it (a
+        // reservation a failed deploy kept) or forgot it once it retired.
+        // Nothing of it runs, so it's stopped (#3162).
+        Err(BunError::Grill(crate::grill::GrillError::NotFound { .. })) => return Ok(()),
+        asked => asked?,
+    };
     // The grace started at the first ask, so a late answer leaves only
     // what's left of it, and a grace spent asking goes straight to the kill.
     let grace_left = grace_ends.saturating_duration_since(tokio::time::Instant::now());
@@ -525,7 +581,13 @@ async fn kill_runtime_instance<G: Grill>(
                 .map_err(BunError::from)
         },
     )
-    .await?;
+    .await;
+    let killed = match killed {
+        // Nothing of an instance the runtime doesn't know is left to kill
+        // (#3162), as `sidecars::kill_unless_forgotten` says for a sidecar.
+        Err(BunError::Grill(crate::grill::GrillError::NotFound { .. })) => return Ok(()),
+        killed => killed?,
+    };
     if !killed {
         return Err(BunError::StopUnconfirmed {
             instance_id: id.clone(),
@@ -556,7 +618,11 @@ async fn observe_runtime_exit<G: Grill>(
     let observation = async {
         loop {
             match grill.state(id).await {
-                Ok(ContainerState::Stopped) => return Ok::<(), BunError>(()),
+                // An instance the runtime no longer knows has exited
+                // (#3162): its retirement forgot it, or it never ran.
+                Ok(ContainerState::Stopped) | Err(crate::grill::GrillError::NotFound { .. }) => {
+                    return Ok::<(), BunError>(());
+                }
                 Ok(_) | Err(crate::grill::GrillError::StateUnavailable { .. }) => {}
                 Err(error) => return Err(error.into()),
             }
@@ -927,11 +993,23 @@ pub struct BunAgent<G: Grill> {
     retired_discovery_services: std::collections::HashSet<crate::onion::service_id::ServiceId>,
     /// Perimeter firewall config. Disabled in rootless mode.
     perimeter_config: crate::firewall::rules::PerimeterConfig,
-    /// Last applied cluster-node set and join windows for firewall
-    /// reconciliation. `None` until the first apply, so a standalone node
+    /// The perimeter's `published` set, following the port allocator. Every
+    /// launch covers its host port here before the runtime creates it
+    /// (#2537).
+    published_ports: crate::firewall::published::PublishedPorts,
+    /// Last applied cluster-node set, join windows and published ports for
+    /// firewall reconciliation. `None` until the first apply, so a standalone node
     /// (empty set) still gets the firewall; comparing the set (not a count)
     /// catches node swaps (M18).
     last_firewall_inputs: Option<crate::firewall::rules::PerimeterInputs>,
+    /// The cluster's declared failover addresses, as the holder loop last
+    /// heard them from the leader (#2109). The perimeter lets them answer
+    /// on the ingress ports only.
+    failover_addresses:
+        Option<tokio::sync::watch::Receiver<std::collections::BTreeSet<std::net::IpAddr>>>,
+    /// The failover address holder loop's handle (#2109): an upgrade whose
+    /// exec fails lets the node hold addresses again.
+    address_handover: Option<crate::bun::addresses::HandoverHandle>,
     /// Addresses let through the perimeter for a while to enrol (G2).
     join_windows: crate::firewall::rules::JoinWindows,
     /// Deploy history (shared with API for query access).
@@ -983,6 +1061,9 @@ pub struct BunAgent<G: Grill> {
     /// Brioche UI can display environment variables with encrypted values
     /// masked as `[encrypted]`.
     deployed_specs: std::collections::HashMap<(String, String), AppSpec>,
+    /// Orders the on-disk copies of `deployed_specs` a restarted Bun adopts
+    /// from (#2802).
+    app_spec_writes: records::AppSpecWrites,
     /// Apps whose last admission here failed because the execution budget
     /// had no room (job leases may hold it), keyed by (app_name, namespace),
     /// with the replica ordinals the admission tried to start. Every state
@@ -1123,6 +1204,9 @@ pub struct BunAgent<G: Grill> {
     /// Retirement's reads of a network reference, likewise (#387).
     network_reference_reads:
         off_loop_work::OffLoopWork<Option<crate::grill::runc_intent::NetworkReference>>,
+    /// This node's `[ingress] max_request_body_bytes`, when its ingress is
+    /// enabled: the most any route's `max_request_body` gets here (#1215).
+    ingress_body_cap: Option<u64>,
 }
 
 impl<G: Grill + Clone + 'static> BunAgent<G> {
@@ -1182,6 +1266,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // Deploy tasks drive their authoritative steps back through this
         // channel; the loop drains it in `run` (DEP4/codex-M3).
         let (deploy_ops_tx, deploy_ops_rx) = mpsc::channel(256);
+        let published_ports = crate::firewall::published::PublishedPorts::new(
+            port_allocator.clone(),
+            crate::firewall::published::Nft::default(),
+        );
         Self {
             supervisor: WorkloadSupervisor::new(grill, port_allocator),
             command_rx,
@@ -1273,7 +1361,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 enabled: false,
                 ..Default::default()
             },
+            published_ports,
             last_firewall_inputs: None,
+            failover_addresses: None,
+            address_handover: None,
             join_windows: Default::default(),
             deploy_history: Arc::new(tokio::sync::RwLock::new(DeployHistory::default())),
             deploy_operations: crate::bun::deploy_operations::DeployOperationTracker::default(),
@@ -1289,6 +1380,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             reported_executions: std::collections::HashMap::new(),
             netns_paths: std::collections::HashMap::new(),
             deployed_specs: std::collections::HashMap::new(),
+            app_spec_writes: records::AppSpecWrites::default(),
             capacity_refusals: std::collections::HashMap::new(),
             outdated_instances: std::collections::HashMap::new(),
             converged_rollouts: Vec::new(),
@@ -1329,6 +1421,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             namespace_firewall_stale: false,
             off_loop_work: off_loop_work::OffLoopWork::default(),
             network_reference_reads: off_loop_work::OffLoopWork::default(),
+            ingress_body_cap: None,
             egress_resolving: None,
             adopted_apps: adopted_placements::AdoptedApps::new(),
         }
@@ -1344,10 +1437,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         trust_domain: String,
     ) -> Self {
         let (deploy_ops_tx, deploy_ops_rx) = mpsc::channel(256);
-        // Capture the allocator's port range before it moves into the
-        // supervisor, so the perimeter firewall drops exactly the host ports
-        // Bun actually hands out (not a hardcoded 30000-31000 guess).
-        let host_port_range = port_allocator.range();
+        // The perimeter's set follows the allocator, so it closes exactly
+        // the host ports Bun hands out.
+        let published_ports = crate::firewall::published::PublishedPorts::new(
+            port_allocator.clone(),
+            crate::firewall::published::Nft::default(),
+        );
+        #[cfg(target_os = "linux")]
+        published_ports.set_enabled(!crate::grill::rootless::is_rootless());
         Self {
             supervisor: WorkloadSupervisor::new(grill, port_allocator),
             command_rx,
@@ -1435,22 +1532,20 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             discovery_reopen: None,
             retired_discovery_services: std::collections::HashSet::new(),
             #[cfg(target_os = "linux")]
-            perimeter_config: {
-                let mut cfg = if crate::grill::rootless::is_rootless() {
-                    crate::firewall::rules::PerimeterConfig::for_rootless()
-                } else {
-                    crate::firewall::rules::PerimeterConfig::default()
-                };
-                cfg.host_port_range = host_port_range;
-                cfg
+            perimeter_config: if crate::grill::rootless::is_rootless() {
+                crate::firewall::rules::PerimeterConfig::for_rootless()
+            } else {
+                crate::firewall::rules::PerimeterConfig::default()
             },
             #[cfg(not(target_os = "linux"))]
             perimeter_config: crate::firewall::rules::PerimeterConfig {
                 enabled: false,
-                host_port_range,
                 ..Default::default()
             },
+            published_ports,
             last_firewall_inputs: None,
+            failover_addresses: None,
+            address_handover: None,
             join_windows: Default::default(),
             deploy_history: Arc::new(tokio::sync::RwLock::new(DeployHistory::default())),
             deploy_operations: crate::bun::deploy_operations::DeployOperationTracker::default(),
@@ -1466,6 +1561,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             reported_executions: std::collections::HashMap::new(),
             netns_paths: std::collections::HashMap::new(),
             deployed_specs: std::collections::HashMap::new(),
+            app_spec_writes: records::AppSpecWrites::default(),
             capacity_refusals: std::collections::HashMap::new(),
             outdated_instances: std::collections::HashMap::new(),
             converged_rollouts: Vec::new(),
@@ -1506,6 +1602,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             namespace_firewall_stale: false,
             off_loop_work: off_loop_work::OffLoopWork::default(),
             network_reference_reads: off_loop_work::OffLoopWork::default(),
+            ingress_body_cap: None,
             egress_resolving: None,
             adopted_apps: adopted_placements::AdoptedApps::new(),
         }
@@ -1705,23 +1802,37 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     }
 
     /// Configure the actual protected listener ports, explicit enrolment peers
-    /// and operator networks allowed to the management port, and Bun's own
-    /// service ports, which keep their usual policy inside the host-port
-    /// range. This grants network reachability only; protocol authentication
-    /// still applies.
+    /// and operator networks allowed to the management port. This grants
+    /// network reachability only; protocol authentication still applies.
     pub fn configure_perimeter(
         &mut self,
         cluster_ports: Vec<u16>,
         management_port: u16,
         bootstrap_peers: Vec<String>,
         operator_cidrs: Vec<String>,
-        service_ports: Vec<u16>,
     ) {
         self.perimeter_config.cluster_ports = cluster_ports;
         self.perimeter_config.management_port = management_port;
         self.perimeter_config.bootstrap_peers = bootstrap_peers;
         self.perimeter_config.operator_cidrs = operator_cidrs;
-        self.perimeter_config.service_ports = service_ports;
+        self.last_firewall_inputs = None;
+    }
+
+    /// Follow the cluster's failover addresses (#2109): the perimeter lets
+    /// each answer on `ingress_ports` and nothing else.
+    /// Give the agent the holder loop's handle, so an upgrade whose exec
+    /// fails can tell the loop the node isn't going after all (#2109).
+    pub fn set_address_handover(&mut self, handover: crate::bun::addresses::HandoverHandle) {
+        self.address_handover = Some(handover);
+    }
+
+    pub fn follow_failover_addresses(
+        &mut self,
+        addresses: tokio::sync::watch::Receiver<std::collections::BTreeSet<std::net::IpAddr>>,
+        ingress_ports: Vec<u16>,
+    ) {
+        self.failover_addresses = Some(addresses);
+        self.perimeter_config.ingress_ports = ingress_ports;
         self.last_firewall_inputs = None;
     }
 
@@ -1730,6 +1841,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// shared host firewall (`with_cluster` enables it by default on Linux).
     pub fn set_perimeter_enabled(&mut self, enabled: bool) {
         self.perimeter_config.enabled = enabled;
+        self.published_ports.set_enabled(enabled);
+    }
+
+    /// Set this node's `[ingress] max_request_body_bytes`. A route asking for
+    /// a larger `max_request_body` is then reported with a warning event
+    /// when the routing table is rebuilt; the proxy serves it with the cap.
+    pub fn set_ingress_body_cap(&mut self, cap: u64) {
+        self.ingress_body_cap = Some(cap);
     }
 
     /// Construct after startup retirement, sharing the agent's exact runtime.
@@ -2072,6 +2191,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             if !self.consumer_syncs.end_turn() {
                 self.start_consumer_refresh().await;
             }
+            // A state read or stop this turn may have killed a host
+            // workload whose owner had died (#3102).
+            self.record_orphan_stops().await;
             // Status readers answer from this, not by queueing for a turn.
             self.publish_status();
             self.turn_deadline = None;
@@ -2140,9 +2262,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.run_health_checks().await;
         self.begin_state_sweep();
         self.relaunch_due_sidecars();
+        self.probe_due_sidecars();
         self.drive_pending_restarts().await;
         self.expire_faults().await;
-        self.reconcile_firewall();
+        self.reconcile_firewall().await;
         if self.namespace_firewall_stale || self.delegated_network_changed() {
             self.sync_firewall_ebpf().await;
         }

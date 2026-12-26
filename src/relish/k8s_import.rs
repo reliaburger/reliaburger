@@ -720,26 +720,6 @@ fn pod_spec_to_app(
     app.namespace = metadata_namespace.cloned();
 
     warn_unimported_pod_fields(resource, pod_spec, true, report);
-    if container.and_then(|c| c.liveness_probe.as_ref()).is_some() {
-        report.warnings.push(MigrationWarning {
-            resource: resource.to_string(),
-            message: "livenessProbe is not imported (only readinessProbe maps to a health check)"
-                .to_string(),
-        });
-    }
-    if let Some(probe) = container.and_then(|c| c.startup_probe.as_ref()) {
-        // Kubernetes' defaults: three failures, ten seconds apart.
-        let seconds = i64::from(probe.initial_delay_seconds.unwrap_or(0))
-            + i64::from(probe.failure_threshold.unwrap_or(3))
-                * i64::from(probe.period_seconds.unwrap_or(10));
-        report.warnings.push(MigrationWarning {
-            resource: resource.to_string(),
-            message: format!(
-                "startupProbe is not imported; to give the app the same {seconds}s to start \
-                 before its health check counts, set [health] initial_delay = {seconds}"
-            ),
-        });
-    }
     app.env = import_env(resource, metadata_namespace, container, configmaps, report);
     import_pod_template(resource, pod_spec, container, &mut app, report);
     app.init = import_init_containers(
@@ -806,12 +786,19 @@ fn import_sidecars(
             report,
         );
         let resources = container.resources.as_ref();
+        let (stop_signal, pre_stop) = import_sidecar_stop(resource, container, report);
         sidecars.push(crate::config::app::SidecarSpec {
             name: container.name.clone(),
             image: container.image.clone(),
             command: container.command.clone().unwrap_or_default(),
             args: container.args.clone().unwrap_or_default(),
             pids: None,
+            stop_signal,
+            stop_grace: None,
+            pre_stop,
+            pre_stop_timeout: None,
+            // Its probes are reported as dropped (`pod_template_rules`).
+            health: None,
             env,
             memory: resources.and_then(|resources| {
                 resource_range_from(
@@ -828,6 +815,55 @@ fn import_sidecars(
         });
     }
     sidecars
+}
+
+/// A sidecar container's `lifecycle.stopSignal` and exec `lifecycle.preStop`
+/// as its own stop hooks (#1315). What has no equivalent is reported.
+fn import_sidecar_stop(
+    resource: &str,
+    container: &k8s_openapi::api::core::v1::Container,
+    report: &mut MigrationReport,
+) -> (Option<crate::grill::stop::StopSignal>, Vec<String>) {
+    let mut warn = |message: String| {
+        report.warnings.push(MigrationWarning {
+            resource: resource.to_string(),
+            message: format!("sidecar {:?}: {message}", container.name),
+        })
+    };
+    let Some(lifecycle) = container.lifecycle.as_ref() else {
+        return (None, Vec::new());
+    };
+    let signal = lifecycle
+        .stop_signal
+        .as_ref()
+        .and_then(|signal| match signal.parse() {
+            Ok(signal) => Some(signal),
+            Err(error) => {
+                warn(format!("lifecycle.stopSignal is not imported: {error}"));
+                None
+            }
+        });
+    if lifecycle.post_start.is_some() {
+        warn("lifecycle.postStart is not imported; Reliaburger has no post-start hook".into());
+    }
+    let pre_stop = match lifecycle.pre_stop.as_ref() {
+        None => Vec::new(),
+        Some(pre_stop) => match pre_stop
+            .exec
+            .as_ref()
+            .and_then(|exec| exec.command.as_ref())
+        {
+            Some(command) if !command.is_empty() => command.clone(),
+            _ => {
+                warn(
+                    "lifecycle.preStop is not imported; only an exec command maps to pre_stop"
+                        .into(),
+                );
+                Vec::new()
+            }
+        },
+    };
+    (signal, pre_stop)
 }
 
 /// Whether an init container is a Kubernetes native sidecar: one that
@@ -994,46 +1030,7 @@ fn import_pod_template(
     let ports = container_ports(pod_spec);
     app.port = ports.first().map(|p| p.container_port as u16);
 
-    // Health check from readinessProbe. Only HTTP probes have an equivalent;
-    // anything else is reported rather than dropped.
-    if let Some(probe) = container.and_then(|c| c.readiness_probe.as_ref()) {
-        if let Some(http_get) = &probe.http_get {
-            let probe_port = resolve_port(&http_get.port, ports);
-            app.health = Some(HealthSpec {
-                path: http_get.path.clone().unwrap_or_else(|| "/".to_string()),
-                port: probe_port.filter(|port| Some(*port) != app.port),
-                protocol: match http_get.scheme.as_deref() {
-                    Some("HTTPS") => crate::config::app::HealthProtocol::Https,
-                    _ => crate::config::app::HealthProtocol::Http,
-                },
-                interval: probe.period_seconds.map(|s| s as u64),
-                timeout: probe.timeout_seconds.map(|s| s as u64),
-                threshold_unhealthy: probe.failure_threshold.map(|t| t as u32),
-                threshold_healthy: probe.success_threshold.map(|t| t as u32),
-                initial_delay: probe.initial_delay_seconds.map(|s| s as u64),
-            });
-        } else {
-            let kind = if let Some(exec) = &probe.exec {
-                format!(
-                    "runs a command ({})",
-                    exec.command.clone().unwrap_or_default().join(" ")
-                )
-            } else if probe.tcp_socket.is_some() {
-                "is a tcpSocket check".to_string()
-            } else if probe.grpc.is_some() {
-                "is a gRPC check".to_string()
-            } else {
-                "has no handler".to_string()
-            };
-            report.warnings.push(MigrationWarning {
-                resource: resource.to_string(),
-                message: format!(
-                    "readinessProbe {kind}; only httpGet probes import, so this app has no \
-                     health check. Add a [health] block with an HTTP path"
-                ),
-            });
-        }
-    }
+    import_probes(resource, container, ports, app, report);
 
     // CPU and memory from requests AND limits, parsed as real K8s quantities.
     if let Some(resources) = container.and_then(|c| c.resources.as_ref()) {
@@ -1188,6 +1185,224 @@ fn container_ports(
 }
 
 /// A numeric port, or a named one looked up in the container's ports.
+/// The app's `[health]` from the container's three probes (#634).
+///
+/// Reliaburger has one check that decides startup, readiness and restart,
+/// so the three fold into it:
+///
+/// - `readinessProbe` is the check itself, of any kind: `httpGet`,
+///   `tcpSocket` or `exec`.
+/// - `livenessProbe` on the same handler becomes `restart_after =
+///   failureThreshold × periodSeconds`. On another handler it's dropped
+///   with a warning: Reliaburger restarts on the readiness check. A
+///   manifest with only a liveness probe gets its check from it, with a
+///   warning that it now also decides traffic.
+/// - Without a liveness probe Kubernetes never restarts on health, so the
+///   check gets `restart = false`.
+/// - `startupProbe` becomes `startup_timeout = initialDelaySeconds +
+///   failureThreshold × periodSeconds`.
+/// - `grpc` has no built-in equivalent; the warning names
+///   `grpc_health_probe`, which runs as an exec check.
+fn import_probes(
+    resource: &str,
+    container: Option<&k8s_openapi::api::core::v1::Container>,
+    ports: &[k8s_openapi::api::core::v1::ContainerPort],
+    app: &mut AppSpec,
+    report: &mut MigrationReport,
+) {
+    let Some(container) = container else {
+        return;
+    };
+    let mut warn = |message: String| {
+        report.warnings.push(MigrationWarning {
+            resource: resource.to_string(),
+            message,
+        })
+    };
+    let readiness = container.readiness_probe.as_ref();
+    let liveness = container.liveness_probe.as_ref();
+    let check = match (readiness, liveness) {
+        (Some(readiness), _) => Some(("readinessProbe", readiness)),
+        (None, Some(liveness)) => {
+            warn(
+                "livenessProbe imported as the app's health check, which in Reliaburger also \
+                 decides traffic: an instance failing it is withdrawn at once and restarted \
+                 after restart_after"
+                    .to_string(),
+            );
+            Some(("livenessProbe", liveness))
+        }
+        (None, None) => None,
+    };
+    let mut health = match check {
+        Some((field, probe)) => match probe_to_health(probe, ports, app.port) {
+            Ok((health, notes)) => {
+                for note in notes {
+                    warn(format!("{field}: {note}"));
+                }
+                Some(health)
+            }
+            Err(why) => {
+                warn(format!(
+                    "{field} {why}, so this app has no health check. Add a [health] block"
+                ));
+                None
+            }
+        },
+        None => None,
+    };
+    if let Some(health) = health.as_mut() {
+        match (readiness, liveness) {
+            (Some(readiness), Some(liveness)) if same_handler(readiness, liveness) => {
+                health.restart_after = Some(restart_after_for(liveness, health));
+            }
+            (Some(_), Some(_)) => warn(
+                "livenessProbe checks another handler than readinessProbe and is not \
+                 imported: Reliaburger restarts an instance that stays failing its one health \
+                 check (the readiness one) for restart_after"
+                    .to_string(),
+            ),
+            (Some(_), None) => health.restart = Some(false),
+            (None, Some(liveness)) => {
+                health.restart_after = Some(restart_after_for(liveness, health));
+            }
+            (None, None) => {}
+        }
+    }
+    if let Some(startup) = container.startup_probe.as_ref() {
+        let seconds = probe_budget(startup, startup.initial_delay_seconds.unwrap_or(0));
+        match health.as_mut() {
+            Some(health) => {
+                let floor = health.initial_delay.unwrap_or(0).saturating_add(
+                    crate::bun::health::timeout_secs(
+                        health.timeout,
+                        health
+                            .interval
+                            .unwrap_or(crate::bun::health::DEFAULT_HEALTH_INTERVAL_SECS),
+                    ),
+                );
+                health.startup_timeout = Some(seconds.max(floor));
+            }
+            None => warn(format!(
+                "startupProbe is not imported: with no readiness or liveness probe there's \
+                 no check for it to gate. Its {seconds}s would be [health] startup_timeout"
+            )),
+        }
+    }
+    app.health = health;
+}
+
+/// The `restart_after` that restarts when Kubernetes' `liveness` probe
+/// would: its `failureThreshold × periodSeconds` counts from the first
+/// failure, and `restart_after` from the withdrawal `threshold_unhealthy`
+/// intervals later, so the withdrawal's share comes off. At least one
+/// interval, which validation asks for (review of #2958).
+fn restart_after_for(liveness: &k8s_openapi::api::core::v1::Probe, health: &HealthSpec) -> u64 {
+    let interval = health
+        .interval
+        .unwrap_or(crate::bun::health::DEFAULT_HEALTH_INTERVAL_SECS);
+    let withdrawal = u64::from(health.threshold_unhealthy.unwrap_or(3)).saturating_mul(interval);
+    probe_budget(liveness, 0)
+        .saturating_sub(withdrawal)
+        .max(interval)
+}
+
+/// `failureThreshold × periodSeconds` plus `extra`, with Kubernetes'
+/// defaults (three failures, ten seconds apart), in seconds, cut to a day.
+fn probe_budget(probe: &k8s_openapi::api::core::v1::Probe, extra: i32) -> u64 {
+    let failures = u64::try_from(probe.failure_threshold.unwrap_or(3)).unwrap_or(3);
+    let period = u64::try_from(probe.period_seconds.unwrap_or(10)).unwrap_or(10);
+    let extra = u64::try_from(extra).unwrap_or(0);
+    failures
+        .saturating_mul(period)
+        .saturating_add(extra)
+        .clamp(1, crate::bun::health::MAX_HEALTH_DELAY_SECS)
+}
+
+/// Whether two probes ask the same question: the same HTTP path, port and
+/// scheme, the same TCP port, or the same command.
+fn same_handler(
+    a: &k8s_openapi::api::core::v1::Probe,
+    b: &k8s_openapi::api::core::v1::Probe,
+) -> bool {
+    a.http_get == b.http_get && a.tcp_socket == b.tcp_socket && a.exec == b.exec && a.grpc == b.grpc
+}
+
+/// One probe as a `[health]` block, with notes on anything bent to fit, or
+/// why it can't be one.
+fn probe_to_health(
+    probe: &k8s_openapi::api::core::v1::Probe,
+    ports: &[k8s_openapi::api::core::v1::ContainerPort],
+    app_port: Option<u16>,
+) -> Result<(HealthSpec, Vec<String>), String> {
+    use crate::config::app::HealthProtocol;
+    let mut notes = Vec::new();
+    let mut health = HealthSpec {
+        path: None,
+        port: None,
+        protocol: HealthProtocol::Http,
+        interval: probe.period_seconds.and_then(|s| u64::try_from(s).ok()),
+        timeout: probe.timeout_seconds.and_then(|s| u64::try_from(s).ok()),
+        threshold_unhealthy: probe.failure_threshold.and_then(|t| u32::try_from(t).ok()),
+        threshold_healthy: probe.success_threshold.and_then(|t| u32::try_from(t).ok()),
+        initial_delay: probe
+            .initial_delay_seconds
+            .and_then(|s| u64::try_from(s).ok()),
+        command: None,
+        startup_timeout: None,
+        restart_after: None,
+        restart: None,
+    };
+    if let Some(http_get) = &probe.http_get {
+        health.path = Some(http_get.path.clone().unwrap_or_else(|| "/".to_string()));
+        health.port = resolve_port(&http_get.port, ports).filter(|port| Some(*port) != app_port);
+        health.protocol = match http_get.scheme.as_deref() {
+            Some("HTTPS") => HealthProtocol::Https,
+            _ => HealthProtocol::Http,
+        };
+    } else if let Some(tcp) = &probe.tcp_socket {
+        health.protocol = HealthProtocol::Tcp;
+        health.port = resolve_port(&tcp.port, ports).filter(|port| Some(*port) != app_port);
+    } else if let Some(exec) = &probe.exec {
+        let command = exec.command.clone().unwrap_or_default();
+        if command
+            .first()
+            .is_none_or(|program| program.trim().is_empty())
+        {
+            return Err("runs an empty command".to_string());
+        }
+        health.protocol = HealthProtocol::Exec;
+        health.command = Some(command);
+        // Each exec probe is a process, so Reliaburger runs them no more
+        // often than every five seconds.
+        let floor = crate::bun::health::MIN_EXEC_INTERVAL_SECS;
+        if health
+            .interval
+            .unwrap_or(crate::bun::health::DEFAULT_HEALTH_INTERVAL_SECS)
+            < floor
+        {
+            notes.push(format!(
+                "periodSeconds raised to {floor}: an exec health check runs at most every \
+                 {floor} seconds"
+            ));
+            health.interval = Some(floor);
+        }
+    } else if probe.grpc.is_some() {
+        return Err("is a gRPC check, which Reliaburger can't run itself; run \
+                    grpc_health_probe as an exec check ([health] protocol = \"exec\")"
+            .to_string());
+    } else {
+        return Err("has no handler".to_string());
+    }
+    // A timeout longer than the interval is refused, so cut it.
+    if let (Some(timeout), Some(interval)) = (health.timeout, health.interval)
+        && timeout > interval
+    {
+        health.timeout = Some(interval);
+    }
+    Ok((health, notes))
+}
+
 fn resolve_port(
     port: &k8s_openapi::apimachinery::pkg::util::intstr::IntOrString,
     ports: &[k8s_openapi::api::core::v1::ContainerPort],
@@ -1947,6 +2162,8 @@ fn apply_ingress(app: &mut AppSpec, resource: &str, ing: &Ingress, report: &mut 
                     websocket: None,
                     rate_limit_rps: None,
                     rate_limit_burst: None,
+                    idle_timeout: None,
+                    max_request_body: None,
                 });
             }
         }
@@ -3637,7 +3854,7 @@ spec:
 "#,
             &[
                 "startupProbe",
-                "initial_delay = 300",
+                "300s would be [health] startup_timeout",
                 "readOnlyRootFilesystem",
                 "allowPrivilegeEscalation",
                 "runAsNonRoot",
@@ -4183,9 +4400,125 @@ spec:
 "#;
         let result = import_from_yaml(yaml).unwrap();
         let health = result.config.app["web"].health.as_ref().unwrap();
-        assert_eq!(health.path, "/healthz");
+        assert_eq!(health.path.as_deref(), Some("/healthz"));
         assert_eq!(health.interval, Some(10));
         assert_eq!(health.threshold_unhealthy, Some(3));
+    }
+
+    /// A Deployment whose one container carries `probes` (YAML lines at
+    /// the container's indentation), imported.
+    fn import_probes_yaml(probes: &str) -> ImportResult {
+        let yaml = format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: db\nspec:\n  replicas: 1\n  \
+             template:\n    spec:\n      containers:\n      - name: db\n        image: postgres:17\n        \
+             ports:\n        - containerPort: 5432\n{probes}"
+        );
+        import_from_yaml(&yaml).unwrap()
+    }
+
+    fn imported_health(result: &ImportResult) -> HealthSpec {
+        result.config.app["db"].health.clone().unwrap()
+    }
+
+    fn probe_warnings(result: &ImportResult) -> String {
+        warnings_of(result).join("\n")
+    }
+
+    /// #634: every probe shape the importer meets, as the `[health]` it
+    /// becomes, and the config validates.
+    #[test]
+    fn every_shape_of_kubernetes_probe() {
+        use crate::config::app::HealthProtocol;
+        let tcp = import_probes_yaml(
+            "        readinessProbe:\n          tcpSocket: {port: 5432}\n          periodSeconds: 5\n",
+        );
+        let health = imported_health(&tcp);
+        assert_eq!(health.protocol, HealthProtocol::Tcp);
+        assert_eq!(health.port, None, "the app's own port");
+        assert_eq!(health.interval, Some(5));
+        tcp.config.validate().unwrap();
+
+        let exec = import_probes_yaml(
+            "        readinessProbe:\n          exec: {command: [pg_isready, -q]}\n          periodSeconds: 2\n",
+        );
+        let health = imported_health(&exec);
+        assert_eq!(health.protocol, HealthProtocol::Exec);
+        assert_eq!(
+            health.command,
+            Some(vec!["pg_isready".to_string(), "-q".to_string()])
+        );
+        assert_eq!(health.interval, Some(5), "raised to the exec floor");
+        assert!(probe_warnings(&exec).contains("periodSeconds raised to 5"));
+        exec.config.validate().unwrap();
+
+        let grpc = import_probes_yaml("        readinessProbe:\n          grpc: {port: 5432}\n");
+        assert!(grpc.config.app["db"].health.is_none());
+        assert!(probe_warnings(&grpc).contains("grpc_health_probe"));
+    }
+
+    /// Kubernetes never restarts on a readiness probe alone, so the
+    /// imported check doesn't either.
+    #[test]
+    fn a_readiness_probe_alone_never_restarts() {
+        let result = import_probes_yaml(
+            "        readinessProbe:\n          httpGet: {path: /ready, port: 5432}\n",
+        );
+        assert_eq!(imported_health(&result).restart, Some(false));
+        result.config.validate().unwrap();
+    }
+
+    /// A liveness probe on the same handler restarts when Kubernetes would:
+    /// its budget counts from the first failure, ours from the withdrawal
+    /// `threshold_unhealthy` intervals later, so `restart_after` is the
+    /// budget less that (review of #2958).
+    #[test]
+    fn a_liveness_probe_on_the_same_handler_becomes_restart_after() {
+        let result = import_probes_yaml(
+            "        readinessProbe:\n          tcpSocket: {port: 5432}\n        livenessProbe:\n          \
+             tcpSocket: {port: 5432}\n          failureThreshold: 6\n          periodSeconds: 10\n",
+        );
+        let health = imported_health(&result);
+        // 6 × 10 s of liveness budget, less readiness' 3 × 10 s to withdraw.
+        assert_eq!(health.restart_after, Some(30));
+        assert_eq!(health.restart, None);
+        result.config.validate().unwrap();
+    }
+
+    #[test]
+    fn a_liveness_probe_on_another_handler_is_dropped_with_a_warning() {
+        let result = import_probes_yaml(
+            "        readinessProbe:\n          httpGet: {path: /ready, port: 5432}\n        livenessProbe:\n          \
+             httpGet: {path: /live, port: 5432}\n",
+        );
+        let health = imported_health(&result);
+        assert_eq!(health.path.as_deref(), Some("/ready"));
+        assert_eq!(health.restart_after, None);
+        assert!(probe_warnings(&result).contains("another handler"));
+        result.config.validate().unwrap();
+    }
+
+    #[test]
+    fn a_liveness_probe_alone_becomes_the_check_and_says_it_decides_traffic() {
+        let result = import_probes_yaml(
+            "        livenessProbe:\n          exec: {command: [pg_isready]}\n          periodSeconds: 10\n",
+        );
+        let health = imported_health(&result);
+        assert_eq!(health.command, Some(vec!["pg_isready".to_string()]));
+        // 3 × 10 s of budget, all of it spent withdrawing: one interval more.
+        assert_eq!(health.restart_after, Some(10));
+        assert!(probe_warnings(&result).contains("also decides traffic"));
+        result.config.validate().unwrap();
+    }
+
+    #[test]
+    fn a_startup_probe_becomes_the_startup_timeout() {
+        let result = import_probes_yaml(
+            "        readinessProbe:\n          tcpSocket: {port: 5432}\n        startupProbe:\n          \
+             tcpSocket: {port: 5432}\n          initialDelaySeconds: 30\n          failureThreshold: 60\n          \
+             periodSeconds: 10\n",
+        );
+        assert_eq!(imported_health(&result).startup_timeout, Some(630));
+        result.config.validate().unwrap();
     }
 
     // -- import fidelity (deep audit) -----------------------------------------
@@ -4338,7 +4671,10 @@ spec:
         ));
         let cpu = agent.cpu.expect("daemonset cpu must import");
         assert_eq!(cpu.limit, 500);
-        assert_eq!(agent.health.as_ref().unwrap().path, "/ready");
+        assert_eq!(
+            agent.health.as_ref().unwrap().path.as_deref(),
+            Some("/ready")
+        );
 
         let db = &result.config.app["db"];
         assert_eq!(db.replicas, Replicas::Fixed(3));
@@ -5063,16 +5399,17 @@ spec:
         );
     }
 
+    /// #634: podinfo's exec readiness probe and a Redis `tcpSocket` probe
+    /// import as checks of their own kind, where they used to be dropped.
     #[test]
-    fn non_http_readiness_probes_are_reported_not_dropped() {
+    fn exec_and_tcp_readiness_probes_import_as_checks() {
+        use crate::config::app::HealthProtocol;
         let result = import_from_yaml(PODINFO_FRONTEND).unwrap();
-        assert!(result.config.app["frontend"].health.is_none());
-        let warnings = warnings_of(&result);
-        assert!(
-            warnings.iter().any(|w| w.contains(
-                "readinessProbe runs a command (podcli check http localhost:9898/readyz)"
-            )),
-            "{warnings:?}"
+        let health = result.config.app["frontend"].health.as_ref().unwrap();
+        assert_eq!(health.protocol, HealthProtocol::Exec);
+        assert_eq!(
+            health.command.as_ref().unwrap().join(" "),
+            "podcli check http localhost:9898/readyz"
         );
 
         let tcp = r#"
@@ -5093,13 +5430,9 @@ spec:
             port: 6379
 "#;
         let result = import_from_yaml(tcp).unwrap();
-        assert!(
-            warnings_of(&result)
-                .iter()
-                .any(|w| w.contains("readinessProbe is a tcpSocket check")),
-            "{:?}",
-            warnings_of(&result)
-        );
+        let health = result.config.app["cache"].health.as_ref().unwrap();
+        assert_eq!(health.protocol, HealthProtocol::Tcp);
+        result.config.validate().unwrap();
     }
 
     #[test]
@@ -5127,7 +5460,7 @@ spec:
 "#;
         let result = import_from_yaml(yaml).unwrap();
         let health = result.config.app["web"].health.as_ref().unwrap();
-        assert_eq!(health.path, "/ready");
+        assert_eq!(health.path.as_deref(), Some("/ready"));
         assert_eq!(health.port, Some(9090));
     }
 
@@ -5178,7 +5511,10 @@ spec:
                 .iter()
                 .any(|arg| arg == "--cache-server=tcp://redis:6379")
         );
-        assert_eq!(frontend.health.as_ref().unwrap().path, "/readyz");
+        assert_eq!(
+            frontend.health.as_ref().unwrap().path.as_deref(),
+            Some("/readyz")
+        );
         assert_eq!(
             frontend
                 .ingress
@@ -5196,7 +5532,10 @@ spec:
 
         let backend = &result.config.app["backend"];
         assert_eq!(backend.port, Some(9898));
-        assert_eq!(backend.health.as_ref().unwrap().path, "/readyz");
+        assert_eq!(
+            backend.health.as_ref().unwrap().path.as_deref(),
+            Some("/readyz")
+        );
 
         // No command: the official image's entrypoint must run.
         let redis = &result.config.app["redis"];
@@ -6304,6 +6643,46 @@ spec:
         // Kubernetes has no "the app's image": it's written out.
         assert_eq!(back.sidecar[1].image.as_deref(), Some("web:v1"));
         assert_eq!(back.sidecar[1].command, original.sidecar[1].command);
+    }
+
+    /// #1315 (review): a sidecar's own stop signal and pre-stop command go
+    /// out as its container's lifecycle and come back; its grace and
+    /// pre-stop bound, which Kubernetes has no per-container place for, are
+    /// reported, not dropped quietly.
+    #[test]
+    fn a_sidecars_stop_hooks_survive_an_export_and_import_round_trip() {
+        let config = crate::config::Config::parse(
+            r#"
+            [app.web]
+            image = "web:v1"
+            [[app.web.sidecar]]
+            name = "logs"
+            stop_signal = "SIGQUIT"
+            stop_grace = "20s"
+            pre_stop = ["/bin/ship", "--flush"]
+            pre_stop_timeout = "5s"
+            "#,
+        )
+        .unwrap();
+        let exported = crate::relish::k8s_export::export_kubernetes(&config).unwrap();
+        for field in ["sidecar.logs] stop_grace", "sidecar.logs] pre_stop_timeout"] {
+            assert!(
+                exported
+                    .report
+                    .unsupported
+                    .iter()
+                    .any(|line| line.contains(field)),
+                "{field}: {:?}",
+                exported.report.unsupported
+            );
+        }
+        let imported = import_from_yaml(&exported.yaml).unwrap();
+        let (original, back) = (
+            &config.app["web"].sidecar[0],
+            &imported.config.app["web"].sidecar[0],
+        );
+        assert_eq!(back.stop_signal, original.stop_signal);
+        assert_eq!(back.pre_stop, original.pre_stop);
     }
 
     const KNOBBED_DEPLOYMENT: &str = r#"

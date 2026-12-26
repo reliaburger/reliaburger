@@ -5,8 +5,8 @@ laptop, see the [quickstart guide](quickstart.md). For the architectural vision,
 see the [whitepaper](whitepaper.md); for status and what's next, see the
 [roadmap](roadmap.md).
 
-0.3.6 was released on 12 December 2026. Its signed binaries, guest images and
-installer are on the [GitHub release](https://github.com/reliaburger/reliaburger/releases/tag/v0.3.6),
+0.4.1 was released on 25 December 2026. Its signed binaries, guest images and
+installer are on the [GitHub release](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.1),
 and `curl -fsSL https://reliaburger.com/install.sh | sh -s -- --laptop` installs it
 and builds a laptop cluster; without a flag the installer explains the choices.
 Until 1.0.0 Reliaburger is good enough for home labs and dev clusters, not production
@@ -15,11 +15,11 @@ release follows the same [build, staging and promotion procedure](releasing.md#m
 From 0.2.7, every release file also carries a build provenance
 attestation that anyone can check with `gh attestation verify`, and the macOS `relish` can be
 notarised ([checks a stranger can run](releasing.md#checks-a-stranger-can-run)).
-The limits below are the ones 0.3.6 ships with; the [changelog](../CHANGELOG.md)
+The limits below are the ones 0.4.1 ships with; the [changelog](../CHANGELOG.md)
 says what changed in each release, and the [roadmap](roadmap.md) tracks
-what comes after it: next is 0.4.0, "The front door", with ACME
-certificates for the ingress, an ingress address that fails over between
-bare-metal nodes, and TCP and exec health checks. The [feature status page](https://reliaburger.com/features)
+what comes after it: next is 0.4.2, "When a node dies": a standby copy of a
+volume on a second node and failover with a stated data-loss window, so a
+volume app survives losing its node. The [feature status page](https://reliaburger.com/features)
 rates every feature Ready, Beta, Alpha or Planned, with its restrictions and open
 issues; its source is [features.toml](features.toml).
 
@@ -45,7 +45,7 @@ and trade-offs against other projects, with dated evidence and explicit release 
 
 ## What's in the binary
 
-This is what 0.3.6, the release the installer fetches, does. Each node runs
+This is what 0.4.1, the release the installer fetches, does. Each node runs
 one agent, `bun`; you drive the cluster with one CLI, `relish`. Scheduling,
 clustering, service discovery, ingress, PKI, secrets, an image registry,
 metrics, logs, GitOps, jobs and fault injection are compiled into that agent,
@@ -88,7 +88,12 @@ who may connect at all.
 
 **Ingress with TLS.** Host-based HTTP and HTTPS routing, with certificates signed
 by the cluster's own ingress CA or files you provide. WebSockets and streaming
-pass through, and connections drain before an instance stops. Each app can
+pass through in both directions, with a per-route idle timeout and body limit
+for model endpoints that think for minutes and take large prompts, and
+connections drain before an instance stops. From 0.4.0 a failover address
+(`[address.NAME]`) keeps one LAN address on exactly one ingress node and moves
+it when that node stops or dies, so a home router's port forward needs no load
+balancer ([manual](manual/03_networking.md#an-address-that-moves)). Each app can
 pick its stop signal, its grace and a pre-stop command, and run sidecars
 that share its network and start before it and stop after it. A Bun restart
 or self-upgrade adopts running sidecars with their app instead of restarting
@@ -224,7 +229,9 @@ moves the protocol to 61, so a 0.3.1 cluster starts afresh on 0.3.2;
 0.3.3 keeps 0.3.2's (61/76), so a 0.3.2 cluster rolls onto it in place,
 0.3.4 moves both to 62/77, so a 0.3.3 cluster starts afresh on 0.3.4,
 0.3.5 moves both to 63/78, so a 0.3.4 cluster starts afresh on 0.3.5,
-and 0.3.6 moves the state format to 79, so a 0.3.5 cluster starts afresh on 0.3.6
+0.3.6 moves the state format to 79, so a 0.3.5 cluster starts afresh on 0.3.6,
+0.4.0 moves both to 64/80, so a 0.3.6 cluster starts afresh on 0.4.0,
+and 0.4.1 moves both to 65/81, so a 0.4.0 cluster starts afresh on 0.4.1
 ([compatibility before 1.0.0](releasing.md#compatibility-before-100)). A release with other cluster formats, or a
 rollback to a version some node doesn't hold, is refused before anything is
 recorded. To start afresh without re-applying everything by hand,
@@ -232,7 +239,9 @@ recorded. To start afresh without re-applying everything by hand,
 scheduled jobs, namespaces, quotas, permissions, policies and sealed secrets
 as `relish apply` TOML, and says what it left out; `relish cluster import DIR
 --key FILE` applies them to the new cluster. A cluster can only export
-itself from 0.3.6 on, so this helps from 0.3.6 to the next bump
+itself from 0.3.6 on, so this helps from 0.3.6 onwards; we carried a 0.3.6
+cluster onto 0.4.0 this way
+([record](qualification/2026-12-18-v0.4.0-export-import-crossing.md))
 ([manual](manual/12_operations.md#carrying-your-configuration-to-a-fresh-cluster)).
 
 **Diagnostics built for incidents.** `relish wtf` correlates cluster health into
@@ -350,8 +359,9 @@ Rust listing whose types aren't in the tree carries a sketch label.
   supported.
 - **Ingress certificates don't come from ACME.** Use the cluster CA or supply
   your own files.
-- **No PromQL.** Metrics are read through `relish metrics`, the dashboards and
-  the API.
+- **No PromQL.** Metrics are read through `relish metrics` (rates, latest
+  values, a histogram's mean and percentiles, and latency by request rate
+  with `--by-load`), the dashboards and the API.
 - **`fault bandwidth` is refused** until it's implemented
   ([#366](https://github.com/reliaburger/reliaburger/issues/366)), and `fault
   delay` needs runc containers.
@@ -396,10 +406,21 @@ and adoption records. If any step fails, Bun reports the error and keeps
 ownership, so the cleanup can be retried; it never reports Stopped for a
 workload it can't prove has stopped. Rolling and blue-green deployments keep
 both generations when the old one's exit is uncertain, and a rollout that fails
-never ends with fewer replicas than it started with. In a cluster a spec change
-reaches one node at a time, and a spec whose rollout fails is marked
-`RolloutFailed` instead of being retried. A failed final kernel
+never ends with fewer replicas than it started with. In a cluster the leader
+rolls a spec change out within one surge and unavailable budget for the whole
+app, held in Raft, and a spec whose rollout fails is marked `RolloutFailed`
+instead of being retried. A failed final kernel
 backend publication is a deployment error, and the running workload stays owned.
+
+From 0.4.1, `relish move NAMESPACE/APP --to NODE` moves one replica to
+another node, cold, and its managed volumes with it: the source writes a
+fence to its disk and stops the replica before the target may start it, so
+it never runs twice, and it keeps its name, service and DNS. The target
+checks every file of the volume by SHA-256 before it takes over, and the
+source keeps its old copy for a day. `relish move status` and `relish move
+cancel` follow and stop moves, and `relish drain --move-volumes` moves a
+node's volume apps as it drains
+([manual](manual/12_operations.md#moving-a-replica-to-another-node), #657).
 
 Each runtime confirmation step (accepting a stop request, accepting a
 force-kill, and reporting exit after the kill) has its own deadline, separate
@@ -627,7 +648,7 @@ xcode-select --install
 
 ## Container runtimes (optional)
 
-For 0.3.6, Bun selects Linux runc or the built-in process runtime. macOS containers run through managed Linux VMs. **ProcessGrill** (plain OS processes) is the built-in fallback that works everywhere without extra software — you don't need to install anything else to get started.
+For 0.4.1, Bun selects Linux runc or the built-in process runtime. macOS containers run through managed Linux VMs. **ProcessGrill** (plain OS processes) is the built-in fallback that works everywhere without extra software — you don't need to install anything else to get started.
 
 ### runc (Linux)
 
@@ -649,6 +670,7 @@ Notes:
 - Bun keeps Runc bundles and state under `<storage.data>/instances/runc/` and uses the selected `storage.images` directory for its image cache. Explicit Runc selection and automatic detection both follow these node paths, including any storage fallback reported at startup.
 - OCI images are pulled from Docker Hub automatically when the spec's `image` field is set (e.g. `alpine:latest`)
 - Root-mode writable images use one private OverlayFS upper per workload over the shared content-addressed image generation. A restart or Bun adoption reuses that workload's upper; exit and kill unmount it.
+- runc 1.3.0 to 1.3.5 and 1.4.0 to 1.4.1 can lose a fast `runc exec` command's exit ([runc#5208](https://github.com/opencontainers/runc/issues/5208)); Ubuntu 24.04 ships 1.3.4. Bun answers for a missed exit after 2 s and logs it, and `relish wtf` notes such a runc on its `runc` row. Take 1.3.6 or 1.4.2 when your distribution ships them.
 - To run provisioned Linux runtime tests: `sudo make test-linux`
 - OCI protocol tests use a local digest-pinned registry fixture; they need no public registry
 
@@ -666,21 +688,21 @@ or operator firewall rules when diagnosing direct-host connectivity.
 
 ### macOS containers: managed Linux VMs
 
-For 0.3.6, run containers through the [managed laptop quickstart](quickstart.md):
+For 0.4.1, run containers through the [managed laptop quickstart](quickstart.md):
 
 ```sh
 relish setup --quickstart --nodes 3
 ```
 
 Relish provisions Linux VMs with runc through Lima, 2 GiB each, or 1 GiB with
-`--profile lite` from 0.3.5 (coarser metrics, about 450 MiB for apps per
-node; [getting started](manual/00_getting-started.md#small-machines-the-lite-profile)).
+`--profile lite` from 0.3.5 (coarser metrics, at most 256 open API
+connections from 0.4.0, about 450 MiB for apps per node; [getting started](manual/00_getting-started.md#small-machines-the-lite-profile)).
 Native macOS Bun supports
 foreground process workloads. Direct Apple Container selection is disabled,
 even when its CLI is installed: interrupted CLI requests can outlive Bun and
 mutate the Apple daemon, and their recovery guarantees are not yet complete.
 The adapter and its manual development tests remain in the repository for future
-work; they are outside the 0.3.6 runtime profile.
+work; they are outside the 0.4.1 runtime profile.
 
 ### ProcessGrill (built-in fallback)
 
@@ -702,7 +724,7 @@ streaming exec session hands the owner the command's terminal or pipes, has no
 deadline and ends when its socket closes. Commands inherit the host
 environment and run without container isolation.
 
-**0.3.6 contract: foreground workloads only.** The main process stays under Bun's
+**0.4.1 contract: foreground workloads only.** The main process stays under Bun's
 supervision and children must remain in its supervised process group. A service
 can run unattended and spawn workers; foreground does not mean an open terminal.
 Use the application's foreground/no-daemon option. A shell wrapper should `exec`
@@ -1035,7 +1057,10 @@ off until a cluster admin sets `[appliance] console_chaos = true` with
 `relish os settings --set FILE`; `relish os settings` shows it. Three Dell Wyse 3040s went from power-on to a
 working cluster in about 25 minutes in the exit test; its
 [record](qualification/2026-11-20-wyse-3040.md) has the go/no-go: go, after
-the lab's retests of the broken-update fallback on 0.3.5's builds.
+the lab's retests of the broken-update fallback on 0.3.5's builds. From 0.4.1
+the same lab is every minor release's hardware lane,
+[`image/lab/run-lab.sh`](../image/lab/README.md#9-the-hardware-lane), which
+writes a `DATE-vX.Y.Z-hardware.md` record in `qualification/`.
 
 Keep `[cluster].name` identical on every node. `relish init`, `relish setup`
 and `relish dev create` write it for you; Bun validates it as a DNS-style SPIFFE trust domain.
@@ -1071,6 +1096,10 @@ ownership until captured requests release; an incomplete cleanup can be retried.
 Automatic application restarts refresh DNS and ingress with the replacement's
 confirmed address. Applications with health checks stay out of healthy routing
 until a successful probe; failed backend publication retains cleanup ownership.
+From 0.4.0 a failing health check withdraws an instance from routing at once
+but restarts it only after `restart_after` (60 s) without a return to ready, a
+slow starter gets its `startup_timeout` (300 s) before it's given up, and a
+`tcp` check covers services that don't speak HTTP (#634).
 
 Cluster-signed ingress leaves renew on the first handshake after half their
 validity period. Idle hosts renew when clients return; expired cached leaves
@@ -1148,10 +1177,25 @@ refused and 5 for anything else, in every output format. `-o json` prints the ag
 envelope. The lists live in `relish apps` (one row per app, problems first;
 `relish apps NAME` or `--instances` for instances, and `relish apps NAME
 --spec` for an app's spec with its secrets left out) and `relish nodes`
-(version, usage and allocation per node); both filter with `--unhealthy`.
+(version, usage and allocation per node, and every reason a node is cordoned
+with who set it, from the council's one cordon record); both filter with
+`--unhealthy`.
+
+`relish cordon NODE` keeps new work off a node, and `relish drain NODE`
+empties it for maintenance: each replica's replacement starts on another node
+before the old one stops, so no app drops below its replica count less its
+`max_unavailable` (counted in one ledger with the app's rolling deploys), while
+an app whose data lives on the node blocks the drain by name (`--force` stops it and leaves its data). `relish drain status NODE`
+says what's moving, blocked or stopped, and `relish uncordon NODE` puts the
+node back. A timed-out drain leaves the node cordoned and stops nothing.
+`relish wtf` names every cordon and who set it, warns about a drain that's
+blocked or timed out, and says so on an app a forced drain stopped.
+An appliance's `relish os upgrade` drains each node the same way before its
+reboot, places the moved replicas on nodes already updated first, and pauses,
+naming what's left, if a node's drain takes over 30 minutes.
 
 `relish agent` is the family for LLM agents: every command prints one
-`relish.agent/v1` JSON envelope within a byte budget, never prompts, and exits
+`relish.agent/v2` JSON envelope within a byte budget, never prompts, and exits
 `0` whenever it answered. It has `guide` (the manual's agent chapter),
 `version`, `schema`, `context` (the first call: `relish status`'s screen,
 findings with their nodes and a crash loop's first error line, unknowns, the
@@ -1166,7 +1210,13 @@ cluster restarted an instance, placed it or refused a deploy: the rule, the
 evidence and the code; `--placement APP` answers for every replica, placed or
 not), `spec` (an app's declared and running spec, every env value and secret
 redacted, which a read-only token may read), `timeline` (what changed in a window, merged from
-events, the audit log and deploys, also `relish timeline` for people), `source`
+events, the audit log and deploys, also `relish timeline` for people), `fault list`
+(every Smoker fault the token may see, on every node, soonest to expire first,
+so an agent can check a game day left nothing behind; `fault inject` and
+`fault clear` run the game day itself with an agent token a person made with
+`relish token create --agent --faults`, held to the agent rails: workload
+faults only, in its namespaces, under a lease, at most 15 minutes, cleared
+when the token is revoked), `source`
 (`version`, `tree`, `grep`, `show` and `extract` over the code this binary was
 built from, with a warning when a node runs another commit), `logs` (an app's
 newest lines in a time window, each wrapped as untrusted text, with a summary
@@ -1211,12 +1261,14 @@ derived from the same definitions, with `--toolsets`, `--no-logs` and
 cluster API aren't tools, and `report` is one only as a draft that writes
 nothing. Its answers are 8 KiB unless a call asks for more,
 up to 128 KiB, so a small local model's window holds them; `--max-bytes`
-changes the default. A budget too small for the whole agent guide gets its
-outline, the contents and the sections to read first, and `relish agent
-guide --section` reads one section, by its id or the name of a command it
-explains (`--section report`). `relish mcp --propose` adds the proposing and lease
+changes the default. `relish agent guide` answers with the guide's core,
+under 20 KiB, ending with an index of its other sections; a budget too small
+for the core gets its outline, the contents and the sections to read first,
+and `relish agent guide --section` reads one section, by its id or the name
+of a command it explains (`--section report`). `relish mcp --propose` adds the proposing and lease
 tools, with a deployer agent token it makes for itself, confined to
-`--namespace`. See [Working with an AI
+`--namespace`, and `--chaos` the fault tools, `fault_inject` and
+`fault_clear`, annotated destructive so the client asks before each call. See [Working with an AI
 agent](manual/16_working-with-an-ai-agent.md). That chapter is the one source
 of everything agent-facing: `make agent-docs` generates
 [`llms.txt`](website/llms.txt), the website's [`/agents`](website/agents.md)
@@ -1233,7 +1285,10 @@ Markdown" and "Open in Claude" buttons for it.
 The chapter ends with the playbook an agent follows to set a cluster up for
 you, on this computer, on machines over SSH or in a cloud, with a cloud-init
 file that readies machines for `relish setup --ssh` and the rule that nothing
-paid is created without your yes. Setup's report names the one command that
+paid is created without your yes. A new machine's SSH host key is trusted
+only once your human agrees to `--accept-new-host-keys`, which records it on
+first contact, still refuses a changed one, and lists every fingerprint in
+setup's report to compare with the machine's console. Setup's report names the one command that
 removes the cluster again: `relish local destroy` on this computer, `relish
 setup --ssh MACHINES --remove` on machines over SSH. The homepage's install section has a "With
 your agent" tab with the one prompt that sends an agent there. It's the
@@ -1684,6 +1739,8 @@ In a cluster the scheduler places every replica that fits, spreading an app's re
 
 A managed volume stays on its node, and so does its app: restarting Bun, rebooting or losing the node from gossip never moves it to a node with an empty volume. While its node is away the app waits, `relish apps` and `relish inspect` name the node, and `relish wtf` reports it as critical. `relish decommission-node <node> --workloads-stopped --reason <why>` (or new `placement.required` labels) is the explicit way to move it, onto a new, empty volume.
 
+`relish stop` and `relish delete` keep an app's managed volumes. `relish volumes` lists every managed volume on every node with its size and whether an app still claims it, and `relish wtf` warns about each one no app owns (`volume-orphaned`). `relish volumes delete <app> <mount-path> -n <ns> --node <node>` removes one, for good, after asking (`--yes` skips the question, and is needed with `-o json` or without a terminal): only a volume Bun made, named exactly, that no app is placed with, waits for room with or declares without a recorded home, and only by a Deployer in its namespace. A stopped app's volume may be removed too; the app then starts on an empty volume. Each removal is audited as `volume.removed`.
+
 An app that serves Prometheus metrics declares where, and every node scrapes its own instances of it (no Prometheus install needed):
 
 ```toml
@@ -1695,7 +1752,7 @@ metrics = {}                              # scrape http://<instance>:8080/metric
 # metrics = { port = 9797, path = "/prom" } # a separate metrics listener
 ```
 
-`port` defaults to the app's `port` and `path` to `/metrics`; an app with neither port is rejected. The metrics port needn't be published: the node scrapes the instance's own address. Samples are labelled `app` (`namespace/app`), `namespace`, `instance` and `node`, plus an `up` gauge per instance (1 when the last scrape succeeded). Read them with `relish metrics <app>` or on the app's dashboard page. The node-level `[metrics] app_scrape_interval_secs` (default 10) sets how often; `[[metrics.scrape_targets]]` still scrapes fixed URLs outside any app. Kubernetes imports fill `metrics` from the pod template's `prometheus.io/scrape`, `prometheus.io/port` and `prometheus.io/path` annotations.
+`port` defaults to the app's `port` and `path` to `/metrics`; an app with neither port is rejected. The metrics port needn't be published: the node scrapes the instance's own address. Samples are labelled `app` (`namespace/app`), `namespace`, `instance` and `node`, plus an `up` gauge per instance (1 when the last scrape succeeded). Read them with `relish metrics <app>` (a histogram shows its mean, its p50, p95 and p99, from its buckets, and the rate it observed at; `--by-load` shows p50 and p99 by request-rate band), in `relish top` (each instance's request rate beside its p50 and p99) or on the app's dashboard page. The node-level `[metrics] app_scrape_interval_secs` (default 10) sets how often; `[[metrics.scrape_targets]]` still scrapes fixed URLs outside any app. Kubernetes imports fill `metrics` from the pod template's `prometheus.io/scrape`, `prometheus.io/port` and `prometheus.io/path` annotations.
 
 ### Jobs
 
@@ -1725,7 +1782,9 @@ command = ["echo", "initialising database"]
 A sidecar runs beside every instance of its app, in the instance's network
 namespace (#1120). It starts after the init containers and before the app,
 stops after the app, and restarts on its own if it crashes; when the app
-crashes, its sidecars restart with it. Its `cpu` and `memory` requests add to
+crashes, its sidecars restart with it. A sidecar can have a health check of
+its own: its app starts only once it passes, and a sidecar that fails it for
+`restart_after` restarts on its own. Its `cpu` and `memory` requests add to
 the app's when it's placed. Sidecars need rootful runc: the scheduler keeps
 such apps on nodes that report it, and Apple Container, rootless runc and the
 process runtime refuse them. See [Sidecars](manual/01_deploy-an-app.md#sidecars).
@@ -2002,7 +2061,8 @@ Node-level faults have a separate privilege boundary. The caller must be an
 Admin, `[testing].allowed_operations` must contain `"alter_node_state"`, and
 the command must include `--acknowledge` and a non-zero duration. `node-drain`
 publishes not-ready evidence so the scheduler moves placements while cluster
-traffic stays live. `node-kill` closes gossip, Raft and reporting traffic;
+traffic stays live, and cordons the node in the council's cordon record until
+the fault is released. `node-kill` closes gossip, Raft and reporting traffic;
 `--containers` also kills local workloads. Both reverse on expiry. A manual
 clear needs the owning node because fault IDs are node-local:
 `relish fault clear <id> --node <node>`. Once peers have removed
@@ -2058,7 +2118,7 @@ different name or namespace for the other kind.
 
 Release maintainers: see [the build, signing and publication procedure](releasing.md).
 
-Direct Apple Container is disabled for 0.3.6 while interrupted daemon-command
+Direct Apple Container is disabled for 0.4.1 while interrupted daemon-command
 recovery remains unfinished. Use the managed Linux/runc quickstart on macOS.
 
 Node chaos (kill, drain, pressure and council partitions) reserves one cluster-wide
@@ -2135,7 +2195,8 @@ machines.
   --record-dir DIR` is release gate step 5 in one command. It makes a clean
   checkout of `SHA`, creates a disposable Lima VM from
   `scripts/release/power-cut-vm.yaml` with only that checkout mounted
-  read-only and 6 GiB of swap, checks both from inside the guest, runs the
+  read-only and 6 GiB of swap, checks both from inside the guest, links the
+  guest builds with rust-lld on arm64 (`scripts/release/guest-rust-lld.sh`), runs the
   three storage fixtures and both reboot lanes below `N` times each, stops at
   the first failure, writes the records and a rule-of-three summary
   (`DIR.md`), and deletes the VM and checkout (`--keep` keeps them). It

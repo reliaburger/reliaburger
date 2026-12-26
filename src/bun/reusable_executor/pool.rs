@@ -52,6 +52,8 @@ const RETIREMENT_DEADLINE: Duration = Duration::from_secs(10);
 /// #759, and the command never reached that executor, so a second, fresh
 /// one runs it at most once. Both share the command's deadline.
 const STARTUP_ATTEMPTS: u32 = 2;
+/// How long a started helper has to connect back to its control socket.
+const HELPER_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a running command's namespace enforcement is checked again.
 #[cfg(feature = "ebpf")]
 const POLICY_TICK: Duration = Duration::from_millis(100);
@@ -799,7 +801,7 @@ impl<G: Grill + Clone + 'static> ReusablePool<G> {
         self.lifecycle.start(&context.id).await?;
         tokio::select! { biased;
             () = stop.cancelled() => Err(interrupted()),
-            accepted = tokio::time::timeout(Duration::from_secs(10), listener.accept()) => {
+            accepted = tokio::time::timeout(HELPER_ACCEPT_TIMEOUT, listener.accept()) => {
                 let (connection, _) = accepted
                     .map_err(|_| ExecutorError::Protocol("helper connection timed out".into()))??;
                 Ok(connection)
@@ -1618,16 +1620,13 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// Listen on a new control socket at `path`. Binding creates the socket's
-/// inode, and on a journalling filesystem busy with another fsync that can
-/// wait for the journal commit, so it runs on the blocking pool (#1707).
-async fn bind_control_socket(path: PathBuf) -> Result<UnixListener, ExecutorError> {
-    let listener = blocking(move || {
-        let listener = std::os::unix::net::UnixListener::bind(&path)?;
-        listener.set_nonblocking(true)?;
-        Ok(listener)
-    })
-    .await?;
-    Ok(UnixListener::from_std(listener)?)
+/// inode, which can wait for the journal commit (#1707), and once `start`
+/// unlinks the path, closing the listener frees that inode, which can wait
+/// too (#2924). Both run on the blocking pool.
+async fn bind_control_socket(
+    path: PathBuf,
+) -> Result<crate::off_runtime_drop::OffRuntimeUnixListener, ExecutorError> {
+    Ok(crate::off_runtime_drop::bind_unix_listener(path).await?)
 }
 
 /// Write an executor helper binary and make it and its directory entry
@@ -2439,6 +2438,17 @@ mod tests {
             true
         }));
         let handle = old.cleanup.as_ref().unwrap().id();
+        // The blocking pool starts the cleanup when it gets a thread, which a
+        // busy host can delay past both short retires below. Wait for it, so
+        // the count afterwards proves the retires didn't start another
+        // (#2615, #2801).
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while started.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the blocking cleanup never started");
         for _ in 0..2 {
             assert!(!pool.retire(&mut old, Duration::from_millis(20)).await);
             assert_eq!(old.cleanup.as_ref().unwrap().id(), handle);
@@ -2457,7 +2467,7 @@ mod tests {
                 root.path(),
             ));
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while pool.slots.lock().await[1].busy {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -2474,7 +2484,7 @@ mod tests {
             budget.capacity().saturating_sub(&reservation())
         );
         resume.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while pool.slots.lock().await[0].busy {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -2674,14 +2684,15 @@ mod tests {
         let budget = ExecutionBudget::new(Resources::new(1000, 1 << 30, 0));
         let pool = pool(&ProcessGrill::new(), HangingKill::default(), &budget);
         let callers = Arc::new(AtomicU64::new(0));
+        let cycles = Arc::new(AtomicU64::new(0));
         let stop = CancellationToken::new();
         // One caller after another, in the executor's order: counted, slot
         // checked out, command started, slot vacated, no longer counted.
         let caller = tokio::spawn({
-            let (pool, callers, stop) = (pool.clone(), callers.clone(), stop.clone());
+            let (pool, callers, cycles, stop) =
+                (pool.clone(), callers.clone(), cycles.clone(), stop.clone());
             async move {
                 let cancel = CancellationToken::new();
-                let mut cycles = 0u64;
                 while !stop.is_cancelled() {
                     callers.fetch_add(1, Ordering::Relaxed);
                     let (index, _, _) = pool
@@ -2693,15 +2704,27 @@ mod tests {
                     tokio::task::yield_now().await;
                     pool.release(index, None).await;
                     callers.fetch_sub(1, Ordering::Relaxed);
-                    cycles += 1;
+                    cycles.fetch_add(1, Ordering::Relaxed);
                     // ...and the next caller starts a moment after it ends.
                     tokio::task::yield_now().await;
                 }
-                cycles
             }
         });
+        // Sample until the caller has cycled enough times and one sample has
+        // caught a command running, not for a fixed number of samples: under
+        // coverage on a loaded host, 20,000 samples once finished before the
+        // caller cycled at all. The deadline only stops a broken caller from
+        // hanging the run.
+        const ENOUGH_CYCLES: u64 = 200;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut seen_active = 0;
-        for _ in 0..20_000 {
+        while cycles.load(Ordering::Relaxed) < ENOUGH_CYCLES || seen_active == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "after 20 s the caller had cycled {} times (wanted {ENOUGH_CYCLES}) \
+                 and {seen_active} active commands were sampled",
+                cycles.load(Ordering::Relaxed)
+            );
             let sample = pool.command_activity(7, &callers).await;
             assert!(
                 sample.active <= sample.callers,
@@ -2713,8 +2736,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         stop.cancel();
-        assert!(caller.await.unwrap() > 0, "the caller never cycled");
-        assert!(seen_active > 0, "never sampled an active command");
+        caller.await.unwrap();
     }
 
     #[tokio::test]
@@ -2931,8 +2953,8 @@ mod tests {
     }
 
     /// Run one host command through a pool whose helper never connects, and
-    /// check the interruption came well before the 10 s accept timeout and
-    /// left nothing held.
+    /// check the interruption came before the accept timeout and left
+    /// nothing held.
     async fn interrupt_cold_start(
         namespace: &str,
         timeout: Duration,
@@ -2992,9 +3014,13 @@ mod tests {
                 },
             )
             .await;
+        // A start that ignored the interruption waits out the accept timeout,
+        // and a tokio timer never fires early, so the timeout itself is the
+        // bound. A tighter one would only measure how busy the host is (#2955).
+        let elapsed = started.elapsed();
         assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "cold start ran to its accept timeout: {attempt:?}"
+            elapsed < HELPER_ACCEPT_TIMEOUT,
+            "cold start ran to its accept timeout after {elapsed:?}: {attempt:?}"
         );
         assert!(!pool.slots.lock().await[0].busy, "the slot stayed busy");
         assert!(pool.slots.lock().await[0].context.is_none());

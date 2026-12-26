@@ -38,7 +38,8 @@ pub const EXPORT_FORMAT: u32 = 1;
 /// The file naming the format version and what was left out.
 pub const MANIFEST_FILE: &str = "manifest.toml";
 
-/// Namespaces, permissions and policies: what the import applies first.
+/// Namespaces, permissions, policies and failover addresses: what the
+/// import applies first.
 pub const CLUSTER_FILE: &str = "cluster.toml";
 
 /// The directory holding one directory per namespace.
@@ -206,6 +207,7 @@ pub fn layout(export: &ClusterExport) -> Result<Vec<ExportFile>, ExportError> {
         namespace: export.namespaces.clone(),
         permission: export.permissions.clone(),
         policy: export.policies.clone(),
+        address: export.addresses.clone(),
         ..Config::default()
     };
     if cluster != Config::default() {
@@ -290,7 +292,8 @@ pub fn write_export(directory: &Path, files: &[ExportFile]) -> Result<(), Export
 pub struct LoadedExport {
     /// Its manifest.
     pub manifest: ExportManifest,
-    /// `cluster.toml`: namespaces, permissions and policies.
+    /// `cluster.toml`: namespaces, permissions, policies and failover
+    /// addresses.
     pub cluster: Config,
     /// Each namespace's apps and jobs, by namespace name.
     pub namespaces: BTreeMap<String, NamespaceFiles>,
@@ -530,6 +533,7 @@ pub struct Counts {
     pub namespaces: usize,
     pub permissions: usize,
     pub policies: usize,
+    pub addresses: usize,
     pub apps: usize,
     pub jobs: usize,
 }
@@ -539,6 +543,7 @@ impl Counts {
         self.namespaces += config.namespace.len();
         self.permissions += config.permission.len();
         self.policies += config.policy.len();
+        self.addresses += config.address.len();
         self.apps += config.app.len();
         self.jobs += config.job.len();
     }
@@ -551,12 +556,13 @@ impl fmt::Display for Counts {
         };
         write!(
             f,
-            "{}, {}, {}, {} and {}",
+            "{}, {}, {}, {}, {} and {}",
             plural(self.apps, "app", "apps"),
             plural(self.jobs, "scheduled job", "scheduled jobs"),
             plural(self.namespaces, "namespace", "namespaces"),
             plural(self.permissions, "permission", "permissions"),
             plural(self.policies, "policy", "policies"),
+            plural(self.addresses, "address", "addresses"),
         )
     }
 }
@@ -628,6 +634,7 @@ pub fn export_report(
         namespaces: export.namespaces.len(),
         permissions: export.permissions.len(),
         policies: export.policies.len(),
+        addresses: export.addresses.len(),
         ..Counts::default()
     };
     let mut sealed_secrets = 0;
@@ -685,7 +692,7 @@ pub async fn export(
 /// Refuse a `--seal-to` that isn't an age public key, saying where the
 /// public key is when it's given the key file or its comment line instead.
 fn check_seal_to(key: &str) -> Result<(), RelishError> {
-    if key.parse::<age::x25519::Recipient>().is_ok() {
+    if crate::sesame::age_classic::parse_recipient(key).is_ok() {
         return Ok(());
     }
     let hint = if key.starts_with("# public key:") {
@@ -837,7 +844,7 @@ impl fmt::Display for KeygenReport {
 /// Write a new age identity to `path`, readable by its owner only, in the
 /// format `age-keygen` writes. Refuses to overwrite a file.
 pub fn keygen(path: &Path) -> Result<KeygenReport, ExportError> {
-    let identity = age::x25519::Identity::generate();
+    let identity = crate::sesame::age_classic::generate_identity();
     let public_key = identity.to_public().to_string();
     let contents = format!(
         "# public key: {public_key}\n{}\n",
@@ -884,6 +891,7 @@ mod tests {
              [permission.deployers]\nactions = ['deploy']\nnamespaces = ['prod']\n\
              [policy.no-latest]\ndeny = \"app.image.endsWith(':latest')\"\nmessage = 'pin it'\n\
              [app.web]\nimage = 'web:v1'\nnamespace = 'prod'\n\
+             [address.front]\nnetwork = '192.168.1.50/24'\nserves = 'ingress'\n\
              [job.nightly]\nimage = 'report:v1'\nschedule = '0 3 * * *'\nnamespace = 'prod'\n",
         )
         .unwrap();
@@ -891,6 +899,7 @@ mod tests {
             namespaces: config.namespace,
             permissions: config.permission,
             policies: config.policy,
+            addresses: config.address,
             ..ClusterExport::default()
         };
         export.apps.insert("prod".into(), config.app);
@@ -986,7 +995,8 @@ mod tests {
         let report = export_report(Path::new("out"), &export, &files).to_string();
         assert!(
             report.starts_with(
-                "exported 2 apps, 1 scheduled job, 1 namespace, 1 permission and 1 policy \
+                "exported 2 apps, 1 scheduled job, 1 namespace, 1 permission, 1 policy and \
+                 1 address \
                  to out (export format 1)\n"
             ),
             "{report}"
@@ -1018,6 +1028,7 @@ mod tests {
         write_export(directory.path(), &layout(&export).unwrap()).unwrap();
         let loaded = read_export(directory.path()).unwrap();
         assert_eq!(loaded.cluster.namespace, export.namespaces);
+        assert_eq!(loaded.cluster.address, export.addresses);
         assert_eq!(loaded.namespaces["prod"].apps.app, export.apps["prod"]);
         assert_eq!(loaded.namespaces["prod"].jobs.job, export.jobs["prod"]);
         assert_eq!(
@@ -1085,7 +1096,7 @@ mod tests {
 
     #[test]
     fn a_file_with_sealed_values_says_to_import_it_rather_than_apply_it() {
-        let operator = age::x25519::Identity::generate();
+        let operator = crate::sesame::age_classic::generate_identity();
         let files = layout(&sealed_export(&operator)).unwrap();
         assert!(files[3].contents.contains("relish cluster import --key"));
         assert!(!files[2].contents.contains("relish cluster import --key"));
@@ -1096,7 +1107,7 @@ mod tests {
 
     #[test]
     fn a_sealed_export_needs_the_key_and_refuses_the_wrong_one() {
-        let operator = age::x25519::Identity::generate();
+        let operator = crate::sesame::age_classic::generate_identity();
         let directory = written(&sealed_export(&operator));
         let loaded = read_export(directory.path()).unwrap();
         assert!(matches!(
@@ -1116,7 +1127,7 @@ mod tests {
 
     #[test]
     fn the_right_key_opens_every_value_and_reseals_it_to_the_new_cluster() {
-        let operator = age::x25519::Identity::generate();
+        let operator = crate::sesame::age_classic::generate_identity();
         let directory = written(&sealed_export(&operator));
         let keys = tempfile::tempdir().unwrap();
         let key = keys.path().join("export.key");
@@ -1128,7 +1139,7 @@ mod tests {
         let loaded = read_export(directory.path()).unwrap();
         let identity = check_key(&loaded, Some(&key)).unwrap().unwrap();
 
-        let cluster = age::x25519::Identity::generate();
+        let cluster = crate::sesame::age_classic::generate_identity();
         let mut apps = loaded.namespaces["prod"].apps.clone();
         let count = reseal(&mut apps, &identity, &cluster.to_public().to_string()).unwrap();
         assert_eq!(count, 1);
@@ -1138,7 +1149,7 @@ mod tests {
 
     #[test]
     fn sealed_values_with_no_key_in_the_manifest_are_refused() {
-        let operator = age::x25519::Identity::generate();
+        let operator = crate::sesame::age_classic::generate_identity();
         let mut export = sealed_export(&operator);
         export.sealed_to = None;
         let directory = written(&export);
@@ -1146,6 +1157,26 @@ mod tests {
             read_export(directory.path()),
             Err(ExportError::UnexpectedSecrets { .. })
         ));
+    }
+
+    /// An operator's export key made by `relish secret keygen` on an age
+    /// 0.11.5 build, and a value sealed to it then, must still open after
+    /// the move to age 0.13 (#2568): the key outlives the build that made it.
+    #[test]
+    fn a_key_written_by_age_0_11_still_opens_what_was_sealed_to_it() {
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/age/0.11");
+        let identity = read_key(&fixtures.join("operator-key.txt")).unwrap();
+        let key_file = std::fs::read_to_string(fixtures.join("operator-key.txt")).unwrap();
+        assert_eq!(
+            key_file.lines().next().unwrap(),
+            format!("# public key: {}", identity.to_public())
+        );
+        let sealed = std::fs::read_to_string(fixtures.join("secret-env.txt")).unwrap();
+        assert_eq!(
+            decrypt_secret(sealed.trim(), &identity).unwrap(),
+            "fixture-secret-value"
+        );
     }
 
     #[test]

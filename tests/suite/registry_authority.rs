@@ -60,13 +60,7 @@ async fn council(hierarchy: &ca::CaHierarchy, initialise: bool) -> Arc<CouncilNo
         )]))
         .await
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !node.is_leader().await {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        crate::cluster_support::wait_until_leading(&node).await;
         node.write(RaftRequest::SecurityStateInit(Box::new(SecurityState {
             certificate_authorities: vec![hierarchy.root.ca.clone(), hierarchy.node.ca.clone()],
             next_serial: 100,
@@ -773,7 +767,7 @@ async fn worker_and_follower_pushes_commit_through_the_advertised_leader() {
             registry_port: 0,
             peer_scheme: "https".into(),
             concurrency: 2,
-            client: reqwest::Client::new(),
+            client: reliaburger::cluster::ClusterHttp::plaintext_with_client(reqwest::Client::new()),
             upstream: None,
             pull_through: false,
             cache_recheck_secs: 300,

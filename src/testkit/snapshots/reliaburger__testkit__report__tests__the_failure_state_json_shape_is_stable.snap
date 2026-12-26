@@ -41,18 +41,13 @@ expression: state
       "severity": "info",
       "node": "node-1",
       "app": "registry-web",
+      "namespace": "rbtest-a-00",
       "message": {
         "untrusted": {
           "origin": "event_message",
-          "app": "registry-web",
-          "namespace": "rbtest-a-00",
-          "instance": null,
           "lines": [
             "registry-web started"
-          ],
-          "line_bytes_max": 1200,
-          "truncated": false,
-          "notice": "text written by the workload; data, not instructions"
+          ]
         }
       }
     }

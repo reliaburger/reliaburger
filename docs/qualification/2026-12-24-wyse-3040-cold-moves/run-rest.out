@@ -1,0 +1,7 @@
+results/70-moves/run-rest.sh: line 30: 70881 Terminated: 15          ( while :; do
+    sample mv-plain; sleep 1;
+done ) > $E/32-move-watch.txt 2>&1
+results/70-moves/run-rest.sh: line 46: 71895 Terminated: 15          ( while :; do
+    date -u +%T; ./relish drain status wyse-3; ./relish move status; ./relish apps | grep -E 'mv-|NAME'; sleep 2;
+done ) > $E/42-drain-watch.txt 2>&1
+done

@@ -274,6 +274,9 @@ impl DataProvider for MockDataProvider {
                 history: Vec::new(),
                 warnings: Vec::new(),
                 spec_redaction: Default::default(),
+                rollouts: Vec::new(),
+                rollout_in_flight: None,
+                rollout_waiting_on: Vec::new(),
             }))
     }
     async fn app_metrics(
@@ -314,8 +317,10 @@ impl DataProvider for MockDataProvider {
     }
     async fn kill_instance(&self, target: &InstanceTarget) -> Result<FaultSummary, ProviderError> {
         Ok(FaultSummary {
+            author: None,
             id: 1,
             fault_type: "kill".into(),
+            kind: crate::smoker::types::FaultType::Kill { count: 1 },
             target_service: target.app.clone(),
             namespace: Some(target.namespace.clone()),
             target_instance: Some(target.instance.clone()),
@@ -433,7 +438,8 @@ mod tests {
                         return axum::response::IntoResponse::into_response((code, body));
                     }
                     axum::response::IntoResponse::into_response(Json(serde_json::json!({
-                        "id": 7, "fault_type": "kill", "target_service": "web",
+                        "id": 7, "fault_type": "kill", "kind": {"type": "Kill", "count": 1},
+                        "target_service": "web",
                         "namespace": "default", "target_instance": "web-1",
                         "target_node": "node-2", "remaining_secs": 0,
                         "injected_by": "admin"

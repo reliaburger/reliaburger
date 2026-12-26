@@ -34,6 +34,11 @@ Every node must meet the following minimum specification:
 - **BPF filesystem**: `bpffs` mounted at `/sys/fs/bpf`.
 - **Resources**: At least 2 CPU cores, 2 GiB RAM, and 10 GiB available disk space per node.
 - **Required packages**: `runc`, `uidmap`, `iptables`, `iproute2`, `nftables`, `btrfs-progs`, and `curl`.
+  runc 1.3.0 to 1.3.5 and 1.4.0 to 1.4.1, Ubuntu 24.04's 1.3.4 among them, can
+  lose a fast `runc exec` command's exit
+  ([runc#5208](https://github.com/opencontainers/runc/issues/5208)). Bun works
+  around it and `relish wtf` notes it; take 1.3.6 or 1.4.2 when your
+  distribution ships them.
 - **Optional**: `buildah` on at least one node, for `relish build`. Nodes without it hand builds to one that has it.
 
 Install the required packages on all three nodes:
@@ -73,11 +78,12 @@ Ensure the following ports are open:
 | `80`, `443` | TCP | Ingress HTTP/HTTPS proxy (Wrapper) | External |
 
 Bun manages its own nftables perimeter on top of that: once it's running, only
-cluster members can reach the container host ports, and only they and the
-`bootstrap_peers` you list in `node.toml` can reach the API and cluster ports.
-It closes the whole `10000`-`32767` range, not just the ports Bun hands out, so
-move `[network] port_range` if another service on the node listens inside it;
-Bun warns about each one it finds at start-up. A graceful stop that stops
+cluster members can reach the host ports it has published, and only they and
+the `bootstrap_peers` you list in `node.toml` can reach the API and cluster
+ports. It closes only the ports it hands out, not the whole `10000`-`32767`
+range, so another service listening inside the range keeps answering
+(`sudo nft list set ip reliaburger_fw published` lists the closed ones). A
+graceful stop that stops
 every workload removes the perimeter again; otherwise
 `sudo nft delete table ip reliaburger_fw` and
 `sudo nft delete table ip6 reliaburger_fw` remove it by hand. Your laptop gets in to the API port,
@@ -137,8 +143,8 @@ case "$ARCH" in
   *) echo "Unsupported architecture: $ARCH; the release has x86_64 and aarch64 builds" >&2 ;;
 esac
 
-# Release version to install (e.g. v0.3.6 or vX.Y.Z)
-VERSION="v0.3.6"
+# Release version to install (e.g. v0.4.1 or vX.Y.Z)
+VERSION="v0.4.1"
 BASE_URL="https://github.com/reliaburger/reliaburger/releases/download/${VERSION}"
 
 # Download binaries and SHA256SUMS into /tmp
@@ -165,7 +171,7 @@ relish --version
 ```
 
 Each prints its version and the commit it was built from, such as
-`bun 0.3.6 (66882e5)`. Every node should print the same commit.
+`bun 0.4.1 (758f1b9)`. Every node should print the same commit.
 
 *(Optional: If building from source instead of using pre-built releases, install
 `build-essential clang llvm libbpf-dev` (the static job executor helpers need a
@@ -197,6 +203,27 @@ This only matters on a node with unprivileged local accounts: a jump host, a
 CI runner's user, a shared lab machine. The appliance image has none. If yours
 does, also keep that group out of your directory service: no real user should
 have gid 2,000,000,000.
+
+### 2.3 Keep Bun's code in memory
+
+Bun locks its own code in memory at startup, so the node agent never waits
+on the disk for an instruction when memory runs short. The kernel's default
+lets memory compaction move locked pages, and under memory pressure that
+undoes the lock: compaction splits the large page-cache blocks that hold
+Bun's code, the split unmaps them, and the kernel then drops them. Bun's
+next instruction from those pages waits for the disk, which on a busy node
+can stall its agent loop for most of a second. Turn that off on every node:
+
+```sh
+echo 'vm.compact_unevictable_allowed = 0' | sudo tee /etc/sysctl.d/60-reliaburger-memory.conf
+sudo sysctl -p /etc/sysctl.d/60-reliaburger-memory.conf
+```
+
+The appliance image and the quickstart's VMs set this already. `relish setup
+--ssh` doesn't change kernel settings on machines you own, so set it yourself
+there too. With it set, compaction leaves locked pages alone; the cost is
+only that a few large allocations may not find room they otherwise would.
+Bun warns at startup while it's still `1`.
 
 ---
 
@@ -303,6 +330,15 @@ WantedBy=multi-user.target
 > exists, the API has no credentials to check, so Bun fails closed (`AUTH3`)
 > and refuses to bind anything but a loopback address such as `127.0.0.1:9117`.
 > You'll mint that token next, then open the listener in §3.5.
+>
+> **Don't run an app or a job until §3.5.** The cluster calls Node 1's API at
+> its advertise address, `192.168.0.101:9117`, and so does Node 1 itself when
+> it pulls an image (Pickle replication asks the leader, which is Node 1). A
+> loopback listener doesn't answer there, so until §3.5 every image pull fails
+> with `replication failed: error sending request for url
+> (https://192.168.0.101:9117/v1/registry/query)`. Bun says so when it starts:
+> its log warns that `127.0.0.1:9117` doesn't cover `192.168.0.101:9117`, and
+> `relish wtf` reports `api-listen-misses-advertise` until you fix it.
 
 `OOMScoreAdjust=-900` tells the kernel to kill workloads before Bun when the
 machine runs out of memory: a killed Bun stops updating the discovery maps for
@@ -330,8 +366,11 @@ sudo systemctl status reliaburger.service
 ### 3.4 Mint the administrator token
 
 `/etc/reliaburger/` is readable by root only (`0700`), so first copy the public
-root CA certificate somewhere your own user can read it. Then mint the first
-admin token and save it straight into a private file:
+root CA certificate somewhere your own user can read it. `systemctl` calls Bun
+active a few seconds before its API listens, so wait until the API answers;
+`relish token create` doesn't retry, and fails with a connection error if you
+run it too soon. Then mint the first admin token and save it straight into a
+private file:
 
 ```sh
 # The public Root CA certificate, for non-root CLI use
@@ -341,6 +380,12 @@ sudo install -m 0644 -o "$(id -u)" -g "$(id -g)" \
 
 export RELIABURGER_CA_CERT="$HOME/.reliaburger/root-ca.crt"
 export RELIABURGER_ENDPOINT="https://127.0.0.1:9117"
+
+# Wait up to two minutes for Bun's API to answer
+for attempt in $(seq 60); do
+  curl -s --cacert "$RELIABURGER_CA_CERT" -o /dev/null https://127.0.0.1:9117/v1/health && break
+  sleep 2
+done
 
 # relish prints the token once, on stdout; keep it owner-only
 relish token create --name admin --role admin \
@@ -358,7 +403,9 @@ relish status
 ### 3.5 Open the API listener to the other nodes
 
 This step isn't optional. Nodes 2 and 3 enrol through Node 1's API in §4, and
-once they're running the nodes keep calling each other's APIs. Bun's own
+once they're running the nodes keep calling each other's APIs. Node 1 calls
+its own API at its advertise address too, so it can't pull an image until
+this step is done. Bun's own
 perimeter firewall still limits port 9117 to cluster members and
 `bootstrap_peers`. Now that the token store is populated, Bun accepts a
 non-loopback listener:
@@ -603,8 +650,8 @@ curl -fsSL https://reliaburger.com/install.sh | sh -s -- --install-only
 # The macOS build is Apple silicon only (arm64)
 ARCH="aarch64"
 
-# Release version to install (e.g. v0.3.6 or vX.Y.Z)
-VERSION="v0.3.6"
+# Release version to install (e.g. v0.4.1 or vX.Y.Z)
+VERSION="v0.4.1"
 BASE_URL="https://github.com/reliaburger/reliaburger/releases/download/${VERSION}"
 
 # Download relish binary and SHA256SUMS into /tmp
@@ -872,8 +919,9 @@ Reliaburger includes a built-in chaos engineering subsystem (Smoker) for injecti
 Faults can take down real traffic, so Bun enforces a server-side safety policy
 (the `[testing]` section in `node.toml`). The node configs above leave it out
 on purpose: with no `[testing]` section, the safety class is `unknown`, which
-is protected, and every fault is refused (`403: cluster policy does not allow
-this operation`).
+is protected, and every fault is refused (`403: fault injection is off on
+this cluster: inject_workload_faults isn't in [testing] allowed_operations
+...`).
 
 Only opt in on a test cluster you're happy to break. Add this to
 `/etc/reliaburger/node.toml` on every node, then restart the nodes one at a
@@ -951,7 +999,53 @@ names any node that's missing it.
 
 ---
 
-## 10. Summary of essential CLI commands
+## 10. Removing Reliaburger from a server
+
+If `relish setup --ssh` built the cluster, `relish setup --ssh MACHINES
+--remove` does all of this for you. For a node you set up by hand, run these
+on the node, as root, in this order:
+
+```sh
+# 1. Stop Bun. Its workloads keep running: the unit has KillMode=process.
+sudo systemctl disable --now reliaburger.service
+# 2. Stop the workloads Bun left behind.
+echo 1 | sudo tee /sys/fs/cgroup/reliaburger/cgroup.kill
+# 3. Unhook Bun's eBPF programs, while the data that records them is still there.
+sudo bun --config /etc/reliaburger/node.toml retire
+# 4. Delete the configuration, the data and the service.
+sudo rm -r /etc/reliaburger /var/lib/reliaburger /etc/systemd/system/reliaburger.service
+sudo systemctl daemon-reload
+# 5. Remove the firewall tables Bun made.
+sudo nft list tables | awk '$3 ~ /^reliaburger/ { print $2, $3 }' |
+    while read -r family name; do sudo nft delete table "$family" "$name"; done
+```
+
+Before step 4, `findmnt | grep reliaburger` should print nothing: a
+workload's volume is a bind mount of a host directory, and `rm` through it
+deletes the host's files. `umount` anything it lists first.
+
+Step 3 matters. A stopped Bun leaves its eBPF hooks pinned in
+`/sys/fs/bpf/reliaburger-<hash>` on purpose, so its workloads stay isolated
+until the next Bun adopts them. Those hooks run on every connection on the
+machine. `bun retire` removes them. It refuses while Bun is running. Once
+it has run, Bun won't start on that data directory again; delete it.
+
+If the data directory was deleted first, the hooks are orphaned: no Bun can
+adopt them again, and they stay until a reboot. `sudo bun cleanup --orphans`
+lists every Bun pin directory on the machine with who owns it, and removes
+the orphaned ones after asking (`--yes` to skip the question). It never
+touches a running Bun's pins or a stopped one's. A data directory it can't
+see isn't proof of deletion: if the directory's disk is unmounted, or was its
+own filesystem or a bind mount, the pins are reported as unverifiable and
+kept. Mount it again first; then `bun retire` (or the next Bun) takes it from
+there. If the volume is really gone, the listing prints the `sudo rm -r` that
+removes those pins by hand. It can't tell pins made
+before 0.4.1 from a running Bun's, so it only lists those, with the `rm`
+that removes them.
+
+---
+
+## 11. Summary of essential CLI commands
 
 | Task | Command |
 |------|---------|

@@ -58,7 +58,7 @@ pub struct InjectionId {
 /// Linux. Process faults (Kill, Pause, Resume) work on all platforms.
 /// NodeDrain and NodeKill need a cluster runtime; NodePressure additionally
 /// needs an explicitly enabled Linux cgroup-v2 pressure controller.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type")]
 pub enum FaultType {
     /// Add latency to traffic towards the target service.
@@ -489,6 +489,9 @@ pub struct FaultRule {
     pub duration_ns: u64,
     /// Who injected this fault.
     pub injected_by: String,
+    /// The kind of credential that injected it, and an agent's sponsor.
+    #[serde(default)]
+    pub author: Option<FaultAuthor>,
     /// Human-readable reason (from --reason flag), at most
     /// [`MAX_FAULT_REASON_CHARS`] characters.
     pub reason: Option<String>,
@@ -539,17 +542,110 @@ pub const KILL_SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
 /// of every replica counts as more than any service has), none otherwise.
 /// A network or resource fault leaves its replicas serving.
 pub fn replicas_out_of_service(fault_type: &FaultType) -> u32 {
+    // Every variant is named, with no `_` arm, so a new fault type doesn't
+    // compile until someone decides whether it takes replicas out.
     match fault_type {
         FaultType::Pause => 1,
         FaultType::Kill { count: 0 } => KILL_ALL_REPLICAS,
         FaultType::Kill { count } => *count,
-        _ => 0,
+        // Traffic and resource faults slow or fail requests; the replicas
+        // stay up and keep serving.
+        FaultType::Delay { .. }
+        | FaultType::Drop { .. }
+        | FaultType::DnsNxdomain
+        | FaultType::Partition { .. }
+        | FaultType::Bandwidth { .. }
+        | FaultType::CpuStress { .. }
+        | FaultType::MemoryPressure { .. }
+        | FaultType::DiskIoThrottle { .. } => 0,
+        // A resume puts a paused replica back.
+        FaultType::Resume => 0,
+        // Node faults target a node, not a service's replicas, and aren't
+        // judged by this per-service rail.
+        FaultType::CouncilPartition { .. }
+        | FaultType::NodeDrain
+        | FaultType::NodeKill { .. }
+        | FaultType::NodePressure { .. } => 0,
     }
 }
 
 /// What a kill of every replica counts as: more replicas than a service
 /// has, but small enough that adding a few never overflows a `u32`.
 const KILL_ALL_REPLICAS: u32 = u16::MAX as u32;
+
+/// A recent kill the replica-minimum rail still counts as taking replicas
+/// out of service, because it's younger than [`KILL_SETTLE`] (#2833).
+///
+/// The refusal names each one, so a person or an agent who sees every
+/// replica `running` can tell why the rail counted some as gone, and how
+/// long to wait before the same fault is let through.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettlingKill {
+    /// The kill's fault id on the node that holds it.
+    pub fault_id: u64,
+    /// The node that holds the kill, when the fault list said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// The instance the kill named (`--instance`); `None` for a kill of a
+    /// count of replicas, where the node picked which.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    /// The replicas it counts as out; `None` for a kill of every replica.
+    pub replicas: Option<u32>,
+    /// Whole seconds since the kill, rounded down.
+    pub ago_secs: u64,
+    /// Whole seconds until it settles and stops counting, rounded up.
+    pub settles_in_secs: u64,
+}
+
+impl SettlingKill {
+    /// The settling kill a fault list entry describes, or `None` when the
+    /// entry isn't a kill.
+    ///
+    /// A kill is listed for [`KILL_SETTLE`] from the moment it's sent, so
+    /// its age is what's left of that window. `remaining_secs` is rounded
+    /// down, so the true time left is under one second more: the wait is
+    /// rounded up to it, which never sends anyone back too early.
+    pub fn from_summary(fault: &FaultSummary) -> Option<Self> {
+        let FaultType::Kill { count } = fault.kind else {
+            return None;
+        };
+        let settles_in_secs = fault.remaining_secs.saturating_add(1);
+        Some(SettlingKill {
+            fault_id: fault.id,
+            node: fault.node.clone(),
+            instance: fault.target_instance.clone(),
+            replicas: (count > 0).then_some(count),
+            ago_secs: KILL_SETTLE.as_secs().saturating_sub(settles_in_secs),
+            settles_in_secs,
+        })
+    }
+}
+
+impl fmt::Display for SettlingKill {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let what = match (&self.instance, self.replicas) {
+            (Some(instance), _) => instance.clone(),
+            (None, None) => "every replica".to_string(),
+            (None, Some(1)) => "1 replica".to_string(),
+            (None, Some(count)) => format!("{count} replicas"),
+        };
+        let counted = match self.replicas {
+            None => "every replica".to_string(),
+            Some(1) => "1 replica".to_string(),
+            Some(count) => format!("{count} replicas"),
+        };
+        write!(f, "fault {} killed {what}", self.fault_id)?;
+        if let Some(node) = &self.node {
+            write!(f, " on {node}")?;
+        }
+        write!(
+            f,
+            " {}s ago and counts {counted} as out until it settles in {}s",
+            self.ago_secs, self.settles_in_secs
+        )
+    }
+}
 
 impl FaultRule {
     /// Create a new fault rule with the given parameters.
@@ -579,6 +675,7 @@ impl FaultRule {
             expires_at_ns: now_ns.saturating_add(duration_ns),
             duration_ns,
             injected_by,
+            author: None,
             reason: None,
             injection: None,
             reversal: FaultReversal::None,
@@ -653,6 +750,37 @@ pub fn monotonic_now_ns() -> u64 {
 }
 
 // ---------------------------------------------------------------------------
+// FaultAuthor
+// ---------------------------------------------------------------------------
+
+/// An agent token's fault when it asks for no duration (#2845).
+pub const AGENT_FAULT_DEFAULT_DURATION: Duration = Duration::from_secs(5 * 60);
+
+/// The longest fault an agent token may inject (#2845). A longer request is
+/// refused, not shortened.
+pub const AGENT_FAULT_MAX_DURATION: Duration = Duration::from_secs(15 * 60);
+
+/// Who a fault's credential belongs to (#2845): a person's token or an
+/// agent's, and for an agent's, the person who minted it. Revoking an agent
+/// token clears the faults it injected, found by its name and this kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaultAuthor {
+    /// `human` or `agent`.
+    pub kind: crate::sesame::types::TokenKind,
+    /// The token name of the person who minted the agent token; `None` for
+    /// a person's own fault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sponsor: Option<String>,
+}
+
+impl FaultAuthor {
+    /// Whether an agent's token injected the fault.
+    pub fn is_agent(&self) -> bool {
+        self.kind == crate::sesame::types::TokenKind::Agent
+    }
+}
+
+// ---------------------------------------------------------------------------
 // FaultRequest
 // ---------------------------------------------------------------------------
 
@@ -687,6 +815,11 @@ pub struct FaultRequest {
     pub duration: Duration,
     /// Who is injecting this fault.
     pub injected_by: String,
+    /// What kind of credential injected it, and for an agent's the person
+    /// who minted it (#2845). Set by the API from the caller's credential,
+    /// never from the body; `None` for a fault no credential sent.
+    #[serde(default)]
+    pub author: Option<FaultAuthor>,
     /// Human-readable reason.
     pub reason: Option<String>,
     /// Allow targeting the cluster leader.
@@ -735,6 +868,9 @@ pub enum SafetyViolation {
         current_replicas: u32,
         /// How many would survive after the fault.
         surviving: u32,
+        /// The recent kills the rail counted as taking replicas out, which
+        /// may still read `running` (#2833). Empty when none did.
+        settling: Vec<SettlingKill>,
     },
 
     /// Fault targets the cluster leader without --include-leader.
@@ -745,6 +881,21 @@ pub enum SafetyViolation {
         affected_nodes: u32,
         total_nodes: u32,
     },
+}
+
+impl SafetyViolation {
+    /// How long until every recent kill a replica-minimum refusal counted
+    /// has settled, when that's what stands in the way: the same fault may
+    /// pass then. `None` for any other refusal, or one no kill contributed
+    /// to, where waiting changes nothing.
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            Self::ReplicaMinimum { settling, .. } => {
+                settling.iter().map(|kill| kill.settles_in_secs).max()
+            }
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for SafetyViolation {
@@ -761,10 +912,20 @@ impl fmt::Display for SafetyViolation {
                 service,
                 current_replicas,
                 surviving,
-            } => write!(
-                f,
-                "replica minimum: {service} has {current_replicas} replicas, only {surviving} would survive"
-            ),
+                settling,
+            } => {
+                write!(
+                    f,
+                    "replica minimum: {service} has {current_replicas} replicas, only {surviving} would survive"
+                )?;
+                for kill in settling {
+                    write!(f, "; {kill}")?;
+                }
+                if let Some(wait) = self.retry_after_secs() {
+                    write!(f, "; retry in {wait}s, once the recent kills have settled")?;
+                }
+                Ok(())
+            }
             Self::LeaderTargeted => {
                 write!(f, "fault targets the cluster leader (use --include-leader)")
             }
@@ -799,6 +960,9 @@ pub struct SafetyContext {
     /// What kind of workload the target is. Only apps meet the
     /// replica-minimum rail.
     pub workload: WorkloadKind,
+    /// The recent kills among `target_service_faulted_replicas`, which a
+    /// replica-minimum refusal names (#2833).
+    pub settling_kills: Vec<SettlingKill>,
 }
 
 /// Cluster-wide replica counts for a workload fault's target service.
@@ -877,8 +1041,12 @@ pub struct ScenarioStep {
 pub struct FaultSummary {
     /// Fault ID.
     pub id: u64,
-    /// Human-readable fault type.
+    /// The fault's type as text, for people. Code reads `kind`.
     pub fault_type: String,
+    /// The fault's type as data. The replica rail, `relish wtf` and
+    /// `relish agent` read what a fault does from this, never from
+    /// `fault_type`'s words, which are free to change (#2353).
+    pub kind: FaultType,
     /// Target service.
     pub target_service: String,
     /// Namespace of the target service; `None` for a node fault, which
@@ -910,6 +1078,10 @@ pub struct FaultSummary {
     pub reason: Option<String>,
     /// Who injected it.
     pub injected_by: String,
+    /// The kind of credential that injected it, and an agent's sponsor
+    /// (#2845). `None` for a fault no credential sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<FaultAuthor>,
     /// Node that holds the fault. Set by cluster-wide listings and by a
     /// routed injection, so `relish fault clear ID` can find the owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -985,6 +1157,7 @@ impl From<&FaultRule> for FaultSummary {
         Self {
             id: rule.id.0,
             fault_type: rule.fault_type.to_string(),
+            kind: rule.fault_type.clone(),
             target_service: rule.target_service.clone(),
             namespace: rule.namespace.clone(),
             target_instance: rule.target_instance.clone(),
@@ -996,6 +1169,7 @@ impl From<&FaultRule> for FaultSummary {
             duration_secs: Some(Duration::from_nanos(rule.duration_ns).as_secs()),
             reason: rule.reason.clone(),
             injected_by: rule.injected_by.clone(),
+            author: rule.author.clone(),
             node: None,
             routed: Vec::new(),
             injection: rule.injection.clone(),
@@ -1092,7 +1266,8 @@ mod tests {
     #[test]
     fn a_fault_summary_from_a_node_without_the_new_fields_still_reads() {
         let summary: FaultSummary = serde_json::from_str(
-            r#"{"id":1,"fault_type":"kill","target_service":"web","target_instance":null,
+            r#"{"id":1,"fault_type":"kill 1","kind":{"type":"Kill","count":1},
+                "target_service":"web","target_instance":null,
                 "target_node":null,"remaining_secs":3,"injected_by":"ops"}"#,
         )
         .unwrap();
@@ -1402,6 +1577,7 @@ mod tests {
             service: "web".into(),
             current_replicas: 3,
             surviving: 0,
+            settling: Vec::new(),
         };
         assert!(v.to_string().contains("replica minimum"));
         assert!(v.to_string().contains("web"));
@@ -1414,6 +1590,219 @@ mod tests {
             total_nodes: 6,
         };
         assert!(v.to_string().contains("4/6"));
+    }
+
+    fn listed_kill(fault_type: FaultType, remaining_secs: u64) -> FaultSummary {
+        FaultSummary {
+            author: None,
+            id: 3,
+            fault_type: fault_type.to_string(),
+            kind: fault_type,
+            target_service: "gym-api".into(),
+            namespace: Some("default".into()),
+            target_instance: None,
+            task_index: None,
+            target_node: Some("node-1".into()),
+            remaining_secs,
+            injected_by: "operator".into(),
+            node: Some("node-1".into()),
+            routed: Vec::new(),
+            started_at_unix_secs: None,
+            duration_secs: None,
+            reason: None,
+            injection: None,
+            nodes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_listed_kill_settles_in_what_is_left_of_its_window_rounded_up() {
+        let kill =
+            SettlingKill::from_summary(&listed_kill(FaultType::Kill { count: 1 }, 5)).unwrap();
+        assert_eq!(kill.fault_id, 3);
+        assert_eq!(kill.node.as_deref(), Some("node-1"));
+        assert_eq!(kill.replicas, Some(1));
+        assert_eq!(kill.settles_in_secs, 6);
+        assert_eq!(kill.ago_secs, 4);
+
+        let all =
+            SettlingKill::from_summary(&listed_kill(FaultType::Kill { count: 0 }, 0)).unwrap();
+        assert_eq!(all.replicas, None);
+        assert_eq!(all.settles_in_secs, 1);
+        assert_eq!(all.ago_secs, 9);
+    }
+
+    #[test]
+    fn only_a_kill_is_a_settling_kill() {
+        for listed in [
+            FaultType::Pause,
+            FaultType::Delay {
+                delay_ns: 200_000_000,
+                jitter_ns: 0,
+                source_app: None,
+            },
+            FaultType::CpuStress {
+                percentage: 50,
+                cores: None,
+            },
+        ] {
+            assert_eq!(SettlingKill::from_summary(&listed_kill(listed, 5)), None);
+        }
+    }
+
+    /// #2353: a settling kill is read from the fault's type as data, so a
+    /// kill whose display text says something else is still one, and text
+    /// that reads like a kill on another fault isn't.
+    #[test]
+    fn a_settling_kill_is_read_from_the_kind_not_the_text() {
+        let mut reworded = listed_kill(FaultType::Kill { count: 2 }, 5);
+        reworded.fault_type = "SIGKILL x2".to_string();
+        let kill = SettlingKill::from_summary(&reworded).unwrap();
+        assert_eq!(kill.replicas, Some(2));
+
+        let mut lying = listed_kill(FaultType::Resume, 5);
+        lying.fault_type = "kill 1".to_string();
+        assert_eq!(SettlingKill::from_summary(&lying), None);
+    }
+
+    /// Only a pause and a kill take replicas out of service; every other
+    /// fault type counts none (#2353). The function names every variant, so
+    /// a new one is a compile error there until it's decided; this pins the
+    /// decisions already made.
+    #[test]
+    fn only_a_pause_and_a_kill_take_replicas_out_of_service() {
+        let cases = [
+            (FaultType::Pause, 1),
+            (FaultType::Kill { count: 3 }, 3),
+            (FaultType::Kill { count: 0 }, KILL_ALL_REPLICAS),
+            (
+                FaultType::Delay {
+                    delay_ns: 1,
+                    jitter_ns: 0,
+                    source_app: None,
+                },
+                0,
+            ),
+            (FaultType::Drop { probability: 100 }, 0),
+            (FaultType::DnsNxdomain, 0),
+            (FaultType::Partition { source_app: None }, 0),
+            (
+                FaultType::CouncilPartition {
+                    peers: vec!["node-2".to_string()],
+                },
+                0,
+            ),
+            (FaultType::Bandwidth { bytes_per_sec: 1 }, 0),
+            (
+                FaultType::CpuStress {
+                    percentage: 100,
+                    cores: None,
+                },
+                0,
+            ),
+            (FaultType::MemoryPressure { percentage: 100 }, 0),
+            (
+                FaultType::DiskIoThrottle {
+                    bytes_per_sec: 1,
+                    write_only: false,
+                },
+                0,
+            ),
+            (FaultType::Resume, 0),
+            (FaultType::NodeDrain, 0),
+            (
+                FaultType::NodeKill {
+                    kill_containers: true,
+                },
+                0,
+            ),
+            (
+                FaultType::NodePressure {
+                    cpu_percentage: 50,
+                    memory_percentage: 50,
+                },
+                0,
+            ),
+        ];
+        for (fault, out) in cases {
+            assert_eq!(replicas_out_of_service(&fault), out, "{fault:?}");
+        }
+    }
+
+    /// The fault's type crosses the wire as data, tagged like a
+    /// `FaultType` everywhere else, and a listed fault without it is
+    /// refused rather than read as "nothing out of service" (#2353).
+    #[test]
+    fn a_fault_summary_carries_its_type_as_data_on_the_wire() {
+        let json = serde_json::to_value(listed_kill(FaultType::Kill { count: 2 }, 5)).unwrap();
+        assert_eq!(
+            json["kind"],
+            serde_json::json!({"type": "Kill", "count": 2})
+        );
+        assert_eq!(json["fault_type"], "kill 2");
+
+        let back: FaultSummary = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back.kind, FaultType::Kill { count: 2 });
+
+        let mut without = json;
+        without.as_object_mut().unwrap().remove("kind");
+        assert!(serde_json::from_value::<FaultSummary>(without).is_err());
+    }
+
+    /// #2833: both replicas read `running`, so a bare "only 0 would
+    /// survive" looked wrong. The refusal names the kill it counted, how
+    /// long ago it was, and when it settles.
+    #[test]
+    fn a_replica_minimum_refusal_names_the_recent_kill_it_counted() {
+        let mut first =
+            SettlingKill::from_summary(&listed_kill(FaultType::Kill { count: 1 }, 5)).unwrap();
+        first.instance = Some("default/gym-api-0".into());
+        let violation = SafetyViolation::ReplicaMinimum {
+            service: "gym-api".into(),
+            current_replicas: 2,
+            surviving: 0,
+            settling: vec![first],
+        };
+        assert_eq!(
+            violation.to_string(),
+            "replica minimum: gym-api has 2 replicas, only 0 would survive; \
+             fault 3 killed default/gym-api-0 on node-1 4s ago and counts 1 replica \
+             as out until it settles in 6s; retry in 6s, once the recent kills have settled"
+        );
+        assert_eq!(violation.retry_after_secs(), Some(6));
+    }
+
+    #[test]
+    fn the_retry_waits_for_the_last_kill_to_settle() {
+        let violation = SafetyViolation::ReplicaMinimum {
+            service: "web".into(),
+            current_replicas: 3,
+            surviving: 0,
+            settling: vec![
+                SettlingKill::from_summary(&listed_kill(FaultType::Kill { count: 1 }, 2)).unwrap(),
+                SettlingKill::from_summary(&listed_kill(FaultType::Kill { count: 1 }, 8)).unwrap(),
+            ],
+        };
+        assert_eq!(violation.retry_after_secs(), Some(9));
+        let text = violation.to_string();
+        assert!(text.contains("settles in 3s"), "{text}");
+        assert!(text.contains("settles in 9s"), "{text}");
+    }
+
+    #[test]
+    fn a_refusal_no_kill_contributed_to_has_no_wait() {
+        let violation = SafetyViolation::ReplicaMinimum {
+            service: "web".into(),
+            current_replicas: 1,
+            surviving: 0,
+            settling: Vec::new(),
+        };
+        assert_eq!(violation.retry_after_secs(), None);
+        assert_eq!(
+            violation.to_string(),
+            "replica minimum: web has 1 replicas, only 0 would survive"
+        );
+        assert_eq!(SafetyViolation::LeaderTargeted.retry_after_secs(), None);
     }
 
     #[test]
@@ -1448,6 +1837,7 @@ mod tests {
     #[test]
     fn fault_request_serialization_round_trip() {
         let req = FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: FaultType::Delay {

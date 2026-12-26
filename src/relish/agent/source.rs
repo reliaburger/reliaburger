@@ -14,6 +14,7 @@
 mod extract;
 mod grep;
 mod nodes;
+mod production;
 mod show;
 mod tree;
 
@@ -30,6 +31,7 @@ pub(crate) use extract::extract;
 pub use extract::{ExtractData, GitRecord, STAMP_FILE};
 pub use grep::{GrepArgs, GrepData, GrepMatch};
 pub use nodes::{ClusterSource, NodeSource};
+pub use production::production_lines;
 pub use show::{EnclosingItem, ItemKind, MAX_SHOW_LINES, ShowData, ShownLine, enclosing_items};
 pub use tree::{EntryKind, TreeData, TreeEntry};
 
@@ -57,8 +59,8 @@ pub enum SourceCommand {
     Tree {
         /// Only paths under this one, e.g. `src/relish`.
         prefix: Option<String>,
-        /// Roll up paths deeper than this many levels below the prefix, one
-        /// entry per directory.
+        /// Roll up paths deeper than this below the prefix, one entry per
+        /// directory.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         depth: Option<u32>,
     },
@@ -66,7 +68,7 @@ pub enum SourceCommand {
     Grep(GrepArgs),
     /// Print up to 400 numbered lines of one file: `path` or `path:from-to`.
     Show {
-        /// A repository-relative path, optionally with a line range, e.g.
+        /// A repository-relative path, optionally with a line range:
         /// `src/relish/client.rs:340-400`.
         target: String,
     },
@@ -459,13 +461,16 @@ pub struct VersionData {
     /// The Cargo package version.
     pub version: String,
     /// The git commit the binary was built from, when the build knew it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     /// Whether the bundled paths had uncommitted changes, when git could
     /// say. Permalinks appear only when this is `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dirty: Option<bool>,
     /// `sha256:` digest of the uncompressed source tarball.
     pub digest: String,
     /// The Rust target triple the binary was built for.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// How many files the bundle carries.
     pub files: usize,

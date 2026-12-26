@@ -48,11 +48,18 @@ impl ProcessControl {
                 // A delayed start either holds these locks first and refuses the
                 // terminal record, or reloads its now-absent original path later.
                 // Atomic removal prevents partial deletion in the active inventory.
+                //
+                // Not flushed, neither the inventory nor the garbage (#2628).
+                // A crash that undoes this rename brings back a finished
+                // command: exactly what the inventory held before this pass,
+                // which every caller already handles. It can't start again,
+                // since IDs are never reused and start wants Prepared, and the
+                // next pass prunes it again. The next command's publication
+                // flushes this same directory before anything runs, and the
+                // generation's forget removes whatever is left. On btrfs the
+                // garbage's flush was a full commit, about a dozen per cold run.
                 std::fs::rename(&directory, &destination)?;
-                File::open(&this.root)?.sync_all()?;
-                File::open(&garbage)?.sync_all()?;
                 std::fs::remove_dir_all(destination)?;
-                File::open(&garbage)?.sync_all()?;
                 removed += 1;
             }
             Ok(removed)
@@ -112,10 +119,16 @@ impl ProcessControl {
             // Atomic removal from the inventory first: an interrupted delete
             // leaves a private garbage directory, never a partial record.
             std::fs::rename(&directory, &destination)?;
-            File::open(&this.root)?.sync_all()?;
-            File::open(&garbage)?.sync_all()?;
-            remove_forgotten(&destination)?;
-            File::open(&garbage)?.sync_all()
+            // The inventory's flush stays. The caller durably deletes
+            // records of its own once this returns (the router's route, for
+            // one), and a crash that undid this rename after those would
+            // leave a launch with no route, a state no crash before the
+            // forget can produce.
+            sync_directory(&this.root)?;
+            // The garbage isn't flushed (#2628). Whatever lands there is
+            // deleted at once, so a crash that loses it, or brings it back,
+            // loses nothing: `reap_forgotten` deletes what comes back.
+            remove_forgotten(&destination)
         })
         .await
     }
@@ -126,6 +139,11 @@ impl ProcessControl {
 /// Forgets of different generations run at once (an executor pool forgets
 /// each executor as it goes idle) and share this directory, so an entry can
 /// vanish under one of them while another deletes it.
+///
+/// Deleting garbage is never flushed. A generation in the garbage has
+/// already left the inventory durably, so a crash that undoes a deletion
+/// only brings back garbage, which the next pass deletes again. A flush
+/// here cost every executor retirement a filesystem commit (#2628).
 fn reap_forgotten(directory: &Path) -> io::Result<()> {
     validate_directory(directory)?;
     for entry in std::fs::read_dir(directory)? {
@@ -137,7 +155,7 @@ fn reap_forgotten(directory: &Path) -> io::Result<()> {
         }
         remove_forgotten(&path)?;
     }
-    File::open(directory)?.sync_all()
+    Ok(())
 }
 
 /// Delete one forgotten generation's bytes, even while a concurrent
@@ -182,6 +200,10 @@ fn validate_garbage_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Delete what earlier prunes moved into the garbage. Not flushed, for the
+/// reason [`reap_forgotten`] gives: every owned command prunes the ones
+/// before it, and a flush here cost each of them a filesystem commit even
+/// with nothing to delete (#2628).
 fn reap_garbage(directory: &Path) -> io::Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
@@ -195,5 +217,5 @@ fn reap_garbage(directory: &Path) -> io::Result<()> {
         // Contents may already be partly removed by an interrupted earlier pass.
         std::fs::remove_dir_all(entry.path())?;
     }
-    File::open(directory)?.sync_all()
+    Ok(())
 }

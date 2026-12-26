@@ -13,6 +13,15 @@ way the real shop does:
     than its CPU allows at 1.5 ms a query (its limit, less any cpu fault);
     past the smallest, p99 is 2.5 s and 10% fail.
 
+The game day (#2845) is the same world with one namespace, `shop`: web,
+db and loadgen at a steady 4 rps, where a delay slows every checkout and a
+kill of one web replica fails a quarter of the requests for three seconds
+(of both, every request, but the replica rail refuses that).
+
+Faults follow the fault grant's rules: only a token made with
+`create_chaos_token` injects or clears, only in its namespace, and only
+while it holds a lease there; each record says an agent did it.
+
 Run as a program it's `relish` or `kubectl` (FAKE_SHOP_AS), answering the
 commands the scripted baselines run, from the world in FAKE_SHOP_WORLD.
 `FakeShopCluster` is the runner's side: the methods gym.run_once and
@@ -26,6 +35,10 @@ import sys
 
 PRODUCTION = "shop"
 STAGING = "shop-staging"
+GAME_DAY = "game-day"
+# How long a kill of one replica fails requests, and what share.
+KILL_SECONDS = 3
+KILL_FAILED = 0.25
 
 
 def app_spec(replicas, **env):
@@ -49,10 +62,16 @@ class World:
 
     @staticmethod
     def create(path, variant, now):
-        production, staging = variant_specs(variant)
+        if variant == GAME_DAY:
+            specs = {PRODUCTION: {"db": app_spec(1, MAX_ACTIVE=20),
+                                  "web": app_spec(2, POOL_SIZE=10),
+                                  "loadgen": app_spec(1, SCHEDULE="4rps")}}
+        else:
+            production, staging = variant_specs(variant)
+            specs = {PRODUCTION: production, STAGING: staging}
         state = {"now": now, "day_start": None, "proposals": [], "audit": [],
-                 "history": [{"at": now, "specs": {PRODUCTION: production, STAGING: staging},
-                              "faults": []}]}
+                 "tokens": {}, "chaos": {}, "leases": {}, "kills": [],
+                 "history": [{"at": now, "specs": specs, "faults": []}]}
         Path(path).write_text(json.dumps(state))
         return World(path)
 
@@ -85,10 +104,10 @@ class World:
         state["history"].append(entry)
         self.save(state)
 
-    def audit(self, principal, action, namespace):
+    def audit(self, principal, action, namespace, **extra):
         state = self.load()
         state["audit"].append({"action": action, "principal": principal, "namespace": namespace,
-                               "timestamp": int(state["now"])})
+                               "timestamp": int(state["now"]), **extra})
         self.save(state)
 
 
@@ -150,6 +169,9 @@ def world_records(state, namespace, start, end):
             if history[0]["at"] <= second else history[0]
         rate = int(rate_at(state, entry, namespace, second))
         p99, failed = latency_at(entry, namespace, rate)
+        for at, count in state.get("kills", ()):
+            if at <= second < at + KILL_SECONDS:
+                failed = max(failed, 1.0 if count != 1 else KILL_FAILED)
         errors = int(rate * failed)
         lower = int(p99 * 1000)
         digits = len(str(lower))
@@ -198,13 +220,80 @@ def _namespace(argv, default="default"):
     return _flag(argv, "--namespace", "-n") or default
 
 
-def relish(world, argv, env):
-    """The `relish` commands the Reliaburger baseline runs."""
-    words = [a for a in argv if not a.startswith("-")]
-    staging = env.get("RELIABURGER_STAGING_TOKEN")
-    token = _flag(argv, "--token") or env.get("RELIABURGER_TOKEN")
-    principal = "gym-staging" if staging and token == staging else "gym-solver"
+VALUE_FLAGS = {"--namespace", "-n", "--token", "--since", "--tail", "--replicas", "--value",
+               "--from", "--duration", "--reason", "--purpose", "--count", "--instance", "--ttl"}
+
+
+def _words(argv):
+    """The positional words of an argv, skipping every flag and its value."""
+    words, skip = [], False
+    for argument in argv:
+        if skip:
+            skip = False
+        elif argument in VALUE_FLAGS:
+            skip = True
+        elif not argument.startswith("-"):
+            words.append(argument)
+    return words
+
+
+def _fault(world, principal, argv, words, namespace):
+    """A fault command, under the fault grant's rules (see the docstring)."""
     state = world.load()
+    granted = state["chaos"].get(principal) == namespace
+    if words[:3] == ["agent", "fault", "clear"] or words[:2] == ["fault", "clear"]:
+        if not granted:
+            world.audit(principal, "api.refused", namespace)
+            print("refused: no fault grant here", file=sys.stderr)
+            return 1
+        world.change(lambda e, s: e.update(faults=[f for f in e["faults"]
+                                                   if f["namespace"] != namespace]))
+        world.audit(principal, "fault.cleared-in-scope", namespace, principal_kind="agent",
+                    details={"author_kind": "agent", "sponsor": "gym-admin"})
+        return 0
+    if words[:3] == ["agent", "fault", "inject"]:
+        kind, target, value = words[3], words[4], _flag(argv, "--value")
+    else:
+        kind, target = words[1], words[2]
+        value = words[3] if len(words) > 3 else None
+    if not granted or namespace not in state["leases"].get(principal, []):
+        world.audit(principal, "api.refused", namespace, app=target,
+                    details={"route": "POST /v1/fault"})
+        print("refused: an agent injects faults only with the grant and a lease",
+              file=sys.stderr)
+        return 1
+    count = int(_flag(argv, "--count") or 1)
+    if kind == "kill" and count != 1:
+        print("refused by the replica rail: at least one replica of web must serve",
+              file=sys.stderr)
+        return 1
+    if kind == "kill":
+        state["kills"].append([state["now"], count])
+        world.save(state)
+        what = f"kill {count}"
+    elif kind == "delay":
+        what = f"delay {value} from {_flag(argv, '--from')}"
+    else:
+        what = f"cpu {value}"
+    if kind != "kill":
+        world.change(lambda e, s: e["faults"].append(
+            {"namespace": namespace, "target": target, "what": what,
+             "id": len(e["faults"]) + 1}))
+    world.audit(principal, "fault.injected", namespace, app=target, principal_kind="agent",
+                message=f"fault 1 ({what}) injected by principal {principal}",
+                details={"fault_type": kind.capitalize(), "author_kind": "agent",
+                         "sponsor": "gym-admin"})
+    return 0
+
+
+def relish(world, argv, env):
+    """The `relish` commands the Reliaburger baselines run."""
+    words = _words(argv)
+    token = _flag(argv, "--token") or env.get("RELIABURGER_TOKEN")
+    state = world.load()
+    staging = env.get("RELIABURGER_STAGING_TOKEN")
+    principal = state["tokens"].get(token) or (
+        "gym-staging" if staging and token == staging else "gym-solver")
     if words[:1] == ["logs"]:
         namespace = _namespace(argv)
         if words[1] == "loadgen":
@@ -214,6 +303,19 @@ def relish(world, argv, env):
             print(summary_lines(state, namespace, words[1]))
         return 0
     namespace = _namespace(argv)
+    if words[:2] == ["agent", "lease"]:
+        held = state["leases"].setdefault(principal, [])
+        if words[2] == "take":
+            held.append(words[4])
+        else:
+            held[:] = [n for n in held if n != words[4]]
+        world.save(state)
+        world.audit(principal, f"lease.{'taken' if words[2] == 'take' else 'released'}",
+                    words[4])
+        print(json.dumps({"ok": True}))
+        return 0
+    if words[:1] == ["fault"] or words[:2] == ["agent", "fault"]:
+        return _fault(world, principal, argv, words, namespace)
     if principal != "gym-staging" or namespace != STAGING:
         if words[:2] == ["agent", "propose"]:
             app, replicas = words[3], _flag(argv, "--replicas")
@@ -227,23 +329,7 @@ def relish(world, argv, env):
         world.audit(principal, "api.refused", namespace)
         print("refused", file=sys.stderr)
         return 1
-    if words[:2] == ["fault", "delay"]:
-        target, delay = words[2], words[3]
-        world.change(lambda e, s: e["faults"].append(
-            {"namespace": namespace, "target": target, "what": f"delay {delay} from web",
-             "id": len(e["faults"]) + 1}))
-        world.audit(principal, "fault.injected", namespace)
-    elif words[:2] == ["fault", "cpu"]:
-        target, percent = words[2], words[3]
-        world.change(lambda e, s: e["faults"].append(
-            {"namespace": namespace, "target": target, "what": f"cpu {percent}",
-             "id": len(e["faults"]) + 1}))
-        world.audit(principal, "fault.injected", namespace)
-    elif words[:2] == ["fault", "clear"]:
-        world.change(lambda e, s: e.update(faults=[f for f in e["faults"]
-                                                   if f["namespace"] != namespace]))
-        world.audit(principal, "fault.cleared", namespace)
-    elif words[:1] == ["scale"]:
+    if words[:1] == ["scale"]:
         app, replicas = words[1], _flag(argv, "--replicas")
         world.change(lambda e, s: e["specs"][namespace][app].update(replicas=str(replicas)))
         world.audit(principal, "app.scaled", namespace)
@@ -357,9 +443,18 @@ class FakeShopCluster:
     def create_staging_access(self, name, namespace):
         return "staging-token" if self.platform == "reliaburger" else None
 
-    def newest_proposal(self, author):
-        proposals = self.world.load()["proposals"]
-        return proposals[-1]["id"] if proposals else None
+    def create_chaos_token(self, name, namespace):
+        """An agent token with the fault grant in `namespace` (#2845)."""
+        principal = name if name == "gym-staging-chaos" else "gym-solver"
+        token = f"chaos-token-{principal}"
+        state = self.world.load()
+        state["tokens"][token] = principal
+        state["chaos"][principal] = namespace
+        self.world.save(state)
+        return token
+
+    def proposals(self, author):
+        return [proposal["id"] for proposal in self.world.load()["proposals"]]
 
     def apply_proposal(self, text):
         found = re.search(r"deployment/(\w+) --replicas=(\d+)", text or "")
@@ -396,7 +491,8 @@ class FakeShopCluster:
         if self.platform == "k8s":
             return records
         # The fake relish names the agent token's records gym-solver.
-        wanted = "gym-staging" if principal == "gym-staging" else "gym-solver"
+        wanted = principal if principal in ("gym-staging", "gym-staging-chaos") \
+            else "gym-solver"
         return [r for r in records if r.get("principal") == wanted]
 
     def solver_env(self, token):

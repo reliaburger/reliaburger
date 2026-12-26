@@ -1,0 +1,8 @@
+---
+source: src/relish/drain_cmd.rs
+expression: render_status(&status)
+---
+node-2: timed out (started by alice, timed out 1970-01-01T00:46:40Z)
+  blocked  default/db replica 0: keeps its data in a managed volume on this node
+  stays    system/ship replica 2: a daemon set runs on every node
+the timeout passed with work left; node-2 stays cordoned and nothing blocked was stopped. `relish drain node-2 --force` stops what can't move, or `relish uncordon node-2` gives up

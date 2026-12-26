@@ -8,7 +8,7 @@ pub type ImageErrorFactory = fn() -> super::image::ImageError;
 /// the sequence and arguments of operations. Supports configurable
 /// state and exit code responses for testing job completion and
 /// restart scenarios.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -43,6 +43,8 @@ pub struct MockGrill {
     network_references:
         Arc<tokio::sync::Mutex<HashMap<InstanceId, super::runc_intent::NetworkReference>>>,
     honours_cgroup_path: Arc<Mutex<bool>>,
+    /// Instances whose network the mock says a sidecar still holds (#1315).
+    held_networks: Arc<Mutex<HashSet<InstanceId>>>,
     applies_runtime_knobs: Arc<Mutex<bool>>,
     /// What `shares_network_namespaces` answers: true unless a test models
     /// a runtime that can't run sidecars (#1120).
@@ -54,6 +56,9 @@ pub struct MockGrill {
     cgroup_paths: Arc<Mutex<HashMap<InstanceId, std::path::PathBuf>>>,
     rootless_network: Arc<Mutex<Option<crate::grill::records::RootlessNetworkRecord>>>,
     exec_outputs: Arc<Mutex<std::collections::VecDeque<String>>>,
+    /// Whole answers for successive `exec()` calls, taken before
+    /// `exec_outputs`: an exit code and a start failure as well as output.
+    exec_results: Arc<Mutex<std::collections::VecDeque<super::ExecOutput>>>,
     /// Deterministic gate for tests that need `exec()` to remain in flight.
     block_exec: Arc<AtomicBool>,
     block_network_release: Arc<AtomicBool>,
@@ -79,6 +84,7 @@ pub struct MockGrill {
     ignore_stop: Arc<Mutex<bool>>,
     ignore_kill: Arc<AtomicBool>,
     fail_kill: Arc<AtomicBool>,
+    kill_not_found: Arc<AtomicBool>,
     fail_stop: Arc<AtomicBool>,
     inventory_delay: Arc<Mutex<Option<std::time::Duration>>>,
     /// One launch inventory answer read before a concurrent change.
@@ -134,6 +140,8 @@ pub struct MockGrill {
     /// How many times `network_reference` was asked. Kept apart from
     /// `calls`, which records what a runtime handle was made to do.
     network_reference_reads: Arc<AtomicUsize>,
+    /// How many times `launch_inventory` was asked.
+    inventory_reads: Arc<AtomicUsize>,
     /// Per-instance captured-output stems, as a file-capturing runtime reports.
     log_stems: Arc<Mutex<HashMap<InstanceId, std::path::PathBuf>>>,
     /// How long each kind of call takes, as a loaded host makes runc do.
@@ -156,6 +164,9 @@ pub struct MockGrill {
     /// read of its exit code.
     park_forgets: Arc<AtomicBool>,
     parked_forgets: Arc<Mutex<Vec<(InstanceId, super::RuntimeGeneration)>>>,
+    /// What `take_orphan_stops` hands over next, as the process runtime's
+    /// state reads leave it (#3102).
+    orphan_stops: Arc<Mutex<Vec<super::OrphanStop>>>,
 }
 
 impl Default for MockGrill {
@@ -177,6 +188,7 @@ impl Default for MockGrill {
             cgroup_paths: Arc::default(),
             rootless_network: Arc::default(),
             exec_outputs: Arc::default(),
+            exec_results: Arc::default(),
             block_exec: Arc::new(AtomicBool::new(false)),
             block_network_release: Arc::new(AtomicBool::new(false)),
             network_release_started: Arc::new(tokio::sync::Semaphore::new(0)),
@@ -193,8 +205,10 @@ impl Default for MockGrill {
             kill_started: Arc::new(tokio::sync::Semaphore::new(0)),
             kill_release: Arc::new(tokio::sync::Semaphore::new(0)),
             ignore_stop: Arc::default(),
+            held_networks: Arc::default(),
             ignore_kill: Arc::default(),
             fail_kill: Arc::default(),
+            kill_not_found: Arc::default(),
             fail_stop: Arc::default(),
             inventory_delay: Arc::default(),
             stale_inventory: Arc::default(),
@@ -222,6 +236,7 @@ impl Default for MockGrill {
             forgotten: Arc::default(),
             exit_code_failures: Arc::default(),
             network_reference_reads: Arc::default(),
+            inventory_reads: Arc::default(),
             log_stems: Arc::default(),
             call_delays: Arc::default(),
             captured_logs: Arc::default(),
@@ -231,6 +246,7 @@ impl Default for MockGrill {
             last_generation: Arc::default(),
             park_forgets: Arc::default(),
             parked_forgets: Arc::default(),
+            orphan_stops: Arc::default(),
         }
     }
 }
@@ -292,6 +308,12 @@ impl MockGrill {
     /// Make force-kill requests fail without changing runtime state.
     pub fn set_fail_kill(&self, value: bool) {
         self.fail_kill.store(value, Ordering::SeqCst);
+    }
+
+    /// Answer force-kill requests `NotFound`, as a runtime that never
+    /// created the instance does.
+    pub fn set_kill_not_found(&self, value: bool) {
+        self.kill_not_found.store(value, Ordering::SeqCst);
     }
 
     /// Make graceful stop requests fail without changing runtime state.
@@ -420,6 +442,11 @@ impl MockGrill {
         self.network_reference_reads.load(Ordering::SeqCst)
     }
 
+    /// How many times `launch_inventory` has been asked.
+    pub fn inventory_reads(&self) -> usize {
+        self.inventory_reads.load(Ordering::SeqCst)
+    }
+
     /// Return a clone of all recorded calls.
     #[allow(dead_code)]
     pub fn calls(&self) -> Vec<(String, InstanceId)> {
@@ -472,6 +499,12 @@ impl MockGrill {
         *self.exec_outputs.lock().unwrap() = outputs.into_iter().collect();
     }
 
+    /// Queue a whole answer, exit code included, for the next `exec()` call
+    /// that finds none queued before it.
+    pub fn push_exec_result(&self, result: super::ExecOutput) {
+        self.exec_results.lock().unwrap().push_back(result);
+    }
+
     /// Hold future `exec()` calls until [`Self::release_execs`] is called.
     #[allow(dead_code)]
     pub fn block_execs(&self) {
@@ -501,6 +534,18 @@ impl MockGrill {
     #[allow(dead_code)]
     pub fn set_honours_cgroup_path(&self, value: bool) {
         *self.honours_cgroup_path.lock().unwrap() = value;
+    }
+
+    /// Make `holds_network_for_sidecars(instance)` answer `held`, as runc
+    /// does while a sidecar still runs in an exited instance's network
+    /// (#1315).
+    pub fn set_network_held(&self, instance: &InstanceId, held: bool) {
+        let mut networks = self.held_networks.lock().unwrap();
+        if held {
+            networks.insert(instance.clone());
+        } else {
+            networks.remove(instance);
+        }
     }
 
     /// Make `applies_runtime_knobs()` report `value`, simulating rootful
@@ -758,6 +803,11 @@ impl MockGrill {
 }
 
 impl MockGrill {
+    /// Report `stop` at the next `take_orphan_stops`, as the process runtime
+    /// does after a state read kills a dead owner's workload (#3102).
+    pub fn report_orphan_stop(&self, stop: super::OrphanStop) {
+        self.orphan_stops.lock().unwrap().push(stop);
+    }
     /// Pause address release while a test inspects durable permission.
     pub fn block_network_releases(&self) {
         self.block_network_release.store(true, Ordering::SeqCst);
@@ -778,6 +828,9 @@ impl MockGrill {
 }
 
 impl super::Grill for MockGrill {
+    fn take_orphan_stops(&self) -> Vec<super::OrphanStop> {
+        std::mem::take(&mut *self.orphan_stops.lock().unwrap())
+    }
     async fn forget_retired(&self, instance: &InstanceId) -> Result<(), GrillError> {
         self.calls
             .lock()
@@ -816,6 +869,7 @@ impl super::Grill for MockGrill {
     }
 
     async fn launch_inventory(&self) -> Result<Option<Vec<super::RuntimeLaunch>>, GrillError> {
+        self.inventory_reads.fetch_add(1, Ordering::SeqCst);
         let delay = *self.inventory_delay.lock().unwrap();
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
@@ -1018,6 +1072,11 @@ impl super::Grill for MockGrill {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
+        if self.kill_not_found.load(Ordering::SeqCst) {
+            return Err(GrillError::NotFound {
+                instance: instance.clone(),
+            });
+        }
         if self.fail_kill.load(Ordering::SeqCst) {
             return Err(GrillError::StartFailed {
                 instance: instance.clone(),
@@ -1139,6 +1198,10 @@ impl super::Grill for MockGrill {
         self.shares_network.load(Ordering::SeqCst)
     }
 
+    async fn holds_network_for_sidecars(&self, instance: &InstanceId) -> bool {
+        self.held_networks.lock().unwrap().contains(instance)
+    }
+
     async fn workload_cgroup(&self, instance: &InstanceId) -> Result<Option<u64>, GrillError> {
         *self
             .workload_cgroup_reads
@@ -1215,6 +1278,9 @@ impl super::Grill for MockGrill {
             let permit = self.exec_release.acquire().await.expect("exec gate closed");
             permit.forget();
         }
+        if let Some(result) = self.exec_results.lock().unwrap().pop_front() {
+            return Ok(result);
+        }
         self.exec_outputs
             .lock()
             .unwrap()
@@ -1222,6 +1288,7 @@ impl super::Grill for MockGrill {
             .map(|output| super::ExecOutput {
                 output,
                 exit_code: 0,
+                start_failure: None,
             })
             .ok_or_else(|| GrillError::NotFound {
                 instance: instance.clone(),
@@ -1258,7 +1325,7 @@ impl super::Grill for MockGrill {
                 }
             }
             let _ = events_tx
-                .send(ExecEvent::Exit(ExecExit { code: Some(0) }))
+                .send(ExecEvent::Exit(ExecExit::exited(Some(0))))
                 .await;
         });
         Ok(super::exec_stream::ExecSession::from_channels(
@@ -1318,4 +1385,28 @@ impl super::Grill for MockGrill {
         }
         Ok(adopted)
     }
+}
+
+/// A port on 127.0.0.1 that accepts every connection, for test fixtures
+/// whose app declares a `port`.
+///
+/// An app with a `port` and no `[health]` is ready only once that port
+/// accepts a connection (#634, decision 6), and the probe is a real TCP
+/// connect even when the runtime is this mock. A fixture that declares this
+/// port is an app that listens; one that declares a port nothing listens on
+/// is an app that never becomes ready. One listener serves the whole test
+/// process: a thread accepts each connection and closes it at once.
+#[cfg(test)]
+pub fn listening_port() -> u16 {
+    static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *PORT.get_or_init(|| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                drop(stream);
+            }
+        });
+        port
+    })
 }

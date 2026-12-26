@@ -166,41 +166,51 @@ pub struct TimelineEntry {
     pub severity: String,
     /// The decision rule it records, when it's a decision;
     /// `relish agent explain --rules` says what each means.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
     /// The audited action, such as `app.applied` or `fault.injected`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
     /// The app it's about.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
     /// The app's namespace.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
-    /// The node that recorded it.
+    /// The node it's about; `reference` names the one that recorded it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     /// Who asked for it, for an audited action.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
     /// Its machine-readable facts: a decision's evidence, an action's
     /// details. Each value is at most 200 bytes.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub details: BTreeMap<String, String>,
     /// What an agent wrote into the record: a lease's purpose or a
-    /// proposal's reason, taken out of `details`. Null when there's none.
+    /// proposal's reason, taken out of `details`. Absent when there's none.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub author_text: Option<Untrusted>,
     /// What it says, which can quote an app.
     pub message: Untrusted,
     /// Where to find the record: `event <node>#<sequence>`, `audit
     /// <node>#<sequence>` or `deploy <node>#<id>`.
     pub reference: String,
+    /// The node that recorded it and its place in that node's record. One
+    /// node's entries within a second sort by these (#3170): timestamps are
+    /// whole seconds, and the position says which came first.
+    #[serde(skip)]
+    recorded: (Option<String>, u64),
 }
 
 impl TimelineEntry {
     /// An entry from a node's event.
     pub fn from_event(event: &ClusterEvent) -> Self {
         let node = event.node.clone();
+        // A node's own answer leaves `recorder` empty; its events are its own.
+        let recorder = event.recorder.clone().or_else(|| node.clone());
         let mut details = event.details.clone();
-        let author_text = take_author_text(
-            event.action.as_deref(),
-            &mut details,
-            event.app.as_deref(),
-            event.namespace.as_deref(),
-        );
+        let author_text = take_author_text(event.action.as_deref(), &mut details);
         TimelineEntry {
             timestamp: event.timestamp,
             source: EntrySource::Event,
@@ -213,29 +223,21 @@ impl TimelineEntry {
             principal: event.principal.clone(),
             details: bounded_details(&details),
             author_text,
-            message: message(
-                &event.message,
-                event.app.as_deref(),
-                event.namespace.as_deref(),
-            ),
+            message: message(&event.message),
             reference: format!(
                 "event {}#{}",
-                node.as_deref().unwrap_or("?"),
+                recorder.as_deref().unwrap_or("?"),
                 event.sequence
             ),
             node,
+            recorded: (recorder, event.sequence),
         }
     }
 
     /// An entry from an audit record.
     pub fn from_audit(record: &AuditRecord) -> Self {
         let mut details = record.details.clone();
-        let author_text = take_author_text(
-            Some(&record.action),
-            &mut details,
-            record.app.as_deref(),
-            record.namespace.as_deref(),
-        );
+        let author_text = take_author_text(Some(&record.action), &mut details);
         TimelineEntry {
             timestamp: record.timestamp,
             source: EntrySource::Audit,
@@ -249,16 +251,13 @@ impl TimelineEntry {
             principal: Some(record.principal.clone()),
             details: bounded_details(&details),
             author_text,
-            message: message(
-                &record.message,
-                record.app.as_deref(),
-                record.namespace.as_deref(),
-            ),
+            message: message(&record.message),
             reference: format!(
                 "audit {}#{}",
                 record.node.as_deref().unwrap_or("?"),
                 record.sequence
             ),
+            recorded: (record.node.clone(), record.sequence),
         }
     }
 
@@ -289,13 +288,10 @@ fn severity_word(severity: EventSeverity) -> &'static str {
     }
 }
 
-/// A message as untrusted text, one bounded line, labelled with its app.
-pub(crate) fn message(text: &str, app: Option<&str>, namespace: Option<&str>) -> Untrusted {
-    let untrusted = Untrusted::with_line_bytes_max(Origin::EventMessage, [text], LINE_BYTES_MAX);
-    match app {
-        Some(app) => untrusted.for_app(app, namespace.unwrap_or("default")),
-        None => untrusted,
-    }
+/// A message as untrusted text, one bounded line. The entry around it
+/// names its app.
+pub(crate) fn message(text: &str) -> Untrusted {
+    Untrusted::with_line_bytes_max(Origin::EventMessage, [text], LINE_BYTES_MAX)
 }
 
 /// `details` with each value cut to [`LINE_BYTES_MAX`] bytes.
@@ -326,10 +322,12 @@ pub struct SourceState {
     /// may not reach the window's start; `unknown`: it couldn't be read.
     pub state: SectionState,
     /// Why it's partial or unknown, or a limit on what it shows.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// How many of its records fell in the window.
     pub entries: usize,
     /// The oldest record it returned, in Unix seconds, when it returned any.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub oldest: Option<u64>,
 }
 
@@ -339,8 +337,10 @@ pub struct TimelineData {
     /// The window covered.
     pub window: Window,
     /// The app it was scoped to, when it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
     /// The namespace it was scoped to, when it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
     /// How much of each source was seen. Read these before concluding that
     /// nothing happened.
@@ -349,7 +349,8 @@ pub struct TimelineData {
     pub entries: Vec<TimelineEntry>,
     /// Entries in the window beyond `--limit`, the oldest ones.
     pub omitted: usize,
-    /// What was redacted (#2810); null in `relish timeline`.
+    /// What was redacted (#2810); absent in `relish timeline`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub redactions: Option<RedactionSummary>,
 }
 
@@ -598,14 +599,26 @@ pub fn timeline(inputs: Inputs, scope: &Scope<'_>) -> Answer<TimelineData> {
         )),
     }
 
-    // Newest first, so the limit and the byte budget drop the oldest.
+    // Newest first, so the limit and the byte budget drop the oldest. Within
+    // a second, one recorder's entries of one source keep the order it
+    // recorded them in (#3170), whichever nodes they're about; two
+    // recorders' have no knowable order, so they're listed recorder by
+    // recorder.
     entries.sort_by(|left, right| {
-        (right.timestamp, &right.node, right.source, &right.reference).cmp(&(
-            left.timestamp,
-            &left.node,
-            left.source,
-            &left.reference,
-        ))
+        (
+            right.timestamp,
+            &right.recorded.0,
+            right.source,
+            right.recorded.1,
+            &right.reference,
+        )
+            .cmp(&(
+                left.timestamp,
+                &left.recorded.0,
+                left.source,
+                left.recorded.1,
+                &left.reference,
+            ))
     });
     let omitted = entries.len().saturating_sub(scope.limit);
     entries.truncate(scope.limit);
@@ -651,7 +664,8 @@ pub fn timeline(inputs: Inputs, scope: &Scope<'_>) -> Answer<TimelineData> {
 fn explain_step(entry: &TimelineEntry) -> Option<NextStep> {
     let rule = entry.rule.as_deref()?;
     let flag = match crate::bun::decisions::rule(rule)?.kind {
-        crate::bun::decisions::DecisionKind::Restart => {
+        crate::bun::decisions::DecisionKind::Restart
+        | crate::bun::decisions::DecisionKind::Health => {
             format!(
                 "--restart {}",
                 super::shell_quote(entry.details.get("instance")?)
@@ -739,12 +753,9 @@ fn deploy_entry(
         principal: None,
         details,
         author_text: None,
-        message: message(
-            &format!("deploy {} of {} {result}", row.id.0, row.image),
-            Some(&history.app),
-            Some(&history.namespace),
-        ),
+        message: message(&format!("deploy {} of {} {result}", row.id.0, row.image)),
         reference: format!("deploy {node}#{}", row.id.0),
+        recorded: (Some(node.to_string()), row.id.0),
     }
 }
 
@@ -873,6 +884,12 @@ impl fmt::Display for TimelineReport {
     }
 }
 
+/// `data` as the table `relish timeline` prints.
+#[cfg(test)]
+pub(crate) fn render_table(data: &TimelineData) -> String {
+    TimelineReport(data.clone()).to_string()
+}
+
 /// `relish timeline`: the same merge, for a person.
 pub async fn human(
     args: &TimelineArgs,
@@ -940,6 +957,7 @@ mod tests {
             app: Some("web".to_string()),
             namespace: Some("default".to_string()),
             node: Some(node.to_string()),
+            recorder: None,
             action: None,
             principal: None,
             source_address: None,
@@ -1017,6 +1035,9 @@ mod tests {
                     history,
                     warnings: Vec::new(),
                     spec_redaction: Default::default(),
+                    rollouts: Vec::new(),
+                    rollout_in_flight: None,
+                    rollout_waiting_on: Vec::new(),
                 })
             }),
         }
@@ -1099,6 +1120,41 @@ mod tests {
         let redactions = answer.data.redactions.unwrap();
         assert_eq!(redactions.count("ipv4_address"), 2);
         assert_eq!(redactions.count("node_address"), 1);
+    }
+
+    /// The leader records a move's end (about its target, "z") and then the
+    /// drain's end (about the drained node, "b") in one second (#3170).
+    /// Newest first, the drain comes first, whichever nodes they're about,
+    /// and sequence 10 is newer than 9 although "10" sorts before "9".
+    #[test]
+    fn one_recorders_events_in_one_second_keep_the_order_it_recorded_them() {
+        let recorded = |sequence: u64, about: &str| {
+            let mut event = event(sequence, NOW - 10, about, EventKind::Placement);
+            event.recorder = Some("leader".to_string());
+            event
+        };
+        let answer = timeline(
+            inputs(
+                vec![recorded(9, "z"), recorded(10, "b"), recorded(11, "b")],
+                Vec::new(),
+                None,
+            ),
+            &scope(None, DEFAULT_ENTRIES),
+        );
+        let order: Vec<(&str, Option<&str>)> = answer
+            .data
+            .entries
+            .iter()
+            .map(|entry| (entry.reference.as_str(), entry.node.as_deref()))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("event leader#11", Some("b")),
+                ("event leader#10", Some("b")),
+                ("event leader#9", Some("z")),
+            ]
+        );
     }
 
     #[test]

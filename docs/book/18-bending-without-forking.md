@@ -610,7 +610,10 @@ Here's what the check found, in `cel` 0.15:
   would disagree about the depth. Each of those inputs is invalid CEL anyway.
   No policy we've seen nests more than three. Operator chains, `1+1+1+…`, parse
   as deep as they're long without a bracket, but 1,024 bytes hold about 500
-  of them, which needs under 1 MiB. `Cargo.toml` builds `cel` and
+  of them, which needs under 1 MiB. Since `cel` 0.15.1 the parser refuses
+  more than 96 nested operators itself, as cel-go does, so a chain that long
+  is now invalid CEL. `&&` chains and prefix operators such as `!` aren't
+  counted. `Cargo.toml` builds `cel` and
   `antlr4rust` optimised in debug builds too, so tests and debug nodes use
   the stack a release does.
 - **The calls.** `Env::stdlib()` plus the strings extension, `env.compile` to
@@ -1999,8 +2002,8 @@ fields into the instance's spec as a `StopPolicy`:
 
 ```rust
 pub struct StopPolicy {
-    #[serde(default)]
-    pub signal: StopSignal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<StopSignal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grace: Option<Duration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2133,6 +2136,96 @@ rollout slower. Moving the app off the node first is the better answer for
 anything that needs longer, and it's what the rollout does for every app it
 can move.
 
+#### The image has a say too
+
+Look at the `signal` field above. It started life as a plain `StopSignal`
+with SIGTERM as its default, and that turned out to be one default too many.
+Images carry a stop signal of their own: a Dockerfile's `STOPSIGNAL` lands
+in the image config as `StopSignal`, and the official nginx image sets it to
+SIGQUIT, which is nginx's graceful shutdown. Docker and Kubernetes send it
+when you don't say otherwise. We sent SIGTERM, which tells nginx to drop
+everything at once (#1309).
+
+The fix sounds like one line: use the image's signal when the app doesn't
+name one. But with a plain `StopSignal`, "the app doesn't name one" and "the
+app asked for SIGTERM" are the same value. An app that sets `stop_signal =
+"SIGTERM"` on purpose, because its image's choice is wrong for it, must get
+SIGTERM. So the field became `Option<StopSignal>`, and the order is a chain
+of `Option`s:
+
+```rust
+pub fn signal_with_image(policy: Option<&Self>, image: Option<StopSignal>) -> StopSignal {
+    policy
+        .and_then(|policy| policy.signal)
+        .or(image)
+        .unwrap_or_default()
+}
+```
+
+If you write Go, read `and_then` as "if there's a policy, look inside it",
+`or` as "otherwise take this one", and `unwrap_or_default` as "otherwise the
+type's `Default`", which is SIGTERM. No sentinel value, and the compiler
+made us visit every place that built a policy with a bare signal.
+
+The harder question was where to keep the image's answer. The stop policy
+lives in the instance's `OciSpec`, which runc writes to its intent journal
+before it does anything else, so a crash at any point leaves a record of
+what was asked for. The image is pulled after that, so the intent's spec
+can't hold the image's signal, and we can't change it afterwards either:
+adoption after a restart compares that spec with the supervisor's, field by
+field. Keeping the signal in memory would have been easy, and it would have
+been wrong after every Bun upgrade, which keeps containers running and
+forgets everything in memory.
+
+So the intent got one more field beside the spec, `image_stop_signal`,
+written by `record_image_stop_signal` once the image config is read and
+before the container starts, the same way `retain_network` records an
+address once it's reserved. `RuntimeIntent::stop_signal` puts the chain
+above together, and `runc kill` sends what it returns. An image that asks for
+a signal we can't send (systemd images want `SIGRTMIN+3`) still runs; Bun
+logs it, and the stop sends SIGTERM. Docker would run that image, so
+refusing it would only make Reliaburger the odd one out.
+
+The test that proves it runs nginx under real runc, stops it, and reads
+nginx's own log for `signal 3 (SIGQUIT) received`, then does the same with
+`stop_signal = "SIGTERM"` and expects signal 15. It's the only way to know
+the signal reached PID 1 rather than just our journal.
+
+#### A deadline that knows the app
+
+One deadline didn't move with the hooks. When the leader moves a replica off
+a node, the node's placement loop sends its agent a retirement and waits for
+the answer, but only for `retire_timeout`, which was sized for the node's
+10 s grace. An app with a two-minute `stop_grace` overran it every time. The
+loop logged a timeout, kept ownership, asked again on its next pass, and
+that second request joined the stop still running. It worked, but it said
+"failed" for a stop that was going exactly as planned. That matters more in
+0.4.0, because a drain retires everything on a node through this path.
+
+The fix is `retirement_deadline`: the base deadline plus what the app's own
+hooks add, its whole `pre_stop_timeout`, whatever its `stop_grace` exceeds
+the node's 10 s by, and a stop for each sidecar, since they go one at a time
+after their app. The loop already has the spec: an assignment it finished
+deploying is recorded as `Applied`, with the serialised `AppSpec` as its
+fingerprint.
+
+Writing it met the borrow checker in a way worth showing. The retirements
+are a lazy stream, built by mapping over the apps to remove, and a first
+draft read each deadline from `applied` inside that `map`. But the loop
+below it updates `applied` as each retirement finishes, and a lazy iterator
+keeps its borrow alive until it's done:
+
+```text
+error[E0502]: cannot borrow `*applied` as mutable because it is also borrowed as immutable
+```
+
+In Go this would compile and read the map while you wrote to it. Rust
+refuses, so the deadlines are now read first, into a `Vec`, and the stream
+owns that. A `Pending` assignment has no spec, so it keeps the base
+deadline. That's the honest limit: an app whose deploy never finished, or
+whose instances weren't all running when the node restarted, can still
+overrun and be asked twice.
+
 ### Sidecars
 
 A sidecar is three promises: it shares its app's network, it's up before the
@@ -2173,9 +2266,10 @@ is just one more slot.
 
 Validation refuses what can't work: a name that isn't a DNS label or appears
 twice, a sidecar on an `exec` or `script` app (whose network is the node's,
-so there's nothing to share), an encrypted value in a sidecar's own `env`,
-and an app that has both sidecars and an `egress` allowlist. That last one
-is a security call, and we come back to it under cgroups below.
+so there's nothing to share) and an encrypted value in a sidecar's own
+`env`. Until 0.4.1 it also refused an app that had both sidecars and an
+`egress` allowlist. That one was a security call, and we come back to it
+under cgroups below.
 
 #### Joining a namespace, without a new field
 
@@ -2251,8 +2345,10 @@ with its own `cpu` and `memory` limits.
 That has a consequence. Egress allowlists are keyed by cgroup in the eBPF
 programs, so a sidecar in its own cgroup isn't held to its app's allowlist.
 A proxy could reach what the app can't. Programming the sidecar's cgroup
-too means another set of egress bindings to own and retire, so for now
-validation refuses the combination with a reason that says why.
+too means another set of egress bindings to own and retire, so at first
+validation refused the combination with a reason that said why. 0.4.1
+lifted it (#1315), once the ownership below existed to build on; "Held to
+the app's allowlist" further down tells how.
 
 Namespace isolation has the same shape, and the first version got it wrong.
 The connect hook looks up the caller's cgroup in `cgroup_namespace_map`,
@@ -2489,6 +2585,207 @@ and the name can be passed wherever a two-argument function fits. Three
 places used to compute the request inline from the app alone; they all call
 this now.
 
+#### Held to the app's allowlist
+
+The refusal from the start of this section waited on the ownership #2693
+built. Once an instance's egress owner records its sidecars' cgroups, an
+allowlist on those cgroups is just more of what the owner already answers
+for (#1315).
+
+The hard requirement is the one the app's own allowlist meets: no moment in
+which the sidecar runs unbound. The connect hook lets a cgroup without an
+`egress_enforced` flag go anywhere, so an allowlist written a tick after
+the sidecar starts is a tick in which a compromised proxy can reach
+anything. The app avoids that by making its cgroup directory itself before
+runc creates the container. A directory's inode number is the id
+`bpf_get_current_cgroup_id()` reports, and runc joins a `cgroupsPath` that
+already exists without replacing it, so the maps are programmed for the id
+before any process has it.
+
+A sidecar gets the same treatment, one step later. `launch_sidecars`, the
+one function the deploy, an app restart and a sidecar's own restart all
+use, now asks the loop to prepare each sidecar before it creates it:
+
+```rust
+if let Some(ops) = network
+    && let Some(cgroup_path) = launch.spec.linux.host_cgroup_path()
+{
+    super::deploy_ops::retry_while_still_running(|| {
+        ops.prepare_sidecar_network(&launch.id, &cgroup_path)
+    })
+    .await
+    .map_err(|error| SidecarLaunchFailure { /* ... */ })?;
+}
+```
+
+`if let ... && let ...` chains two patterns in one condition, a Rust 2024
+feature: the body runs only if both match. `network` is an
+`Option<&DeployOps>`, the handle a deploy worker already uses to send the
+loop a request and wait for the reply. The worker passes its own; a restart
+task gets one built from the loop's sender. It's `None` wherever the kernel
+holds no policy, which also means a unit test that drives the agent without
+running its loop never waits on a reply that can't come.
+
+On the loop, `prepare_sidecar_network` makes the directory, reads its id,
+adds it to the owner's `sidecar_cgroups` and checkpoints the owner, then
+writes the namespace entry and grants and programs the allowlist. It's the
+same order the app's start uses, so a Bun that dies at any point leaves no
+kernel entry the checkpoint doesn't name. A checkpoint write still in
+flight answers `StillRunning`, and `retry_while_still_running` asks again,
+exactly as an app's start does (#1263). Two small idioms do the checking:
+
+```rust
+let cgroup = crate::sesame::egress::cgroup_id_of_path(cgroup_path)
+    .filter(|cgroup| *cgroup != owner.cgroup_id)
+    .ok_or_else(|| BunError::DeployFailed { /* ... */ })?;
+// ...
+if owner.sidecar_cgroups.insert(cgroup) {
+    // checkpoint the owner
+}
+```
+
+`Option::filter` keeps a `Some` only if the closure agrees, so a sidecar
+directory that somehow resolved to the app's own cgroup counts as a
+failure. `BTreeSet::insert` returns whether the value was new, so a retry
+after `StillRunning` finds it recorded and doesn't write again.
+
+Under `make test-linux`,
+`a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup` in
+`tests/ebpf.rs` removes a sidecar's cgroup, as runc does when the sidecar
+dies, and checks the restart binds the allowlist to the new one. Its first
+version waited for the new cgroup to appear and then counted the runtime's
+`create` calls. That order is the bug: the directory is the first thing the
+restart makes, and the checkpoint and the kernel writes come between it and
+the create. On a loaded CI runner the test once read the calls in that gap
+and failed with "the sidecar was never restarted" (#3135). It now waits for
+the restart's `create`, which comes last, and so finds the allowlist
+already bound when it looks. A test that waits for a sign of progress has to
+wait for the last step it checks, not the first.
+
+The rest was making every place that handles an owner's cgroup see the
+sidecars'. `EgressBinding` grew one method, `answers_for(cgroup)`, for
+"this cgroup is mine or one of my sidecars'", and `egress_cgroups` lists
+every cgroup an owned allowlist binds. `reprogram_cgroup_egress` rebuilds a
+cgroup's maps from every owner that answers for it; `clear_egress`
+retires the sidecars' allowlists with the app's; the one-second live check,
+the periodic sweep and adoption expect them, repair them, and fence the app
+if one goes missing; and a re-resolved DNS name rewrites them all.
+
+One gap needed new state. The firewall sync reads a sidecar's cgroup from
+the runtime only while it should be running beside a started instance, and
+`sidecar_cgroups_to_record` drops a recorded cgroup that is neither live
+nor published. A sidecar restarting alone, or starting beside an instance
+that hasn't started yet, is neither of those to the sync, so the next sync
+would have deleted the entries just written for it and dropped it from the
+record. `SidecarRun` gained `prestarted: Option<u64>`, the cgroup Bun made
+for the latest launch, and the sync binds it from there until the runtime
+names it. Every change that clears the remembered `cgroup` clears this one
+too, except the end of a restart: that's exactly when the sync hasn't read
+the new cgroup yet.
+
+The review of this work found the hole that matters most, and it was in
+the window the next part opens up. The firewall sync asked about a
+sidecar only while its instance was `Running` or close to it, and a
+retirement's `cancel_relaunches` forgot the sidecar's cgroup. So the moment
+an app began to stop, or crashed, its sidecars dropped out of the live set:
+one sync deleted their namespace entries, the next dropped them from the
+record, and the departure code deleted their allowlists. The sidecars were
+still running, and with the network kept for them (next part) they could
+now reach anything for the rest of their stop. Binding by the parent's
+state was the mistake: a sidecar's policy has to follow the sidecar.
+
+Now `SidecarRun` carries `exited`, set only when there's evidence the
+runtime is gone: a sweep saw it exit, its restart failed or was cancelled,
+or the gate refused it. `cancel_relaunches` cancels restarts and leaves the
+remembered cgroup alone. `sidecars_to_bind` asks about every sidecar not
+known to have exited, beside an instance in any state but those before
+its sidecars exist (`binds_sidecars`), so a stopping, stopped or failed
+instance's sidecars keep their entries and allowlists until each one has
+exited or retirement forgets it after confirming its exit.
+`a_stopping_or_failed_instances_sidecars_stay_bound` drives that on the
+mock runtime, and the eBPF test now checks the allowlist while the app is
+stopping and its sidecar ignores its signal.
+
+The second review found two corners the first fix missed. An instance that
+restarts as a whole goes back to `Pending` while it waits its turn, and its
+old sidecars run until the restart's Clear step kills them, which can wait
+on other restarts or fail and retry. So `binds_sidecars` now excludes only
+the states in which sidecars are being started; a fresh `Pending` instance
+has none registered, and a dead one just answers `NotFound`. And a
+sidecar's restart that its instance cancelled after it had started the new
+process killed it again with `let _ =`, throwing the answer away, then
+marked the sidecar exited. Now an unconfirmed kill comes back as
+`RelaunchFailure::KillUnconfirmed`, and `finish_unconfirmed_relaunch` keeps
+the sidecar bound, with the cgroup Bun made for it, until retirement
+confirms its exit. Finally, as defence in depth, neither the departure code
+nor the sweep deletes a cgroup's egress state while `populated_cgroup` finds
+its directory still holding a process: a future slip in the bookkeeping
+then denies more, rather than letting a live sidecar go anywhere.
+
+The third review (#3089) tightened that backstop in four ways. It read
+`cgroup.procs`, which lists only the cgroup's own processes, so a process in
+a child cgroup didn't count; `cgroup.events` has a `populated` line that
+covers every cgroup below, for the same one read. It kept the allowlist but
+not the namespace identity: a dropped cgroup still holding a process lost
+its namespace entry, and the connect hook lets a source with no known
+namespace through. It rewrote the egress checkpoint on every sync while
+such a cgroup stayed populated, because the extended record always differed
+from the one it was computed from. And it stat'ed every candidate directory
+once per stale cgroup, inside the eBPF lock. The fix pulls the decision out
+into a pure function:
+
+```rust
+pub(super) fn plan_sidecar_record(
+    recorded: &BTreeSet<u64>,
+    live: &BTreeSet<u64>,
+    published: &std::collections::HashSet<u64>,
+    mut populated: impl FnMut(u64) -> bool,
+) -> SidecarRecordPlan {
+```
+
+It returns the new record, whether it `changed`, the `held` cgroups (recorded,
+not live by the bookkeeping, but still holding a process) and the `departed`
+ones. Held cgroups are bound under their app's namespace like live ones, so
+their entries stay published and the record stays as it was: no checkpoint.
+The `populated` argument is a closure, `FnMut` because it fills a cache: the
+sync builds the map from cgroup id to directory, `cgroup_directories`, the
+first time a leftover needs looking at and never again that sync. The sweep
+builds it once too, and decides what to keep before it takes the eBPF lock.
+In the tests the closure is a plain `|cgroup| cgroup == 7`, and one test
+passes a closure that panics, to prove live cgroups are never looked at.
+
+The same review caught the unconfirmed-kill fix overreaching. A cancelled
+restart whose launch failed before it created anything kills an identity the
+runtime has never heard of, and runc answers `NotFound`. That's not an
+unconfirmed kill, it's proof there's nothing to kill, so the cancel path now
+calls `kill_unless_forgotten`, which takes `NotFound` as done, and the
+sidecar counts as exited.
+
+Two smaller fixes came with it. `prepare_sidecar_network` binds nothing
+where the runtime doesn't start the sidecar in the cgroup its spec names,
+such as rootless runc, and refuses the launch if there's an allowlist it
+can't hold the sidecar to. And whether there is one is decided from the
+instance's own launch spec or its owner, not the app's current spec, which
+a rollout may already have changed. The decision is a pure function,
+`sidecar_binding`, with a table of cases in its test.
+
+When a cgroup does leave the record, `record_sidecar_sources` rewrites its
+allowlist from the owners that still answer for it, which is none, so it's
+deleted. A crash between the two leaves an allowlist nobody owns. That's
+the safe direction: it denies more, not less, and the sweep scrubs egress
+state no owner expects.
+
+Tests: `an_allowlist_binds_the_sidecars_cgroups_as_well_as_the_instances` in
+`src/bun/egress_owners.rs` checks the set the live check and the sweep
+expect; `a_prestarted_cgroup_is_bound_until_the_runtime_names_it` walks a
+sidecar's lifecycle; and `sidecars_and_an_egress_allowlist_validate_together`
+replaced the test of the refusal. Under `make test-linux`,
+`a_sidecar_is_held_to_its_apps_egress_allowlist` in `tests/ebpf.rs` deploys
+an app with an allowlist and a sidecar on the mock runtime with the real
+eBPF programs loaded. The agent has made the sidecar's cgroup and enforced
+it by the time the deploy ends; a process in it reaches the listed address
+and is refused the other; and the stop lifts the allowlist.
+
 #### Up first, down last
 
 The order lives in portable agent code. A fresh launch runs create, the init
@@ -2519,6 +2816,125 @@ The graceful sidecar stop is best effort. The guarantee comes from
 retirement, which kills every registered sidecar and confirms its exit
 before it forgets an instance, as it does for init containers. Even a stop
 that failed half-way can't leave a sidecar behind.
+
+"Still up after the app" had a hole on runc until 0.4.1 (#1315). The
+network namespace, its veth pair and its address belong to the app's
+instance: the app's create makes them, and the sidecars join by path. The
+runtime tears them down when it completes the app's retirement, and on runc
+that happens the moment anything reads the app's state after its process
+has gone, which is exactly what `stop_instance_alone` does to confirm the
+exit. So by the time a sidecar got its signal, its `eth0` was gone, and a
+log shipper's last flush to a remote store had nowhere to go.
+
+The fix splits the runtime's cleanup in two. Everything about the dead
+process still happens at once: runc deletes the container, the rootfs is
+unmounted, the decrypted spec goes. The network waits while a sidecar
+still runs in it:
+
+```rust
+if !self.rootless && self.hold_network_for_sidecars(id).await? {
+    return Ok(());
+}
+```
+
+`sidecars_still_running` looks in runc's state directory for a container
+named after the instance's sidecars. `runc run`, which we run in the
+foreground, deletes a container's state when its process exits, but a
+launcher killed uncleanly can leave state behind, so an entry counts only if
+its `state.json` names a live process with the start time runc recorded.
+Even a live one holds the network for at most `SIDECAR_NETWORK_HOLD_LIMIT`,
+two hours and ten minutes, longer than any sidecar's pre-stop and grace: a
+sidecar that outlives that is an orphan nobody will stop. The first version
+started that clock once per instance, which the third review of the pull
+request caught: sidecars stop in turn, so two with an hour's pre-stop and an
+hour's grace each would have had the second lose its interface halfway
+through its stop. `network_hold` is a pure function of the last hold, how
+many sidecars run now and the time, and it starts the clock again whenever
+the count has dropped since the last look, so each sidecar gets the whole
+limit from when the one before it exited. The clocks live in memory, so a
+Bun restart starts them again; startup recovery then retires the sidecars
+anyway, so nothing waits on a clock that restarted. Returning early leaves the instance's
+intent sealed and retiring, the same state a network reference still held
+by discovery leaves it in, and the next state read, kill or release
+finishes the job.
+
+That puts a duty on the agent: once the sidecars are gone, ask for the app
+again. Four places stop sidecars, and each now does. `stop_runtime_instance`
+calls `release_parent_network` after `stop_sidecars`; a restart's Cleanup
+step kills the app again after `kill_sidecars`, before the Create step
+needs its identity; `retire_sidecars` does it inside the same deadline; and
+a node shutdown, which stops apps and sidecars in two rounds, releases each
+app's network after the second. The kill is idempotent: on an instance
+whose retirement has finished it answers at once, and one the runtime has
+forgotten answers `NotFound`, which `kill_unless_forgotten` takes as done.
+
+Returning `Ok(())` from a deferred cleanup was too quiet, the review said:
+a new caller that stopped sidecars and didn't ask again would leak the
+network without a sign. So the deferral is now something the runtime
+reports. `Grill::holds_network_for_sidecars` answers whether an instance's
+network is still held, and retirement checks it before it forgets an
+instance: if it's held, it asks for the instance once more, and if that
+doesn't release it, the retirement answers `StillRunning` and tries again
+on a later turn. `retirement_waits_while_the_runtime_holds_an_instances_network`
+drives it with the mock runtime. The rootless runtime never defers: it has
+no named namespace to keep, and it can't run sidecars anyway.
+
+The ordering tests are in `src/bun/agent/tests/sidecars.rs`: a stop, a
+crash and restart, and a node shutdown each ask for the app again after the
+last sidecar, and the restart does it before it creates the app again.
+`runc_sidecar_keeps_its_apps_network_until_it_exits` in `src/grill/runc.rs`
+proves it on real runc under `make test-linux`: it kills the app, reads
+`/proc/net/dev` inside the sidecar and finds `eth0`, then kills the sidecar,
+asks for the app, and checks the namespace and the host's veth are gone.
+
+Until 0.4.1 every sidecar stopped the same way: SIGTERM, then the grace
+its app's caller gave, with no pre-stop hook. A log shipper that wants
+SIGINT and twenty seconds to flush couldn't say so (#1315). Now a sidecar
+takes the four stop fields an app does, `stop_signal`, `stop_grace`,
+`pre_stop` and `pre_stop_timeout`, and never its app's. `StopPolicy` already
+turned an app's four fields into a policy, so its body moved into a private
+`from_fields`, and `from_app` and the new `from_sidecar` each pass their own
+four in. The sidecar's runtime spec carries the policy in `stop`, which is
+where runc reads the signal from, so the signal needed nothing else.
+
+The grace and the hook needed `InstanceStop` to change shape. It held the
+sidecars as a list of ids and one `sidecar_grace` for all of them; now
+each sidecar comes with a stop of its own:
+
+```rust
+pub struct InstanceStop {
+    pub grace: std::time::Duration,
+    pub pre_stop: Option<crate::grill::stop::PreStop>,
+    pub sidecars: Vec<(InstanceId, InstanceStop)>,
+}
+```
+
+A struct that contains itself sounds like the recursion rustc refused a
+few paragraphs up, but this one compiles. A `Vec` keeps its elements on the
+heap and is itself three words, a pointer, a length and a capacity, so
+`InstanceStop` has a fixed size however deep the nesting goes. The async
+recursion was different: the state machine would have held the next state
+machine inline, with nothing in between. The same `Box`-or-`Vec`
+indirection is how you write a linked list or a tree in Rust. In practice
+the nesting is one level, since a sidecar has no sidecars.
+
+`Sidecars::stops_of` builds the list from each sidecar's registered
+definition, giving `default_grace` to one that names no grace, so a stop,
+a deploy's retirement of an old instance and a node shutdown all stop each
+sidecar its own way. `app_stop_allowance`, which tells the placement loop
+how long a retirement may take, adds each sidecar's own pre-stop bound and
+its grace when that's longer than the node's. Validation checks a sidecar's
+fields as it does an app's, naming the field `sidecar.logs.pre_stop_timeout`
+so the error says which sidecar, and the spec reader hides the words of a
+sidecar's `pre_stop`, as it does an app's, because a command line can carry
+a token.
+
+`a_sidecar_stops_with_its_own_pre_stop_and_grace` in
+`src/bun/agent/tests/sidecars.rs` gives the app a 1 s grace and its sidecar
+a 3 s grace and a pre-stop, makes both ignore their signals, and stops the
+app on a paused clock: the sidecar's hook runs before its signal, and the
+whole stop takes the app's second plus the sidecar's three, not the 10 s
+the caller offered.
 
 #### Two crash policies
 
@@ -2819,6 +3235,174 @@ without every `match` on it being updated. Its `Display` uses
 `format!("{:<10}", state)` asks for a width, and only `pad` honours it.
 With `write_str` the state column came out one word wide and everything
 after it shifted left, which the snapshot test caught on its first run.
+
+`relish apps NAME` answers when you already know which app to look at.
+0.4.1 put sidecars where you look first (#1315). Each node's share of the
+cluster summary counts, per app, the sidecars beside its instances whose
+process is up: running, or down (in backoff, restarting, or refused). One
+beside an instance that's stopped follows its instance and isn't counted,
+and one still starting with its instance is neither. That counting moved
+out of the API handler into `count_app_instances`, a plain function over a
+`Vec<InstanceStatus>`, so a unit test can hand it statuses without standing
+up a node. The two new fields on `AppInstances` and `InstancesSection` are
+`#[serde(default)]`: a summary from a node that doesn't send them reads as
+zero, not as an error.
+
+`relish status` prints them on its `instances` line, `12 of 12 running; 12
+sidecars running`, and a sidecar that's down flags the line, pointing at
+`relish apps --instances`, which lists each sidecar under its instance. At
+first that was a note, not a problem, on the grounds that the app still
+answers. The maintainer overruled it once sidecars had health checks: a
+proxy that's down means the app's traffic fails, and a log shipper that's
+down means its logs are lost, so a cluster with one isn't `HEALTHY`. The
+line is now `Mark::Problem`, and the verdict `DEGRADED`. That made `wtf`
+owe an explanation for every sidecar the line counts, so a pure function,
+`sidecar_trouble`, sorts each one: a crash loop, merely down (`not-ready`,
+or restarting short of the threshold, the new `sidecar-down` warning), or
+fine. Its match names every `SidecarState`, so a state added later won't
+compile until someone decides whether `wtf` names it. Expect the verdict to
+be noisier for it: one sidecar crash, waiting out even its first backoff,
+reads `DEGRADED` until the sidecar is back. That's the point of the
+decision; `sidecar-crash-loop` remains the signal that it keeps happening. `wtf`'s replica check already warned about a
+refused sidecar; it now also warns `sidecar-crash-loop` about one in backoff
+or restarting after `SIDECAR_CRASH_LOOP_RESTARTS` (three) restarts, naming
+it, its node and its count. The constant sits in `findings.rs` with the
+other thresholds, so `relish agent explain sidecar-crash-loop` reports the
+number the check compares against.
+
+#### A health check of their own
+
+The last part of #1315 was a sidecar's own health check. A proxy that's
+running but not answering is worse than one that's down: the app starts
+behind it, takes traffic, and fails every request it forwards. Kubernetes
+gives a native sidecar a startup probe that holds the next container back,
+and a liveness probe that restarts it alone. We wanted the same two
+behaviours, with nothing new to learn: a sidecar's `health` is an app's
+`[health]` table, the same `HealthSpec` type, parsed and validated by the
+same code.
+
+```toml
+[[app.api.sidecar]]
+name = "proxy"
+image = "envoyproxy/envoy:v1.31.0"
+
+[app.api.sidecar.health]
+path = "/ready"
+port = 9901
+restart_after = 30
+```
+
+One rule differs. An app's check falls back on the app's `port`; a sidecar
+has no port of its own, and falling back on the app's would probe the app
+and pass whenever the app is up. So `validate_sidecar_health` refuses an
+`http`, `https` or `tcp` check with no `port`, then hands the rest to
+`validate_health`, the app's function. That function takes a `refuse`
+closure that builds the error, so the sidecar's version only has to
+prefix every field with `sidecar.NAME.`. Resolving it into a
+`HealthCheckConfig` reuses the app's private `resolve`, with the check's own
+port instead of the app's:
+
+```rust
+pub fn for_sidecar(health: &HealthSpec) -> Option<Self> {
+    Self::resolve(health, health.port)
+}
+```
+
+**Holding the app's start.** Sidecars start in `launch_sidecars`, one after
+another, before the app. Each `SidecarLaunch` now carries its resolved check,
+and after starting a checked sidecar the loop calls `wait_sidecar_ready`
+before it moves on. It's the deploy gate's loop (`wait_instance_healthy`)
+in miniature: wait out `initial_delay`, probe, count passes in a row until
+`threshold_healthy`, sleep at most half a second between network probes,
+and give up at `startup_timeout`. The probe goes to the instance's address,
+because the sidecar is in the instance's network namespace; an exec probe
+runs in the sidecar's own container, since `ProbeTarget.instance` is the
+sidecar's identity.
+
+The wait can last minutes, and `launch_sidecars` has three callers that
+each know about cancellation in their own way: the deploy worker has an
+operation that may be cancelled, a restart step has its `RestartGate`, and
+a sidecar restarting alone has a `CancellationToken`. Rather than make them
+agree on a type, the function takes the question itself:
+
+```rust
+is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+```
+
+`dyn Fn() -> bool` is a *trait object*: any closure that takes nothing and
+returns a `bool`, behind a reference, called through a vtable the way a C
+function pointer with a context argument would be. Each caller writes its
+own one-liner, such as `&|| gate.is_cancelled()`. The `Send + Sync` bounds
+are there because the future that holds this reference runs on tokio's
+worker threads: a reference to something `Sync` can be sent between
+threads, and the compiler checks that each closure's captures are.
+
+The first version asked the question only between probes. The fourth
+review found the waits it missed: an `initial_delay` of up to a day, an exec
+probe queueing for a slot, the pause before the next exec probe. Meanwhile
+a stop or a drain of that instance cancelled its restart and waited for the
+step to settle, failing with `StopUnconfirmed` every turn until the wait
+next looked. A closure can't wake anyone, so `unless_cancelled` races each
+of those futures against a loop that asks it every 50 ms:
+
+```rust
+tokio::select! {
+    done = work => Some(done),
+    () = cancelled => None,
+}
+```
+
+`select!` polls both and drops the loser. Dropping a sleep cancels it, and
+dropping an exec probe closes its socket, which tells the runtime's owner
+to kill the command. A `CancellationToken` would wake the wait at once, but
+the deploy worker's cancellation isn't one, and 50 ms is far inside any
+confirmation timeout. The same review caught a second cost: on a deploy,
+each checked sidecar waited its own `startup_timeout`, 300 s by default,
+before the deploy's `health_timeout` even began, so a 30 s timeout meant
+for a fast rollback could hold an instance for minutes. The deploy worker
+now passes its health wait as a deadline, `cap`, which every sidecar of the
+instance shares.
+
+A sidecar that never passes fails the launch exactly as one that can't
+start does, and that path already kills the sidecars it started. One path
+didn't: a sidecar restarting alone whose launch failed was marked exited,
+which was harmless when "failed" meant the runtime never ran it. A sidecar
+that failed its check is certainly running, so `relaunch` now kills what
+the launch started before it reports the failure, and an unconfirmed kill
+comes back as `KillUnconfirmed`, which keeps the sidecar bound to its app's
+policies.
+
+**Restarting it alone.** Once the app runs, the agent probes each checked
+sidecar at its interval. The state is a small struct beside the sidecar's
+registry entry, `SidecarHealth`, with the app's `HealthCounters` inside and
+a `ContainerState` that's only ever `Running` or `Unhealthy`. That lets it
+call the app's `evaluate_result` and `restart_due` unchanged: the rules for
+`threshold_unhealthy`, `threshold_healthy` and `restart_after` exist once.
+What a sidecar doesn't have is traffic, so "not ready" only shows, as
+`not-ready` in its status, and counts as down on `relish status`'s line.
+
+A restart is the crash path's. Once the sidecar has been not ready for
+`restart_after`, the loop records a `restart.sidecar_unhealthy` decision
+and stops it in a follow-up task, confirming its exit. The first version
+sent SIGKILL straight away, as `kill_unless_forgotten` does; the fourth
+review pointed out that a log shipper then loses its final flush. Now
+`health_restart_stop` builds the stop from the sidecar's own: its signal
+(which travels in its runtime spec), its grace capped at
+`HEALTH_RESTART_MAX_GRACE` (30 s), and no `pre_stop`, because a sidecar
+failing its check may hang in that command for its whole bound. When the kill comes
+back confirmed, `mark_exited` makes it due after its backoff, exactly as if
+a sweep had seen it crash, and the restart alone, its backoff and its count
+all follow. Reusing that path is also why the kill must be confirmed first:
+`mark_exited` takes the sidecar out of the firewall sync's live set, and a
+sidecar still running outside its app's allowlist is the hole the reviews
+of this work kept finding.
+
+Probes and kills run off the loop and report back as `FollowUp`s, so a
+result can arrive after the sidecar it's about has exited and come back.
+`SidecarHealth` carries an `epoch`, moved on by every start and every exit,
+and each probe and kill carries the epoch it began in; a result from an
+earlier runtime changes nothing. It's the same trick as an instance's
+`created_at` check in `complete_probe`, made explicit.
 
 ### Runtime knobs
 
@@ -4399,6 +4983,23 @@ never confirms mustn't hold the stop for ever, so the test answers
 "pending" to every ask, on tokio's paused clock, and checks the wait gives
 up at its 5 s patience, not before and not after.
 
+The image's signal and the retirement deadline (#1309) have tests at each
+layer. `an_image_stop_signal_is_read_by_name_or_by_its_linux_number` and its
+refusing twin cover the image's spelling, and
+`the_apps_own_signal_beats_the_images_and_sigterm_is_the_last_resort` pins
+the order. `an_image_stop_signal_survives_recovery_and_yields_to_the_apps_own`
+records SIGQUIT in a real intent journal, drops the claim, reads the journal
+back as a restarted Bun would, and still gets SIGQUIT. Under `make
+test-linux`, `runc_stops_an_image_with_its_stopsignal_unless_the_app_names_one`
+is the nginx test above. For the deadline,
+`the_retirement_deadline_grows_with_pre_stop_and_a_long_stop_grace` and three
+siblings check the arithmetic, and
+`an_app_whose_stop_hooks_outlast_the_base_deadline_retires_first_time` runs
+the placement loop against a stand-in agent whose stop takes 2 s, with a
+1 s base deadline and a 3 s `pre_stop_timeout`. It must see exactly one
+retirement. With the old deadline it never finished: each attempt timed out
+after a second and the next began a fresh two-second stop.
+
 ### Testing sidecars
 
 The ordering is the feature, so the agent tests in
@@ -4794,6 +5395,18 @@ the owner table has a test at the level where it lives.
   applied and `db-a` deleted. A second test points the controller at another
   namespace and gets a 403.
 
+  A third, `the_example_controller_leaves_a_ready_active_app_alone`, came
+  later and the hard way. The controller counted an app's instances whose
+  `state` was `running`. In 0.4.0 the health lifecycle (#634, chapter 1)
+  moved that word to `runtime_state` and made `state` say `ready`, so the
+  count was always zero. A healthy `db-a` looked down to the controller,
+  which failed it over to `db-b` every `threshold` checks, then back. None of
+  the tests saw it, because each one either had nothing running or stopped
+  checking once the failover it expected had happened. The fix is one word,
+  `ready`. The new test serves a ready `db-a` for more checks than the
+  threshold and expects every one to wait. The exit test below now does the
+  same on three nodes before it kills one.
+
 ### The exit test
 
 ([#1126](https://github.com/reliaburger/reliaburger/issues/1126),
@@ -4842,10 +5455,27 @@ Two things here are stand-ins, and it's better to say so plainly. **Postgres
 is a stand-in.** The fixture's nodes run each container's command as a host
 process (`tests/support/host_containers.rs`) and pull nothing, and a host
 process can't enforce a memory limit. So the test takes the published
-template and changes two lines: its image becomes one from a trusted
-registry with `command = ["/bin/sleep", "600"]`, and its memory limit goes.
-Everything else (the parameters, the port, the rack placement, the owner)
-is the published file. **The failover has no data.** The controller fails
+template and changes three lines: its image becomes one from a trusted
+registry with a command, its memory limit goes, and its port moves from
+5432 to 6397, which a developer's own Postgres won't hold. The command was
+`/bin/sleep 600` until 0.4.0. Then an app with a `port` and no `[health]`
+became ready only once that port accepts a connection (#634), and a
+stand-in that never listened never became ready, so the controller failed
+it over while it was healthy. So it ran `python3 -m http.server` on its
+port, until that failed every run on one Mac (#3042). The module's
+`HTTPServer` looks up the name of the address it has bound, `127.0.0.1`,
+before it calls `listen`. After a macOS upgrade, Homebrew's Python 3.13
+took 35 seconds over that lookup on that machine, while the C library's
+own `getnameinfo` answered at once. For those 35 seconds the port was bound
+but not listening, so `db-a` wasn't ready, and seven checks two seconds
+apart ran out first. The node log's `no wrapping IKM available` line looked
+like the cause and wasn't: the fixture's nodes have no master key, so no
+instance gets a workload certificate, on every host. Now the stand-in is a
+one-line `socketserver.TCPServer`, which binds and listens without asking
+DNS anything, and the test first checks, on a port of its own, that the
+stand-in listens within five seconds, so a host like that fails with its
+real cause. Everything else (the parameters, the rack placement, the owner) is
+the published file. **The failover has no data.** The controller fails
 over a cold standby, and the standby starts empty. A real database failover
 streams the data ahead of time, promotes the standby and fences the old
 primary, and that is the database's job and the controller author's, not the

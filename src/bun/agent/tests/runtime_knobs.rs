@@ -274,7 +274,9 @@ async fn an_adopted_instance_that_crashes_under_a_narrower_gate_is_refused() {
         first.set_host_path_policy(allowing(&[source.path()]));
         expect_complete(&drain_deploy(&mut first, web_mounting("web:v1", source.path(), "")).await);
         let record = crate::grill::records::record_path(records.path(), &id.0);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        // Records are written with an fsync from a task, which an instrumented
+        // build under load does slowly: a hang guard, not a verdict (#2955).
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while !record.exists() {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
@@ -342,14 +344,22 @@ async fn a_host_path_check_that_runs_out_of_time_fails_the_restart_and_retries_i
     );
 
     // The source answers again, and the retry, once its backoff is over,
-    // creates the instance.
+    // creates the instance. Its check gets the usual bound back: a busy host
+    // can take longer than 50 ms to start its blocking thread (#2743).
     agent.set_host_path_policy(allowing(&[source.path()]));
+    agent.set_stop_confirmation_timeout(usual_confirmation_timeout());
     agent.drive_pending_restarts_to_completion().await;
     agent.supervisor.get_instance_mut(&id).unwrap().last_restart = None;
     agent.drive_pending_restarts_to_completion().await;
     let instance = agent.supervisor.get_instance(&id).unwrap();
     assert_eq!(instance.state, ContainerState::Running);
     assert_eq!(creates(&grill, &id), 2);
+}
+
+/// The bound a host-path check gets by default, for a retry that must not
+/// run out of time while the host is busy.
+fn usual_confirmation_timeout() -> std::time::Duration {
+    crate::config::node::RuntimeSection::default().stop_confirmation_timeout()
 }
 
 /// `web` mounting `source`, with a proxy sidecar.
@@ -410,8 +420,13 @@ async fn a_sidecar_whose_host_path_check_runs_out_of_time_is_retried_and_its_app
     );
 
     // The source answers again, and the retry after the backoff starts it.
+    // The backoff is cut short rather than slept out, and the retry's check
+    // gets the usual bound back: under load, a blocking thread took more
+    // than 50 ms to start, the check ran out of time again and the sidecar
+    // wasn't created (#2743).
     agent.set_host_path_policy(allowing(&[source.path()]));
-    tokio::time::sleep(super::super::sidecars::sidecar_backoff(1)).await;
+    agent.set_stop_confirmation_timeout(usual_confirmation_timeout());
+    agent.sidecars.make_due(&proxy, std::time::Instant::now());
     agent.relaunch_due_sidecars_to_completion().await;
     assert_eq!(creates(&grill, &proxy), 2);
     assert!(
@@ -441,7 +456,9 @@ async fn a_sidecar_retry_while_its_first_host_path_check_is_stuck_starts_no_new_
     agent.relaunch_due_sidecars_to_completion().await;
     assert_eq!(stuck.checks_started(), 1);
 
-    tokio::time::sleep(super::super::sidecars::sidecar_backoff(1)).await;
+    // The backoff is cut short rather than slept out, so the retry comes
+    // well inside the first check's stall however busy the host is (#2743).
+    agent.sidecars.make_due(&proxy, std::time::Instant::now());
     agent.relaunch_due_sidecars_to_completion().await;
 
     assert_eq!(agent.sidecars.restarts(&proxy), 2, "the retry ran");

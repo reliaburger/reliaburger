@@ -1238,6 +1238,7 @@ async fn leased_token_cleanup_survives_leader_failure_without_revoking_operator_
         .unwrap();
     let council = nodes[old_leader].0.council.as_ref().unwrap();
     let operator = ApiToken {
+        fault_grant: None,
         name: "operator".into(),
         token_hash: vec![1; 32],
         role: ApiRole::Admin,
@@ -1266,6 +1267,7 @@ async fn leased_token_cleanup_survives_leader_failure_without_revoking_operator_
         .await
         .unwrap();
     let token = ApiToken {
+        fault_grant: None,
         name: "rbtest-leader-scope".into(),
         token_hash: vec![3; 32],
         role: ApiRole::Deployer,
@@ -1498,6 +1500,7 @@ async fn rotating_the_node_ca_moves_every_node_while_mtls_traffic_keeps_flowing(
                                 serial: SerialNumber(10 + index as u64),
                                 ca_generation: 0,
                                 trust_generation: 0,
+                                installed_generation: 0,
                             },
                         )
                     })
@@ -1811,9 +1814,11 @@ async fn rotating_the_node_ca_moves_every_node_while_mtls_traffic_keeps_flowing(
     }
 
     // Then finalise retires the old CA, and the trust set shrinks to the new
-    // one on every node.
+    // one on every node. Finalise waits until each node has acknowledged
+    // with its new leaf (#2720), which the renewal worker does on its next
+    // rotation check, up to `ROTATION_CHECK_INTERVAL` after the renewal.
     let mut finalised = false;
-    for _ in 0..50 {
+    for _ in 0..150 {
         if finalize().await == reqwest::StatusCode::OK {
             finalised = true;
             break;

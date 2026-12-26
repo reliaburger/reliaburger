@@ -1072,7 +1072,10 @@ mod tests {
         let mut buffer = vec![0u8; 1500];
         let (_, transfer) = client.recv_from(&mut buffer).await.unwrap();
         // Block 1 "lost": never acknowledged. Repeat a stale ACK every
-        // 100 ms and expect block 1 again within about one timeout.
+        // 100 ms and expect block 1 again once its timeout runs out. A
+        // server whose timer each stale ACK restarted never resends while
+        // they keep coming, so a ceiling of many timeouts still catches it;
+        // 700 ms left a busy host's timers 400 ms (#2955).
         let started = tokio::time::Instant::now();
         let resent = loop {
             client
@@ -1081,7 +1084,7 @@ mod tests {
                 .unwrap();
             match tokio::time::timeout(Duration::from_millis(100), client.recv(&mut buffer)).await {
                 Ok(Ok(len)) => break Packet::parse(&buffer[..len]).unwrap(),
-                _ if started.elapsed() > Duration::from_secs(2) => {
+                _ if started.elapsed() > Duration::from_secs(5) => {
                     panic!("block 1 was never sent again")
                 }
                 _ => {}
@@ -1091,7 +1094,13 @@ mod tests {
             matches!(resent, Packet::Data { block: 1, .. }),
             "{resent:?}"
         );
-        assert!(started.elapsed() < Duration::from_millis(700));
+        // The resend waited for the timeout: it isn't an answer to the
+        // stale ACK, which would double every block on a lossy link.
+        assert!(
+            started.elapsed() >= Duration::from_millis(200),
+            "block 1 came back after {:?}, before its timeout",
+            started.elapsed()
+        );
         task.abort();
     }
 

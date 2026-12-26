@@ -10,7 +10,7 @@
 #                  a deployer agent token can't write directly either; the
 #                  audit log names both refusals as an agent's
 #   relish agent   context, diagnose, logs, manual search and source grep
-#                  answer in the relish.agent/v1 envelope, inside the budget
+#                  answer in the relish.agent/v2 envelope, inside the budget
 #   relish mcp     a stdlib MCP client lists the tools and calls diagnose
 #                  under the token relish mcp made for itself; a propose
 #                  call with the read-only token is refused
@@ -237,7 +237,7 @@ agent_setup() {
     HOME=$setup_home agent_run 'agent setup --yes' '' "$agent_dir/setup-yes.json" \
         agent setup claude-code codex --yes || true
     agent_verdict "$feature" '`--yes` writes both configs with a `relish mcp` entry' \
-        setup "$agent_dir/setup-yes.json" --phase apply --home "$setup_home"
+        setup "$agent_dir/setup-yes.json" --phase apply --home "$setup_home" --relish "$relish"
     HOME=$setup_home agent_run 'agent setup --yes again' '' "$agent_dir/setup-again.json" \
         agent setup claude-code codex --yes || true
     agent_verdict "$feature" 'running it again changes nothing' \

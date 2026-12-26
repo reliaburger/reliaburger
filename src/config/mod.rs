@@ -12,6 +12,7 @@ pub(crate) mod defaults;
 pub mod env_change;
 pub mod error;
 pub mod fingerprint;
+pub(crate) mod health_lint;
 pub mod job;
 pub mod namespace;
 pub mod node;
@@ -73,6 +74,10 @@ pub struct Config {
     /// field has another name.
     #[serde(rename = "use", default, skip_serializing_if = "BTreeMap::is_empty")]
     pub uses: BTreeMap<String, UseSpec>,
+    /// Failover addresses keyed by name (#2109): a cluster address that one
+    /// ingress node holds at a time.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub address: BTreeMap<String, crate::address::AddressSpec>,
 }
 
 impl Config {
@@ -319,7 +324,10 @@ mod tests {
         let web = &config.app["web"];
         assert_eq!(web.replicas, Replicas::Fixed(3));
         assert!(web.health.is_some());
-        assert_eq!(web.health.as_ref().unwrap().path, "/healthz");
+        assert_eq!(
+            web.health.as_ref().unwrap().path.as_deref(),
+            Some("/healthz")
+        );
         assert!(web.env.get("DATABASE_URL").unwrap().is_encrypted());
         assert!(!web.env.get("NODE_ENV").unwrap().is_encrypted());
 

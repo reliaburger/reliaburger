@@ -703,7 +703,10 @@ mod tests {
                     writer.send_replace(NodeDirectory::default());
                     let _ = done_tx.send(());
                 });
-                if done_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+                // A held borrow blocks the write until this read gives up,
+                // so the bound only has to outlast a thread start on a busy
+                // host (#2955).
+                if done_rx.recv_timeout(Duration::from_secs(10)).is_err() {
                     probe_blocked.store(true, Ordering::SeqCst);
                 }
             }

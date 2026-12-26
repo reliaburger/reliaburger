@@ -20,6 +20,9 @@ use status_snapshot::{STATUS_FRESHNESS_WAIT, STATUS_SNAPSHOT_MAX_AGE};
 async fn status_answers_from_the_snapshot_while_the_loop_is_busy() {
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
     expect_complete(&drain_deploy(&mut agent, replicated("web", 1)).await);
+    // On a paused clock a real connect can lose to its own timeout, so the
+    // app's answer to its TCP check (#634) is delivered rather than probed.
+    answer_probe(&mut agent, &InstanceId("default__web-0".into())).await;
     let reader = agent.status_reader();
     agent.publish_status();
 
@@ -49,7 +52,7 @@ async fn status_answers_from_the_snapshot_while_the_loop_is_busy() {
         "status was answered only after the turn finished"
     );
     assert_eq!(statuses.len(), 1);
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
     let age = statuses[0]
         .status_age_ms
         .expect("the answer didn't carry its age");
@@ -207,7 +210,7 @@ async fn a_slow_liveness_check_does_not_hide_a_pid_that_answered() {
     grill.set_call_delay(MockCall::State, Some(std::time::Duration::from_secs(2)));
     let statuses = agent.get_status().await;
     assert_eq!(statuses[0].pid, Some(4242), "{statuses:?}");
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
     assert!(statuses[0].runtime_unknown, "{statuses:?}");
 }
 
@@ -220,7 +223,7 @@ async fn a_pid_the_runtime_could_not_read_is_unknown_not_absent() {
     grill.set_pid(4242);
     grill.set_fail_pid(true);
     let statuses = agent.get_status().await;
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
     assert_eq!(statuses[0].pid, None);
     assert!(statuses[0].runtime_unknown, "{statuses:?}");
 }

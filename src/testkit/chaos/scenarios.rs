@@ -66,6 +66,7 @@ fn node_request(
     reason: &str,
 ) -> FaultRequest {
     FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type,
@@ -665,9 +666,13 @@ mod tests {
             let target = request.target_node.clone().unwrap_or_default();
             seen.lock().await.push(format!("inject {target}"));
             axum::Json(FaultSummary {
+                author: None,
                 task_index: None,
                 id: 7,
                 fault_type: "node-kill".to_string(),
+                kind: crate::smoker::types::FaultType::NodeKill {
+                    kill_containers: false,
+                },
                 target_service: String::new(),
                 namespace: None,
                 target_instance: None,
@@ -784,10 +789,10 @@ mod tests {
             .next()
             .expect("httpd serves a named directory")
             .trim();
+        let path = health.path.as_deref().expect("an HTTP health check");
         assert!(
-            script.contains(&format!("> {root}{}", health.path)),
-            "{script:?} never writes the {} it is health-checked on",
-            health.path
+            script.contains(&format!("> {root}{path}")),
+            "{script:?} never writes the {path} it is health-checked on"
         );
         for step in script.split(';') {
             let program = step

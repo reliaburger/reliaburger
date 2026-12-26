@@ -39,7 +39,8 @@ release-to-release comparison is the profile
 still below 0.2.8's recording (21,388/s VM baseline, 18.0/s fresh, 9,617/s
 shared and 13,100/s host jobs), as 0.3.1's to 0.3.3's were
 ([#2209](https://github.com/reliaburger/reliaburger/issues/2209)); the 0.3.3
-recording explains why the guest, not Reliaburger, is the likely cause.
+recording explains why the guest, not Reliaburger, is the likely cause, and the
+[same-guest record](../2026-12-22-v0.2.8-v0.3.1-same-guest-job-throughput/README.md) shows it is.
 
 ## Binaries
 

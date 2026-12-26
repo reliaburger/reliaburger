@@ -106,5 +106,5 @@ fn an_image_app_is_refused_on_the_process_runtime_and_a_host_app_still_runs() {
         .iter()
         .find(|instance| instance["app_name"] == "tool")
         .unwrap_or_else(|| panic!("no tool instance in {instances}"));
-    assert_eq!(tool["state"], "running", "{tool}");
+    assert_eq!(tool["state"], "ready", "{tool}");
 }

@@ -622,6 +622,44 @@ pub struct PoolCounters {
     pub start_lag_counts: [AtomicU64; 16],
     /// An ambiguous attempt is waiting for an operator decision.
     pub unknown: std::sync::atomic::AtomicBool,
+    /// Why the attempt behind [`Self::unknown`] has an unknown outcome, the
+    /// first one's reason, so the node's refusal can say it (#3025).
+    unknown_reason: tokio::sync::Mutex<Option<String>>,
+}
+
+/// Most bytes of an unknown outcome's reason a node repeats in every sync.
+const MAX_UNKNOWN_REASON_BYTES: usize = 512;
+
+impl PoolCounters {
+    /// Why the pool holds an unknown outcome, if it does: the first held
+    /// attempt's reason, cut to [`MAX_UNKNOWN_REASON_BYTES`].
+    pub async fn unknown_reason(&self) -> Option<String> {
+        self.unknown_reason.lock().await.clone()
+    }
+
+    /// Hold an attempt's unknown `outcome` for an operator, keeping the
+    /// first reason.
+    async fn hold_unknown(&self, outcome: &AttemptOutcome) {
+        let reason = match outcome {
+            AttemptOutcome::Unknown { reason } => reason.as_str(),
+            _ => "the attempt timed out",
+        };
+        let mut end = reason.len().min(MAX_UNKNOWN_REASON_BYTES);
+        while !reason.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.unknown_reason
+            .lock()
+            .await
+            .get_or_insert_with(|| reason[..end].to_string());
+        self.unknown.store(true, Ordering::Relaxed);
+    }
+
+    /// Forget a held unknown outcome: the leader granted the chunks again.
+    pub async fn clear_unknown(&self) {
+        self.unknown.store(false, Ordering::Relaxed);
+        *self.unknown_reason.lock().await = None;
+    }
 }
 
 /// Launch failures one pool logs per window before it only counts them.
@@ -1045,6 +1083,41 @@ pub fn millisecond_bucket(ms: u32) -> usize {
     (32 - ms.max(1).saturating_sub(1).leading_zeros()).min(15) as usize
 }
 
+/// The reason and verdict Bun logs for an attempt that never launched or
+/// whose outcome is unknown, or `None` for one whose command ran and whose
+/// output says what happened. An unknown outcome is kept nowhere else when
+/// the job doesn't replay it: the run reports "unknown" and its task record
+/// keeps no output, so this line is the only place its reason shows (#3025).
+fn attempt_log_line(
+    outcome: &AttemptOutcome,
+    attempt: u8,
+    max_attempts: u8,
+    replay_unknown: bool,
+) -> Option<(&str, &'static str)> {
+    let retries_left = attempt < max_attempts;
+    match outcome {
+        AttemptOutcome::LaunchFailed { reason } if retries_left => {
+            Some((reason, "launch failed, will retry"))
+        }
+        AttemptOutcome::LaunchFailed { reason } => {
+            Some((reason, "launch failed, no attempts left"))
+        }
+        AttemptOutcome::Refused { reason } => Some((reason, "refused, not retrying")),
+        AttemptOutcome::Unknown { reason } if !replay_unknown => Some((
+            reason,
+            "outcome unknown, held for an operator (replay_unknown is off)",
+        )),
+        AttemptOutcome::Unknown { reason } if retries_left => {
+            Some((reason, "outcome unknown, will retry"))
+        }
+        AttemptOutcome::Unknown { reason } => Some((reason, "outcome unknown, no attempts left")),
+        AttemptOutcome::Exited { .. }
+        | AttemptOutcome::Signalled { .. }
+        | AttemptOutcome::TimedOut
+        | AttemptOutcome::Cancelled => None,
+    }
+}
+
 /// Count why a failed attempt is about to be retried.
 fn count_retry_cause(causes: &mut RetryCauses, failed: &AttemptOutcome) {
     match failed {
@@ -1196,7 +1269,7 @@ impl<R: TaskRunner> TaskAttempts<R> {
                     AttemptOutcome::TimedOut | AttemptOutcome::Unknown { .. }
                 )
             {
-                self.counters.unknown.store(true, Ordering::Relaxed);
+                self.counters.hold_unknown(&result.outcome).await;
                 self.cancel.cancelled().await;
                 return TaskRecord {
                     attempts: attempt,
@@ -1244,17 +1317,18 @@ impl<R: TaskRunner> TaskAttempts<R> {
         }
     }
 
-    /// Say on stderr why an attempt never launched, so the cause outlives
-    /// the run's retained details (#889). Other failures ran the command,
-    /// and their output already says what happened.
+    /// Say on stderr why an attempt never launched, or why its outcome is
+    /// unknown, so the cause outlives the run's retained details (#889,
+    /// #3025). Other failures ran the command, and their output already
+    /// says what happened.
     fn log_launch_failure(&self, index: u32, attempt: u8, outcome: &AttemptOutcome) {
-        let (reason, verdict) = match outcome {
-            AttemptOutcome::LaunchFailed { reason } if attempt < self.work.spec.max_attempts => {
-                (reason, "launch failed, will retry")
-            }
-            AttemptOutcome::LaunchFailed { reason } => (reason, "launch failed, no attempts left"),
-            AttemptOutcome::Refused { reason } => (reason, "refused, not retrying"),
-            _ => return,
+        let Some((reason, verdict)) = attempt_log_line(
+            outcome,
+            attempt,
+            self.work.spec.max_attempts,
+            self.work.replay_unknown,
+        ) else {
+            return;
         };
         let batch = self.work.batch_id;
         match self.launch_log.admit(Instant::now()) {
@@ -1369,6 +1443,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_held_unknown_outcome_keeps_its_reason_for_the_node_to_report() {
+        // #3025: the run ended "unknown" and the node told the leader only
+        // that, so `relish batch status` had no reason to show.
+        for (outcome, expected) in [
+            (
+                AttemptOutcome::Unknown {
+                    reason: "runc state unavailable: permission denied".into(),
+                },
+                "runc state unavailable: permission denied",
+            ),
+            (AttemptOutcome::TimedOut, "the attempt timed out"),
+        ] {
+            let runner = FakeRunner::new(Duration::ZERO, move |_| outcome.clone());
+            let pool = Arc::new(TaskPool::new(Arc::new(runner), fast(1)));
+            let mut work = work(1, 1, 0);
+            work.replay_unknown = false;
+            let cancel = CancellationToken::new();
+            let running = {
+                let pool = pool.clone();
+                let cancel = cancel.clone();
+                tokio::spawn(async move { pool.run_chunk(&work, &cancel).await })
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !pool.counters().unknown.load(Ordering::Relaxed) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                pool.counters().unknown_reason().await.as_deref(),
+                Some(expected)
+            );
+            cancel.cancel();
+            running.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn process_runner_reports_the_exit_code() {
         let runner = ProcessRunner::default();
         let cancel = CancellationToken::new();
@@ -1426,8 +1539,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             trigger.cancel();
         });
+        // Ignoring the cancel, the attempt would last the child's 30 s
+        // (#2955).
         let outcome = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(20),
             runner.run(
                 &invocation("/bin/sh", &["-c", "exec sleep 30"]),
                 Duration::ZERO,
@@ -1451,13 +1566,16 @@ mod tests {
             )
             .await;
         assert_eq!(attempt.outcome, AttemptOutcome::TimedOut);
-        assert!(started.elapsed() < Duration::from_secs(10));
+        // Unkilled, the attempt would last the child's 30 s (#2955).
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[tokio::test]
     async fn process_runner_terminates_on_cancel() {
+        // A grace far longer than the bound below: a runner that waited it
+        // out instead of sending SIGTERM can't pass on a busy host (#2955).
         let runner = ProcessRunner {
-            cancel_grace: Duration::from_secs(5),
+            cancel_grace: Duration::from_secs(60),
         };
         let cancel = CancellationToken::new();
         let trigger = cancel.clone();
@@ -1474,8 +1592,9 @@ mod tests {
             )
             .await;
         assert_eq!(attempt.outcome, AttemptOutcome::Cancelled);
-        // SIGTERM ends `sleep` at once; no need to wait for the grace.
-        assert!(started.elapsed() < Duration::from_secs(4));
+        // SIGTERM ends `sleep` at once; no need to wait for the grace, or
+        // for the child's 30 s.
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[tokio::test]
@@ -1611,11 +1730,17 @@ mod tests {
                 true
             }
             async fn run(&self, _: &TaskInvocation, _: Duration, _: &CancellationToken) -> Attempt {
+                // The runner waits 195 ms before its command starts, then
+                // the command runs for whatever is left. A busy host can wake
+                // the sleep late; that lateness counts as running time, not
+                // waiting, so the wait the pool sees doesn't depend on how
+                // late the timer fired (#2801).
+                let began = Instant::now();
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 Attempt {
                     outcome: AttemptOutcome::Exited { code: 0 },
                     output: CapturedOutput::default(),
-                    ran: Some(Duration::from_millis(5)),
+                    ran: Some(began.elapsed().saturating_sub(Duration::from_millis(195))),
                 }
             }
         }
@@ -2359,6 +2484,66 @@ mod tests {
         assert_eq!(record.attempts, 2);
         let output = record.output.as_ref().unwrap();
         assert_eq!(output.head, b"pull failed on attempt 2\n");
+    }
+
+    #[test]
+    fn an_unknown_outcome_is_logged_with_its_reason() {
+        // #3025: a cron run that ended unknown before its container started
+        // left nothing on stderr, so the tester had no reason to go on.
+        let unknown = AttemptOutcome::Unknown {
+            reason: "runc start failed: exit status 1".to_string(),
+        };
+        assert_eq!(
+            attempt_log_line(&unknown, 1, 3, false),
+            Some((
+                "runc start failed: exit status 1",
+                "outcome unknown, held for an operator (replay_unknown is off)"
+            ))
+        );
+        assert_eq!(
+            attempt_log_line(&unknown, 1, 3, true),
+            Some((
+                "runc start failed: exit status 1",
+                "outcome unknown, will retry"
+            ))
+        );
+        assert_eq!(
+            attempt_log_line(&unknown, 3, 3, true),
+            Some((
+                "runc start failed: exit status 1",
+                "outcome unknown, no attempts left"
+            ))
+        );
+    }
+
+    #[test]
+    fn launch_failures_and_refusals_keep_their_log_lines() {
+        assert_eq!(
+            attempt_log_line(&launch_failed(), 1, 2, false),
+            Some((
+                "registry leader refused proposal: 503",
+                "launch failed, will retry"
+            ))
+        );
+        assert_eq!(
+            attempt_log_line(&launch_failed(), 2, 2, false),
+            Some((
+                "registry leader refused proposal: 503",
+                "launch failed, no attempts left"
+            ))
+        );
+        let refused = AttemptOutcome::Refused {
+            reason: "invalid image reference".to_string(),
+        };
+        assert_eq!(
+            attempt_log_line(&refused, 1, 2, false),
+            Some(("invalid image reference", "refused, not retrying"))
+        );
+        // A command that ran says what happened in its own output.
+        assert_eq!(
+            attempt_log_line(&AttemptOutcome::Exited { code: 1 }, 1, 1, false),
+            None
+        );
     }
 
     #[test]

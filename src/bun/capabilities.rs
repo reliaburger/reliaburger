@@ -105,6 +105,10 @@ pub struct StaticCapabilities {
     /// `[security] spec_redaction`: what the spec read and the deploy
     /// history leave out of an app's env (#2857).
     pub spec_redaction: crate::config::node::SpecRedaction,
+    /// `[metrics] app_scrape_interval_secs`: how often this node scrapes
+    /// its apps. Not reported as a capability; `relish top` widens its
+    /// window to hold three scrapes (#2849). Zero means unknown.
+    pub app_scrape_interval_secs: u64,
 }
 
 /// The subsystems whose presence shows up as `Some(..)` on `ApiState`.
@@ -844,6 +848,7 @@ fn operation_policy(
         OperationPermission::ReadDiagnostics,
         OperationPermission::ProvisionIsolatedWorkloads,
         OperationPermission::InjectWorkloadFaults,
+        OperationPermission::InjectAgentWorkloadFaults,
         OperationPermission::AlterNodeState,
         OperationPermission::SaturateCapacity,
         OperationPermission::ProbeExternalDestination,
@@ -861,6 +866,7 @@ fn operation_policy(
             acknowledgement_required: matches!(
                 operation,
                 OperationPermission::InjectWorkloadFaults
+                    | OperationPermission::InjectAgentWorkloadFaults
                     | OperationPermission::AlterNodeState
                     | OperationPermission::SaturateCapacity
             ),
@@ -1381,7 +1387,9 @@ mod tests {
             Some("cluster-secret"),
             "node-1",
             address,
-            tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+            // A loopback fetch takes milliseconds; a busy host that missed
+            // a 2 s deadline turned the evidence into Unknown (#2955).
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
         )
         .await;
         assert!(matches!(

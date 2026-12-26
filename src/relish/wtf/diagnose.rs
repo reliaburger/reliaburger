@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::WTF_SCHEMA_VERSION;
 use super::model::{
-    ApplicationEvidence, BuildObservation, ClusterEvidence, CorrelatedEvent, CouncilObservation,
-    CpuThrottleObservation, DeployObservation, Evidence, FaultObservation, LogObservation,
+    ApplicationEvidence, BuildObservation, ClusterEvidence, CordonObservation, CorrelatedEvent,
+    CouncilObservation, CpuThrottleObservation, DeployObservation, Evidence, FaultObservation,
+    HealthObservation, LatencyObservation, LogObservation, OrphanRefusalObservation,
     ReplicaObservation, RestartObservation, WtfFinding, WtfInputs, WtfOk, WtfReport, WtfSummary,
     WtfUnknown,
 };
@@ -11,11 +12,19 @@ use super::model::{
 // The thresholds live beside the finding ids they decide, so `relish agent
 // explain` reports the numbers these checks use.
 use super::findings::{
-    BACKUP_STALE_INTERVALS, CERTIFICATE_WARNING_SECONDS, CPU_THROTTLING_HOLD_SECONDS,
-    CPU_THROTTLING_MIN_PERIODS, CPU_THROTTLING_RATE_SECONDS, CPU_THROTTLING_WARNING_PERCENT,
-    CRASHLOOP_RESTARTS, CRASHLOOP_WINDOW_SECONDS, DISK_CRITICAL_PERCENT, DISK_WARNING_PERCENT,
+    ACME_CRITICAL_SECONDS, BACKUP_STALE_INTERVALS, CERTIFICATE_WARNING_SECONDS,
+    CPU_THROTTLING_HOLD_SECONDS, CPU_THROTTLING_MIN_PERIODS, CPU_THROTTLING_RATE_SECONDS,
+    CPU_THROTTLING_WARNING_PERCENT, CRASHLOOP_RESTARTS, CRASHLOOP_WINDOW_SECONDS,
+    DISK_CRITICAL_PERCENT, DISK_WARNING_PERCENT, LATENCY_KNEE_FLOOR_MILLISECONDS,
+    LATENCY_KNEE_LOAD_MULTIPLE, LATENCY_KNEE_MIN_LOAD_PERCENT, LATENCY_KNEE_MIN_MINUTES,
+    LATENCY_KNEE_MIN_REQUESTS, LATENCY_KNEE_RATIO, LATENCY_KNEE_WINDOW_SECONDS,
     RECENT_DEPLOY_SECONDS, STUCK_DEPLOY_SECONDS,
 };
+use crate::cluster::cordon::{CordonReason, NodeCordon};
+use crate::cluster::drain::{Blocker, DrainPhase, DrainStatus};
+use crate::mayo::load::{self, LoadMinute};
+use crate::os::rollout::RolloutHold;
+use crate::smoker::types::FaultType;
 
 /// Diagnose a cluster from an immutable evidence snapshot.
 ///
@@ -40,17 +49,25 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
         check_nodes(inputs, &mut report);
         check_builds(inputs, &mut report);
         check_os(inputs, &mut report);
+        check_runc(inputs, &mut report);
         check_council(inputs, &mut report);
         check_disks(inputs, &mut report);
         check_export_holds(inputs, &mut report);
         check_image_collection(inputs, &mut report);
+        check_orphan_volumes(inputs, &mut report);
+        check_move_fence(inputs, &mut report);
         check_certificates(inputs, &mut report);
         check_registry(inputs, &mut report);
+        check_api_listen(inputs, &mut report);
         check_tokens(inputs, &mut report);
         check_isolation(inputs, &mut report);
         check_gitops(inputs, &mut report);
+        check_acme(inputs, &mut report);
+        check_addresses(inputs, &mut report);
         check_backups(inputs, &mut report);
         check_policies(inputs, &mut report);
+        check_job_waits(inputs, &mut report);
+        check_cordons(inputs, &mut report);
     }
     record_application_unknowns(&inputs.applications, inputs.app.as_deref(), &mut report);
     if let Some(app) = inputs.app.as_deref() {
@@ -63,8 +80,10 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
         );
     }
     check_crashloops(inputs, &mut report);
+    check_orphaned_workloads(inputs, &mut report);
     check_services(inputs, &mut report);
     check_replicas(inputs, &mut report);
+    check_health(inputs, &mut report);
     check_rollouts(inputs, &mut report);
     check_deploys(inputs, &mut report);
     check_alerts(inputs, &mut report);
@@ -72,6 +91,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
     check_faults(inputs, &mut report);
     super::causes::relate_to_dead_nodes(inputs, &mut report);
     super::causes::relate_to_faults(inputs, &mut report);
+    super::causes::relate_to_forced_drains(inputs, &mut report);
     finish(&mut report);
     report
 }
@@ -178,13 +198,24 @@ fn record_cluster_unknowns(evidence: &ClusterEvidence, report: &mut WtfReport) {
         "cluster",
         report,
     );
+    record_unknown(
+        "orphan_volumes",
+        &evidence.orphan_volumes,
+        "cluster",
+        report,
+    );
+    record_unknown("move_fence", &evidence.move_fence, "cluster", report);
     record_unknown("certificates", &evidence.certificates, "cluster", report);
     record_unknown("registry", &evidence.registry, "cluster", report);
     record_unknown("tokens", &evidence.tokens, "cluster", report);
     record_unknown("isolation", &evidence.isolation, "cluster", report);
     record_unknown("gitops", &evidence.gitops, "cluster", report);
+    record_unknown("acme", &evidence.acme, "cluster", report);
+    record_unknown("addresses", &evidence.addresses, "cluster", report);
     record_unknown("policies", &evidence.policies, "cluster", report);
     record_unknown("backups", &evidence.backups, "cluster", report);
+    record_unknown("job_waits", &evidence.job_waits, "cluster", report);
+    record_unknown("cordons", &evidence.cordons, "cluster", report);
 }
 
 fn record_application_unknowns(
@@ -205,6 +236,12 @@ fn record_application_unknowns(
         report,
     );
     record_unknown("recent_logs", &evidence.recent_logs, &resource, report);
+    record_unknown(
+        "orphan_refusals",
+        &evidence.orphan_refusals,
+        &resource,
+        report,
+    );
 }
 
 fn record_unknown<T>(source: &str, evidence: &Evidence<T>, resource: &str, report: &mut WtfReport) {
@@ -432,6 +469,35 @@ fn check_os(inputs: &WtfInputs, report: &mut WtfReport) {
             cause: None,
             strands: Vec::new(),
         }),
+    }
+}
+
+/// Nodes whose runc can miss a fast exec's exit (runc#5208, #2897). The
+/// exec helper answers for a missed exit (#2881), so nothing is broken: the
+/// report says it as a note on an OK row, not as a warning, and a node on
+/// any other runc, or none, adds nothing. One row per affected version.
+fn check_runc(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(builds) = inputs.cluster.builds.value() else {
+        return;
+    };
+    let mut affected: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for build in builds {
+        if let Some(note) = build
+            .runc_version
+            .as_deref()
+            .and_then(crate::grill::runc_version::fast_exec_exit_note)
+        {
+            affected
+                .entry(note)
+                .or_default()
+                .push(build.node_id.as_str());
+        }
+    }
+    for (note, nodes) in affected {
+        report.ok.push(WtfOk {
+            id: "runc".to_string(),
+            description: format!("{}: {note}", nodes.join(", ")),
+        });
     }
 }
 
@@ -816,6 +882,76 @@ fn check_crashloops(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
+/// A host workload whose process owner died, and that Bun couldn't stop
+/// (#3102), still runs with nothing to supervise, stop or restart it.
+/// Only a person on the node can, so the finding says what to kill there.
+fn check_orphaned_workloads(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(refusals) = inputs.applications.orphan_refusals.value() else {
+        return;
+    };
+    let mut found = false;
+    for refusal in refusals
+        .iter()
+        .filter(|refusal| app_matches(inputs.app.as_deref(), &refusal.app))
+    {
+        found = true;
+        let OrphanRefusalObservation {
+            node,
+            app,
+            namespace,
+            instance,
+            process_group,
+            refusal: reason,
+            timestamp,
+        } = refusal;
+        let suggestion = match process_group {
+            Some(group) => format!(
+                "on node {node}, check process group {group} is {instance}'s workload \
+                 (`ps -o pid,args -g {group}`), then stop it by hand: `sudo kill -TERM -- \
+                 -{group}`, and `sudo kill -KILL -- -{group}` if anything is left; Bun \
+                 then retires the launch and starts the instance again"
+            ),
+            None => format!(
+                "on node {node}, find {instance}'s workload processes (`relish events \
+                 --app {app}` has the event) and stop them by hand; Bun then retires the \
+                 launch and starts the instance again"
+            ),
+        };
+        let group = process_group.map_or_else(|| "?".to_string(), |group| group.to_string());
+        report.critical.push(WtfFinding {
+            id: "orphaned-workload-refused".to_string(),
+            title: format!(
+                "instance {instance} on node {node} runs with no process owner, and Bun can't stop it"
+            ),
+            details: vec![
+                format!("Bun refused to stop it: {reason}"),
+                format!(
+                    "its process group {group} still runs, unsupervised: nothing restarts, \
+                     stops or limits it, and the instance can't start again until it's gone"
+                ),
+            ],
+            suggestion,
+            correlated_events: vec![CorrelatedEvent {
+                timestamp: *timestamp,
+                kind: "orphaned-workload".to_string(),
+                message: format!("{instance}: refused: {reason}"),
+            }],
+            affected_resource: app_resource(app, namespace),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+    if !found {
+        report.ok.push(WtfOk {
+            id: "orphaned-workloads".to_string(),
+            description: with_caveat(
+                "no node holds a host workload it couldn't stop after its owner died",
+                inputs.applications.orphan_refusals.caveat(),
+            ),
+        });
+    }
+}
+
 fn recent_deploy<'a>(
     inputs: &'a WtfInputs,
     app: &str,
@@ -1039,6 +1175,75 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
                 strands: Vec::new(),
             });
         }
+        // #1315: the app runs, but a sidecar beside it keeps dying, so
+        // whatever it does for the app (a proxy, a log shipper) keeps
+        // stopping.
+        if let Some(worst) = app
+            .crashing_sidecars
+            .iter()
+            .max_by_key(|sidecar| sidecar.restart_count)
+        {
+            found = true;
+            report.warnings.push(WtfFinding {
+                id: "sidecar-crash-loop".to_string(),
+                title: format!(
+                    "app {}/{} runs with a sidecar that keeps crashing: {} restarted {} times",
+                    app.app, app.namespace, worst.sidecar, worst.restart_count
+                ),
+                details: app
+                    .crashing_sidecars
+                    .iter()
+                    .map(|sidecar| {
+                        format!(
+                            "{} on {}: {} after {} restarts",
+                            sidecar.sidecar, sidecar.node, sidecar.state, sidecar.restart_count
+                        )
+                    })
+                    .collect(),
+                suggestion: format!(
+                    "check the sidecar's image, command and env with `relish apps {} --spec`, \
+                     fix what makes it exit, and apply the app again",
+                    app.app
+                ),
+                correlated_events: Vec::new(),
+                affected_resource: app_resource(&app.app, &app.namespace),
+                cause: None,
+                strands: Vec::new(),
+            });
+        }
+        // #1315: a sidecar that's down short of a crash loop, failing its
+        // own health check or restarting, which `relish status` warns
+        // about (maintainer, 19 Dec 2026).
+        if let Some(first) = app.down_sidecars.first() {
+            found = true;
+            report.warnings.push(WtfFinding {
+                id: "sidecar-down".to_string(),
+                title: format!(
+                    "app {}/{} runs with a sidecar that's down: {} is {}",
+                    app.app, app.namespace, first.sidecar, first.state
+                ),
+                details: app
+                    .down_sidecars
+                    .iter()
+                    .map(|sidecar| {
+                        format!(
+                            "{} on {}: {} after {} restarts",
+                            sidecar.sidecar, sidecar.node, sidecar.state, sidecar.restart_count
+                        )
+                    })
+                    .collect(),
+                suggestion: format!(
+                    "`relish apps {} --instances` lists each sidecar under its instance; a \
+                     not-ready one fails its own health check, and `relish logs {}` and \
+                     `relish apps {} --spec` show why",
+                    app.app, app.app, app.app
+                ),
+                correlated_events: Vec::new(),
+                affected_resource: app_resource(&app.app, &app.namespace),
+                cause: None,
+                strands: Vec::new(),
+            });
+        }
         // #2862: a dead node cut off from the cluster may still answer
         // `wtf` directly and report the replica its own Bun restarted. The
         // cluster has given up on that node, so the replica isn't one the
@@ -1213,6 +1418,114 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
 /// leader holds the other nodes on the previous spec and won't try the
 /// failed one again, so nothing changes until the operator applies a
 /// different spec: a warning that says so, and how.
+/// The `health` check (#634): instances a node gave up on as never ready,
+/// instances flapping between ready and not ready without a restart (the
+/// case withdraw-early-restart-late keeps quiet), and, as a note, instances
+/// past half their startup window. With none of those there's no row.
+fn check_health(inputs: &WtfInputs, report: &mut WtfReport) {
+    use crate::bun::health::{FLAPPING_WITHDRAWALS_PER_HOUR, HealthPhase};
+    let Some(apps) = inputs.applications.replicas.value() else {
+        return;
+    };
+    for app in apps
+        .iter()
+        .filter(|app| app_matches(inputs.app.as_deref(), &app.app))
+    {
+        let resource = app_resource(&app.app, &app.namespace);
+        if !app.never_ready.is_empty() {
+            report.warnings.push(WtfFinding {
+                id: "never-ready".to_string(),
+                title: format!(
+                    "app {}/{} has {} instance(s) given up as never ready",
+                    app.app,
+                    app.namespace,
+                    app.never_ready.len()
+                ),
+                details: app
+                    .never_ready
+                    .iter()
+                    .map(|given_up| {
+                        format!(
+                            "{} on {}: {}",
+                            given_up.instance, given_up.node, given_up.reason
+                        )
+                    })
+                    .collect(),
+                suggestion: format!(
+                    "the same check fails the same way after every restart, so the node \
+                     stopped trying: run `relish agent explain --restart {}` for the probe and its \
+                     error, fix the check's path, port or command (or give a slow starter \
+                     a longer startup_timeout) and apply again",
+                    app.never_ready[0].instance
+                ),
+                correlated_events: Vec::new(),
+                affected_resource: resource.clone(),
+                cause: None,
+                strands: Vec::new(),
+            });
+        }
+        let flapping: Vec<&HealthObservation> = app
+            .health
+            .iter()
+            .filter(|seen| seen.health.withdrawals_last_hour >= FLAPPING_WITHDRAWALS_PER_HOUR)
+            .collect();
+        if let Some(first) = flapping.first() {
+            report.warnings.push(WtfFinding {
+                id: "health-flapping".to_string(),
+                title: format!(
+                    "app {}/{} has {} instance(s) flipping between ready and not ready",
+                    app.app,
+                    app.namespace,
+                    flapping.len()
+                ),
+                details: flapping
+                    .iter()
+                    .map(|seen| {
+                        format!(
+                            "{} on {}: withdrawn {} times in the last hour without a restart; \
+                             now {} ({})",
+                            seen.instance,
+                            seen.node,
+                            seen.health.withdrawals_last_hour,
+                            seen.health.describe(),
+                            seen.health.probe
+                        )
+                    })
+                    .collect(),
+                suggestion: format!(
+                    "each flip withdraws and restores {}'s traffic, so its clients see refused \
+                     connections; check what its probe depends on (a slow dependency, CPU \
+                     throttling), give the check a longer timeout, or raise threshold_healthy \
+                     so one lucky pass doesn't put it back",
+                    first.instance
+                ),
+                correlated_events: Vec::new(),
+                affected_resource: resource.clone(),
+                cause: None,
+                strands: Vec::new(),
+            });
+        }
+        for seen in app.health.iter().filter(|seen| {
+            seen.health.phase == HealthPhase::Starting
+                && match (seen.health.for_seconds, seen.health.limit_seconds) {
+                    (Some(elapsed), Some(limit)) => elapsed.saturating_mul(2) > limit,
+                    _ => false,
+                }
+        }) {
+            report.ok.push(WtfOk {
+                id: "health".to_string(),
+                description: format!(
+                    "{} on {} is still starting, past half its window: {} ({})",
+                    seen.instance,
+                    seen.node,
+                    seen.health.describe(),
+                    seen.health.probe
+                ),
+            });
+        }
+    }
+}
+
 fn check_rollouts(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(apps) = inputs.applications.replicas.value() else {
         return;
@@ -1221,6 +1534,9 @@ fn check_rollouts(inputs: &WtfInputs, report: &mut WtfReport) {
         .iter()
         .filter(|app| app_matches(inputs.app.as_deref(), &app.app))
     {
+        for wait in &app.rollout_waiting_on {
+            report.warnings.push(rollout_waiting_finding(app, wait));
+        }
         let Some(failure) = &app.rollout_failed else {
             continue;
         };
@@ -1241,6 +1557,76 @@ fn check_rollouts(inputs: &WtfInputs, report: &mut WtfReport) {
             cause: None,
             strands: Vec::new(),
         });
+    }
+}
+
+/// #3082: a node out of the cluster holds a step of an app's rollout, and
+/// with it part of the rollout's budget, so the rest of the rollout waits
+/// on it until it comes back or leaves the placement.
+fn rollout_waiting_finding(
+    app: &ReplicaObservation,
+    wait: &crate::cluster::rollout::RolloutWait,
+) -> WtfFinding {
+    let node = &wait.node;
+    if wait.reason == crate::cluster::rollout::RolloutWaitReason::Drain {
+        // #3098: a node a drain is emptying of the app gets no rollout
+        // step, so the rollout completes once its replicas have moved.
+        return WtfFinding {
+            id: "rollout-waiting-for-drain".to_string(),
+            title: format!(
+                "app {}/{}'s rollout {} waits for the drain of {node}",
+                app.app, app.namespace, wait.rollout
+            ),
+            details: vec![format!(
+                "{node} is being drained (since {}), so the rollout doesn't roll its \
+                 replicas in place: each reaches the new version when its replacement \
+                 starts on another node, and the rollout completes once they've moved",
+                crate::relish::commands::rfc3339(wait.granted_at_unix_ms / 1000)
+                    .unwrap_or_else(|| "earlier".to_string())
+            )],
+            // #661: whose drain it waits for says what ends it.
+            suggestion: match &wait.os_rollout {
+                None => format!(
+                    "`relish drain status {node}` says what the drain still waits for; \
+                     `relish uncordon {node}` ends it, and the rollout then rolls the \
+                     replicas where they are"
+                ),
+                Some(rollout_id) => format!(
+                    "`relish drain status {node}` says what the drain still waits for and \
+                     what OS rollout {rollout_id}, whose drain it is, does next; the drain \
+                     ends when that rollout lets go of {node} (after its reboot, if its \
+                     update fails, or with `relish os abort`), and the app's rollout then \
+                     rolls the replicas still there where they are"
+                ),
+            },
+            correlated_events: Vec::new(),
+            affected_resource: app_resource(&app.app, &app.namespace),
+            cause: None,
+            strands: Vec::new(),
+        };
+    }
+    WtfFinding {
+        id: "rollout-waiting".to_string(),
+        title: format!(
+            "app {}/{}'s rollout {} waits on {node}, which is out of the cluster",
+            app.app, app.namespace, wait.rollout
+        ),
+        details: vec![format!(
+            "{node} holds a step of the rollout, granted {}, and with it part of the \
+             rollout's budget; the rest of the rollout waits until {node} reports again or \
+             its replicas move",
+            crate::relish::commands::rfc3339(wait.granted_at_unix_ms / 1000)
+                .unwrap_or_else(|| "earlier".to_string())
+        )],
+        suggestion: format!(
+            "bring {node} back (start bun, or the machine) and the rollout carries on; if \
+             {node} is gone for good, `relish decommission-node {node} --workloads-stopped \
+             --reason <why>` retires it, its replicas move and the step ends"
+        ),
+        correlated_events: Vec::new(),
+        affected_resource: app_resource(&app.app, &app.namespace),
+        cause: None,
+        strands: Vec::new(),
     }
 }
 
@@ -1490,33 +1876,45 @@ pub(super) fn fault_apps(fault: &FaultObservation) -> Vec<String> {
 pub(super) fn fault_effect(fault: &FaultObservation) -> String {
     let id = fault.id;
     let target = fault.target_app.as_deref().unwrap_or(&fault.target);
-    let mut words = fault.fault_type.split_whitespace();
-    let kind = words.next().unwrap_or_default();
-    let amount = words.next().unwrap_or_default();
     let calls = match &fault.source_app {
         Some(source) => format!("calls from {source} to {target}"),
         None => format!("calls to {target}"),
     };
-    match kind {
-        "delay" => format!(
-            "{calls} are delayed {} by fault {id}",
-            amount.replace("ms", " ms")
+    // Read from the fault's type as data, never from its display text,
+    // which is free to change (#2353).
+    match &fault.kind {
+        FaultType::Delay { delay_ns, .. } => format!(
+            "{calls} are delayed {} ms by fault {id}",
+            delay_ns / 1_000_000
         ),
-        "partition" => format!("{calls} are blocked by fault {id}"),
-        "drop" => format!("{amount} of connections to {target} are dropped by fault {id}"),
-        "dns" => format!("{target}'s name doesn't resolve (NXDOMAIN) because of fault {id}"),
-        "bandwidth" => format!("traffic to {target} is limited to {amount} by fault {id}"),
-        "kill" => format!("{target}'s instances were killed by fault {id}"),
-        "pause" => format!("{target} is paused by fault {id}"),
-        "cpu" => format!(
-            "{target}'s CPU is stressed ({}) by fault {id}",
-            fault.fault_type
+        FaultType::Partition { .. } => format!("{calls} are blocked by fault {id}"),
+        FaultType::Drop { probability } => {
+            format!("{probability}% of connections to {target} are dropped by fault {id}")
+        }
+        FaultType::DnsNxdomain => {
+            format!("{target}'s name doesn't resolve (NXDOMAIN) because of fault {id}")
+        }
+        FaultType::Bandwidth { bytes_per_sec } => format!(
+            "traffic to {target} is limited to {}mbps by fault {id}",
+            bytes_per_sec * 8 / 1_000_000
         ),
-        "memory" => format!(
+        FaultType::Kill { .. } => format!("{target}'s instances were killed by fault {id}"),
+        FaultType::Pause => format!("{target} is paused by fault {id}"),
+        FaultType::CpuStress { .. } => {
+            format!("{target}'s CPU is stressed ({}) by fault {id}", fault.kind)
+        }
+        FaultType::MemoryPressure { .. } => format!(
             "{target} is under memory pressure ({}) by fault {id}",
-            fault.fault_type
+            fault.kind
         ),
-        _ => format!("fault {id} ({}) acts on {target}", fault.fault_type),
+        FaultType::CouncilPartition { .. }
+        | FaultType::DiskIoThrottle { .. }
+        | FaultType::Resume
+        | FaultType::NodeDrain
+        | FaultType::NodeKill { .. }
+        | FaultType::NodePressure { .. } => {
+            format!("fault {id} ({}) acts on {target}", fault.kind)
+        }
     }
 }
 
@@ -1707,6 +2105,121 @@ fn check_image_collection(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
+/// A managed volume no app claims holds disk on its node until someone
+/// removes it, and nothing else ever will (#2121). It may be data someone
+/// meant to keep, so it's a warning with the command, not a removal.
+fn check_orphan_volumes(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(volumes) = inputs.cluster.orphan_volumes.value() else {
+        return;
+    };
+    for volume in volumes {
+        let size = crate::units::format_bytes(volume.disk_bytes);
+        let remove = format!(
+            "relish volumes delete {} {} -n {} --node {}",
+            volume.app, volume.path, volume.namespace, volume.node_id
+        );
+        let (title, suggestion) = if volume.removing {
+            (
+                format!(
+                    "volume {} of {}/{} on node {} is part-way through removal ({size})",
+                    volume.path, volume.namespace, volume.app, volume.node_id
+                ),
+                format!("run `{remove}` again to finish removing it"),
+            )
+        } else {
+            (
+                format!(
+                    "volume {} of {}/{} on node {} belongs to no app ({size})",
+                    volume.path, volume.namespace, volume.app, volume.node_id
+                ),
+                format!(
+                    "if nothing needs its data, remove it with `{remove}`; that can't be \
+                     undone, so copy or snapshot anything you want first"
+                ),
+            )
+        };
+        report.warnings.push(WtfFinding {
+            id: "volume-orphaned".to_string(),
+            title,
+            details: vec![
+                volume.reason.clone(),
+                format!(
+                    "it holds {} bytes on {}, which nothing frees until it's removed",
+                    volume.disk_bytes, volume.node_id
+                ),
+            ],
+            suggestion,
+            correlated_events: Vec::new(),
+            affected_resource: format!("node.{}", volume.node_id),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+}
+
+/// A node whose move fence keeps its placement reconciler from acting
+/// (#3099 review F1). An unreadable fence stops the node acting on any
+/// placement until the file reads, so that's critical. Answers naming a
+/// council the fence has left are skipped for about a minute before the
+/// node follows that council, so that's a warning that clears itself.
+fn check_move_fence(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(nodes) = inputs.cluster.move_fence.value() else {
+        return;
+    };
+    for node in nodes {
+        let blocked_for = inputs.collected_at.saturating_sub(node.since);
+        let (title, why, suggestion, critical) = match node.problem {
+            crate::moves::fence::FenceProblem::Unreadable => (
+                format!(
+                    "node {} can't read its move fence, so it acts on no placement",
+                    node.node_id
+                ),
+                "reading the fence as empty could start a replica the node gave up in a move, \
+                 so the node starts, stops and retires nothing until it reads",
+                format!(
+                    "node {}'s Bun log names the error (`cannot load the move fence`). Fix or \
+                     restore `move-fence.json` in its state directory; move it aside only if \
+                     the node runs no replica a move took away from it",
+                    node.node_id
+                ),
+                true,
+            ),
+            crate::moves::fence::FenceProblem::StaleCouncil => (
+                format!(
+                    "node {} skips the leader's answers: they name a council its move fence \
+                     has left",
+                    node.node_id
+                ),
+                "an answer from older council state (a new leader catching up) clears in \
+                 seconds; after a minute in a row the node follows that council anyway and \
+                 drops its fence",
+                format!(
+                    "wait a minute. If it persists, check `relish council status` for a split \
+                     recovery; to follow the current council at once, stop Bun on node {} and \
+                     move `move-fence.json` in its state directory aside",
+                    node.node_id
+                ),
+                false,
+            ),
+        };
+        let finding = WtfFinding {
+            id: "move-fence-blocked".to_string(),
+            title,
+            details: vec![format!("{why}; it has for {blocked_for} s")],
+            suggestion,
+            correlated_events: Vec::new(),
+            affected_resource: format!("node.{}", node.node_id),
+            cause: None,
+            strands: Vec::new(),
+        };
+        if critical {
+            report.critical.push(finding);
+        } else {
+            report.warnings.push(finding);
+        }
+    }
+}
+
 /// Periods, throttled periods and throttled seconds over the rate window
 /// that ends with the minute `end`, from `minutes` of one or more
 /// instances.
@@ -1862,6 +2375,300 @@ fn check_cpu_throttling(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
+/// Where an app's latency took off (#2849): its busiest rate band against
+/// the quieter half of its minutes.
+#[derive(Debug, Clone, PartialEq)]
+struct LatencyKnee {
+    /// The busiest band's rates, requests per second.
+    top_low: f64,
+    top_high: f64,
+    /// Whole minutes in the busiest band.
+    top_minutes: usize,
+    /// p99 of every request in the busiest band.
+    top_p99: f64,
+    /// Mean rate of the quieter half of the minutes.
+    base_rate: f64,
+    /// p99 of every request in the quieter half.
+    base_p99: f64,
+}
+
+/// p99 below which the busiest band isn't judged, in the histogram's own
+/// unit by its name; `None` for a histogram in neither seconds nor
+/// milliseconds, which isn't judged at all.
+fn latency_floor(metric: &str) -> Option<f64> {
+    let floor = LATENCY_KNEE_FLOOR_MILLISECONDS as f64;
+    if metric.ends_with("_seconds") {
+        Some(floor / 1000.0)
+    } else if metric.ends_with("_milliseconds") || metric.ends_with("_ms") {
+        Some(floor)
+    } else {
+        None
+    }
+}
+
+/// A knee in `minutes` of one app's latency histogram, or `None`.
+///
+/// The minutes that saw requests are grouped into [`load::LOAD_BANDS`]
+/// rate bands of equal width, and the busiest band, which must hold
+/// [`LATENCY_KNEE_MIN_MINUTES`], is compared with the quieter half of the
+/// minutes (those below the median rate, outside the busiest band). It's
+/// a knee when the busiest band's rate is at least
+/// [`LATENCY_KNEE_MIN_LOAD_PERCENT`] of the quieter half's, its p99 is at
+/// least `floor` and [`LATENCY_KNEE_RATIO`] times the quieter half's, and
+/// p99 rose at least [`LATENCY_KNEE_LOAD_MULTIPLE`] times as much as the
+/// rate did: a steady load has one band and no knee, and latency that
+/// grows in step with load is a capacity trend, not a knee.
+fn latency_knee(minutes: &[LoadMinute], floor: f64) -> Option<LatencyKnee> {
+    let bands = load::band_members(minutes, load::LOAD_BANDS);
+    if bands.len() < 2 {
+        return None;
+    }
+    let top = bands.last()?;
+    if top.len() < LATENCY_KNEE_MIN_MINUTES {
+        return None;
+    }
+    let top_low = top
+        .iter()
+        .map(|minute| minute.requests_per_second())
+        .reduce(f64::min)?;
+    let top_high = top
+        .iter()
+        .map(|minute| minute.requests_per_second())
+        .reduce(f64::max)?;
+    let mut busy: Vec<&LoadMinute> = bands.iter().flatten().copied().collect();
+    busy.sort_by(|left, right| {
+        left.requests_per_second()
+            .total_cmp(&right.requests_per_second())
+    });
+    let base: Vec<&LoadMinute> = busy[..busy.len() / 2]
+        .iter()
+        .copied()
+        .filter(|minute| minute.requests_per_second() < top_low)
+        .collect();
+    let top_buckets = load::merged(top);
+    let base_buckets = load::merged(&base);
+    let enough = |buckets: &[crate::mayo::series::Bucket]| {
+        load::observations(buckets) >= LATENCY_KNEE_MIN_REQUESTS as f64
+    };
+    if base.len() < LATENCY_KNEE_MIN_MINUTES || !enough(&top_buckets) || !enough(&base_buckets) {
+        return None;
+    }
+    let top_rate = load::mean_rate(top);
+    let base_rate = load::mean_rate(&base);
+    if top_rate * 100.0 < base_rate * LATENCY_KNEE_MIN_LOAD_PERCENT as f64 {
+        return None;
+    }
+    let top_p99 = crate::mayo::series::histogram_quantile(0.99, &top_buckets)?;
+    let base_p99 = crate::mayo::series::histogram_quantile(0.99, &base_buckets)?;
+    if top_p99 < floor {
+        return None;
+    }
+    // A base p99 of zero (every request in a bucket bounded at zero) makes
+    // any slower top a knee.
+    let latency_rise = if base_p99 > 0.0 {
+        top_p99 / base_p99
+    } else {
+        f64::INFINITY
+    };
+    let load_rise = top_rate / base_rate;
+    if latency_rise < LATENCY_KNEE_RATIO as f64
+        || latency_rise < LATENCY_KNEE_LOAD_MULTIPLE as f64 * load_rise
+    {
+        return None;
+    }
+    Some(LatencyKnee {
+        top_low,
+        top_high,
+        top_minutes: top.len(),
+        top_p99,
+        base_rate,
+        base_p99,
+    })
+}
+
+/// The `latency` check (#2849): latency that rises with load. Each app's
+/// stored latency histogram over the last twenty minutes, its instances
+/// added up minute by minute, is judged by [`latency_knee`]. A warning at
+/// most: a slow peak hurts, but an app that answers slowly still answers,
+/// and when it stops, its health checks and alerts are findings of their
+/// own.
+///
+/// `relish wtf` collects the histograms with the rest of each node's
+/// diagnostics ([`super::collect_with_latency`]) and adds this check to
+/// the report [`diagnose`] made, as it adds [`check_environment`]. They
+/// travel beside [`WtfInputs`] rather than in it so the evidence shape
+/// that agent tools build stays as it is.
+pub fn check_latency(
+    report: &mut WtfReport,
+    inputs: &WtfInputs,
+    latency: &Evidence<Vec<LatencyObservation>>,
+) {
+    let resource = inputs
+        .app
+        .as_deref()
+        .map_or_else(|| "cluster".to_string(), |name| format!("app.{name}"));
+    record_unknown("latency", latency, &resource, report);
+    check_latency_knee(inputs, latency, report);
+    finish(report);
+}
+
+/// One app's latency over the last [`LATENCY_KNEE_WINDOW_SECONDS`]: its
+/// instances' latency histograms added up minute by minute, whole minutes
+/// only (#2849).
+#[derive(Debug)]
+pub struct AppLatency<'a> {
+    /// Application name.
+    pub app: &'a str,
+    /// Application namespace.
+    pub namespace: &'a str,
+    /// The histogram read, by its base name.
+    pub metric: &'a str,
+    /// The window's whole minutes, oldest first.
+    pub minutes: Vec<LoadMinute>,
+}
+
+/// Each app's latency from `observations`, the apps `inputs` asks about
+/// only, sorted by namespace and app. `relish wtf` judges these for a
+/// knee and `relish agent context` shows their newest minute.
+pub fn app_latencies<'a>(
+    inputs: &WtfInputs,
+    observations: &'a [LatencyObservation],
+) -> Vec<AppLatency<'a>> {
+    let mut apps: BTreeMap<(&str, &str), Vec<&LatencyObservation>> = BTreeMap::new();
+    for observation in observations
+        .iter()
+        .filter(|item| app_matches(inputs.app.as_deref(), &item.app))
+    {
+        apps.entry((observation.namespace.as_str(), observation.app.as_str()))
+            .or_default()
+            .push(observation);
+    }
+    let start = inputs
+        .collected_at
+        .saturating_sub(LATENCY_KNEE_WINDOW_SECONDS);
+    apps.into_iter()
+        .map(|((namespace, app), instances)| {
+            // Every instance of an app exports the same histogram; one
+            // that doesn't (mid-deploy) is left out rather than mixed in.
+            let metric = instances[0].metric.as_str();
+            let minutes = load::whole_minutes(
+                load::merge_minutes(
+                    instances
+                        .iter()
+                        .filter(|item| item.metric == metric)
+                        .flat_map(|item| {
+                            crate::bun::diagnostics::load_minutes(&item.bounds, &item.minutes)
+                        }),
+                ),
+                start,
+                inputs.collected_at,
+            );
+            AppLatency {
+                app,
+                namespace,
+                metric,
+                minutes,
+            }
+        })
+        .collect()
+}
+
+fn check_latency_knee(
+    inputs: &WtfInputs,
+    latency: &Evidence<Vec<LatencyObservation>>,
+    report: &mut WtfReport,
+) {
+    let Some(observations) = latency.value() else {
+        return;
+    };
+    let window = crate::bun::summary::verdict::span(LATENCY_KNEE_WINDOW_SECONDS * 1000);
+    let mut judged = 0;
+    let mut found = false;
+    for AppLatency {
+        app,
+        namespace,
+        metric,
+        minutes,
+    } in app_latencies(inputs, observations)
+    {
+        let Some(floor) = latency_floor(metric) else {
+            continue;
+        };
+        judged += 1;
+        let Some(knee) = latency_knee(&minutes, floor) else {
+            continue;
+        };
+        found = true;
+        let format_latency =
+            |value: f64| crate::relish::metrics_cmd::format_observation(metric, value);
+        let format_rate = crate::relish::metrics_cmd::format_rate;
+        let rise = knee.top_p99 / knee.base_p99;
+        let rise = if rise.is_finite() {
+            format!("{rise:.0}x")
+        } else {
+            "far above".to_string()
+        };
+        let mut details = vec![format!(
+            "{metric} over the last {window}: {} whole minutes at {}-{} req/s had p99 {}; the \
+             quieter half of the minutes, {} req/s on average, had p99 {}",
+            knee.top_minutes,
+            format_rate(knee.top_low),
+            format_rate(knee.top_high),
+            format_latency(knee.top_p99),
+            format_rate(knee.base_rate),
+            format_latency(knee.base_p99),
+        )];
+        details.extend(
+            load::load_bands(&minutes, load::LOAD_BANDS, &[0.99])
+                .iter()
+                .filter(|band| band.minutes > 0)
+                .map(|band| {
+                    format!(
+                        "{}-{} req/s: {} minutes, p99 {}",
+                        format_rate(band.low),
+                        format_rate(band.high),
+                        band.minutes,
+                        band.quantiles[0]
+                            .value
+                            .map_or_else(|| "-".to_string(), format_latency)
+                    )
+                }),
+        );
+        report.warnings.push(WtfFinding {
+            id: "latency-knee".to_string(),
+            title: format!(
+                "{app} p99 rose to {} at {} req/s and up, {rise} its {} at {} req/s",
+                format_latency(knee.top_p99),
+                format_rate(knee.top_low),
+                format_latency(knee.base_p99),
+                format_rate(knee.base_rate),
+            ),
+            details,
+            suggestion: format!(
+                "{app} slows down past about {} req/s: look for what saturates there (CPU \
+                 throttling, a connection or thread pool, a downstream it calls), or add \
+                 replicas so each instance stays below it; `relish metrics {app} --by-load` \
+                 shows the bands",
+                format_rate(knee.top_low)
+            ),
+            correlated_events: Vec::new(),
+            affected_resource: app_resource(app, namespace),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+    // With no latency histogram there's nothing to vouch for, so no row.
+    if !found && judged > 0 {
+        report.ok.push(WtfOk {
+            id: "latency".to_string(),
+            description: format!(
+                "no application's p99 took off at its busiest request rates in the last \
+                 {window} ({judged} with a latency histogram)"
+            ),
+        });
+    }
+}
+
 fn check_certificates(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(certificates) = inputs.cluster.certificates.value() else {
         return;
@@ -1955,8 +2762,10 @@ fn check_certificates(inputs: &WtfInputs, report: &mut WtfReport) {
 ///
 /// Admin tokens are exempt from the default lifetime (F05 decision 6), so
 /// age is the only nudge they get. The tokens `relish mcp` makes are left
-/// out: they live a day and it renews them itself.
+/// out: they live a day and it renews them itself. So is an agent token's
+/// near expiry: it lives an hour or a day by design.
 fn check_tokens(inputs: &WtfInputs, report: &mut WtfReport) {
+    use crate::sesame::types::TokenKind;
     let Some(tokens) = inputs.cluster.tokens.value() else {
         return;
     };
@@ -1986,7 +2795,8 @@ fn check_tokens(inputs: &WtfInputs, report: &mut WtfReport) {
                 cause: None,
                 strands: Vec::new(),
             }),
-            Some(at) if at <= horizon => Some(WtfFinding {
+            // Agent tokens are short-lived on purpose (#2557).
+            Some(at) if at <= horizon && token.kind != TokenKind::Agent => Some(WtfFinding {
                 id: "token-expiring".to_string(),
                 title: format!("API token {} expires soon", token.name),
                 details: vec![format!(
@@ -2151,6 +2961,42 @@ fn check_registry(inputs: &WtfInputs, report: &mut WtfReport) {
     });
 }
 
+/// A node whose API listener doesn't cover its advertise address (#3032).
+/// Peers and the node's own image pulls call its API at the advertise
+/// address, so all of them fail until it listens there.
+fn check_api_listen(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(registries) = inputs.cluster.registry.value() else {
+        return;
+    };
+    for registry in registries {
+        let Some(mismatch) = registry.api_listen_mismatch else {
+            continue;
+        };
+        report.warnings.push(WtfFinding {
+            id: "api-listen-misses-advertise".to_string(),
+            title: format!(
+                "node {}'s API listens on {}, not at its advertise address {}",
+                registry.node_id, mismatch.listen, mismatch.advertised
+            ),
+            details: vec![
+                "other nodes, and this node's own image pulls, call the API at the \
+                 advertise address, so they fail"
+                    .to_string(),
+            ],
+            suggestion: format!(
+                "restart Bun with --listen {} (or --listen {}); a first node stays on \
+                 loopback only until its first API token exists",
+                mismatch.suggested_listen(),
+                mismatch.advertised
+            ),
+            correlated_events: Vec::new(),
+            affected_resource: format!("node.{}", registry.node_id),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+}
+
 /// With more than one namespace, every node must keep them apart. A node
 /// without the eBPF data path lets any namespace reach any other, and
 /// refuses `allow_from`, so the tenant boundary doesn't exist there.
@@ -2262,6 +3108,304 @@ fn check_gitops(inputs: &WtfInputs, report: &mut WtfReport) {
                 .to_string(),
         });
     }
+}
+
+/// Certificates for `tls = "acme"` routes (#1667). A host with no
+/// certificate whose last order failed is critical: its clients get the
+/// cluster CA's certificate. So is a certificate with
+/// [`ACME_CRITICAL_SECONDS`] or less left. One that passed its renewal
+/// point a third of its remaining life ago warns: the leader renews at
+/// that point, so by then something is stopping it.
+fn check_acme(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(acme) = inputs.cluster.acme.value() else {
+        return;
+    };
+    let now = i64::try_from(inputs.collected_at).unwrap_or(i64::MAX);
+    let last_error = |host: &crate::wrapper::acme::status::AcmeHostReport| {
+        host.failing.as_ref().map(|failing| {
+            format!(
+                "the last order failed ({} in a row): {}",
+                failing.failures, failing.last_error
+            )
+        })
+    };
+    let mut found = false;
+    let mut routed = 0;
+    if let Some(failing) = &acme.account_failing
+        && acme.hosts.iter().any(|host| host.routed)
+    {
+        found = true;
+        report.critical.push(WtfFinding {
+            id: "acme-no-account".to_string(),
+            title: "the cluster has no account with its ACME CA".to_string(),
+            details: vec![format!(
+                "creating or opening it failed {} time(s) in a row: {}",
+                failing.failures, failing.last_error
+            )],
+            suggestion: "check acme_directory and acme_contact with `relish acme`: the CA \
+                         refuses some contacts (example.com addresses, say), and the leader \
+                         needs the cluster master key to seal the account; fix them with \
+                         `relish acme --set node.toml`"
+                .to_string(),
+            correlated_events: Vec::new(),
+            affected_resource: "acme.account".to_string(),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+    for host in acme.hosts.iter().filter(|host| host.routed) {
+        routed += 1;
+        let Some(certificate) = &host.certificate else {
+            let Some(error) = last_error(host) else {
+                continue; // The first order is still running.
+            };
+            found = true;
+            report.critical.push(WtfFinding {
+                id: "acme-no-certificate".to_string(),
+                title: format!("{} has no certificate from the ACME CA", host.host),
+                details: vec![
+                    error,
+                    "clients are served the cluster CA's certificate meanwhile".to_string(),
+                ],
+                suggestion: format!(
+                    "check that {}'s DNS names one of the cluster's nodes and that port 80 \
+                     reaches it from the internet; `relish acme` shows the next attempt",
+                    host.host
+                ),
+                correlated_events: Vec::new(),
+                affected_resource: format!("acme.{}", host.host),
+                cause: None,
+                strands: Vec::new(),
+            });
+            continue;
+        };
+        let remaining = certificate.not_after_unix.saturating_sub(now);
+        let critical = i64::try_from(ACME_CRITICAL_SECONDS).unwrap_or(i64::MAX);
+        let overdue_at = certificate.renewal_due_unix
+            + (certificate.not_after_unix - certificate.renewal_due_unix).max(0) / 3;
+        let mut details = vec![format!(
+            "{} day(s) left; renewal was due {} day(s) ago",
+            remaining.max(0) / 86_400,
+            (now - certificate.renewal_due_unix).max(0) / 86_400
+        )];
+        details.extend(last_error(host));
+        if remaining <= critical {
+            found = true;
+            report.critical.push(WtfFinding {
+                id: "acme-expiring".to_string(),
+                title: if remaining <= 0 {
+                    format!("{}'s ACME certificate has expired", host.host)
+                } else {
+                    format!("{}'s ACME certificate expires soon", host.host)
+                },
+                details,
+                suggestion: "see why renewal fails in the leader's `acme:` log lines and \
+                             `relish acme`; fix DNS or port 80, or set \
+                             tls = \"explicit\" with a certificate you supply meanwhile"
+                    .to_string(),
+                correlated_events: Vec::new(),
+                affected_resource: format!("acme.{}", host.host),
+                cause: None,
+                strands: Vec::new(),
+            });
+        } else if now >= overdue_at {
+            found = true;
+            report.warnings.push(WtfFinding {
+                id: "acme-renewal-overdue".to_string(),
+                title: format!("{}'s ACME certificate is overdue for renewal", host.host),
+                details,
+                suggestion: "see why renewal fails in the leader's `acme:` log lines and \
+                             `relish acme`"
+                    .to_string(),
+                correlated_events: Vec::new(),
+                affected_resource: format!("acme.{}", host.host),
+                cause: None,
+                strands: Vec::new(),
+            });
+        }
+    }
+    if routed > 0 && !found {
+        report.ok.push(WtfOk {
+            id: "acme".to_string(),
+            description: "every tls = \"acme\" host has a current certificate, or its first \
+                          order is running"
+                .to_string(),
+        });
+    }
+}
+
+/// Failover addresses (#2109). One nobody holds is critical: nothing
+/// answers the router's port forward. The leader says why: no eligible node
+/// (each node's reason, a rootless Bun or no interface on the segment among
+/// them), or another device answering for the address, whose MAC is named.
+fn check_addresses(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(listing) = inputs.cluster.addresses.value() else {
+        return;
+    };
+    if listing.addresses.is_empty() {
+        return;
+    }
+    let mut found = false;
+    for address in &listing.addresses {
+        if let (None, Some(conflict)) = (&address.holder, &address.conflict) {
+            found = true;
+            report.critical.push(WtfFinding {
+                id: "address-conflict".to_string(),
+                title: format!(
+                    "another device answers for {} ({})",
+                    address.network.address, address.name
+                ),
+                details: vec![format!(
+                    "{} answered {}'s probe; the cluster doesn't fight it and tries again \
+                     every {} s",
+                    conflict.mac,
+                    conflict.seen_by,
+                    crate::address::CONFLICT_BACKOFF.as_secs()
+                )],
+                suggestion: format!(
+                    "find the device with MAC {} (often the router's DHCP pool hands the \
+                     address out): pick an address outside the pool, or reserve this one",
+                    conflict.mac
+                ),
+                correlated_events: Vec::new(),
+                affected_resource: format!("address.{}", address.name),
+                cause: None,
+                strands: Vec::new(),
+            });
+            continue;
+        }
+        if let Some(holder) = &address.holder {
+            found |= check_held_address(address, holder, report);
+            continue;
+        }
+        if address.holder.is_none() {
+            found = true;
+            report.critical.push(WtfFinding {
+                id: "address-unheld".to_string(),
+                title: format!(
+                    "no node holds {} ({})",
+                    address.network.address, address.name
+                ),
+                details: vec![
+                    address
+                        .unheld
+                        .clone()
+                        .unwrap_or_else(|| "the leader didn't say why".to_string()),
+                ],
+                suggestion: "an ingress node with an address of its own on the segment, \
+                             running Bun as root on Linux, can hold it; `relish addresses` \
+                             shows each node's reason"
+                    .to_string(),
+                correlated_events: Vec::new(),
+                affected_resource: format!("address.{}", address.name),
+                cause: None,
+                strands: Vec::new(),
+            });
+        }
+    }
+    if !found {
+        report.ok.push(WtfOk {
+            id: "addresses".to_string(),
+            description: "every failover address has a holder".to_string(),
+        });
+    }
+}
+
+/// What the other nodes saw of a held address (#2109): a device other than
+/// the holder answering their probes, and plain HTTP requests that got no
+/// answer. Returns whether it found anything.
+fn check_held_address(
+    address: &crate::address::status::AddressStatus,
+    holder: &crate::meat::NodeId,
+    report: &mut WtfReport,
+) -> bool {
+    let mut found = false;
+    let mut macs: Vec<&str> = address
+        .intruders
+        .iter()
+        .map(|intruder| intruder.mac.as_str())
+        .collect();
+    macs.sort();
+    macs.dedup();
+    if !macs.is_empty() {
+        found = true;
+        let seen_by: Vec<String> = address
+            .intruders
+            .iter()
+            .map(|intruder| format!("{} heard {}", intruder.seen_by, intruder.mac))
+            .collect();
+        report.critical.push(WtfFinding {
+            id: "address-intruder".to_string(),
+            title: format!(
+                "another device answers for {} ({}), which {holder} holds",
+                address.network.address, address.name
+            ),
+            details: vec![format!(
+                "probes by the other nodes: {}; clients may reach that device instead of \
+                 {holder}, and the cluster doesn't fight it",
+                seen_by.join(", ")
+            )],
+            suggestion: format!(
+                "find the device with MAC {} (often the router's DHCP pool hands the address \
+                 out): give it another address, or reserve this one outside the pool",
+                macs.join(", ")
+            ),
+            correlated_events: Vec::new(),
+            affected_resource: format!("address.{}", address.name),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+    let failed: Vec<String> = address
+        .reachability
+        .iter()
+        .filter_map(|each| {
+            each.unreachable
+                .as_ref()
+                .map(|why| format!("{}: {why}", each.node))
+        })
+        .collect();
+    if !failed.is_empty() {
+        found = true;
+        // Every observer failing is critical only when there are at least
+        // two: one node's failure may be that node's own network.
+        let observers = address.reachability.len();
+        let everyone = failed.len() == observers && observers >= 2;
+        let mut failed = failed;
+        if observers == 1 {
+            failed.push(
+                "only one other node checks this address, so its failure alone doesn't \
+                 prove nobody reaches it"
+                    .to_string(),
+            );
+        }
+        let finding = WtfFinding {
+            id: "address-unreachable".to_string(),
+            title: format!(
+                "{} of {} nodes got no HTTP answer from {} ({}) on {holder}",
+                failed.len(),
+                address.reachability.len(),
+                address.network.address,
+                address.name
+            ),
+            details: failed,
+            suggestion: format!(
+                "check that {holder}'s Wrapper is listening and that the address arrives at \
+                 it: `relish addresses` shows the holder, and a network that ignores \
+                 gratuitous ARP (most VPS networks) never delivers a moved address"
+            ),
+            correlated_events: Vec::new(),
+            affected_resource: format!("address.{}", address.name),
+            cause: None,
+            strands: Vec::new(),
+        };
+        if everyone {
+            report.critical.push(finding);
+        } else {
+            report.warnings.push(finding);
+        }
+    }
+    found
 }
 
 /// Council backups (#2016): configured but unable to run is critical, since
@@ -2421,6 +3565,686 @@ fn backup_failing(backups: &[super::BackupObservation], now: u64) -> Option<Stri
 /// A new policy never touches running work, so these keep running; the
 /// row says what the next apply of each would meet. A cluster with no
 /// policies says nothing.
+/// Job runs waiting because every node that could run them is withheld
+/// (#2763): one warning per run, naming the nodes and why. Like rollouts,
+/// there's no OK row when none waits: most clusters run no jobs.
+fn check_job_waits(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(waits) = inputs.cluster.job_waits.value() else {
+        return;
+    };
+    let cordons = inputs
+        .cluster
+        .cordons
+        .value()
+        .map_or(&[][..], Vec::as_slice);
+    for wait in waits {
+        let mut details = if wait.nodes.is_empty() {
+            vec![wait.reason.clone()]
+        } else {
+            wait.nodes.clone()
+        };
+        // #656: the leader names a cordoned node by its first reason. The
+        // cordon record has every reason and who set it, so say that too.
+        for cordon in cordons {
+            let named = wait
+                .nodes
+                .iter()
+                .any(|node| node.split(" (").next() == Some(cordon.node_id.as_str()));
+            if named {
+                details.push(cordon_line(cordon));
+            }
+        }
+        report.warnings.push(WtfFinding {
+            id: "jobs-waiting-on-nodes".to_string(),
+            title: format!(
+                "job run {} ({}/{}) waits: every node that could run it is withheld",
+                wait.batch_id, wait.namespace, wait.name
+            ),
+            details,
+            suggestion: "`relish nodes` says why a node isn't ready, and names every reason \
+                         a node is cordoned and who set it; a drain's or an operator's cordon \
+                         ends with `relish uncordon <node>`, and an upgrade's, an OS rollout's \
+                         or a node-drain fault's ends with it (`relish upgrade status`, \
+                         `relish os status`, `relish fault list`); the run starts by itself \
+                         once one node takes work again"
+                .to_string(),
+            correlated_events: Vec::new(),
+            affected_resource: format!("job.{}/{}", wait.name, wait.namespace),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+}
+
+/// The `cordons` check (#656): every cordoned node, with each reason the
+/// cordon record holds it for and who set it, and where a drain stands.
+///
+/// A cordon is something someone did on purpose, so by itself it's a note,
+/// as a drain that's moving along or finished is. It becomes a warning when
+/// it needs a person's decision: a drain that waits on workloads that can't
+/// move, a drain whose timeout passed with work left, a forced drain that
+/// holds replicas stopped, a move that waits for recovery, and a released
+/// move that left what may be a replica's last good copy on the node. With
+/// no node cordoned there's no row.
+///
+/// An OS rollout's drain isn't the operator's (#661), and the question is
+/// the same: does it need a person? Blocked work doesn't, as the rollout
+/// never waits for it and it rides the reboot, so a rollout's drain gives no
+/// `drain-blocked`. A rollout that paused on the drain does, and stays
+/// paused until someone resumes or aborts it, whatever the drain has left
+/// since. That's read from the rollout's hold on the node
+/// ([`RolloutHold::Stalled`], which the status carries from the rollout's
+/// record), never guessed from the drain; nothing else in `wtf` reads the
+/// rollout, so `drain-timed-out` is where the pause shows, with the
+/// rollout's ways on. Everything else, a timeout while the node updates
+/// included, is a note that points at `relish os status`, and none of it
+/// says `relish uncordon` or `--force`.
+///
+/// Every string a reader sees is built in the functions below this one, one
+/// function per row, so a change of wording is a change in one place.
+fn check_cordons(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(cordons) = inputs.cluster.cordons.value() else {
+        return;
+    };
+    for cordon in cordons {
+        let mut findings = Vec::new();
+        if let Some(drain) = &cordon.drain {
+            let rollouts = drain.os_rollout_id().is_some();
+            let paused = drain.rollout_hold == Some(RolloutHold::Stalled);
+            if paused || (!rollouts && drain.phase == DrainPhase::TimedOut) {
+                findings.push(drain_timed_out_finding(cordon, drain));
+            } else if !rollouts && !drain.force && !drain.blocked.is_empty() {
+                findings.push(drain_blocked_finding(cordon, drain));
+            }
+            if !drain.stopped.is_empty() {
+                findings.push(drain_forced_stops_finding(cordon, drain));
+            }
+            if cold_moves_unfinished(drain).next().is_some() {
+                findings.push(drain_move_unfinished_finding(cordon, drain));
+            }
+            if !drain.released.is_empty() {
+                findings.push(drain_move_released_finding(cordon, drain));
+            }
+            let stuck = cold_moves_stuck(drain, inputs.collected_at);
+            if !stuck.is_empty() {
+                findings.push(drain_move_stuck_finding(cordon, drain, &stuck));
+            }
+        }
+        if findings.is_empty() {
+            report.ok.push(WtfOk {
+                id: "cordons".to_string(),
+                description: cordon_note(cordon),
+            });
+        }
+        report.warnings.extend(findings);
+    }
+}
+
+/// The note for a cordoned node nothing needs deciding about: a plain
+/// cordon, a drain still moving work, or a drained node.
+fn cordon_note(cordon: &CordonObservation) -> String {
+    let node = &cordon.node_id;
+    let Some(drain) = &cordon.drain else {
+        return cordon_line(cordon);
+    };
+    let also = also_cordoned(cordon)
+        .map(|also| format!("; {also}"))
+        .unwrap_or_default();
+    if let Some(rollout_id) = drain.os_rollout_id() {
+        let way_on = crate::relish::drain_cmd::rollout_way_on(drain, rollout_id);
+        let started = drain_started(drain);
+        // A node that's updating isn't "draining" any more, whatever its
+        // drain's phase reads: the drain is the detail, not the news.
+        if drain.rollout_hold == Some(RolloutHold::Updating) {
+            let left = if drain.has_work_left() {
+                format!("; {}", crate::relish::drain_cmd::work_left(drain))
+            } else {
+                String::new()
+            };
+            return format!(
+                "node {node} is being updated by OS rollout {rollout_id} (its drain: \
+                 {started}{left}): the rollout uncordons it once it's back (`relish os \
+                 status`){also}"
+            );
+        }
+        return match drain.phase {
+            DrainPhase::Drained => format!("node {node} is drained ({started}): {way_on}{also}"),
+            DrainPhase::Draining | DrainPhase::TimedOut => format!(
+                "node {node} is draining ({started}): {}; {way_on}{also}",
+                crate::relish::drain_cmd::work_left(drain)
+            ),
+        };
+    }
+    match drain.phase {
+        DrainPhase::Drained => format!(
+            "node {node} is drained and stays cordoned ({}): do the maintenance, then \
+             `relish uncordon {node}`{also}",
+            drain_started(drain)
+        ),
+        DrainPhase::Draining | DrainPhase::TimedOut => format!(
+            "node {node} is draining ({}): {}; `relish drain status {node}` follows it{also}",
+            drain_started(drain),
+            crate::relish::drain_cmd::work_left(drain)
+        ),
+    }
+}
+
+/// `drain-blocked`: a drain within its timeout that has workloads which
+/// can't move. They never stop by themselves, so it can't finish.
+fn drain_blocked_finding(cordon: &CordonObservation, drain: &DrainStatus) -> WtfFinding {
+    let node = &cordon.node_id;
+    WtfFinding {
+        id: "drain-blocked".to_string(),
+        title: format!(
+            "node {node} is draining, and {} workload(s) on it can't move",
+            drain.blocked.len()
+        ),
+        details: drain_details(cordon, drain),
+        suggestion: format!(
+            "a workload that can't move never stops by itself, so this drain can't finish: \
+             `relish drain status {node}` shows it; `relish drain {node} --force` stops what \
+             can't move and leaves its data on the node, or `relish uncordon {node}` gives up \
+             the drain"
+        ),
+        correlated_events: Vec::new(),
+        affected_resource: format!("node.{node}"),
+        cause: None,
+        strands: Vec::new(),
+    }
+}
+
+/// `drain-timed-out`: the drain's timeout passed with work left. Nothing
+/// was stopped; the node stays cordoned until someone decides. For an OS
+/// rollout's drain it's raised while the rollout is paused on the node
+/// (even once the work has gone), and the ways on are the rollout's.
+fn drain_timed_out_finding(cordon: &CordonObservation, drain: &DrainStatus) -> WtfFinding {
+    let node = &cordon.node_id;
+    let way_on = if drain.blocked.is_empty() {
+        format!("`relish drain {node}` again gives it a new timeout")
+    } else {
+        format!(
+            "`relish drain {node} --force` stops what can't move and leaves its data on the node"
+        )
+    };
+    let (title, suggestion) = match drain.os_rollout_id() {
+        None => (
+            format!("node {node}'s drain timed out with work left; it stays cordoned"),
+            format!(
+                "the timeout stopped nothing, and what can move carries on: `relish drain \
+                 status {node}` lists what's left; {way_on}, or `relish uncordon {node}` \
+                 gives up the drain"
+            ),
+        ),
+        Some(rollout_id) => (
+            format!(
+                "node {node}'s drain for OS rollout {rollout_id} timed out and the rollout \
+                 is paused on it; it stays cordoned"
+            ),
+            format!(
+                "{}; `relish drain status {node}` shows the drain",
+                crate::relish::drain_cmd::rollout_way_on(drain, rollout_id)
+            ),
+        ),
+    };
+    WtfFinding {
+        id: "drain-timed-out".to_string(),
+        title,
+        details: drain_details(cordon, drain),
+        suggestion,
+        correlated_events: Vec::new(),
+        affected_resource: format!("node.{node}"),
+        cause: None,
+        strands: Vec::new(),
+    }
+}
+
+/// `drain-forced-stops`: a forced drain stopped replicas it couldn't move
+/// and holds them stopped until the node is uncordoned. `strands` names
+/// their apps, whose own findings name this one as their `cause`
+/// ([`super::causes::relate_to_forced_drains`]).
+fn drain_forced_stops_finding(cordon: &CordonObservation, drain: &DrainStatus) -> WtfFinding {
+    let node = &cordon.node_id;
+    let mut strands: Vec<String> = drain
+        .stopped
+        .iter()
+        .map(|stop| app_resource(&stop.app.name, &stop.app.namespace))
+        .collect();
+    strands.sort();
+    strands.dedup();
+    WtfFinding {
+        id: "drain-forced-stops".to_string(),
+        title: format!(
+            "a forced drain of node {node} holds {} replica(s) stopped until it's uncordoned",
+            drain.stopped.len()
+        ),
+        details: drain_details(cordon, drain),
+        suggestion: format!(
+            "their data is still on {node}, and they start nowhere else: do the maintenance, \
+             then `relish uncordon {node}` starts them there again"
+        ),
+        correlated_events: Vec::new(),
+        affected_resource: format!("node.{node}"),
+        cause: None,
+        strands,
+    }
+}
+
+/// The moves a drain waits on that need recovery: each holds the drain
+/// until someone resolves it. A released move doesn't hold it
+/// ([`drain_move_released_finding`]).
+fn cold_moves_unfinished(
+    drain: &DrainStatus,
+) -> impl Iterator<Item = &crate::cluster::drain::ColdMoveWorkload> {
+    drain
+        .moving_cold
+        .iter()
+        .filter(|cold| cold.phase == Some(crate::moves::MovePhase::RecoveryRequired))
+}
+
+/// `drain-move-unfinished`: a move the drain waits on needs recovery, so
+/// the drain doesn't report drained until it's resolved.
+fn drain_move_unfinished_finding(cordon: &CordonObservation, drain: &DrainStatus) -> WtfFinding {
+    let node = &cordon.node_id;
+    let unfinished: Vec<_> = cold_moves_unfinished(drain).collect();
+    let all: Vec<String> = unfinished
+        .iter()
+        .filter_map(|cold| cold.move_id)
+        .map(|id| format!("`relish move status {id}`"))
+        .collect();
+    let resolve: Vec<String> = unfinished
+        .iter()
+        .filter_map(|cold| Some(format!("`relish move resolve {}`", cold.move_id?)))
+        .collect();
+    let held_on: Vec<&str> = unfinished
+        .iter()
+        .filter_map(|cold| cold.target.as_deref())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    WtfFinding {
+        id: "drain-move-unfinished".to_string(),
+        title: format!(
+            "node {node}'s drain can't finish: {} cold move(s) need recovery",
+            unfinished.len()
+        ),
+        details: drain_details(cordon, drain),
+        suggestion: format!(
+            "{} shows why it stopped; {} keeps the replica and keeps trying it, and {} \
+             releases it to ordinary scheduling. A move that needs recovery keeps this drain \
+             from reporting drained. Once it's resolved the drain can finish, and `relish \
+             drain status {node}` then names where {node} set the replica's copy aside, which \
+             may be its last good one{}",
+            all.join(", "),
+            held_on.join(", "),
+            resolve.join(", "),
+            // An OS rollout's drain lists such a move too (an operator's,
+            // say), but the rollout's `left_on` doesn't wait for it. What
+            // the rollout does meanwhile is its hold's to say.
+            drain
+                .os_rollout_id()
+                .map(|rollout_id| match drain.rollout_hold {
+                    Some(RolloutHold::Stalled) => format!(
+                        ". OS rollout {rollout_id} is paused on {node} and reboots nothing \
+                         until `relish os resume`; it doesn't wait for the move (`relish os \
+                         status`)"
+                    ),
+                    Some(RolloutHold::Updating) => format!(
+                        ". OS rollout {rollout_id} is updating {node}, and didn't wait for \
+                         the move (`relish os status`)"
+                    ),
+                    Some(RolloutHold::Draining { .. }) => format!(
+                        ". OS rollout {rollout_id} doesn't wait for the move: it reboots \
+                         {node} whatever the move's state (`relish os status`)"
+                    ),
+                    None => format!(
+                        ". OS rollout {rollout_id} doesn't wait for the move (`relish os \
+                         status`)"
+                    ),
+                })
+                .unwrap_or_default()
+        ),
+        correlated_events: Vec::new(),
+        affected_resource: format!("node.{node}"),
+        cause: None,
+        strands: Vec::new(),
+    }
+}
+
+/// `drain-move-released`: a move off the node was released after it
+/// activated and is still its replica's latest move. It doesn't hold the
+/// drain, which may well read as drained, but the node may hold the
+/// replica's last good copy: the one thing not to lose in the maintenance.
+fn drain_move_released_finding(cordon: &CordonObservation, drain: &DrainStatus) -> WtfFinding {
+    let node = &cordon.node_id;
+    let moves: Vec<String> = drain
+        .released
+        .iter()
+        .map(|released| format!("`relish move status {}`", released.move_id))
+        .collect();
+    // The status names where each copy was set aside from the move's
+    // record; nothing has looked for it on the node, so neither sentence
+    // says it's there.
+    let (shows, was, replica, copy) = match drain.released.len() {
+        1 => (
+            "shows",
+            "it was",
+            "the replica",
+            "the copy the move set aside is",
+        ),
+        _ => (
+            "show",
+            "each was",
+            "each replica",
+            "the copies the moves set aside are",
+        ),
+    };
+    WtfFinding {
+        id: "drain-move-released".to_string(),
+        title: format!(
+            "don't wipe node {node} yet: it may hold the last good copy of {} replica(s) a \
+             released move left behind",
+            drain.released.len()
+        ),
+        details: drain_details(cordon, drain),
+        suggestion: format!(
+            "a released move doesn't hold the drain, and its replica is scheduled like any \
+             other again: {} {shows} why {was} released, `relish status` whether {replica} \
+             runs healthy, and `relish volumes` whether {copy} still on {node}. Until \
+             {replica} runs healthy elsewhere, keep {node}'s disk as it is",
+            moves.join(", ")
+        ),
+        correlated_events: Vec::new(),
+        affected_resource: format!("node.{node}"),
+        cause: None,
+        strands: Vec::new(),
+    }
+}
+
+/// How far past a phase's deadline a move's record must be before it reads
+/// as stuck, in milliseconds: its clock is the leader's and `wtf`'s is this
+/// machine's.
+const MOVE_CLOCK_SLACK_MS: u64 = 60_000;
+
+/// The cold moves a drain waits on whose record hasn't moved on for longer
+/// than the leader allows ([`crate::moves::plan::phase_deadline_ms`]), each
+/// with how long, in seconds, and that deadline in milliseconds. The
+/// record's clock restarts on a change of phase and whenever the leader
+/// commits progress it measured (`MoveChange::Progress`, `MoveChange::Alive`),
+/// so this is time with no progress recorded, not time in the phase.
+fn cold_moves_stuck(
+    drain: &DrainStatus,
+    collected_at: u64,
+) -> Vec<(&crate::cluster::drain::ColdMoveWorkload, u64, u64)> {
+    let now_ms = collected_at.saturating_mul(1000);
+    drain
+        .moving_cold
+        .iter()
+        .filter_map(|cold| {
+            let deadline = crate::moves::plan::phase_deadline_ms(cold.phase?)?;
+            let sat = now_ms.saturating_sub(cold.since_unix_ms?);
+            (sat > deadline.saturating_add(MOVE_CLOCK_SLACK_MS)).then_some((
+                cold,
+                sat / 1000,
+                deadline,
+            ))
+        })
+        .collect()
+}
+
+/// `drain-move-stuck`: a cold move has had no progress recorded for longer
+/// than the leader allows its phase. The leader should have cancelled or
+/// held it by now.
+fn drain_move_stuck_finding(
+    cordon: &CordonObservation,
+    drain: &DrainStatus,
+    stuck: &[(&crate::cluster::drain::ColdMoveWorkload, u64, u64)],
+) -> WtfFinding {
+    let node = &cordon.node_id;
+    let mut details = vec![drain_started(drain)];
+    for (cold, sat_secs, deadline_ms) in stuck {
+        let (Some(id), Some(phase), Some(target)) = (cold.move_id, cold.phase, &cold.target) else {
+            continue;
+        };
+        let then = if phase.activated() {
+            "holds a move for recovery when it hasn't got further in"
+        } else {
+            "cancels a move that makes no progress for"
+        };
+        let when = if phase.activated() {
+            "after it activates"
+        } else {
+            "before it activates"
+        };
+        details.push(format!(
+            "move {id} of app {}/{} replica {} to {target} is {phase}, with no progress \
+             recorded for {}: the leader {then} {} {when}",
+            cold.app.name,
+            cold.app.namespace,
+            cold.ordinal,
+            crate::cluster::drain_events::duration_words(sat_secs / 60 * 60),
+            crate::cluster::drain_events::duration_words(deadline_ms / 1000),
+        ));
+    }
+    details.extend(also_cordoned(cordon));
+    WtfFinding {
+        id: "drain-move-stuck".to_string(),
+        title: format!(
+            "node {node}'s drain waits on {} cold move(s) with no progress recorded for longer \
+             than the leader allows",
+            stuck.len()
+        ),
+        details,
+        suggestion: "a move's clock restarts when its phase changes and when the leader \
+                     records progress (a volume's copy, or the hashing before it), and a new \
+                     leader starts its own count again, so it may still act: `relish move \
+                     status` shows each move and what it waits for; `relish move cancel ID` \
+                     ends one that hasn't activated"
+            .to_string(),
+        correlated_events: Vec::new(),
+        affected_resource: format!("node.{node}"),
+        cause: None,
+        strands: Vec::new(),
+    }
+}
+
+/// One replica a drain moves cold, as `relish drain status` says it
+/// ([`ColdMoveWorkload::progress`](crate::cluster::drain::ColdMoveWorkload::progress)):
+/// its move, where to, the phase and who asked for it when that wasn't the
+/// drain, or why it has no move yet.
+fn cold_move_line(cold: &crate::cluster::drain::ColdMoveWorkload) -> String {
+    format!(
+        "cold: app {}/{} replica {}: {}",
+        cold.app.name,
+        cold.app.namespace,
+        cold.ordinal,
+        cold.progress()
+    )
+}
+
+/// A drain finding's details: who started it and when, each released move
+/// that left a copy on the node, what's left in the words `relish drain`
+/// uses, one line per workload it names, and any other
+/// reason the node is cordoned.
+fn drain_details(cordon: &CordonObservation, drain: &DrainStatus) -> Vec<String> {
+    let node = &cordon.node_id;
+    let mut details = vec![drain_started(drain)];
+    // First, as in `relish drain status`, and in its words: what not to
+    // lose by wiping the node.
+    details.extend(drain.released.iter().map(|released| released.warning(node)));
+    if drain.has_work_left() {
+        details.push(format!(
+            "left: {}",
+            crate::relish::drain_cmd::work_left(drain)
+        ));
+    }
+    for blocked in &drain.blocked {
+        details.push(format!(
+            "blocked: app {}/{} replica {} ({}): {}",
+            blocked.app.name,
+            blocked.app.namespace,
+            blocked.ordinal,
+            blocker_name(blocked.blocker),
+            blocked.blocker
+        ));
+    }
+    // A forced stop the node hasn't finished is in `stopped` and in
+    // `stopping` (#3098). It's named once, as stopping, as `relish drain
+    // status` names it.
+    for stop in &drain.stopped {
+        if !forced_stop_under_way(drain, stop) {
+            details.push(forced_stop_line(drain, stop));
+        }
+    }
+    for moving in &drain.moving {
+        details.push(format!(
+            "moving: app {}/{} replica {}: its replacement starts elsewhere first",
+            moving.app.name, moving.app.namespace, moving.ordinal
+        ));
+    }
+    details.extend(drain.moving_cold.iter().map(cold_move_line));
+    for stopping in &drain.stopping {
+        let forced = drain
+            .stopped
+            .iter()
+            .find(|stop| stop.app == stopping.app && stop.ordinal == stopping.ordinal);
+        details.push(match forced {
+            Some(stop) => forced_stop_line(drain, stop),
+            None => format!(
+                "stopping: app {}/{} replica {}: moved off, and {node} is still stopping it",
+                stopping.app.name, stopping.app.namespace, stopping.ordinal
+            ),
+        });
+    }
+    for job in &drain.jobs {
+        details.push(format!(
+            "job run {} ({}): {} chunk(s) held, {}",
+            job.batch_id,
+            job.job.as_deref().unwrap_or("task array"),
+            job.chunks,
+            if job.requeued {
+                "going back to the queue"
+            } else {
+                "a single-attempt run, waited for until it finishes"
+            }
+        ));
+    }
+    // A run whose chunks went back to the queue holds nothing on the node
+    // any more, but the node still runs their tasks until it has stopped
+    // them (#3098).
+    for running in crate::relish::drain_cmd::chunks_stopping(drain) {
+        details.push(format!(
+            "stopping: {}: {} chunk(s) back in the queue for another node, and {node} is \
+             still stopping their tasks",
+            crate::relish::drain_cmd::run_label(running.batch_id, running.job.as_deref()),
+            running.chunks
+        ));
+    }
+    if drain.awaiting_report {
+        details.push(format!(
+            "waiting for a fresh report from {node}, to see it stopped what moved"
+        ));
+    }
+    details.extend(also_cordoned(cordon));
+    details
+}
+
+/// Whether the node is still stopping `stop`: a forced stop is recorded
+/// at once and listed as `stopping` too until the node has stopped it
+/// (#3098).
+fn forced_stop_under_way(drain: &DrainStatus, stop: &crate::cluster::drain::ForcedStop) -> bool {
+    drain
+        .stopping
+        .iter()
+        .any(|workload| workload.app == stop.app && workload.ordinal == stop.ordinal)
+}
+
+/// One replica a forced drain stopped, as a line that's true in both of
+/// its states: still being stopped by the node, or stopped and staying so.
+/// The drain's own finding and the app's findings both use it.
+pub(super) fn forced_stop_line(
+    drain: &DrainStatus,
+    stop: &crate::cluster::drain::ForcedStop,
+) -> String {
+    if forced_stop_under_way(drain, stop) {
+        return format!(
+            "stopping: app {}/{} replica {}: forced, its data left in place, and {} is still \
+             stopping it",
+            stop.app.name, stop.app.namespace, stop.ordinal, drain.node
+        );
+    }
+    format!(
+        "stopped: app {}/{} replica {} ({}): forced; it {}, and stays stopped until uncordon",
+        stop.app.name,
+        stop.app.namespace,
+        stop.ordinal,
+        blocker_name(stop.blocker),
+        stop.blocker
+    )
+}
+
+/// Who started a drain and when, and when it times out or did:
+/// `started by alice at 2026-12-19T21:28:45Z, times out 2026-12-19T21:58:45Z`.
+pub(super) fn drain_started(drain: &DrainStatus) -> String {
+    let started = unix_time(drain.started_at_unix_secs);
+    let deadline = unix_time(drain.deadline_unix_secs);
+    let clock = match drain.phase {
+        DrainPhase::Draining => format!(", times out {deadline}"),
+        DrainPhase::TimedOut => format!(", timed out {deadline}"),
+        DrainPhase::Drained => String::new(),
+    };
+    format!("started by {} at {started}{clock}", drain.set_by)
+}
+
+/// The reasons a draining node is cordoned for besides its drain, or `None`
+/// when the drain is the only one.
+fn also_cordoned(cordon: &CordonObservation) -> Option<String> {
+    // A rollout that drains a node holds it by two marks, the drain's and
+    // its own. Its own isn't another reason: the drain already names it.
+    let rollouts = cordon
+        .drain
+        .as_ref()
+        .is_some_and(|drain| drain.os_rollout_id().is_some());
+    let others: Vec<NodeCordon> = cordon
+        .cordoned_by
+        .iter()
+        .filter(|mark| mark.reason != CordonReason::Drain)
+        .filter(|mark| !(rollouts && mark.reason == CordonReason::OsRollout))
+        .cloned()
+        .collect();
+    if others.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "also cordoned by {}",
+        crate::relish::nodes_cmd::cordon_reasons(&others)
+    ))
+}
+
+/// A cordoned node in one line, as `relish nodes` prints it under its
+/// table: every reason, who set each and when, and the commands that say
+/// more.
+fn cordon_line(cordon: &CordonObservation) -> String {
+    format!(
+        "node {}",
+        crate::relish::nodes_cmd::cordon_line(&cordon.node_id, &cordon.cordoned_by)
+    )
+}
+
+/// A blocker's name as the API spells it (`managed_volume`, `host_path`),
+/// which is what `relish drain status -o json` shows. Read from its serde
+/// name, so a new blocker needs no change here.
+fn blocker_name(blocker: Blocker) -> String {
+    serde_json::to_value(blocker)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{blocker:?}"))
+}
+
+/// A Unix time in seconds as RFC 3339, or the number when it's out of range.
+fn unix_time(seconds: u64) -> String {
+    crate::relish::commands::rfc3339(seconds).unwrap_or_else(|| format!("unix {seconds}"))
+}
+
 fn check_policies(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(audit) = inputs.cluster.policies.value() else {
         return;
@@ -2583,9 +4407,10 @@ pub(super) mod tests {
     use crate::relish::wtf::{
         AlertObservation, BackupObservation, CauseRelation, CertificateObservation,
         CouncilObservation, CpuThrottleObservation, DeployObservation, DiskObservation,
-        ExportHoldObservation, FaultObservation, GitOpsObservation, ImageCollectionObservation,
-        IsolationObservation, LaunchFailureObservation, LogObservation, NodeGitOpsDifference,
-        NodeIsolation, NodeObservation, RegistryObservation, ReplicaObservation,
+        ExportHoldObservation, FaultObservation, GitOpsObservation, HealthObservation,
+        ImageCollectionObservation, IsolationObservation, LaunchFailureObservation, LogObservation,
+        MoveFenceObservation, NodeGitOpsDifference, NodeIsolation, NodeObservation,
+        OrphanRefusalObservation, OrphanVolumeObservation, RegistryObservation, ReplicaObservation,
         RestartObservation, ServiceObservation, TokenObservation, WtfCause,
     };
 
@@ -2629,6 +4454,8 @@ pub(super) mod tests {
                 }]),
                 export_holds: available(Vec::new()),
                 image_collection: available(Vec::new()),
+                orphan_volumes: available(Vec::new()),
+                move_fence: available(Vec::new()),
                 certificates: available(vec![CertificateObservation {
                     certificate_kind: "node".to_string(),
                     identity: "node-1".to_string(),
@@ -2648,6 +4475,7 @@ pub(super) mod tests {
                     lost_images: Vec::new(),
                     lost_image_count: 0,
                     needs_mtls: false,
+                    api_listen_mismatch: None,
                 }]),
                 tokens: available(vec![
                     token("admin", "admin", NOW - 10 * DAY, None),
@@ -2661,6 +4489,8 @@ pub(super) mod tests {
                     }],
                 }),
                 gitops: available(GitOpsObservation::default()),
+                acme: available(Default::default()),
+                addresses: available(Default::default()),
                 policies: available(crate::policy::audit::PolicyAudit::default()),
                 backups: available(vec![BackupObservation {
                     node_id: "node-1".to_string(),
@@ -2673,6 +4503,8 @@ pub(super) mod tests {
                         last_failure: None,
                     }),
                 }]),
+                job_waits: available(Vec::new()),
+                cordons: available(Vec::new()),
             },
             applications: ApplicationEvidence {
                 restarts: available(Vec::new()),
@@ -2695,13 +4527,19 @@ pub(super) mod tests {
                     volume_home_away: None,
                     unschedulable: None,
                     rollout_failed: None,
+                    rollout_waiting_on: Vec::new(),
                     refused_sidecars: Vec::new(),
+                    down_sidecars: Vec::new(),
+                    crashing_sidecars: Vec::new(),
+                    health: Vec::new(),
+                    never_ready: Vec::new(),
                     launch_failures: Vec::new(),
                     cpu_autoscale: None,
                 }]),
                 alerts: available(Vec::new()),
                 cpu_throttling: available(Vec::new()),
                 recent_logs: available(Vec::new()),
+                orphan_refusals: available(Vec::new()),
             },
         }
     }
@@ -2725,13 +4563,19 @@ pub(super) mod tests {
                 disks: gone(),
                 export_holds: gone(),
                 image_collection: gone(),
+                orphan_volumes: gone(),
+                move_fence: gone(),
                 certificates: gone(),
                 registry: gone(),
                 tokens: gone(),
                 isolation: gone(),
                 gitops: gone(),
+                acme: gone(),
+                addresses: gone(),
                 policies: gone(),
                 backups: gone(),
+                job_waits: gone(),
+                cordons: gone(),
             },
             applications: ApplicationEvidence {
                 restarts: gone(),
@@ -2741,8 +4585,111 @@ pub(super) mod tests {
                 alerts: gone(),
                 cpu_throttling: gone(),
                 recent_logs: gone(),
+                orphan_refusals: gone(),
             },
         }
+    }
+
+    fn refused_orphan(app: &str) -> OrphanRefusalObservation {
+        OrphanRefusalObservation {
+            node: "node-2".to_string(),
+            app: app.to_string(),
+            namespace: "payments".to_string(),
+            instance: format!("payments__{app}-0"),
+            process_group: Some(4242),
+            refusal: "it has no workload cgroup of its own to stop it by".to_string(),
+            timestamp: NOW - 120,
+        }
+    }
+
+    #[test]
+    fn a_refused_orphan_is_critical_naming_the_node_the_reason_and_what_to_kill() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.orphan_refusals = available(vec![refused_orphan("api")]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "orphaned-workload-refused")
+            .unwrap_or_else(|| panic!("no finding: {report:?}"));
+        assert_eq!(finding.affected_resource, "app.api/payments");
+        assert!(
+            finding.title.contains("payments__api-0") && finding.title.contains("node-2"),
+            "{}",
+            finding.title
+        );
+        assert!(
+            finding
+                .details
+                .iter()
+                .any(|line| line.contains("no workload cgroup")),
+            "{:?}",
+            finding.details
+        );
+        assert!(
+            finding.suggestion.contains("node-2")
+                && finding.suggestion.contains("kill -TERM -- -4242")
+                && finding.suggestion.contains("kill -KILL -- -4242"),
+            "{}",
+            finding.suggestion
+        );
+        assert_eq!(finding.correlated_events.len(), 1);
+        assert_eq!(finding.correlated_events[0].kind, "orphaned-workload");
+        assert!(
+            !report.ok.iter().any(|ok| ok.id == "orphaned-workloads"),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn no_refused_orphan_is_an_ok_row() {
+        let report = diagnose(&healthy_inputs());
+
+        assert!(
+            report.ok.iter().any(|ok| ok.id == "orphaned-workloads"),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_orphan_without_a_process_group_still_says_what_to_find() {
+        let mut inputs = healthy_inputs();
+        let mut refusal = refused_orphan("api");
+        refusal.process_group = None;
+        inputs.applications.orphan_refusals = available(vec![refusal]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "orphaned-workload-refused")
+            .unwrap();
+        assert!(
+            finding.suggestion.contains("payments__api-0"),
+            "{}",
+            finding.suggestion
+        );
+    }
+
+    #[test]
+    fn an_app_scoped_diagnosis_shows_only_its_own_refused_orphans() {
+        let mut inputs = healthy_inputs();
+        inputs.app = Some("api".to_string());
+        inputs.applications.orphan_refusals =
+            available(vec![refused_orphan("api"), refused_orphan("worker")]);
+
+        let report = diagnose(&inputs);
+
+        let resources: Vec<&str> = report
+            .critical
+            .iter()
+            .filter(|finding| finding.id == "orphaned-workload-refused")
+            .map(|finding| finding.affected_resource.as_str())
+            .collect();
+        assert_eq!(resources, ["app.api/payments"]);
     }
 
     fn available<T>(value: T) -> Evidence<T> {
@@ -2751,10 +4698,11 @@ pub(super) mod tests {
 
     /// A fault Smoker reports on `target`, injected by dana 10 minutes ago
     /// for 30.
-    fn fault(id: u64, fault_type: &str, target: &str, source: Option<&str>) -> FaultObservation {
+    fn fault(id: u64, kind: FaultType, target: &str, source: Option<&str>) -> FaultObservation {
         FaultObservation {
             id,
-            fault_type: fault_type.to_string(),
+            fault_type: kind.to_string(),
+            kind,
             target: format!("{target} (reported by node-1)"),
             target_app: Some(target.to_string()),
             namespace: Some("default".to_string()),
@@ -2766,6 +4714,15 @@ pub(super) mod tests {
             reason: Some("game day".to_string()),
             node: None,
             nodes: Vec::new(),
+        }
+    }
+
+    /// A 300 ms delay, on every caller or on `source`'s calls.
+    fn delay_300ms(source: Option<&str>) -> FaultType {
+        FaultType::Delay {
+            delay_ns: 300_000_000,
+            jitter_ns: 0,
+            source_app: source.map(str::to_string),
         }
     }
 
@@ -2825,7 +4782,12 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: Some(crate::bun::diagnostics::CpuAutoscaleEvidence { replicas, max }),
         }
@@ -2845,8 +4807,8 @@ pub(super) mod tests {
     fn a_scoped_diagnosis_keeps_the_faults_on_its_app_and_its_calls() {
         let mut inputs = healthy_inputs();
         inputs.cluster.faults = available(vec![
-            fault(4, "delay 300ms from web", "api", Some("web")),
-            fault(5, "kill", "billing", None),
+            fault(4, delay_300ms(Some("web")), "api", Some("web")),
+            fault(5, FaultType::Kill { count: 1 }, "billing", None),
         ]);
         inputs.app = Some("web".to_string());
 
@@ -2869,7 +4831,12 @@ pub(super) mod tests {
     #[test]
     fn a_scoped_diagnosis_with_no_fault_on_its_app_says_so() {
         let mut inputs = healthy_inputs();
-        inputs.cluster.faults = available(vec![fault(5, "kill", "billing", None)]);
+        inputs.cluster.faults = available(vec![fault(
+            5,
+            FaultType::Kill { count: 1 },
+            "billing",
+            None,
+        )]);
         inputs.app = Some("web".to_string());
 
         let report = diagnose(&inputs);
@@ -2910,7 +4877,7 @@ pub(super) mod tests {
     fn a_delay_from_web_to_api_is_on_both_apps_findings() {
         let mut inputs = healthy_inputs();
         inputs.cluster.faults =
-            available(vec![fault(4, "delay 300ms from web", "api", Some("web"))]);
+            available(vec![fault(4, delay_300ms(Some("web")), "api", Some("web"))]);
 
         let report = diagnose(&inputs);
 
@@ -2937,7 +4904,8 @@ pub(super) mod tests {
     #[test]
     fn a_kill_on_api_is_the_cause_of_its_crash_loop() {
         let mut inputs = healthy_inputs();
-        inputs.cluster.faults = available(vec![fault(6, "kill", "api", None)]);
+        inputs.cluster.faults =
+            available(vec![fault(6, FaultType::Kill { count: 1 }, "api", None)]);
         inputs.applications.restarts = available(vec![
             restart(NOW - 300),
             restart(NOW - 200),
@@ -2962,12 +4930,85 @@ pub(super) mod tests {
         );
     }
 
+    /// A fault as the cluster lists it, built from its rule so its type
+    /// travels as data, with display text a person might have reworded
+    /// (#2353).
+    fn reworded(id: u64, fault_type: FaultType, target: &str, text: &str) -> FaultObservation {
+        let mut rule = crate::smoker::types::FaultRule::new(
+            crate::smoker::types::FaultId(id),
+            fault_type,
+            target.to_string(),
+            std::time::Duration::from_secs(30 * 60),
+            "dana".to_string(),
+        );
+        rule.namespace = Some("default".to_string());
+        let mut summary = crate::smoker::types::FaultSummary::from(&rule);
+        summary.fault_type = text.to_string();
+        summary.nodes = vec!["node-1".to_string()];
+        super::super::collect::fault_observation(summary)
+    }
+
+    /// #2353: `wtf` reads what a fault does, and the caller it's limited
+    /// to, from the fault's type as data. Rewording the display text
+    /// changes neither the sentence nor the cause it names.
+    #[test]
+    fn rewording_a_faults_display_text_does_not_change_the_diagnosis() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.faults = available(vec![
+            reworded(
+                4,
+                FaultType::Delay {
+                    delay_ns: 300_000_000,
+                    jitter_ns: 0,
+                    source_app: Some("web".to_string()),
+                },
+                "api",
+                "slowdown of three tenths of a second",
+            ),
+            reworded(6, FaultType::Kill { count: 1 }, "billing", "terminated"),
+        ]);
+        let billing_restart = |timestamp| RestartObservation {
+            app: "billing".to_string(),
+            instance: Some("billing-0".to_string()),
+            ..restart(timestamp)
+        };
+        inputs.applications.restarts = available(vec![
+            billing_restart(NOW - 300),
+            billing_restart(NOW - 200),
+            billing_restart(NOW - 100),
+        ]);
+
+        let report = diagnose(&inputs);
+
+        for app in ["app.web/default", "app.api/default"] {
+            let finding = finding_on(&report, "fault-on-app", app).expect(app);
+            assert!(
+                finding
+                    .title
+                    .starts_with("calls from web to api are delayed 300 ms by fault 4"),
+                "{}",
+                finding.title
+            );
+        }
+        let crashloop = finding_on(&report, "crashloop", "app.billing/default").expect("crashloop");
+        assert_eq!(
+            crashloop.cause.as_ref().expect("a cause").id,
+            "fault-on-app"
+        );
+        assert!(
+            crashloop.details.iter().any(|detail| detail
+                .starts_with("caused by a fault: billing's instances were killed by fault 6")),
+            "{:?}",
+            crashloop.details
+        );
+    }
+
     /// A delay doesn't make an app unschedulable: a finding the fault
     /// can't explain keeps no cause.
     #[test]
     fn a_fault_names_no_cause_it_cant_explain() {
         let mut inputs = healthy_inputs();
-        inputs.cluster.faults = available(vec![fault(4, "delay 300ms", "api", None)]);
+        inputs.cluster.faults = available(vec![fault(4, delay_300ms(None), "api", None)]);
         let mut report = diagnose(&inputs);
         report.warnings.push(WtfFinding {
             id: "unschedulable".to_string(),
@@ -2984,6 +5025,237 @@ pub(super) mod tests {
 
         let unschedulable = finding_on(&report, "unschedulable", "app.api/default").unwrap();
         assert!(unschedulable.cause.is_none());
+    }
+
+    /// The nineteen whole minutes of the twenty-minute lookback ending at
+    /// [`NOW`], oldest first, each at `rate_and_latency(index)` requests a
+    /// second and seconds per request, as `relish wtf` reads them: one
+    /// instance's latency histogram (#2849).
+    fn latency_minutes(rate_and_latency: impl Fn(u64) -> (f64, f64)) -> Vec<LoadMinute> {
+        let now_minute = NOW - NOW % 60;
+        (0..19)
+            .map(|index| {
+                let (rate, latency) = rate_and_latency(index);
+                let mut minute = crate::mayo::load::tests::minute_at(0, rate, latency);
+                minute.minute = now_minute - (19 - index) * 60;
+                minute
+            })
+            .collect()
+    }
+
+    fn latency_observation(app: &str, metric: &str, minutes: &[LoadMinute]) -> LatencyObservation {
+        let bounds = minutes[0]
+            .buckets
+            .iter()
+            .map(|bucket| {
+                if bucket.upper_bound.is_infinite() {
+                    "+Inf".to_string()
+                } else {
+                    bucket.upper_bound.to_string()
+                }
+            })
+            .collect();
+        LatencyObservation {
+            app: app.to_string(),
+            namespace: "default".to_string(),
+            instance: format!("{app}-0"),
+            node: "node-1".to_string(),
+            metric: metric.to_string(),
+            bounds,
+            minutes: minutes
+                .iter()
+                .map(|minute| crate::bun::diagnostics::LatencyMinute {
+                    minute: minute.minute,
+                    counts: minute.buckets.iter().map(|bucket| bucket.count).collect(),
+                })
+                .collect(),
+        }
+    }
+
+    /// A ramp from 10 to 100 req/s, 5 more each minute.
+    fn ramp(index: u64) -> f64 {
+        10.0 + 5.0 * index as f64
+    }
+
+    /// #2849: 20 ms up to 80 req/s, 800 ms past it: the busiest band's p99
+    /// is forty times the quieter half's, far more than the load rose.
+    #[test]
+    fn a_p99_that_takes_off_at_the_busiest_rates_is_a_knee() {
+        let minutes = latency_minutes(|index| {
+            let rate = ramp(index);
+            (rate, if rate >= 80.0 { 0.8 } else { 0.02 })
+        });
+        let knee = latency_knee(&minutes, 0.1).expect("a knee");
+        assert_eq!(
+            (knee.top_low, knee.top_high, knee.top_minutes),
+            (85.0, 100.0, 4)
+        );
+        assert_eq!(knee.base_rate, 30.0);
+        assert!(knee.top_p99 > 0.9 && knee.base_p99 < 0.025, "{knee:?}");
+    }
+
+    /// Latency that grows in step with load, 3 ms per req/s, is a trend
+    /// to plan capacity by, not a knee.
+    #[test]
+    fn latency_growing_in_step_with_load_is_no_knee() {
+        let minutes = latency_minutes(|index| {
+            let rate = ramp(index);
+            (rate, rate * 0.003)
+        });
+        assert_eq!(latency_knee(&minutes, 0.1), None);
+    }
+
+    /// A steady load has one rate band: whatever p99 does, load didn't
+    /// drive it.
+    #[test]
+    fn a_steady_load_has_no_knee_however_slow() {
+        let minutes = latency_minutes(|_| (50.0, 0.8));
+        assert_eq!(latency_knee(&minutes, 0.1), None);
+    }
+
+    /// Two slow minutes at the peak are a blip; the busiest band must hold
+    /// three.
+    #[test]
+    fn a_short_slow_peak_is_no_knee() {
+        let minutes = latency_minutes(|index| {
+            if index >= 17 {
+                (100.0, 0.8)
+            } else {
+                (20.0, 0.02)
+            }
+        });
+        assert_eq!(latency_knee(&minutes, 0.1), None);
+        let held = latency_minutes(|index| {
+            if index >= 16 {
+                (100.0, 0.8)
+            } else {
+                (20.0, 0.02)
+            }
+        });
+        assert!(latency_knee(&held, 0.1).is_some());
+    }
+
+    /// A tenfold rise that stays under the floor no user notices; slow at
+    /// the quiet end and fast at the busy end is no knee either.
+    #[test]
+    fn a_knee_must_be_slow_enough_to_notice_and_at_the_busy_end() {
+        let fast = latency_minutes(|index| {
+            let rate = ramp(index);
+            (rate, if rate >= 80.0 { 0.04 } else { 0.004 })
+        });
+        assert_eq!(latency_knee(&fast, 0.1), None);
+        let inverted = latency_minutes(|index| {
+            let rate = ramp(index);
+            (rate, if rate >= 80.0 { 0.02 } else { 0.8 })
+        });
+        assert_eq!(latency_knee(&inverted, 0.1), None);
+    }
+
+    #[test]
+    fn the_floor_follows_the_histograms_unit() {
+        assert_eq!(latency_floor("http_request_duration_seconds"), Some(0.1));
+        assert_eq!(latency_floor("rpc_latency_milliseconds"), Some(100.0));
+        assert_eq!(latency_floor("job_task_duration_ms"), Some(100.0));
+        assert_eq!(latency_floor("queue_latency"), None);
+    }
+
+    /// #2849: the knee is a warning on the app that names the rate it
+    /// happens at, both p99s, every band, and where to look.
+    #[test]
+    fn a_knee_is_a_warning_naming_the_rate_and_both_p99s() {
+        let inputs = healthy_inputs();
+        let minutes = latency_minutes(|index| {
+            let rate = ramp(index);
+            (rate, if rate >= 80.0 { 0.8 } else { 0.02 })
+        });
+        // Two instances share the load and the histogram.
+        let halves: Vec<LoadMinute> = minutes
+            .iter()
+            .map(|minute| LoadMinute {
+                minute: minute.minute,
+                buckets: minute
+                    .buckets
+                    .iter()
+                    .map(|bucket| crate::mayo::series::Bucket {
+                        upper_bound: bucket.upper_bound,
+                        count: bucket.count / 2.0,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let mut second = latency_observation("web", "http_request_duration_seconds", &halves);
+        second.instance = "web-1".to_string();
+        let latency = available(vec![
+            latency_observation("web", "http_request_duration_seconds", &halves),
+            second,
+            latency_observation(
+                "api",
+                "http_request_duration_seconds",
+                &latency_minutes(|_| (50.0, 0.02)),
+            ),
+        ]);
+        let mut report = diagnose(&inputs);
+        check_latency(&mut report, &inputs, &latency);
+
+        let finding = finding_on(&report, "latency-knee", "app.web/default").expect("finding");
+        assert_eq!(
+            finding.title,
+            "web p99 rose to 995.0ms at 85.00 req/s and up, 40x its 24.9ms at 30.00 req/s"
+        );
+        assert!(
+            finding.details[0].starts_with(
+                "http_request_duration_seconds over the last 20 m: 4 whole minutes at \
+                 85.00-100 req/s had p99 995.0ms"
+            ),
+            "{:?}",
+            finding.details
+        );
+        assert!(
+            finding.suggestion.contains("relish metrics web --by-load"),
+            "{}",
+            finding.suggestion
+        );
+        assert!(finding_on(&report, "latency-knee", "app.api/default").is_none());
+        assert!(!report.ok.iter().any(|ok| ok.id == "latency"));
+        assert_eq!(report.summary.warning_count, report.warnings.len());
+    }
+
+    /// Without a knee it's an OK row; with no latency histogram it's no
+    /// row at all; unreadable histograms are UNKNOWN.
+    #[test]
+    fn latency_without_a_knee_is_ok_and_unread_latency_is_unknown() {
+        let inputs = healthy_inputs();
+        let mut report = diagnose(&inputs);
+        let flat = latency_observation(
+            "web",
+            "http_request_duration_seconds",
+            &latency_minutes(|_| (50.0, 0.02)),
+        );
+        check_latency(&mut report, &inputs, &available(vec![flat]));
+        let ok = report
+            .ok
+            .iter()
+            .find(|ok| ok.id == "latency")
+            .expect("OK row");
+        assert!(
+            ok.description.contains("(1 with a latency histogram)"),
+            "{}",
+            ok.description
+        );
+
+        let mut report = diagnose(&inputs);
+        check_latency(&mut report, &inputs, &available(Vec::new()));
+        assert!(!report.ok.iter().any(|ok| ok.id == "latency"));
+
+        let mut report = diagnose(&inputs);
+        check_latency(
+            &mut report,
+            &inputs,
+            &Evidence::Unavailable {
+                reason: "node node-1: timed out".to_string(),
+            },
+        );
+        assert!(report.unknown.iter().any(|item| item.source == "latency"));
     }
 
     /// #2847, #2880: 38% of the last five minutes' periods throttled,
@@ -3203,7 +5475,15 @@ pub(super) mod tests {
     #[test]
     fn a_cpu_stress_fault_is_the_cause_of_the_throttling() {
         let mut inputs = healthy_inputs();
-        inputs.cluster.faults = available(vec![fault(8, "cpu 90%", "api", None)]);
+        inputs.cluster.faults = available(vec![fault(
+            8,
+            FaultType::CpuStress {
+                percentage: 90,
+                cores: None,
+            },
+            "api",
+            None,
+        )]);
         inputs.applications.cpu_throttling =
             available(vec![throttling("api", "api-0", 1000, 700, 0..20)]);
 
@@ -3219,6 +5499,7 @@ pub(super) mod tests {
         TokenObservation {
             name: name.to_string(),
             role: role.to_string(),
+            kind: crate::sesame::types::TokenKind::Human,
             created_at,
             expires_at,
         }
@@ -3283,6 +5564,21 @@ pub(super) mod tests {
         ]);
         let report = diagnose(&inputs);
         assert_eq!(warning_ids(&report), [("token-expiring", "token.agent")]);
+    }
+
+    /// An agent token lives an hour or a day by design, so it's "expiring
+    /// soon" from the moment it's made: not a warning (#2557, gap 8).
+    #[test]
+    fn agent_tokens_are_not_expiry_warnings() {
+        let mut inputs = healthy_inputs();
+        let mut agent = token("burger-agent", "deployer", NOW - 60, Some(NOW + 3_540));
+        agent.kind = crate::sesame::types::TokenKind::Agent;
+        inputs.cluster.tokens = available(vec![
+            agent,
+            token("person", "read-only", NOW - 60, Some(NOW + 3_540)),
+        ]);
+        let report = diagnose(&inputs);
+        assert_eq!(warning_ids(&report), [("token-expiring", "token.person")]);
     }
 
     #[test]
@@ -3602,6 +5898,94 @@ pub(super) mod tests {
             finding.details[1].contains(&(3u64 << 30).to_string()),
             "{:?}",
             finding.details
+        );
+    }
+
+    /// #2121: a volume no app claims holds its disk until someone removes
+    /// it; wtf names it, its size and its node, and the exact command.
+    #[test]
+    fn a_volume_no_app_claims_is_a_warning_with_its_size_node_and_command() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.orphan_volumes = available(vec![OrphanVolumeObservation {
+            node_id: "node-2".to_string(),
+            namespace: "prod".to_string(),
+            app: "db".to_string(),
+            path: "/data".to_string(),
+            disk_bytes: 3 << 30,
+            reason: "prod/db was deleted".to_string(),
+            removing: false,
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "volume-orphaned")
+            .expect("a volume-orphaned warning");
+        assert_eq!(finding.affected_resource, "node.node-2");
+        assert!(
+            finding.title.contains("/data of prod/db on node node-2")
+                && finding.title.contains("3.0 GiB"),
+            "{}",
+            finding.title
+        );
+        assert_eq!(finding.details[0], "prod/db was deleted");
+        assert!(
+            finding.details[1].contains(&(3u64 << 30).to_string()),
+            "{:?}",
+            finding.details
+        );
+        assert!(
+            finding
+                .suggestion
+                .contains("relish volumes delete db /data -n prod --node node-2"),
+            "{}",
+            finding.suggestion
+        );
+    }
+
+    /// #3099 review F1: a node whose move fence blocks it is named, critical
+    /// when the fence can't be read, a warning while it skips stale answers.
+    #[test]
+    fn a_node_whose_move_fence_blocks_it_is_named() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.move_fence = available(vec![
+            MoveFenceObservation {
+                node_id: "node-1".to_string(),
+                problem: crate::moves::fence::FenceProblem::Unreadable,
+                since: NOW - 30,
+            },
+            MoveFenceObservation {
+                node_id: "node-2".to_string(),
+                problem: crate::moves::fence::FenceProblem::StaleCouncil,
+                since: NOW - 40,
+            },
+        ]);
+
+        let report = diagnose(&inputs);
+
+        let unreadable = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "move-fence-blocked")
+            .expect("a critical move-fence-blocked finding");
+        assert_eq!(unreadable.affected_resource, "node.node-1");
+        assert!(
+            unreadable.details[0].contains("30 s"),
+            "{:?}",
+            unreadable.details
+        );
+        let stale = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "move-fence-blocked")
+            .expect("a move-fence-blocked warning");
+        assert_eq!(stale.affected_resource, "node.node-2");
+        assert!(
+            stale.suggestion.contains("move-fence.json"),
+            "{}",
+            stale.suggestion
         );
     }
 
@@ -4259,6 +6643,311 @@ pub(super) mod tests {
         );
     }
 
+    /// #2109: an unheld failover address is critical, and a conflict names
+    /// the MAC that answered.
+    #[test]
+    fn an_unheld_address_is_critical_and_a_conflict_names_the_device() {
+        use crate::address::status::{AddressListing, AddressStatus};
+        let entry = |name: &str, holder: Option<&str>| AddressStatus {
+            name: name.parse().unwrap(),
+            network: "192.168.1.50/24".parse().unwrap(),
+            purpose: crate::address::AddressPurpose::Ingress,
+            holder: holder.map(|node| crate::meat::NodeId(node.into())),
+            generation: 3,
+            held_since_unix_ms: None,
+            last_move: None,
+            conflict: None,
+            removing: false,
+            move_requested: None,
+            eligible: Vec::new(),
+            unheld: holder
+                .is_none()
+                .then(|| "no eligible node (wyse-2: Bun runs rootless)".to_string()),
+            intruders: Vec::new(),
+            reachability: Vec::new(),
+        };
+        let mut inputs = healthy_inputs();
+        inputs.cluster.addresses = available(AddressListing {
+            from_leader: true,
+            addresses: vec![entry("front", Some("wyse-1"))],
+        });
+        let report = diagnose(&inputs);
+        assert!(report.ok.iter().any(|ok| ok.id == "addresses"));
+
+        let mut conflicted = entry("back", None);
+        conflicted.conflict = Some(crate::address::types::AddressConflict {
+            seen_by: crate::meat::NodeId("wyse-3".into()),
+            mac: "aa:bb:cc:dd:ee:ff".into(),
+            at_unix_ms: 0,
+        });
+        inputs.cluster.addresses = available(AddressListing {
+            from_leader: true,
+            addresses: vec![entry("front", None), conflicted],
+        });
+        let report = diagnose(&inputs);
+        let found: std::collections::BTreeSet<(&str, &str)> = report
+            .critical
+            .iter()
+            .filter(|finding| finding.id.starts_with("address"))
+            .map(|finding| (finding.id.as_str(), finding.affected_resource.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            std::collections::BTreeSet::from([
+                ("address-unheld", "address.front"),
+                ("address-conflict", "address.back")
+            ])
+        );
+        let conflict = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "address-conflict")
+            .unwrap();
+        assert!(conflict.suggestion.contains("aa:bb:cc:dd:ee:ff"));
+        assert!(!report.ok.iter().any(|ok| ok.id == "addresses"));
+    }
+
+    /// #2109: the other nodes' periodic probes and HTTP checks. Another
+    /// device answering for a held address is critical and named; a held
+    /// address no other node reaches is critical, and one some reach is a
+    /// warning.
+    #[test]
+    fn a_held_address_that_another_device_answers_or_nobody_reaches_is_reported() {
+        use crate::address::status::{AddressListing, AddressReachability, AddressStatus};
+        let node = |name: &str| crate::meat::NodeId(name.into());
+        let held = AddressStatus {
+            name: "front".parse().unwrap(),
+            network: "192.168.1.50/24".parse().unwrap(),
+            purpose: crate::address::AddressPurpose::Ingress,
+            holder: Some(node("wyse-1")),
+            generation: 3,
+            held_since_unix_ms: None,
+            last_move: None,
+            conflict: None,
+            removing: false,
+            move_requested: None,
+            eligible: Vec::new(),
+            unheld: None,
+            intruders: Vec::new(),
+            reachability: vec![
+                AddressReachability {
+                    node: node("wyse-2"),
+                    unreachable: None,
+                    at_unix_ms: 0,
+                },
+                AddressReachability {
+                    node: node("wyse-3"),
+                    unreachable: None,
+                    at_unix_ms: 0,
+                },
+            ],
+        };
+        let findings = |address: AddressStatus| {
+            let mut inputs = healthy_inputs();
+            inputs.cluster.addresses = available(AddressListing {
+                from_leader: true,
+                addresses: vec![address],
+            });
+            diagnose(&inputs)
+        };
+        let report = findings(held.clone());
+        assert!(report.ok.iter().any(|ok| ok.id == "addresses"));
+
+        let mut intruded = held.clone();
+        intruded.intruders = vec![crate::address::types::AddressConflict {
+            seen_by: node("wyse-2"),
+            mac: "aa:bb:cc:dd:ee:ff".into(),
+            at_unix_ms: 0,
+        }];
+        let report = findings(intruded);
+        let conflict = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "address-intruder")
+            .expect("another device answering a held address isn't critical");
+        assert!(conflict.suggestion.contains("aa:bb:cc:dd:ee:ff"));
+        assert!(conflict.details.join(" ").contains("wyse-1"));
+
+        let mut half = held.clone();
+        half.reachability[0].unreachable = Some("connection timed out".into());
+        let report = findings(half);
+        let warning = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "address-unreachable")
+            .expect("an address one node can't reach isn't a warning");
+        assert!(warning.details.join(" ").contains("wyse-2"));
+        assert!(
+            !report
+                .critical
+                .iter()
+                .any(|f| f.id == "address-unreachable")
+        );
+
+        // With one other node checking, its failure alone isn't proof
+        // that nobody reaches the address: a warning, and it says so.
+        let mut lone = held.clone();
+        lone.reachability.truncate(1);
+        lone.reachability[0].unreachable = Some("connection refused".into());
+        let report = findings(lone);
+        let warning = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "address-unreachable")
+            .expect("one node failing to reach the address isn't a warning");
+        assert!(
+            warning.details.join(" ").contains("only one"),
+            "{:?}",
+            warning.details
+        );
+        assert!(
+            !report
+                .critical
+                .iter()
+                .any(|f| f.id == "address-unreachable")
+        );
+
+        let mut none = held;
+        for each in &mut none.reachability {
+            each.unreachable = Some("connection refused".into());
+        }
+        let report = findings(none);
+        assert!(
+            report
+                .critical
+                .iter()
+                .any(|finding| finding.id == "address-unreachable"),
+            "an address no other node reaches isn't critical"
+        );
+        assert!(!report.ok.iter().any(|ok| ok.id == "addresses"));
+    }
+
+    /// #1667: what `wtf` says about each `acme` host, at a fixed "now".
+    #[test]
+    fn acme_hosts_are_critical_without_a_certificate_or_near_expiry_and_warn_when_overdue() {
+        use crate::wrapper::acme::state::AcmeHostStatus;
+        use crate::wrapper::acme::status::{AcmeCertificateReport, AcmeHostReport, AcmeStatus};
+        const DAY: i64 = 86_400;
+        let mut inputs = healthy_inputs();
+        let now = i64::try_from(inputs.collected_at).unwrap();
+        let failing = || AcmeHostStatus {
+            failures: 3,
+            last_error: "connection refused".to_string(),
+            last_failure_unix: now - 60,
+            next_attempt_unix: now + 60,
+        };
+        // A 90-day certificate issued `age` days ago: renewal due at 60.
+        let certificate = |age: i64| AcmeCertificateReport {
+            not_before_unix: now - age * DAY,
+            not_after_unix: now + (90 - age) * DAY,
+            renewal_due_unix: now + (60 - age) * DAY,
+            renewal_window: None,
+            directory: "https://ca/dir".to_string(),
+        };
+        let host = |name: &str, certificate, failing| AcmeHostReport {
+            host: name.to_string(),
+            routed: true,
+            certificate,
+            failing,
+        };
+        inputs.cluster.acme = available(AcmeStatus {
+            settings: None,
+            account_url: None,
+            account_failing: None,
+            ca_paused: None,
+            hosts: vec![
+                host("ordering.example.com", None, None),
+                host("broken.example.com", None, Some(failing())),
+                host("fresh.example.com", Some(certificate(10)), None),
+                host(
+                    "renewing.example.com",
+                    Some(certificate(62)),
+                    Some(failing()),
+                ),
+                host(
+                    "overdue.example.com",
+                    Some(certificate(71)),
+                    Some(failing()),
+                ),
+                host(
+                    "expiring.example.com",
+                    Some(certificate(84)),
+                    Some(failing()),
+                ),
+                AcmeHostReport {
+                    routed: false,
+                    ..host("gone.example.com", Some(certificate(89)), None)
+                },
+            ],
+        });
+        let report = diagnose(&inputs);
+        let ids = |findings: &Vec<WtfFinding>| {
+            let mut ids = findings
+                .iter()
+                .filter(|finding| finding.id.starts_with("acme"))
+                .map(|finding| (finding.id.clone(), finding.affected_resource.clone()))
+                .collect::<Vec<_>>();
+            ids.sort();
+            ids
+        };
+        assert_eq!(
+            ids(&report.critical),
+            [
+                (
+                    "acme-expiring".to_string(),
+                    "acme.expiring.example.com".to_string()
+                ),
+                (
+                    "acme-no-certificate".to_string(),
+                    "acme.broken.example.com".to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            ids(&report.warnings),
+            [(
+                "acme-renewal-overdue".to_string(),
+                "acme.overdue.example.com".to_string()
+            )]
+        );
+        assert!(
+            report
+                .critical
+                .iter()
+                .find(|finding| finding.id == "acme-no-certificate")
+                .unwrap()
+                .details
+                .iter()
+                .any(|line| line.contains("connection refused"))
+        );
+        assert!(!report.ok.iter().any(|ok| ok.id == "acme"));
+
+        inputs.cluster.acme = available(AcmeStatus {
+            settings: None,
+            account_url: None,
+            account_failing: None,
+            ca_paused: None,
+            hosts: vec![host("fresh.example.com", Some(certificate(10)), None)],
+        });
+        assert!(diagnose(&inputs).ok.iter().any(|ok| ok.id == "acme"));
+
+        // Review M4: an account that can't be made is its own critical
+        // finding, not a host whose "first order is still running".
+        inputs.cluster.acme = available(AcmeStatus {
+            settings: None,
+            account_url: None,
+            account_failing: Some(failing()),
+            ca_paused: None,
+            hosts: vec![host("ordering.example.com", None, None)],
+        });
+        let report = diagnose(&inputs);
+        assert_eq!(
+            ids(&report.critical),
+            [("acme-no-account".to_string(), "acme.account".to_string())]
+        );
+        assert!(!report.ok.iter().any(|ok| ok.id == "acme"));
+    }
+
     #[test]
     fn warns_about_plaintext_secrets_in_git_and_ignored_local_gitops_config() {
         let mut inputs = healthy_inputs();
@@ -4344,6 +7033,7 @@ pub(super) mod tests {
         inputs.cluster.faults = available(vec![FaultObservation {
             id: 3,
             fault_type: "drop 100%".to_string(),
+            kind: FaultType::Drop { probability: 100 },
             target: "api".to_string(),
             target_app: None,
             namespace: None,
@@ -4390,6 +7080,7 @@ pub(super) mod tests {
             lost_images: Vec::new(),
             lost_image_count: 0,
             needs_mtls: false,
+            api_listen_mismatch: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -4421,6 +7112,7 @@ pub(super) mod tests {
             lost_images: Vec::new(),
             lost_image_count: 0,
             needs_mtls: true,
+            api_listen_mismatch: None,
         };
         inputs.cluster.registry = available(vec![node("node-1"), node("node-2")]);
 
@@ -4495,6 +7187,7 @@ pub(super) mod tests {
             lost_images: vec!["web:v1".to_string(), "api:v2".to_string()],
             lost_image_count: 2,
             needs_mtls: false,
+            api_listen_mismatch: None,
         };
         inputs.cluster.registry = available(vec![lost("node-1"), lost("node-2")]);
 
@@ -4528,6 +7221,7 @@ pub(super) mod tests {
             lost_images: Vec::new(),
             lost_image_count: 0,
             needs_mtls: false,
+            api_listen_mismatch: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -4554,6 +7248,7 @@ pub(super) mod tests {
             lost_images: Vec::new(),
             lost_image_count: 0,
             needs_mtls: false,
+            api_listen_mismatch: None,
         }
     }
 
@@ -4690,6 +7385,131 @@ pub(super) mod tests {
         assert!(report.unknown.iter().any(|item| item.source == "restarts"));
     }
 
+    /// One `db` app whose replica observation carries `health` and
+    /// `never_ready`.
+    fn db_with_health(
+        health: Vec<HealthObservation>,
+        never_ready: Vec<LaunchFailureObservation>,
+    ) -> WtfInputs {
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![ReplicaObservation {
+            app: "db".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 1,
+            placed: BTreeMap::from([("node-1".to_string(), 1)]),
+            running: BTreeMap::new(),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
+            refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            launch_failures: Vec::new(),
+            health,
+            never_ready,
+            cpu_autoscale: None,
+        }]);
+        inputs
+    }
+
+    fn observed(
+        phase: crate::bun::health::HealthPhase,
+        for_seconds: Option<u64>,
+        limit_seconds: Option<u64>,
+        withdrawals_last_hour: u32,
+    ) -> HealthObservation {
+        HealthObservation {
+            node: "node-1".to_string(),
+            instance: "default__db-0".to_string(),
+            health: crate::bun::health::InstanceHealth {
+                phase,
+                for_seconds,
+                limit_seconds,
+                probe: "exec pg_isready -q".to_string(),
+                last_failure: Some("exited 2".to_string()),
+                withdrawals_last_hour,
+            },
+        }
+    }
+
+    /// #634: an instance flipping between ready and not ready without a
+    /// restart is a warning; the new model keeps it running, so it would
+    /// otherwise go unnoticed.
+    #[test]
+    fn an_instance_flapping_between_ready_and_not_ready_is_a_warning() {
+        use crate::bun::health::HealthPhase;
+        let report = diagnose(&db_with_health(
+            vec![observed(HealthPhase::NotReady, Some(5), Some(60), 4)],
+            Vec::new(),
+        ));
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "health-flapping")
+            .expect("a flapping instance is a warning");
+        assert!(
+            finding.details[0].contains("withdrawn 4 times"),
+            "{finding:?}"
+        );
+
+        let calm = diagnose(&db_with_health(
+            vec![observed(HealthPhase::Ready, None, None, 3)],
+            Vec::new(),
+        ));
+        assert!(
+            calm.warnings
+                .iter()
+                .all(|finding| finding.id != "health-flapping")
+        );
+    }
+
+    #[test]
+    fn an_instance_given_up_as_never_ready_is_a_warning() {
+        let report = diagnose(&db_with_health(
+            Vec::new(),
+            vec![LaunchFailureObservation {
+                node: "node-1".to_string(),
+                instance: "default__db-0".to_string(),
+                reason: "instance default__db-0 never passed its health check".to_string(),
+            }],
+        ));
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "never-ready")
+            .expect("a given-up instance is a warning");
+        assert!(
+            finding
+                .suggestion
+                .contains("relish agent explain --restart default__db-0")
+        );
+    }
+
+    /// A slow starter past half its window is a note, not a warning: it may
+    /// be a database replaying its log, doing what it said it would.
+    #[test]
+    fn a_slow_starter_past_half_its_window_is_a_note() {
+        use crate::bun::health::HealthPhase;
+        let report = diagnose(&db_with_health(
+            vec![observed(HealthPhase::Starting, Some(400), Some(600), 0)],
+            Vec::new(),
+        ));
+        let note = report
+            .ok
+            .iter()
+            .find(|ok| ok.id == "health")
+            .expect("a note for the slow starter");
+        assert!(note.description.contains("starting 6m40s/10m"), "{note:?}");
+        let early = diagnose(&db_with_health(
+            vec![observed(HealthPhase::Starting, Some(100), Some(600), 0)],
+            Vec::new(),
+        ));
+        assert!(early.ok.iter().all(|ok| ok.id != "health"));
+    }
+
     /// #881: an instance whose binary the node can't run will never start
     /// by waiting. That's critical, and it names the binary and the node.
     #[test]
@@ -4706,12 +7526,17 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: vec![LaunchFailureObservation {
                 node: "node-1".to_string(),
                 instance: "default__web-0__sidecar-proxy".to_string(),
                 reason: "restart of sidecar default__web-0__sidecar-proxy refused".to_string(),
             }],
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
             launch_failures: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             cpu_autoscale: None,
         }]);
 
@@ -4743,6 +7568,105 @@ pub(super) mod tests {
         );
     }
 
+    /// #1315: a sidecar that keeps crashing beside a running instance is a
+    /// warning naming it, its node and how often it restarted.
+    #[test]
+    fn a_running_app_with_a_crash_looping_sidecar_is_a_warning() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![ReplicaObservation {
+            app: "web".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 1,
+            placed: BTreeMap::from([("node-1".to_string(), 1)]),
+            running: BTreeMap::from([("node-1".to_string(), 1)]),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
+            refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: vec![crate::relish::wtf::SidecarObservation {
+                node: "node-1".to_string(),
+                sidecar: "default__web-0__sidecar-logs".to_string(),
+                state: crate::bun::agent::SidecarState::Backoff,
+                restart_count: 6,
+            }],
+            launch_failures: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
+            cpu_autoscale: None,
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "sidecar-crash-loop")
+            .expect("a crash-looping sidecar is a warning");
+        assert_eq!(
+            finding.title,
+            "app web/default runs with a sidecar that keeps crashing: \
+             default__web-0__sidecar-logs restarted 6 times"
+        );
+        assert_eq!(
+            finding.details,
+            ["default__web-0__sidecar-logs on node-1: backoff after 6 restarts"]
+        );
+    }
+
+    /// #1315: a sidecar down short of a crash loop, here failing its own
+    /// health check, is a warning too: `relish status` reads DEGRADED while
+    /// it's down, and `wtf` says which.
+    #[test]
+    fn a_running_app_with_a_not_ready_sidecar_is_a_warning() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![ReplicaObservation {
+            app: "web".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 1,
+            placed: BTreeMap::from([("node-1".to_string(), 1)]),
+            running: BTreeMap::from([("node-1".to_string(), 1)]),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
+            refused_sidecars: Vec::new(),
+            down_sidecars: vec![crate::relish::wtf::SidecarObservation {
+                node: "node-1".to_string(),
+                sidecar: "default__web-0__sidecar-proxy".to_string(),
+                state: crate::bun::agent::SidecarState::NotReady,
+                restart_count: 1,
+            }],
+            crashing_sidecars: Vec::new(),
+            launch_failures: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
+            cpu_autoscale: None,
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "sidecar-down")
+            .expect("a not-ready sidecar is a warning");
+        assert_eq!(
+            finding.title,
+            "app web/default runs with a sidecar that's down: \
+             default__web-0__sidecar-proxy is not-ready"
+        );
+        assert_eq!(
+            finding.details,
+            ["default__web-0__sidecar-proxy on node-1: not-ready after 1 restarts"]
+        );
+    }
+
     #[test]
     fn a_refused_launch_is_critical_and_names_the_binary() {
         let mut inputs = healthy_inputs();
@@ -4757,7 +7681,12 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: vec![LaunchFailureObservation {
                 node: "node-1".to_string(),
                 instance: "default__ghost-0".to_string(),
@@ -4812,7 +7741,12 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -4845,7 +7779,12 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -4876,7 +7815,12 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -4928,7 +7872,12 @@ pub(super) mod tests {
                 reason: crate::meat::types::UnplacedReason::NoLabelMatch,
             }),
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -5028,7 +7977,12 @@ pub(super) mod tests {
                 reason: crate::meat::types::UnplacedReason::NoLabelMatch,
             }),
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -5091,7 +8045,12 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -5233,7 +8192,12 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -5248,6 +8212,35 @@ pub(super) mod tests {
                 .all(|finding| finding.cause.is_none() && finding.strands.is_empty()),
             "{report:#?}"
         );
+    }
+
+    /// #2763: a run waiting because every node is withheld is a warning
+    /// naming the nodes and why; with none waiting there's no row at all.
+    #[test]
+    fn a_job_run_waiting_on_withheld_nodes_is_a_warning_naming_them() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.job_waits = available(vec![crate::relish::wtf::JobWaitObservation {
+            batch_id: 7,
+            name: "nightly".to_string(),
+            namespace: "ops".to_string(),
+            reason: "every node that could run it is withheld from new work: \
+                     node-1 (not ready)"
+                .to_string(),
+            nodes: vec!["node-1 (not ready)".to_string()],
+        }]);
+        let report = diagnose(&inputs);
+        let finding = finding_on(&report, "jobs-waiting-on-nodes", "job.nightly/ops")
+            .expect("a waiting run is a warning");
+        assert_eq!(
+            finding.title,
+            "job run 7 (ops/nightly) waits: every node that could run it is withheld"
+        );
+        assert_eq!(finding.details, vec!["node-1 (not ready)".to_string()]);
+        assert!(report.critical.is_empty());
+
+        let healthy = diagnose(&healthy_inputs());
+        assert!(finding_on(&healthy, "jobs-waiting-on-nodes", "job.nightly/ops").is_none());
+        assert!(!healthy.ok.iter().any(|ok| ok.id == "jobs"));
     }
 
     /// #326: an app its namespace quota keeps unplaced is its own finding,
@@ -5267,7 +8260,12 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -5317,7 +8315,12 @@ pub(super) mod tests {
                 reason: "api-g1-0 failed its health check".to_string(),
                 at_unix_ms: 1,
             }),
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -5338,6 +8341,102 @@ pub(super) mod tests {
         assert!(report.ok.iter().any(|ok| ok.id == "replicas"));
     }
 
+    /// #3082: a rollout step held by a node out of the cluster is a warning
+    /// that names the node and both ways out.
+    #[test]
+    fn a_rollout_waiting_on_a_node_out_of_the_cluster_is_a_warning() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![ReplicaObservation {
+            app: "api".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 1,
+            placed: BTreeMap::from([("node-1".to_string(), 1)]),
+            running: BTreeMap::from([("node-1".to_string(), 1)]),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            rollout_waiting_on: vec![crate::cluster::rollout::RolloutWait {
+                node: "node-2".to_string(),
+                rollout: 3,
+                granted_at_unix_ms: 1_000,
+                reason: Default::default(),
+                os_rollout: None,
+            }],
+            refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
+            launch_failures: Vec::new(),
+            cpu_autoscale: None,
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "rollout-waiting")
+            .expect("a step held by an absent node is a warning");
+        assert_eq!(
+            finding.title,
+            "app api/default's rollout 3 waits on node-2, which is out of the cluster"
+        );
+        assert!(
+            finding
+                .suggestion
+                .contains("relish decommission-node node-2")
+        );
+    }
+
+    /// #3098: a rollout that passes over a node a drain is emptying is a
+    /// warning that names the node and where to look.
+    #[test]
+    fn a_rollout_waiting_for_a_drain_is_a_warning() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![ReplicaObservation {
+            app: "api".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 1,
+            placed: BTreeMap::from([("node-1".to_string(), 1)]),
+            running: BTreeMap::from([("node-1".to_string(), 1)]),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            rollout_waiting_on: vec![crate::cluster::rollout::RolloutWait {
+                node: "node-2".to_string(),
+                rollout: 3,
+                granted_at_unix_ms: 1_000,
+                reason: crate::cluster::rollout::RolloutWaitReason::Drain,
+                os_rollout: None,
+            }],
+            refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
+            launch_failures: Vec::new(),
+            cpu_autoscale: None,
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "rollout-waiting-for-drain")
+            .expect("a rollout waiting for a drain is a warning");
+        assert_eq!(
+            finding.title,
+            "app api/default's rollout 3 waits for the drain of node-2"
+        );
+        assert!(finding.suggestion.contains("relish drain status node-2"));
+    }
+
     /// #423: a volume app waiting for its home node is an outage, so it is
     /// critical, and it names the node and both ways out.
     #[test]
@@ -5354,7 +8453,12 @@ pub(super) mod tests {
             volume_home_away: Some("node-2".to_string()),
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -5400,7 +8504,12 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -5423,7 +8532,12 @@ pub(super) mod tests {
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         }]);
@@ -5458,6 +8572,7 @@ pub(super) mod tests {
             binary_sha256: binary_sha256.map(str::to_string),
             os_version: None,
             os_update: Default::default(),
+            runc_version: None,
         }
     }
 
@@ -5518,6 +8633,58 @@ pub(super) mod tests {
     fn nodes_without_an_appliance_os_say_nothing_about_it() {
         let report = with_builds(vec![build("n1", "v0.1.1", Some(COMMIT_A), Some("aaaa"))]);
         assert!(!report.ok.iter().any(|ok| ok.id == "os"));
+    }
+
+    fn on_runc(node_id: &str, runc: &str) -> BuildObservation {
+        BuildObservation {
+            runc_version: Some(runc.to_string()),
+            ..build(node_id, "v0.1.1", Some(COMMIT_A), Some("aaaa"))
+        }
+    }
+
+    fn runc_rows(report: &WtfReport) -> Vec<&str> {
+        report
+            .ok
+            .iter()
+            .filter(|ok| ok.id == "runc")
+            .map(|ok| ok.description.as_str())
+            .collect()
+    }
+
+    /// #2897: a runc that can miss a fast exec's exit is a note, not a
+    /// warning, because the exec helper answers for it.
+    #[test]
+    fn a_runc_that_misses_fast_exec_exits_is_noted_on_an_ok_row() {
+        let report = with_builds(vec![
+            on_runc("node-1", "runc version 1.3.4-0ubuntu1~24.04.1"),
+            on_runc("node-2", "runc version 1.3.4"),
+            on_runc("node-3", "runc version 1.4.1"),
+            on_runc("node-4", "runc version 1.4.2"),
+        ]);
+        assert_eq!(
+            runc_rows(&report),
+            [
+                "node-1, node-2: runc 1.3.4 can miss a fast exec's exit (runc#5208, \
+                 https://github.com/opencontainers/runc/issues/5208); Reliaburger works around \
+                 it; upgrade to runc 1.3.6 or 1.4.2 (or later) when your distro ships it",
+                "node-3: runc 1.4.1 can miss a fast exec's exit (runc#5208, \
+                 https://github.com/opencontainers/runc/issues/5208); Reliaburger works around \
+                 it; upgrade to runc 1.3.6 or 1.4.2 (or later) when your distro ships it",
+            ]
+        );
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert!(report.critical.is_empty(), "{:?}", report.critical);
+    }
+
+    #[test]
+    fn a_fixed_unknown_or_absent_runc_says_nothing() {
+        let report = with_builds(vec![
+            on_runc("node-1", "runc version 1.3.6"),
+            on_runc("node-2", "runc version 1.1.12-0ubuntu3.1"),
+            on_runc("node-3", "not a runc line"),
+            build("node-4", "v0.1.1", Some(COMMIT_A), Some("aaaa")),
+        ]);
+        assert!(runc_rows(&report).is_empty(), "{:?}", report.ok);
     }
 
     fn with_builds(builds: Vec<BuildObservation>) -> WtfReport {
@@ -5806,6 +8973,1576 @@ pub(super) mod tests {
             dead.suggestion.contains("relish decommission-node"),
             "{}",
             dead.suggestion
+        );
+    }
+
+    /// #3032: a node whose API listens on loopback while it advertises a
+    /// routable address fails every image pull; wtf names both addresses.
+    #[test]
+    fn an_api_listener_that_misses_the_advertise_address_is_a_warning_naming_both() {
+        let mut inputs = healthy_inputs();
+        let mismatch = crate::pickle::capability::ApiListenMismatch::check(
+            "127.0.0.1:9117".parse().unwrap(),
+            "192.168.5.15".parse().unwrap(),
+        );
+        inputs.cluster.registry = available(vec![RegistryObservation {
+            api_listen_mismatch: mismatch,
+            ..lone_registry("node-01")
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let findings: Vec<_> = report
+            .warnings
+            .iter()
+            .filter(|item| item.id == "api-listen-misses-advertise")
+            .collect();
+        assert_eq!(findings.len(), 1, "{:?}", report.warnings);
+        let finding = findings[0];
+        assert_eq!(finding.affected_resource, "node.node-01");
+        let text = format!(
+            "{} {:?} {}",
+            finding.title, finding.details, finding.suggestion
+        );
+        assert!(text.contains("127.0.0.1:9117"), "{text}");
+        assert!(text.contains("192.168.5.15:9117"), "{text}");
+        assert!(text.contains("image pulls"), "{text}");
+        assert!(
+            finding.suggestion.contains("--listen 0.0.0.0:9117"),
+            "{}",
+            finding.suggestion
+        );
+    }
+
+    #[test]
+    fn a_covering_api_listener_raises_no_listen_finding() {
+        let report = diagnose(&healthy_inputs());
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|item| item.id == "api-listen-misses-advertise"),
+            "{:?}",
+            report.warnings
+        );
+    }
+
+    // The `cordons` check (#656).
+
+    use crate::cluster::drain::{BlockedWorkload, DrainWorkload, ForcedStop, HeldJobWork};
+    use crate::meat::types::AppId;
+
+    /// 2026-12-19T21:28:45Z, when the exit test's drain started.
+    const DRAIN_STARTED: u64 = 1_797_715_725;
+
+    fn mark(reason: CordonReason, set_by: &str) -> NodeCordon {
+        NodeCordon {
+            reason,
+            set_by: set_by.to_string(),
+            set_at_unix_ms: DRAIN_STARTED * 1000,
+        }
+    }
+
+    /// A drain of node-3 that alice started with a 45 s timeout, nothing on
+    /// the node yet.
+    fn drain(phase: DrainPhase) -> DrainStatus {
+        DrainStatus {
+            node: "node-3".to_string(),
+            phase,
+            set_by: "alice".to_string(),
+            owner: crate::cluster::drain::DrainOwner::Operator,
+            rollout_hold: None,
+            started_at_unix_secs: DRAIN_STARTED,
+            deadline_unix_secs: DRAIN_STARTED + 45,
+            force: false,
+            move_volumes: false,
+            moving: Vec::new(),
+            moving_cold: Vec::new(),
+            released: Vec::new(),
+            blocked: Vec::new(),
+            stopped: Vec::new(),
+            stays: Vec::new(),
+            jobs: Vec::new(),
+            stopping: Vec::new(),
+            job_chunks_running: Vec::new(),
+            awaiting_report: false,
+        }
+    }
+
+    fn draining_node(drain: DrainStatus) -> CordonObservation {
+        CordonObservation {
+            node_id: "node-3".to_string(),
+            cordoned_by: vec![mark(CordonReason::Drain, "alice")],
+            drain: Some(drain),
+        }
+    }
+
+    fn blocked(app: &str, blocker: Blocker) -> BlockedWorkload {
+        BlockedWorkload {
+            app: AppId::new(app, "default"),
+            ordinal: 0,
+            blocker,
+        }
+    }
+
+    fn stopped(app: &str, blocker: Blocker) -> ForcedStop {
+        ForcedStop {
+            app: AppId::new(app, "default"),
+            ordinal: 0,
+            blocker,
+        }
+    }
+
+    fn replica(app: &str) -> DrainWorkload {
+        DrainWorkload {
+            app: AppId::new(app, "default"),
+            ordinal: 1,
+        }
+    }
+
+    /// An app with one replica wanted and none placed or running.
+    fn down(app: &str) -> ReplicaObservation {
+        ReplicaObservation {
+            app: app.to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 1,
+            placed: BTreeMap::new(),
+            running: BTreeMap::new(),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
+            refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
+            launch_failures: Vec::new(),
+            cpu_autoscale: None,
+        }
+    }
+
+    fn cordon_notes(report: &WtfReport) -> Vec<&str> {
+        report
+            .ok
+            .iter()
+            .filter(|ok| ok.id == "cordons")
+            .map(|ok| ok.description.as_str())
+            .collect()
+    }
+
+    /// The exit test's first scenario (`drain-1-wtf.txt`): a 45 s drain of
+    /// node-3 timed out with the volume app and the host-path app blocked
+    /// and a single-attempt job still running. `wtf` said all was well.
+    pub(crate) fn timed_out_drain_inputs() -> WtfInputs {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::TimedOut);
+        status.blocked = vec![
+            blocked("db", Blocker::ManagedVolume),
+            blocked("files", Blocker::HostPath),
+        ];
+        status.stays = vec![replica("ship")];
+        status.jobs = vec![HeldJobWork {
+            batch_id: 11,
+            job: Some("once".to_string()),
+            chunks: 1,
+            requeued: false,
+        }];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+        inputs
+    }
+
+    /// The exit test's second scenario (`by-hand/forced-wtf.txt`): `relish
+    /// drain node-3 --force` stopped `db` and `files`, and the node is
+    /// drained. `wtf` called `db` a critical outage and didn't say why.
+    pub(crate) fn forced_drain_inputs() -> WtfInputs {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Drained);
+        status.force = true;
+        status.deadline_unix_secs = DRAIN_STARTED + 30 * 60;
+        status.stopped = vec![
+            stopped("db", Blocker::ManagedVolume),
+            stopped("files", Blocker::HostPath),
+        ];
+        status.stays = vec![replica("ship")];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+        inputs.applications.replicas = available(vec![down("db"), down("files")]);
+        inputs.applications.services = available(vec![ServiceObservation {
+            app: "db".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 1,
+            healthy_backends: 0,
+            total_backends: 0,
+        }]);
+        inputs
+    }
+
+    #[test]
+    fn a_cluster_with_no_cordon_has_no_cordons_row() {
+        let report = diagnose(&healthy_inputs());
+        assert!(cordon_notes(&report).is_empty());
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
+    /// #656: a cordon is a note, not a problem, and it names every reason
+    /// and who set it, whichever of the five it is.
+    #[test]
+    fn a_cordoned_node_is_a_note_naming_every_reason_and_who_set_it() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.cordons = available(vec![CordonObservation {
+            node_id: "node-2".to_string(),
+            cordoned_by: vec![
+                mark(CordonReason::Operator, "alice"),
+                mark(CordonReason::Upgrade, "upgrade up-1"),
+                mark(CordonReason::OsRollout, "OS rollout os-3"),
+                mark(CordonReason::Fault, "node-drain fault 7"),
+            ],
+            drain: None,
+        }]);
+
+        let report = diagnose(&inputs);
+
+        assert_eq!(
+            cordon_notes(&report),
+            [
+                "node node-2 is cordoned by an operator (set by alice at 2026-12-19T21:28:45Z) \
+                 and by the bun upgrade (set by upgrade up-1 at 2026-12-19T21:28:45Z) and by \
+                 the OS rollout (set by OS rollout os-3 at 2026-12-19T21:28:45Z) and by a \
+                 node-drain fault (set by node-drain fault 7 at 2026-12-19T21:28:45Z): it \
+                 takes no new work (relish nodes, relish upgrade status, relish os status, \
+                 relish fault list)"
+            ]
+        );
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert!(report.critical.is_empty());
+    }
+
+    #[test]
+    fn a_drain_still_moving_work_is_a_note_that_says_what_is_left() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving = vec![replica("web"), replica("solo")];
+        status.stopping = vec![replica("api")];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        assert_eq!(
+            cordon_notes(&report),
+            [
+                "node node-3 is draining (started by alice at 2026-12-19T21:28:45Z, times out \
+                 2026-12-19T21:29:30Z): 2 replicas still moving, 1 replica still stopping; \
+                 `relish drain status node-3` follows it"
+            ]
+        );
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
+    /// #3098 with #656: a bulk run's chunks go back to the queue when the
+    /// drain starts, so the run holds nothing on the node, but the node
+    /// still runs their tasks until it has stopped them. The node isn't
+    /// drained, and the note names the run.
+    #[test]
+    fn a_drain_whose_node_still_runs_requeued_chunks_names_the_run_and_is_not_drained() {
+        use crate::cluster::drain::RunningChunks;
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.job_chunks_running = vec![
+            RunningChunks {
+                batch_id: 7,
+                job: Some("backup".to_string()),
+                chunks: 1,
+            },
+            RunningChunks {
+                batch_id: 9,
+                job: None,
+                chunks: 3,
+            },
+        ];
+        assert!(status.has_work_left());
+        inputs.cluster.cordons = available(vec![draining_node(status.clone())]);
+
+        let report = diagnose(&inputs);
+
+        assert_eq!(
+            cordon_notes(&report),
+            [
+                "node node-3 is draining (started by alice at 2026-12-19T21:28:45Z, times out \
+                 2026-12-19T21:29:30Z): 4 requeued job chunks still stopping of run 7 \
+                 (backup), run 9 (task array); `relish drain status node-3` follows it"
+            ]
+        );
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+        // Past its timeout, the warning's details name each run. A run
+        // that still holds work on the node has its own line, and its
+        // chunks aren't counted as stopping.
+        status.phase = DrainPhase::TimedOut;
+        status.jobs = vec![HeldJobWork {
+            batch_id: 7,
+            job: Some("backup".to_string()),
+            chunks: 1,
+            requeued: false,
+        }];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+        let report = diagnose(&inputs);
+        assert!(cordon_notes(&report).is_empty());
+        let finding = &report.warnings[0];
+        assert_eq!(finding.id, "drain-timed-out");
+        assert_eq!(
+            finding.details,
+            [
+                "started by alice at 2026-12-19T21:28:45Z, timed out 2026-12-19T21:29:30Z",
+                "left: 1 job run holding work there, 3 requeued job chunks still stopping of \
+                 run 9 (task array)",
+                "job run 7 (backup): 1 chunk(s) held, a single-attempt run, waited for until \
+                 it finishes",
+                "stopping: run 9 (task array): 3 chunk(s) back in the queue for another node, \
+                 and node-3 is still stopping their tasks",
+            ]
+        );
+    }
+
+    /// #3098 with #656: a forced drain records its stops at once, and
+    /// lists each as `stopping` too until the node has stopped it. The
+    /// replica is named once, as a forced stop under way and never as
+    /// "moved off", and its app's outage still names the drain as its
+    /// cause.
+    #[test]
+    fn a_forced_stop_the_node_has_not_finished_is_named_once_and_still_the_cause() {
+        let mut inputs = forced_drain_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.force = true;
+        status.deadline_unix_secs = DRAIN_STARTED + 30 * 60;
+        status.stopped = vec![
+            stopped("db", Blocker::ManagedVolume),
+            stopped("files", Blocker::HostPath),
+        ];
+        // The node has stopped `files`; `db` is still in its grace.
+        status.stopping = vec![DrainWorkload {
+            app: AppId::new("db", "default"),
+            ordinal: 0,
+        }];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        assert!(cordon_notes(&report).is_empty(), "it isn't drained yet");
+        let forced = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "drain-forced-stops")
+            .expect("the forced stops");
+        assert_eq!(
+            forced.details,
+            [
+                "started by alice at 2026-12-19T21:28:45Z, times out 2026-12-19T21:58:45Z",
+                "left: 1 replica still stopping",
+                "stopped: app files/default replica 0 (host_path): forced; it keeps its data \
+                 in a host path on this node, and stays stopped until uncordon",
+                "stopping: app db/default replica 0: forced, its data left in place, and \
+                 node-3 is still stopping it",
+            ]
+        );
+        assert_eq!(forced.strands, ["app.db/default", "app.files/default"]);
+        let outage = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "no-backends")
+            .expect("db has no backend");
+        let cause = outage.cause.as_ref().expect("the drain is its cause");
+        assert_eq!(cause.id, "drain-forced-stops");
+        assert_eq!(cause.affected_resource, "node.node-3");
+        // Found on the cluster: the app's finding said "stays stopped" of
+        // a replica the node was still stopping. It says what's true now.
+        assert_eq!(
+            outage.details[1..],
+            [
+                "caused by a forced drain of node node-3 (started by alice at \
+                 2026-12-19T21:28:45Z, times out 2026-12-19T21:58:45Z)",
+                "stopping: app db/default replica 0: forced, its data left in place, and \
+                 node-3 is still stopping it",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_drained_node_is_a_note_that_says_to_uncordon_and_names_its_other_cordons() {
+        let mut inputs = healthy_inputs();
+        let mut node = draining_node(drain(DrainPhase::Drained));
+        node.cordoned_by
+            .insert(0, mark(CordonReason::Operator, "bob"));
+        inputs.cluster.cordons = available(vec![node]);
+
+        let report = diagnose(&inputs);
+
+        assert_eq!(
+            cordon_notes(&report),
+            [
+                "node node-3 is drained and stays cordoned (started by alice at \
+                 2026-12-19T21:28:45Z): do the maintenance, then `relish uncordon node-3`; \
+                 also cordoned by an operator (set by bob at 2026-12-19T21:28:45Z)"
+            ]
+        );
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
+    /// A drain never stops a workload that can't move, so one that has any
+    /// needs a decision before its timeout says so.
+    #[test]
+    fn a_drain_with_workloads_that_cannot_move_is_a_warning_naming_each_and_why() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving = vec![replica("web")];
+        status.blocked = vec![
+            blocked("db", Blocker::ManagedVolume),
+            blocked("files", Blocker::HostPath),
+        ];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-blocked", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.title,
+            "node node-3 is draining, and 2 workload(s) on it can't move"
+        );
+        assert_eq!(
+            finding.details,
+            [
+                "started by alice at 2026-12-19T21:28:45Z, times out 2026-12-19T21:29:30Z",
+                "left: 1 replica still moving, 2 workloads that can't move",
+                "blocked: app db/default replica 0 (managed_volume): keeps its data in a \
+                 managed volume on this node",
+                "blocked: app files/default replica 0 (host_path): keeps its data in a host \
+                 path on this node",
+                "moving: app web/default replica 1: its replacement starts elsewhere first",
+            ]
+        );
+        assert_eq!(
+            finding.suggestion,
+            "a workload that can't move never stops by itself, so this drain can't finish: \
+             `relish drain status node-3` shows it; `relish drain node-3 --force` stops what \
+             can't move and leaves its data on the node, or `relish uncordon node-3` gives up \
+             the drain"
+        );
+        assert!(report.critical.is_empty());
+        assert!(cordon_notes(&report).is_empty(), "the warning is its row");
+    }
+
+    /// The exit test's first scenario: a timed-out drain is a warning that
+    /// lists what's left and both ways on, as `relish drain` prints them.
+    #[test]
+    fn a_timed_out_drain_is_a_warning_listing_what_is_left_and_the_ways_on() {
+        let report = diagnose(&timed_out_drain_inputs());
+
+        let finding = finding_on(&report, "drain-timed-out", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.title,
+            "node node-3's drain timed out with work left; it stays cordoned"
+        );
+        assert_eq!(
+            finding.details,
+            [
+                "started by alice at 2026-12-19T21:28:45Z, timed out 2026-12-19T21:29:30Z",
+                "left: 1 job run holding work there, 2 workloads that can't move",
+                "blocked: app db/default replica 0 (managed_volume): keeps its data in a \
+                 managed volume on this node",
+                "blocked: app files/default replica 0 (host_path): keeps its data in a host \
+                 path on this node",
+                "job run 11 (once): 1 chunk(s) held, a single-attempt run, waited for until \
+                 it finishes",
+            ]
+        );
+        assert_eq!(
+            finding.suggestion,
+            "the timeout stopped nothing, and what can move carries on: `relish drain status \
+             node-3` lists what's left; `relish drain node-3 --force` stops what can't move \
+             and leaves its data on the node, or `relish uncordon node-3` gives up the drain"
+        );
+        assert!(finding_on(&report, "drain-blocked", "node.node-3").is_none());
+        assert!(report.critical.is_empty(), "nothing is down");
+    }
+
+    #[test]
+    fn a_timed_out_drain_with_nothing_blocked_offers_a_new_timeout_not_force() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::TimedOut);
+        status.moving = vec![replica("web")];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-timed-out", "node.node-3").unwrap();
+        assert!(
+            finding
+                .suggestion
+                .contains("`relish drain node-3` again gives it a new timeout"),
+            "{}",
+            finding.suggestion
+        );
+        assert!(!finding.suggestion.contains("--force"));
+    }
+
+    // A drain an OS rollout owns (#661).
+
+    /// node-3 as OS rollout `os-3` holds it: its drain, and both of the
+    /// rollout's cordon marks.
+    fn rollout_node(mut drain: DrainStatus) -> CordonObservation {
+        drain.set_by = "OS rollout os-3".to_string();
+        drain.owner = crate::cluster::drain::DrainOwner::OsRollout {
+            rollout_id: "os-3".to_string(),
+        };
+        drain.rollout_hold = Some(RolloutHold::Draining { waits: true });
+        CordonObservation {
+            node_id: "node-3".to_string(),
+            cordoned_by: vec![
+                mark(CordonReason::Drain, "OS rollout os-3"),
+                mark(CordonReason::OsRollout, "OS rollout os-3"),
+            ],
+            drain: Some(drain),
+        }
+    }
+
+    /// node-4 with a drain of alice's own that holds `status`' work.
+    fn operators_node(mut drain: DrainStatus) -> CordonObservation {
+        drain.node = "node-4".to_string();
+        CordonObservation {
+            node_id: "node-4".to_string(),
+            cordoned_by: vec![mark(CordonReason::Drain, "alice")],
+            drain: Some(drain),
+        }
+    }
+
+    /// Everything the report says that names `node`: each finding's
+    /// title, details and next step, and each OK row.
+    fn said_about<'a>(report: &'a WtfReport, node: &str) -> Vec<&'a str> {
+        let mut said: Vec<&str> = report
+            .critical
+            .iter()
+            .chain(&report.warnings)
+            .flat_map(|finding| {
+                std::iter::once(finding.title.as_str())
+                    .chain(std::iter::once(finding.suggestion.as_str()))
+                    .chain(finding.details.iter().map(String::as_str))
+            })
+            .collect();
+        said.extend(report.ok.iter().map(|ok| ok.description.as_str()));
+        said.retain(|text| text.contains(node));
+        said
+    }
+
+    /// An operator ends their own drain with `relish uncordon` or forces
+    /// it; neither is theirs to do to a rollout's.
+    fn assert_no_operator_advice(report: &WtfReport, node: &str) {
+        let said = said_about(report, node);
+        assert!(!said.is_empty(), "nothing names {node}");
+        for text in said {
+            for advice in ["relish uncordon", "--force"] {
+                assert!(!text.contains(advice), "{text}");
+            }
+        }
+    }
+
+    /// A rollout never moves a volume app and doesn't wait for one: it
+    /// rides the reboot. So a rollout's drain with blocked work is a note
+    /// that names the rollout, while an operator's on another node is
+    /// still theirs to decide about.
+    #[test]
+    fn a_rollouts_drain_with_work_that_cannot_move_is_a_note_naming_the_rollout() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving = vec![replica("web")];
+        status.blocked = vec![blocked("db", Blocker::ManagedVolume)];
+        inputs.cluster.cordons =
+            available(vec![rollout_node(status.clone()), operators_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        assert_eq!(
+            cordon_notes(&report),
+            [
+                "node node-3 is draining (started by OS rollout os-3 at 2026-12-19T21:28:45Z, \
+                 times out 2026-12-19T21:29:30Z): 1 replica still moving, 1 workload that \
+                 can't move; OS rollout os-3 reboots node-3 once everything it waits for is \
+                 off it, with what can't move still on it, and uncordons it after (`relish os \
+                 status`)"
+            ]
+        );
+        assert!(finding_on(&report, "drain-blocked", "node.node-3").is_none());
+        assert_no_operator_advice(&report, "node-3");
+        let operators = finding_on(&report, "drain-blocked", "node.node-4").expect("a warning");
+        assert!(
+            operators
+                .suggestion
+                .contains("`relish drain node-4 --force`"),
+            "{}",
+            operators.suggestion
+        );
+    }
+
+    #[test]
+    fn a_node_drained_for_a_rollout_is_a_note_that_says_the_rollout_reboots_it() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.cordons = available(vec![rollout_node(drain(DrainPhase::Drained))]);
+
+        let report = diagnose(&inputs);
+
+        assert_eq!(
+            cordon_notes(&report),
+            [
+                "node node-3 is drained (started by OS rollout os-3 at 2026-12-19T21:28:45Z): \
+                 OS rollout os-3 updates and reboots node-3, and uncordons it after (`relish \
+                 os status`)"
+            ]
+        );
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
+    /// The same drain with the rollout holding the node as `hold`.
+    fn held(mut node: CordonObservation, hold: RolloutHold) -> CordonObservation {
+        if let Some(drain) = node.drain.as_mut() {
+            drain.rollout_hold = Some(hold);
+        }
+        node
+    }
+
+    const PAUSED_WAYS_ON: &str = "OS rollout os-3 paused on node-3 when its drain ran out of \
+        time, and stays paused until you resume or abort it: `relish os status` shows the \
+        rollout; `relish os resume` carries on and gives the drain a fresh timeout, `relish os \
+        resume --skip-drain node-3` reboots the node without waiting on the drain (what still \
+        runs there goes down with the node), and `relish os abort` ends the rollout and its \
+        hold on the node; `relish drain status node-3` shows the drain";
+
+    /// The rollout pauses on a node whose drain runs out of time with work
+    /// it waits for (`os::rollout::step`). That needs a decision, so it's a
+    /// warning, and the ways on are the rollout's.
+    #[test]
+    fn a_rollout_paused_on_a_drain_is_a_warning_with_the_rollouts_ways_on() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::TimedOut);
+        status.moving = vec![replica("web")];
+        status.blocked = vec![blocked("db", Blocker::ManagedVolume)];
+        inputs.cluster.cordons = available(vec![held(rollout_node(status), RolloutHold::Stalled)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-timed-out", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.title,
+            "node node-3's drain for OS rollout os-3 timed out and the rollout is paused on \
+             it; it stays cordoned"
+        );
+        assert_eq!(finding.suggestion, PAUSED_WAYS_ON);
+        assert_no_operator_advice(&report, "node-3");
+        assert!(cordon_notes(&report).is_empty(), "the warning is its row");
+    }
+
+    /// Review of #3196, H1: the pause is latched in the rollout's record.
+    /// The move that caused it finishes a minute later, and the rollout is
+    /// still paused: with only blocked work left, and with nothing left at
+    /// all, it's still the warning, and nothing says the rollout reboots
+    /// the node.
+    #[test]
+    fn a_rollout_stays_a_warning_after_the_work_it_paused_on_has_gone() {
+        let mut only_blocked = drain(DrainPhase::TimedOut);
+        only_blocked.blocked = vec![blocked("db", Blocker::ManagedVolume)];
+        let mut drained = drain(DrainPhase::Drained);
+        drained.deadline_unix_secs = DRAIN_STARTED + 45;
+        for status in [only_blocked, drained] {
+            let mut inputs = healthy_inputs();
+            inputs.cluster.cordons =
+                available(vec![held(rollout_node(status), RolloutHold::Stalled)]);
+
+            let report = diagnose(&inputs);
+
+            let finding = finding_on(&report, "drain-timed-out", "node.node-3").expect("a warning");
+            assert_eq!(finding.suggestion, PAUSED_WAYS_ON);
+            assert!(cordon_notes(&report).is_empty(), "the warning is its row");
+            for text in said_about(&report, "node-3") {
+                assert!(!text.contains("reboots node-3 once"), "{text}");
+                assert!(!text.contains("updates and reboots"), "{text}");
+            }
+            assert_no_operator_advice(&report, "node-3");
+        }
+    }
+
+    /// A timeout that passes with only blocked work left holds no rollout:
+    /// the node is about to be told to update.
+    #[test]
+    fn a_rollouts_drain_that_timed_out_with_the_rollout_still_running_is_a_note() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::TimedOut);
+        status.blocked = vec![blocked("db", Blocker::ManagedVolume)];
+        inputs.cluster.cordons = available(vec![rollout_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(
+            cordon_notes(&report),
+            [
+                "node node-3 is draining (started by OS rollout os-3 at 2026-12-19T21:28:45Z, \
+                 timed out 2026-12-19T21:29:30Z): 1 workload that can't move; OS rollout os-3 \
+                 reboots node-3 once everything it waits for is off it, with what can't move \
+                 still on it, and uncordons it after (`relish os status`)"
+            ]
+        );
+    }
+
+    /// Review of #3196, M1: a node that's updating has stopped reporting,
+    /// and its reboot can outlast the drain's timeout. The rollout is
+    /// running: no warning, and no advice to resume what isn't paused.
+    #[test]
+    fn a_rollouts_drain_past_its_timeout_while_the_node_updates_is_a_note() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::TimedOut);
+        status.awaiting_report = true;
+        inputs.cluster.cordons = available(vec![held(rollout_node(status), RolloutHold::Updating)]);
+
+        let report = diagnose(&inputs);
+
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(
+            cordon_notes(&report),
+            [
+                "node node-3 is being updated by OS rollout os-3 (its drain: started by OS \
+                 rollout os-3 at 2026-12-19T21:28:45Z, timed out 2026-12-19T21:29:30Z; no \
+                 fresh report from node-3 yet): the rollout uncordons it once it's back \
+                 (`relish os status`)"
+            ]
+        );
+        // Drained or not makes no difference to a node that's updating.
+        inputs.cluster.cordons = available(vec![held(
+            rollout_node(drain(DrainPhase::Drained)),
+            RolloutHold::Updating,
+        )]);
+        assert_eq!(
+            cordon_notes(&diagnose(&inputs)),
+            [
+                "node node-3 is being updated by OS rollout os-3 (its drain: started by OS \
+                 rollout os-3 at 2026-12-19T21:28:45Z): the rollout uncordons it once it's \
+                 back (`relish os status`)"
+            ]
+        );
+        for text in said_about(&report, "node-3") {
+            assert!(!text.contains("relish os resume"), "{text}");
+        }
+    }
+
+    /// `relish os resume --skip-drain`: the rollout doesn't wait, so the
+    /// note doesn't say it does. (A cluster's only live node isn't waited
+    /// for either, but that's gossip's fact, not the record's: it's told
+    /// to update within a tick, and then reads as updating.)
+    #[test]
+    fn a_skipped_drain_is_a_note_that_says_the_rollout_does_not_wait() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving = vec![replica("web")];
+        inputs.cluster.cordons = available(vec![held(
+            rollout_node(status),
+            RolloutHold::Draining { waits: false },
+        )]);
+
+        let report = diagnose(&inputs);
+
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(
+            cordon_notes(&report),
+            [
+                "node node-3 is draining (started by OS rollout os-3 at 2026-12-19T21:28:45Z, \
+                 times out 2026-12-19T21:29:30Z): 1 replica still moving; OS rollout os-3 was \
+                 told not to wait on this drain (`--skip-drain`): it reboots node-3 with \
+                 what's left on it, and uncordons it after (`relish os status`)"
+            ]
+        );
+    }
+
+    /// #3098 with #661: an app's rollout that waits for a node's drain is
+    /// told what ends that drain. For an OS rollout's, that isn't `relish
+    /// uncordon`. The wait itself names the owner, so `wtf --app` says it
+    /// with no cordons in scope.
+    #[test]
+    fn an_app_rollout_waiting_for_an_os_rollouts_drain_is_not_told_to_uncordon() {
+        let mut inputs = healthy_inputs();
+        let mut app = down("api");
+        app.rollout_waiting_on = vec![crate::cluster::rollout::RolloutWait {
+            node: "node-3".to_string(),
+            rollout: 3,
+            granted_at_unix_ms: 1_000,
+            reason: crate::cluster::rollout::RolloutWaitReason::Drain,
+            os_rollout: Some("os-3".to_string()),
+        }];
+        inputs.applications.replicas = available(vec![app]);
+
+        let report = diagnose(&inputs);
+
+        let finding =
+            finding_on(&report, "rollout-waiting-for-drain", "app.api/default").expect("a warning");
+        assert_eq!(
+            finding.suggestion,
+            "`relish drain status node-3` says what the drain still waits for and what OS \
+             rollout os-3, whose drain it is, does next; the drain ends when that rollout \
+             lets go of node-3 (after its reboot, if its update fails, or with `relish os \
+             abort`), and the app's rollout then rolls the replicas still there where they \
+             are"
+        );
+        assert_no_operator_advice(&report, "node-3");
+    }
+
+    /// Review of #3196, L4: a drain lists every activated move off its
+    /// node, so an operator's move that needs recovery shows under a
+    /// rollout's drain too. It keeps the drain from reading drained, but
+    /// the rollout doesn't wait for it, and the finding says so.
+    #[test]
+    fn a_move_needing_recovery_under_a_rollouts_drain_says_the_rollout_does_not_wait() {
+        use crate::moves::MovePhase;
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving_cold = vec![cold("db", Some((4, MovePhase::RecoveryRequired, NOW - 30)))];
+        inputs.cluster.cordons = available(vec![rollout_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding =
+            finding_on(&report, "drain-move-unfinished", "node.node-3").expect("a warning");
+        assert!(
+            finding.suggestion.ends_with(
+                "which may be its last good one. OS rollout os-3 doesn't wait for the move: \
+                 it reboots node-3 whatever the move's state (`relish os status`)"
+            ),
+            "{}",
+            finding.suggestion
+        );
+    }
+
+    /// Review round 2, (b): a paused rollout reboots nothing, and one
+    /// that's updating the node already has. The sentence follows the
+    /// hold.
+    #[test]
+    fn a_move_needing_recovery_under_a_rollouts_drain_is_worded_by_the_hold() {
+        use crate::moves::MovePhase;
+        for (hold, tail) in [
+            (
+                RolloutHold::Stalled,
+                "which may be its last good one. OS rollout os-3 is paused on node-3 and \
+                 reboots nothing until `relish os resume`; it doesn't wait for the move \
+                 (`relish os status`)",
+            ),
+            (
+                RolloutHold::Updating,
+                "which may be its last good one. OS rollout os-3 is updating node-3, and \
+                 didn't wait for the move (`relish os status`)",
+            ),
+        ] {
+            let mut inputs = healthy_inputs();
+            let mut status = drain(DrainPhase::TimedOut);
+            status.moving_cold = vec![cold("db", Some((4, MovePhase::RecoveryRequired, NOW - 30)))];
+            inputs.cluster.cordons = available(vec![held(rollout_node(status), hold)]);
+
+            let report = diagnose(&inputs);
+
+            let finding =
+                finding_on(&report, "drain-move-unfinished", "node.node-3").expect("a warning");
+            assert!(finding.suggestion.ends_with(tail), "{}", finding.suggestion);
+            assert!(!finding.suggestion.contains("it reboots node-3"));
+        }
+    }
+
+    // Cold moves under a drain (`--move-volumes`, #657, #659).
+
+    /// A volume replica of `app` that a drain moves cold: on move `id` to
+    /// node-b in `phase` since `since_secs`, or still waiting for a move.
+    fn cold(
+        app: &str,
+        at: Option<(u64, crate::moves::MovePhase, u64)>,
+    ) -> crate::cluster::drain::ColdMoveWorkload {
+        crate::cluster::drain::ColdMoveWorkload {
+            app: AppId::new(app, "default"),
+            ordinal: 0,
+            move_id: at.map(|(id, _, _)| crate::moves::MoveId(id)),
+            phase: at.map(|(_, phase, _)| phase),
+            target: at.map(|_| "node-b".to_string()),
+            since_unix_ms: at.map(|(_, _, since_secs)| since_secs * 1000),
+            requested_by: at.map(|_| "drain node-3".to_string()),
+            cause: at.map(|_| crate::moves::MoveCause::Drain {
+                node: "node-3".into(),
+            }),
+            waiting: at
+                .is_none()
+                .then(|| crate::cluster::drain::COLD_MOVE_FINDING_A_NODE.to_string()),
+        }
+    }
+
+    /// A drain with one cold move under way is a note, and says where the
+    /// replica is going and how far its move has got, in the phase's name
+    /// from `relish move status`.
+    #[test]
+    fn a_drain_with_a_cold_move_under_way_is_a_note_naming_target_and_phase() {
+        use crate::moves::MovePhase;
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving_cold = vec![cold("db", Some((4, MovePhase::SourceFenced, NOW - 30)))];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        assert_eq!(
+            cordon_notes(&report),
+            [
+                "node node-3 is draining (started by alice at 2026-12-19T21:28:45Z, times out \
+                 2026-12-19T21:29:30Z): 1 replica moving cold to node-b (source-fenced); \
+                 `relish drain status node-3` follows it"
+            ]
+        );
+        // A replica that moves cold doesn't block the drain.
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
+    /// A replica with no move yet says so in the words `relish drain
+    /// status` uses: here, that the leader is finding it a node.
+    #[test]
+    fn a_volume_replica_with_no_move_yet_is_waiting_for_a_node() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving_cold = vec![cold("db", None)];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        assert_eq!(
+            cordon_notes(&report),
+            [
+                "node node-3 is draining (started by alice at 2026-12-19T21:28:45Z, times out \
+                 2026-12-19T21:29:30Z): 1 replica moving cold (no move yet: the leader is \
+                 finding a node to move it to); `relish drain status node-3` follows it"
+            ]
+        );
+    }
+
+    /// A replica the council would refuse to move has a node to go to: the
+    /// note, the "left" line and its `cold:` line give the council's
+    /// reason, the one `relish drain status` prints, not "waiting for a
+    /// node".
+    #[test]
+    fn a_replica_the_council_would_refuse_to_move_says_why_it_waits() {
+        const WHY: &str =
+            "app default/db already has 1 replica(s) moving, and may have 1 down at once";
+        let held = crate::cluster::drain::ColdMoveWorkload {
+            waiting: Some(WHY.to_string()),
+            ..cold("db", None)
+        };
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving_cold = vec![held.clone()];
+        inputs.cluster.cordons = available(vec![draining_node(status.clone())]);
+
+        let report = diagnose(&inputs);
+
+        assert_eq!(
+            cordon_notes(&report),
+            [format!(
+                "node node-3 is draining (started by alice at 2026-12-19T21:28:45Z, times out \
+                 2026-12-19T21:29:30Z): 1 replica moving cold (no move yet: {WHY}); `relish \
+                 drain status node-3` follows it"
+            )]
+        );
+
+        // Timed out, it's a finding with detail lines.
+        status.phase = DrainPhase::TimedOut;
+        inputs.cluster.cordons = available(vec![draining_node(status.clone())]);
+        let report = diagnose(&inputs);
+        let finding = finding_on(&report, "drain-timed-out", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.details[1..],
+            [
+                format!("left: 1 replica moving cold (no move yet: {WHY})"),
+                format!("cold: app db/default replica 0: no move yet: {WHY}"),
+            ]
+        );
+        // One sentence, shared with `relish drain status`.
+        let text = crate::relish::drain_cmd::render_status(&status);
+        assert!(text.contains(&format!("no move yet: {WHY}")), "{text}");
+    }
+
+    /// `drain-blocked` is for what never moves by itself. A replica that
+    /// moves cold beside one that's blocked is listed, but not counted as
+    /// blocked.
+    #[test]
+    fn a_cold_moving_replica_is_not_counted_as_blocked() {
+        use crate::moves::MovePhase;
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving_cold = vec![cold("db", Some((4, MovePhase::Prepared, NOW - 30)))];
+        status.blocked = vec![blocked("files", Blocker::HostPath)];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-blocked", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.title,
+            "node node-3 is draining, and 1 workload(s) on it can't move"
+        );
+        assert_eq!(
+            finding.details,
+            [
+                "started by alice at 2026-12-19T21:28:45Z, times out 2026-12-19T21:29:30Z",
+                "left: 1 replica moving cold to node-b (prepared), 1 workload that can't move",
+                "blocked: app files/default replica 0 (host_path): keeps its data in a host \
+                 path on this node",
+                "cold: app db/default replica 0: move m4 to node-b is prepared",
+            ]
+        );
+    }
+
+    /// A timed-out drain lists its cold moves with what else is left.
+    #[test]
+    fn a_timed_out_drain_lists_its_cold_moves() {
+        use crate::moves::MovePhase;
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::TimedOut);
+        status.moving_cold = vec![
+            cold("db", Some((4, MovePhase::SourceFenced, NOW - 30))),
+            cold("queue", None),
+        ];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-timed-out", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.details,
+            [
+                "started by alice at 2026-12-19T21:28:45Z, timed out 2026-12-19T21:29:30Z",
+                "left: 2 replicas moving cold",
+                "cold: app db/default replica 0: move m4 to node-b is source-fenced",
+                "cold: app queue/default replica 0: no move yet: the leader is finding a node \
+                 to move it to",
+            ]
+        );
+        assert!(finding_on(&report, "drain-blocked", "node.node-3").is_none());
+    }
+
+    /// A move that is recovery-required never completes by itself, and the
+    /// drain lists it until it does: a warning that names the move and the
+    /// two commands the manual gives for it.
+    #[test]
+    fn a_drain_whose_move_needs_recovery_is_a_warning_with_the_way_on() {
+        use crate::moves::MovePhase;
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving_cold = vec![cold("db", Some((4, MovePhase::RecoveryRequired, NOW - 30)))];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding =
+            finding_on(&report, "drain-move-unfinished", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.title,
+            "node node-3's drain can't finish: 1 cold move(s) need recovery"
+        );
+        assert_eq!(
+            finding.details,
+            [
+                "started by alice at 2026-12-19T21:28:45Z, times out 2026-12-19T21:29:30Z",
+                "left: 1 replica moving cold to node-b (recovery-required)",
+                "cold: app db/default replica 0: move m4 to node-b is recovery-required",
+            ]
+        );
+        assert_eq!(
+            finding.suggestion,
+            "`relish move status m4` shows why it stopped; node-b keeps the replica and keeps \
+             trying it, and `relish move resolve m4` releases it to ordinary scheduling. A \
+             move that needs recovery keeps this drain from reporting drained. Once it's \
+             resolved the drain can finish, and `relish drain status node-3` then names where \
+             node-3 set the replica's copy aside, which may be its last good one"
+        );
+        assert!(cordon_notes(&report).is_empty(), "the warning is its row");
+        assert!(finding_on(&report, "drain-blocked", "node.node-3").is_none());
+        assert!(report.critical.is_empty());
+    }
+
+    /// A move off `node-3` that was released, with the tombstone it left.
+    fn released_move(app: &str, id: u64) -> crate::cluster::drain::ReleasedMove {
+        crate::cluster::drain::ReleasedMove {
+            app: AppId::new(app, "default"),
+            ordinal: 0,
+            move_id: crate::moves::MoveId(id),
+            tombstones: vec![crate::cluster::drain::TombstoneRef {
+                node: "node-3".into(),
+                path: format!("/data.move-tombstone-m{id}-e1"),
+            }],
+        }
+    }
+
+    /// A released move doesn't hold its drain: the node reads as drained.
+    /// It's still a warning, not the "do the maintenance" note, because
+    /// the node may hold the replica's last good copy; it names the
+    /// tombstone in the words `relish drain status` uses, and never says
+    /// the drain can't finish.
+    #[test]
+    fn a_drained_node_with_a_released_move_is_a_warning_naming_its_tombstone() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Drained);
+        status.released = vec![released_move("db", 4)];
+        inputs.cluster.cordons = available(vec![draining_node(status.clone())]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-move-released", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.title,
+            "don't wipe node node-3 yet: it may hold the last good copy of 1 replica(s) a \
+             released move left behind"
+        );
+        assert_eq!(
+            finding.details,
+            [
+                "started by alice at 2026-12-19T21:28:45Z",
+                "released default/db replica 0 (move m4): don't wipe node-3 until db#0 runs \
+                 healthy elsewhere; its last good copy was set aside as \
+                 /data.move-tombstone-m4-e1 on node-3; `relish volumes` lists it if it's \
+                 still there",
+            ]
+        );
+        // One sentence, shared with `relish drain status`.
+        assert!(
+            crate::relish::drain_cmd::render_status(&status).contains(&finding.details[1]),
+            "{}",
+            crate::relish::drain_cmd::render_status(&status)
+        );
+        assert_eq!(
+            finding.suggestion,
+            "a released move doesn't hold the drain, and its replica is scheduled like any \
+             other again: `relish move status m4` shows why it was released, `relish status` \
+             whether the replica runs healthy, and `relish volumes` whether the copy the \
+             move set aside is still on node-3. Until the replica runs healthy elsewhere, \
+             keep node-3's disk as it is"
+        );
+        assert!(!finding.suggestion.contains("reporting drained"));
+        assert!(cordon_notes(&report).is_empty(), "the warning is its row");
+        assert!(finding_on(&report, "drain-move-unfinished", "node.node-3").is_none());
+        assert!(report.critical.is_empty());
+    }
+
+    /// Every drain finding names a released move first, as `relish drain
+    /// status` does.
+    #[test]
+    fn a_blocked_drain_names_a_released_move_first() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.released = vec![released_move("db", 4)];
+        status.blocked = vec![blocked("files", Blocker::HostPath)];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-blocked", "node.node-3").expect("a warning");
+        assert!(
+            finding.details[1].starts_with("released default/db replica 0 (move m4): "),
+            "{:?}",
+            finding.details
+        );
+        assert!(finding_on(&report, "drain-move-released", "node.node-3").is_some());
+    }
+
+    /// A drain holds every activated move off its node, whoever asked for
+    /// it and with or without `--move-volumes`: one an operator asked for
+    /// says so on its line.
+    #[test]
+    fn a_move_the_drain_did_not_ask_for_says_who_did() {
+        use crate::moves::MovePhase;
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::TimedOut);
+        let mut alices = cold("web", Some((5, MovePhase::Active, NOW - 30)));
+        alices.requested_by = Some("alice".into());
+        alices.cause = Some(crate::moves::MoveCause::Operator);
+        status.moving_cold = vec![
+            cold("db", Some((4, MovePhase::SourceFenced, NOW - 30))),
+            alices,
+        ];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-timed-out", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.details[2..],
+            [
+                "cold: app db/default replica 0: move m4 to node-b is source-fenced",
+                "cold: app web/default replica 0: move m5 to node-b is active, requested by \
+                 alice",
+            ]
+        );
+    }
+
+    /// The leader cancels a move that makes no progress for ten minutes
+    /// before activation, and holds one for recovery after it. A move that
+    /// has sat in one phase for longer is a hint that the leader isn't
+    /// getting to it.
+    #[test]
+    fn a_cold_move_past_its_phases_deadline_is_a_warning() {
+        use crate::moves::MovePhase;
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving_cold = vec![
+            cold("db", Some((4, MovePhase::SourceFenced, NOW - 14 * 60))),
+            // Within its deadline: fifteen minutes to turn healthy.
+            cold(
+                "queue",
+                Some((5, MovePhase::SourceIndependent, NOW - 14 * 60)),
+            ),
+        ];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-move-stuck", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.title,
+            "node node-3's drain waits on 1 cold move(s) with no progress recorded for longer \
+             than the leader allows"
+        );
+        assert_eq!(
+            finding.details,
+            [
+                "started by alice at 2026-12-19T21:28:45Z, times out 2026-12-19T21:29:30Z",
+                "move m4 of app db/default replica 0 to node-b is source-fenced, with no \
+                 progress recorded for 14m: the leader cancels a move that makes no progress \
+                 for 10m before it activates",
+            ]
+        );
+        assert_eq!(
+            finding.suggestion,
+            "a move's clock restarts when its phase changes and when the leader records \
+             progress (a volume's copy, or the hashing before it), and a new leader starts \
+             its own count again, so it may still act: `relish move status` shows each move \
+             and what it waits for; `relish move cancel ID` ends one \
+             that hasn't activated"
+        );
+        assert!(cordon_notes(&report).is_empty(), "the warning is its row");
+    }
+
+    #[test]
+    fn a_cold_move_within_its_deadline_is_not_stuck() {
+        use crate::moves::MovePhase;
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.moving_cold = vec![
+            cold("db", Some((4, MovePhase::SourceFenced, NOW - 9 * 60))),
+            cold(
+                "queue",
+                Some((5, MovePhase::ActivationAuthorised, NOW - 9 * 60)),
+            ),
+        ];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        assert!(finding_on(&report, "drain-move-stuck", "node.node-3").is_none());
+        assert_eq!(cordon_notes(&report).len(), 1);
+    }
+
+    /// The exit test's second scenario: the apps a forced drain stopped are
+    /// still down, and still critical, but each says the drain did it and
+    /// that uncordoning brings it back.
+    #[test]
+    fn a_forced_drain_is_named_as_the_cause_of_the_apps_it_stopped() {
+        let report = diagnose(&forced_drain_inputs());
+
+        let drain = finding_on(&report, "drain-forced-stops", "node.node-3").expect("a warning");
+        assert_eq!(
+            drain.title,
+            "a forced drain of node node-3 holds 2 replica(s) stopped until it's uncordoned"
+        );
+        assert_eq!(
+            drain.details,
+            [
+                "started by alice at 2026-12-19T21:28:45Z",
+                "stopped: app db/default replica 0 (managed_volume): forced; it keeps its \
+                 data in a managed volume on this node, and stays stopped until uncordon",
+                "stopped: app files/default replica 0 (host_path): forced; it keeps its data \
+                 in a host path on this node, and stays stopped until uncordon",
+            ]
+        );
+        assert_eq!(
+            drain.suggestion,
+            "their data is still on node-3, and they start nowhere else: do the maintenance, \
+             then `relish uncordon node-3` starts them there again"
+        );
+        assert_eq!(drain.strands, ["app.db/default", "app.files/default"]);
+
+        let cause = Some(WtfCause {
+            id: "drain-forced-stops".to_string(),
+            affected_resource: "node.node-3".to_string(),
+            relation: CauseRelation::ForcedDrain,
+        });
+        let outage = finding_on(&report, "no-backends", "app.db/default").unwrap();
+        assert!(
+            report.critical.iter().any(|finding| finding == outage),
+            "a service with no backend is down whoever stopped it"
+        );
+        assert_eq!(outage.cause, cause);
+        assert_eq!(
+            outage.details[1..],
+            [
+                "caused by a forced drain of node node-3 (started by alice at \
+                 2026-12-19T21:28:45Z)",
+                "stopped: app db/default replica 0 (managed_volume): forced; it keeps its \
+                 data in a managed volume on this node, and stays stopped until uncordon",
+            ]
+        );
+        assert_eq!(
+            outage.suggestion,
+            "the app isn't broken, a forced drain stopped it: its data is still on node-3, and \
+             `relish uncordon node-3` starts it there again once the maintenance is done \
+             (`relish drain status node-3` shows the drain)"
+        );
+        for app in ["app.db/default", "app.files/default"] {
+            let short = finding_on(&report, "under-replicated", app).unwrap();
+            assert_eq!(short.cause, cause, "{app}");
+            assert!(short.suggestion.contains("relish uncordon node-3"), "{app}");
+        }
+        // The cause sorts ahead of what it causes.
+        assert_eq!(report.warnings[0].id, "drain-forced-stops");
+    }
+
+    /// `wtf --app db` leaves the node's finding out, and the app's own
+    /// findings still say the forced drain stopped it.
+    #[test]
+    fn a_scoped_diagnosis_still_says_a_forced_drain_stopped_its_app() {
+        let mut inputs = forced_drain_inputs();
+        inputs.app = Some("db".to_string());
+
+        let report = diagnose(&inputs);
+
+        assert!(finding_on(&report, "drain-forced-stops", "node.node-3").is_none());
+        let outage = finding_on(&report, "no-backends", "app.db/default").unwrap();
+        assert_eq!(
+            outage.cause.as_ref().map(|cause| cause.id.as_str()),
+            Some("drain-forced-stops")
+        );
+        assert!(outage.suggestion.contains("relish uncordon node-3"));
+    }
+
+    /// `app` wanting `desired` replicas with `running` of them up on node-1.
+    fn short(app: &str, desired: u32, running: u32) -> ReplicaObservation {
+        let mut app = down(app);
+        app.desired_replicas = desired;
+        app.placed = BTreeMap::from([("node-1".to_string(), desired.saturating_sub(1))]);
+        app.running = BTreeMap::from([("node-1".to_string(), running)]);
+        app
+    }
+
+    /// The review of #3120: a forced drain stopped one of three replicas
+    /// and another is crashing. The drain explains half the shortfall, so
+    /// the finding mentions it and keeps its own cause-less next step: the
+    /// crash loop mustn't be hidden behind the drain.
+    #[test]
+    fn a_forced_drain_that_explains_only_part_of_a_shortfall_is_not_its_cause() {
+        let mut inputs = forced_drain_inputs();
+        inputs.applications.replicas = available(vec![short("db", 3, 1)]);
+        inputs.applications.services = available(Vec::new());
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "under-replicated", "app.db/default").unwrap();
+        assert_eq!(finding.cause, None);
+        assert!(
+            finding.suggestion.contains("relish logs db"),
+            "its own next step stays: {}",
+            finding.suggestion
+        );
+        assert_eq!(
+            finding.details.last().map(String::as_str),
+            Some(
+                "a forced drain of node node-3 (started by alice at 2026-12-19T21:28:45Z) holds \
+                 1 of its replicas stopped until `relish uncordon node-3`; that explains part \
+                 of this, not all of it"
+            )
+        );
+        let drain = finding_on(&report, "drain-forced-stops", "node.node-3").unwrap();
+        assert_eq!(drain.strands, ["app.db/default", "app.files/default"]);
+    }
+
+    /// One of three replicas force-stopped and the other two running: the
+    /// drain is the whole shortfall, so it's the cause.
+    #[test]
+    fn a_forced_drain_that_covers_the_whole_shortfall_is_its_cause() {
+        let mut inputs = forced_drain_inputs();
+        inputs.applications.replicas = available(vec![short("db", 3, 2)]);
+        inputs.applications.services = available(Vec::new());
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "under-replicated", "app.db/default").unwrap();
+        assert_eq!(
+            finding.cause.as_ref().map(|cause| cause.id.as_str()),
+            Some("drain-forced-stops")
+        );
+    }
+
+    /// The review of #3120: two replicas, one force-stopped and one down on
+    /// a healthy node. The service has no backend, and the drain isn't why
+    /// the second replica is down.
+    #[test]
+    fn a_service_with_a_replica_down_elsewhere_is_not_blamed_on_the_forced_drain() {
+        let mut inputs = forced_drain_inputs();
+        inputs.applications.replicas = available(vec![short("db", 2, 0)]);
+        inputs.applications.services = available(vec![ServiceObservation {
+            app: "db".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 2,
+            healthy_backends: 0,
+            total_backends: 1,
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let outage = finding_on(&report, "no-backends", "app.db/default").unwrap();
+        assert_eq!(outage.cause, None);
+        assert!(
+            outage
+                .suggestion
+                .contains("check health-check configuration"),
+            "{}",
+            outage.suggestion
+        );
+        assert!(
+            outage
+                .details
+                .last()
+                .unwrap()
+                .contains("that explains part of this, not all of it"),
+            "{:?}",
+            outage.details
+        );
+        let short = finding_on(&report, "under-replicated", "app.db/default").unwrap();
+        assert_eq!(short.cause, None);
+    }
+
+    /// Forced stops on two drained nodes: the finding names both drains and
+    /// both uncordons, not only the first.
+    #[test]
+    fn forced_stops_on_two_drained_nodes_name_both_drains() {
+        let mut inputs = forced_drain_inputs();
+        let mut second = drain(DrainPhase::Drained);
+        second.node = "node-4".to_string();
+        second.set_by = "bob".to_string();
+        second.force = true;
+        second.stopped = vec![ForcedStop {
+            app: AppId::new("db", "default"),
+            ordinal: 1,
+            blocker: Blocker::ManagedVolume,
+        }];
+        let mut cordons = inputs.cluster.cordons.value().unwrap().clone();
+        cordons.push(CordonObservation {
+            node_id: "node-4".to_string(),
+            cordoned_by: vec![mark(CordonReason::Drain, "bob")],
+            drain: Some(second),
+        });
+        inputs.cluster.cordons = available(cordons);
+        let mut db = down("db");
+        db.desired_replicas = 2;
+        inputs.applications.replicas = available(vec![db]);
+        inputs.applications.services = available(Vec::new());
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "under-replicated", "app.db/default").unwrap();
+        assert_eq!(
+            finding.details[1..],
+            [
+                "caused by a forced drain of node node-3 (started by alice at \
+                 2026-12-19T21:28:45Z)",
+                "stopped: app db/default replica 0 (managed_volume): forced; it keeps its \
+                 data in a managed volume on this node, and stays stopped until uncordon",
+                "caused by a forced drain of node node-4 (started by bob at \
+                 2026-12-19T21:28:45Z)",
+                "stopped: app db/default replica 1 (managed_volume): forced; it keeps its \
+                 data in a managed volume on this node, and stays stopped until uncordon",
+            ]
+        );
+        assert_eq!(
+            finding.suggestion,
+            "the app isn't broken, forced drains stopped it: its data is still on node-3 and \
+             node-4, and `relish uncordon node-3` and `relish uncordon node-4` start it there \
+             again once the maintenance is done (`relish drain status node-3` and `relish \
+             drain status node-4` show the drains)"
+        );
+        assert_eq!(
+            finding
+                .cause
+                .as_ref()
+                .map(|cause| cause.affected_resource.as_str()),
+            Some("node.node-3")
+        );
+    }
+
+    /// An app that's short for a reason of its own isn't blamed on a drain
+    /// that stopped some other app.
+    #[test]
+    fn a_forced_drain_explains_only_the_apps_it_stopped() {
+        let mut inputs = forced_drain_inputs();
+        inputs.applications.replicas = available(vec![down("db"), down("other")]);
+
+        let report = diagnose(&inputs);
+
+        let other = finding_on(&report, "under-replicated", "app.other/default").unwrap();
+        assert_eq!(other.cause, None);
+        assert!(
+            !other.suggestion.contains("uncordon"),
+            "{}",
+            other.suggestion
+        );
+    }
+
+    /// #656: a waiting run's cordoned node says every reason it's held for
+    /// and who set it, not only the first, and the way on names uncordon.
+    #[test]
+    fn a_waiting_job_names_every_reason_its_cordoned_node_is_held_for() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.job_waits = available(vec![crate::relish::wtf::JobWaitObservation {
+            batch_id: 7,
+            name: "nightly".to_string(),
+            namespace: "ops".to_string(),
+            reason: "every node that could run it is withheld".to_string(),
+            nodes: vec!["node-2 (cordoned by an operator)".to_string()],
+        }]);
+        inputs.cluster.cordons = available(vec![CordonObservation {
+            node_id: "node-2".to_string(),
+            cordoned_by: vec![
+                mark(CordonReason::Operator, "alice"),
+                mark(CordonReason::Fault, "node-drain fault 7"),
+            ],
+            drain: None,
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "jobs-waiting-on-nodes", "job.nightly/ops").unwrap();
+        assert_eq!(
+            finding.details,
+            [
+                "node-2 (cordoned by an operator)",
+                "node node-2 is cordoned by an operator (set by alice at 2026-12-19T21:28:45Z) \
+                 and by a node-drain fault (set by node-drain fault 7 at \
+                 2026-12-19T21:28:45Z): it takes no new work (relish nodes, relish fault list)",
+            ]
+        );
+        assert!(
+            finding.suggestion.contains("`relish uncordon <node>`"),
+            "{}",
+            finding.suggestion
+        );
+        assert!(
+            !finding.suggestion.contains("its upgrade or OS rollout"),
+            "the stale wording: {}",
+            finding.suggestion
         );
     }
 }

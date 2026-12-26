@@ -203,13 +203,23 @@ async fn single_node_leader() -> Arc<CouncilNode> {
     node.initialize(members).await.unwrap();
 
     let node = Arc::new(node);
-    for _ in 0..40 {
-        if node.is_leader().await {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_until_leading(&node).await;
     node
+}
+
+/// Wait until `node`, a council that has just initialised itself as its
+/// only voter, leads. That takes milliseconds; the minute only catches a
+/// council that never elects, which would otherwise surface later as a
+/// confusing refused write (#2955).
+async fn wait_until_leading(node: &CouncilNode) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !node.is_leader().await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the single-voter council never became leader"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 /// A single-node leader council with a bootstrapped CA hierarchy + OIDC
@@ -237,12 +247,7 @@ async fn single_node_leader_with_security() -> Arc<CouncilNode> {
     );
     node.initialize(members).await.unwrap();
     let node = Arc::new(node);
-    for _ in 0..40 {
-        if node.is_leader().await {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_until_leading(&node).await;
 
     let hierarchy =
         reliaburger::sesame::ca::generate_ca_hierarchy("test-cluster", wrapping_ikm).unwrap();
@@ -1297,7 +1302,7 @@ async fn a_two_platform_build_runs_the_nodes_own_platform_under_runc() {
         registry_port,
         peer_scheme: "http".to_string(),
         concurrency: 4,
-        client: reqwest::Client::new(),
+        client: reliaburger::cluster::ClusterHttp::plaintext_with_client(reqwest::Client::new()),
         upstream: None,
         pull_through: false,
         cache_recheck_secs: 0,

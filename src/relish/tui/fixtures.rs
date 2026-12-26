@@ -77,6 +77,7 @@ impl TestScenario {
                 format!("app-{app_index}")
             };
             data.desired_apps.push(DesiredAppEvidence {
+                moving_copies: Vec::new(),
                 app: name.clone(),
                 namespace: "default".to_string(),
                 desired_replicas: 2,
@@ -87,7 +88,10 @@ impl TestScenario {
                 volume_home_away: None,
                 unschedulable: None,
                 volume_homes: Vec::new(),
+                managed_volumes: Vec::new(),
+                stopped: false,
                 rollout_failed: None,
+                rollout_waiting_on: Vec::new(),
                 owner: None,
                 cpu_autoscale: None,
             });
@@ -99,7 +103,7 @@ impl TestScenario {
                         id: format!("{name}-{replica}"),
                         app_name: name.clone(),
                         namespace: "default".into(),
-                        state: if degraded { "unhealthy" } else { "running" }.into(),
+                        state: if degraded { "not-ready" } else { "ready" }.into(),
                         restart_count: u32::from(degraded) * 4,
                         host_port: Some(8000 + app_index as u16),
                         exit_code: None,
@@ -111,6 +115,8 @@ impl TestScenario {
                         data_on_node: false,
                         sidecars: Vec::new(),
                         reason: None,
+                        health: None,
+                        runtime_state: None,
                     },
                 });
             }
@@ -163,6 +169,8 @@ impl TestScenario {
                 },
                 total_backends: 2,
                 websocket: true,
+                body_limit: Some(10 * 1024 * 1024),
+                max_request_body: None,
             });
             data.jobs.push(NodeTagged {
                 node: "node-1".into(),
@@ -223,6 +231,7 @@ impl TestScenario {
                     app: Some("web".into()),
                     namespace: Some("default".into()),
                     node: None,
+                    recorder: None,
                     action: None,
                     principal: None,
                     source_address: None,
@@ -339,6 +348,7 @@ impl TestScenario {
                     running: apps * 2 - degraded,
                     desired: apps * 2,
                     not_running: degraded,
+                    ..Default::default()
                 },
                 coverage,
                 &reasons,
@@ -369,6 +379,7 @@ impl TestScenario {
                 error: None,
             }),
             agents: Section::complete(AgentsSection::default()),
+            front_door: Section::complete(Default::default()),
         }
     }
 }

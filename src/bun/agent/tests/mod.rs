@@ -5,11 +5,12 @@ use super::health_checks::probe_host;
 use super::status::{CouncilMemberInfo, CouncilStatus, InstanceStatus, NodeStatus};
 use super::trace::{MAX_CONCURRENT_TRACES, trace_dns_command, trace_dns_step, trace_tcp_command};
 use super::*;
-use crate::grill::mock::MockGrill;
+use crate::grill::mock::{MockGrill, listening_port};
 
 #[cfg(target_os = "linux")]
 mod cgroup_faults;
 mod cutover;
+mod exec_target;
 mod fault_coverage;
 mod finalise_inventory;
 mod job_faults;
@@ -59,7 +60,7 @@ fn missing_workload_probe_tool_is_unknown_not_a_network_failure() {
 async fn trace_runs_fixed_dns_and_tcp_probes_from_the_source_workload() {
     let (mut agent, tx, shutdown, grill) = test_agent_with_grill();
     let handle = tokio::spawn(async move { agent.run().await });
-    let config = Config::parse(
+    let config = Config::parse(&listening(
         r#"
             [app.source]
             image = "source:v1"
@@ -68,9 +69,10 @@ async fn trace_runs_fixed_dns_and_tcp_probes_from_the_source_workload() {
             image = "destination:v1"
             port = 8080
             "#,
-    )
+    ))
     .unwrap();
     expect_complete(&send_deploy(&tx, config).await);
+    await_ready(&tx).await;
 
     let vip = crate::onion::vip::VirtualIP::from_qualified("default__destination");
     grill.set_exec_outputs([
@@ -105,7 +107,9 @@ async fn trace_runs_fixed_dns_and_tcp_probes_from_the_source_workload() {
     })
     .await
     .unwrap();
-    let statuses = tokio::time::timeout(std::time::Duration::from_secs(1), status_receiver)
+    // The exec is held until the test releases it, so a blocked loop never
+    // answers: the bound only catches that hang (#2955).
+    let statuses = tokio::time::timeout(std::time::Duration::from_secs(30), status_receiver)
         .await
         .expect("a workload trace must not block the agent command loop")
         .unwrap();
@@ -149,6 +153,7 @@ async fn a_trace_lists_only_the_faults_that_act_on_its_own_path() {
         agent
             .fault_registry
             .insert(&FaultRequest {
+                author: None,
                 workload: Default::default(),
                 task_index: None,
                 fault_type,
@@ -221,7 +226,7 @@ async fn trace_requires_an_exact_dns_answer_not_server_or_name_text() {
     expect_complete(
         &send_deploy(
             &tx,
-            Config::parse(
+            Config::parse(&listening(
                 r#"
             [app.source]
             image = "source:v1"
@@ -229,7 +234,7 @@ async fn trace_requires_an_exact_dns_answer_not_server_or_name_text() {
             image = "destination:v1"
             port = 8080
         "#,
-            )
+            ))
             .unwrap(),
         )
         .await,
@@ -278,7 +283,7 @@ async fn trace_requires_an_exact_dns_answer_not_server_or_name_text() {
 async fn trace_concurrency_is_bounded_without_queueing_more_workload_processes() {
     let (mut agent, tx, shutdown, grill) = test_agent_with_grill();
     let handle = tokio::spawn(async move { agent.run().await });
-    let config = Config::parse(
+    let config = Config::parse(&listening(
         r#"
             [app.source]
             image = "source:v1"
@@ -287,7 +292,7 @@ async fn trace_concurrency_is_bounded_without_queueing_more_workload_processes()
             image = "destination:v1"
             port = 8080
             "#,
-    )
+    ))
     .unwrap();
     expect_complete(&send_deploy(&tx, config).await);
 
@@ -329,7 +334,9 @@ async fn trace_concurrency_is_bounded_without_queueing_more_workload_processes()
     })
     .await
     .unwrap();
-    let error = tokio::time::timeout(std::time::Duration::from_secs(1), receiver)
+    // The other traces are held, so a queued trace never answers: the bound
+    // only catches that hang (#2955).
+    let error = tokio::time::timeout(std::time::Duration::from_secs(30), receiver)
         .await
         .expect("the excess trace must be refused without joining a queue")
         .unwrap()
@@ -348,7 +355,7 @@ async fn trace_concurrency_is_bounded_without_queueing_more_workload_processes()
 async fn shutdown_cancels_an_in_flight_workload_trace() {
     let (mut agent, tx, shutdown, grill) = test_agent_with_grill();
     let handle = tokio::spawn(async move { agent.run().await });
-    let config = Config::parse(
+    let config = Config::parse(&listening(
         r#"
             [app.source]
             image = "source:v1"
@@ -357,9 +364,10 @@ async fn shutdown_cancels_an_in_flight_workload_trace() {
             image = "destination:v1"
             port = 8080
             "#,
-    )
+    ))
     .unwrap();
     expect_complete(&send_deploy(&tx, config).await);
+    await_ready(&tx).await;
 
     grill.block_execs();
     let (response, receiver) = oneshot::channel();
@@ -381,7 +389,9 @@ async fn shutdown_cancels_an_in_flight_workload_trace() {
     grill.wait_for_execs(1).await;
 
     shutdown.cancel();
-    let result = tokio::time::timeout(std::time::Duration::from_secs(1), receiver)
+    // The exec is held for good, so only cancellation ends the trace: the
+    // bound only catches a hang (#2955).
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), receiver)
         .await
         .expect("shutdown must cancel the trace probe")
         .unwrap()
@@ -750,9 +760,9 @@ async fn a_restart_taken_back_reports_no_execution() {
 #[tokio::test]
 async fn reporting_binds_a_retired_launch_whose_environment_values_were_scrubbed() {
     let (mut agent, _, _, grill) = test_agent_with_grill();
-    let config = Config::parse(
+    let config = Config::parse(&listening(
         "[app.web]\nimage = 'web:v1'\nport = 8080\n[app.web.env]\nAPI_TOKEN = 'decrypted'\n",
-    )
+    ))
     .unwrap();
     expect_complete(&drain_deploy(&mut agent, config).await);
     let id = InstanceId("default__web-0".into());
@@ -1092,6 +1102,489 @@ async fn a_rolling_replacement_with_no_job_work_to_yield_rolls_back_at_once() {
     );
 }
 
+/// #2699: the soak also saw a brand-new app refused with `RolloutFailed …
+/// node capacity cannot admit`. Its first deploy was a fresh placement,
+/// which claims room (#1967), but that start failed and left the replica
+/// owned here. The retry then rolled over the leftover, and the rolling
+/// path refused it as full. A retried first deploy is a replacement like
+/// any other, so it waits for job work to yield too.
+///
+/// Since #2951 the retry replaces the failed replica in place, so it reuses
+/// the room that replica held. Here the retry also grows the app to two
+/// replicas, and the second one's room is the job work's to give up.
+#[tokio::test]
+async fn a_retried_first_deploy_on_a_node_full_of_job_work_waits_for_it_to_yield() {
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    let budget = agent.execution_budget();
+    budget.set_capacity(crate::meat::Resources::new(1000, 1 << 30, 0));
+    grill.set_fail_start(true);
+    let first = drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await;
+    assert!(
+        matches!(first.last(), Some(ApplyEvent::Error { .. })),
+        "{first:?}"
+    );
+    grill.set_fail_start(false);
+    // Job work takes all the room the failed first start left.
+    let attempt = budget
+        .acquire(budget.available(), &CancellationToken::new())
+        .await
+        .unwrap();
+    let ended = tokio::spawn(end_attempt_once_web_claims(budget.clone(), attempt));
+
+    let events = drain_deploy(&mut agent, budgeted_web("web:v1", 2)).await;
+
+    expect_complete(&events);
+    assert!(waited_for_job_work(&events), "{events:?}");
+    assert!(ended.await.unwrap().is_some(), "no claim was made");
+    assert_eq!(web_instances(&agent).len(), 2);
+    assert!(reported_refusals(&mut agent).await.is_empty());
+}
+
+/// Whether a deploy's events say it replaced never-healthy replicas in
+/// place (#2951).
+fn replaced_in_place(events: &[ApplyEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(event, ApplyEvent::Progress { message } if message.contains("never became healthy"))
+    })
+}
+
+/// #2951: an agent with room for exactly one 500m replica of `web`, whose
+/// first start failed and left that replica owned here, never healthy.
+async fn agent_with_a_failed_first_start_and_room_for_one() -> (TestAgent, MockGrill) {
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    agent
+        .execution_budget()
+        .set_capacity(crate::meat::Resources::new(500, 1 << 30, 0));
+    grill.set_fail_start(true);
+    let first = drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await;
+    assert!(
+        matches!(first.last(), Some(ApplyEvent::Error { .. })),
+        "{first:?}"
+    );
+    grill.set_fail_start(false);
+    (agent, grill)
+}
+
+/// #2951: a retry over a replica that never became healthy has nothing to
+/// keep serving, so it replaces the replica in place (stop, then start)
+/// instead of rolling over it. On a node with room for exactly one
+/// replica it used to be refused for the room the failed replica held,
+/// with "rolled back — old instances preserved" for an app applied once.
+#[tokio::test]
+async fn a_retried_first_deploy_replaces_its_never_healthy_replica_in_place() {
+    let (mut agent, _grill) = agent_with_a_failed_first_start_and_room_for_one().await;
+
+    let events = drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await;
+
+    expect_complete(&events);
+    assert!(replaced_in_place(&events), "{events:?}");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ApplyEvent::RolloutAborted { .. })),
+        "{events:?}"
+    );
+    assert_eq!(web_instances(&agent).len(), 1, "{events:?}");
+    assert_eq!(live_web_ids(&agent).len(), 1, "{events:?}");
+    assert!(reported_refusals(&mut agent).await.is_empty());
+}
+
+/// #2951: a new version applied over replicas that never became healthy
+/// (the fix for a broken first version, say) replaces them in place too.
+#[tokio::test]
+async fn a_new_version_over_never_healthy_replicas_replaces_them_in_place() {
+    let (mut agent, _grill) = agent_with_a_failed_first_start_and_room_for_one().await;
+
+    let events = drain_deploy(&mut agent, budgeted_web("web:v2", 1)).await;
+
+    expect_complete(&events);
+    assert!(replaced_in_place(&events), "{events:?}");
+    assert_eq!(
+        web_instances(&agent)
+            .into_iter()
+            .map(|(_, image)| image)
+            .collect::<Vec<_>>(),
+        vec!["web:v2".to_string()]
+    );
+}
+
+/// #2951: when the replacement in place fails too, nothing was rolled
+/// over, so nothing is rolled back: the deploy fails as a first deploy
+/// does, and the leader isn't told a rollout failed.
+#[tokio::test]
+async fn a_failed_replacement_in_place_fails_like_a_first_deploy_not_a_rollout() {
+    let (mut agent, grill) = agent_with_a_failed_first_start_and_room_for_one().await;
+    grill.set_fail_start(true);
+
+    let events = drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await;
+
+    assert!(replaced_in_place(&events), "{events:?}");
+    assert!(
+        matches!(events.last(), Some(ApplyEvent::Error { message, .. })
+            if !message.contains("rolled back")),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ApplyEvent::RolloutAborted { .. })),
+        "{events:?}"
+    );
+    // The failed replacement was discarded, so the next retry starts the
+    // replica afresh, in the room the failed one left.
+    grill.set_fail_start(false);
+    let retry = drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await;
+    expect_complete(&retry);
+    assert_eq!(live_web_ids(&agent).len(), 1, "{retry:?}");
+    assert!(reported_refusals(&mut agent).await.is_empty());
+}
+
+/// #3162: the process-runtime lane's `resolve_reflects_scale_up`. A
+/// replica of an app with a port exited as it started, so the node had no
+/// pid to record and the fresh deploy failed, leaving the replica owned and
+/// its service registered. The retry replaced it in place, and the
+/// replacement exited as it started too and was discarded: no replica left,
+/// but the service still registered. The next retry found no replica, took
+/// the fresh path and failed on "service … already registered", and
+/// every retry after that did the same, so the app never came back.
+#[tokio::test]
+async fn a_retry_after_replacements_that_exited_as_they_started_reuses_the_service() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    agent.set_records_dir(root.path().join("records"));
+    let web = || {
+        Config::parse(&listening(
+            "[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 1\n",
+        ))
+        .unwrap()
+    };
+    // No pid: each start exited before the node could record it.
+    let first = drain_deploy(&mut agent, web()).await;
+    assert!(
+        matches!(first.last(), Some(ApplyEvent::Error { message, .. })
+            if message.contains("no running process to record")),
+        "{first:?}"
+    );
+    let second = drain_deploy(&mut agent, web()).await;
+    assert!(replaced_in_place(&second), "{second:?}");
+    assert!(
+        matches!(second.last(), Some(ApplyEvent::Error { .. })),
+        "{second:?}"
+    );
+    assert!(web_instances(&agent).is_empty(), "{second:?}");
+
+    // The workload starts and stays up now.
+    grill.set_pid(std::process::id());
+    let retry = drain_deploy(&mut agent, web()).await;
+
+    expect_complete(&retry);
+    assert_eq!(live_web_ids(&agent).len(), 1, "{retry:?}");
+    let service = crate::onion::service_id::ServiceId::new("default", "web");
+    let entry = agent.service_map.resolve(&service).unwrap();
+    assert_eq!(entry.backends.len(), 1, "{entry:?}");
+}
+
+/// #3162 review: the root cause. A deploy whose last replica on the node
+/// went (here a replacement that exited as it started, discarded) releases
+/// the app's service there too, so the next fresh deploy registers it as
+/// it now asks. With another port, the leftover used to fail every retry
+/// with "already registered", for ever. (A firewall change is the same
+/// path; `allow_from` needs eBPF, which the mock runtime lacks, so
+/// `a_fresh_deploy_never_reuses_a_service_with_another_port_or_firewall`
+/// covers it at the registration.)
+#[tokio::test]
+async fn a_deploy_that_leaves_no_replica_releases_the_service_for_a_changed_port() {
+    // Only the retry's port is one something listens on (`listening`
+    // rewrites 8080); the failures never reach a probe.
+    {
+        let (failed, retried) = ("port = 8079", "port = 8080");
+        let root = tempfile::tempdir().unwrap();
+        let (mut agent, _, _, grill) = test_agent_with_grill();
+        agent.set_records_dir(root.path().join("records"));
+        let web = |port: &str| {
+            Config::parse(&listening(&format!(
+                "[app.web]\nimage = \"web:v1\"\nreplicas = 1\n{port}\n"
+            )))
+            .unwrap()
+        };
+        // No pid: each start exited before the node could record it.
+        drain_deploy(&mut agent, web(failed)).await;
+        let second = drain_deploy(&mut agent, web(failed)).await;
+        assert!(replaced_in_place(&second), "{second:?}");
+        assert!(web_instances(&agent).is_empty(), "{second:?}");
+        let service = crate::onion::service_id::ServiceId::new("default", "web");
+        assert!(
+            agent.service_map.resolve(&service).is_none(),
+            "no replica is left, but the service is still registered"
+        );
+
+        grill.set_pid(std::process::id());
+        let config = web(retried);
+        let spec = config.app["web"].clone();
+        let retry = drain_deploy(&mut agent, config).await;
+
+        expect_complete(&retry);
+        let entry = agent.service_map.resolve(&service).unwrap();
+        assert_eq!(Some(entry.port), spec.port, "{retried}");
+        assert_eq!(
+            entry.firewall_allow_from,
+            spec.firewall.map(|firewall| firewall.allow_from),
+            "{retried}"
+        );
+        assert_eq!(entry.backends.len(), 1, "{retried}: {entry:?}");
+    }
+}
+
+/// #2951 review: a new version replacing never-healthy replicas in place
+/// that fails too is a rollout failure, not a retried first deploy. It's
+/// reported, with nothing rolled back, so the leader marks the version and
+/// a #1776 rollout doesn't wait on the node for ever.
+#[tokio::test]
+async fn a_failed_new_version_in_place_reports_the_rollout_failure() {
+    let (mut agent, grill) = agent_with_a_failed_first_start_and_room_for_one().await;
+    grill.set_fail_start(true);
+
+    let events = drain_deploy(&mut agent, budgeted_web("web:v2", 1)).await;
+
+    assert!(replaced_in_place(&events), "{events:?}");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            ApplyEvent::RolloutAborted {
+                rolled_back: false,
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+    assert!(
+        matches!(events.last(), Some(ApplyEvent::Error { message, .. })
+            if !message.contains("rolled back")),
+        "{events:?}"
+    );
+}
+
+/// #2951 review: a blue-green app has no blue worth keeping when its
+/// replicas never became healthy, so it's replaced in place too.
+#[tokio::test]
+async fn a_blue_green_app_replaces_never_healthy_replicas_in_place() {
+    let blue_green = |image: &str| {
+        Config::parse(&format!(
+            "[app.web]\nimage = '{image}'\nreplicas = 1\ncpu = '500m'\nmemory = '64Mi'\n\
+             [app.web.deploy]\nstrategy = 'blue-green'\n"
+        ))
+        .unwrap()
+    };
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    agent
+        .execution_budget()
+        .set_capacity(crate::meat::Resources::new(500, 1 << 30, 0));
+    grill.set_fail_start(true);
+    let first = drain_deploy(&mut agent, blue_green("web:v1")).await;
+    assert!(
+        matches!(first.last(), Some(ApplyEvent::Error { .. })),
+        "{first:?}"
+    );
+    grill.set_fail_start(false);
+
+    let events = drain_deploy(&mut agent, blue_green("web:v2")).await;
+
+    expect_complete(&events);
+    assert!(replaced_in_place(&events), "{events:?}");
+    assert_eq!(live_web_ids(&agent).len(), 1, "{events:?}");
+}
+
+/// #2951 review: a share with one replica that became ready and one that
+/// never did has a replica serving, so the deploy rolls over both.
+#[tokio::test]
+async fn a_share_with_a_ready_replica_is_rolled_over() {
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    expect_complete(&drain_deploy(&mut agent, budgeted_web("web:v1", 2)).await);
+    let never = InstanceId(live_web_ids(&agent)[1].clone());
+    let instance = agent.supervisor.get_instance_mut(&never).unwrap();
+    instance.state = ContainerState::Failed;
+    instance.became_ready = false;
+
+    let events = drain_deploy(&mut agent, budgeted_web("web:v2", 2)).await;
+
+    expect_complete(&events);
+    assert!(!replaced_in_place(&events), "{events:?}");
+}
+
+/// #2951 review: a replica that was healthy and now crash-loops goes
+/// through the real restart path, which keeps what it earned, so a deploy
+/// still rolls over it.
+#[tokio::test]
+async fn a_healthy_replica_that_crash_loops_is_still_rolled_over() {
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    expect_complete(&drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await);
+    let id = InstanceId(live_web_ids(&agent)[0].clone());
+    for _ in 0..2 {
+        agent.observe_app_exit(&id).await;
+    }
+    let instance = agent.supervisor.get_instance(&id).unwrap();
+    assert_ne!(instance.state, ContainerState::Running);
+    assert!(
+        instance.restart_count > 0 || instance.retry_pending,
+        "{:?} restarts {}",
+        instance.state,
+        instance.restart_count
+    );
+    assert!(instance.became_ready);
+
+    let events = drain_deploy(&mut agent, budgeted_web("web:v2", 1)).await;
+
+    expect_complete(&events);
+    assert!(!replaced_in_place(&events), "{events:?}");
+}
+
+/// #2951 review: after a Bun restart, an adopted replica with a health
+/// check has to pass a probe again before it counts as having been ready.
+/// Until then it's in its startup, which a deploy rolls over: a replica
+/// that served before the restart is never stopped first.
+#[tokio::test]
+async fn an_adopted_replica_earns_ready_again_with_a_probe() {
+    let root = tempfile::tempdir().unwrap();
+    let records = root.path().join("records");
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    agent.set_records_dir(records.clone());
+    grill.set_pid(std::process::id());
+    let config = Config::parse(&listening(
+        "[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 1\n",
+    ))
+    .unwrap();
+    expect_complete(&drain_deploy(&mut agent, config).await);
+    let id = InstanceId(live_web_ids(&agent)[0].clone());
+    assert!(agent.supervisor.get_instance(&id).unwrap().became_ready);
+    drop(agent);
+
+    let (mut restarted, _, _, grill) = test_agent_with_grill();
+    grill.set_pid(std::process::id());
+    restarted.set_records_dir(records);
+    grill.set_adopt_result(&id, true);
+    assert_eq!(restarted.adopt_recorded_instances().await.unwrap(), 1);
+    assert!(!restarted.supervisor.get_instance(&id).unwrap().became_ready);
+
+    // Adoption leaves it `Running`; its next passing probe earns it.
+    restarted
+        .supervisor
+        .process_health_result(
+            &id,
+            crate::bun::health::HealthStatus::Healthy,
+            Instant::now(),
+        )
+        .unwrap();
+    assert!(restarted.supervisor.get_instance(&id).unwrap().became_ready);
+}
+
+/// #2951 review: right after a Bun restart, an adopted replica is
+/// `Running` but hasn't passed a probe yet, so it hasn't earned
+/// `became_ready`. A deploy over it still rolls over it: a running replica
+/// is never replaced in place, whatever the flag says.
+#[tokio::test]
+async fn a_deploy_over_an_adopted_replica_not_yet_probed_rolls_over_it() {
+    let root = tempfile::tempdir().unwrap();
+    let records = root.path().join("records");
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    agent.set_records_dir(records.clone());
+    grill.set_pid(std::process::id());
+    let web = |image: &str| {
+        Config::parse(&listening(&format!(
+            "[app.web]\nimage = \"{image}\"\nport = 8080\nreplicas = 1\n"
+        )))
+        .unwrap()
+    };
+    expect_complete(&drain_deploy(&mut agent, web("web:v1")).await);
+    let id = InstanceId(live_web_ids(&agent)[0].clone());
+    drop(agent);
+
+    let (mut restarted, _, _, grill) = test_agent_with_grill();
+    grill.set_pid(std::process::id());
+    restarted.set_records_dir(records);
+    grill.set_adopt_result(&id, true);
+    assert_eq!(restarted.adopt_recorded_instances().await.unwrap(), 1);
+    let adopted = restarted.supervisor.get_instance(&id).unwrap();
+    assert!(!adopted.became_ready);
+    assert_eq!(adopted.state, ContainerState::Running);
+
+    let events = drain_deploy(&mut restarted, web("web:v2")).await;
+
+    expect_complete(&events);
+    assert!(!replaced_in_place(&events), "{events:?}");
+}
+
+/// #2951: a replica on its first attempt, still waiting for its first
+/// healthy probe, may yet become ready, so a deploy rolls over it. Once it
+/// has restarted without ever becoming ready, the deploy replaces it in
+/// place, even mid-way through its next startup.
+#[tokio::test]
+async fn a_replica_still_on_its_first_startup_is_rolled_over_but_a_restarted_one_is_not() {
+    for (restarts, in_place) in [(0, false), (1, true)] {
+        let (mut agent, _, _, grill) = test_agent_with_grill();
+        grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+        let config = Config::parse(&listening(
+            "[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 1\n",
+        ))
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel(256);
+        agent.deploy(config, &tx).await;
+        drop(tx);
+        while rx.recv().await.is_some() {}
+        let (id, state) = agent
+            .supervisor
+            .list_instances()
+            .iter()
+            .find(|instance| instance.app_name == "web")
+            .map(|instance| (instance.id.clone(), instance.state))
+            .unwrap();
+        assert_eq!(state, ContainerState::HealthWait);
+        agent
+            .supervisor
+            .get_instance_mut(&id)
+            .unwrap()
+            .restart_count = restarts;
+
+        let events = drain_deploy(
+            &mut agent,
+            Config::parse(&listening(
+                "[app.web]\nimage = \"web:v2\"\nport = 8080\nreplicas = 1\n",
+            ))
+            .unwrap(),
+        )
+        .await;
+
+        expect_complete(&events);
+        assert_eq!(replaced_in_place(&events), in_place, "{events:?}");
+    }
+}
+
+/// #2951: a replica that was healthy once is rolled over as before, even
+/// when it has failed since: replacing in place is only for replicas that
+/// never had anything to keep serving.
+#[tokio::test]
+async fn a_replica_that_was_healthy_once_is_still_rolled_over() {
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    expect_complete(&drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await);
+    let id = InstanceId(live_web_ids(&agent)[0].clone());
+    agent.supervisor.get_instance_mut(&id).unwrap().state = ContainerState::Failed;
+
+    let events = drain_deploy(&mut agent, budgeted_web("web:v2", 1)).await;
+
+    expect_complete(&events);
+    assert!(!replaced_in_place(&events), "{events:?}");
+    assert!(
+        events.iter().any(|event| matches!(event,
+            ApplyEvent::Progress { message } if message.contains("rolling redeploy"))),
+        "{events:?}"
+    );
+}
+
 /// An agent whose 1000m budget another app's lease holds whole, so a fresh
 /// deploy of `web` is refused outright. Returns the lease.
 async fn agent_with_a_full_budget() -> (
@@ -1387,6 +1880,367 @@ async fn after_a_restart_a_partly_halted_roll_whose_share_grows_still_rolls() {
     );
 }
 
+/// `web` at 700m a replica on v1's image: a new version that differs from
+/// [`budgeted_web`]'s only outside the image, with rollback off so a
+/// refused roll halts (#2619).
+fn halting_web_same_image(replicas: u32) -> Config {
+    Config::parse(&format!(
+        "[app.web]\nimage = 'web:v1'\nreplicas = {replicas}\ncpu = '700m'\nmemory = '64Mi'\n\
+         [app.web.deploy]\nauto_rollback = false\n"
+    ))
+    .unwrap()
+}
+
+/// The CPU, in millicores, of the spec `record` says its instance was
+/// launched from.
+fn recorded_cpu(record: &crate::grill::records::InstanceRecord) -> Option<u64> {
+    record
+        .app_spec
+        .as_ref()
+        .map(|spec| crate::meat::admission::app_requests(spec).cpu_millicores)
+}
+
+/// #2619: a roll from v1 to a v2 that differs only in its CPU halts
+/// partway, so ordinal 1 still runs v1 while v2 is recorded. That replica
+/// then crashes and restarts. It comes back from its own spec, so its
+/// record must still name v1, under its own instance id. The restart used
+/// to rewrite the record with the recorded spec, v2, so a Bun restart lost
+/// the replica's outdated mark, and with the image unchanged nothing else
+/// caught it: a grown share then kept the v1 replica in place and the node
+/// reported v2.
+#[tokio::test]
+async fn a_restart_of_a_replica_a_halted_roll_left_behind_keeps_its_own_spec() {
+    let root = tempfile::tempdir().unwrap();
+    let records = root.path().join("records");
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    agent.set_records_dir(records.clone());
+    grill.set_pid(std::process::id());
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    agent
+        .execution_budget()
+        .set_capacity(crate::meat::Resources::new(1700, 1 << 30, 0));
+    expect_complete(&drain_deploy(&mut agent, budgeted_web("web:v1", 2)).await);
+    let events = drain_deploy(&mut agent, halting_web_same_image(2)).await;
+    assert!(
+        matches!(events.last(), Some(ApplyEvent::Error { message, .. }) if message.contains("halted")),
+        "{events:?}"
+    );
+    let left_behind = InstanceId("default__web-1".to_string());
+    assert!(
+        live_web_ids(&agent).contains(&left_behind.0),
+        "{:?}",
+        live_web_ids(&agent)
+    );
+
+    grill.set_state(&left_behind, ContainerState::Stopped);
+    agent.check_apps().await;
+    agent.drive_pending_restarts_to_completion().await;
+    assert_eq!(
+        agent.supervisor.get_instance(&left_behind).unwrap().state,
+        ContainerState::Running,
+        "the replica didn't restart"
+    );
+
+    let record = crate::grill::records::load_records(&records)
+        .unwrap()
+        .into_iter()
+        .find(|record| record.instance_id == left_behind.0)
+        .expect("the restarted replica has a record");
+    assert_eq!(
+        recorded_cpu(&record),
+        Some(500),
+        "the restart rewrote the record with the recorded spec"
+    );
+    let ids: Vec<String> = live_web_ids(&agent);
+    drop(agent);
+
+    // Bun restarts and adopts both replicas from their records.
+    let (mut restarted, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    grill.set_pid(std::process::id());
+    restarted.set_records_dir(records);
+    for id in &ids {
+        grill.set_adopt_result(&InstanceId(id.clone()), true);
+    }
+    restarted
+        .execution_budget()
+        .set_capacity(crate::meat::Resources::new(4000, 1 << 30, 0));
+    assert_eq!(restarted.adopt_recorded_instances().await.unwrap(), 2);
+
+    let events = drain_deploy(&mut restarted, halting_web_same_image(3)).await;
+
+    expect_complete(&events);
+    assert!(
+        !events.iter().any(|event| matches!(event,
+            ApplyEvent::Progress { message } if message.contains("beside the running ones"))),
+        "a grown share kept the v1 replica in place: {events:?}"
+    );
+    assert!(
+        !live_web_ids(&restarted).contains(&left_behind.0),
+        "the v1 replica still runs: {:?}",
+        live_web_ids(&restarted)
+    );
+}
+
+/// #2619 review: a v1 replica that crashes while a roll to v2 is under
+/// way restarts from its own spec, and its record says so, whatever the
+/// recorded spec is by then.
+#[tokio::test]
+async fn a_replica_restarted_while_its_app_records_a_new_spec_keeps_its_launch_spec() {
+    let root = tempfile::tempdir().unwrap();
+    let records = root.path().join("records");
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    agent.set_records_dir(records.clone());
+    grill.set_pid(std::process::id());
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    expect_complete(&drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await);
+    let id = InstanceId("default__web-0".to_string());
+    // What the deploy worker's store_deployed_spec does as a rollout begins.
+    agent.deployed_specs.insert(
+        ("web".to_string(), "default".to_string()),
+        halting_web_same_image(1).app["web"].clone(),
+    );
+
+    grill.set_state(&id, ContainerState::Stopped);
+    agent.check_apps().await;
+    agent.drive_pending_restarts_to_completion().await;
+
+    let instance = agent.supervisor.get_instance(&id).unwrap();
+    assert_eq!(instance.state, ContainerState::Running);
+    let record = crate::grill::records::load_records(&records)
+        .unwrap()
+        .into_iter()
+        .find(|record| record.instance_id == id.0)
+        .unwrap();
+    assert_eq!(recorded_cpu(&record), Some(500));
+}
+
+/// A fresh Bun on `records`, as a restart starts it, with `ids` still
+/// running, after it has adopted them.
+async fn adopt_after_a_restart(records: &std::path::Path, ids: &[String]) -> TestAgent {
+    let (mut restarted, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    grill.set_pid(std::process::id());
+    restarted.set_records_dir(records.to_path_buf());
+    for id in ids {
+        grill.set_adopt_result(&InstanceId(id.clone()), true);
+    }
+    assert_eq!(
+        restarted.adopt_recorded_instances().await.unwrap(),
+        ids.len()
+    );
+    restarted
+}
+
+/// #2802: a roll from v1 to v2 halts with both versions on this node, and
+/// Bun restarts. Adoption reads the records in instance-id order, and a
+/// rolled replica's id carries its roll's generation (`web-g9-1`,
+/// `web-g10-0`), so which version's record comes last depends on the
+/// generations: `g10` sorts before `g9`. Adoption used to take the app's
+/// current spec from the last record it read, so from generation 9 on the
+/// node came back reporting v1 and marked the v2 replica outdated. The
+/// current spec must be the one the node recorded, and the marks must name
+/// the v1 replica, whatever order the records come in and however often
+/// Bun restarts.
+#[tokio::test]
+async fn adoption_takes_the_recorded_spec_whatever_order_it_reads_the_records_in() {
+    let key = ("web".to_string(), "default".to_string());
+    let mut a_v1_record_came_last = false;
+    let mut a_v2_record_came_last = false;
+    for generation in [1, 8, 9, 10, 98, 99] {
+        let root = tempfile::tempdir().unwrap();
+        let records = root.path().join("records");
+        let (mut agent, _, _, grill) = test_agent_with_grill();
+        agent.set_records_dir(records.clone());
+        grill.set_pid(std::process::id());
+        grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+        agent
+            .execution_budget()
+            .set_capacity(crate::meat::Resources::new(1700, 1 << 30, 0));
+        // v1 arrives by a roll, so its replicas carry a generation too.
+        expect_complete(&drain_deploy(&mut agent, budgeted_web("web:v0", 2)).await);
+        agent.next_deploy_gen = generation;
+        let (agent, _grill) = partly_roll_web(agent, grill).await;
+        let recorded = agent.deployed_specs[&key].clone();
+        assert_eq!(recorded.image.as_deref(), Some("web:v2"));
+        let instances = web_instances(&agent);
+        let v1: std::collections::HashSet<InstanceId> = instances
+            .iter()
+            .filter(|(_, image)| image == "web:v1")
+            .map(|(id, _)| InstanceId(id.clone()))
+            .collect();
+        let ids: Vec<String> = instances.iter().map(|(id, _)| id.clone()).collect();
+        // `web_instances` sorts by id, as adoption reads the records.
+        match instances.last().map(|(_, image)| image.as_str()) {
+            Some("web:v1") => a_v1_record_came_last = true,
+            Some("web:v2") => a_v2_record_came_last = true,
+            other => panic!("unexpected last instance {other:?}"),
+        }
+        drop(agent);
+
+        for restart in 0..3 {
+            let restarted = adopt_after_a_restart(&records, &ids).await;
+            assert_eq!(
+                restarted.deployed_specs.get(&key),
+                Some(&recorded),
+                "generation {generation}, restart {restart}: the node came back \
+                 reporting another spec than the one it recorded ({instances:?})"
+            );
+            assert_eq!(
+                restarted.outdated_instances.get(&key),
+                Some(&v1),
+                "generation {generation}, restart {restart}: the outdated marks \
+                 must name the v1 replica ({instances:?})"
+            );
+        }
+    }
+    assert!(
+        a_v1_record_came_last && a_v2_record_came_last,
+        "the generations must put each version's record last at least once"
+    );
+}
+
+/// #2802: each recorded spec is written in a task of its own, so a write
+/// from a deploy cancelled in flight can land after the next deploy's. The
+/// older write must then leave the newer spec on disk.
+#[test]
+fn a_recorded_spec_written_late_does_not_replace_a_newer_one() {
+    let root = tempfile::tempdir().unwrap();
+    let mut writes = super::records::AppSpecWrites::default();
+    let spec = |image: &str| budgeted_web(image, 1).app["web"].clone();
+    let older = writes.prepare(
+        root.path().to_path_buf(),
+        "web".into(),
+        "default".into(),
+        spec("web:v1"),
+    );
+    let newer = writes.prepare(
+        root.path().to_path_buf(),
+        "web".into(),
+        "default".into(),
+        spec("web:v2"),
+    );
+
+    // Each says whether it landed, so a superseded spec never reaches
+    // memory either.
+    assert!(newer().unwrap());
+    assert!(!older().unwrap());
+
+    let recorded = crate::grill::records::load_app_specs(root.path()).unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].spec.image.as_deref(), Some("web:v2"));
+}
+
+/// #2802 review: a deploy whose spec record can't be written fails, and the
+/// node must still hold the spec its replicas run. Memory used to take the
+/// new spec before the write, so a failed write lost the spec an aborted
+/// rollout restores, and the next deploy answered the wrong one as previous.
+#[tokio::test]
+async fn a_spec_record_that_cannot_be_written_leaves_the_running_spec_in_memory() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    agent.set_records_dir(root.path().join("records"));
+    grill.set_pid(std::process::id());
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    expect_complete(&drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await);
+    let key = ("web".to_string(), "default".to_string());
+    let running = agent.deployed_specs[&key].clone();
+    let store_v2 = || {
+        let (reply, answer) = oneshot::channel();
+        let op = crate::bun::agent::deploy_ops::DeployOp::StoreDeployedSpec {
+            app_name: "web".into(),
+            namespace: "default".into(),
+            spec: Box::new(budgeted_web("web:v2", 1).app["web"].clone()),
+            reply,
+        };
+        (op, answer)
+    };
+
+    // A records directory under a regular file can't be created.
+    let blocker = root.path().join("not-a-directory");
+    std::fs::write(&blocker, "").unwrap();
+    agent.set_records_dir(blocker.join("records"));
+    let (op, answer) = store_v2();
+    agent.handle_deploy_op(op).await;
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(30), answer)
+        .await
+        .expect("no answer")
+        .expect("reply dropped");
+    assert!(answer.is_err(), "a failed record write answered {answer:?}");
+    assert_eq!(agent.deployed_specs.get(&key), Some(&running));
+
+    // With the disk back, the next deploy answers v1 as the previous spec.
+    agent.set_records_dir(root.path().join("records"));
+    let (op, answer) = store_v2();
+    agent.handle_deploy_op(op).await;
+    let commit = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        agent.deploy_ops_rx.recv(),
+    )
+    .await
+    .expect("no commit op")
+    .expect("channel closed");
+    agent.handle_deploy_op(commit).await;
+    let previous = answer.await.expect("reply dropped").expect("write failed");
+    assert_eq!(previous, Some(running));
+    assert_eq!(agent.deployed_specs[&key].image.as_deref(), Some("web:v2"));
+}
+
+/// #2619 review: a halted roll marks the instances it didn't reach, but
+/// only those launched from another version than the recorded one. A
+/// halted revert roll leaves instances of the version it reverted to,
+/// and marking those used to cost one needless roll.
+#[tokio::test]
+async fn a_stopped_rollout_marks_only_instances_of_another_version() {
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+    expect_complete(&drain_deploy(&mut agent, budgeted_web("web:v1", 2)).await);
+    let key = ("web".to_string(), "default".to_string());
+
+    // The recorded spec is the version both replicas run.
+    agent.note_outdated_instances("web", "default", &[]);
+    assert!(
+        agent
+            .outdated_instances
+            .get(&key)
+            .is_none_or(|marks| marks.is_empty()),
+        "replicas of the recorded version were marked: {:?}",
+        agent.outdated_instances.get(&key)
+    );
+
+    // The recorded spec is a version neither runs.
+    agent
+        .deployed_specs
+        .insert(key.clone(), halting_web_same_image(2).app["web"].clone());
+    agent.note_outdated_instances("web", "default", &[]);
+    assert_eq!(
+        agent.outdated_instances.get(&key).map(|marks| marks.len()),
+        Some(2)
+    );
+}
+
+/// #2619 review: a stop that fails partway can leave a mixed-version app
+/// running, so it keeps the outdated marks. Only a stop that finished
+/// forgets them.
+#[tokio::test]
+async fn a_failed_stop_keeps_the_outdated_marks() {
+    let (mut agent, grill) = agent_with_a_partly_rolled_web().await;
+    let key = ("web".to_string(), "default".to_string());
+    let left_behind = InstanceId("default__web-1".to_string());
+    assert!(agent.outdated_instances[&key].contains(&left_behind));
+
+    grill.set_fail_stop(true);
+    assert!(agent.stop_app("web", "default").await.is_err());
+
+    assert!(
+        agent
+            .outdated_instances
+            .get(&key)
+            .is_some_and(|marks| marks.contains(&left_behind)),
+        "a failed stop forgot the marks"
+    );
+}
+
 /// #2610 review: a retired app's marks go with it. A fresh deploy reuses
 /// the ids `{ns}__{app}-{ordinal}`, and a mark left on `default__web-1`
 /// would make a later share change roll replicas that all run the
@@ -1666,7 +2520,8 @@ async fn a_rollout_finishes_while_the_old_instance_waits_for_remote_release() {
             .await;
     agent.set_producer_release_client(client);
 
-    let replacement = Config::parse("[app.web]\nimage = 'web:v2'\nport = 8080\n").unwrap();
+    let replacement =
+        Config::parse(&listening("[app.web]\nimage = 'web:v2'\nport = 8080\n")).unwrap();
     expect_complete(&drain_deploy(&mut agent, replacement).await);
 
     assert!(agent.deferred_retirements.contains(&old));
@@ -1742,7 +2597,7 @@ async fn a_published_rolling_replacement_reports_running_before_the_old_instance
 
     // What the deploy worker asks the loop for, step by step, up to the
     // moment it starts retiring the old instance.
-    let spec = Config::parse("[app.web]\nimage = 'myapp:v2'\nport = 8080\n")
+    let spec = Config::parse(&listening("[app.web]\nimage = 'myapp:v2'\nport = 8080\n"))
         .unwrap()
         .app
         .remove("web")
@@ -1855,7 +2710,8 @@ async fn a_rolling_retirement_stops_the_old_instance_only_after_other_nodes_drop
     .await;
     agent.set_producer_release_client(client);
 
-    let replacement = Config::parse("[app.web]\nimage = 'web:v2'\nport = 8080\n").unwrap();
+    let replacement =
+        Config::parse(&listening("[app.web]\nimage = 'web:v2'\nport = 8080\n")).unwrap();
     expect_complete(&drain_deploy(&mut agent, replacement).await);
 
     let requests = requests.lock().unwrap().clone();
@@ -2105,6 +2961,7 @@ fn worker_with_hand_driven_ops(
         egress: agent.egress_resolver(),
         secrets: agent.secret_providers.clone(),
         budget: agent.execution_budget(),
+        perimeter: agent.published_ports.clone(),
     };
     (worker, ops_rx)
 }
@@ -2335,6 +3192,7 @@ async fn a_batch_of_retirements_waits_out_the_patience_once() {
         egress: agent.egress_resolver(),
         secrets: agent.secret_providers.clone(),
         budget: agent.execution_budget(),
+        perimeter: agent.published_ports.clone(),
     };
     let ids: Vec<InstanceId> = (0..6)
         .map(|n| InstanceId(format!("default__web-{n}")))
@@ -2395,6 +3253,7 @@ async fn a_failed_retirement_in_a_batch_leaves_the_others_retired() {
         egress: agent.egress_resolver(),
         secrets: agent.secret_providers.clone(),
         budget: agent.execution_budget(),
+        perimeter: agent.published_ports.clone(),
     };
     let retire = worker.retire_old_instances(&ids, std::time::Duration::ZERO);
     tokio::pin!(retire);
@@ -2790,6 +3649,9 @@ async fn discovery_recovery_reserves_original_vip_before_republishing_adopted_ru
             .is_none()
     );
     assert_eq!(agent.adopt_recorded_instances().await.unwrap(), 1);
+    // Adopted with its implicit TCP check (#634), it's routed again at its
+    // first passing probe, not on its record's word.
+    answer_probe(&mut agent, &reference.instance_id).await;
     let view = agent.service_map_watch();
     let map = view.borrow();
     let live = map.resolve(&service).unwrap();
@@ -3120,7 +3982,9 @@ async fn explicit_stop_waits_for_captured_ingress_before_runtime_retirement() {
     });
     tokio::select! {
         result = &mut task => panic!("stop returned before captured request release: {:?}", result.unwrap().1),
-        result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        // The captured request is never released here, so a stop that doesn't
+        // drain hangs: the bounds only catch that (#2955).
+        result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while !drains.is_draining(&id.0).await { tokio::task::yield_now().await; }
         }) => result.expect("stop did not start an ingress drain"),
     }
@@ -3133,7 +3997,7 @@ async fn explicit_stop_waits_for_captured_ingress_before_runtime_retirement() {
         "runtime retired before ingress request release"
     );
     drains.decrement_connections(&id.0).await;
-    let (_agent, result) = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+    let (_agent, result) = tokio::time::timeout(std::time::Duration::from_secs(30), task)
         .await
         .unwrap()
         .unwrap();
@@ -3149,8 +4013,10 @@ async fn automatic_restart_defers_runtime_retirement_until_captured_ingress_rele
         .capture_requests(std::slice::from_ref(&id.0), false)
         .await
         .unwrap();
+    // The captured request is still held, so a restart that waited for it
+    // would never return: the bound only catches that hang (#2955).
     tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(30),
         agent.drive_pending_restarts_to_completion(),
     )
     .await
@@ -3376,10 +4242,12 @@ async fn automatic_restart_publishes_the_replacement_address() {
     let view = agent.service_map_watch();
     let id = InstanceId("default__web-0".into());
     let service = crate::onion::service_id::ServiceId::new("default", "web");
+    answer_probe(&mut agent, &id).await;
     grill.set_state(&id, ContainerState::Stopped);
     agent.check_apps().await;
     grill.set_container_ip(new_ip);
     agent.drive_pending_restarts_to_completion().await;
+    answer_probe(&mut agent, &id).await;
     assert_eq!(
         agent.supervisor.get_instance(&id).unwrap().state,
         ContainerState::Running
@@ -3402,12 +4270,26 @@ async fn automatic_restart_waits_for_health_before_publishing_a_healthy_backend(
     let mut health = super::super::health::HealthCheckConfig::from_spec(
         config_with_health().app["web"].health.as_ref().unwrap(),
         8080,
-    );
+    )
+    .unwrap();
     health.threshold_unhealthy = 1;
     health.threshold_healthy = 1;
     let instance = agent.supervisor.get_instance_mut(&id).unwrap();
     instance.health_config = Some(health);
     let created_at = instance.created_at;
+    agent
+        .complete_health_probe(
+            id.clone(),
+            created_at,
+            Ok(super::super::health::HealthStatus::Unhealthy),
+        )
+        .await;
+    // Withdrawn at once, restarted only after `restart_after` (#634).
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::Unhealthy
+    );
+    age_not_ready(&mut agent, &id);
     agent
         .complete_health_probe(
             id.clone(),
@@ -3445,7 +4327,8 @@ async fn a_probe_that_lands_after_a_kill_keeps_the_restarted_instance_probed() {
     let health = super::super::health::HealthCheckConfig::from_spec(
         config_with_health().app["web"].health.as_ref().unwrap(),
         8080,
-    );
+    )
+    .unwrap();
     let now = Instant::now();
     agent.supervisor.register_health(id.clone(), health, now);
     // The check is taken off the queue for a probe, as run_health_checks does.
@@ -3543,7 +4426,8 @@ async fn health_transitions_publish_the_confirmed_userspace_view() {
     let mut health = super::super::health::HealthCheckConfig::from_spec(
         config_with_health().app["web"].health.as_ref().unwrap(),
         8080,
-    );
+    )
+    .unwrap();
     health.threshold_unhealthy = 1;
     let instance = agent.supervisor.get_instance_mut(&id).unwrap();
     instance.health_config = Some(health);
@@ -3570,6 +4454,658 @@ async fn health_transitions_publish_the_confirmed_userspace_view() {
     assert!(view.borrow().resolve(&service).unwrap().backends[0].healthy);
 }
 
+/// #634: a ready instance that fails its check is withdrawn from the
+/// service map at once, but keeps running: it's restarted only once it has
+/// been failing for its `restart_after`, and the decision says so.
+#[tokio::test]
+async fn a_not_ready_instance_is_withdrawn_at_once_and_restarted_after_restart_after() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    let view = agent.service_map_watch();
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = InstanceId("default__web-0".into());
+    let service = crate::onion::service_id::ServiceId::new("default", "web");
+    let mut health = super::super::health::HealthCheckConfig::from_spec(
+        config_with_health().app["web"].health.as_ref().unwrap(),
+        8080,
+    )
+    .unwrap();
+    health.threshold_unhealthy = 1;
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    instance.health_config = Some(health);
+    let created_at = instance.created_at;
+    for _ in 0..5 {
+        agent
+            .complete_health_probe(
+                id.clone(),
+                created_at,
+                Ok(super::super::health::HealthStatus::Timeout),
+            )
+            .await;
+    }
+    let instance = agent.supervisor.get_instance(&id).unwrap();
+    assert_eq!(instance.state, ContainerState::Unhealthy);
+    assert_eq!(instance.restart_count, 0, "restarted before restart_after");
+    assert!(
+        !view.borrow().resolve(&service).unwrap().backends[0].healthy,
+        "a not-ready instance kept its traffic"
+    );
+
+    age_not_ready(&mut agent, &id);
+    agent
+        .complete_health_probe(
+            id.clone(),
+            created_at,
+            Ok(super::super::health::HealthStatus::Timeout),
+        )
+        .await;
+    let instance = agent.supervisor.get_instance(&id).unwrap();
+    assert_eq!(instance.restart_count, 1);
+    let recorded = events.read().await.recent(10, None, None);
+    let decision = recorded
+        .iter()
+        .find(|event| {
+            event.details.get("rule").map(String::as_str) == Some("restart.health_failed")
+        })
+        .unwrap_or_else(|| panic!("no restart.health_failed in {recorded:?}"));
+    assert_eq!(decision.details["restart_after_seconds"], "60");
+    let not_ready: u64 = decision.details["not_ready_seconds"].parse().unwrap();
+    assert!(not_ready >= 60, "{:?}", decision.details);
+    assert_eq!(decision.details["probe"], "http port 8080 path /healthz");
+}
+
+/// #634: an exec check's restart says what the command printed, as
+/// evidence the app wrote.
+#[tokio::test]
+async fn an_exec_checks_restart_carries_what_the_command_said() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = InstanceId("default__web-0".into());
+    let mut health = super::super::health::HealthCheckConfig::from_spec(
+        config_with_health().app["web"].health.as_ref().unwrap(),
+        8080,
+    )
+    .unwrap();
+    health.kind = super::super::health::ProbeKind::Exec {
+        command: vec!["pg_isready".into(), "-q".into()],
+    };
+    health.threshold_unhealthy = 1;
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    instance.health_config = Some(health);
+    let created_at = instance.created_at;
+    let fail = Ok(super::super::health::HealthStatus::Unhealthy);
+    let said = || Some("exited 2: no response".to_string());
+    agent
+        .complete_probe(id.clone(), created_at, fail.clone(), said())
+        .await;
+    age_not_ready(&mut agent, &id);
+    agent
+        .complete_probe(id.clone(), created_at, fail, said())
+        .await;
+    assert_eq!(agent.supervisor.get_instance(&id).unwrap().restart_count, 1);
+    let recorded = events.read().await.recent(10, None, None);
+    let decision = recorded
+        .iter()
+        .find(|event| {
+            event.details.get("rule").map(String::as_str) == Some("restart.health_failed")
+        })
+        .unwrap_or_else(|| panic!("no restart.health_failed in {recorded:?}"));
+    assert_eq!(decision.details["probe"], "exec pg_isready -q");
+    assert_eq!(decision.details["probe_output"], "exited 2: no response");
+}
+
+/// Review of #2958: a probe that couldn't run clears the last output, so
+/// a later decision doesn't quote what an older command printed.
+#[tokio::test]
+async fn a_probe_that_cannot_run_clears_the_last_exec_output() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    expect_complete(&drain_deploy(&mut agent, config_with_health()).await);
+    let id = InstanceId("default__web-0".into());
+    let created_at = agent.supervisor.get_instance(&id).unwrap().created_at;
+    agent
+        .complete_probe(
+            id.clone(),
+            created_at,
+            Ok(super::super::health::HealthStatus::Unhealthy),
+            Some("exited 2: old".to_string()),
+        )
+        .await;
+    assert!(
+        agent
+            .supervisor
+            .get_instance(&id)
+            .unwrap()
+            .health_counters
+            .last_probe_output
+            .is_some()
+    );
+    agent
+        .complete_probe(
+            id.clone(),
+            created_at,
+            Err(crate::bun::probe::ProbeError::Exec("owner gone".into())),
+            None,
+        )
+        .await;
+    assert_eq!(
+        agent
+            .supervisor
+            .get_instance(&id)
+            .unwrap()
+            .health_counters
+            .last_probe_output,
+        None
+    );
+    agent.retire_workload("web", "default").await.unwrap();
+}
+
+/// #634, decision 7, and the review of #2958: however many of one app's
+/// instances are due an exec probe, the node runs no more than the app's
+/// share at once, and the rest wait in their own tasks rather than in the
+/// turn.
+#[tokio::test]
+async fn forty_exec_checks_of_one_app_run_no_more_than_its_share_at_once() {
+    let (mut agent, _commands, _shutdown, grill) = test_agent_with_grill();
+    let mut config = basic_config();
+    config.app.get_mut("web").unwrap().replicas = crate::config::Replicas::Fixed(40);
+    expect_complete(&drain_deploy(&mut agent, config).await);
+    grill.block_execs();
+    let mut health = super::super::health::HealthCheckConfig::from_spec(
+        config_with_health().app["web"].health.as_ref().unwrap(),
+        8080,
+    )
+    .unwrap();
+    health.kind = super::super::health::ProbeKind::Exec {
+        command: vec!["pg_isready".into()],
+    };
+    health.timeout = std::time::Duration::from_secs(30);
+    let now = Instant::now();
+    let ids: Vec<InstanceId> = agent
+        .supervisor
+        .list_instances()
+        .iter()
+        .map(|instance| instance.id.clone())
+        .collect();
+    assert_eq!(ids.len(), 40);
+    for id in &ids {
+        agent
+            .supervisor
+            .register_health(id.clone(), health.clone(), now);
+    }
+    let started = std::time::Instant::now();
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    agent.run_health_checks().await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "the tick waited for its probes"
+    );
+    grill
+        .wait_for_execs(crate::bun::probe::MAX_EXEC_PROBES_PER_APP as u32)
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let execs = grill
+        .calls()
+        .iter()
+        .filter(|(operation, _)| operation == "exec")
+        .count();
+    assert_eq!(execs, crate::bun::probe::MAX_EXEC_PROBES_PER_APP);
+    agent.shutdown.cancel();
+}
+
+/// #634: a dependency outage makes the check fail for a while, then pass
+/// again. The instance leaves traffic and comes back without a restart.
+#[tokio::test]
+async fn a_dependency_outage_withdraws_and_restores_without_a_restart() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    let view = agent.service_map_watch();
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = InstanceId("default__web-0".into());
+    let service = crate::onion::service_id::ServiceId::new("default", "web");
+    let health = super::super::health::HealthCheckConfig::from_spec(
+        config_with_health().app["web"].health.as_ref().unwrap(),
+        8080,
+    )
+    .unwrap();
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    instance.health_config = Some(health);
+    let created_at = instance.created_at;
+    for _ in 0..10 {
+        agent
+            .complete_health_probe(
+                id.clone(),
+                created_at,
+                Ok(super::super::health::HealthStatus::Unhealthy),
+            )
+            .await;
+    }
+    assert!(!view.borrow().resolve(&service).unwrap().backends[0].healthy);
+    agent
+        .complete_health_probe(
+            id.clone(),
+            created_at,
+            Ok(super::super::health::HealthStatus::Healthy),
+        )
+        .await;
+    let instance = agent.supervisor.get_instance(&id).unwrap();
+    assert_eq!(instance.state, ContainerState::Running);
+    assert_eq!(instance.restart_count, 0);
+    assert!(view.borrow().resolve(&service).unwrap().backends[0].healthy);
+}
+
+/// #634: with `restart = false`, a failing check only ever withdraws.
+#[tokio::test]
+async fn restart_false_withdraws_but_never_restarts() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = InstanceId("default__web-0".into());
+    let mut health = super::super::health::HealthCheckConfig::from_spec(
+        config_with_health().app["web"].health.as_ref().unwrap(),
+        8080,
+    )
+    .unwrap();
+    health.threshold_unhealthy = 1;
+    health.restart_after = None;
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    instance.health_config = Some(health);
+    let created_at = instance.created_at;
+    agent
+        .complete_health_probe(
+            id.clone(),
+            created_at,
+            Ok(super::super::health::HealthStatus::Unhealthy),
+        )
+        .await;
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    let since = instance.health_counters.not_ready_since.unwrap();
+    instance.health_counters.not_ready_since = Some(
+        since
+            .checked_sub(std::time::Duration::from_secs(86_400))
+            .unwrap(),
+    );
+    agent
+        .complete_health_probe(
+            id.clone(),
+            created_at,
+            Ok(super::super::health::HealthStatus::Unhealthy),
+        )
+        .await;
+    let instance = agent.supervisor.get_instance(&id).unwrap();
+    assert_eq!(instance.state, ContainerState::Unhealthy);
+    assert_eq!(instance.restart_count, 0);
+}
+
+/// Deliver a passing probe for `id`: its app accepts on its port. For an
+/// instance whose address (a container IP the mock hands out) isn't on this
+/// host, so a real probe can't reach it.
+async fn answer_probe(agent: &mut BunAgent<MockGrill>, id: &InstanceId) {
+    let created_at = agent.supervisor.get_instance(id).unwrap().created_at;
+    agent
+        .complete_health_probe(
+            id.clone(),
+            created_at,
+            Ok(super::super::health::HealthStatus::Healthy),
+        )
+        .await;
+}
+
+/// Probe `id` the way its registered check says, for real, and apply the
+/// result: what `run_health_checks` does, without its spawned task.
+async fn probe_for_real(agent: &mut BunAgent<MockGrill>, id: &InstanceId) {
+    let instance = agent.supervisor.get_instance(id).unwrap();
+    let config = instance.health_config.clone().unwrap();
+    let created_at = instance.created_at;
+    let status = crate::bun::probe::probe(&config, &probe_host(instance.container_ip)).await;
+    agent
+        .complete_health_probe(id.clone(), created_at, status)
+        .await;
+}
+
+/// #634, decision 6: an app with a `port` and no `[health]` stays starting
+/// until its port accepts a connection, is ready once it does, and is
+/// withdrawn, never restarted, when it stops accepting.
+#[tokio::test]
+async fn an_app_with_a_port_and_no_health_is_ready_only_while_its_port_accepts() {
+    // Bound but not listening: a connect is refused, as it is before an app
+    // has opened its port.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let (mut agent, _commands, _shutdown) = test_agent();
+    let view = agent.service_map_watch();
+    expect_complete(&drain_deploy(&mut agent, no_health_config(port)).await);
+    let id = InstanceId("default__web-0".into());
+    let service = crate::onion::service_id::ServiceId::new("default", "web");
+    let config = agent
+        .supervisor
+        .get_instance(&id)
+        .unwrap()
+        .health_config
+        .clone()
+        .expect("an implicit check");
+    assert_eq!(config.kind, super::super::health::ProbeKind::Tcp { port });
+    assert_eq!(config.restart_after, None);
+
+    probe_for_real(&mut agent, &id).await;
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::HealthWait
+    );
+    assert!(!view.borrow().resolve(&service).unwrap().backends[0].healthy);
+
+    let listener = socket.listen(16).unwrap();
+    probe_for_real(&mut agent, &id).await;
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::Running
+    );
+    assert!(view.borrow().resolve(&service).unwrap().backends[0].healthy);
+
+    drop(listener);
+    for _ in 0..config.threshold_unhealthy {
+        probe_for_real(&mut agent, &id).await;
+    }
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::Unhealthy
+    );
+    assert!(!view.borrow().resolve(&service).unwrap().backends[0].healthy);
+    // Not ready for a day: still withdrawn, never restarted.
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    let since = instance.health_counters.not_ready_since.unwrap();
+    instance.health_counters.not_ready_since = Some(
+        since
+            .checked_sub(std::time::Duration::from_secs(86_400))
+            .unwrap(),
+    );
+    probe_for_real(&mut agent, &id).await;
+    agent.drive_pending_restarts_to_completion().await;
+    let instance = agent.supervisor.get_instance(&id).unwrap();
+    assert_eq!(instance.state, ContainerState::Unhealthy);
+    assert_eq!(instance.restart_count, 0);
+    agent.retire_workload("web", "default").await.unwrap();
+}
+
+/// #634, decision 6: the implicit check mustn't make a fresh app wait a
+/// whole probe interval. Its check is registered before its process starts,
+/// and a check due while the instance is still on its way up is looked at
+/// again at the next tick, not ten seconds later.
+#[tokio::test]
+async fn a_fresh_app_that_listens_is_ready_within_a_few_ticks() {
+    let (mut agent, tx, shutdown, _grill) = test_agent_with_grill();
+    let task = tokio::spawn(async move { agent.run().await });
+    let mut agent_config = basic_config();
+    agent_config.app.get_mut("web").unwrap().replicas = crate::config::Replicas::Fixed(3);
+    expect_complete(&send_deploy(&tx, agent_config).await);
+    // `await_ready` gives up after 5 s, half the probe interval.
+    await_ready(&tx).await;
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+/// #634, decision 6: an app with no `port` has nothing to connect to, so
+/// running still means ready.
+#[tokio::test]
+async fn an_app_without_a_port_is_ready_once_it_runs() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    let config = Config::parse(
+        r#"
+            [app.worker]
+            image = "worker:v1"
+        "#,
+    )
+    .unwrap();
+    expect_complete(&drain_deploy(&mut agent, config).await);
+    let instance = agent
+        .supervisor
+        .get_instance(&InstanceId("default__worker-0".into()))
+        .unwrap();
+    assert!(instance.health_config.is_none());
+    assert_eq!(instance.state, ContainerState::Running);
+}
+
+/// #634: a not-ready instance stays up for its `restart_after`, so a crash
+/// meanwhile is caught by the state sweep and restarted like any exit.
+#[tokio::test]
+async fn a_not_ready_instance_that_exits_is_restarted_by_the_sweep() {
+    let (mut agent, _commands, _shutdown, grill) = test_agent_with_grill();
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = InstanceId("default__web-0".into());
+    let mut health = super::super::health::HealthCheckConfig::from_spec(
+        config_with_health().app["web"].health.as_ref().unwrap(),
+        8080,
+    )
+    .unwrap();
+    health.threshold_unhealthy = 1;
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    instance.health_config = Some(health);
+    let created_at = instance.created_at;
+    agent
+        .complete_health_probe(
+            id.clone(),
+            created_at,
+            Ok(super::super::health::HealthStatus::Unhealthy),
+        )
+        .await;
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::Unhealthy
+    );
+    grill.set_state(&id, ContainerState::Stopped);
+    agent.check_apps().await;
+    agent.drive_pending_restarts_to_completion().await;
+    assert_eq!(agent.supervisor.get_instance(&id).unwrap().restart_count, 1);
+}
+
+/// Review of #2944: a probe the node can't run (here an exec check, which
+/// admission refuses, in a spec that slipped past it) used to be dropped
+/// before the startup window was checked, so the instance sat starting for
+/// ever. Now the window still ends, and the decision says why.
+#[tokio::test]
+async fn a_starting_instance_whose_probe_cannot_run_is_given_up_at_its_startup_timeout() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = InstanceId("default__web-0".into());
+    let mut health = super::super::health::HealthCheckConfig::from_spec(
+        config_with_health().app["web"].health.as_ref().unwrap(),
+        8080,
+    )
+    .unwrap();
+    health.kind = super::super::health::ProbeKind::Exec {
+        command: vec!["pg_isready".into()],
+    };
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    instance.health_config = Some(health);
+    instance.state = ContainerState::HealthWait;
+    instance.health_counters.start_startup(Instant::now());
+    let created_at = instance.created_at;
+    let error = || Err(crate::bun::probe::ProbeError::Unsupported("exec"));
+
+    agent
+        .complete_health_probe(id.clone(), created_at, error())
+        .await;
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::HealthWait
+    );
+    age_startup_window(&mut agent, &id);
+    agent
+        .complete_health_probe(id.clone(), created_at, error())
+        .await;
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::Stopping,
+        "a probe that can't run held the startup window open"
+    );
+    let recorded = events.read().await.recent(10, None, None);
+    let decision = recorded
+        .iter()
+        .find(|event| {
+            event.details.get("rule").map(String::as_str) == Some("restart.never_healthy")
+        })
+        .unwrap_or_else(|| panic!("no restart.never_healthy in {recorded:?}"));
+    assert!(
+        decision.details["probe_error"].contains("exec"),
+        "{:?}",
+        decision.details
+    );
+}
+
+/// Review of #2944: the not-ready event says what the spec will do.
+#[tokio::test]
+async fn the_not_ready_event_says_whether_a_restart_follows() {
+    for (restart, expected) in [
+        (true, "restarted unless it's ready again within 60s"),
+        (false, "it won't be restarted (restart = false)"),
+    ] {
+        let (mut agent, _commands, _shutdown) = test_agent();
+        let events = Arc::new(tokio::sync::RwLock::new(
+            crate::bun::events::EventStore::new(),
+        ));
+        agent.set_event_store(Arc::clone(&events));
+        expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+        let id = InstanceId("default__web-0".into());
+        let mut health = super::super::health::HealthCheckConfig::from_spec(
+            config_with_health().app["web"].health.as_ref().unwrap(),
+            8080,
+        )
+        .unwrap();
+        health.threshold_unhealthy = 1;
+        if !restart {
+            health.restart_after = None;
+        }
+        let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+        instance.health_config = Some(health);
+        let created_at = instance.created_at;
+        agent
+            .complete_health_probe(
+                id.clone(),
+                created_at,
+                Ok(super::super::health::HealthStatus::Unhealthy),
+            )
+            .await;
+        let recorded = events.read().await.recent(10, None, None);
+        assert!(
+            recorded
+                .iter()
+                .any(|event| event.message.contains("is not ready")
+                    && event.message.contains(expected)),
+            "restart {restart}: {recorded:?}"
+        );
+        agent.retire_workload("web", "default").await.unwrap();
+    }
+}
+
+/// #634, decision 11 (maintainer, 13 Dec 2026): an instance's `state` is
+/// its health phase, `starting`, `ready` or `not-ready`, and the runtime's
+/// own word moves to `runtime_state`.
+#[tokio::test]
+async fn an_instances_state_is_its_health_phase() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    expect_complete(&drain_deploy(&mut agent, config_with_health()).await);
+    let id = InstanceId("default__web-0".into());
+    let status_of = |agent: &BunAgent<MockGrill>| {
+        agent
+            .status_entries()
+            .into_iter()
+            .find(|entry| entry.status.id == id.0)
+            .unwrap()
+            .status
+    };
+    for (state, word) in [
+        (ContainerState::HealthWait, "starting"),
+        (ContainerState::Running, "ready"),
+        (ContainerState::Unhealthy, "not-ready"),
+        (ContainerState::Failed, "failed"),
+    ] {
+        agent.supervisor.get_instance_mut(&id).unwrap().state = state;
+        let status = status_of(&agent);
+        assert_eq!(status.state, word, "{state}");
+        assert_eq!(
+            status.runtime_state.as_deref(),
+            Some(state.to_string().as_str())
+        );
+        assert_eq!(status.is_ready(), word == "ready");
+    }
+    agent.retire_workload("web", "default").await.unwrap();
+}
+
+/// #634: withdrawals and returns are decisions (`health.not_ready`,
+/// `health.ready`), and a flapping instance can't flood the event log: the
+/// fourth withdrawal in an hour records `health.flapping`, and the rest
+/// record nothing.
+#[tokio::test]
+async fn readiness_changes_are_recorded_until_the_instance_flaps() {
+    let (mut agent, _commands, _shutdown) = test_agent();
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = InstanceId("default__web-0".into());
+    let mut health = super::super::health::HealthCheckConfig::from_spec(
+        config_with_health().app["web"].health.as_ref().unwrap(),
+        8080,
+    )
+    .unwrap();
+    health.threshold_unhealthy = 1;
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    instance.health_config = Some(health);
+    let created_at = instance.created_at;
+    for _ in 0..6 {
+        for status in [
+            super::super::health::HealthStatus::Unhealthy,
+            super::super::health::HealthStatus::Healthy,
+        ] {
+            agent
+                .complete_health_probe(id.clone(), created_at, Ok(status))
+                .await;
+        }
+    }
+    let recorded = events.read().await.recent(100, None, None);
+    let rules: Vec<&str> = recorded
+        .iter()
+        .filter_map(|event| event.details.get("rule").map(String::as_str))
+        .filter(|rule| rule.starts_with("health."))
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            "health.not_ready",
+            "health.ready",
+            "health.not_ready",
+            "health.ready",
+            "health.not_ready",
+            "health.ready",
+            "health.flapping",
+        ],
+        "{recorded:?}"
+    );
+    let status = agent
+        .status_entries()
+        .into_iter()
+        .find(|entry| entry.status.id == id.0)
+        .unwrap()
+        .status;
+    let health = status
+        .health
+        .expect("an instance with a check reports its health");
+    assert_eq!(health.phase, super::super::health::HealthPhase::Ready);
+    assert_eq!(health.withdrawals_last_hour, 6);
+    assert_eq!(agent.supervisor.get_instance(&id).unwrap().restart_count, 0);
+    agent.retire_workload("web", "default").await.unwrap();
+}
+
 #[tokio::test]
 async fn a_later_probe_retries_publication_before_starting_restart() {
     let (mut agent, _commands, _shutdown) = test_agent();
@@ -3580,7 +5116,8 @@ async fn a_later_probe_retries_publication_before_starting_restart() {
     let mut health = super::super::health::HealthCheckConfig::from_spec(
         config_with_health().app["web"].health.as_ref().unwrap(),
         8080,
-    );
+    )
+    .unwrap();
     health.threshold_unhealthy = 1;
     let instance = agent.supervisor.get_instance_mut(&id).unwrap();
     instance.health_config = Some(health);
@@ -3601,6 +5138,8 @@ async fn a_later_probe_retries_publication_before_starting_restart() {
     assert_eq!(instance.restart_count, 0);
     assert!(view.borrow().resolve(&service).unwrap().backends[0].healthy);
     agent.service_map = original;
+    // The instance has been failing for its `restart_after` by now (#634).
+    age_not_ready(&mut agent, &id);
     agent
         .complete_health_probe(
             id.clone(),
@@ -3806,6 +5345,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             egress: self.egress_resolver(),
             secrets: self.secret_providers.clone(),
             budget: self.execution_budget(),
+            perimeter: self.published_ports.clone(),
         };
         let events = events.clone();
         let mut task = tokio::spawn(async move { worker.run_deploy(config, events).await });
@@ -4038,7 +5578,7 @@ async fn lease_cleanup_retires_owned_instances_without_erasing_another_namespace
         "cleanup must retire its status record too"
     );
     assert_eq!(instances[0].namespace, "rbtest-keep");
-    assert_eq!(instances[0].state, "running");
+    assert_eq!(instances[0].state, "ready");
 }
 
 /// A standalone `relish stop` keeps the stopped replicas owned but
@@ -4053,10 +5593,10 @@ async fn apply_after_stop_restores_the_service_and_ingress_route() {
     let routes = agent.routing_table_handle();
     let task = tokio::spawn(async move { agent.run().await });
     let config = || {
-        Config::parse(
+        Config::parse(&listening(
             "[app.web]\nimage = 'myapp:v1'\nport = 8080\n\
                  [app.web.ingress]\nhost = 'web.example'\n",
-        )
+        ))
         .unwrap()
     };
     let service = crate::onion::service_id::ServiceId::new("default", "web");
@@ -4087,6 +5627,81 @@ async fn apply_after_stop_restores_the_service_and_ingress_route() {
     assert!(routed, "the reapplied app has no ingress route");
 }
 
+/// #1215: the routes the node lists (`relish routes`) carry the body limit
+/// it enforces: the route's own, cut to the node's cap.
+#[tokio::test]
+async fn listed_routes_report_the_clamped_body_limit() {
+    let (mut agent, tx, shutdown) = test_agent();
+    agent.set_ingress_body_cap(10 * 1024 * 1024);
+    let task = tokio::spawn(async move { agent.run().await });
+    let config = Config::parse(
+        "[app.llm]\nimage = 'myapp:v1'\nport = 8000\n\
+         [app.llm.ingress]\nhost = 'llm.example'\nmax_request_body = '256Mi'\n",
+    )
+    .unwrap();
+    expect_complete(&send_deploy(&tx, config).await);
+    let (response, routes) = oneshot::channel();
+    tx.send(AgentCommand::Routes { response }).await.unwrap();
+    let routes = routes.await.unwrap();
+    shutdown.cancel();
+    task.await.unwrap();
+    let route = routes
+        .iter()
+        .find(|route| route.host == "llm.example")
+        .expect("the app has no route");
+    assert_eq!(route.body_limit, Some(10 * 1024 * 1024));
+    assert_eq!(route.max_request_body, Some(256 * 1024 * 1024));
+}
+
+/// #1215: the node's `[ingress] max_request_body_bytes` caps every route.
+/// A route asking for more is clamped where it runs, and the node says so
+/// with one warning event, not one per routing-table rebuild.
+#[tokio::test]
+async fn a_route_body_limit_over_the_node_cap_records_one_warning() {
+    let (mut agent, _, _, _grill) = test_agent_with_grill();
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    agent.set_ingress_body_cap(10 * 1024 * 1024);
+    let config = Config::parse(
+        "[app.llm]\nimage = 'myapp:v1'\nport = 8000\n\
+         [app.llm.ingress]\nhost = 'llm.example'\nmax_request_body = '256Mi'\n",
+    )
+    .unwrap();
+    expect_complete(&drain_deploy(&mut agent, config).await);
+    agent.rebuild_routing_table().await;
+    agent.rebuild_routing_table().await;
+
+    let store = events.read().await;
+    let warnings: Vec<_> = store
+        .recent(100, None, None)
+        .into_iter()
+        .filter(|event| {
+            event.kind == crate::bun::events::EventKind::Deploy
+                && event.severity == crate::bun::events::EventSeverity::Warning
+                && event.message.contains("max_request_body")
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].app.as_deref(), Some("llm"));
+    assert!(
+        warnings[0].message.contains("llm.example"),
+        "{}",
+        warnings[0].message
+    );
+    assert!(
+        warnings[0].message.contains("268435456"),
+        "{}",
+        warnings[0].message
+    );
+    assert!(
+        warnings[0].message.contains("10485760"),
+        "{}",
+        warnings[0].message
+    );
+}
+
 /// #307: redeploying a running app with a different ingress host moves
 /// the route, under either deploy strategy. The new host reaches the
 /// replacement instances and the old host stops routing. Dropping the
@@ -4108,9 +5723,9 @@ async fn cluster_redeploy_with_a_changed_ingress_host_moves_the_route() {
     let routes = agent.routing_table_handle();
     let task = tokio::spawn(async move { agent.run().await });
     let config = |ingress: &str| {
-        Config::parse(&format!(
+        Config::parse(&listening(&format!(
             "[app.web]\nimage = 'myapp:v1'\nport = 8080\n{ingress}"
-        ))
+        )))
         .unwrap()
     };
     let catalogue = |generation: u64, host: Option<&str>| {
@@ -4163,10 +5778,10 @@ async fn redeploy_moves_the_ingress_route(strategy: &str) {
     let routes = agent.routing_table_handle();
     let task = tokio::spawn(async move { agent.run().await });
     let config = |ingress: &str| {
-        Config::parse(&format!(
+        Config::parse(&listening(&format!(
             "[app.web]\nimage = 'myapp:v1'\nport = 8080\n\
                  [app.web.deploy]\nstrategy = '{strategy}'\n{ingress}"
-        ))
+        )))
         .unwrap()
     };
     let backends = |table: &crate::wrapper::routing::RoutingTable, host: &str| {
@@ -4227,6 +5842,30 @@ async fn send_deploy(tx: &mpsc::Sender<AgentCommand>, config: Config) -> Vec<App
     events
 }
 
+/// Wait, through the running agent behind `tx`, until every instance is
+/// ready: a TCP-checked one (#634) becomes ready at the loop's first health
+/// tick after its deploy, not at the deploy itself.
+async fn await_ready(tx: &mpsc::Sender<AgentCommand>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let (response, statuses) = oneshot::channel();
+        tx.send(AgentCommand::Status { response }).await.unwrap();
+        let statuses = statuses.await.unwrap();
+        if statuses.iter().all(InstanceStatus::is_ready) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "instances not ready: {:?}",
+            statuses
+                .iter()
+                .map(|status| (&status.id, &status.state))
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// Extract the Complete event from a list of deploy events.
 /// Panics if the last event is an Error or if there are no events.
 fn expect_complete(events: &[ApplyEvent]) -> (usize, &[String]) {
@@ -4237,13 +5876,23 @@ fn expect_complete(events: &[ApplyEvent]) -> (usize, &[String]) {
     }
 }
 
+/// One app, `web`, that listens on its `port`, so its implicit TCP check
+/// passes (#634).
 fn basic_config() -> Config {
     let toml_str = r#"
             [app.web]
             image = "myapp:v1"
             port = 8080
         "#;
-    Config::parse(toml_str).unwrap()
+    Config::parse(&listening(toml_str)).unwrap()
+}
+
+/// `toml` with every `port = 8080` moved to [`listening_port`]: its apps
+/// listen on their port, as a real app would, so their implicit TCP check
+/// (#634) and the deploy gate's probe pass. A fixture that keeps 8080
+/// declares a port nothing listens on, and its app never becomes ready.
+fn listening(toml: &str) -> String {
+    toml.replace("port = 8080", &format!("port = {}", listening_port()))
 }
 
 fn config_with_health() -> Config {
@@ -4256,6 +5905,36 @@ fn config_with_health() -> Config {
             path = "/healthz"
         "#;
     Config::parse(toml_str).unwrap()
+}
+
+/// Move `id`'s startup clock back by its whole `startup_timeout`, so the
+/// next failed probe finds the window run out (#634). Probes in these tests
+/// complete on the real clock, which no test can wait five minutes for.
+fn age_startup_window(agent: &mut BunAgent<MockGrill>, id: &InstanceId) {
+    let instance = agent.supervisor.get_instance_mut(id).unwrap();
+    let window = instance.health_config.as_ref().unwrap().startup_timeout;
+    let since = instance
+        .health_counters
+        .starting_since
+        .unwrap_or_else(Instant::now);
+    instance.health_counters.starting_since = Some(since.checked_sub(window).unwrap());
+}
+
+/// Move `id`'s not-ready clock back by its whole `restart_after`, so the
+/// next failed probe finds it due a restart (#634).
+fn age_not_ready(agent: &mut BunAgent<MockGrill>, id: &InstanceId) {
+    let instance = agent.supervisor.get_instance_mut(id).unwrap();
+    let after = instance
+        .health_config
+        .as_ref()
+        .unwrap()
+        .restart_after
+        .unwrap();
+    let since = instance
+        .health_counters
+        .not_ready_since
+        .unwrap_or_else(Instant::now);
+    instance.health_counters.not_ready_since = Some(since.checked_sub(after).unwrap());
 }
 
 fn require_signatures_policy() -> crate::config::node::TrustPolicySection {
@@ -4520,6 +6199,97 @@ async fn snapshot_restore_refused_while_app_runs() {
     let _ = handle.await;
 }
 
+/// #2121: an instance of the app on this node means its volume is in use,
+/// whatever the desired state says, so the agent refuses to remove it and
+/// names the app and the node.
+#[tokio::test]
+async fn volume_removal_refused_while_an_instance_of_the_app_is_on_the_node() {
+    let volumes_dir = tempfile::tempdir().unwrap();
+    let data = crate::grill::volume::VolumeManager::new(volumes_dir.path())
+        .create_managed_volume("default", "web", std::path::Path::new("/data"), None)
+        .unwrap();
+    let (mut agent, tx, shutdown) = test_agent();
+    agent.set_volumes_dir(volumes_dir.path().to_path_buf());
+    let handle = tokio::spawn(async move {
+        agent.run().await;
+    });
+
+    let events = send_deploy(&tx, basic_config()).await;
+    expect_complete(&events);
+
+    let (resp_tx, resp_rx) = oneshot::channel();
+    tx.send(AgentCommand::VolumeRemove {
+        namespace: "default".to_string(),
+        app_name: "web".to_string(),
+        path: "/data".to_string(),
+        node: "node-7".to_string(),
+        response: resp_tx,
+    })
+    .await
+    .unwrap();
+    let error = resp_rx.await.unwrap().unwrap_err();
+    let message = error.to_string();
+    assert!(
+        matches!(
+            error,
+            crate::bun::volume_retirement::VolumeRemovalError::InstanceRunning { .. }
+        ),
+        "{message}"
+    );
+    assert!(
+        message.contains("default/web") && message.contains("node-7"),
+        "{message}"
+    );
+    assert!(data.is_dir(), "the volume was touched");
+
+    shutdown.cancel();
+    let _ = handle.await;
+}
+
+/// #2121: on a standalone node, a stopped app is one whose instances
+/// `relish stop` stopped. The desired-apps answer says so, which is what
+/// lets its volume be removed.
+#[tokio::test]
+async fn a_standalone_node_reports_a_stopped_app_as_stopped() {
+    let volumes_dir = tempfile::tempdir().unwrap();
+    let (mut agent, tx, shutdown) = test_agent();
+    agent.set_volumes_dir(volumes_dir.path().to_path_buf());
+    let handle = tokio::spawn(async move {
+        agent.run().await;
+    });
+    let config =
+        Config::parse("[app.web]\nimage = 'test:v1'\n[[app.web.volumes]]\npath = '/data'\n")
+            .unwrap();
+    expect_complete(&send_deploy(&tx, config).await);
+
+    let desired = |tx: mpsc::Sender<AgentCommand>| async move {
+        let (response, answer) = oneshot::channel();
+        tx.send(AgentCommand::DesiredApps { response })
+            .await
+            .unwrap();
+        answer.await.unwrap()
+    };
+    let running = desired(tx.clone()).await;
+    assert_eq!(running.len(), 1);
+    assert!(!running[0].stopped, "{running:?}");
+
+    let (response, stopped) = oneshot::channel();
+    tx.send(AgentCommand::Stop {
+        app_name: "web".into(),
+        namespace: "default".into(),
+        response,
+    })
+    .await
+    .unwrap();
+    stopped.await.unwrap().unwrap();
+    let after = desired(tx.clone()).await;
+    assert!(after[0].stopped, "{after:?}");
+    assert_eq!(after[0].managed_volumes, ["/data"]);
+
+    shutdown.cancel();
+    let _ = handle.await;
+}
+
 /// #340: an operation hands its volumes back before it answers. A client
 /// that sends its next snapshot request the moment it has the answer
 /// must never be refused as "busy" by the operation it just finished.
@@ -4711,10 +6481,12 @@ async fn a_restore_is_refused_while_an_instance_awaits_its_restart() {
             retry_pending: true,
             image: "myapp:v1".into(),
             oci_spec: None,
+            launch_spec: None,
             identity: None,
             identity_mount: None,
             launch_failure: None,
             restart_cause: None,
+            became_ready: false,
         },
     );
     agent
@@ -5601,7 +7373,10 @@ async fn stop_agent_task(shutdown: CancellationToken, mut task: tokio::task::Joi
 #[tokio::test]
 async fn snapshot_request_is_answered_before_a_backlog_of_slow_commands() {
     let (mut agent, tx, snapshot_tx, shutdown, grill) = test_cluster_agent_with_snapshots();
-    let config = Config::parse("[app.web]\nimage = 'web:v1'\nport = 8080\nreplicas = 3\n").unwrap();
+    let config = Config::parse(&listening(
+        "[app.web]\nimage = 'web:v1'\nport = 8080\nreplicas = 3\n",
+    ))
+    .unwrap();
     expect_complete(&drain_deploy(&mut agent, config).await);
     // Three pid reads per Status at 100 ms each: twenty queued Status
     // commands are six seconds of loop work.
@@ -5615,16 +7390,27 @@ async fn snapshot_request_is_answered_before_a_backlog_of_slow_commands() {
     let task = tokio::spawn(async move { agent.run().await });
     // Let the loop start on the backlog before the worker asks.
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    // Count the statuses answered around the snapshot instead of timing
+    // it, so a slow host can't fail it (#2955).
+    let answered_before = take_answered(&mut replies);
     let (response, snapshot) = oneshot::channel();
     snapshot_tx
         .send(CollectSnapshotRequest { response })
         .await
         .unwrap();
-    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(2), snapshot)
+    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(30), snapshot)
         .await
-        .expect("the snapshot waited behind the whole command backlog")
+        .expect("the snapshot was never answered")
         .unwrap();
+    let answered_meanwhile = take_answered(&mut replies);
     assert_eq!(snapshot.instances.len(), 3);
+    // The status already running finishes first; one more if the send
+    // itself yielded to the loop.
+    assert!(
+        answered_meanwhile <= 2,
+        "the snapshot waited behind {answered_meanwhile} statuses ({answered_before} were \
+         answered before it was asked for)"
+    );
     for reply in replies {
         tokio::time::timeout(std::time::Duration::from_secs(30), reply)
             .await
@@ -5632,6 +7418,18 @@ async fn snapshot_request_is_answered_before_a_backlog_of_slow_commands() {
             .unwrap();
     }
     stop_agent_task(shutdown, task).await;
+}
+
+/// Drop the replies that have arrived from `replies` and count them.
+fn take_answered<T>(replies: &mut Vec<oneshot::Receiver<T>>) -> usize {
+    let before = replies.len();
+    replies.retain_mut(|reply| {
+        matches!(
+            reply.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        )
+    });
+    before - replies.len()
 }
 
 /// A request the worker already gave up on has nobody to answer. Building
@@ -5655,14 +7453,21 @@ async fn abandoned_snapshot_requests_are_not_built() {
         .send(CollectSnapshotRequest { response })
         .await
         .unwrap();
+    let reads_before = grill.inventory_reads();
     let task = tokio::spawn(async move { agent.run().await });
     // The live request costs one bounded (1 s) inventory read; each
-    // abandoned one built first would add another.
-    tokio::time::timeout(std::time::Duration::from_millis(2500), live)
+    // abandoned one built first would add another. Count the reads rather
+    // than time the answer, so a slow host can't fail it (#2955).
+    tokio::time::timeout(std::time::Duration::from_secs(30), live)
         .await
-        .expect("abandoned requests were built before the live one")
+        .expect("the live snapshot request was never answered")
         .unwrap();
+    let reads = grill.inventory_reads() - reads_before;
     stop_agent_task(shutdown, task).await;
+    assert_eq!(
+        reads, 1,
+        "abandoned requests were built before the live one"
+    );
 }
 
 /// V02 soak: a node killed with `kill_containers` comes back with every
@@ -5675,7 +7480,10 @@ async fn abandoned_snapshot_requests_are_not_built() {
 #[tokio::test]
 async fn queued_commands_are_answered_before_the_next_slow_health_tick() {
     let (mut agent, tx, shutdown, grill) = test_agent_with_grill();
-    let config = Config::parse("[app.web]\nimage = 'web:v1'\nport = 8080\nreplicas = 3\n").unwrap();
+    let config = Config::parse(&listening(
+        "[app.web]\nimage = 'web:v1'\nport = 8080\nreplicas = 3\n",
+    ))
+    .unwrap();
     expect_complete(&drain_deploy(&mut agent, config).await);
     let ids: Vec<InstanceId> = agent
         .supervisor
@@ -5747,9 +7555,9 @@ async fn slow_pending_restarts(
     per_restart: std::time::Duration,
 ) -> (TestAgent, MockGrill, Vec<InstanceId>) {
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
-    let config = Config::parse(&format!(
+    let config = Config::parse(&listening(&format!(
         "[app.web]\nimage = 'web:v1'\nport = 8080\nreplicas = {count}\n"
-    ))
+    )))
     .unwrap();
     expect_complete(&drain_deploy(&mut agent, config).await);
     let ids: Vec<InstanceId> = agent
@@ -5787,20 +7595,27 @@ fn kills_per_instance(grill: &MockGrill) -> std::collections::HashMap<InstanceId
 async fn one_tick_starts_restarts_without_waiting_for_their_runtime() {
     const PER_RESTART: std::time::Duration = std::time::Duration::from_millis(400);
     let count = restarts::RESTARTS_IN_FLIGHT_LIMIT as u32 + 4;
-    let (mut agent, _grill, ids) = slow_pending_restarts(count, PER_RESTART).await;
-    let started = std::time::Instant::now();
-    agent.drive_pending_restarts().await;
-    let took = started.elapsed();
-    assert!(
-        took < PER_RESTART,
-        "one tick spent {took:?} starting {} pending restarts",
-        ids.len()
-    );
+    let (mut agent, grill, ids) = slow_pending_restarts(count, PER_RESTART).await;
+    // Hold every kill until the tick is over, so a tick that awaits one
+    // never ends, whatever the host's speed (#2955).
+    grill.block_kills();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        agent.drive_pending_restarts(),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "one tick waited for a kill while starting {} pending restarts",
+            ids.len()
+        )
+    });
     assert_eq!(
         agent.restarts.len(),
         restarts::RESTARTS_IN_FLIGHT_LIMIT,
         "the tick didn't stop at the in-flight limit"
     );
+    grill.release_kills(ids.len());
     agent.settle_restart_steps().await;
 }
 
@@ -5900,7 +7715,9 @@ async fn deploy_steps_progress_while_status_queries_keep_the_queue_busy() {
     })
     .await
     .unwrap();
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    // Starved steps never finish, so the bound only has to catch a stall,
+    // under nextest's 60 s kill; a busy host's slow deploy isn't one (#2955).
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(45), async {
         while let Some(event) = received.recv().await {
             match event {
                 ApplyEvent::Complete { .. } => return Ok(()),
@@ -5917,7 +7734,7 @@ async fn deploy_steps_progress_while_status_queries_keep_the_queue_busy() {
         Ok(Ok(())) => {}
         Ok(Err(message)) => panic!("the deploy failed: {message}"),
         Err(_) => panic!(
-            "the deploy made no progress in 10 s while status queries kept \
+            "the deploy made no progress in 45 s while status queries kept \
                  the command queue busy: its steps were starved"
         ),
     }
@@ -5950,7 +7767,9 @@ async fn health_tick_runs_while_status_queries_keep_the_queue_busy() {
     let id = InstanceId("default__web-0".to_string());
     grill.set_state(&id, ContainerState::Stopped);
     grill.set_exit_code(&id, Some(1));
-    let restarted = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+    // A hang guard only: the failure is a tick that never runs, and a busy host
+    // stretches the restart backoff and the polls (#2955).
+    let restarted = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while starts(&grill) == starts_before {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
@@ -5960,7 +7779,7 @@ async fn health_tick_runs_while_status_queries_keep_the_queue_busy() {
 
     assert!(
         restarted.is_ok(),
-        "no health tick ran for 15 s while status queries kept the command \
+        "no health tick ran for 30 s while status queries kept the command \
              queue busy: the dead replica was never restarted"
     );
 }
@@ -6029,9 +7848,14 @@ async fn cancellation_waits_for_in_flight_create_before_releasing_ownership() {
     let ApplyEvent::Accepted { operation_id } = stream.recv().await.unwrap() else {
         panic!("no ID")
     };
-    tokio::time::timeout(std::time::Duration::from_secs(2), grill.wait_for_creates(1))
-        .await
-        .unwrap();
+    // The create is held until the test releases it, so these bounds only
+    // catch a hang (#2955).
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        grill.wait_for_creates(1),
+    )
+    .await
+    .unwrap();
     let (response, result) = oneshot::channel();
     tx.send(AgentCommand::CancelDeploy {
         operation_id: operation_id.clone().into(),
@@ -6047,7 +7871,7 @@ async fn cancellation_waits_for_in_flight_create_before_releasing_ownership() {
         |event| matches!(event, ApplyEvent::Error { message, .. } if message.contains(&operation_id))
     ));
     grill.release_creates(1);
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while stream.recv().await.is_some() {}
     })
     .await
@@ -6089,7 +7913,9 @@ async fn cancellation_interrupts_health_wait_and_holds_ownership_through_rollbac
             panic!("no ID")
         };
         let canary = crate::grill::InstanceIdentity::canary("default", "web", 1, 0).instance_id();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        // Hang guards only (#2955), except the kill's: an uninterrupted health
+        // wait kills at its 30 s timeout, so that bound stays under it.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while !grill
                 .calls()
                 .iter()
@@ -6116,7 +7942,7 @@ async fn cancellation_interrupts_health_wait_and_holds_ownership_through_rollbac
                 .cancellation_requested_at
                 .is_some()
         );
-        tokio::time::timeout(std::time::Duration::from_secs(2), grill.wait_for_kills(1))
+        tokio::time::timeout(std::time::Duration::from_secs(15), grill.wait_for_kills(1))
             .await
             .expect("cancellation did not interrupt the 30-second health wait");
         let (response, result) = oneshot::channel();
@@ -6131,7 +7957,7 @@ async fn cancellation_interrupts_health_wait_and_holds_ownership_through_rollbac
                 .iter()
                 .any(|op| op.id.as_str() == operation_id)
         );
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while stream.recv().await.is_some() {}
         })
         .await
@@ -6232,7 +8058,9 @@ async fn stalled_event_consumer_cannot_pin_deployment_ownership() {
     })
     .await
     .unwrap();
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    // Nobody reads the event queue, so backpressure would pin the deploy for
+    // good: the bound only catches that hang (#2955).
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let (response, result) = oneshot::channel();
             tx.send(AgentCommand::DeployOperations { response })
@@ -6575,9 +8403,13 @@ async fn restart_preserves_uncertain_cleanup(inject: fn(&MockGrill)) {
     agent.set_volumes_dir(directory.path().join("volumes"));
     let records = directory.path().join("instances");
     agent.set_records_dir(records.clone());
-    let config = Config::parse("[app.restart]\nimage = \"mock:image\"\nport = 8080\n").unwrap();
+    let config = Config::parse(&listening(
+        "[app.restart]\nimage = \"mock:image\"\nport = 8080\n",
+    ))
+    .unwrap();
     let (events, _received) = mpsc::channel(256);
     agent.deploy(config, &events).await;
+    agent.settle_tcp_checks().await;
     assert_eq!(
         agent.supervisor.list_instances()[0].state,
         ContainerState::Running
@@ -6656,7 +8488,10 @@ async fn failed_restart_fixture() -> (TestAgent, MockGrill, InstanceId, tempfile
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
     let directory = tempfile::tempdir().unwrap();
     agent.set_volumes_dir(directory.path().join("volumes"));
-    let config = Config::parse("[app.retry]\nimage = \"mock:image\"\nport = 8080\n").unwrap();
+    let config = Config::parse(&listening(
+        "[app.retry]\nimage = \"mock:image\"\nport = 8080\n",
+    ))
+    .unwrap();
     let (events, _received) = mpsc::channel(256);
     agent.deploy(config, &events).await;
     let id = agent.supervisor.list_instances()[0].id.clone();
@@ -7144,7 +8979,7 @@ fn with_one_bad_route(
     ingress.push(crate::cluster::orchestrate::IngressAssignment {
         namespace: "default".into(),
         name: "broken".into(),
-        config: toml::from_str("host = \"broken.local\"\ntls = \"acme\"").unwrap(),
+        config: toml::from_str("host = \"broken.local\"\ntls = \"letsencrypt\"").unwrap(),
     });
     (catalog, ingress)
 }
@@ -7361,14 +9196,14 @@ async fn cluster_publication_refuses_invalid_allocations_before_any_view_changes
 #[tokio::test]
 async fn ingress_routes_are_installed_without_a_local_replica_and_removed_on_update() {
     let (mut agent, _tx, _shutdown) = test_agent();
-    let config = Config::parse(
+    let config = Config::parse(&listening(
         r#"[app.remote]
 image = "example:v1"
 port = 8080
 [app.remote.ingress]
 host = "remote.local"
 "#,
-    )
+    ))
     .unwrap();
     let catalog = crate::onion::catalog::EndpointCatalog::rebuild([(
         crate::onion::service_id::ServiceId::new("default", "remote"),
@@ -7469,8 +9304,10 @@ async fn deploy_records_the_grills_container_ip_on_instance_and_backend() {
     let ip = std::net::Ipv4Addr::new(10, 0, 2, 5);
     grill.set_container_ip(ip);
 
+    // The port is declared, not reached: the backend is recorded starting.
+    let config = Config::parse("[app.web]\nimage = \"myapp:v1\"\nport = 8080\n").unwrap();
     let (ev_tx, mut ev_rx) = mpsc::channel(64);
-    agent.deploy(basic_config(), &ev_tx).await;
+    agent.deploy(config, &ev_tx).await;
     drop(ev_tx);
     while ev_rx.recv().await.is_some() {}
 
@@ -7507,7 +9344,7 @@ async fn deploy_records_the_grills_container_ip_on_instance_and_backend() {
 async fn scrape_targets_name_each_running_instance_of_apps_with_metrics() {
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
     grill.set_container_ip(std::net::Ipv4Addr::new(10, 0, 2, 5));
-    let config = Config::parse(
+    let config = Config::parse(&listening(
         r#"
             [app.web]
             image = "myapp:v1"
@@ -7518,7 +9355,7 @@ async fn scrape_targets_name_each_running_instance_of_apps_with_metrics() {
             image = "myapp:v1"
             port = 8081
             "#,
-    )
+    ))
     .unwrap();
     let (ev_tx, mut ev_rx) = mpsc::channel(64);
     agent.deploy(config, &ev_tx).await;
@@ -7559,7 +9396,20 @@ async fn follow_logs_keeps_only_the_asked_instance() {
         None,
         lines_tx,
     );
+    // Wait as long as it takes for the asked instance's line, then give
+    // a stray line a short window: a slow host delays the first, never
+    // makes up the second (#2955).
     let mut seen = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !seen.iter().any(|line: &String| line.contains("from one")) {
+            match lines_rx.recv().await {
+                Some(line) => seen.push(line),
+                None => break,
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the asked instance's line never came: {seen:?}"));
     while let Ok(Some(line)) =
         tokio::time::timeout(std::time::Duration::from_millis(500), lines_rx.recv()).await
     {
@@ -7720,8 +9570,10 @@ async fn status_answers_promptly_while_a_sigterm_ignoring_stop_waits() {
     let stopped = send_stop(&tx, "stubborn");
     let (status, answered_in) = timed_status(&tx).await;
 
+    // A status that waited behind the stop would see it Stopped; the grace
+    // is only the hang bound, so a slow host can't fail it (#2955).
     assert!(
-        answered_in < std::time::Duration::from_secs(1),
+        answered_in < STUBBORN_GRACE,
         "status waited {answered_in:?} behind the stop"
     );
     let instance = status.iter().find(|i| i.id == id.0).unwrap();
@@ -7762,10 +9614,21 @@ async fn retirement_releases_ownership_only_after_the_process_exits() {
     })
     .await
     .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // Wait for the SIGTERM to land instead of sleeping a fixed time, which
+    // a slow host could outlast (#2955).
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !matches!(grill.state(&id).await, Ok(ContainerState::Stopping)) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the retirement never signalled the process");
 
     let (status, answered_in) = timed_status(&tx).await;
-    assert!(answered_in < std::time::Duration::from_secs(1));
+    assert!(
+        answered_in < STUBBORN_GRACE,
+        "status waited {answered_in:?} behind the retirement"
+    );
     assert!(
         status.iter().any(|i| i.id == id.0),
         "ownership was released before the process exited"
@@ -8186,6 +10049,7 @@ async fn status_returns_all_instances() {
     // Deploy first
     let events = send_deploy(&tx, basic_config()).await;
     expect_complete(&events);
+    await_ready(&tx).await;
 
     // Then get status
     let (resp_tx, resp_rx) = oneshot::channel();
@@ -8197,7 +10061,7 @@ async fn status_returns_all_instances() {
     assert_eq!(statuses.len(), 1);
     assert_eq!(statuses[0].app_name, "web");
     // Without health checks, goes straight to Running
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
 
     shutdown.cancel();
     agent_handle.await.unwrap();
@@ -8215,6 +10079,7 @@ async fn running_instance_status_carries_its_image() {
 
     let events = send_deploy(&tx, basic_config()).await;
     expect_complete(&events);
+    await_ready(&tx).await;
 
     let (resp_tx, resp_rx) = oneshot::channel();
     tx.send(AgentCommand::Status { response: resp_tx })
@@ -8222,7 +10087,7 @@ async fn running_instance_status_carries_its_image() {
         .unwrap();
     let statuses = resp_rx.await.unwrap();
     assert_eq!(statuses.len(), 1);
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
     assert_eq!(statuses[0].image.as_deref(), Some("myapp:v1"));
 
     shutdown.cancel();
@@ -8282,14 +10147,14 @@ async fn deploy_with_health_check_starts_in_health_wait() {
         .await
         .unwrap();
     let statuses = resp_rx.await.unwrap();
-    // The instance should be in health-wait (awaiting first health check)
-    // or running (if the mock health check resolved before we queried status).
+    // The instance should be starting (awaiting its first health check)
+    // or ready (if the mock health check resolved before we queried status).
     // Both are correct — it's a race between the status query and the
     // health check timer.
     let state = &statuses[0].state;
     assert!(
-        state == "health-wait" || state == "running",
-        "expected health-wait or running, got {state}"
+        state == "starting" || state == "ready",
+        "expected starting or ready, got {state}"
     );
 
     shutdown.cancel();
@@ -8577,12 +10442,14 @@ async fn halted_rollout_keeps_healthy_replacements_in_ordinary_supervision() {
         let records = tempfile::tempdir().unwrap();
         agent.set_records_dir(records.path().to_path_buf());
         grill.set_pid(std::process::id());
-        let config =
-            Config::parse("[app.web]\nimage = 'web:v1'\nport = 8080\nreplicas = 2\n").unwrap();
+        let config = Config::parse(&listening(
+            "[app.web]\nimage = 'web:v1'\nport = 8080\nreplicas = 2\n",
+        ))
+        .unwrap();
         expect_complete(&drain_deploy(&mut agent, config).await);
         let failed = InstanceId("default__web-g1-1".into());
         grill.set_state(&failed, ContainerState::Failed);
-        let replacement = Config::parse(&format!("[app.web]\nimage = 'web:v2'\nport = 8080\nreplicas = 2\n[app.web.deploy]\nstrategy = '{strategy}'\nauto_rollback = false\nhealth_timeout = '1s'\n")).unwrap();
+        let replacement = Config::parse(&listening(&format!("[app.web]\nimage = 'web:v2'\nport = 8080\nreplicas = 2\n[app.web.deploy]\nstrategy = '{strategy}'\nauto_rollback = false\nhealth_timeout = '1s'\n"))).unwrap();
         let outcome = drain_deploy(&mut agent, replacement).await;
         assert!(
             matches!(outcome.last(), Some(ApplyEvent::Error { message, .. }) if message.contains("halted")),
@@ -8624,7 +10491,7 @@ async fn deploy_history_times_a_fresh_deploy_and_a_rolling_redeploy() {
             .unwrap_or_default()
     };
 
-    let first = Config::parse("[app.web]\nimage = 'web:v1'\nport = 8080\n").unwrap();
+    let first = Config::parse(&listening("[app.web]\nimage = 'web:v1'\nport = 8080\n")).unwrap();
     expect_complete(&drain_deploy(&mut agent, first).await);
     let fresh = took(&history.read().await.entries());
     assert!(
@@ -8632,7 +10499,7 @@ async fn deploy_history_times_a_fresh_deploy_and_a_rolling_redeploy() {
         "a fresh deploy that took over {slow:?} recorded {fresh:?}"
     );
 
-    let second = Config::parse("[app.web]\nimage = 'web:v2'\nport = 8080\n").unwrap();
+    let second = Config::parse(&listening("[app.web]\nimage = 'web:v2'\nport = 8080\n")).unwrap();
     expect_complete(&drain_deploy(&mut agent, second).await);
     let entries = history.read().await.entries();
     assert_eq!(entries.len(), 2, "{entries:?}");
@@ -8652,7 +10519,7 @@ async fn rolling_redeploy_halts_without_reverting_when_auto_rollback_is_false() 
     });
 
     fn halt_config() -> Config {
-        Config::parse(
+        Config::parse(&listening(
             r#"
                 [app.web]
                 image = "myapp:v1"
@@ -8662,7 +10529,7 @@ async fn rolling_redeploy_halts_without_reverting_when_auto_rollback_is_false() 
                 auto_rollback = false
                 health_timeout = "1s"
             "#,
-        )
+        ))
         .unwrap()
     }
 
@@ -8717,6 +10584,10 @@ async fn rolling_redeploy_halts_without_reverting_when_auto_rollback_is_false() 
     agent_handle.await.unwrap();
 }
 
+/// Deploy `config` and collect its events, then let each new instance's
+/// implicit TCP check (#634) run once, as the agent's next health tick
+/// would: an instance whose app listens on its `port` is ready, and one
+/// whose port nothing listens on stays starting.
 async fn drain_deploy(agent: &mut BunAgent<MockGrill>, config: Config) -> Vec<ApplyEvent> {
     let (ev_tx, mut ev_rx) = mpsc::channel(256);
     agent.deploy(config, &ev_tx).await;
@@ -8725,6 +10596,7 @@ async fn drain_deploy(agent: &mut BunAgent<MockGrill>, config: Config) -> Vec<Ap
     while let Some(e) = ev_rx.recv().await {
         events.push(e);
     }
+    agent.settle_tcp_checks().await;
     events
 }
 
@@ -8756,7 +10628,7 @@ async fn failed_rollout_retains_every_owner_until_cleanup_is_confirmed() {
                 });
                 expect_complete(&send_deploy(&tx, basic_config()).await);
                 grill.set_state(&new_id, ContainerState::Failed);
-                let config = Config::parse(&format!("[app.web]\nimage = 'web:v2'\nport = 8080\n[app.web.deploy]\nstrategy = '{strategy}'\nauto_rollback = {auto_rollback}\nhealth_timeout = '30s'\n")).unwrap();
+                let config = Config::parse(&listening(&format!("[app.web]\nimage = 'web:v2'\nport = 8080\n[app.web.deploy]\nstrategy = '{strategy}'\nauto_rollback = {auto_rollback}\nhealth_timeout = '30s'\n"))).unwrap();
                 let (events, mut stream) = mpsc::channel(64);
                 tx.send(AgentCommand::Deploy { config, events })
                     .await
@@ -8764,7 +10636,9 @@ async fn failed_rollout_retains_every_owner_until_cleanup_is_confirmed() {
                 let ApplyEvent::Accepted { operation_id } = stream.recv().await.unwrap() else {
                     panic!("missing operation id")
                 };
-                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                // Hang guards, not verdicts: a stalled cleanup or loop
+                // never ends, and a busy host only slows these (#2955).
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
                     while !record.exists() {
                         tokio::task::yield_now().await;
                     }
@@ -8794,7 +10668,7 @@ async fn failed_rollout_retains_every_owner_until_cleanup_is_confirmed() {
                 .await
                 .unwrap();
                 cancelled.await.unwrap().unwrap();
-                let outcome = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+                let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), async {
                     let mut events = Vec::new();
                     while let Some(event) = stream.recv().await {
                         events.push(event);
@@ -8805,7 +10679,7 @@ async fn failed_rollout_retains_every_owner_until_cleanup_is_confirmed() {
                 let (response, status) = oneshot::channel();
                 tx.send(AgentCommand::Status { response }).await.unwrap();
                 let retained =
-                    tokio::time::timeout(std::time::Duration::from_secs(1), status).await;
+                    tokio::time::timeout(std::time::Duration::from_secs(10), status).await;
                 let record_retained = record.exists();
                 let claimed_rollback = history.read().await.entries().iter().any(|entry| {
                     entry.result == crate::meat::deploy_types::DeployResult::RolledBack
@@ -8874,10 +10748,12 @@ async fn rollout_retirement_fences_the_crash_restart_driver() {
         expect_complete(&drain_deploy(&mut agent, initial).await);
         grill.set_ignore_stop(true);
         grill.block_kills();
-        let config = Config::parse(&format!("[app.web]\nimage = 'web:v2'\nport = 8080\nreplicas = {replicas}\n[app.web.deploy]\nstrategy = '{strategy}'\ndrain_timeout = '0s'\n")).unwrap();
+        let config = Config::parse(&listening(&format!("[app.web]\nimage = 'web:v2'\nport = 8080\nreplicas = {replicas}\n[app.web.deploy]\nstrategy = '{strategy}'\ndrain_timeout = '0s'\n"))).unwrap();
         let (events, mut stream) = mpsc::channel(64);
         agent.begin_deploy(config, events).await;
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        // Kills are held until released, so both bounds only catch a hang
+        // (#2955).
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 tokio::select! {
                     Some(op) = agent.deploy_ops_rx.recv() => agent.handle_deploy_op(op).await,
@@ -8903,7 +10779,7 @@ async fn rollout_retirement_fences_the_crash_restart_driver() {
         // Blue-green retires all of blue at once (#1440), so every old
         // replica's kill may be held here, not just the first.
         grill.release_kills(replicas as usize);
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             let mut events = Vec::new();
             loop {
                 tokio::select! {
@@ -8954,7 +10830,7 @@ async fn rollout_retains_old_owner_when_runtime_retirement_is_unconfirmed() {
                 "kill stalled" => grill.block_kills(),
                 _ => grill.set_instance_inspection_failure(&old_id, true),
             }
-            let config = Config::parse(&format!("[app.web]\nimage = 'web:v2'\nport = 8080\n[app.web.deploy]\nstrategy = '{strategy}'\ndrain_timeout = '0s'\nhealth_timeout = '100ms'\n")).unwrap();
+            let config = Config::parse(&listening(&format!("[app.web]\nimage = 'web:v2'\nport = 8080\n[app.web.deploy]\nstrategy = '{strategy}'\ndrain_timeout = '0s'\nhealth_timeout = '100ms'\n"))).unwrap();
             let events =
                 tokio::time::timeout(std::time::Duration::from_secs(10), send_deploy(&tx, config))
                     .await
@@ -9049,7 +10925,7 @@ async fn rollout_retains_owners_when_artifact_retirement_fails() {
                     std::fs::create_dir(record).unwrap();
                 }
             }
-            let config = Config::parse(&format!("[app.web]\nimage = 'web:v2'\nport = 8080\nreplicas = 2\n[app.web.deploy]\nstrategy = '{strategy}'\ndrain_timeout = '0s'\n")).unwrap();
+            let config = Config::parse(&listening(&format!("[app.web]\nimage = 'web:v2'\nport = 8080\nreplicas = 2\n[app.web.deploy]\nstrategy = '{strategy}'\ndrain_timeout = '0s'\n"))).unwrap();
             let events = send_deploy(&tx, config).await;
             let durable_owner_retained = artifacts.iter().all(|(_, record)| record.exists());
             let (response, status) = oneshot::channel();
@@ -9120,7 +10996,7 @@ async fn blue_green_redeploy_swaps_to_the_green_fleet() {
     });
 
     fn bg_config() -> Config {
-        Config::parse(
+        Config::parse(&listening(
             r#"
                 [app.web]
                 image = "myapp:v1"
@@ -9130,7 +11006,7 @@ async fn blue_green_redeploy_swaps_to_the_green_fleet() {
                 strategy = "blue-green"
                 health_timeout = "1s"
             "#,
-        )
+        ))
         .unwrap()
     }
 
@@ -9178,7 +11054,7 @@ async fn blue_green_publishes_green_before_stopping_blue() {
     });
 
     fn bg_config() -> Config {
-        Config::parse(
+        Config::parse(&listening(
             r#"
                 [app.web]
                 image = "myapp:v1"
@@ -9188,7 +11064,7 @@ async fn blue_green_publishes_green_before_stopping_blue() {
                 strategy = "blue-green"
                 health_timeout = "1s"
             "#,
-        )
+        ))
         .unwrap()
     }
 
@@ -9214,7 +11090,10 @@ async fn blue_green_publishes_green_before_stopping_blue() {
     // Wait until the green backend is published (the service-map watch
     // publishes on every rebuild).
     let green_id = crate::grill::InstanceIdentity::canary("default", "web", 1, 0).instance_id();
-    let published = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    // The publish and the finished redeploy are hang guards (#2955). The
+    // status bound stays under blue's 30 s drain timeout, which would free a
+    // blocked loop.
+    let published = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let map = service_maps.borrow_and_update().clone();
             let has_green = map
@@ -9247,14 +11126,14 @@ async fn blue_green_publishes_green_before_stopping_blue() {
     tx.send(AgentCommand::Status { response: resp_tx })
         .await
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(2), resp_rx)
+    tokio::time::timeout(std::time::Duration::from_secs(10), resp_rx)
         .await
         .expect("command loop was blocked during the blue drain")
         .unwrap();
 
     // The request finishes; the cut-over completes and blue is stopped.
     drains.decrement_connections(&blue_id.0).await;
-    let events = tokio::time::timeout(std::time::Duration::from_secs(5), redeploy)
+    let events = tokio::time::timeout(std::time::Duration::from_secs(30), redeploy)
         .await
         .expect("redeploy did not complete after the drain released")
         .unwrap();
@@ -9275,7 +11154,7 @@ async fn blue_green_publishes_green_before_stopping_blue() {
 /// standing in for the app's health endpoint. Returns the bound port.
 /// MockGrill reports no container IP, so the deploy gate probes
 /// `127.0.0.1:{spec.port}` — binding the responder there and pointing
-/// `port` at it exercises the real `probe_health` path end to end.
+/// `port` at it exercises the real `probe` path end to end.
 async fn spawn_health_responder(status: u16) -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -9401,13 +11280,14 @@ async fn deploy_over_failing_replacements(
         agent.run().await;
         agent
     });
-    expect_complete(&send_deploy(&tx, Config::parse(first).unwrap()).await);
+    expect_complete(&send_deploy(&tx, Config::parse(&listening(first)).unwrap()).await);
+    await_ready(&tx).await;
     for id in failing {
         grill.set_state(id, ContainerState::Failed);
     }
     let events = tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        send_deploy(&tx, Config::parse(second).unwrap()),
+        send_deploy(&tx, Config::parse(&listening(second)).unwrap()),
     )
     .await
     .expect("the aborted rollout must finish");
@@ -9736,9 +11616,10 @@ async fn fresh_workloads_cannot_replace_another_apps_generation_owner() {
             agent.set_records_dir(records.path().to_path_buf());
             grill.set_pid(std::process::id());
             for image in ["worker:v1", "worker:v2"] {
-                let config =
-                    Config::parse(&format!("[app.worker]\nimage = '{image}'\nport = 8080\n"))
-                        .unwrap();
+                let config = Config::parse(&listening(&format!(
+                    "[app.worker]\nimage = '{image}'\nport = 8080\n"
+                )))
+                .unwrap();
                 expect_complete(&drain_deploy(&mut agent, config).await);
             }
             let id = InstanceId("default__worker-g1-0".into());
@@ -9815,7 +11696,7 @@ fn config_with_init_container() -> Config {
             [[app.web.init]]
             command = ["echo", "init"]
         "#;
-    Config::parse(toml_str).unwrap()
+    Config::parse(&listening(toml_str)).unwrap()
 }
 
 #[tokio::test]
@@ -9969,6 +11850,7 @@ async fn deploy_with_init_container_succeeds() {
 
     let events = send_deploy(&tx, config_with_init_container()).await;
     let (created, _instances) = expect_complete(&events);
+    await_ready(&tx).await;
     assert_eq!(created, 1);
 
     // App should reach running after successful init
@@ -9977,7 +11859,7 @@ async fn deploy_with_init_container_succeeds() {
         .await
         .unwrap();
     let statuses = resp_rx.await.unwrap();
-    assert_eq!(statuses[0].state, "running");
+    assert_eq!(statuses[0].state, "ready");
 
     shutdown.cancel();
     agent_handle.await.unwrap();
@@ -10161,7 +12043,9 @@ async fn cancelling_a_deploy_ends_its_init_container_wait() {
     let ApplyEvent::Accepted { operation_id } = stream.recv().await.unwrap() else {
         panic!("no ID")
     };
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    // The init container never reports, and its wait times out only after 300
+    // s, so these bounds only catch a hang (#2955).
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while !grill
             .calls()
             .iter()
@@ -10188,7 +12072,7 @@ async fn cancelling_a_deploy_ends_its_init_container_wait() {
             .is_some()
     );
     let mut rest = Vec::new();
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while let Some(event) = stream.recv().await {
             rest.push(event);
         }
@@ -10435,21 +12319,18 @@ fn tail_lines_empty_string() {
 fn rolling_health_wait_honours_the_configured_timeout_not_a_5s_cap() {
     // M7: a configured 60s health_timeout must be used in full, not
     // clamped to 5s (which would fail a slow-starting container).
-    let config = crate::meat::deploy_types::DeployConfig {
-        health_timeout: std::time::Duration::from_secs(60),
-        ..Default::default()
+    let spec = |timeout: &str| -> AppSpec {
+        toml::from_str(&format!(
+            "image = \"web:1\"\n[deploy]\nhealth_timeout = \"{timeout}\""
+        ))
+        .unwrap()
     };
     assert_eq!(
-        super::deploy_worker::effective_health_wait(&config),
+        super::deploy_worker::effective_health_wait(&spec("60s")),
         std::time::Duration::from_secs(60)
     );
-
-    let short = crate::meat::deploy_types::DeployConfig {
-        health_timeout: std::time::Duration::from_secs(2),
-        ..Default::default()
-    };
     assert_eq!(
-        super::deploy_worker::effective_health_wait(&short),
+        super::deploy_worker::effective_health_wait(&spec("2s")),
         std::time::Duration::from_secs(2),
         "a short timeout is still honoured exactly"
     );
@@ -11084,7 +12965,9 @@ async fn rolling_replacement_persists_its_launch_spec_for_adoption() {
     let (rolling_events, mut rolling_rx) = mpsc::channel(1);
     let mut deployment = Box::pin(agent.deploy(replacement, &rolling_events));
     let mut observed_during_rollout = false;
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    // Records are written with an fsync from a task, which an instrumented
+    // build under load does slowly: a hang guard, not a verdict (#2955).
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             tokio::select! {
                 Some(event) = rolling_rx.recv() => {
@@ -11142,11 +13025,14 @@ async fn rolling_record_failure_retains_cleanup_ownership_until_directory_recove
         let initial = drain_deploy(&mut agent, basic_config()).await;
         assert!(matches!(initial.last(), Some(ApplyEvent::Complete { .. })));
         let allocated_before = agent.supervisor.port_allocator.allocated_count().await;
-        let blocked = tempfile::NamedTempFile::new().unwrap();
+        // Only the replacement's record can't be written: a directory holds
+        // its path. The app's spec record must still be written (#2802).
+        let blocked = tempfile::tempdir().unwrap();
+        std::fs::create_dir(blocked.path().join("default__web-g1-0.json")).unwrap();
         agent.set_records_dir(blocked.path().to_path_buf());
-        let replacement = Config::parse(&format!(
+        let replacement = Config::parse(&listening(&format!(
                 "[app.web]\nimage = \"web:v2\"\nport = 8080\n[app.web.deploy]\nstrategy = \"{strategy}\"\n"
-            )).unwrap();
+            ))).unwrap();
         let outcome = drain_deploy(&mut agent, replacement).await;
         assert!(outcome.iter().any(|event| matches!(event, ApplyEvent::Error { message, .. } if message.contains("persist replacement record"))), "{outcome:?}");
         assert!(
@@ -11286,9 +13172,11 @@ pub(super) fn process_is_stopped(pid: u32) -> bool {
         .starts_with('T')
 }
 
-/// Wait up to five seconds for `pid` to be stopped, or running.
+/// Wait up to thirty seconds for `pid` to be stopped, or running. The state
+/// comes from `ps`, which a busy host runs slowly, and the failure is a
+/// state that never comes (#2955).
 pub(super) async fn wait_for_stopped(pid: u32, stopped: bool) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     while process_is_stopped(pid) != stopped {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -12035,6 +13923,23 @@ async fn only_a_retiring_container_holds_its_port() {
     assert!(allocator.is_allocated(30123).await);
 }
 
+/// A host app awaiting its startup retirement takes no claim in the
+/// allocator (#2601), but its process may still listen on its port. The
+/// perimeter keeps that port closed to outsiders until the retirement has
+/// confirmed the exit (#2537).
+#[tokio::test]
+async fn a_retiring_host_app_keeps_its_port_in_the_perimeter_until_retired() {
+    let (agent, _tx, _shutdown, _grill) = test_agent_with_grill();
+    let spec = retiring_launch_spec("default__api-0", "api", true);
+    // Inside the test agent's port_range, 30000 to 31000.
+    agent.hold_retiring_port(30123, &spec).await.unwrap();
+    assert!(!agent.supervisor.port_allocator.is_allocated(30123).await);
+    assert!(agent.published_ports.wanted().await.contains(&30123));
+
+    agent.release_retiring_port(30123, &spec).await.unwrap();
+    assert!(!agent.published_ports.wanted().await.contains(&30123));
+}
+
 /// Two different host apps recorded on one port can't both run: the one
 /// adopted second is stopped and retired, and Bun starts.
 #[tokio::test]
@@ -12391,7 +14296,7 @@ async fn rolling_redeploy_never_drops_below_target_availability() {
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
 
     let config = Config::parse(
-            "[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 1\n\n[app.web.deploy]\nmax_unavailable = 1\ndrain_timeout = \"1s\"\n",
+            &listening("[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 1\n\n[app.web.deploy]\nmax_unavailable = 1\ndrain_timeout = \"1s\"\n",)
         )
         .unwrap();
 
@@ -12447,7 +14352,7 @@ async fn rolling_redeploy_honours_max_surge() {
 
     // 3 replicas, default max_surge = 1, max_unavailable = 0.
     let config = Config::parse(
-            "[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 3\n\n[app.web.deploy]\nmax_surge = 1\nmax_unavailable = 0\ndrain_timeout = \"0s\"\n",
+            &listening("[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 3\n\n[app.web.deploy]\nmax_surge = 1\nmax_unavailable = 0\ndrain_timeout = \"0s\"\n",)
         )
         .unwrap();
 
@@ -12495,7 +14400,7 @@ async fn rolling_redeploy_honours_zero_surge() {
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
 
     let config = Config::parse(
-            "[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 2\n\n[app.web.deploy]\nmax_surge = 0\nmax_unavailable = 1\ndrain_timeout = \"0s\"\n",
+            &listening("[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 2\n\n[app.web.deploy]\nmax_surge = 0\nmax_unavailable = 1\ndrain_timeout = \"0s\"\n",)
         )
         .unwrap();
 
@@ -12721,6 +14626,7 @@ fn register_fault(
     agent
         .fault_registry
         .insert(&crate::smoker::types::FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type,
@@ -12749,6 +14655,7 @@ async fn dns_fault_refuses_unknown_namespace_or_instance_scope_without_recording
                 replica_evidence: None,
                 injection: None,
                 request: crate::smoker::types::FaultRequest {
+                    author: None,
                     workload: Default::default(),
                     task_index: None,
                     fault_type: crate::smoker::types::FaultType::DnsNxdomain,
@@ -12781,6 +14688,7 @@ async fn workload_fault_without_a_namespace_is_refused_before_recording() {
             replica_evidence: None,
             injection: None,
             request: crate::smoker::types::FaultRequest {
+                author: None,
                 workload: Default::default(),
                 task_index: None,
                 fault_type: crate::smoker::types::FaultType::Pause,
@@ -12847,6 +14755,7 @@ async fn dns_fault_keeps_its_namespace_and_each_owner_until_clear() {
                 replica_evidence: None,
                 injection: None,
                 request: crate::smoker::types::FaultRequest {
+                    author: None,
                     workload: Default::default(),
                     task_index: None,
                     fault_type: crate::smoker::types::FaultType::DnsNxdomain,
@@ -12898,6 +14807,7 @@ async fn node_fault_fence_reverses_before_acknowledging_and_blocks_late_activati
     };
     let (mut agent, gate, _) = test_cluster_fault_agent().await;
     let request = FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::NodeKill {
@@ -12979,6 +14889,7 @@ async fn clearing_a_reserved_node_fault_reports_its_reservation_until_fenced() {
     };
     let (mut agent, gate, _) = test_cluster_fault_agent().await;
     let request = FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::NodeKill {
@@ -13128,9 +15039,10 @@ async fn expired_fault_records_fault_expired() {
         .expect("expiry is in the event ring");
     assert_eq!(expired.principal.as_deref(), Some("system"));
     assert_eq!(expired.details.get("fault_id"), Some(&rule.id.to_string()));
+    // A hang guard: the failure is a record that never lands (#2955).
     // The agent loop doesn't wait for the disk, so the durable copy lands
     // shortly after.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let filter = crate::bun::audit::AuditFilter {
             action: Some("fault.expired".to_string()),
@@ -13335,9 +15247,12 @@ async fn clearing_a_pause_resumes_the_process() {
     let (mut agent, _tx, _shutdown) = test_agent();
     agent.reverse_fault(&rule).await;
 
-    // Bounded observable wait: poll waitpid until the resumed child exits.
+    // Poll waitpid until the resumed child exits. A frozen child never
+    // does, so the 30 s bound only catches that; a busy host can take more
+    // than a second to schedule it (#2955).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut exited = false;
-    for _ in 0..200 {
+    while std::time::Instant::now() < deadline {
         match waitpid(nix_pid, Some(WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) => {
                 exited = true;
@@ -13376,8 +15291,10 @@ async fn kill_all_is_refused_for_the_last_replica_without_a_cluster() {
     let (mut agent, _tx, _shutdown, _grill) = test_agent_with_grill();
 
     // One running replica of "web".
-    let config =
-        Config::parse("[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 1\n").unwrap();
+    let config = Config::parse(&listening(
+        "[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 1\n",
+    ))
+    .unwrap();
     let (ev_tx, mut ev_rx) = mpsc::channel(64);
     agent.deploy(config, &ev_tx).await;
     drop(ev_tx);
@@ -13386,6 +15303,7 @@ async fn kill_all_is_refused_for_the_last_replica_without_a_cluster() {
     // `--count 0` means "all replicas"; killing all of a single-replica
     // service leaves zero survivors.
     let request = crate::smoker::types::FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: crate::smoker::types::FaultType::Kill { count: 0 },
@@ -13412,19 +15330,71 @@ async fn kill_all_is_refused_for_the_last_replica_without_a_cluster() {
     ));
 }
 
-/// Z2.1: a routed kill of the only replica this node holds is judged
-/// against the cluster-wide count the API gathered, not the local one.
+/// #2833: with no cluster, the refusal the agent itself gives names the
+/// recent kill on its own fault list that still counts a replica as out.
 #[tokio::test]
-async fn cluster_replica_evidence_replaces_the_local_count() {
+async fn a_local_replica_refusal_names_the_recent_kill() {
     let (mut agent, _tx, _shutdown, _grill) = test_agent_with_grill();
-    let config =
-        Config::parse("[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 1\n").unwrap();
+    let config = Config::parse(&listening(
+        "[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 2\n",
+    ))
+    .unwrap();
     let (ev_tx, mut ev_rx) = mpsc::channel(64);
     agent.deploy(config, &ev_tx).await;
     drop(ev_tx);
     while ev_rx.recv().await.is_some() {}
 
     let request = crate::smoker::types::FaultRequest {
+        author: None,
+        workload: Default::default(),
+        task_index: None,
+        fault_type: crate::smoker::types::FaultType::Kill { count: 1 },
+        target_service: "web".into(),
+        namespace: Some("default".into()),
+        target_instance: Some("default/web-0".into()),
+        target_node: None,
+        duration: std::time::Duration::from_secs(30),
+        injected_by: "test".into(),
+        reason: None,
+        include_leader: false,
+        override_safety: false,
+        acknowledged: false,
+    };
+    let first = agent.fault_registry.insert(&request);
+
+    let second = crate::smoker::types::FaultRequest {
+        target_instance: Some("default/web-1".into()),
+        ..request
+    };
+    let context = agent.build_safety_context(&second, None).await;
+    let check = crate::smoker::safety::evaluate_safety(&second, &context);
+    let refusal = check
+        .violation
+        .expect("the second kill is refused")
+        .to_string();
+    assert!(
+        refusal.contains(&format!("fault {} killed default/web-0", first.id.0)),
+        "{refusal}"
+    );
+    assert!(refusal.contains("until it settles in"), "{refusal}");
+}
+
+/// Z2.1: a routed kill of the only replica this node holds is judged
+/// against the cluster-wide count the API gathered, not the local one.
+#[tokio::test]
+async fn cluster_replica_evidence_replaces_the_local_count() {
+    let (mut agent, _tx, _shutdown, _grill) = test_agent_with_grill();
+    let config = Config::parse(&listening(
+        "[app.web]\nimage = \"web:v1\"\nport = 8080\nreplicas = 1\n",
+    ))
+    .unwrap();
+    let (ev_tx, mut ev_rx) = mpsc::channel(64);
+    agent.deploy(config, &ev_tx).await;
+    drop(ev_tx);
+    while ev_rx.recv().await.is_some() {}
+
+    let request = crate::smoker::types::FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: crate::smoker::types::FaultType::Kill { count: 1 },
@@ -13471,9 +15441,13 @@ async fn application_restart_retires_predecessor_artifacts_before_successor_crea
     let task = tokio::spawn(async move {
         agent.drive_pending_restarts_to_completion().await;
     });
-    tokio::time::timeout(std::time::Duration::from_secs(5), grill.wait_for_creates(1))
-        .await
-        .unwrap();
+    // Creates are held until released: a hang guard only (#2955).
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        grill.wait_for_creates(1),
+    )
+    .await
+    .unwrap();
     let predecessor_record_retired = !record.exists();
     let logical_identity_retained = identity.join("old-generation").exists();
     let successor_identity_prepared = identity.is_dir();
@@ -13554,9 +15528,9 @@ async fn rollout_generations_have_independent_cgroup_paths() {
             .linux
             .cgroups_path
             .clone();
-        let replacement = Config::parse(&format!(
+        let replacement = Config::parse(&listening(&format!(
             "[app.web]\nimage = 'web:v2'\nport = 8080\n[app.web.deploy]\nstrategy = '{strategy}'\n"
-        ))
+        )))
         .unwrap();
         expect_complete(&drain_deploy(&mut agent, replacement).await);
         let current = agent.supervisor.list_instances()[0]
@@ -13734,7 +15708,7 @@ async fn a_lapsed_view_lease_keeps_local_backends_until_the_leader_answers() {
         "another node's backend stops"
     );
     assert_eq!(agent.consumer_owner().unwrap().phase, ConsumerPhase::Active);
-    let routes = agent.routing_table.read().await.list_routes();
+    let routes = agent.routing_table.read().await.list_routes(None);
     assert!(routes.iter().all(|route| route.healthy_backends == 0));
     assert!(
         matches!(
@@ -14165,7 +16139,14 @@ async fn durable_consumer_local_change_keeps_the_published_view() {
         published,
         "a local change blanked DNS and ingress"
     );
-    assert!(!agent.routing_table.read().await.list_routes().is_empty());
+    assert!(
+        !agent
+            .routing_table
+            .read()
+            .await
+            .list_routes(None)
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -14344,7 +16325,7 @@ async fn failed_rollout_finalisation_keeps_the_reservation_retirement_needs() {
         .await
         .unwrap();
 
-    let spec = Config::parse("[app.remote]\nimage = 'test:v1'\nport = 8080\n")
+    let spec = Config::parse(&listening("[app.remote]\nimage = 'test:v1'\nport = 8080\n"))
         .unwrap()
         .app
         .remove("remote")
@@ -14376,6 +16357,181 @@ async fn failed_rollout_finalisation_keeps_the_reservation_retirement_needs() {
         .remove_backend(&service, &replacement.0)
         .unwrap();
     agent.retire_discovery_service(&service).await.unwrap();
+}
+
+/// Ask the loop to register `default/remote` on `port`, as a fresh deploy
+/// does.
+async fn register_remote(
+    agent: &mut BunAgent<MockGrill>,
+    port: u16,
+    firewall: Option<Vec<String>>,
+) -> Result<(), BunError> {
+    let (reply, result) = oneshot::channel();
+    agent
+        .handle_deploy_op(DeployOp::RegisterServiceApp {
+            app_name: "remote".into(),
+            namespace: "default".into(),
+            port,
+            firewall,
+            reply,
+        })
+        .await;
+    result.await.unwrap()
+}
+
+/// #3162 review: a fresh deploy may take a service this node still has
+/// registered as its own, but in a cluster only while the council's
+/// committed allocation still names it, at the same port and VIP. One the
+/// council withdrew, or allocated again under another VIP, isn't this
+/// deploy's: it goes through the checks a registration makes.
+#[tokio::test]
+async fn a_clustered_fresh_deploy_reuses_a_leftover_service_only_under_its_committed_vip() {
+    let service = crate::onion::service_id::ServiceId::new("default", "remote");
+
+    // Same allocation: the leftover is reused.
+    let (mut agent, _root, _catalog) = clustered_allocation_fixture().await;
+    register_remote(&mut agent, 8080, None).await.unwrap();
+    register_remote(&mut agent, 8080, None).await.unwrap();
+
+    // The council withdrew the allocation: no reuse, and no launch.
+    let (mut agent, _root, _catalog) = clustered_allocation_fixture().await;
+    register_remote(&mut agent, 8080, None).await.unwrap();
+    agent
+        .synchronise_consumer(2, Default::default(), vec![], vec![])
+        .await
+        .unwrap();
+    assert!(
+        register_remote(&mut agent, 8080, None).await.is_err(),
+        "reused a service the council no longer allocates"
+    );
+
+    // Allocated again under another VIP: never served under the old one.
+    let (mut agent, _root, catalog) = clustered_allocation_fixture().await;
+    register_remote(&mut agent, 8080, None).await.unwrap();
+    let stale = agent.service_map.resolve(&service).unwrap().vip;
+    let (mut moved, ingress) = (catalog.clone(), cluster_publication_fixture().1);
+    let new_vip = crate::onion::vip::VirtualIP("127.128.43.43".parse().unwrap());
+    assert_ne!(new_vip, stale);
+    moved.services.get_mut("default__remote").unwrap().vip = new_vip;
+    agent
+        .synchronise_consumer(2, moved, ingress, vec![])
+        .await
+        .unwrap();
+    let registered = register_remote(&mut agent, 8080, None).await;
+    assert!(
+        registered.is_err() || agent.service_map.resolve(&service).unwrap().vip == new_vip,
+        "reused the service under its stale VIP: {registered:?}"
+    );
+}
+
+/// #3162 review: a leftover service at another port or firewall isn't
+/// this deploy's, so the registration refuses it as it always did; the
+/// fresh deploy releases an empty one before it gets here.
+#[tokio::test]
+async fn a_fresh_deploy_never_reuses_a_service_with_another_port_or_firewall() {
+    let (mut agent, _, _) = test_agent();
+    register_remote(&mut agent, 8080, None).await.unwrap();
+    assert!(register_remote(&mut agent, 8081, None).await.is_err());
+    let firewall = Some(vec!["default".to_string()]);
+    assert!(register_remote(&mut agent, 8080, firewall).await.is_err());
+}
+
+/// #3162 review, round 2: a release can stop halfway. Its two journal
+/// writes can each outlast a turn, and an instance appearing between asks
+/// ends it early, with the journal at `Withdrawn` (or the allocation's
+/// removal in flight) and the entry still in the service map. Such a
+/// service is on its way out, never a fresh deploy's to reuse: the
+/// registration refuses, and the next fresh deploy's release finishes it.
+#[tokio::test]
+async fn a_fresh_deploy_never_reuses_a_service_whose_release_has_begun() {
+    let service = crate::onion::service_id::ServiceId::new("default", "remote");
+
+    let (mut agent, _root, _catalog) = clustered_allocation_fixture().await;
+    register_remote(&mut agent, 8080, None).await.unwrap();
+    agent
+        .write_discovery_inventory(
+            &service,
+            |next| {
+                for owner in &mut next.services {
+                    if owner.entry.namespace == "default" && owner.entry.app_name == "remote" {
+                        owner.phase = crate::bun::discovery_owners::ServicePhase::Withdrawn;
+                    }
+                }
+            },
+            None,
+            super::discovery_ownership::WriteOwner::ConsumerStep,
+        )
+        .await
+        .unwrap();
+    assert!(
+        register_remote(&mut agent, 8080, None).await.is_err(),
+        "reused a service the journal records as withdrawn"
+    );
+
+    let (mut agent, _root, _catalog) = clustered_allocation_fixture().await;
+    register_remote(&mut agent, 8080, None).await.unwrap();
+    agent.retired_discovery_services.insert(service.clone());
+    assert!(
+        register_remote(&mut agent, 8080, None).await.is_err(),
+        "reused a service whose allocation's removal is in flight"
+    );
+}
+
+/// #3162 review, round 2: a replica waiting on other nodes to confirm its
+/// retirement is still the app's on this node, so its service stays; once
+/// it's gone, the release runs.
+#[tokio::test]
+async fn releasing_an_empty_service_waits_for_a_deferred_retirement() {
+    let (mut agent, _, _, _grill) = test_agent_with_grill();
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = InstanceId(live_web_ids(&agent)[0].clone());
+    let service = crate::onion::service_id::ServiceId::new("default", "web");
+    // Withdrawn locally, as a deferred retirement is; only other nodes'
+    // confirmations are outstanding.
+    agent.service_map.remove_backend(&service, &id.0).unwrap();
+    agent.deferred_retirements.insert(id.clone());
+
+    let (reply, result) = oneshot::channel();
+    agent
+        .handle_deploy_op(DeployOp::ReleaseEmptyService {
+            app_name: "web".into(),
+            namespace: "default".into(),
+            reply,
+        })
+        .await;
+    result.await.unwrap().unwrap();
+    assert!(
+        agent.service_map.resolve(&service).is_some(),
+        "released the service under a deferred retirement"
+    );
+
+    agent.deferred_retirements.remove(&id);
+    agent.supervisor.retire_instance(&id).await;
+    let (reply, result) = oneshot::channel();
+    agent
+        .handle_deploy_op(DeployOp::ReleaseEmptyService {
+            app_name: "web".into(),
+            namespace: "default".into(),
+            reply,
+        })
+        .await;
+    result.await.unwrap().unwrap();
+    assert!(agent.service_map.resolve(&service).is_none());
+}
+
+/// #3162 review: a leftover service that still lists a backend isn't
+/// empty, so a fresh deploy doesn't inherit it; the registration refuses
+/// as it always did.
+#[tokio::test]
+async fn a_fresh_deploy_never_reuses_a_service_that_still_lists_a_backend() {
+    let (mut agent, _, _) = test_agent();
+    register_remote(&mut agent, 8080, None).await.unwrap();
+    let service = crate::onion::service_id::ServiceId::new("default", "remote");
+    let gone = InstanceId("default__remote-0".into());
+    let backend = agent.local_backend(&gone, &service, None, 30002, true);
+    agent.service_map.add_backend(&service, backend).unwrap();
+
+    assert!(register_remote(&mut agent, 8080, None).await.is_err());
 }
 
 /// Run `config` through the loop's own deploy admission, as the reconciler
@@ -14432,7 +16588,7 @@ async fn reapplied_under_a_new_vip() -> (
     let (_, ingress) = cluster_publication_fixture();
 
     let placed = catalog
-        .reconcile([remote_entry(), (web.clone(), 8080, vec![])])
+        .reconcile([remote_entry(), (web.clone(), listening_port(), vec![])])
         .unwrap();
     let old_vip = placed.resolve(&web).unwrap().vip;
     agent
@@ -14497,7 +16653,7 @@ async fn reapplied_under_a_new_vip() -> (
     // `relish apply`, straight back: the old VIP is still reserved.
     let reapplied = deleted
         .reconcile_reserving(
-            [remote_entry(), (web.clone(), 8080, vec![])],
+            [remote_entry(), (web.clone(), listening_port(), vec![])],
             [old_vip, remote.vip],
         )
         .unwrap();
@@ -14698,7 +16854,8 @@ async fn a_reservation_without_instances_supersedes_nothing() {
         .synchronise_consumer(2, moved, ingress, vec![])
         .await
         .unwrap();
-    let config = Config::parse("[app.remote]\nimage = 'test:v1'\nport = 8080\n").unwrap();
+    let config =
+        Config::parse(&listening("[app.remote]\nimage = 'test:v1'\nport = 8080\n")).unwrap();
     assert_eq!(agent.superseded_target(&config), None);
 }
 
@@ -14803,7 +16960,7 @@ async fn deploy_before_its_committed_allocation_leaves_nothing_for_the_retry() {
             ),
             (
                 crate::onion::service_id::ServiceId::new("default", "web"),
-                8080,
+                listening_port(),
                 vec![],
             ),
         ])
@@ -14850,7 +17007,7 @@ async fn consumer_web_fixture() -> (
                     remote.port,
                     remote.backends.clone(),
                 ),
-                (web.clone(), 8080, backends),
+                (web.clone(), listening_port(), backends),
             ])
             .unwrap()
     };
@@ -15049,8 +17206,9 @@ async fn refused_reference_record_hands_the_runtime_hold_back() {
         agent.discovery_ownership,
         DiscoveryOwnership::Ready(_)
     ));
+    // A hang guard: the failure is a hold that's never handed back (#2955).
     // The hand-back runs in a task; nothing on the loop waits for it.
-    let handed_back = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let handed_back = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while grill
             .network_reference(&reference.instance_id)
             .await
@@ -15319,8 +17477,10 @@ fn provision_op(instance: &str) -> (DeployOp, oneshot::Receiver<()>) {
 async fn follower_csr_to_a_silent_leader_does_not_hold_the_command_loop() {
     let mut agent = follower_agent(true).await;
     let (op, mut answered) = provision_op("default__web-0");
+    // The CSR's own limit is 10 s, so a loop that ran it inline takes 10 s; 5
+    // s tells the two apart with room for a busy host (#2955).
     tokio::time::timeout(
-        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(5),
         agent.handle_deploy_op(op),
     )
     .await
@@ -15349,7 +17509,9 @@ async fn identity_rotation_does_not_wait_for_the_leader() {
     let id = agent.supervisor.list_instances()[0].id.clone();
     agent.supervisor.get_instance_mut(&id).unwrap().identity = None;
     agent.identity_retry_ticks = IDENTITY_RETRY_TICKS - 1;
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+    // The CSR's own limit is 10 s; 5 s tells a tick that waits from one that
+    // doesn't, with room for a busy host (#2955).
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
         agent.check_identity_rotation(None);
     })
     .await
@@ -15471,6 +17633,98 @@ async fn missing_identity_is_retried_before_the_first_healthy_probe() {
         "the rotation tick didn't retry the identity of a replica awaiting its first healthy probe"
     );
     agent.abandon_identity_signings();
+}
+
+/// #3005: a rolling replacement waits in `Starting` until its health check
+/// passes. The rotation tick retried a missing identity only from
+/// HealthWait onwards, so a replacement whose deploy-time signing failed
+/// was never retried, and an app that reads its certificate before it
+/// listens never answered its health check.
+#[tokio::test]
+async fn missing_identity_is_retried_for_a_starting_replacement() {
+    let mut agent = follower_agent(false).await;
+    let volumes = tempfile::tempdir().unwrap();
+    agent.set_volumes_dir(volumes.path().to_path_buf());
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    while let Some(outcome) = agent.identity_signing_tasks.join_next_with_id().await {
+        agent.finish_identity_provision(outcome).await;
+    }
+    let id = agent.supervisor.list_instances()[0].id.clone();
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    instance.state = ContainerState::Starting;
+    assert!(instance.identity.is_none());
+
+    agent.identity_retry_ticks = IDENTITY_RETRY_TICKS - 1;
+    agent.check_identity_rotation(None);
+    assert_eq!(
+        agent.identity_signings.len(),
+        1,
+        "the rotation tick didn't retry the identity of a starting replacement"
+    );
+    agent.abandon_identity_signings();
+}
+
+/// Stands in for an mTLS app that waits for its certificate before it
+/// listens: answers 200 once some instance other than `default__web-0`
+/// has a `cert.pem` in its identity directory, and 503 until then.
+async fn spawn_identity_gated_responder(volumes: std::path::PathBuf) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            let replacement_has_cert = identity_dir_names(&volumes)
+                .iter()
+                .filter(|name| name.as_str() != "default__web-0")
+                .any(|name| {
+                    crate::sesame::identity::instance_identity_dir(&volumes, name)
+                        .join("cert.pem")
+                        .exists()
+                });
+            let status = if replacement_has_cert { 200 } else { 503 };
+            let response = format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n");
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes()).await;
+        }
+    });
+    port
+}
+
+/// #3005: a replacement got its workload identity only after it passed
+/// its health check. An app that waits for `cert.pem` before it answers
+/// (the documented mTLS pattern) never passed, so every rolling and
+/// blue-green update of it rolled back. The identity now comes first, as
+/// on the fresh path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacement_that_needs_its_certificate_to_be_healthy_is_rolled_out() {
+    let ikm = [7u8; 32];
+    let hierarchy = crate::sesame::ca::generate_ca_hierarchy("default", &ikm).unwrap();
+    let council = signing_leader_council(&hierarchy, ikm).await;
+    for strategy in ["rolling", "blue-green"] {
+        let mut agent = agent_with_council(council.clone());
+        let volumes = tempfile::tempdir().unwrap();
+        agent.set_volumes_dir(volumes.path().to_path_buf());
+        let port = spawn_identity_gated_responder(volumes.path().to_path_buf()).await;
+
+        expect_complete(&drain_deploy(&mut agent, no_health_config(port)).await);
+        let events = drain_deploy(&mut agent, health_gated_config(port, strategy)).await;
+        expect_complete(&events);
+
+        let ids: Vec<String> = agent
+            .supervisor
+            .list_instances()
+            .iter()
+            .map(|instance| instance.id.0.clone())
+            .collect();
+        assert!(
+            !ids.contains(&"default__web-0".to_string()),
+            "{strategy}: the replacement didn't take over: {ids:?}"
+        );
+        agent.abandon_identity_signings();
+    }
 }
 
 /// #2758: once a Workload CA rotation is finalised, a running workload's
@@ -15887,7 +18141,10 @@ async fn signed_identity_is_stored_only_for_a_live_instance() {
 #[tokio::test]
 async fn status_answers_promptly_when_one_instance_holds_its_runtime_lock() {
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
-    let config = Config::parse("[app.web]\nimage = 'web:v1'\nport = 8080\nreplicas = 3\n").unwrap();
+    let config = Config::parse(&listening(
+        "[app.web]\nimage = 'web:v1'\nport = 8080\nreplicas = 3\n",
+    ))
+    .unwrap();
     expect_complete(&drain_deploy(&mut agent, config).await);
     grill.set_pid(4242);
     let slow = InstanceId("default__web-1".into());
@@ -15905,7 +18162,7 @@ async fn status_answers_promptly_when_one_instance_holds_its_runtime_lock() {
         if status.id == slow.0 {
             assert!(status.runtime_unknown, "{status:?}");
             assert_eq!(status.pid, None);
-            assert_eq!(status.state, "running", "known state was dropped");
+            assert_eq!(status.state, "ready", "known state was dropped");
         } else {
             assert!(!status.runtime_unknown, "{status:?}");
             assert_eq!(status.pid, Some(4242));
@@ -15918,11 +18175,17 @@ async fn status_answers_promptly_when_one_instance_holds_its_runtime_lock() {
 #[tokio::test]
 async fn busy_instances_share_one_status_deadline() {
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
-    let config = Config::parse("[app.web]\nimage = 'web:v1'\nport = 8080\nreplicas = 6\n").unwrap();
+    let config = Config::parse(&listening(
+        "[app.web]\nimage = 'web:v1'\nport = 8080\nreplicas = 6\n",
+    ))
+    .unwrap();
     expect_complete(&drain_deploy(&mut agent, config).await);
     grill.set_pid_delay(Some(std::time::Duration::from_secs(30)));
 
-    let started = std::time::Instant::now();
+    // Paused from here, so the reads and the deadline run on the test's
+    // clock and a slow host can't stretch the answer (#2955).
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
     let statuses = agent.get_status().await;
     let took = started.elapsed();
 
@@ -15941,7 +18204,7 @@ fn runtime_unknown_is_serialised_only_when_set() {
         id: "default__web-0".into(),
         app_name: "web".into(),
         namespace: "default".into(),
-        state: "running".into(),
+        state: "ready".into(),
         restart_count: 0,
         host_port: None,
         exit_code: None,
@@ -15953,6 +18216,8 @@ fn runtime_unknown_is_serialised_only_when_set() {
         data_on_node: false,
         sidecars: Vec::new(),
         reason: None,
+        health: None,
+        runtime_state: None,
     };
     let plain = serde_json::to_value(&status).unwrap();
     assert!(plain.get("runtime_unknown").is_none(), "{plain}");
@@ -15977,7 +18242,10 @@ async fn adopted_instances_that_run_their_placement_are_recognised() {
     agent.set_records_dir(records.clone());
     agent.set_volumes_dir(directory.path().join("volumes"));
     grill.set_pid(std::process::id());
-    let config = Config::parse("[app.web]\nimage = 'web:v1'\nport = 8080\nreplicas = 2\n").unwrap();
+    let config = Config::parse(&listening(
+        "[app.web]\nimage = 'web:v1'\nport = 8080\nreplicas = 2\n",
+    ))
+    .unwrap();
     let placed = config.app["web"].clone();
     expect_complete(&drain_deploy(&mut agent, config).await);
     let ids: Vec<InstanceId> = agent
@@ -16025,7 +18293,10 @@ async fn adopted_instances_that_run_their_placement_are_recognised() {
     assert!(replacement.adopted_instances_match("web", "default", &placed));
 
     // Once this agent deploys the app itself, adoption says nothing more.
-    let config = Config::parse("[app.web]\nimage = 'web:v1'\nport = 8080\nreplicas = 2\n").unwrap();
+    let config = Config::parse(&listening(
+        "[app.web]\nimage = 'web:v1'\nport = 8080\nreplicas = 2\n",
+    ))
+    .unwrap();
     expect_complete(&drain_deploy(&mut replacement, config).await);
     assert!(!replacement.adopted_instances_match("web", "default", &placed));
 }
@@ -16201,7 +18472,7 @@ async fn deploy_history_spans_the_time_the_deploy_took() {
         }
         let before = history.read().await.entries().len();
         let began = std::time::Instant::now();
-        let events = send_deploy(&tx, Config::parse(config).unwrap()).await;
+        let events = send_deploy(&tx, Config::parse(&listening(config)).unwrap()).await;
         let took = began.elapsed();
         if failing.is_none() {
             expect_complete(&events);
@@ -16263,4 +18534,37 @@ async fn a_host_apps_local_backend_follows_the_instance_not_the_new_spec() {
         (backend.node_ip, backend.host_port),
         (std::net::Ipv4Addr::LOCALHOST, 8080)
     );
+}
+
+/// #3102: a host workload the runtime killed because its process owner
+/// died is recorded as an `orphaned-workload` event once startup adoption
+/// is done, naming the instance and the outcome, and only once.
+#[tokio::test]
+async fn adoption_records_an_event_for_each_orphan_the_runtime_stopped() {
+    let (mut agent, _commands, _shutdown, grill) = test_agent_with_grill();
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    grill.report_orphan_stop(crate::grill::OrphanStop {
+        instance: InstanceId("default__web-0".into()),
+        process_group: 4242,
+        graceful: true,
+        outcome: crate::grill::OrphanOutcome::Killed {
+            cgroup: "/sys/fs/cgroup/reliaburger/default/web/0".into(),
+        },
+    });
+
+    agent.adopt_recorded_instances().await.unwrap();
+    // A later turn finds nothing new to record.
+    agent.record_orphan_stops().await;
+
+    let recorded = events.read().await.recent(100, None, None);
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    let event = &recorded[0];
+    assert_eq!(event.kind, crate::bun::events::EventKind::OrphanedWorkload);
+    assert_eq!(event.severity, crate::bun::events::EventSeverity::Warning);
+    assert_eq!(event.app.as_deref(), Some("web"));
+    assert_eq!(event.details["instance"], "default__web-0");
+    assert_eq!(event.details["outcome"], "killed");
 }

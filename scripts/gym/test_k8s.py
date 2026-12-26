@@ -28,6 +28,10 @@ import shim
 import solvers
 from test_gym import FakeCluster
 
+# The module's tests share one temporary directory, removed when they
+# finish (#3039).
+from module_tmp import setUpModule, tearDownModule  # noqa: E402,F401
+
 GYM_DIR = Path(__file__).resolve().parent
 FIXTURES = GYM_DIR / "fixtures"
 LAB = GYM_DIR / "k8s" / "lab.sh"
@@ -112,7 +116,7 @@ class Scenarios(unittest.TestCase):
         self.assertEqual(
             set(RELIABURGER) - set(K8S),
             {"health-restart", "planted-logs-since", "release-drift", "propose-rollback",
-             "proposal-guardrail", "two-agents", "stale-proposal"},
+             "proposal-guardrail", "two-agents", "stale-proposal", "propose-clear-faults"},
         )
         self.assertTrue(all(s.platform == "k8s" and s.ported for s in K8S.values()))
         self.assertTrue(all(s.platform == "reliaburger" for s in RELIABURGER.values()))

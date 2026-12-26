@@ -21,12 +21,14 @@ import time
 import urllib.error
 import urllib.request
 import job_soak as jobs
+import leased_ports
 import job_soak_inventory as inventory
 
 
 def port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1",0)); return sock.getsockname()[1]
+    # Leased, not from bind(0): Bun binds it later, and a released port can
+    # be another process's by then (#3030).
+    return leased_ports.lease_port()
 
 
 class API:
@@ -118,12 +120,12 @@ def main():
             api.request("POST","/v1/apply",app,raw=True)
             for _ in range(60):
                 status=api.request("GET","/v1/status")
-                if any(v["app_name"]=="soak-identity" and v["state"]=="running" for v in status): break
+                if any(v["app_name"]=="soak-identity" and v["state"]=="ready" for v in status): break
                 time.sleep(1)
             else:
                 jobs.atomic(root/"startup-status.json",status)
                 raise RuntimeError("fixture app did not start: "+json.dumps(status))
-            initial_app=next(v["id"] for v in status if v["app_name"]=="soak-identity" and v["state"]=="running")
+            initial_app=next(v["id"] for v in status if v["app_name"]=="soak-identity" and v["state"]=="ready")
             image=root/"images/rootfs/public.ecr.aws/docker/library/busybox"/jobs.IMAGE.split("@")[1].replace(":","%3A")
             files=sorted(image.glob("gen-*/bin/busybox"))
             if not files or len({hashlib.sha256(f.read_bytes()).hexdigest() for f in files})!=1:
@@ -134,7 +136,7 @@ def main():
             app_identity=None
             for _ in range(60):
                 status=api.request("GET","/v1/status")
-                running=[v for v in status if v["app_name"]=="soak-identity" and v["state"]=="running"]
+                running=[v for v in status if v["app_name"]=="soak-identity" and v["state"]=="ready"]
                 if len(running)==1 and running[0]["id"]!=initial_app:
                     app_identity=running[0]["id"]; break
                 time.sleep(1)
@@ -158,7 +160,7 @@ def main():
                         mode,cover=named[value["name"]]; campaign.state["coverage"][mode][cover]=True
                 status=api.request("GET","/v1/status")
                 app_rows=[v for v in status if v["app_name"]=="soak-identity"]
-                if len(app_rows)!=1 or app_rows[0]["state"]!="running":
+                if len(app_rows)!=1 or app_rows[0]["state"]!="ready":
                     raise RuntimeError("app stopped while jobs ran")
                 identity=app_rows[0]["id"]
                 if app_identity is None: app_identity=identity

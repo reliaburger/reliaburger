@@ -130,12 +130,7 @@ struct AuditEntry {
 impl From<&AuditRecord> for AuditEntry {
     fn from(record: &AuditRecord) -> Self {
         let mut record = record.clone();
-        let author_text = take_author_text(
-            Some(&record.action),
-            &mut record.details,
-            record.app.as_deref(),
-            record.namespace.as_deref(),
-        );
+        let author_text = take_author_text(Some(&record.action), &mut record.details);
         AuditEntry {
             record,
             author_text,
@@ -169,11 +164,24 @@ impl fmt::Display for AuditReport {
                 ),
                 record.source_address.as_deref().unwrap_or("-"),
             )?;
+            if let Some(note) = forwarding_note(&record.details) {
+                write!(f, "\n    {note}")?;
+            }
             if let Some(note) = proposal_note(&record.details) {
                 write!(f, "\n    {note}")?;
             }
         }
         Ok(())
+    }
+}
+
+/// The line under a record of a request a follower forwarded to the leader,
+/// which recorded it once for both (#3143).
+fn forwarding_note(details: &BTreeMap<String, String>) -> Option<String> {
+    let from = details.get("forwarded_from")?;
+    match details.get("forwarded_to") {
+        Some(to) => Some(format!("forwarded by {from} to {to}")),
+        None => Some(format!("forwarded by {from}")),
     }
 }
 
@@ -320,6 +328,28 @@ mod tests {
         })
         .to_string();
         insta::assert_snapshot!(table);
+    }
+
+    /// #3143: a request a follower forwarded to the leader is one record,
+    /// made on the leader, and the table says which node it came through.
+    #[test]
+    fn a_forwarded_record_says_which_node_passed_it_on() {
+        let mut forwarded = record();
+        forwarded.node = Some("node-1".to_string());
+        forwarded.details.extend([
+            ("forwarded_from".to_string(), "node-2".to_string()),
+            ("forwarded_to".to_string(), "node-1".to_string()),
+        ]);
+        let table = AuditReport(AuditListing {
+            records: vec![forwarded, record()],
+            warnings: Vec::new(),
+        })
+        .to_string();
+        assert!(
+            table.contains("\n    forwarded by node-2 to node-1"),
+            "{table}"
+        );
+        assert_eq!(table.matches("forwarded by").count(), 1, "{table}");
     }
 
     /// #1682's design: an app record a proposal's apply wrote says which

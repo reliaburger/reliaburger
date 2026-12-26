@@ -1,0 +1,5 @@
+total 4
+drwxr-xr-x 1 root       root       124 Dec 24 21:38 .
+drwxr-xr-x 1 root       root        16 Dec 24 21:36 ..
+drwxr-xr-x 1 2000000000 2000000000  24 Dec 24 21:36 data.move-tombstone-m1-e0
+-rw-r--r-- 1 root       root       167 Dec 24 21:36 data.move-tombstone-m1-e0.volume.json

@@ -16,23 +16,26 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::cluster::cordon::CordonReason;
+
 pub mod verdict;
 
 /// The most entries any summary list carries (the worst apps, the busiest
 /// nodes). The summary is counts; `relish apps` and `relish nodes` list.
 pub const SUMMARY_LIST_MAX: usize = 5;
 
-/// How much of the cluster a section saw.
+/// How much of the cluster a section saw: `complete`, `partial` (counts
+/// are lower bounds; `coverage` says how many answered) or `missing`
+/// (nothing could be read, and `value` is null, which never means zero).
+// `//` on the variants keeps the schema a plain enum (#2829).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
-    /// Every source answered.
+    // Every source answered.
     Complete,
-    /// Some sources answered and some didn't: counts are lower bounds and
-    /// `coverage` says how many answered.
+    // Some sources answered and some didn't.
     Partial,
-    /// Nothing could be read. The section's `value` is absent, and absent
-    /// never means zero.
+    // Nothing could be read.
     Missing,
 }
 
@@ -81,12 +84,12 @@ pub struct Section<T> {
 
 /// What every section of the summary says about itself. Each section also
 /// has a `value`: what was seen, `null` exactly when `source` is `missing`.
-///
-/// For the schema only: each section's schema refers to this one
-/// definition and adds its own `value`. It mirrors `Section`'s fields and
-/// their serde attributes, and the doc comment above is what a reader of
-/// `relish agent schema` sees.
+// For the schema only: each section's schema refers to this one
+// definition and adds its own `value`. It mirrors `Section`'s fields and
+// their serde attributes, and the doc comment above is what a reader of
+// `relish agent schema` sees.
 #[derive(JsonSchema)]
+#[schemars(transform = require_value)]
 #[allow(dead_code)] // never built; schemars reads its shape
 struct SectionHeader {
     /// Whether `value` covers the whole cluster.
@@ -100,7 +103,15 @@ struct SectionHeader {
     coverage: Option<Coverage>,
 }
 
-/// A section's schema: [`SectionHeader`] by reference, plus a `value` of
+/// Every section has a `value`, so the header requires it once rather than
+/// each section's schema saying so.
+fn require_value(schema: &mut schemars::Schema) {
+    if let Some(serde_json::Value::Array(required)) = schema.get_mut("required") {
+        required.push("value".into());
+    }
+}
+
+/// A section's schema: a reference to [`SectionHeader`], plus a `value` of
 /// `T` or `null`. Inlined where it's used, so there's no definition per
 /// section either.
 impl<T: JsonSchema> JsonSchema for Section<T> {
@@ -119,11 +130,15 @@ impl<T: JsonSchema> JsonSchema for Section<T> {
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         let header = generator.subschema_for::<SectionHeader>();
         let value = generator.subschema_for::<Option<T>>();
-        schemars::json_schema!({
-            "allOf": [header],
+        // JSON Schema 2020-12 lets `$ref` sit beside other keywords, so
+        // the reference needs no `allOf` around it.
+        let mut schema = schemars::json_schema!({
             "properties": { "value": value },
-            "required": ["value"],
-        })
+        });
+        if let Some(reference) = header.get("$ref") {
+            schema.insert("$ref".to_string(), reference.clone());
+        }
+        schema
     }
 }
 
@@ -185,9 +200,9 @@ pub struct ClusterSummary {
     pub answered_by: String,
     /// That node's build version.
     pub version: String,
-    /// Whether the caller's token is confined to some apps or namespaces.
-    /// A scoped summary counts only what the token may see, and the
-    /// cluster-wide sections it can't vouch for are `missing`.
+    /// Whether the caller's token is confined to some apps or namespaces:
+    /// then it counts only what it may see, and cluster-wide sections are
+    /// `missing`.
     pub scoped: bool,
     /// Gossip membership by state.
     pub nodes: Section<NodesSection>,
@@ -197,8 +212,7 @@ pub struct ClusterSummary {
     pub gossip: Section<GossipSection>,
     /// Which build each node runs.
     pub versions: Section<VersionsSection>,
-    /// What each node is sized for (`[resources] profile`, #2561), the
-    /// most common first, among the nodes that answered.
+    /// Nodes per `[resources] profile`, the most common first (#2561).
     #[serde(default)]
     pub profiles: Vec<ProfileCount>,
     /// What the scheduler has committed: requests, not measured load.
@@ -221,6 +235,8 @@ pub struct ClusterSummary {
     pub certs: Section<CertsSection>,
     /// GitOps sync, `None` when GitOps isn't configured.
     pub gitops: Section<GitOpsSection>,
+    /// The failover addresses and who holds each (#2109).
+    pub front_door: Section<FrontDoorSection>,
     /// Agent leases held and proposals waiting for a person.
     pub agents: Section<AgentsSection>,
 }
@@ -236,18 +252,22 @@ pub struct NodesSection {
     pub dead: u32,
     /// Nodes that left the cluster.
     pub left: u32,
-    /// Alive nodes cordoned by a bun upgrade or an OS rollout, which take
-    /// no new work.
+    /// Alive nodes the cordon record holds (taking no new work), for any
+    /// reason (#2106). The `cordoned_by_*` counts split them by reason; a
+    /// node held for two reasons counts under both.
     pub cordoned: u32,
-    /// Of those, the ones a bun upgrade cordoned.
-    #[serde(default)]
+    /// By an operator.
+    pub cordoned_by_operator: u32,
+    /// By a drain (#656).
+    pub cordoned_by_drain: u32,
+    /// By a bun upgrade.
     pub cordoned_by_upgrade: u32,
-    /// Of those, the ones an OS rollout cordoned (#2119).
-    #[serde(default)]
+    /// By an OS rollout (#2119).
     pub cordoned_by_os_rollout: u32,
-    /// Nodes with a data path at or above
-    /// [`DISK_PRESSURE_PERCENT`] full, among those whose usage sample
-    /// arrived.
+    /// By a node-drain fault.
+    pub cordoned_by_fault: u32,
+    /// Nodes with a data path at least [`DISK_PRESSURE_PERCENT`] full.
+    // Among those whose usage sample arrived.
     pub disk_pressure: u32,
 }
 
@@ -270,8 +290,7 @@ pub struct CouncilSection {
     pub quorum_ok: bool,
     /// Voters more than [`LAGGING_ENTRIES`] behind the leader's log.
     pub lagging: u32,
-    /// Leaders other serving nodes name besides `leader`: a split brain
-    /// when it isn't empty (#424).
+    /// Other leaders that serving nodes name: a split brain (#424).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub other_leaders: Vec<String>,
 }
@@ -287,12 +306,12 @@ pub struct GossipSection {
     pub members: u32,
     /// Membership updates the answering node has received since it started.
     pub updates_received: u64,
-    /// Membership updates the answering node has sent since it started.
-    /// A 0.3.4 node doesn't report it, and then it reads as 0.
+    /// Membership updates it has sent since it started.
+    // A 0.3.4 node doesn't report it, and then it reads as 0.
     #[serde(default)]
     pub updates_sent: u64,
-    /// When the answering node last saw a member join, change state or
-    /// leave, Unix milliseconds. `None` before the first change.
+    /// When it last saw a member join, change state or leave, Unix
+    /// milliseconds.
     pub last_change_unix_ms: Option<u64>,
 }
 
@@ -357,8 +376,8 @@ pub struct UsageSection {
     /// The nodes using the most CPU, busiest first, at most
     /// [`SUMMARY_LIST_MAX`].
     pub busiest: Vec<NodePercent>,
-    /// When the newest sample was taken, Unix milliseconds: proof the
-    /// metrics pipeline is live. `None` when there are no samples.
+    /// The newest sample's time, Unix milliseconds: proof the metrics
+    /// pipeline is live.
     pub newest_sample_unix_ms: Option<u64>,
 }
 
@@ -391,9 +410,8 @@ pub struct AppsSection {
     /// The worst apps, worst first, at most [`SUMMARY_LIST_MAX`]; only
     /// apps that aren't running or stopped.
     pub worst: Vec<AppBrief>,
-    /// The one namespace these apps were confined to
-    /// (`GET /v1/cluster/summary?namespace=NS`, `relish status -n NS`,
-    /// #2878); `None` for every namespace the caller may see.
+    /// The one namespace counted (`relish status -n NS`, #2878); absent
+    /// for every namespace the caller may see.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
 }
@@ -411,23 +429,20 @@ pub struct AppBrief {
     pub desired: u32,
     /// Replicas running on the nodes that answered.
     pub running: u32,
-    /// Replicas placed on nodes gossip calls suspect or dead: they may
-    /// still run, but nobody can see them (#2826).
+    /// Replicas on nodes gossip calls suspect or dead (#2826).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unseen: Vec<UnseenReplicas>,
 }
 
-/// Replicas the scheduler placed on a node gossip calls suspect or dead.
-/// The node can't be reached, so whether they still run is unknown; this
-/// is where they were last known to be (#2826).
+/// Replicas placed on a node gossip calls suspect or dead, so whether they
+/// still run is unknown (#2826).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UnseenReplicas {
     /// The node they're placed on.
     pub node: String,
     /// How many.
     pub replicas: u32,
-    /// Since when the node has been unreachable, Unix milliseconds; `None`
-    /// when the answering node doesn't know.
+    /// Since when the node has been unreachable, Unix milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_unix_ms: Option<u64>,
 }
@@ -507,24 +522,66 @@ pub fn unseen_replicas(
         .collect()
 }
 
-/// How an app is doing. The order is worst first.
+/// Whether an app's `unseen` replicas make up all it's short of: with
+/// `accounted` replicas seen (running, or placed on a reachable node), the
+/// rest of the `desired` sit on unreachable nodes. Such an app is
+/// `unknown`, not unplaceable, even when the scheduler records it as short
+/// because it can't move them (#2826, #2867).
+pub fn unseen_cover_shortfall(desired: u32, accounted: u32, unseen: &[UnseenReplicas]) -> bool {
+    let unseen_count = unseen
+        .iter()
+        .fold(0u32, |sum, unseen| sum.saturating_add(unseen.replicas));
+    unseen_count > 0 && accounted.saturating_add(unseen_count) >= desired
+}
+
+/// What every reader says about an app whose unseen replicas make up its
+/// shortfall: where they are and since when, then, when the scheduler
+/// recorded the app as short, why it can't move them, as detail (#2867).
+/// `1 replica on gym-3, state unknown since 2026-12-08T13:41:40Z (node
+/// unreachable); can't move it elsewhere: no ready node has its required
+/// labels`.
+pub fn describe_unknown(
+    unseen: &[UnseenReplicas],
+    short: Option<&crate::meat::types::Unschedulable>,
+) -> String {
+    let mut text = unseen
+        .iter()
+        .map(UnseenReplicas::describe)
+        .collect::<Vec<_>>()
+        .join("; ");
+    if let Some(short) = short {
+        let replicas = unseen
+            .iter()
+            .fold(0u32, |sum, unseen| sum.saturating_add(unseen.replicas));
+        let them = if replicas == 1 { "it" } else { "them" };
+        text.push_str(&format!("; can't move {them} elsewhere: {}", short.reason));
+    }
+    text
+}
+
+/// How an app is doing, worst first: `down` (it wants replicas and none
+/// run), `degraded` (some run, not all), `troubled` (all run, but a `wtf`
+/// finding is about it; the summary never says so), `unknown` (some nodes
+/// didn't answer), `running` or `stopped` (it wants none).
+// The variants have `//` comments, not `///`: doc comments on them would
+// make the schema a `oneOf` with a description per variant (#2829).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum AppState {
-    /// It wants replicas and none run.
+    // It wants replicas and none run.
     Down,
-    /// Some of its replicas run, not all.
+    // Some of its replicas run, not all.
     Degraded,
-    /// Every replica runs, but a finding is about it. Only a reader that
-    /// ran `wtf`'s checks can say so; the summary never does.
+    // Every replica runs, but a finding is about it. Only a reader that
+    // ran `wtf`'s checks can say so; the summary never does.
     Troubled,
-    /// Some nodes didn't answer, so what runs there isn't known.
+    // Some nodes didn't answer, so what runs there isn't known.
     Unknown,
-    /// Every replica runs and nothing is wrong with it.
+    // Every replica runs and nothing is wrong with it.
     Running,
-    /// It wants no replicas.
+    // It wants no replicas.
     Stopped,
 }
 
@@ -583,6 +640,13 @@ pub struct InstancesSection {
     pub desired: u32,
     /// Instances in any other state (starting, failed, stopped).
     pub not_running: u32,
+    /// Sidecars running beside instances whose process is up (#1315).
+    #[serde(default)]
+    pub sidecars_running: u32,
+    /// Sidecars down beside instances whose process is up: in backoff,
+    /// restarting, or refused (#1315).
+    #[serde(default)]
+    pub sidecars_down: u32,
 }
 
 /// Run-to-completion jobs: runs by state and the tasks behind them.
@@ -598,6 +662,10 @@ pub struct JobsSection {
     pub succeeded_last_hour: u32,
     /// Runs that failed, or finished with failed tasks, in the last hour.
     pub failed_last_hour: u32,
+    /// The last-hour counts are lower bounds: the cluster has dropped some
+    /// of a namespace's finished runs from the last hour (#2643).
+    // It keeps only each namespace's newest finished runs.
+    pub last_hour_at_least: bool,
     /// Job definitions with a schedule (`cron`).
     pub scheduled: u32,
 }
@@ -605,11 +673,9 @@ pub struct JobsSection {
 /// Whether log ingestion is live.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LogsSection {
-    /// The newest line any node ingested, Unix milliseconds. `None` when no
-    /// node has ingested a line.
+    /// The newest line any node ingested, Unix milliseconds.
     pub newest_unix_ms: Option<u64>,
-    /// The node whose newest line is oldest: the one ingestion is behind
-    /// on. `None` when fewer than one node has ingested a line.
+    /// The node whose newest line is oldest: ingestion is behind there.
     pub slowest: Option<NodeTime>,
 }
 
@@ -652,8 +718,7 @@ pub struct FaultBrief {
     /// Why it was injected: `--reason`, or a scenario step's description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// The injection it's a copy of, `node/id`: copies of one injection on
-    /// several nodes count once (#2876). `None` for a node fault.
+    /// The injection it copies, `node/id`; copies count once (#2876).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub injection: Option<String>,
 }
@@ -685,11 +750,45 @@ pub struct CertBrief {
     pub not_after_unix_seconds: u64,
 }
 
+/// The cluster's failover addresses (#2109): one entry per address.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FrontDoorSection {
+    /// Each declared address, by name.
+    pub addresses: Vec<FrontDoorAddress>,
+}
+
+/// One failover address and its holder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FrontDoorAddress {
+    /// Its name.
+    pub name: String,
+    /// The address.
+    pub address: String,
+    /// The node that holds it, if any.
+    pub holder: Option<String>,
+}
+
+impl FrontDoorSection {
+    /// The section from the council's records.
+    pub fn of(addresses: &crate::address::FailoverAddresses) -> Self {
+        Self {
+            addresses: addresses
+                .records
+                .iter()
+                .map(|(name, record)| FrontDoorAddress {
+                    name: name.to_string(),
+                    address: record.network.address.to_string(),
+                    holder: record.holder.as_ref().map(|node| node.0.clone()),
+                })
+                .collect(),
+        }
+    }
+}
+
 /// GitOps sync.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GitOpsSection {
-    /// Whether a GitOps repository is configured. When it isn't, the other
-    /// fields are empty and readers hide the line.
+    /// Whether GitOps is configured; when not, the rest is empty.
     pub configured: bool,
     /// The commit last applied.
     pub commit: Option<String>,
@@ -709,11 +808,11 @@ pub struct AgentsSection {
     pub first_leases: Vec<LeaseBrief>,
     /// Proposals waiting for approval.
     pub waiting: u32,
-    /// Waiting proposals that can't apply as they stand: an app they touch
-    /// changed after they were made, someone else's lease covers one, or
-    /// they outlived their TTL.
+    /// Waiting proposals that can't apply as they stand.
+    // An app they touch changed after they were made, someone else's lease
+    // covers one, or they outlived their TTL.
     pub stale: u32,
-    /// The waiting proposals, stale ones first, then oldest first, at most
+    /// Waiting proposals, stale then oldest first, at most
     /// [`SUMMARY_LIST_MAX`].
     pub first_proposals: Vec<ProposalBrief>,
 }
@@ -778,48 +877,18 @@ pub struct NodeCapacity {
     pub gpu_allocated: u32,
     /// GPUs the node detected, when `[resources] gpu_enabled` is set.
     pub gpu_total: u32,
-    /// Whether a bun upgrade or an OS rollout has cordoned it: it takes no
-    /// new work.
+    /// Whether the cordon record holds it, for any reason: it takes no new
+    /// work.
     pub cordoned: bool,
-    /// Which of the two cordoned it, when one has.
-    #[serde(default)]
-    pub cordoned_by: Option<Cordon>,
+    /// Every reason it's cordoned for, with who set each (#2106). Empty
+    /// when it isn't cordoned.
+    pub cordoned_by: Vec<crate::cluster::cordon::NodeCordon>,
 }
 
-/// What cordoned a node: the cluster's own rollouts, each of which keeps
-/// new work off a node while it restarts it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Cordon {
-    /// A rolling bun upgrade (`relish upgrade`).
-    Upgrade,
-    /// An OS rollout on appliance nodes (`relish os upgrade`).
-    OsRollout,
-}
-
-impl Cordon {
-    /// The cordon a node is under, if any: a bun upgrade and an OS rollout
-    /// never run at once, but if both claimed a node the upgrade is named.
-    pub fn of_node(
-        node: &str,
-        upgrade: Option<&crate::upgrade::types::ClusterUpgradeState>,
-        os_rollout: Option<&crate::os::rollout::OsRollout>,
-    ) -> Option<Self> {
-        if upgrade.is_some_and(|upgrade| upgrade.is_node_cordoned(node)) {
-            Some(Self::Upgrade)
-        } else if os_rollout.is_some_and(|rollout| rollout.is_node_cordoned(node)) {
-            Some(Self::OsRollout)
-        } else {
-            None
-        }
-    }
-
-    /// What cordoned the node, in words, and the command that says more.
-    pub fn describe(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Upgrade => ("the bun upgrade", "relish upgrade status"),
-            Self::OsRollout => ("the OS rollout", "relish os status"),
-        }
+impl NodeCapacity {
+    /// Whether the node is cordoned for `reason`, among any others.
+    pub fn cordoned_for(&self, reason: CordonReason) -> bool {
+        self.cordoned_by.iter().any(|mark| mark.reason == reason)
     }
 }
 
@@ -900,6 +969,52 @@ pub struct AppInstances {
     pub running: u32,
     /// Instances in any other state.
     pub not_running: u32,
+    /// Sidecars running beside its instances whose process is up (#1315).
+    #[serde(default)]
+    pub sidecars_running: u32,
+    /// Sidecars down beside them: in backoff, restarting or refused.
+    #[serde(default)]
+    pub sidecars_down: u32,
+}
+
+/// `statuses`, a node's instances, counted per app, with the sidecars
+/// beside each instance whose process is up (#1315). A sidecar beside an
+/// instance that isn't up follows its instance, so it isn't counted, and
+/// one still starting with its instance is neither running nor down.
+pub fn count_app_instances(statuses: Vec<crate::bun::agent::InstanceStatus>) -> Vec<AppInstances> {
+    use crate::bun::agent::SidecarState;
+    let mut apps: std::collections::BTreeMap<(String, String), AppInstances> = Default::default();
+    for status in statuses {
+        let entry = apps
+            .entry((status.namespace.clone(), status.app_name.clone()))
+            .or_insert_with(|| AppInstances {
+                app: status.app_name.clone(),
+                namespace: status.namespace.clone(),
+                running: 0,
+                not_running: 0,
+                sidecars_running: 0,
+                sidecars_down: 0,
+            });
+        if status.is_ready() {
+            entry.running += 1;
+        } else {
+            entry.not_running += 1;
+        }
+        if !status.has_live_process() {
+            continue;
+        }
+        for sidecar in &status.sidecars {
+            match sidecar.state {
+                SidecarState::Running => entry.sidecars_running += 1,
+                SidecarState::NotReady | SidecarState::Backoff | SidecarState::Restarting => {
+                    entry.sidecars_down += 1
+                }
+                SidecarState::Stopped if sidecar.refused.is_some() => entry.sidecars_down += 1,
+                SidecarState::Starting | SidecarState::Stopped => {}
+            }
+        }
+    }
+    apps.into_values().collect()
 }
 
 /// A node's newest node-level metrics.
@@ -933,8 +1048,14 @@ pub struct LeaderView {
     pub upgrade_in_progress: bool,
     /// GitOps sync.
     pub gitops: GitOpsSection,
+    /// The failover addresses and their holders (#2109).
+    #[serde(default)]
+    pub front_door: FrontDoorSection,
     /// Job runs.
     pub jobs: Vec<JobRun>,
+    /// Namespaces that may have dropped runs that finished in the last
+    /// hour, so their counts there are a lower bound (#2643).
+    pub jobs_trimmed: Vec<String>,
     /// Every live agent lease.
     pub leases: Vec<crate::proposal::lease::LeaseView>,
     /// Every proposal waiting for approval.
@@ -1128,7 +1249,11 @@ pub fn assemble(inputs: &SummaryInputs) -> ClusterSummary {
             Err(_) => Section::missing(leader_missing("desired replicas")),
         },
         jobs: match leader {
-            Ok(view) => Section::complete(jobs_section(&view.jobs, inputs.now_unix_ms / 1000)),
+            Ok(view) => Section::complete(jobs_section(
+                &view.jobs,
+                &view.jobs_trimmed,
+                inputs.now_unix_ms / 1000,
+            )),
             Err(_) => Section::missing(leader_missing("jobs")),
         },
         logs: if visibility.scoped {
@@ -1146,6 +1271,10 @@ pub fn assemble(inputs: &SummaryInputs) -> ClusterSummary {
         gitops: match leader {
             Ok(view) => Section::complete(view.gitops.clone()),
             Err(_) => Section::missing(leader_missing("GitOps")),
+        },
+        front_door: match leader {
+            Ok(view) => Section::complete(view.front_door.clone()),
+            Err(_) => Section::missing(leader_missing("the failover addresses")),
         },
         agents: match leader {
             Ok(view) => Section::complete(agents_section(&view.leases, &view.proposals)),
@@ -1177,8 +1306,11 @@ fn nodes_section(
         dead: state("dead"),
         left: state("left"),
         cordoned: cordoned(|node| node.cordoned),
-        cordoned_by_upgrade: cordoned(|node| node.cordoned_by == Some(Cordon::Upgrade)),
-        cordoned_by_os_rollout: cordoned(|node| node.cordoned_by == Some(Cordon::OsRollout)),
+        cordoned_by_operator: cordoned(|node| node.cordoned_for(CordonReason::Operator)),
+        cordoned_by_drain: cordoned(|node| node.cordoned_for(CordonReason::Drain)),
+        cordoned_by_upgrade: cordoned(|node| node.cordoned_for(CordonReason::Upgrade)),
+        cordoned_by_os_rollout: cordoned(|node| node.cordoned_for(CordonReason::OsRollout)),
+        cordoned_by_fault: cordoned(|node| node.cordoned_for(CordonReason::Fault)),
         disk_pressure: count(
             shares
                 .iter()
@@ -1459,20 +1591,25 @@ fn instances_section(
     InstancesSection {
         running: apps.clone().map(|app| app.running).sum(),
         desired: desired.iter().map(|app| app.desired_replicas).sum(),
-        not_running: apps.map(|app| app.not_running).sum(),
+        not_running: apps.clone().map(|app| app.not_running).sum(),
+        sidecars_running: apps.clone().map(|app| app.sidecars_running).sum(),
+        sidecars_down: apps.map(|app| app.sidecars_down).sum(),
     }
 }
 
 /// How far back "the last hour" reaches, in seconds.
-const LAST_HOUR_SECONDS: u64 = 3600;
+pub(crate) const LAST_HOUR_SECONDS: u64 = 3600;
 
-fn jobs_section(runs: &[JobRun], now_unix_seconds: u64) -> JobsSection {
+fn jobs_section(runs: &[JobRun], trimmed: &[String], now_unix_seconds: u64) -> JobsSection {
     let recent = |run: &JobRun| {
         run.finished_at_unix_seconds
             .is_some_and(|at| now_unix_seconds.saturating_sub(at) <= LAST_HOUR_SECONDS)
     };
     let mut section = JobsSection::default();
     for run in runs {
+        if recent(run) && trimmed.contains(&run.namespace) {
+            section.last_hour_at_least = true;
+        }
         match run.state {
             JobRunState::Running => {
                 section.running += 1;
@@ -1667,17 +1804,18 @@ mod tests {
         let header = &definitions["SectionHeader"];
         assert!(header["properties"]["source"].is_object(), "{header}");
         assert!(header["properties"]["coverage"].is_object(), "{header}");
-        assert_eq!(header["required"], serde_json::json!(["source"]));
+        assert_eq!(header["required"], serde_json::json!(["source", "value"]));
 
         let nodes = &schema["properties"]["nodes"];
-        assert_eq!(
-            nodes["allOf"][0]["$ref"], "#/$defs/SectionHeader",
-            "{nodes}"
-        );
+        assert_eq!(nodes["$ref"], "#/$defs/SectionHeader", "{nodes}");
+        assert!(nodes.get("allOf").is_none(), "{nodes}");
         let value = nodes["properties"]["value"].to_string();
         assert!(value.contains("#/$defs/NodesSection"), "{value}");
         assert!(value.contains("null"), "absent never means zero: {value}");
-        assert_eq!(nodes["required"], serde_json::json!(["value"]), "{nodes}");
+        assert!(
+            nodes.get("required").is_none(),
+            "the header requires it: {nodes}"
+        );
         assert_eq!(
             nodes["description"], "Gossip membership by state.",
             "the field keeps its own description"
@@ -1792,7 +1930,7 @@ mod tests {
             gpu_allocated,
             gpu_total,
             cordoned: false,
-            cordoned_by: None,
+            cordoned_by: Vec::new(),
         };
         let section = CapacitySection::from_nodes(&[node("node-1", 2, 4), node("node-2", 0, 4)]);
         assert_eq!(section.nodes_reporting, 2);
@@ -1897,6 +2035,8 @@ mod tests {
                     namespace: "default".to_string(),
                     running: *running,
                     not_running: 0,
+                    sidecars_running: 0,
+                    sidecars_down: 0,
                 })
                 .collect(),
             newest_log_unix_ms: Some(NOW_MS - 2_000),
@@ -1917,6 +2057,7 @@ mod tests {
 
     fn desired(app: &str, replicas: u32) -> crate::bun::diagnostics::DesiredAppEvidence {
         crate::bun::diagnostics::DesiredAppEvidence {
+            moving_copies: Vec::new(),
             app: app.to_string(),
             namespace: "default".to_string(),
             desired_replicas: replicas,
@@ -1927,7 +2068,10 @@ mod tests {
             volume_home_away: None,
             unschedulable: None,
             volume_homes: Vec::new(),
+            managed_volumes: Vec::new(),
+            stopped: false,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             owner: None,
             cpu_autoscale: None,
         }
@@ -1943,7 +2087,7 @@ mod tests {
             gpu_allocated: 1,
             gpu_total: 2,
             cordoned: false,
-            cordoned_by: None,
+            cordoned_by: Vec::new(),
         }
     }
 
@@ -1965,13 +2109,63 @@ mod tests {
                 synced_at_unix_seconds: None,
                 error: None,
             },
+            front_door: FrontDoorSection::default(),
             jobs: Vec::new(),
+            jobs_trimmed: Vec::new(),
             leases: Vec::new(),
             proposals: Vec::new(),
         }
     }
 
     /// Three healthy nodes, each running one replica of `api` and `web`.
+    /// #1315: each node counts its sidecars beside the instances that run,
+    /// and the section adds them up. One beside an instance that isn't
+    /// running follows its instance, so it isn't counted.
+    #[test]
+    fn the_instances_section_counts_the_sidecars_beside_running_instances() {
+        use crate::bun::agent::{SidecarState, SidecarStatus};
+        let sidecar = |name: &str, state: SidecarState| SidecarStatus {
+            name: name.to_string(),
+            id: format!("default__web-0__sidecar-{name}"),
+            state,
+            restart_count: 0,
+            refused: None,
+        };
+        let instance = |state: &str| crate::bun::agent::InstanceStatus {
+            id: "default__web-0".to_string(),
+            app_name: "web".to_string(),
+            namespace: "default".to_string(),
+            state: state.to_string(),
+            runtime_state: None,
+            restart_count: 0,
+            host_port: None,
+            exit_code: None,
+            pid: None,
+            runtime_unknown: false,
+            status_age_ms: None,
+            age_seconds: None,
+            reason: None,
+            image: None,
+            data_on_node: false,
+            sidecars: Vec::new(),
+            health: None,
+        };
+        let mut ready = instance("ready");
+        ready.sidecars = vec![
+            sidecar("proxy", SidecarState::Running),
+            sidecar("logs", SidecarState::Backoff),
+        ];
+        let mut stopped = instance("failed");
+        stopped.sidecars = vec![sidecar("proxy", SidecarState::Stopped)];
+        let counted = count_app_instances(vec![ready, stopped]);
+        assert_eq!(counted.len(), 1);
+        assert_eq!((counted[0].running, counted[0].not_running), (1, 1));
+        assert_eq!(
+            (counted[0].sidecars_running, counted[0].sidecars_down),
+            (1, 1)
+        );
+    }
+
     fn healthy() -> SummaryInputs {
         SummaryInputs {
             now_unix_ms: NOW_MS,
@@ -2190,6 +2384,36 @@ mod tests {
         assert_eq!(line.mark, verdict::Mark::Problem);
     }
 
+    /// #2867: every reader words an app on an unreachable node the same
+    /// way: where it is and since when, then why the scheduler can't move
+    /// it, as detail.
+    #[test]
+    fn an_unknown_app_names_its_node_then_why_it_cant_move() {
+        let unseen = [UnseenReplicas {
+            node: "gym-3".to_string(),
+            replicas: 1,
+            since_unix_ms: Some(1_800_000_000_000),
+        }];
+        assert!(unseen_cover_shortfall(1, 0, &unseen));
+        assert!(unseen_cover_shortfall(3, 2, &unseen));
+        assert!(!unseen_cover_shortfall(3, 1, &unseen));
+        assert!(!unseen_cover_shortfall(1, 0, &[]));
+        let short = crate::meat::types::Unschedulable {
+            placed: 0,
+            wanted: 1,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+        };
+        assert_eq!(
+            describe_unknown(&unseen, Some(&short)),
+            "1 replica on gym-3, state unknown since 2027-01-15T08:00:00Z (node unreachable); \
+             can't move it elsewhere: no ready node has its required labels"
+        );
+        assert_eq!(
+            describe_unknown(&unseen, None),
+            "1 replica on gym-3, state unknown since 2027-01-15T08:00:00Z (node unreachable)"
+        );
+    }
+
     /// The same app with a second replica that has no node at all is still
     /// unschedulable: what's on node-3 doesn't cover the shortfall.
     #[test]
@@ -2354,7 +2578,7 @@ mod tests {
         if let Ok(view) = &mut inputs.leader {
             let node = &mut view.capacity.as_mut().unwrap().nodes[1];
             node.cordoned = true;
-            node.cordoned_by = Some(Cordon::Upgrade);
+            node.cordoned_by = vec![mark(CordonReason::Upgrade, "upgrade up-1")];
         }
         let nodes = assemble(&inputs).nodes.value.unwrap();
         assert_eq!(
@@ -2365,67 +2589,54 @@ mod tests {
                 dead: 1,
                 left: 0,
                 cordoned: 1,
+                cordoned_by_operator: 0,
+                cordoned_by_drain: 0,
                 cordoned_by_upgrade: 1,
                 cordoned_by_os_rollout: 0,
+                cordoned_by_fault: 0,
                 disk_pressure: 1,
             }
         );
     }
 
-    /// #2119: a node the OS rollout cordoned is counted as cordoned, and
-    /// as the OS rollout's, so `relish status` can say why it takes no work.
+    fn mark(reason: CordonReason, set_by: &str) -> crate::cluster::cordon::NodeCordon {
+        crate::cluster::cordon::NodeCordon {
+            reason,
+            set_by: set_by.into(),
+            set_at_unix_ms: 1,
+        }
+    }
+
+    /// #2119, #2106: each reason is counted apart, so `relish status` can
+    /// say why a node takes no work. A node cordoned for two reasons counts
+    /// once as cordoned and once under each reason.
     #[test]
-    fn nodes_count_os_rollout_cordons_apart_from_upgrade_ones() {
+    fn nodes_count_each_cordon_reason_apart() {
         let mut inputs = healthy();
         if let Ok(view) = &mut inputs.leader {
-            let node = &mut view.capacity.as_mut().unwrap().nodes[2];
-            node.cordoned = true;
-            node.cordoned_by = Some(Cordon::OsRollout);
+            let nodes = &mut view.capacity.as_mut().unwrap().nodes;
+            nodes[2].cordoned = true;
+            nodes[2].cordoned_by = vec![
+                mark(CordonReason::Drain, "bob"),
+                mark(CordonReason::OsRollout, "OS rollout os-1"),
+            ];
+            nodes[1].cordoned = true;
+            nodes[1].cordoned_by = vec![
+                mark(CordonReason::Operator, "alice"),
+                mark(CordonReason::Fault, "node-drain fault 3"),
+            ];
         }
         let nodes = assemble(&inputs).nodes.value.unwrap();
         assert_eq!(
             (
                 nodes.cordoned,
+                nodes.cordoned_by_operator,
+                nodes.cordoned_by_drain,
                 nodes.cordoned_by_upgrade,
-                nodes.cordoned_by_os_rollout
+                nodes.cordoned_by_os_rollout,
+                nodes.cordoned_by_fault,
             ),
-            (1, 0, 1)
-        );
-    }
-
-    #[test]
-    fn a_node_is_cordoned_by_whichever_rollout_is_working_on_it() {
-        let mut rollout = crate::os::rollout::plan(
-            "r1",
-            "2026.42.0",
-            "https://example/os-channel.json",
-            "node-1",
-            vec![
-                (
-                    "node-2".into(),
-                    "10.0.0.2:9117".into(),
-                    false,
-                    "2026.41.0".into(),
-                ),
-                (
-                    "node-3".into(),
-                    "10.0.0.3:9117".into(),
-                    false,
-                    "2026.41.0".into(),
-                ),
-            ],
-            0,
-        );
-        rollout.nodes[0].phase = crate::os::rollout::OsNodePhase::Draining;
-        assert_eq!(
-            Cordon::of_node("node-2", None, Some(&rollout)),
-            Some(Cordon::OsRollout)
-        );
-        assert_eq!(Cordon::of_node("node-3", None, Some(&rollout)), None);
-        assert_eq!(Cordon::of_node("node-2", None, None), None);
-        assert_eq!(
-            serde_json::to_value(Cordon::OsRollout).unwrap(),
-            serde_json::json!("os_rollout")
+            (2, 1, 1, 0, 1, 1)
         );
     }
 
@@ -2509,9 +2720,44 @@ mod tests {
                 tasks_running: 2,
                 succeeded_last_hour: 1,
                 failed_last_hour: 1,
+                last_hour_at_least: false,
                 scheduled: 1,
             }
         );
+    }
+
+    /// #2643: a job running every minute showed "20 succeeded in the last
+    /// hour" all day, because the cluster keeps a namespace's newest 20
+    /// finished runs. When a namespace with a run in the last hour has
+    /// dropped some, the counts say they're a lower bound; another
+    /// namespace's trimming doesn't change this one's.
+    #[test]
+    fn last_hour_counts_are_a_lower_bound_once_a_namespace_drops_runs() {
+        let run = |namespace: &str, finished: u64| JobRun {
+            name: "tick".to_string(),
+            namespace: namespace.to_string(),
+            state: JobRunState::Succeeded,
+            tasks_queued: 0,
+            tasks_running: 0,
+            finished_at_unix_seconds: Some(finished),
+        };
+        let now = NOW_MS / 1000;
+        let mut inputs = healthy();
+        if let Ok(view) = &mut inputs.leader {
+            view.jobs = (0..20)
+                .map(|minute| run("default", now - minute * 60))
+                .collect();
+            view.jobs_trimmed = vec!["default".to_string()];
+        }
+        let jobs = assemble(&inputs).jobs.value.unwrap();
+        assert_eq!(jobs.succeeded_last_hour, 20);
+        assert!(jobs.last_hour_at_least);
+
+        if let Ok(view) = &mut inputs.leader {
+            view.jobs = vec![run("default", now - 10)];
+            view.jobs_trimmed = vec!["busy".to_string()];
+        }
+        assert!(!assemble(&inputs).jobs.value.unwrap().last_hour_at_least);
     }
 
     #[test]
@@ -2843,9 +3089,10 @@ mod tests {
                 share(name, &apps)
             })
             .collect();
-        let started = std::time::Instant::now();
+        // No wall-clock bound: a CPU budget here only measures how busy the
+        // host is and how slow the build (#2955). `make test-hollow` times
+        // a real 100-node summary against its 1 s budget.
         let summary = assemble(&inputs);
-        assert!(started.elapsed() < std::time::Duration::from_millis(250));
         let apps = summary.apps.value.as_ref().unwrap();
         assert_eq!((apps.total, apps.running), (1000, 1000));
         let json = serde_json::to_string(&summary).unwrap();

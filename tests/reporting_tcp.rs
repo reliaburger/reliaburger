@@ -22,6 +22,8 @@ use reliaburger::reporting::worker::{
 
 #[path = "support/cluster.rs"]
 mod cluster_support;
+#[path = "support/host_lateness.rs"]
+mod host_lateness;
 use cluster_support::local;
 
 fn fast_config() -> ReportingTreeSection {
@@ -221,17 +223,21 @@ async fn report_arrives(
     worker_tls: Option<(tokio_rustls::TlsAcceptor, tokio_rustls::TlsConnector)>,
     deadline: Duration,
 ) -> bool {
-    report_arrives_past_idle_sockets(agg_tls, worker_tls, 0, deadline).await
+    report_arrives_past_idle_sockets(agg_tls, worker_tls, 0, deadline)
+        .await
+        .is_some()
 }
 
 /// As `report_arrives`, with `idle_sockets` plain TCP connections opened to
 /// the aggregator first that never start a handshake or send a byte.
+/// Returns how long the report took from the worker's start, if it arrived
+/// within the deadline.
 async fn report_arrives_past_idle_sockets(
     agg_tls: Option<(tokio_rustls::TlsAcceptor, tokio_rustls::TlsConnector)>,
     worker_tls: Option<(tokio_rustls::TlsAcceptor, tokio_rustls::TlsConnector)>,
     idle_sockets: usize,
     deadline: Duration,
-) -> bool {
+) -> Option<Duration> {
     let shutdown = CancellationToken::new();
 
     let (agg_acc, agg_con) = match agg_tls {
@@ -276,6 +282,7 @@ async fn report_arrives_past_idle_sockets(
         council_rx,
         shutdown.clone(),
     );
+    let started = tokio::time::Instant::now();
     let worker_task = tokio::spawn(async move { worker.run().await });
 
     let arrived = tokio::time::timeout(deadline, async {
@@ -285,15 +292,16 @@ async fn report_arrives_past_idle_sockets(
                 .reports
                 .contains_key(&NodeId::new("w1"))
             {
-                return true;
+                return Some(started.elapsed());
             }
             if watch_rx.changed().await.is_err() {
-                return false;
+                return None;
             }
         }
     })
     .await
-    .unwrap_or(false);
+    .ok()
+    .flatten();
     drop(idle);
     shutdown.cancel();
     for task in [aggregator_task, agent_task, worker_task] {
@@ -336,11 +344,105 @@ async fn idle_sockets_do_not_take_report_slots_from_mtls_peers() {
     let agg = tls_pair(&identity(&hierarchy, "agg", 10));
     let worker = tls_pair(&identity(&hierarchy, "w1", 11));
 
+    // Idle sockets that held the slots would give them up only at the
+    // listener's 10 s accept deadline, so the report would come late, not
+    // never. The budget stays under that deadline, stretched only by however
+    // late a busy host ran a thread meanwhile (#2955); the wait itself is a
+    // hang guard.
+    let host = host_lateness::HostLateness::start();
+    let took =
+        report_arrives_past_idle_sockets(Some(agg), Some(worker), 100, Duration::from_secs(60))
+            .await
+            .expect("idle sockets kept an mTLS worker's report out");
+    let lateness = host.worst();
     assert!(
-        report_arrives_past_idle_sockets(Some(agg), Some(worker), 100, Duration::from_secs(4))
-            .await,
-        "idle sockets kept an mTLS worker's report out"
+        took < Duration::from_secs(5) + lateness,
+        "the report took {took:?} past the idle sockets, with the host up to {lateness:?} late"
     );
+}
+
+/// A report connection now outlives its handshake (#2605), so the listener
+/// checks the CRL before each report: revoking a worker's certificate stops
+/// its next report on the connection it already has open, as a fresh
+/// handshake per report used to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoking_a_worker_stops_reports_on_its_open_connection() {
+    use reliaburger::reporting::ReportingTransport;
+    use reliaburger::reporting::types::{ReportingMessage, StateReport};
+
+    let hierarchy = ca::generate_ca_hierarchy("reporting-test", b"ikm").unwrap();
+    let agg_identity = identity(&hierarchy, "agg", 10);
+    let crl = CrlHandle::default();
+    let acceptor = tokio_rustls::TlsAcceptor::from(
+        reliaburger::sesame::mtls::build_mtls_server_config(&agg_identity, crl.clone()).unwrap(),
+    );
+    let shutdown = CancellationToken::new();
+    let receiver = TcpReportingTransport::bind_tls_with_node_gate(
+        local(0),
+        shutdown.clone(),
+        Some(acceptor),
+        None,
+        Default::default(),
+        Some(crl.clone()),
+    )
+    .await
+    .unwrap();
+    let (_, worker_connector) = tls_pair(&identity(&hierarchy, "w1", 11));
+    let sender = TcpReportingSender::new(Some(worker_connector), Default::default());
+    let report = |name: &str| {
+        ReportingMessage::Report(StateReport {
+            has_buildah: false,
+            node_id: NodeId::new(name),
+            timestamp: std::time::SystemTime::now(),
+            running_apps: vec![],
+            cached_specs: vec![],
+            rollouts: Vec::new(),
+            resource_usage: Default::default(),
+            event_log: vec![],
+            job_reservations: Default::default(),
+            capacity_refusals: Vec::new(),
+        })
+    };
+
+    for _ in 0..2 {
+        sender
+            .send(receiver.local_addr(), &report("w1"))
+            .await
+            .unwrap();
+        let (_, peer, _) = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(peer, Some(NodeId::new("w1")));
+    }
+    assert_eq!(receiver.connections_accepted(), 1);
+
+    crl.update(reliaburger::sesame::types::Crl {
+        retired_nodes: Default::default(),
+        entries: vec![reliaburger::sesame::types::CrlEntry {
+            serial: SerialNumber(11),
+            issuer: reliaburger::sesame::types::CaRole::Node,
+            revoked_at: std::time::SystemTime::now(),
+            reason: "revoked in a test".into(),
+            expires_at: None,
+        }],
+        version: 1,
+        updated_at: std::time::SystemTime::now(),
+    });
+    assert!(
+        sender
+            .send(receiver.local_addr(), &report("w1"))
+            .await
+            .is_err(),
+        "a revoked worker's report was acknowledged"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), receiver.recv())
+            .await
+            .is_err(),
+        "a revoked worker's report reached the aggregator"
+    );
+    shutdown.cancel();
 }
 
 // ---------------------------------------------------------------------------

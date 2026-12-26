@@ -378,6 +378,9 @@ const BURGER_FILES: &[&str] = &[
     "patty-v3.toml",
     "render.go",
     "render_test.go",
+    "till.go",
+    "till.toml",
+    "till_test.go",
     "triple-patty.toml",
 ];
 
@@ -487,6 +490,51 @@ fn each_tour_change_file_changes_one_thing() {
         assert!(
             page.contains(&format!("relish apply burger/{file}")),
             "the tour doesn't apply {file}"
+        );
+    }
+}
+
+/// The tour's stateful step moves the till, an app of its own with a managed
+/// volume, off its node with `relish drain --move-volumes` (#657). It must be
+/// the burger image's till with a managed volume (no host path, which a drain
+/// can't move, and no size, which needs root), behind its own ingress host,
+/// and the tour must drain, uncordon and delete it.
+#[test]
+fn the_tour_moves_the_till_and_its_volume() {
+    let config = burger_config("till.toml");
+    let names: Vec<&String> = config.app.keys().collect();
+    assert_eq!(names, ["till"], "till.toml should hold the till alone");
+    assert!(config.build.is_empty() && config.job.is_empty());
+    let till = &config.app["till"];
+    assert_eq!(till.image.as_deref(), Some("burger:v1"));
+    assert_eq!(till.args, ["till"]);
+    assert_eq!(till.volumes.len(), 1);
+    let volume = &till.volumes[0];
+    assert_eq!(
+        volume.path,
+        Path::new("/data"),
+        "the till's journal lives in /data"
+    );
+    assert!(volume.source.is_none(), "a host path can't move");
+    assert!(volume.size.is_none(), "a sized volume needs root");
+    assert_eq!(
+        till.ingress.as_ref().map(|ingress| ingress.host.as_str()),
+        Some("till.localhost")
+    );
+    assert!(!burger_config("burger.toml").app.contains_key("till"));
+    let page = read("docs/website/index.html");
+    for command in [
+        "relish apply burger/till.toml",
+        "curl http://till.localhost:18080",
+        "NODE=$(curl -s http://till.localhost:18080/node)",
+        "relish drain \"$NODE\" --move-volumes --no-wait",
+        "relish drain status \"$NODE\"",
+        "relish uncordon \"$NODE\"",
+        "relish delete till",
+    ] {
+        assert!(
+            page.contains(&format!("<code data-tour>{command}</code>")),
+            "the tour doesn't run {command}"
         );
     }
 }
@@ -1700,7 +1748,7 @@ fn release_cards_use_roadmap_release_names() {
     }
     // The installed release's card, wherever the installer's default points.
     let installed = installer_default();
-    for release in [installed.trim_start_matches('v'), "0.4.0", "0.4.1"] {
+    for release in [installed.trim_start_matches('v'), "0.4.2", "0.4.3"] {
         assert!(
             cards.iter().any(|card| card == release),
             "no {release} card"

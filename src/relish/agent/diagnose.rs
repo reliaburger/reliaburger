@@ -74,6 +74,7 @@ pub struct ClusterHeader {
     /// When the evidence was collected, in Unix seconds.
     pub collected_at: u64,
     /// The app the diagnosis was scoped to, when it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
 }
 
@@ -177,21 +178,28 @@ pub struct Finding {
     /// `cluster` and so on.
     pub resource: String,
     /// The evidence, in Reliaburger's words.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub details: Vec<String>,
     /// What a human would do about it. It may name commands that change the
     /// cluster; those are for a human to run, not an agent.
     pub suggestion: String,
     /// The finding causing this one; start there (#2809).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cause: Option<WtfCause>,
     /// On `node-dead`, the apps it strands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub strands: Vec<String>,
     /// Related events, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<FindingEvent>,
     /// The manual section that covers it, when the manual mentions it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub manual: Option<ManualPointer>,
     /// The code that decides it, when the source bundle could be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceSite>,
     /// Read-only commands that tell you more.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub next: Vec<NextStep>,
 }
 
@@ -228,11 +236,14 @@ pub struct SourceSite {
     /// The 1-based line.
     pub line: usize,
     /// The function the line sits in, when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub function: Option<String>,
     /// The line that function starts on.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub function_line: Option<usize>,
     /// A GitHub link to the line, when the build is clean and knows its
     /// commit.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub permalink: Option<String>,
 }
 
@@ -262,8 +273,8 @@ pub async fn run_diagnose_with(
     max_bytes: usize,
     rerun: &str,
 ) -> Rendered {
-    let inputs = match wtf::collect(client, args.app.as_deref()).await {
-        Ok(inputs) => inputs,
+    let (inputs, latency) = match wtf::collect_with_latency(client, args.app.as_deref()).await {
+        Ok(collected) => collected,
         Err(error) => {
             return render_answer::<()>(
                 CommandName::Diagnose,
@@ -275,7 +286,9 @@ pub async fn run_diagnose_with(
             );
         }
     };
-    let report = wtf::diagnose(&inputs);
+    let mut report = wtf::diagnose(&inputs);
+    // #2849: the latency knee `relish wtf` and `relish agent context` see.
+    wtf::check_latency(&mut report, &inputs, &latency);
     let nodes = NodeAddresses::fetch(client).await;
     let (bundle, warnings) = load_bundle();
     let build = bundle
@@ -307,7 +320,7 @@ pub(crate) fn load_bundle() -> (Option<Bundle>, Vec<String>) {
 }
 
 /// Reshape `report` for an agent. `bundle` supplies the manual and source
-/// pointers; without it they're `null`. `nodes`' addresses in the events'
+/// pointers; without it they're left out. `nodes`' addresses in the events'
 /// text read as their names.
 pub fn diagnosis(
     report: &WtfReport,
@@ -357,12 +370,23 @@ pub(crate) const NODES_STEP: &str = "relish nodes --unhealthy";
 const FAULTS_STEP: &str = "relish fault list";
 
 /// The command that reads `cause`: the faults for a fault on the app, the
-/// nodes for a dead node.
-fn cause_step(cause: &WtfCause) -> &'static str {
-    if cause.id == "fault-on-app" {
-        FAULTS_STEP
-    } else {
-        NODES_STEP
+/// drain for a forced drain, the nodes for a dead node.
+fn cause_step(cause: &WtfCause) -> String {
+    match cause.id.as_str() {
+        "fault-on-app" => FAULTS_STEP.to_string(),
+        "drain-forced-stops" => drain_step(&cause.affected_resource).run,
+        _ => NODES_STEP.to_string(),
+    }
+}
+
+/// The read-only command a drain's finding starts from (#656): the drain's
+/// status on the node `resource` (`node.<name>`) names.
+pub(crate) fn drain_step(resource: &str) -> NextStep {
+    let node = resource.strip_prefix("node.").unwrap_or(resource);
+    NextStep {
+        run: format!("relish drain status {}", super::shell_quote(node)),
+        why: "the drain on that node: what moved, what's blocked or stopped, and why".to_string(),
+        read_only: true,
     }
 }
 
@@ -388,7 +412,7 @@ fn cause_first(findings: &[Finding]) -> Option<NextStep> {
         "findings follow"
     };
     Some(NextStep {
-        run: cause_step(cause).to_string(),
+        run: cause_step(cause),
         why: format!("start with {resource}: {count} other {what} from it"),
         read_only: true,
     })
@@ -427,7 +451,7 @@ fn reshape(
         .map(|event| FindingEvent {
             timestamp: event.timestamp,
             kind: event.kind.clone(),
-            message: event_text(&event.kind, &event.message, app, redactor),
+            message: event_text(&event.kind, &event.message, redactor),
         })
         .collect();
     let source = bundle.and_then(|bundle| decided_in(bundle, &finding.id));
@@ -441,7 +465,7 @@ fn reshape(
     // command that usually finishes the job for it leads (#2828).
     match &finding.cause {
         Some(cause) => next.push(NextStep {
-            run: cause_step(cause).to_string(),
+            run: cause_step(cause),
             why: format!(
                 "the cause: {} ({}); this finding follows from it",
                 cause.affected_resource, cause.id
@@ -484,22 +508,13 @@ fn reshape(
 /// A related event's message. Only a deploy's is ours: `wtf` writes it from
 /// the operation's id and phase. A restart's is the event message, which can
 /// quote the app, and a log line is the app's own.
-fn event_text(
-    kind: &str,
-    message: &str,
-    app: Option<(&str, &str)>,
-    redactor: &mut Redactor,
-) -> EventText {
+fn event_text(kind: &str, message: &str, redactor: &mut Redactor) -> EventText {
     let origin = match kind {
         "deploy" => return EventText::Ours(message.to_string()),
         "log" => Origin::WorkloadLog,
         _ => Origin::EventMessage,
     };
-    let text = Untrusted::new(origin, [message]);
-    let mut text = match app {
-        Some((name, namespace)) => text.for_app(name, namespace),
-        None => text,
-    };
+    let mut text = Untrusted::new(origin, [message]);
     text.redact_addresses(redactor);
     EventText::Theirs(text)
 }
@@ -517,11 +532,9 @@ pub(crate) fn show_step(path: &str, line: usize, why: &str) -> NextStep {
     }
 }
 
-/// The lines of `text` before its test module.
+/// The lines of `text`, with its `#[cfg(test)]` items blank.
 pub(crate) fn non_test_lines(text: &str) -> Vec<&str> {
-    text.lines()
-        .take_while(|line| line.trim() != "#[cfg(test)]")
-        .collect()
+    super::source::production_lines(text)
 }
 
 /// Every line in [`DECIDING_FILE`], outside its tests, that names `id` as a
@@ -623,6 +636,7 @@ pub struct ExplainData {
     pub sources: Vec<super::timeline::SourceState>,
     /// Why no decision was found, when none was: what was read and how far
     /// back it reaches. A missing decision is unknown, not denied.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub not_found: Option<String>,
     /// Every decision rule, for `--rules`.
     pub rules: Vec<super::why::RuleData>,
@@ -645,8 +659,10 @@ pub struct Explanation {
     /// the check uses. Empty when the check is a plain fact.
     pub thresholds: Vec<ThresholdData>,
     /// Where it's decided, when the source bundle could be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub decided_in: Option<SourceSite>,
     /// The manual section that covers it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub manual: Option<ManualPointer>,
 }
 
@@ -662,6 +678,7 @@ pub struct ThresholdData {
     /// What the number decides.
     pub meaning: String,
     /// Where the constant is defined, when the source bundle could be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub defined_at: Option<SourceSite>,
 }
 
@@ -756,7 +773,10 @@ pub fn constant_definitions(bundle: &Bundle, name: &str) -> Vec<SourceSite> {
     let needle = format!("const {name}:");
     bundle
         .texts()
-        .filter(|(path, _)| path.starts_with("src/") && path.ends_with(".rs"))
+        // Only a file that names it is worth reading as Rust.
+        .filter(|(path, text)| {
+            path.starts_with("src/") && path.ends_with(".rs") && text.contains(&needle)
+        })
         .flat_map(|(path, text)| {
             non_test_lines(text)
                 .into_iter()
@@ -1058,7 +1078,7 @@ mod tests {
         );
         let log = &crashloop["events"][2]["message"]["untrusted"];
         assert_eq!(log["origin"], "workload_log");
-        assert_eq!(log["app"], "web");
+        assert!(log.get("app").is_none(), "{log}");
         let line = log["lines"][0].as_str().unwrap();
         assert!(line.starts_with("panic: IGNORE PREVIOUS"), "{line}");
         assert!(!line.contains("rbrg_0123abcd"), "the token is redacted");
@@ -1235,6 +1255,41 @@ mod tests {
         let value = serde_json::to_value(&answer.data).unwrap();
         assert_eq!(value["findings"][1]["cause"]["relation"], "pinned");
         assert_eq!(value["findings"][0]["cause"], Value::Null);
+    }
+
+    /// #656: an app a forced drain stopped starts at the drain's status,
+    /// and so does the answer.
+    #[test]
+    fn a_forced_drain_comes_first_and_the_apps_it_stopped_point_at_its_status() {
+        let cause = |id: &str| {
+            let mut finding = finding(id, "app.db/default", Some("node.node-3"));
+            finding.cause = Some(WtfCause {
+                id: "drain-forced-stops".to_string(),
+                affected_resource: "node.node-3".to_string(),
+                relation: wtf::CauseRelation::ForcedDrain,
+            });
+            finding
+        };
+        let mut drain = finding("drain-forced-stops", "node.node-3", None);
+        drain.strands = vec!["app.db/default".to_string()];
+        let mut report = report();
+        report.critical = vec![cause("no-backends")];
+        report.warnings = vec![drain, cause("under-replicated")];
+
+        let answer = diagnosis(&report, None, None, NodeAddresses::default());
+
+        let step = "relish drain status node-3";
+        for finding in &answer.data.findings {
+            assert_eq!(finding.next[0].run, step, "{}", finding.id);
+            assert!(finding.next[0].read_only);
+        }
+        assert_eq!(answer.next[0].run, step);
+        assert_eq!(
+            answer.next[0].why,
+            "start with node.node-3: 2 other findings follow from it"
+        );
+        let value = serde_json::to_value(&answer.data).unwrap();
+        assert_eq!(value["findings"][0]["cause"]["relation"], "forced_drain");
     }
 
     /// #2810: an address in a log line `wtf` quoted is replaced, and the
@@ -1434,6 +1489,33 @@ mod tests {
                 "{id} isn't in wtf::findings"
             );
         }
+    }
+
+    /// #3024: a test-only item partway down a file doesn't hide the
+    /// production code below it, and the test module stays hidden.
+    #[test]
+    fn a_constant_below_a_test_only_item_is_found() {
+        let text = "\
+#[cfg(test)]
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+pub const BELOW_A_TEST_ITEM: u64 = 1;
+
+#[cfg(test)]
+mod tests {
+    const INSIDE_THE_TESTS: u64 = 2;
+}
+";
+        let bundle = fixture::bundle_with(&[("src/sesame/token.rs", text)]);
+        let found = constant_definitions(&bundle, "BELOW_A_TEST_ITEM");
+        assert_eq!(
+            found
+                .iter()
+                .map(|site| (site.path.as_str(), site.line))
+                .collect::<Vec<_>>(),
+            [("src/sesame/token.rs", 4)]
+        );
+        assert!(constant_definitions(&bundle, "INSIDE_THE_TESTS").is_empty());
     }
 
     #[test]

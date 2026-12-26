@@ -8,7 +8,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use reliaburger::council::log_store::MemLogStore;
 use reliaburger::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
@@ -184,13 +183,7 @@ async fn leader() -> Arc<CouncilNode> {
         .await
         .unwrap();
     let node = Arc::new(node);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !node.is_leader().await {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    crate::cluster_support::wait_until_leading(&node).await;
     node
 }
 
@@ -205,6 +198,11 @@ struct Served {
 }
 
 async fn serve() -> Served {
+    serve_with(Vec::new()).await
+}
+
+/// [`serve`], with an agent whose status lists `instances`.
+async fn serve_with(instances: Vec<reliaburger::bun::agent::InstanceStatus>) -> Served {
     let council = leader().await;
     let admin = reliaburger::sesame::token::create_token(
         "operator",
@@ -227,13 +225,13 @@ async fn serve() -> Served {
     store.write().await.push(admin.token);
     store.write().await.push(scoped.token);
 
-    // The agent this API fronts runs nothing, so every instance list is
-    // empty: the active app never has a running instance.
+    // The agent this API fronts runs nothing; its status lists `instances`
+    // (none, by default, so the active app never has a running instance).
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(8);
     tokio::spawn(async move {
         while let Some(command) = cmd_rx.recv().await {
             if let reliaburger::bun::agent::AgentCommand::Status { response } = command {
-                let _ = response.send(Vec::new());
+                let _ = response.send(instances.clone());
             }
         }
     });
@@ -404,6 +402,51 @@ async fn the_example_controller_cant_write_outside_its_namespace() {
     let error = Controller::default().reconcile(&api).await.unwrap_err();
     assert!(error.contains("403"), "{error}");
     assert!(served.council.desired_state().await.apps.is_empty());
+    served.shutdown.cancel();
+    served.council.shutdown().await.ok();
+}
+
+/// A ready instance of `app` in `pg`, as an agent's status reports it: the
+/// health phase in `state` (#634), the runtime's word in `runtime_state`.
+fn ready_instance(app: &str) -> reliaburger::bun::agent::InstanceStatus {
+    serde_json::from_value(serde_json::json!({
+        "id": format!("pg__{app}-0"),
+        "app_name": app,
+        "namespace": "pg",
+        "state": "ready",
+        "runtime_state": "running",
+        "restart_count": 0,
+    }))
+    .unwrap()
+}
+
+/// A healthy active app is left alone, however many checks run: an
+/// instance whose `state` is `ready` counts as running. Reading `running`
+/// there, the runtime's old word, saw no instance at all, and the
+/// controller failed over every `threshold` checks.
+#[tokio::test]
+async fn the_example_controller_leaves_a_ready_active_app_alone() {
+    let served = serve_with(vec![ready_instance("db-a")]).await;
+    post(&served, &served.admin, "[namespace.pg]\n").await;
+    let settings = settings(&served.endpoint, &served.controller);
+    let threshold = settings.threshold;
+    let api = Api::new(settings).unwrap();
+    let mut controller = Controller::default();
+    let first = controller.reconcile(&api).await.unwrap();
+    assert!(
+        matches!(first, Decision::Write { active: 0, .. }),
+        "{first:?}"
+    );
+    for check in 0..=threshold {
+        let decision = controller.reconcile(&api).await.unwrap();
+        assert!(
+            matches!(decision, Decision::Wait { .. }),
+            "check {check}: {decision:?}"
+        );
+    }
+    let owned = Some(Some("db-failover".to_string()));
+    assert_eq!(owner_of(&served.council, "db-a").await, owned);
+    assert_eq!(owner_of(&served.council, "db-b").await, None);
     served.shutdown.cancel();
     served.council.shutdown().await.ok();
 }

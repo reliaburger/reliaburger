@@ -338,6 +338,9 @@ pub async fn batch_status_handler(
         let progress = record.state.summary();
         let mut summary = super::task_array_api::array_summary(batch_id, record, &nodes);
         super::task_array_api::enrich_summary(&mut summary, &arrays, batch_id);
+        // Worked out at read time, never stored (#2763).
+        let withheld = super::withheld::WithheldView::read(&state).await;
+        super::withheld::attach(&mut summary, withheld.waiting(record, &nodes).as_ref());
         summary["state_bytes"] = serde_json::json!(super::task_array_api::state_bytes([record]));
         summary["rates"] = serde_json::to_value(
             state
@@ -354,11 +357,13 @@ pub async fn batch_status_handler(
         {
             return response;
         }
+        let withheld = super::withheld::WithheldView::read(&state).await;
         let mut summary = super::task_array_api::manifest_summary(
             batch_id,
             manifest,
             &arrays,
             &state.task_arrays,
+            &withheld,
         )
         .await;
         let cohorts: Option<Vec<_>> = manifest
@@ -511,24 +516,22 @@ pub(crate) async fn relay_leader_answer(
     let exchange = async {
         let response = request.send().await?;
         let status = response.status().as_u16();
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .cloned();
+        let headers = response.headers().clone();
         let body = response.bytes().await?;
-        Ok::<_, reqwest::Error>((status, content_type, body))
+        Ok::<_, reqwest::Error>((status, headers, body))
     };
     match tokio::time::timeout(deadline, exchange).await {
-        Ok(Ok((status, content_type, body))) => {
+        Ok(Ok((status, headers, body))) => {
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
             let mut response = (status, body).into_response();
-            if let Some(content_type) = content_type
+            if let Some(content_type) = headers.get(reqwest::header::CONTENT_TYPE)
                 && let Ok(value) = axum::http::HeaderValue::from_bytes(content_type.as_bytes())
             {
                 response
                     .headers_mut()
                     .insert(axum::http::header::CONTENT_TYPE, value);
             }
+            super::api::carry_leader_audit(&headers, &mut response);
             response
         }
         Ok(Err(error)) => leader_unreachable(&error),
@@ -553,9 +556,12 @@ pub(crate) async fn relay_leader_stream(
     if let Some(content_type) = response.headers().get(reqwest::header::CONTENT_TYPE) {
         builder = builder.header(axum::http::header::CONTENT_TYPE, content_type.as_bytes());
     }
-    builder
+    let headers = response.headers().clone();
+    let mut relayed = builder
         .body(axum::body::Body::from_stream(response.bytes_stream()))
-        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+    super::api::carry_leader_audit(&headers, &mut relayed);
+    relayed
 }
 
 fn leader_unreachable(error: &reqwest::Error) -> Response {

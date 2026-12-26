@@ -46,7 +46,10 @@ def shared_tools():
     `install_script` in `tests/support/first_launch.rs` does for Rust tests.
     """
     digest = hashlib.sha256(repr(sorted(TOOLS.items())).encode()).hexdigest()[:16]
-    directory = Path(tempfile.gettempdir()) / f"reliaburger-installer-tools-{os.getuid()}-{digest}"
+    # The shared temporary directory, not this run's private one (#3039):
+    # one copy serves every run.
+    shared = os.environ.get("RELIABURGER_SHARED_TMPDIR") or tempfile.gettempdir()
+    directory = Path(shared) / f"reliaburger-installer-tools-{os.getuid()}-{digest}"
     # macOS's temporary-file sweep can empty an old copy and leave the
     # directory, and every test then failed reading `uname`. Start again.
     if directory.is_dir() and not all(
@@ -55,7 +58,7 @@ def shared_tools():
     ):
         shutil.rmtree(directory, ignore_errors=True)
     if not directory.exists():
-        staging = Path(tempfile.mkdtemp(prefix="reliaburger-installer-tools-"))
+        staging = Path(tempfile.mkdtemp(prefix="reliaburger-installer-tools-", dir=shared))
         for name, body in TOOLS.items():
             (staging / name).write_text(body)
             (staging / name).chmod(0o755)

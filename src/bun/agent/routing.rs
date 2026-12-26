@@ -291,19 +291,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // the `list_instances` borrow is released before the async workload-identity lookups.
         // A sidecar's cgroup is its own, beside its app's, so it is bound
         // under its app's identity: the same namespace and the same
-        // `allow_from` grants (#1426). Only sidecars that should be running
-        // beside a started instance are asked about.
+        // `allow_from` grants (#1426). Every sidecar not known to have
+        // exited is asked about, whatever its instance is doing (#1315).
         let mut pairs: Vec<((String, String), InstanceId, bool)> = Vec::new();
-        let mut sidecar_ids: Vec<((String, String), InstanceId, InstanceId)> = Vec::new();
         for instance in self.supervisor.list_instances() {
             let key = (instance.namespace.clone(), instance.app_name.clone());
-            if sidecars::runs_beside(instance.state) {
-                for sidecar in self.sidecars.running_beside(&instance.id) {
-                    sidecar_ids.push((key.clone(), instance.id.clone(), sidecar));
-                }
-            }
             pairs.push((key, instance.id.clone(), instance.is_being_created()));
         }
+        let sidecar_ids = self.sidecars_to_bind();
         let mut cgroup_ids: std::collections::HashMap<(String, String), Vec<u64>> =
             std::collections::HashMap::new();
         // Until a sync completes, the tick tries again (#351, stage 3).
@@ -379,6 +374,21 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     return;
                 }
             }
+        }
+        // A launch whose cgroup Bun made and bound before it started is
+        // bound from memory until the runtime names it (#1315): a sidecar
+        // restarting alone, or one beside an instance still starting, isn't
+        // asked about above, and its entries and allowlist must stay.
+        for (parent, cgroup) in self.sidecars.prestarted() {
+            let Some(instance) = self.supervisor.get_instance(&parent) else {
+                continue;
+            };
+            let key = (instance.namespace.clone(), instance.app_name.clone());
+            live_sidecars
+                .entry(parent)
+                .or_insert_with(|| (key, std::collections::BTreeSet::new()))
+                .1
+                .insert(cgroup);
         }
         match self
             .record_sidecar_sources(live_sidecars, &mut cgroup_ids, deadline)
@@ -511,8 +521,23 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 .map(|(id, _)| id.clone()),
         );
         let mut pending = false;
+        // The cgroup directories a leftover is looked for in, read at most
+        // once a sync (#3089).
+        let mut directories: Option<std::collections::HashMap<u64, Vec<std::path::PathBuf>>> = None;
         for parent in parents {
-            let (key, sidecars) = live.remove(&parent).unwrap_or_default();
+            let (key, sidecars) = match live.remove(&parent) {
+                Some(live) => live,
+                None => {
+                    let Some(instance) = self.supervisor.get_instance(&parent) else {
+                        // Nothing to bind it under: its record stays.
+                        continue;
+                    };
+                    (
+                        (instance.namespace.clone(), instance.app_name.clone()),
+                        std::collections::BTreeSet::new(),
+                    )
+                }
+            };
             let Some(mut owner) = self
                 .egress_bindings
                 .get(&parent)
@@ -524,25 +549,54 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 cgroup_ids.entry(key).or_default().extend(sidecars);
                 continue;
             };
-            let record = crate::bun::egress_owners::sidecar_cgroups_to_record(
+            // One that still holds a process stays recorded and bound,
+            // whatever the bookkeeping says: its allowlist and namespace
+            // identity go only once it's gone or empty (#1315, #3089).
+            let plan = crate::bun::egress_owners::plan_sidecar_record(
                 &owner.sidecar_cgroups,
                 &sidecars,
                 &self.cgroup_ns_bpf_keys,
+                |cgroup| {
+                    let directories = directories.get_or_insert_with(|| {
+                        // BLOCKING-OK: cgroupfs stats, an in-memory kernel interface
+                        crate::bun::egress_owners::cgroup_directories(
+                            self.egress_cgroup_candidates(),
+                            crate::sesame::egress::cgroup_id_of_path,
+                        )
+                    });
+                    // BLOCKING-OK: cgroupfs reads, an in-memory kernel interface
+                    crate::bun::egress_owners::populated_cgroup(cgroup, directories)
+                },
             );
-            pending |= !record.is_subset(&sidecars);
-            if record != owner.sidecar_cgroups {
-                owner.sidecar_cgroups = record;
+            // A held cgroup is looked at again by the next sync, whenever
+            // that is; it doesn't keep every tick syncing.
+            pending |= !plan
+                .record
+                .iter()
+                .all(|cgroup| sidecars.contains(cgroup) || plan.held.contains(cgroup));
+            if plan.changed {
+                owner.sidecar_cgroups = plan.record;
                 let landing = self
                     .checkpoint_egress_owner(&parent, Some(owner), Some(deadline))
                     .await?;
                 pending |= landing == Landing::InFlight;
+                // A departed sidecar's allowlist goes once no owner answers
+                // for its cgroup (#1315). One left behind by a crash
+                // denies more, not less, and the sweep scrubs it.
+                for cgroup in plan.departed {
+                    if let Err(error) = self.reprogram_cgroup_egress(cgroup, None).await {
+                        crate::diag!(
+                            "sesame: egress state of departed sidecar cgroup {cgroup} kept: {error}"
+                        );
+                    }
+                }
             }
             let recorded = self
                 .egress_bindings
                 .get(&parent)
                 .map(|owner| owner.sidecar_cgroups.clone())
                 .unwrap_or_default();
-            for cgroup in sidecars {
+            for cgroup in sidecars.into_iter().chain(plan.held) {
                 if recorded.contains(&cgroup) {
                     cgroup_ids.entry(key.clone()).or_default().push(cgroup);
                 } else {
@@ -706,11 +760,49 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // but is not evidence that those older requests have drained.
         let mut table = self.routing_table.write().await;
         table.replace(candidate);
+        let clamps = self.new_body_clamps(&mut table);
+        drop(table);
+        self.report_body_clamps(clamps).await;
         self.cluster_catalog = catalog;
         self.cluster_catalog_generation = Some(generation);
         self.cluster_ingress_configs = cluster_ingress;
         self.service_map_tx.send_replace(merged);
         Ok(())
+    }
+
+    /// The routes newly asking for a larger request body than this node
+    /// allows, if its ingress is enabled.
+    fn new_body_clamps(
+        &self,
+        table: &mut crate::wrapper::routing::RoutingTable,
+    ) -> Vec<crate::wrapper::routing::BodyLimitClamp> {
+        match self.ingress_body_cap {
+            Some(cap) => table.take_new_body_clamps(cap),
+            None => Vec::new(),
+        }
+    }
+
+    /// Record a warning event for each route the node clamps to its body
+    /// cap, so a tenant whose uploads get 413 early can see why (#1215).
+    async fn report_body_clamps(&self, clamps: Vec<crate::wrapper::routing::BodyLimitClamp>) {
+        for clamp in clamps {
+            let message = format!(
+                "ingress route {host} asks for max_request_body {requested} bytes, over this \
+                 node's [ingress] max_request_body_bytes of {cap}; bodies over {cap} bytes get 413 here",
+                host = clamp.host,
+                requested = clamp.requested,
+                cap = clamp.node_cap,
+            );
+            crate::diag!("wrapper: {}/{}: {message}", clamp.namespace, clamp.app_name);
+            self.record_event(
+                crate::bun::events::EventKind::Deploy,
+                crate::bun::events::EventSeverity::Warning,
+                Some(clamp.app_name),
+                Some(clamp.namespace),
+                message,
+            )
+            .await;
+        }
     }
 
     pub(super) fn merged_service_map(&self) -> crate::onion::service_map::ServiceMap {
@@ -777,16 +869,23 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         if let Err(e) = table.rebuild(&merged, &ingress) {
             crate::diag!("wrapper: ingress routing rebuild rejected some routes: {e}");
         }
+        let clamps = self.new_body_clamps(&mut table);
         drop(table);
+        self.report_body_clamps(clamps).await;
 
         // Retain the latest view even before the first DNS subscriber attaches.
         self.service_map_tx.send_replace(merged);
     }
 
-    /// Reconcile the perimeter firewall if cluster membership changed. The
-    /// `nft` subprocess runs off the loop; until it reports back, the tick
-    /// leaves the firewall alone.
-    pub(super) fn reconcile_firewall(&mut self) {
+    /// Reconcile the perimeter firewall if cluster membership or the
+    /// published host ports changed. The `nft` subprocess runs off the loop;
+    /// until it reports back, the tick leaves the firewall alone.
+    ///
+    /// A released port leaves the `published` set here, at the next tick,
+    /// even one a failed launch covered after the last rebuild. A newly
+    /// allocated one is added by its launch before the runtime creates it
+    /// (`PublishedPorts::cover`), and the next tick's rebuild keeps it.
+    pub(super) async fn reconcile_firewall(&mut self) {
         if !self.perimeter_config.enabled || self.firewall_applying.is_some() {
             return;
         }
@@ -798,59 +897,36 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let inputs = crate::firewall::rules::PerimeterInputs {
             nodes: self.collect_cluster_node_ips(),
             admitted: self.join_windows.active(std::time::Instant::now()),
+            // Copied out of the borrow in one statement (the `watch` rule).
+            failover: self
+                .failover_addresses
+                .as_ref()
+                .map(|addresses| addresses.borrow().clone())
+                .unwrap_or_default(),
+            // LOOP-INLINE: in-memory lock, no I/O
+            published: self.published_ports.wanted().await,
         };
-        if self.last_firewall_inputs.as_ref() == Some(&inputs) {
+        // The inputs record what the last rebuild rendered, not what covers
+        // added since: a launch that covered its port and then failed puts
+        // the allocator back where it was, with the port still in the
+        // kernel's set. So the set's own view is compared too.
+        if self.last_firewall_inputs.as_ref() == Some(&inputs)
+            && !self.published_ports.needs_rebuild_for(&inputs.published)
+        {
             return;
         }
 
-        let ruleset = match crate::firewall::rules::generate_ruleset(
-            &inputs.config(&self.perimeter_config),
-            &inputs.nodes,
-        ) {
-            Ok(ruleset) => ruleset,
-            Err(e) => {
-                // A malformed operator CIDR never reaches nft (NET8); the
-                // previous ruleset stays in force.
-                crate::diag!("warning: firewall ruleset generation failed: {e}");
-                return;
-            }
-        };
-
-        if self.last_firewall_inputs.is_none() {
-            self.warn_about_foreign_listeners();
+        // A malformed operator CIDR never reaches nft (NET8); the previous
+        // ruleset stays in force. The apply renders again with the ports
+        // the allocator holds by then.
+        let config = inputs.config(&self.perimeter_config);
+        if let Err(e) =
+            crate::firewall::rules::generate_ruleset(&config, &inputs.nodes, &inputs.published)
+        {
+            crate::diag!("warning: firewall ruleset generation failed: {e}");
+            return;
         }
-        self.spawn_perimeter_apply(ruleset, inputs);
-    }
-
-    /// Name each service that listens inside the host-port range without
-    /// being Bun's own or one of its workloads'. The perimeter closes the
-    /// whole range to non-members, so outsiders lose it (#2479).
-    fn warn_about_foreign_listeners(&self) {
-        let range = self.perimeter_config.host_port_range;
-        let mut own: std::collections::BTreeSet<u16> = self
-            .perimeter_config
-            .service_ports
-            .iter()
-            .copied()
-            .collect();
-        own.extend(&self.perimeter_config.cluster_ports);
-        own.insert(self.perimeter_config.management_port);
-        own.extend(
-            self.supervisor
-                .list_instances()
-                .iter()
-                .filter_map(|instance| instance.host_port),
-        );
-        for port in crate::firewall::rules::foreign_listeners_on_this_node(range, &own) {
-            crate::diag!(
-                "warning: something that isn't Bun listens on TCP port {port}, inside \
-                 [network] port_range ({}-{}); the perimeter firewall closes that range \
-                 to everything outside the cluster, so outsiders can't reach it. Move \
-                 port_range or the service",
-                range.0,
-                range.1
-            );
-        }
+        self.spawn_perimeter_apply(config, inputs);
     }
 
     /// Withdraw local routing and poll request release without blocking the agent loop.

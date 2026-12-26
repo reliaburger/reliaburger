@@ -69,6 +69,14 @@ it. One layer gets six minutes in all, or as long as it takes at 64 KiB/s
 if that's longer; past that the pull fails with `layer … did not arrive
 within N s`.
 
+A node copying a blob from a peer, for a deploy or for heal, has no
+deadline for the whole blob either. It gives up on that peer, and tries the
+blob's next holder, when the peer sends nothing for 30 seconds (`peer blob
+timed out: no bytes for 30s`) or when the transfer's average rate falls
+below 64 KiB/s after its first 30 seconds (`peer blob fell below the
+throughput floor`). A heal copy still has five minutes for all of an
+image's blobs, about 3 GB at 10 MB/s.
+
 Once a node has pulled and unpacked a digest-pinned image, it doesn't ask any
 registry about it again, nor the cluster's catalogue: a replica of a pushed
 or pull-through image restarts even while the cluster has no council
@@ -184,7 +192,8 @@ list for good.
 [images]
 redundancy = 2          # copies of every layer, the pushing node's included
 gc_retain_days = 7      # how long an untagged image is kept
-gc_interval_hours = 1   # how often expiry and GC run
+keep_tags = 50          # tags each repository keeps; 0 keeps them all
+gc_interval_hours = 1   # how often retention, expiry and GC run
 ```
 
 ### Deleting a tag
@@ -208,6 +217,23 @@ collected on every node. An image that an app or job pins
 long ago its tag moved. Expiry is what keeps the blob store bounded: without
 it, a CI job pushing `:latest` a few times a day would fill `max_storage`
 until every push and pull got a 413.
+
+### Old tags
+
+A CI job that tags every build `web:<git sha>` never moves or deletes a tag,
+so nothing would ever become untagged and nothing would expire. So each
+repository keeps its newest 50 tags (`keep_tags`), counted by when each tag
+was last pushed. Every hour the cluster untags the older ones, oldest first,
+and from then on they're ordinary untagged images: pullable by digest for
+`gc_retain_days`, then gone. Pushing `latest` again makes it new, however old
+its image is.
+
+A tag that an app, init container, sidecar, job or rollback target names
+(`web:v1`, `node1:5050/web:v1` or just `web`, which means `web:latest`) is
+never untagged, and neither is one whose image an app or job pins by digest,
+or one a rolling upgrade still needs. Those don't use up one of the 50 places
+either, so a repository can keep more than 50 tags. Set `keep_tags = 0` to keep
+every tag.
 
 ### Unpacked images
 
@@ -430,6 +456,12 @@ in one request, and we haven't found a setting in any of them that splits it.
 `relish build` uploads each blob in one request too. So keep every layer under
 512 MiB: split a large `COPY` or `RUN` into several steps.
 
+A client that does send chunks names each one's place in the layer with a
+`Content-Range` header. A chunk that doesn't start where the upload ends, such
+as one resent after its answer was lost, gets 416 and changes nothing. The
+answer's `Range` header says how many bytes the registry holds, so the client
+can carry on from there.
+
 At most four write requests run at once on a node. Clients push layers in
 parallel, so a fifth waits for a free slot, for up to 6 minutes, longer than
 an upload may take, and only then gets 429. Copies between nodes have slots of
@@ -590,6 +622,93 @@ size is fixed when the volume is created: a deploy that changes it on an
 existing volume is refused, with a message naming the volume, because
 resizing isn't supported yet.
 
+### Removing a volume
+
+`relish stop` and `relish delete` leave an app's managed volumes where they
+are, on purpose: deleting an app by mistake shouldn't take its data with it.
+So a volume goes only when you name it. `relish volumes` lists every managed
+volume on every node, with the disk it takes, and whether an app still
+claims it:
+
+```sh
+relish volumes
+relish volumes --orphaned -n prod
+```
+
+```
+NODE    NAMESPACE  APP    VOLUME  DISK       STATE
+node-1  prod       db     /data   3.0 GiB    in use
+node-1  prod       old    /data   512.0 MiB  orphaned
+node-2  prod       db     /data   1.0 MiB    orphaned
+node-3  prod       batch  /data   2.0 GiB    stopped
+```
+
+A volume is orphaned when its app was deleted, when the app no longer
+declares that mount path, or when the app keeps its volume on other nodes now
+and this copy was left behind. Scaling a volume app down leaves copies behind
+this way: from three replicas to one, the two nodes it no longer runs on keep
+their copies, and they show as orphaned. Nothing removes them by itself, since
+scaling up again may use one. `relish wtf` reports each one as a
+`volume-orphaned` warning, with its node and size. A volume is `stopped` when
+its app is stopped (`relish stop`): the app still owns it, so `relish wtf`
+says nothing, but you may remove it, and the app then starts on an empty
+volume next time. A volume named like `/data.move-tombstone-m4-e2` is a
+`tombstone`: the old copy a move left on its source node (see "Moving a
+replica" in [Operations](12_operations.md)). The node removes it a day after
+the move completed, and keeps it while the move didn't complete, since it may
+be the only good copy; its line names the move, for `relish move status m4`.
+It isn't orphaned, so `--orphaned` and `relish wtf` leave it out, but you may
+remove it sooner. Remove one with:
+
+```sh
+relish volumes delete old /data -n prod --node node-1
+```
+
+The command asks before it removes anything:
+
+```
+Remove volume /data of prod/old on node-1? Its data is gone for good. [y/N]
+```
+
+For a stopped app's volume the question adds that the app starts on an empty
+volume next time, and so does the line printed once it's gone. Only `y` or
+`yes` goes ahead. `--yes` skips the question. A script or an agent has to
+pass it: with no terminal to ask at, or with `-o json`, the command refuses
+before it sends anything, with an error that says to pass `--yes`.
+
+The command names one volume: the app, the mount path exactly as the list
+prints it, and the node. There are no patterns and no "remove everything
+unused". `--node` can be left out when only one node holds that volume. The
+node that holds it makes the final call, whichever node you send the command
+to, and refuses (with a 409 naming the app and the node) while:
+
+- an app still declares the volume and is placed on that node;
+- the app isn't stopped but is waiting for room, and will start again on
+  that node, with this data (stop or delete the app first if you mean to
+  throw the data away);
+- the app declares the volume and the cluster records no node for it, as for
+  a daemon set, and it isn't stopped;
+- an instance of the app is still on the node, running or about to restart
+  (a stop that hasn't finished yet);
+- a deploy, a snapshot or a restore holds the app's volumes.
+
+It only removes what Bun made: a path with no provisioning record beside it,
+a path that runs through a symlink, a host path, or anything inside another
+volume is refused (a 404), and a mount path with `..`, a trailing slash or a
+doubled slash is refused as malformed (a 400). Nothing beside the volume is
+touched: not the app's other volumes, not a directory with a similar name,
+and not the volume's snapshots, which `relish snapshot delete` removes. A
+loop volume is unmounted and its image deleted; a Btrfs volume is deleted as
+a subvolume.
+
+Removing a volume needs a Deployer token that reaches the app's namespace,
+the same as `relish delete`, and `deploy` on the app under a `[permission]`
+block. Each removal is in the audit log as `volume.removed`, with who asked,
+when, the mount path, the node and the bytes freed (`relish audit --action
+volume.removed`). If Bun dies part-way through a removal, what's left is
+marked as being removed: `relish volumes` shows it as `removing`, nothing
+mounts it, and running the same `relish volumes delete` again finishes it.
+
 ### Host paths
 
 A `source` on a volume (mounted read-write) or on a `config_file` (read-only)
@@ -620,11 +739,18 @@ container. Two gates stand in the way:
   resolved path it checked, not the path as written. A `source` of
   `/srv/import/current` that is a symlink to `/srv/import/releases/v2` mounts
   `/srv/import/releases/v2`, and swapping the link afterwards doesn't change
-  what's mounted, until the next deploy checks it again. One race remains:
-  runc mounts the resolved path by name, so anyone who can write under a
-  listed prefix can still replace a directory on that path with a symlink
-  between the check and the mount (or a later restart). Only list
-  directories whose contents you trust to that extent.
+  what's mounted, until the next deploy checks it again. Just before runc
+  starts each container, including on a restart, the node opens the
+  resolved path one component at a time without following any symlink, and
+  has runc mount the directory or file it opened rather than the name. If
+  someone who can write under a listed prefix has replaced a directory on
+  that path with a symlink since the check, the container fails to start,
+  with an error naming the path; it never gets what the symlink points at.
+  A new real directory at the same path is still under the prefix you
+  listed, so it's mounted. On a rootless node the node can't mount, so it
+  checks the path again a moment before runc mounts it by name, and a
+  symlink swapped into that last moment is still followed. List only
+  directories whose contents you're happy for the app to see.
 - **A token with a `[permission]` block needs `host-exec`** as well as
   `deploy` for an app with any `source` (see `security`).
 

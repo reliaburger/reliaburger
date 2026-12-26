@@ -27,6 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import socketserver
 import sys
 import threading
 import time
@@ -95,6 +96,13 @@ def make_server(address, port, secret, log):
 
     class Server(ThreadingHTTPServer):
         daemon_threads = True
+
+        def server_bind(self):
+            # HTTPServer's own looks up the address's name before it listens,
+            # which took 35 s on one host (#3051). This file is copied alone
+            # into the guests, so it can't import no_lookup_http.py.
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
 
         def get_request(self):
             connection, peer = super().get_request()

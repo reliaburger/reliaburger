@@ -102,7 +102,7 @@ Which units come back is the crate's choice, and it has changed its mind before:
 
 The bump did change one number on purpose. On macOS, sysinfo 0.38 counts used memory the way Activity Monitor does (app memory plus wired plus compressed), where 0.33 added up active, wired, compressed and speculative pages. So `node_memory_used_bytes` on a Mac now matches what you see in Activity Monitor. Linux still computes it as `MemTotal` minus `MemAvailable`. sysinfo 0.34 also turned its `multithread` feature off by default; we turn it back on, so the process scan still runs on a thread pool as it did before the bump.
 
-Collection runs every 10 seconds. Each sample is a `(timestamp, metric_name, labels_json, value)` tuple, buffered in memory and turned into an Arrow RecordBatch when it's flushed to a Parquet file: every ten minutes, or sooner once the buffer holds 50,000 rows ([Writing less](#writing-less) says why it isn't every minute any more).
+Collection runs every 10 seconds. Each sample is a `(timestamp, metric_name, labels_json, value)` tuple, buffered in memory and turned into an Arrow RecordBatch when it's flushed to a Parquet file: every ten minutes, or sooner once the buffer holds 10,000 rows ([Writing less](#writing-less) says why it isn't every minute any more).
 
 ## Prometheus scraping
 
@@ -336,6 +336,128 @@ We kept the per-minute buckets on the node and the judgement in `wtf` for the sa
 
 The tests start from rows, not from a cgroup. `throttling_history_splits_each_rise_into_its_minute` checks a rise lands in the minute of its later sample, and `a_restart_adds_its_new_series_and_a_reset_counts_from_zero` checks neither a new PID nor a reset makes the rise negative. In `diagnose.rs`, the tests build twenty minutes of an instance, idle or burning at its limit, and say what #2880 asked for: `a_four_minute_burn_at_the_limit_raises_nothing`, `fifteen_minutes_of_sustained_throttling_raises_a_warning` (and fourteen don't), `the_finding_clears_within_one_window_after_throttling_stops`, `an_app_with_autoscaling_headroom_is_informational` and `throttling_is_never_critical`.
 
+### Where latency problems live
+
+Until 0.4.0, `relish metrics` showed a histogram as its mean, and nothing else. That's the wrong number for latency. An app that answers 99 requests in 1 ms and one in 2 s has a mean of 21 ms, which looks fine, while one user in a hundred waits two seconds. "Slow at peak" lives in the tail, and the benchmark we designed around that incident found that Reliaburger's own metrics couldn't show it ([#2848](https://github.com/reliaburger/reliaburger/issues/2848)).
+
+The data was there all along. We already stored every `_bucket{le}` series as a counter, exactly so that percentiles could be worked out later. What was missing was the arithmetic, and it's the arithmetic Prometheus's [`histogram_quantile`](https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) does ([`BucketQuantile` in `promql/quantile.go`](https://github.com/prometheus/prometheus/blob/main/promql/quantile.go)). Take p99 of 100 observations: its *rank* is 99. Walk the cumulative buckets until one holds at least 99, and assume the observations inside that bucket are spread evenly between its lower bound and its upper one. If 90 requests took 100 ms or less and 100 took 500 ms or less, rank 99 is nine tenths of the way through the ten requests between 100 and 500 ms, so p99 is 460 ms. A percentile is only as good as the buckets around it, and we copy Prometheus's answers at the edges so the numbers match what an operator's Grafana would say:
+
+- a rank that lands in the `+Inf` bucket answers the highest finite bound, since all we know is "more than that";
+- a first bucket whose bound is zero or below answers that bound;
+- counts that dip from one bucket to the next (two buckets scraped a moment apart can disagree) are raised to stay cumulative;
+- no `+Inf` bucket, or no observations at all, is no answer. Prometheus says NaN; we say `None`.
+
+Here's the core of `mayo::series::histogram_quantile`:
+
+```rust
+let mut buckets = buckets.to_vec();
+buckets.sort_by(|left, right| left.upper_bound.total_cmp(&right.upper_bound));
+let (inf, finite) = buckets.split_last_mut()?;
+if inf.upper_bound != f64::INFINITY || finite.is_empty() {
+    return None;
+}
+```
+
+Two things here are Rust being careful about floats. You can't call `sort()` on a `Vec<f64>` at all: `sort` needs `Ord`, and `f64` only has `PartialOrd`, because `NaN` compares as neither less, equal nor greater (we met this in Chapter 1). `total_cmp` is the escape hatch, a total order defined by IEEE 754 that puts every float, `NaN` included, somewhere. `split_last_mut` hands back the last element and the rest of the slice as two *separate* mutable borrows, `Option<(&mut Bucket, &mut [Bucket])>`. The borrow checker won't let you take two `&mut` into one `Vec` with indexing, because it can't prove the indices differ; `split_last_mut` can, since the two halves don't overlap. It returns `None` for an empty slice, so `?` turns "no buckets" into "no answer" in one character.
+
+Which buckets go in? A bucket's value is a counter since the process started, so a percentile of the raw counts is a percentile of the app's whole life. We want "the last fifteen minutes", which is the *increase* of each bucket over the window, Prometheus's `histogram_quantile(0.99, increase(x_bucket[15m]))`. `bucket_increases` works that out per scrape interval, per instance, and it takes the increase of each label set *before* adding label sets together. An app labelling its histogram by path has one set of buckets per path, and if one path's counters reset (the process restarted) and we summed first, the dip would read as a reset of the whole instance and throw the other paths' growth away. As with rates, a counter that went down counts again from zero. Unlike Prometheus, we don't extrapolate to the window's edges; the window is the samples we have.
+
+From those per-interval increases, each reader takes what it needs. The overview (`relish metrics web`) adds every instance's newest interval together, Prometheus's `sum by (le)`, and shows the app's p50, p95 and p99 next to the mean. `--name` adds up each instance's whole window and shows one line per instance, with `--quantile 0.999` (repeatable) choosing other percentiles. `-o json` carries them as `quantiles: [{q, value}]`, `value` being `null` rather than zero when there's nothing to say. The dashboard's chart endpoint gets a fifth kind, `quantile`, which draws `kind=quantile&q=0.99` as one line per instance per interval, and an app whose latency histogram has buckets gets a "p99 Latency" chart next to the mean one. A summary has `_sum` and `_count` but no buckets, so it keeps its mean and shows `-` for the percentiles.
+
+None of this changed what's stored. The buckets were always kept, the rollups downsample each bucket on its own (which is what keeps percentiles computable over longer ranges), and the quantiles are computed when they're read, like the throttling ratio above.
+
+### Latency against load
+
+A p99 on its own still doesn't answer the question that "slow at peak" asks: *at what request rate* does p99 take off? Before 0.4.0 you answered it by lining up two series by eye, requests per second on one chart and latency on another, and guessing where one bent as the other climbed ([#2849](https://github.com/reliaburger/reliaburger/issues/2849)).
+
+It turns out the latency histogram can answer both halves alone. Its `+Inf` bucket counts every request it timed, so the bucket increases of one minute give that minute's request rate *and* its percentiles, from the same requests. Nothing has to be lined up with anything, and the rate is exactly the traffic the latency describes. (We looked for something better first. The ingress counters are node-wide, not per app, so they can't say which app was busy; an app's own `http_requests_total` might count requests the histogram doesn't time.)
+
+So `src/mayo/load.rs` cuts the histogram into whole minutes, adds an app's instances together minute by minute, and groups the minutes into five rate bands of equal width, from the quietest minute to the busiest. Each band's p50 and p99 come from its minutes' buckets added together, which weights every minute by its requests, just as Prometheus's `histogram_quantile` over `sum by (le)` would. `relish metrics web --by-load` prints them:
+
+```text
+default/web http_request_duration_seconds by request rate (last 10m, 9 whole minutes)
+REQ/S        MINUTES   REQUESTS        P50        P99
+5.00-12.00         3       1500     12.5ms     24.8ms
+12.00-19.00        0          0          -          -
+19.00-26.00        2       2400     12.5ms     24.8ms
+26.00-33.00        0          0          -          -
+33.00-40.00        4       9600    550.0ms    991.0ms
+```
+
+Equal-width bands make the left column a linear axis of load, which is what the question asks about. Equal-*count* bands (quintiles of the minutes) would put five minutes in each band but bunch a long quiet night into four bands and the peak into one. An empty band shows `-`, not zero: nothing ran at that rate, which is different from running fast. Only whole minutes count. The minute the window opens in and the one still running hold part of a minute's requests, and would read as a dip in load that never happened.
+
+`band_members` does the grouping, and has one small trap. A band's index is `((rate - low) / width) as usize`, and the busiest minute sits exactly on the top edge, so it computes as one band past the last. `.min(count - 1)` puts it back. The `as usize` cast is also worth a word: Rust never converts numbers implicitly, unlike C, and `as` from `f64` to an integer truncates towards zero and *saturates* (a negative becomes 0, `NaN` becomes 0) rather than being undefined behaviour as C's cast is.
+
+The overview shows the rate too. Each histogram line ends with the rate it observed over the newest interval, `at 8.40/s`, and `-o json` carries it as `rate`. On the dashboard the requests chart now shares a row with the p99 chart, over the same fifteen minutes, so a p99 climbing with traffic reads straight across. An app that counts its requests only in its latency histogram gets the rate from the histogram's `_count`.
+
+### A finding for the knee
+
+`relish wtf` reads the same minutes. Each node's `/v1/diagnostics` already read twenty minutes of throttling counters from its Mayo store; now it also reads every `_bucket` series whose name says duration or latency, picks each app's latency histogram, and sends each instance's minutes (`latency_history` in `src/bun/diagnostics.rs`). JSON has no infinity, so the bucket bounds travel as their `le` labels, `"+Inf"` included, and `parse_bound` turns them back into numbers in `wtf`.
+
+`latency_knee` in `src/relish/wtf/diagnose.rs` compares the busiest band with *the quieter half of the minutes*, those below the median rate. Why not the band below the top? Because a knee that starts at 60% of the peak makes the top two bands both slow, and a comparison with its neighbour would see nothing. The quieter half is the app's normal. A knee, then, is all of these:
+
+- **The busiest band holds three whole minutes.** One slow minute at the peak is a garbage collection or a cold cache. Three is a load the app can't carry.
+- **Load actually rose.** The busiest band's rate is at least 150% of the quieter half's. A steady load has one band and no knee, however slow it is: something else made it slow.
+- **p99 rose at least 3x.** p99 comes from buckets, and the client libraries' default buckets grow by about 2.5x each. Less than 3x can be one bucket's rounding.
+- **p99 rose at least twice as much as the load did.** If the rate doubled and p99 doubled, latency grows in a straight line with load. That's a trend to plan capacity by, not a knee; a knee is latency growing much faster than the load that drives it.
+- **The slow p99 is at least 100 ms**, about where people notice a wait. Going from 2 ms to 20 ms is a knee no user feels. A histogram whose name ends in neither `_seconds` nor `_milliseconds` (or `_ms`) has no unit we can compare a floor with, so it isn't judged.
+- **Each side holds a hundred requests.** Below that, p99 is just the slowest request.
+
+The finding is a warning, never critical, for the reason throttling is: an app that answers slowly still answers, and when it stops, its health checks and alerts say so.
+
+```text
+web p99 rose to 995.0ms at 85.00 req/s and up, 40x its 24.9ms at 30.00 req/s
+```
+
+The tests build the series the issue describes: `a_p99_that_takes_off_at_the_busiest_rates_is_a_knee` (20 ms up to 80 req/s, 800 ms past it), `latency_growing_in_step_with_load_is_no_knee` (3 ms per req/s, which never reaches 3x across a band), `a_steady_load_has_no_knee_however_slow`, `a_short_slow_peak_is_no_knee` (two minutes don't, three do), and `a_knee_must_be_slow_enough_to_notice_and_at_the_busy_end`.
+
+One thing here is a compromise. The latency minutes don't live in `WtfInputs`, the evidence struct every check reads; they travel beside it, and `relish wtf` adds the `latency` check to the report after `diagnose`, the way it adds `environment`. Rust struct literals must name every field (there's no default for a missing one, as Go's zero values give), so a new field in `WtfInputs` changes every place that builds one, and the agent tools, which were being rewritten on another branch at the time, build several. So `collect_with_latency` returns the two side by side, as a tuple, and each command that wants the knee calls `check_latency` itself. `relish agent context` and `relish agent diagnose` now do, so an agent gets the same warning a person does, and its `next` step for it is `relish metrics web --by-load`.
+
+### Beside every row
+
+The issue asked for one more thing: the rate next to the percentiles wherever latency shows up, so nobody has to line the two up by hand. Two places were still missing it.
+
+`relish top` is the first command most people run when something feels slow, and it showed CPU, memory and throttling but no traffic. It now ends each row with `REQ/S`, `P50` and `P99`:
+
+```text
+NODE               APP                  NAMESPACE    STATE      PID      RESTARTS      CPU     MEMORY THROTTLED    REQ/S      P50      P99
+rb-1               podinfo              default      running    2311     0           25.0%   23.0 MiB         -    42.50   12.0ms  840.0ms
+rb-2               podinfo              default      running    2290     0            1.0%      900 B         -        -        -        -
+```
+
+As everywhere else in this chapter, all three come from the latency histogram. They aren't one sample, as CPU and memory are: they cover the two minutes of store `top` reads, or three scrapes when a node scrapes its apps less often than every 40 seconds, since a rate needs intervals to time. Each node does the work for its own instances, on one snapshot of its Mayo store for both queries (the appliance console asks for `/v1/top` every five seconds): `stored_latency_rows` reads the latency `_bucket` series (the same query `/v1/diagnostics` makes, now shared), `app_latency_histograms` picks each app's histogram and turns the counters into per-interval increases, and `top::latest_latency` keys the answer by namespace, app and instance id, which is the `instance` label the scraper puts on every sample.
+
+The rate needs a time, and here there's a small trap. `bucket_increases` keys each interval by when it *ended*; the first interval's start, the oldest sample, isn't kept. So `mayo::load::recent_rate` leaves the first interval out and divides the rest by the time between the first and last ends:
+
+```rust
+let first = *histogram.steps.keys().next()?;
+let last = *histogram.steps.keys().next_back()?;
+if last <= first {
+    return None;
+}
+let buckets = series::merge_buckets(
+    histogram.steps.range(first + 1..).map(|(_, buckets)| buckets.clone()),
+);
+Some((observations(&buckets) / (last - first) as f64, buckets))
+```
+
+`steps` is a `BTreeMap`, so its keys come out sorted, and `next_back()` takes the largest without walking the rest (a `BTreeMap` iterator runs from both ends). `range(first + 1..)` is every entry after the first: `first + 1..` is a `RangeFrom`, an open-ended range value, the same type `&v[1..]` uses for slices. One interval gives `last == first` and no rate, which is the honest answer: one interval can't be timed.
+
+Picking p50 and p99 shows off a small Rust feature:
+
+```rust
+let [p50, p99] = crate::mayo::load::LOAD_QUANTILES
+    .map(|q| crate::mayo::series::histogram_quantile(q, &buckets));
+```
+
+`LOAD_QUANTILES` is a fixed-size array, `[f64; 2]`, and arrays have their own `map` that returns another array of the same length, here `[Option<f64>; 2]`. Because the length is part of the type, `let [p50, p99] = ...` destructures it with no runtime check. Try `let [p50, p99, p999] = ...` and it's a compile error, not an index out of bounds. A `Vec` couldn't promise that.
+
+The other place is `relish agent context`, the first call an agent makes. It gets a `latency` section: for each app with a latency histogram, its request rate beside its p50 and p99 in the last complete minute, busiest first and at most ten, so the answer stays the same size on a cluster with three hundred apps.
+
+Which minute is "the last complete one" took a review to get right. The first version took each app's newest minute with data, so an app that stopped ten minutes ago showed its old traffic as current, which is exactly the wrong answer for a crash loop. And the newest whole minute isn't safe either: a scrape due in its last seconds may not have landed, and if the laptop's clock runs ahead of the nodes', the minute isn't over where the samples are. So `latency_minute` takes the minute before it, which ended at least a minute ago, and an app with no data in that minute is left out rather than shown stale. With the knee warning in `warnings`, an agent reads "web: 95 req/s, p99 995 ms" next to "web p99 rose to 995.0ms at 85.00 req/s and up" without fetching a single series. `latency_section` in `src/relish/agent/context.rs` reads the same `app_latencies` the knee check does, so the two can't disagree about which minutes they looked at.
+
+`relish top` reads the node's own store, and `agent context` the twenty minutes `/v1/diagnostics` already sends. Neither needed a new endpoint.
+
 ## Alert evaluation
 
 Four built-in alert rules catch the most common failure modes:
@@ -347,7 +469,7 @@ Four built-in alert rules catch the most common failure modes:
 
 Until 0.3.6 the memory rules were 85% and 70%, and the thresholds were baked
 into the code. Then #2732 had Bun lock its own code into memory (Chapter 15
-tells that story), which pins about 100 MB the kernel can't reclaim, and the
+tells that story), which pins 100 MB or more the kernel can't reclaim, and the
 2 GB soak nodes sat above 70% and raised `memory_high` for no fault at all. A
 warning that fires on a healthy node teaches people to ignore warnings. So the
 defaults moved to 85% and 95% ([#2757](https://github.com/reliaburger/reliaburger/issues/2757)),
@@ -737,7 +859,7 @@ How do a couple of 6 KB files a minute become half a gigabyte a day? The flush i
 
 So we changed two things.
 
-**Flush less often.** Both buffers now flush every ten minutes, or earlier once they hold 50,000 rows, and still once more on a clean shutdown. The decision is a small type of its own, `FlushSchedule` in `src/mayo/flush_schedule.rs`, so it can be tested without a running Bun:
+**Flush less often.** Both buffers now flush every ten minutes, or earlier once they hold 10,000 rows, and still once more on a clean shutdown. The decision is a small type of its own, `FlushSchedule` in `src/mayo/flush_schedule.rs`, so it can be tested without a running Bun:
 
 ```rust
 pub fn due(&self, now: Instant, buffered_rows: usize) -> bool {
@@ -756,6 +878,10 @@ What does a longer interval cost? Not freshness. Every query reads the unflushed
 **Sync the parent once.** The parent-directory `fsync` is there for one moment: when the flush has just created the metrics directory, so the directory's own entry is durable before we claim a file inside it is. Doing it on every flush bought nothing. The store now keeps a `directory_confirmed` flag, shared by every pending flush it hands out. The first flush of a store still confirms the parent, because a previous Bun may have created the directory and crashed before syncing it. After that, the parent is synced only when `prepare_local_mayo_directory` had to create a directory again, say because someone deleted it. A steady-state metrics flush is now two `fsync`s, like the rollup one. `the_parent_directory_is_synced_only_when_the_metrics_directory_is_new` counts the parent syncs across five flushes and a deleted directory.
 
 Together with the cron fix, the estimate for an idle node is about 0.1 GB a day, down from 1.5 to 1.9.
+
+**But not too much at once.** The first version let each buffer grow to 50,000 rows before the size trigger fired. That looked cheap: about 10 MB of memory a buffer at the most, and an idle node never got near it. Then the 0.3.5 day run showed Bun using about 50% more memory than 0.2.8 did ([#2663](https://github.com/reliaburger/reliaburger/issues/2663)). We ran the same 50-minute load on every release from 0.2.8 to 0.3.5, on the same guest, and summed Bun's resident memory over the three nodes. It was flat, within noise, up to 0.3.4 (595 to 639 MiB) and stepped up to 686 MiB in 0.3.5, the release with the ten-minute flush. Node 1's memory saw-toothed on about a ten-minute period: each buffer now held up to ten minutes of a busy node's rows instead of one.
+
+Both thresholds are now 10,000 rows (`METRICS_FLUSH_ROWS` and `ROLLUP_FLUSH_ROWS`), the value the lite profile already used. That's about 2 MB a buffer. An idle node buffers about 6,000 metric rows in ten minutes, so it still flushes on the timer and writes as little as the eMMC fix intended. A busy node flushes sooner and writes more files, but each still holds thousands of rows, and a busy node isn't the small appliance the fix was for. The lite profile's own threshold went away, since it now matches the standard one. `both_buffers_flush_by_ten_thousand_rows` pins the two constants: a test that checks a number looks thin, but this number has a measured cost on each side, and the test's doc comment says what that is, so a later change has to argue with it.
 
 ## Hardening the log path
 
@@ -899,8 +1025,8 @@ switch. A `LogFrame` is either a line *or* a warning, never both and never
 neither, and `match` won't compile until you've said what happens to each. By
 default serde writes an enum like this "externally tagged": the variant name
 becomes the JSON key, so a WebSocket frame reads
-`{"line":"[node-2 web-1] ready"}` or `{"warning":"node node-3 left the
-cluster; no longer following its logs"}`. The SSE side maps `Warning` to an
+`{"line":"[node-2 web-1] ready"}` or `{"warning":"node node-3: gossip
+marks it left; no longer following its logs"}`. The SSE side maps `Warning` to an
 `event: warning` block, exactly as before, so `relish logs -f` didn't change.
 
 The TUI decodes each frame and shows a warning in line, where it happened,
@@ -2145,7 +2271,13 @@ A fork is a debt: every arrow-rs fix after 59.3.0 passes you by until you redo t
 
 Leaving the fork paid off in 0.2.6. On 2 November, RUSTSEC-2026-0442 reported that arrow-data 59.3.1 can read past the end of a RunEndEncoded array's values. The 0.2.6 candidate's release audit refused it. Upstream had already released 59.3.2 on the same line, so the fix was `cargo update` on the fifteen arrow and parquet crates: a `Cargo.lock` change, with no code and no fork. Our own files never build RunEndEncoded arrays, but the advisory is in a crate that reads files from disk, so we took the patch rather than adding an exception to `.cargo/audit.toml`.
 
-zstd hasn't been so easy. On 26 October RustSec published thirteen advisories against zstd 0.13.3 and zstd-safe 7.3.0, and zstd 0.14.3 fixes all of them. But Parquet's zstd codec on the 59 line still asks for `zstd = "^0.13"`, and in Cargo a caret requirement below 1.0 treats the minor version as the breaking one, so `^0.13` will never accept 0.14. Only Arrow 60 moves, and DataFusion 55 needs Arrow 59. 0.2.3 shipped with a dated exception for the thirteen IDs (#1366). Then we shrank it: our own source bundle (#1570) and rust-embed's `include-flate` moved to zstd 0.14, and a test in `tests/suite/dependency_audit.rs` now fails if anything except Arrow, Parquet and DataFusion depends on the old line. The two versions share one copy of the C library, `zstd-sys` 2.1.2 with libzstd 1.5.7, so the bytes we write didn't change. The Rust wrapper got a new major version, but the frames on disk are the same, so no log, metric or bundle needs migrating. The rest of the exception waits for DataFusion 56, which moves to Arrow 60. It's on a release branch but not yet on crates.io, and we won't ship a database engine from a git branch to save one audit entry.
+zstd hasn't been so easy. On 26 October RustSec published thirteen advisories against zstd 0.13.3 and zstd-safe 7.3.0, and zstd 0.14.3 fixes all of them. But Parquet's zstd codec on the 59 line still asks for `zstd = "^0.13"`, and in Cargo a caret requirement below 1.0 treats the minor version as the breaking one, so `^0.13` will never accept 0.14. Only Arrow 60 moves, and DataFusion 55 needs Arrow 59. 0.2.3 shipped with a dated exception for the thirteen IDs (#1366). Then we shrank it: our own source bundle (#1570) and rust-embed's `include-flate` moved to zstd 0.14, and a test in `tests/suite/dependency_audit.rs` now fails if anything except Arrow, Parquet and DataFusion depends on the old line. The two versions share one copy of the C library, `zstd-sys` 2.1.2 with libzstd 1.5.7, so the bytes we write didn't change. The Rust wrapper got a new major version, but the frames on disk are the same, so no log, metric or bundle needs migrating. The rest of the exception was going to wait for DataFusion 56, which moves to Arrow 60. Then the zstd maintainer patched the old line too, in 0.13.4, and the thirteen exceptions went on 12 November without any of our code moving (Chapter 15 has that part).
+
+DataFusion 56 reached crates.io on 24 November, and 0.4.0 takes it (#1366). It brings Arrow and Parquet 60.2.0, which ask for zstd 0.14, so `Cargo.lock` holds one zstd line again, and it drops the second copy of `object_store` that DataFusion 55 pulled in. Our code changed in one place. `TableProvider::scan`, the method Mayo's streamed Parquet table implements, used to take its column projection as `Option<&Vec<usize>>` and now takes `Option<&[usize]>`. `&[usize]` is a *slice*: a borrowed view of some run of `usize`s, wherever they live, a `Vec`, an array or part of either. A `&Vec<usize>` can only point at a `Vec`, so asking for one forces the caller to own a `Vec` even when it has the numbers somewhere else. Clippy flags `&Vec<T>` parameters for that reason (`ptr_arg`), and our own rules say the same: borrow the most general form. Inside `scan`, `indices.clone()` became `indices.to_vec()`, which copies a slice into a new `Vec` of our own.
+
+The part that needed care wasn't the API. Every node already has log, metric and rollup files on disk that Parquet 59 wrote, and a new release must read them. So before touching `Cargo.toml` we flushed a small, fixed data set through each store with the old versions and committed the files to `tests/fixtures/parquet-datafusion-55/`. `tests/suite/parquet_format.rs` opens each store over a copy of those files, checks every row comes back, then writes a new file next to them and queries both, which is what a node does on its first flush after an upgrade. A third test writes the same data with today's versions and compares the files' layout with the fixture's: schema, codec, the encoding of every page and the footer metadata.
+
+That comparison caught one difference. Parquet records, per column chunk, a list of the encodings its pages use. Parquet 59 always put RLE in that list, because RLE is how definition and repetition levels are encoded. Parquet 60 lists it only when a column has levels, and a required, non-nested column has none. The pages are encoded exactly as before; only the summary got more accurate, and no reader decodes from that list, since each page header names its own encoding. The test drops RLE from the summary of columns that have no levels and compares everything else exactly. pyarrow 26 read both the fixture and the new files and returned the same rows. The data on disk didn't change, so the `state` compatibility version didn't either.
 
 ### Server-rendered HTML with meta refresh beats React
 

@@ -36,10 +36,16 @@ pub fn largest_that_fits(total: usize, fits: impl Fn(usize) -> bool) -> Option<u
 }
 
 /// How many bytes `envelope` takes as `relish agent` prints it: one line of
-/// JSON and its newline, as [`super::budget::render`] measures it.
+/// JSON and its newline, as [`super::budget::render`] measures it, with the
+/// `untrusted_notice` rendering adds when `data` carries untrusted text.
 pub fn printed_length<T: Serialize>(envelope: &Envelope<T>) -> usize {
     // Serialising these plain structs can't fail: every map key is a string.
-    serde_json::to_string(envelope).map_or(usize::MAX, |json| json.len() + 1)
+    serde_json::to_value(envelope).map_or(usize::MAX, |value| {
+        super::budget::with_untrusted_notice(value)
+            .to_string()
+            .len()
+            + 1
+    })
 }
 
 /// `bytes` rounded up to a whole KiB, for a `--max-bytes` hint.
@@ -67,6 +73,26 @@ mod tests {
     #[test]
     fn says_none_when_nothing_fits() {
         assert_eq!(largest_that_fits(10, |_| false), None);
+    }
+
+    #[test]
+    fn the_printed_length_counts_the_untrusted_notice_rendering_adds() {
+        use super::super::untrusted::{Origin, Untrusted};
+        use super::super::{BuildInfo, CommandName, render};
+        let build = BuildInfo {
+            version: "0.2.7".to_string(),
+            commit: None,
+            dirty: None,
+            source_digest: None,
+        };
+        let envelope = Envelope::answered(
+            CommandName::Logs,
+            build,
+            serde_json::json!({"text": Untrusted::new(Origin::WorkloadLog, ["x"])}),
+        );
+        let rendered = render(&envelope, 1024 * 1024, "relish agent logs web");
+        assert!(rendered.json.contains("untrusted_notice"));
+        assert_eq!(printed_length(&envelope), rendered.json.len());
     }
 
     #[test]

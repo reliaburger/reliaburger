@@ -92,6 +92,10 @@ pub struct RuncGrill {
     networks: Arc<Mutex<HashMap<InstanceId, ContainerNetwork>>>,
     /// Active host-port publications, torn down with the container.
     port_handles: Arc<Mutex<HashMap<InstanceId, PortMapHandle>>>,
+    /// Instances whose own exit is confirmed but whose network stays for a
+    /// sidecar still running in it, each with its clock (#1315). In memory
+    /// only: a restarted Bun starts each clock again.
+    held_networks: Arc<Mutex<HashMap<InstanceId, owned::NetworkHold>>>,
     /// Node index for IP address assignment (maps to a /23 subnet).
     node_index: u16,
     /// Durable reservations, including incomplete network setup.
@@ -174,6 +178,7 @@ impl RuncGrill {
             runc_program: PathBuf::from("runc"),
             networks: Arc::new(Mutex::new(HashMap::new())),
             port_handles: Arc::new(Mutex::new(HashMap::new())),
+            held_networks: Arc::new(Mutex::new(HashMap::new())),
             node_index,
             dns_nameserver: None,
             dns_sources: tokio::sync::watch::channel(
@@ -256,19 +261,39 @@ impl RuncGrill {
         self.bundle_base.join(".executors")
     }
 
+    /// The node's private directory for `ip -batch` files (#2621).
+    fn ip_batch_directory(&self) -> PathBuf {
+        self.bundle_base.join(".ip-batch")
+    }
+
+    /// Remove what a killed Bun left for this runtime: the `ip -batch`
+    /// files whose commands were running when it died (#2621). Bun calls it
+    /// once at startup, before recovery and before any network setup, while
+    /// it holds the node's data directory alone. A command never runs again
+    /// after a crash (recovery retires or cancels it), and an `ip` already
+    /// running has its file open, so nothing still needs one.
+    pub async fn remove_owner_leftovers(&self) -> std::io::Result<()> {
+        let directory = self.ip_batch_directory();
+        tokio::task::spawn_blocking(move || netns::remove_ip_batch_leftovers(&directory))
+            .await
+            .map_err(std::io::Error::other)?
+    }
+
     pub fn image_store(&self) -> &ImageStore {
         &self.image_store
     }
 }
 
 impl RuncGrill {
+    /// Prepare the bundle for `spec`. Returns the stop signal the image asks
+    /// for, when the caller has one to record (#1309).
     async fn prepare_with_commands(
         &self,
         instance: &InstanceId,
         spec: &OciSpec,
         container_index: Option<u16>,
         commands: &impl RuntimeCommandExecutor,
-    ) -> Result<(), GrillError> {
+    ) -> Result<Option<super::stop::StopSignal>, GrillError> {
         let bundle_dir = self.bundle_base.join(&instance.0);
         // The bundle will hold the decrypted environment: root-only.
         let private = bundle_dir.clone();
@@ -341,6 +366,7 @@ impl RuncGrill {
 
             match netns::setup_container_network_with_commands(
                 commands,
+                &self.ip_batch_directory(),
                 instance,
                 self.node_index,
                 container_index,
@@ -400,12 +426,26 @@ impl RuncGrill {
 
         // If root.path looks like an image reference, pull and unpack it
         let from_image = looks_like_image_ref(&spec.root.path);
+        let mut image_stop_signal = None;
         if from_image {
             let pulled = self
                 .image_store
                 .pull_and_unpack(&spec.root.path)
                 .await
                 .map_err(GrillError::ImagePull)?;
+            // The image's STOPSIGNAL (#1309). One Reliaburger can't send
+            // doesn't stop the launch: the stop sends SIGTERM, and the
+            // grace's force-kill still ends it.
+            image_stop_signal = match pulled.config.stop_signal_for(spec.stop.as_ref()) {
+                Ok(signal) => signal,
+                Err(error) => {
+                    crate::diag!(
+                        "grill: {instance}: the image's STOPSIGNAL can't be used, so a stop \
+                         sends SIGTERM; set stop_signal in the app to choose another: {error}"
+                    );
+                    None
+                }
+            };
             let lower = pulled.rootfs;
             // Resolving the image's user reads the rootfs, and handing the
             // identity directory over chowns a tree: the blocking pool's work
@@ -563,7 +603,7 @@ impl RuncGrill {
             self.collect_images_in_background();
         }
 
-        Ok(())
+        Ok(image_stop_signal)
     }
 
     /// Start an image collection pass on its own task when one is due
@@ -898,6 +938,10 @@ impl super::Grill for RuncGrill {
     /// owns no device cgroup and no capabilities beyond its own user's.
     fn applies_runtime_knobs(&self) -> bool {
         !self.rootless
+    }
+
+    async fn holds_network_for_sidecars(&self, instance: &InstanceId) -> bool {
+        self.held_networks.lock().await.contains_key(instance)
     }
 
     /// Rootful runc names every instance's network namespace, so a sidecar
@@ -1235,6 +1279,31 @@ mod tests {
                 .join("bundles/rootless-writable/rootfs-lower")
                 .exists()
         );
+    }
+
+    /// Bun's startup housekeeping clears the node's `ip -batch` directory
+    /// before any network setup (#2621). A Bun killed while `ip` ran left
+    /// its batch file there; no command ever reads it again.
+    #[tokio::test]
+    async fn startup_housekeeping_clears_the_ip_batch_files_a_crash_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle_base = tmp.path().join("bundles");
+        let grill = RuncGrill::new(
+            bundle_base.clone(),
+            pinned_image_store(tmp.path()),
+            false,
+            tmp.path().join("state"),
+            test_owner(),
+        )
+        .unwrap();
+        let leftover = bundle_base.join(".ip-batch").join("rb-ip-batch-left");
+        std::fs::create_dir_all(leftover.parent().unwrap()).unwrap();
+        std::fs::write(&leftover, "netns add rb-a\n").unwrap();
+        crate::grill::AnyGrill::Runc(grill)
+            .remove_owner_leftovers()
+            .await
+            .unwrap();
+        assert!(!leftover.exists());
     }
 
     #[tokio::test]
@@ -2585,6 +2654,21 @@ mod tests {
                 .find(|m| m.key.name.as_str() == "process_cpu_percent")
                 .map(|m| m.value)
         };
+        // The kernel's own count of the cgroup's CPU time, read around the
+        // collector's window: what the spinner really got. A spinning shell
+        // gets a core on a quiet host and only its share on a busy one, so
+        // a fixed "over 50%" failed there whatever the collector read
+        // (#2955). The reading has to match the kernel's instead.
+        let used = || -> (std::time::Instant, u64) {
+            let stat = std::fs::read_to_string(cgroup.join("cpu.stat")).unwrap();
+            let usage = stat
+                .lines()
+                .find_map(|line| line.strip_prefix("usage_usec "))
+                .and_then(|value| value.trim().parse().ok())
+                .expect("cpu.stat has usage_usec");
+            (std::time::Instant::now(), usage)
+        };
+        let first = used();
         collector.refresh();
         collector.collect_instance_metrics(&[instance], "node-a", &mut cgroups);
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -2592,13 +2676,24 @@ mod tests {
         let by_cgroup =
             cpu(&collector.collect_instance_metrics(&[instance], "node-a", &mut cgroups));
         let by_pid = cpu(&collector.collect_process_metrics(pid, "default/spinner"));
+        let last = used();
 
         grill.kill(&id).await.unwrap();
         let _ = std::fs::remove_dir("/sys/fs/cgroup/reliaburger-test");
 
-        // One spinning shell is about one core, 100%; the launcher about 0.
+        let window = last.0.duration_since(first.0).as_micros() as f64;
+        let spun = (last.1 - first.1) as f64 / window * 100.0;
+        // Even a crowded host gives a spinner some of a core; this only
+        // makes sure there was a spin to see.
+        assert!(spun > 5.0, "the spinner got only {spun}% of a core");
+        // The kernel's window is a little wider than the collector's, so
+        // half of it is the floor. Reading the launcher, as #2722 did, saw
+        // about none of it.
         let by_cgroup = by_cgroup.expect("the cgroup gave a CPU reading");
-        assert!(by_cgroup > 50.0, "the container read as {by_cgroup}% busy");
+        assert!(
+            by_cgroup > spun / 2.0,
+            "the container read as {by_cgroup}% busy while it used {spun}% of a core"
+        );
         let by_pid = by_pid.expect("the launcher is a live process");
         assert!(by_pid < 20.0, "the launcher itself read as {by_pid}% busy");
     }
@@ -2777,6 +2872,151 @@ mod tests {
         assert!(result.output.starts_with("a\na\n"));
     }
 
+    /// An exec health check of `command` with a `timeout`, as `[health]`
+    /// with `protocol = "exec"` resolves to.
+    fn exec_check(
+        command: &[&str],
+        timeout: std::time::Duration,
+    ) -> crate::bun::health::HealthCheckConfig {
+        crate::bun::health::HealthCheckConfig {
+            kind: crate::bun::health::ProbeKind::Exec {
+                command: command.iter().map(|word| word.to_string()).collect(),
+            },
+            interval: std::time::Duration::from_secs(10),
+            timeout,
+            threshold_unhealthy: 3,
+            threshold_healthy: 1,
+            initial_delay: std::time::Duration::ZERO,
+            startup_timeout: std::time::Duration::from_secs(300),
+            restart_after: Some(std::time::Duration::from_secs(60)),
+        }
+    }
+
+    /// Run `config` once against `id` through `grill`.
+    async fn exec_probe(
+        grill: &RuncGrill,
+        id: &InstanceId,
+        config: &crate::bun::health::HealthCheckConfig,
+    ) -> crate::bun::probe::ProbeReport {
+        let slots = crate::bun::probe::ExecSlots::new(1, 1);
+        let target = crate::bun::probe::ProbeTarget {
+            grill,
+            instance: id,
+            host: "127.0.0.1",
+            exec_slots: &slots,
+            slot_patience: std::time::Duration::from_secs(60),
+        };
+        crate::bun::probe::probe_instance(config, &target)
+            .await
+            .unwrap()
+    }
+
+    /// #634: `redis-cli ping` as an exec health check passes while the
+    /// server answers and fails once it has gone, with what redis-cli said.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_an_exec_health_check_follows_the_redis_server() {
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let id = InstanceId("default__redis-probe-0".to_string());
+        remove_test_network(&id);
+        let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+        // The server runs beside a sleep, so shutting it down leaves the
+        // container running and the check able to fail.
+        let (grill, spec) = image_app(
+            tmp.path(),
+            &id,
+            &format!(
+                "image = \"{REDIS_IMAGE}\"\n\
+                 command = [\"/bin/sh\", \"-c\", \"redis-server --save '' --appendonly no & exec sleep 3635\"]\n"
+            ),
+        );
+        grill.create(&id, &spec).await.unwrap();
+        grill.start(&id).await.unwrap();
+        let ping = exec_check(&["redis-cli", "ping"], std::time::Duration::from_secs(5));
+        let mut passed = None;
+        for _ in 0..50 {
+            let report = exec_probe(&grill, &id, &ping).await;
+            if report.status == crate::bun::health::HealthStatus::Healthy {
+                passed = Some(report);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        let shutdown = grill
+            .exec(
+                &id,
+                &["redis-cli".into(), "shutdown".into(), "nosave".into()],
+            )
+            .await;
+        let mut failed = None;
+        for _ in 0..50 {
+            let report = exec_probe(&grill, &id, &ping).await;
+            if report.status != crate::bun::health::HealthStatus::Healthy {
+                failed = Some(report);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        grill.kill(&id).await.unwrap();
+
+        let passed = passed.expect("redis-cli ping never passed");
+        assert_eq!(passed.output.as_deref(), Some("exited 0: PONG"));
+        shutdown.unwrap();
+        let failed = failed.expect("redis-cli ping still passed after the server shut down");
+        assert_eq!(failed.status, crate::bun::health::HealthStatus::Unhealthy);
+        assert!(
+            failed
+                .output
+                .as_deref()
+                .is_some_and(|said| said.starts_with("exited 1")),
+            "{failed:?}"
+        );
+    }
+
+    /// #634: an exec health check that hangs inside a container fails at
+    /// its timeout, and the hung command is killed in the container too:
+    /// `runc exec` runs it in a session of its own, which the exec helper's
+    /// cancellation reaches (#710), so no probe process is left behind.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_a_hanging_exec_health_check_leaves_no_process_in_the_container() {
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let id = InstanceId("default__hung-probe-0".to_string());
+        remove_test_network(&id);
+        let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+        let (grill, spec) = image_app(
+            tmp.path(),
+            &id,
+            &format!("image = \"{ALPINE_IMAGE}\"\ncommand = [\"sleep\", \"3636\"]\n"),
+        );
+        grill.create(&id, &spec).await.unwrap();
+        grill.start(&id).await.unwrap();
+        // A marker no other process on the host has in its command line.
+        let hang = exec_check(&["sleep", "3637"], std::time::Duration::from_secs(1));
+        let report = exec_probe(&grill, &id, &hang).await;
+        let probe_alive = || {
+            std::fs::read_dir("/proc")
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter_map(|entry| std::fs::read(entry.path().join("cmdline")).ok())
+                .any(|cmdline| cmdline == b"sleep\x003637\x00")
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut alive = probe_alive();
+        while alive && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            alive = probe_alive();
+        }
+        grill.kill(&id).await.unwrap();
+
+        assert_eq!(report.status, crate::bun::health::HealthStatus::Timeout);
+        assert!(!alive, "the hung probe's `sleep 3637` outlived its timeout");
+    }
+
     /// #2412: a set-uid file a container writes, and the unpacked image it
     /// runs from, are out of reach of an unprivileged local user, while the
     /// container itself still starts from both a writable and a read-only
@@ -2874,6 +3114,49 @@ mod tests {
         }
         assert_eq!(writable_state, Some(ContainerState::Running));
         assert_eq!(read_only_state, Some(ContainerState::Running));
+    }
+
+    /// #1309: an app that names no stop signal is stopped with its image's
+    /// `STOPSIGNAL`. nginx's image asks for SIGQUIT, its graceful shutdown,
+    /// and nginx logs each signal it gets. An app that names its own signal
+    /// still gets that one.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_stops_an_image_with_its_stopsignal_unless_the_app_names_one() {
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let cases = [
+            (
+                "default__image-stopsignal-0",
+                "",
+                "signal 3 (SIGQUIT) received",
+            ),
+            (
+                "default__own-stopsignal-0",
+                "stop_signal = \"SIGTERM\"\n",
+                "signal 15 (SIGTERM) received",
+            ),
+        ];
+        for (instance, own_signal, received) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let id = InstanceId(instance.to_string());
+            remove_test_network(&id);
+            let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+            let (grill, spec) = image_app(
+                tmp.path(),
+                &id,
+                &format!("image = \"{NGINX_IMAGE}\"\n{own_signal}"),
+            );
+
+            grill.create(&id, &spec).await.unwrap();
+            grill.start(&id).await.unwrap();
+            wait_for_log(&grill, &id, "start worker process").await;
+
+            grill.stop(&id).await.unwrap();
+            wait_for_log(&grill, &id, received).await;
+
+            grill.kill(&id).await.unwrap();
+        }
     }
 
     /// Z1.1/D1: image root binds port 80 and nginx's workers drop to their
@@ -3087,6 +3370,73 @@ mod tests {
         );
         assert!(app_ip.is_some(), "the app has its address");
         assert_eq!(sidecar_ip, None, "a sidecar reserves no address of its own");
+    }
+
+    /// #1315: on runc the network namespace and its interface belong to
+    /// the app's instance. A sidecar still running when the app exits keeps
+    /// them until it has exited too, so it isn't cut off for its own grace;
+    /// asking for the app once the sidecar is gone releases them.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_sidecar_keeps_its_apps_network_until_it_exits() {
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let app_id = InstanceId("default__sidecar-netkeep-0".to_string());
+        let sidecar_id = crate::grill::oci::sidecar_instance_id(&app_id, "shipper");
+        for id in [&app_id, &sidecar_id] {
+            remove_test_network(id);
+        }
+        let _network_cleanup = TestNetworkCleanup(vec![app_id.clone(), sidecar_id.clone()]);
+        let app_toml = format!(
+            "image = \"{REDIS_IMAGE}\"\n[[sidecar]]\nname = \"shipper\"\ncommand = [\"sleep\", \"3600\"]\n"
+        );
+        let (grill, app) = image_app(tmp.path(), &app_id, &app_toml);
+        let config: crate::config::app::AppSpec = toml::from_str(&app_toml).unwrap();
+        let sidecar =
+            crate::grill::oci::generate_sidecar_oci_spec(&config.sidecar[0], &app, &app_id);
+        grill.create(&app_id, &app).await.unwrap();
+        grill.create(&sidecar_id, &sidecar).await.unwrap();
+        grill.start(&sidecar_id).await.unwrap();
+        grill.start(&app_id).await.unwrap();
+
+        // The app goes first, as a stop or a crash takes it.
+        grill.kill(&app_id).await.unwrap();
+        let app_state = grill.state(&app_id).await.unwrap();
+        let interfaces = grill
+            .exec(
+                &sidecar_id,
+                &["cat".to_string(), "/proc/net/dev".to_string()],
+            )
+            .await
+            .unwrap()
+            .output;
+        let namespace_kept = netns::namespace_path(&app_id).exists();
+        let veth_kept = std::path::Path::new("/sys/class/net")
+            .join(netns::host_veth_name(&app_id))
+            .exists();
+
+        // Then its sidecar; asking for the app again releases its network.
+        grill.kill(&sidecar_id).await.unwrap();
+        grill.kill(&app_id).await.unwrap();
+        let namespace_released = !netns::namespace_path(&app_id).exists();
+        let veth_released = !std::path::Path::new("/sys/class/net")
+            .join(netns::host_veth_name(&app_id))
+            .exists();
+
+        assert_eq!(app_state, ContainerState::Stopped, "the app has exited");
+        assert!(
+            interfaces.contains("eth0"),
+            "the sidecar lost its app's interface when the app exited: {interfaces}"
+        );
+        assert!(
+            namespace_kept && veth_kept,
+            "the app's network went before its sidecar"
+        );
+        assert!(
+            namespace_released && veth_released,
+            "the app's network outlived its sidecar"
+        );
     }
 
     /// The host pid of the process with this command line that runs in a

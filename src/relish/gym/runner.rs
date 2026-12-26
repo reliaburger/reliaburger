@@ -445,7 +445,7 @@ async fn wait_running(
             .map_err(error(&format!("read {app}'s instances")))?;
         let running = instances
             .iter()
-            .filter(|instance| instance.state == "running")
+            .filter(|instance| instance.state == "ready")
             .count();
         if running >= replicas as usize && running == instances.len() {
             return Ok(());
@@ -474,6 +474,7 @@ fn fault_request(
     duration: Duration,
 ) -> FaultRequest {
     FaultRequest {
+        author: None,
         fault_type,
         target_service: app.to_string(),
         namespace: Some(config.namespace.clone()),

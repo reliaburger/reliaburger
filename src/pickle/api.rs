@@ -877,7 +877,7 @@ async fn dispatch_v2(
             if let Err(response) = authorise_internal(&state, &headers, &name).await {
                 return response;
             }
-            let Some(axum::Extension(super::replication::ReplicaClient(client))) = replica_client
+            let Some(axum::Extension(super::replication::ReplicaClient(http))) = replica_client
             else {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -906,7 +906,7 @@ async fn dispatch_v2(
             };
             match tokio::time::timeout(
                 super::replication::REPLICA_TIMEOUT,
-                state.copy_image_from(&name, &digest, &request.sources, &client),
+                state.copy_image_from(&name, &digest, &request.sources, &http.client()),
             )
             .await
             {
@@ -1276,6 +1276,9 @@ async fn blob_upload_patch(
     }
     let _writer = writer;
     let _repository_writer = access;
+    if let Err(response) = check_content_range(state, name, upload_id, headers_in).await {
+        return response;
+    }
     match stream_upload(state, upload_id, body).await {
         Ok(total) => {
             // The OCI distribution spec requires a Location on every
@@ -1296,6 +1299,79 @@ async fn blob_upload_patch(
         }
         Err(response) => response,
     }
+}
+
+/// The inclusive byte range a chunk's `Content-Range` claims, read from
+/// `<start>-<end>` (the OCI spelling) or `bytes <start>-<end>/<total or *>`
+/// (RFC 9110's). `None` when the value is neither, or ends before it starts.
+fn parse_content_range(value: &str) -> Option<(u64, u64)> {
+    let value = value.strip_prefix("bytes ").unwrap_or(value);
+    let range = value.split_once('/').map_or(value, |(range, _)| range);
+    let (start, end) = range.split_once('-')?;
+    let start: u64 = start.parse().ok()?;
+    let end: u64 = end.parse().ok()?;
+    (start <= end).then_some((start, end))
+}
+
+/// Check a chunk's `Content-Range` before any of its bytes are appended
+/// (#2539). A chunk without one is a streamed upload and passes. A chunk
+/// that doesn't start where the upload ends gets 416, as the OCI
+/// distribution spec says, with the `Range` the registry holds so the client
+/// can resume; the session and its bytes stay.
+#[allow(clippy::result_large_err)]
+async fn check_content_range(
+    state: &PickleState,
+    name: &str,
+    upload_id: &str,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    let Some(value) = headers.get(axum::http::header::CONTENT_RANGE) else {
+        return Ok(());
+    };
+    let invalid = |message: String| {
+        oci_error(
+            StatusCode::BAD_REQUEST,
+            "BLOB_UPLOAD_INVALID",
+            format!("Content-Range {message}"),
+        )
+    };
+    let Some((start, end)) = value.to_str().ok().and_then(parse_content_range) else {
+        return Err(invalid("must be <start>-<end>".to_string()));
+    };
+    let claimed = end - start + 1;
+    let length = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok())
+        .and_then(|length| length.parse::<u64>().ok());
+    if let Some(length) = length.filter(|length| *length != claimed) {
+        return Err(invalid(format!(
+            "covers {claimed} bytes but Content-Length is {length}"
+        )));
+    }
+    let held = match state.store.upload_size(upload_id).await {
+        Ok(held) => held,
+        Err(error) => return Err(registry_write_error(error)),
+    };
+    if start == held {
+        return Ok(());
+    }
+    let location = format!("/v2/{name}/blobs/uploads/{upload_id}");
+    let range = format!("0-{}", held.saturating_sub(1));
+    let headers = match registry_headers(&[
+        ("location", &location),
+        ("docker-upload-uuid", upload_id),
+        ("range", &range),
+    ]) {
+        Ok(headers) => headers,
+        Err(status) => return Err(status.into_response()),
+    };
+    let mut response = oci_error(
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        "BLOB_UPLOAD_INVALID",
+        format!("chunk starts at byte {start}, but the upload holds {held} bytes"),
+    );
+    response.headers_mut().extend(headers);
+    Err(response)
 }
 
 /// The calling request owns the writer; retain a fenced session on cleanup error.
@@ -2206,6 +2282,85 @@ impl PickleState {
         .await
         .map_err(|error| PickleError::CatalogPersist(error.to_string()))?
     }
+
+    /// Tag retention (#2539): untag every tag beyond its repository's newest
+    /// `keep`, oldest first, unless something pins it. `active` holds the
+    /// image references running on this node; desired state's apps, jobs
+    /// and active upgrade are added here (and rechecked at apply).
+    ///
+    /// Only the leader plans, through Raft; a standalone registry applies to
+    /// its own catalogue; a follower or forwarder does nothing. Returns the
+    /// tags untagged. Their images expire `gc_retain_days` later.
+    pub async fn prune_tags(
+        &self,
+        now_unix_ms: u64,
+        keep: std::num::NonZeroU32,
+        active: &std::collections::HashSet<String>,
+    ) -> Result<Vec<super::types::PruneTag>, super::types::PickleError> {
+        use super::types::PickleError;
+        if let Some(council) = &self.council {
+            if !council.is_leader().await {
+                return Ok(Vec::new());
+            }
+            let plan = council
+                .read_desired(|desired| {
+                    let mut pins = desired.tag_pins();
+                    for image in active {
+                        pins.pin_image(image);
+                    }
+                    desired
+                        .manifest_catalog
+                        .tags_beyond_keep(keep, now_unix_ms, &pins)
+                })
+                .await;
+            let mut pruned = Vec::new();
+            for prune in plan {
+                match council
+                    .write(crate::council::RaftRequest::PruneTag(prune.clone()))
+                    .await
+                    .map_err(|error| PickleError::ReplicationFailed(error.to_string()))?
+                {
+                    crate::council::CouncilResponse::Refused { reason } => {
+                        crate::diag!(
+                            "pickle: untagging {}:{} refused: {reason}",
+                            prune.repository,
+                            prune.tag
+                        );
+                    }
+                    _ => pruned.push(prune),
+                }
+            }
+            return Ok(pruned);
+        }
+        if self.forwarder.is_some() {
+            return Ok(Vec::new());
+        }
+        let mut pins = super::types::TagPins::default();
+        for image in active {
+            pins.pin_image(image);
+        }
+        let mut catalog = Arc::clone(&self.catalog).write_owned().await;
+        let persist = self.persist_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut next = catalog.clone();
+            let mut pruned = Vec::new();
+            for prune in next.tags_beyond_keep(keep, now_unix_ms, &pins) {
+                if next.apply_prune_tag(&prune, &pins).is_ok() {
+                    pruned.push(prune);
+                }
+            }
+            if pruned.is_empty() {
+                return Ok(pruned);
+            }
+            if let Some(path) = persist {
+                next.persist_to(&path)?;
+            }
+            *catalog = next;
+            Ok(pruned)
+        })
+        .await
+        .map_err(|error| PickleError::CatalogPersist(error.to_string()))?
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2218,6 +2373,10 @@ mod tests {
     use axum::body::Body;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
+
+    /// How long a test waits for something that takes milliseconds here
+    /// and, when it's broken, never happens: only that hang fails (#2955).
+    const PICKLE_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
 
     #[tokio::test]
     async fn copy_confirmation_rehashes_all_blobs_and_persists_without_replaying_tags() {
@@ -2235,7 +2394,7 @@ mod tests {
             StatusCode::CREATED
         );
         // Model committed metadata from another storage node.
-        for (_, holders) in &mut state.catalog.write().await.layer_locations {
+        for holders in state.catalog.write().await.layer_locations.values_mut() {
             *holders = std::collections::BTreeSet::from([99]);
         }
         let tags = state.catalog.read().await.tags.clone();
@@ -2342,7 +2501,9 @@ mod tests {
         tx.send(Ok(axum::body::Bytes::from_static(b"first")))
             .await
             .unwrap();
-        let reached_disk = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        // The rest of the body is held back, so a buffering handler never
+        // writes: the bound only catches that hang (#2955).
+        let reached_disk = tokio::time::timeout(PICKLE_HANG_GUARD, async {
             loop {
                 if let Ok(mut entries) = tokio::fs::read_dir(dir.path().join("uploads")).await {
                     while let Some(entry) = entries.next_entry().await.unwrap() {
@@ -2382,8 +2543,9 @@ mod tests {
             .uri("/v2/web/blobs/uploads/")
             .body(body)
             .unwrap();
-        let response =
-            tokio::time::timeout(std::time::Duration::from_millis(200), app.oneshot(request)).await;
+        // The body never arrives, so a handler that read it first never
+        // answers: the bound only catches that hang (#2955).
+        let response = tokio::time::timeout(PICKLE_HANG_GUARD, app.oneshot(request)).await;
         assert_eq!(
             response
                 .expect("auth must precede body consumption")
@@ -2511,7 +2673,7 @@ mod tests {
     async fn a_running_replica_copy_leaves_every_client_write_slot_free() {
         let (state, _dir) = test_state();
         let app = router(state).layer(axum::Extension(super::super::replication::ReplicaClient(
-            reqwest::Client::new(),
+            crate::cluster::ClusterHttp::plaintext_with_client(reqwest::Client::new()),
         )));
         let digest = compute_sha256(b"image");
         let replica = axum::http::Request::builder()
@@ -2572,7 +2734,7 @@ mod tests {
                         "ordinary",
                         &digest,
                         &reqwest::Client::new(),
-                        std::time::Duration::from_secs(2)
+                        idle_limits(std::time::Duration::from_secs(2))
                     )
                     .await
                     .is_err()
@@ -2609,12 +2771,15 @@ mod tests {
                     "ordinary",
                     &compute_sha256(b"valid"),
                     &reqwest::Client::new(),
-                    std::time::Duration::from_secs(2),
+                    // Registration is paused while the test swaps the file,
+                    // so the idle limit has to outlast a busy host's swap
+                    // (#2955).
+                    idle_limits(PICKLE_HANG_GUARD),
                 )
                 .await
         });
         let uploads = directory.path().join("uploads");
-        let file = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let file = tokio::time::timeout(PICKLE_HANG_GUARD, async {
             loop {
                 if let Ok(entries) = std::fs::read_dir(&uploads)
                     && let Some(entry) = entries.flatten().next()
@@ -2677,7 +2842,7 @@ mod tests {
             base_url: "http://127.0.0.1:1".into(),
         };
         let client = reqwest::Client::new();
-        let timeout = std::time::Duration::from_millis(50);
+        let timeout = idle_limits(std::time::Duration::from_millis(50));
         assert!(
             state
                 .pull_peer_blob(&peer, repository, &digest, &client, timeout)
@@ -2749,8 +2914,10 @@ mod tests {
             }],
             unavailable: vec![],
         };
+        // A pull stuck behind the queued cleanup never finishes: hang guards
+        // only, on the test and on the peer's idle limit (#2955).
         tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            PICKLE_HANG_GUARD,
             super::super::p2p::pull_layers_parallel(
                 plan,
                 repository,
@@ -2760,7 +2927,7 @@ mod tests {
                 &access,
                 &reqwest::Client::new(),
                 1,
-                std::time::Duration::from_secs(1),
+                idle_limits(PICKLE_HANG_GUARD),
             ),
         )
         .await
@@ -2769,6 +2936,179 @@ mod tests {
         drop(access);
         retire.await.unwrap();
         assert!(state.test_leases.get("run1").await.unwrap().repositories[repository].is_empty());
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// A peer that serves `chunks`, one every `gap`, then either ends the
+    /// body or, with `stall`, holds the connection open sending nothing.
+    async fn serve_paced_peer(
+        chunks: Vec<axum::body::Bytes>,
+        gap: std::time::Duration,
+        stall: bool,
+    ) -> (super::super::replication::Peer, tokio::task::JoinHandle<()>) {
+        use futures_util::StreamExt as _;
+        let app = Router::new().fallback(axum::routing::get(move || {
+            let chunks = chunks.clone();
+            async move {
+                let paced = futures_util::stream::iter(chunks).then(move |chunk| async move {
+                    tokio::time::sleep(gap).await;
+                    Ok::<_, std::io::Error>(chunk)
+                });
+                let tail = futures_util::stream::once(async move {
+                    if stall {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok::<_, std::io::Error>(axum::body::Bytes::new())
+                });
+                Body::from_stream(paced.chain(tail))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = super::super::replication::Peer {
+            node_id: 2,
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+        };
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (peer, server)
+    }
+
+    /// The production limits with a test's idle timeout.
+    fn idle_limits(idle: std::time::Duration) -> super::super::pull::PeerTransferLimits {
+        super::super::pull::PeerTransferLimits {
+            idle,
+            ..Default::default()
+        }
+    }
+
+    // The paced-peer tests keep the peer's gaps small against a much longer
+    // limit, so a host that stalls a test for a second can't fail it: each
+    // test's verdict only flips if the limit it guards stops working
+    // (#2955; these used 50 ms gaps against a 250 ms idle limit).
+
+    #[tokio::test]
+    async fn steady_slow_peer_finishes_a_blob_that_outlasts_the_idle_timeout() {
+        // #2773: a pull used to have to finish the whole blob inside one
+        // fixed deadline. Here the transfer takes one and a half idle
+        // windows, but bytes never stop for longer than a 20 ms gap, so it
+        // must complete. The production floor's 30 s grace keeps the floor
+        // out of it.
+        let (state, _directory) = test_state();
+        let chunks: Vec<axum::body::Bytes> = (0..150u8)
+            .map(|index| axum::body::Bytes::from(vec![index; 4096]))
+            .collect();
+        let whole: Vec<u8> = chunks.iter().flat_map(|chunk| chunk.to_vec()).collect();
+        let digest = compute_sha256(&whole);
+        let (peer, server) =
+            serve_paced_peer(chunks, std::time::Duration::from_millis(20), false).await;
+        let limits = idle_limits(std::time::Duration::from_secs(2));
+        let started = std::time::Instant::now();
+        tokio::time::timeout(
+            PICKLE_HANG_GUARD,
+            state.pull_peer_blob(&peer, "ordinary", &digest, &reqwest::Client::new(), limits),
+        )
+        .await
+        .expect("the pull finished")
+        .unwrap();
+        assert!(
+            started.elapsed() > limits.idle,
+            "the transfer must outlast the idle timeout to prove anything: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(state.store.read_blob(&digest).unwrap(), whole);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn peer_that_stalls_mid_blob_fails_within_the_idle_timeout() {
+        // The production floor's 30 s grace keeps the floor out of it, so
+        // only the idle limit can end this pull before the hang guard.
+        let (state, directory) = test_state();
+        let chunks = vec![axum::body::Bytes::from(vec![7u8; 4096]); 2];
+        let (peer, server) =
+            serve_paced_peer(chunks, std::time::Duration::from_millis(10), true).await;
+        let limits = idle_limits(std::time::Duration::from_secs(1));
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(
+            PICKLE_HANG_GUARD,
+            state.pull_peer_blob(
+                &peer,
+                "ordinary",
+                &compute_sha256(b"never arrives"),
+                &reqwest::Client::new(),
+                limits,
+            ),
+        )
+        .await
+        .expect("the stalled pull gave up before the hang guard")
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(error.to_string().contains("no bytes for"), "{error}");
+        assert!(elapsed >= limits.idle, "{elapsed:?}");
+        assert!(elapsed < limits.idle * 10, "{elapsed:?}");
+        assert_eq!(
+            std::fs::read_dir(directory.path().join("uploads"))
+                .unwrap()
+                .count(),
+            0
+        );
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn peer_trickling_below_the_throughput_floor_fails() {
+        // One byte every 200 ms never trips the 30 s idle timeout, but at
+        // 5 B/s it is far below the 2,000 B/s floor, so the pull gives up
+        // soon after the one-second grace instead of holding a fetch slot.
+        //
+        // The floor only judges the peer while the pull waits for it: a
+        // byte already waiting always wins (#3110). Under heavy host load
+        // this pull once spent about 30 ms on each byte, longer than the
+        // old 20 ms gap, so it never waited, drained the whole body and
+        // failed on the digest instead. So the gap is ten times the worst
+        // per-byte cost seen, and after 20 bytes the peer goes silent: by
+        // then the pull must wait on the peer, and the floor, far sooner
+        // than the idle timeout, ends it however slow this host is.
+        let (state, directory) = test_state();
+        let chunks = vec![axum::body::Bytes::from_static(b"x"); 20];
+        let (peer, server) =
+            serve_paced_peer(chunks, std::time::Duration::from_millis(200), true).await;
+        let limits = super::super::pull::PeerTransferLimits {
+            idle: std::time::Duration::from_secs(30),
+            min_bytes_per_second: 2_000,
+            floor_grace: std::time::Duration::from_secs(1),
+        };
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(
+            PICKLE_HANG_GUARD,
+            state.pull_peer_blob(
+                &peer,
+                "ordinary",
+                &compute_sha256(b"never arrives"),
+                &reqwest::Client::new(),
+                limits,
+            ),
+        )
+        .await
+        .expect("the trickle was cut before the hang guard")
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(error.to_string().contains("throughput floor"), "{error}");
+        assert!(elapsed >= limits.floor_grace, "{elapsed:?}");
+        assert!(
+            elapsed < limits.idle / 2,
+            "the floor, not the idle timeout, stopped it: {elapsed:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(directory.path().join("uploads"))
+                .unwrap()
+                .count(),
+            0
+        );
         server.abort();
         let _ = server.await;
     }
@@ -2795,7 +3135,7 @@ mod tests {
                 "ordinary",
                 &compute_sha256(b"valid"),
                 &reqwest::Client::new(),
-                std::time::Duration::from_millis(150),
+                idle_limits(std::time::Duration::from_millis(150)),
             )
             .await
             .unwrap_err();
@@ -2851,12 +3191,13 @@ mod tests {
                     "ordinary",
                     &requested,
                     &reqwest::Client::new(),
-                    std::time::Duration::from_secs(5),
+                    // The body is held until the test releases it (#2955).
+                    idle_limits(PICKLE_HANG_GUARD),
                 )
                 .await
         });
         let uploads = directory.path().join("uploads");
-        let id = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let id = tokio::time::timeout(PICKLE_HANG_GUARD, async {
             loop {
                 if let Ok(entries) = std::fs::read_dir(&uploads) {
                     for entry in entries.flatten() {
@@ -2880,7 +3221,7 @@ mod tests {
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
         release.notify_one();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(PICKLE_HANG_GUARD, async {
             while !state.store.has_blob(&digest)
                 || state
                     .sessions
@@ -2917,7 +3258,12 @@ mod tests {
         assert!(!uploads.exists() || std::fs::read_dir(uploads).unwrap().count() == 0);
     }
 
-    async fn leased_registry_state() -> (PickleState, tempfile::TempDir, String, String) {
+    async fn leased_registry_state() -> (
+        PickleState,
+        crate::process_scratch::ScratchDir,
+        String,
+        String,
+    ) {
         use crate::sesame::{
             auth, token,
             types::{ApiRole, TokenScope},
@@ -3299,7 +3645,7 @@ mod tests {
             .await
         });
         let uploads = directory.path().join("uploads");
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::time::timeout(PICKLE_HANG_GUARD, async {
             loop {
                 if uploads.exists() && std::fs::read_dir(&uploads).unwrap().count() == 1 {
                     break;
@@ -3323,7 +3669,7 @@ mod tests {
             "unregistered creation still holds repository ownership"
         );
         drop(paused);
-        tokio::time::timeout(std::time::Duration::from_secs(3), cleanup)
+        tokio::time::timeout(PICKLE_HANG_GUARD, cleanup)
             .await
             .unwrap()
             .unwrap();
@@ -3423,6 +3769,56 @@ mod tests {
         drop(busy);
         state.reap_registry_leases_once().await.unwrap();
         state.test_leases.finish_cleanup("run1").await.unwrap();
+    }
+
+    /// #2539: a standalone registry runs tag retention against its own
+    /// catalogue, persists the result, and keeps a tag an image running on
+    /// this node names.
+    #[tokio::test]
+    async fn standalone_tag_retention_keeps_the_newest_and_what_runs_here() {
+        let (mut state, dir) = test_state();
+        let catalogue_path = dir.path().join("catalog.json");
+        state.persist_path = Some(catalogue_path.clone());
+        {
+            let mut catalog = state.catalog.write().await;
+            for n in 1..=3u64 {
+                let digest = compute_sha256(format!("image {n}").as_bytes());
+                catalog.apply_manifest_commit(&ManifestCommit {
+                    observed_gc_generation: 0,
+                    manifest: ImageManifest {
+                        digest: digest.clone(),
+                        config: LayerDescriptor {
+                            digest,
+                            size: 7,
+                            media_type: "config".into(),
+                            platform: None,
+                        },
+                        layers: vec![],
+                        repository: "web".into(),
+                        tags: Default::default(),
+                        total_size: 7,
+                        pushed_at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(n),
+                        pushed_by: 1,
+                        signature: None,
+                    },
+                    tag: format!("v{n}"),
+                    holder_nodes: std::collections::BTreeSet::from([1]),
+                });
+            }
+        }
+        let active = std::collections::HashSet::from(["web:v1".to_string()]);
+        let pruned = state
+            .prune_tags(10_000, std::num::NonZeroU32::MIN, &active)
+            .await
+            .unwrap();
+        let pruned: Vec<&str> = pruned.iter().map(|prune| prune.tag.as_str()).collect();
+        assert_eq!(pruned, vec!["v2"]);
+        assert_eq!(
+            state.catalog.read().await.tags_for_repository("web"),
+            vec!["v1", "v3"]
+        );
+        let persisted = ManifestCatalog::load_from(&catalogue_path).unwrap();
+        assert_eq!(persisted.tags_for_repository("web"), vec!["v1", "v3"]);
     }
 
     #[tokio::test]
@@ -3605,13 +4001,7 @@ mod tests {
             )]))
             .await
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !council.is_leader().await {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        crate::council::wait_until_leading(&council).await;
         assert_eq!(
             put_manifest(&app, "/v2/ordinary/manifests/latest", body)
                 .await
@@ -3793,7 +4183,7 @@ mod tests {
                 record_commit(&publisher, manifest, "latest".into()).await
             }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(2), proposed.notified())
+        tokio::time::timeout(PICKLE_HANG_GUARD, proposed.notified())
             .await
             .unwrap();
         assert!(
@@ -3807,10 +4197,9 @@ mod tests {
             "a disconnected publisher must not release its pending transaction"
         );
         release.notify_one();
-        let completed =
-            tokio::time::timeout(std::time::Duration::from_secs(2), state.catalog.read())
-                .await
-                .unwrap();
+        let completed = tokio::time::timeout(PICKLE_HANG_GUARD, state.catalog.read())
+            .await
+            .unwrap();
         assert!(
             completed
                 .get_manifest_by_tag("ordinary", "latest")
@@ -4022,7 +4411,7 @@ mod tests {
             "GC must not request approval while another transaction owns its catalogue"
         );
         drop(gate);
-        tokio::time::timeout(std::time::Duration::from_secs(2), proposed.notified())
+        tokio::time::timeout(PICKLE_HANG_GUARD, proposed.notified())
             .await
             .unwrap();
         assert!(state.catalog.try_write().is_err());
@@ -4033,10 +4422,9 @@ mod tests {
             "cancelling the caller must not release physical transaction ownership"
         );
         release.notify_one();
-        let _finished =
-            tokio::time::timeout(std::time::Duration::from_secs(2), state.catalog.write())
-                .await
-                .unwrap();
+        let _finished = tokio::time::timeout(PICKLE_HANG_GUARD, state.catalog.write())
+            .await
+            .unwrap();
         assert!(!state.store.has_blob(&digest));
         server.abort();
         let _ = server.await;
@@ -4131,7 +4519,7 @@ mod tests {
             tokio::spawn(
                 async move { put_manifest(&app, "/v2/myapp/manifests/latest", body).await },
             );
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::time::timeout(PICKLE_HANG_GUARD, async {
             while !state.store.has_blob(&manifest) {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
@@ -4221,8 +4609,12 @@ mod tests {
         }
     }
 
-    fn test_state() -> (PickleState, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
+    /// Not a `TempDir`: a test that drops a stalled upload leaves its
+    /// `initiate_upload` blocking task running, and it created the upload
+    /// file after the directory was gone, loose in $TMPDIR (#3039). The
+    /// directory goes when the test process exits.
+    fn test_state() -> (PickleState, crate::process_scratch::ScratchDir) {
+        let dir = crate::process_scratch::ScratchDir::new();
         let store = BlobStore::new(dir.path());
         let state = PickleState {
             store: Arc::new(store),
@@ -4248,7 +4640,7 @@ mod tests {
 
     /// A state whose registry is published on a routable address and holds
     /// one ReadOnly token, so the O1 read gate is live.
-    async fn read_gated_state() -> (PickleState, tempfile::TempDir, String) {
+    async fn read_gated_state() -> (PickleState, crate::process_scratch::ScratchDir, String) {
         let (mut state, dir) = test_state();
         let created = crate::sesame::token::create_token(
             "puller",
@@ -4335,7 +4727,12 @@ mod tests {
 
     /// A routable registry holding one Deployer and one ReadOnly token.
     /// Returns `(state, dir, deployer, reader)`.
-    async fn standard_client_state() -> (PickleState, tempfile::TempDir, String, String) {
+    async fn standard_client_state() -> (
+        PickleState,
+        crate::process_scratch::ScratchDir,
+        String,
+        String,
+    ) {
         use crate::sesame::types::{ApiRole, TokenScope};
         let (mut state, dir) = test_state();
         let deployer = crate::sesame::token::create_token(
@@ -4445,13 +4842,7 @@ mod tests {
             )]))
             .await
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !council.is_leader().await {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        crate::council::wait_until_leading(&council).await;
         council
     }
 
@@ -4502,23 +4893,38 @@ mod tests {
         council.shutdown().await.unwrap();
     }
 
-    #[tokio::test]
+    /// The test counts the hashes, not the time: a 100 ms bound stood in
+    /// for "didn't hash", and a busy host's slow router failed it (#2955).
+    /// The runtime is single-threaded, so every check runs on this thread.
+    #[tokio::test(flavor = "current_thread")]
     async fn malformed_registry_credentials_are_refused_before_hashing() {
         let (state, _dir, _deployer, _reader) = standard_client_state().await;
         let app = test_router(state);
+        let hashes_before = crate::sesame::token::digests_on_this_thread();
         for authorization in ["Bearer invalid".to_string(), basic("ci", "invalid")] {
             for (method, uri) in [("GET", "/v2/"), ("POST", "/v2/team/api/blobs/uploads/")] {
-                let response = tokio::time::timeout(
-                    std::time::Duration::from_millis(100),
-                    app.clone()
-                        .oneshot(client_request(method, uri, Some(&authorization), true)),
-                )
-                .await
-                .expect("malformed credentials should be refused before hashing")
-                .unwrap();
+                let response = app
+                    .clone()
+                    .oneshot(client_request(method, uri, Some(&authorization), true))
+                    .await
+                    .unwrap();
                 assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
             }
         }
+        assert_eq!(
+            crate::sesame::token::digests_on_this_thread(),
+            hashes_before,
+            "malformed credentials were hashed before they were refused"
+        );
+        // The control: a well-formed token nobody holds is hashed, on this
+        // thread, so the count above can see a hash.
+        let unknown = format!("Bearer rbrg_{}", "0".repeat(64));
+        let response = app
+            .oneshot(client_request("GET", "/v2/", Some(&unknown), true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(crate::sesame::token::digests_on_this_thread() > hashes_before);
     }
 
     /// `docker login` probes `GET /v2/` with the stored credential; a
@@ -4728,7 +5134,11 @@ mod tests {
     const SERVICE_TOKEN: &str = "rbrg_service_token_for_tests";
 
     /// A routable registry with scoped and unscoped tokens and a service token.
-    async fn scoped_state() -> (PickleState, tempfile::TempDir, ScopedTokens) {
+    async fn scoped_state() -> (
+        PickleState,
+        crate::process_scratch::ScratchDir,
+        ScopedTokens,
+    ) {
         use crate::sesame::types::{ApiRole, TokenScope};
         let (mut state, dir) = test_state();
         let team_a = || TokenScope {
@@ -5368,6 +5778,122 @@ mod tests {
         assert!(resp.headers().contains_key("location"));
 
         digest
+    }
+
+    /// Helper: start an upload session and return its location.
+    async fn open_upload_session(app: &Router, name: &str) -> String {
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/v2/{name}/blobs/uploads/"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        resp.headers()["location"].to_str().unwrap().to_string()
+    }
+
+    /// Helper: send one chunk with a `Content-Range` header.
+    async fn patch_chunk(
+        app: &Router,
+        location: &str,
+        content_range: &str,
+        chunk: &[u8],
+    ) -> Response {
+        app.clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("PATCH")
+                    .uri(location)
+                    .header("content-range", content_range)
+                    .header("content-length", chunk.len())
+                    .body(Body::from(chunk.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// #2539: chunks that say where they start, in order, make one blob.
+    #[tokio::test]
+    async fn in_order_content_range_chunks_complete_the_upload() {
+        let (state, _dir) = test_state();
+        let app = test_router(state);
+        let location = open_upload_session(&app, "chunked").await;
+        let first = patch_chunk(&app, &location, "0-4", b"hello").await;
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+        assert_eq!(first.headers()["range"], "0-4");
+        let second = patch_chunk(&app, &location, "5-10", b" world").await;
+        assert_eq!(second.status(), StatusCode::ACCEPTED);
+        assert_eq!(second.headers()["range"], "0-10");
+
+        let digest = compute_sha256(b"hello world");
+        let done = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(format!("{location}?digest={}", digest.as_str()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.status(), StatusCode::CREATED);
+    }
+
+    /// #2539: a chunk that doesn't start where the upload ends is refused
+    /// with 416, as the OCI distribution spec says, and the upload keeps its
+    /// bytes. The 416 says how much the registry has, so the client can
+    /// resume. A retried chunk whose first answer was lost is the common
+    /// case: before, its bytes were appended twice and the push failed only
+    /// at the final digest check.
+    #[tokio::test]
+    async fn an_out_of_order_patch_chunk_is_refused_with_416() {
+        let (state, _dir) = test_state();
+        let app = test_router(state);
+        let location = open_upload_session(&app, "chunked").await;
+        let first = patch_chunk(&app, &location, "0-4", b"hello").await;
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+
+        // The same chunk again (its 202 was lost), and one that skips ahead.
+        for (range, chunk) in [("0-4", &b"hello"[..]), ("7-12", &b" world"[..])] {
+            let refused = patch_chunk(&app, &location, range, chunk).await;
+            assert_eq!(
+                refused.status(),
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "chunk {range}"
+            );
+            assert_eq!(refused.headers()["range"], "0-4");
+            assert!(refused.headers().contains_key("location"));
+        }
+
+        // The session survived: the right next chunk is accepted.
+        let next = patch_chunk(&app, &location, "5-10", b" world").await;
+        assert_eq!(next.status(), StatusCode::ACCEPTED);
+        assert_eq!(next.headers()["range"], "0-10");
+    }
+
+    /// #2539: a `Content-Range` that isn't `<start>-<end>`, or whose length
+    /// disagrees with the body's `Content-Length`, is a bad request.
+    #[tokio::test]
+    async fn a_malformed_content_range_is_refused() {
+        let (state, _dir) = test_state();
+        let app = test_router(state);
+        let location = open_upload_session(&app, "chunked").await;
+        for range in ["", "five-ten", "4-0", "0-", "-4"] {
+            let refused = patch_chunk(&app, &location, range, b"hello").await;
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "range {range:?}");
+        }
+        let short = patch_chunk(&app, &location, "0-9", b"hello").await;
+        assert_eq!(short.status(), StatusCode::BAD_REQUEST);
+        // `bytes 0-4/*` is the RFC 9110 spelling some clients send.
+        let rfc = patch_chunk(&app, &location, "bytes 0-4/*", b"hello").await;
+        assert_eq!(rfc.status(), StatusCode::ACCEPTED);
     }
 
     #[tokio::test]
@@ -6356,15 +6882,18 @@ mod tests {
     }
 
     /// REG4: hashing a large blob runs off the async runtime, so it doesn't
-    /// stall other requests. We push a sizable monolithic blob while a
-    /// cheap request runs concurrently; the cheap one must not be blocked.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// stall other requests. The runtime has one thread, and the upload's
+    /// hash is held until the test releases it, as a long hash would run.
+    /// A hash on the async thread would block that thread, the cheap
+    /// request could only run after it, and the hold would time out instead
+    /// of being released (#2955: two workers let the second answer anyway).
+    #[tokio::test(flavor = "current_thread")]
     async fn large_blob_hash_does_not_block_other_requests() {
         let (state, _dir) = test_state();
+        let hold = state.store.hold_upload_hashes();
         let app = test_router(state);
 
-        // 16 MiB monolithic blob → real hashing work.
-        let big = vec![0xABu8; 16 * 1024 * 1024];
+        let big = vec![0xABu8; 1024 * 1024];
         let digest = compute_sha256(&big);
         let push_app = app.clone();
         let push = tokio::spawn(async move {
@@ -6381,19 +6910,26 @@ mod tests {
                 .status()
         });
 
-        // A cheap GET /v2/ must complete promptly even while the hash runs.
-        let cheap = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            app.oneshot(
+        tokio::time::timeout(PICKLE_HANG_GUARD, hold.started())
+            .await
+            .expect("the upload reached its hash");
+        assert!(
+            !hold.passed(),
+            "the hash held the only async thread until it gave up waiting"
+        );
+        let cheap = app
+            .oneshot(
                 axum::http::Request::builder()
                     .uri("/v2/")
                     .body(Body::empty())
                     .unwrap(),
-            ),
-        )
-        .await;
-        assert!(cheap.is_ok(), "cheap request blocked by hashing");
-        assert_eq!(cheap.unwrap().unwrap().status(), StatusCode::OK);
+            )
+            .await
+            .unwrap();
+        assert_eq!(cheap.status(), StatusCode::OK);
+        assert!(!hold.passed(), "the cheap request answered mid-hash");
+        hold.release();
         assert_eq!(push.await.unwrap(), StatusCode::CREATED);
+        assert!(hold.released_in_time());
     }
 }

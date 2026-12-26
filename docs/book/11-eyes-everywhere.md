@@ -214,16 +214,16 @@ In 0.2.8 the two numbers finally sit side by side where people look. `relish sta
 
 ### Reporting has an admission boundary
 
-How big can a report get? Counting series doesn't answer that, since one enormous label can outweigh a thousand small series. So the sender asks postcard for the exact encoded size and refuses anything over 1 MiB before it allocates a buffer; we don't truncate a batch and call it delivered. The receiver runs its connection tasks in a tokio `JoinSet` (a collection that owns spawned tasks and cancels them when dropped), queues at most 256 reports, and gives each connection ten seconds for handshake and body together.
+How big can a report get? Counting series doesn't answer that, since one enormous label can outweigh a thousand small series. So the sender asks postcard for the exact encoded size and refuses anything over 1 MiB before it allocates a buffer; we don't truncate a batch and call it delivered. The receiver runs its connection tasks in a tokio `JoinSet` (a collection that owns spawned tasks and cancels them when dropped), queues at most 256 reports, and gives a new connection ten seconds for its handshake and first frame together, and every later frame ten seconds once its length has arrived.
 
 How many tasks it runs at once took two tries. The first version counted a connection the moment TCP accepted it, against a single budget of 16, so anyone who could reach port 9445 could open 16 sockets, send nothing, and hold every slot for ten seconds at a time, with no certificate. Every node's reports, the leader's own included, were then turned away, and after 30 seconds the leader saw the whole cluster as stale: it published a service catalogue with no backends and stopped placing anything ([#2380](https://github.com/reliaburger/reliaburger/issues/2380)). Raising the budget to 64 for [#1411](https://github.com/reliaburger/reliaburger/issues/1411) (chapter 15) only raised the number of idle sockets needed.
 
-The fix is to spend the report budget only on connections that have proved something. A connection is *pending* from accept until its whole frame has arrived, which under mTLS includes the handshake that checks its client certificate. Pending connections get a budget of their own, `MAX_PENDING_CONNECTIONS` (64), and only a connection with a whole frame in takes one of the `MAX_REPORT_CONNECTIONS` (64) admission slots, where it waits for room in the queue and writes its acknowledgement. Both budgets are `tokio::sync::Semaphore`s. A task hands its pending slot back only once it holds an admission slot, so every task holds at least one slot for its whole life, and there are never more than 128 of them; `stalled_connections_cannot_create_unbounded_receiver_tasks` counts them while 104 idle sockets press on the listener.
+The fix is to spend the report budget only on connections that have proved something. A connection is *pending* from accept until its whole frame has arrived, which under mTLS includes the handshake that checks its client certificate. Pending connections get a budget of their own, `MAX_PENDING_CONNECTIONS` (64), and only a connection with a whole frame in takes one of the `MAX_REPORT_CONNECTIONS` admission slots, where it waits for room in the queue and writes its acknowledgement. Both budgets are `tokio::sync::Semaphore`s. A task hands its pending slot back only once it holds an admission slot, so every task holds at least one slot for its whole life, and there are never more than the two budgets together; `stalled_connections_cannot_create_unbounded_receiver_tasks` counts them while 104 idle sockets press on the listener. (The admission budget was 64 when each report had a connection of its own. Since [#2605](https://github.com/reliaburger/reliaburger/issues/2605) a worker keeps one connection open and holds its admission slot for as long as the connection lives, so the budget is 4,096 established connections; chapter 2 tells that story. The pending budget, and the rules below, didn't change.)
 
 A separate budget alone would just move the attack, so two rules keep idle sockets from filling it:
 
 - **The oldest stalled connection makes room.** When the pending budget is full and a new connection is waiting, the accept loop closes the oldest pending connection once it has been pending for a second (`PENDING_EVICTION_AGE`). An honest sender finishes its handshake and frame in milliseconds on a LAN, so the oldest pending connection is the likeliest to be stalled. Under one second, the newcomer waits, and connections behind it wait in the kernel's listen backlog: the backpressure chapter 15 built for #1411 still holds for an honest burst.
-- **One address holds at most four pending slots** (`MAX_PENDING_PER_SOURCE`). A node sends its reports one after another, so it needs one. Loopback is exempt, because the hollow-node harness runs a thousand nodes on 127.0.0.1. Nodes behind one NAT address share its four slots, which is plenty while each finishes in milliseconds.
+- **One address holds at most four pending slots** (`MAX_PENDING_PER_SOURCE`). A node opens one connection and keeps it, so it needs one. Loopback is exempt, because the hollow-node harness runs a thousand nodes on 127.0.0.1. Nodes behind one NAT address share its four slots, which is plenty while each finishes in milliseconds.
 
 Each rule alone has a hole: the per-address cap does nothing against many addresses (or one address shared by many nodes), and eviction alone lets a fast flood push out honest handshakes. Together, an attacker needs many addresses and keeps each socket for about a second, while every honest connection that finishes inside that second gets through.
 
@@ -465,6 +465,7 @@ So the reason is now a type, not a string:
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NodeFailureReason {
     NotInMembership,
+    MemberDown { state: NodeState },
     TimedOut { after_ms: u64 },
     Transport { detail: String },
     HttpStatus { status: u16, body: String },
@@ -473,7 +474,7 @@ pub enum NodeFailureReason {
 }
 ```
 
-Each kind points somewhere different. `NotInMembership` is a gossip question: the app is placed there, but there's no live address to ask. `TimedOut` is a slow or stuck node. `Transport` is the network or the certificates. `HttpStatus` and `BadBody` are the node's own API. `#[serde(tag = "kind")]` makes serde write the variant name *inside* the object (`{"kind": "timed_out", ...}`) rather than wrapping it (`{"TimedOut": {...}}`), which reads better in JSON and is what most non-Rust clients expect. `rename_all = "snake_case"` turns `TimedOut` into `timed_out`.
+Each kind points somewhere different. `NotInMembership` and `MemberDown` are gossip questions: the app is placed there, but gossip has never heard of the node, or marks it dead or left. `TimedOut` is a slow or stuck node. `Transport` is the network or the certificates. `HttpStatus` and `BadBody` are the node's own API. `#[serde(tag = "kind")]` makes serde write the variant name *inside* the object (`{"kind": "timed_out", ...}`) rather than wrapping it (`{"TimedOut": {...}}`), which reads better in JSON and is what most non-Rust clients expect. `rename_all = "snake_case"` turns `TimedOut` into `timed_out`.
 
 Two details make the reasons worth reading. First, reqwest's top-level error says "error sending request for url (...)"; the useful part ("connection refused", "invalid peer certificate: UnknownIssuer") sits further down the `source()` chain, so `error_chain` walks it and joins every level. Second, a non-2xx answer keeps the first 200 characters of its body, because the body is usually where the node says *why* it refused.
 
@@ -484,6 +485,23 @@ warning: no logs from node wolf4: timed out after 10s
 warning: no logs from node wolf4: request failed (connect or TLS): ...: invalid peer certificate: UnknownIssuer
 warning: no logs from node wolf4: answered HTTP 500: {"error":"..."}
 ```
+
+### Which nodes to ask
+
+An app's history is spread over every node it ever ran on, so the query asks every member, not just where the app is placed now. "Every member" first meant every member gossip calls alive, and that cost us a stale tail ([#2926](https://github.com/reliaburger/reliaburger/issues/2926)). In a soak, a fault window closed and, a second later, the node running the app was slow enough that gossip marked it suspect. `relish logs --tail 20` left it out and printed another node's lines from an instance that had stopped 35 minutes earlier, under `warning: no logs from node ...-2: not in the membership table`. Both halves were wrong. The node was in the table, as suspect, and it would have answered: suspect means "missed a probe", not "gone".
+
+So the query now asks every member that's alive or suspect. A suspect node that really has gone costs one per-node deadline, ten seconds, and nothing more: each node's request runs in its own task under `tokio::time::timeout`, which covers the connection, the headers and the whole body, so the other nodes' answers arrive regardless. Only dead and departed members are skipped, and a placed one is named with the state gossip gives it:
+
+```text
+warning: no logs from node wolf4: gossip marks it dead
+warning: no logs from node wolf4 (gossip marks it suspect): timed out after 10s
+```
+
+The live-only table other fan-outs read couldn't say which state a missing node was in, because it holds live members only. The node keeps a second table, of every member gossip has told it about with its last state, for relaying to a dead node and listing it in `relish nodes`. The log query reads that one. The suspect flag on the warning is a plain `bool` with `#[serde(default, skip_serializing_if = "std::ops::Not::not")]`: `skip_serializing_if` takes the path of a function that returns `true` when the field should be left out, and `std::ops::Not::not` is the `!` operator as a function, so `false` is never written; `default` reads a missing field back as `false`.
+
+`relish logs -f` had the same blind spot in a worse form. A follow re-reads placements and membership every two seconds (`LOG_FOLLOW_REFRESH`), opens a stream to each placed node it isn't following yet, and drops the stream of any node that has gone. It read the live-only table, so "gone" included suspect. A node that missed one probe had its stream cut, the reader got `node ... left the cluster`, and the lines it wrote until gossip called it alive again were lost, because a reconnect carries on from new lines rather than replaying the tail. Now the follow reads the same remembered-member table through the same `log_query_members`. Alive and suspect nodes are followed; a dead or departed one is dropped with one warning that names its state, `node wolf4: gossip marks it dead; no longer following its logs`. A placed node that was already down when the follow started, which the follow used to skip in silence, gets the same warning ending `not following its logs`. Coming back works as before: the set of warned nodes forgets a node as soon as gossip calls it alive or suspect again, so the next refresh opens a new stream to it.
+
+Asking suspect nodes has a cost the one-shot query doesn't have. A follow retries a failed stream every refresh, so a suspect node that really has gone would fail to connect every two seconds until gossip declares it dead, and each failure used to be a warning. The follow keeps a set of suspect nodes it has already warned about and says it once, `node wolf4 (gossip marks it suspect): log stream failed: ...`; the set forgets a node when its state changes. The tests in `src/bun/api/cluster_view_tests.rs` drive a real router whose council places `web` on a fake peer that streams a tick every 100 ms. `a_follow_keeps_a_suspect_node_and_names_a_dead_one_until_it_returns` moves the peer through alive, suspect, dead and alive again, checking that the ticks keep coming while it's suspect, stop with one warning when it's dead and resume when it's back. Two more check the warning for a placed node that's already down and the single warning for a suspect node that refuses connections.
 
 The warning is part of the API response between `relish` and bun, not something nodes exchange with each other (they swap plain `Vec<LogEntry>`), so the protocol generation didn't need a bump. The tests give each kind its own expected sentence, and the fan-out tests check that a refused connection, a 500, a bad body and a stalled body each land in the right variant.
 
@@ -541,13 +559,60 @@ ctx.register_table("logs", Arc::new(table))?;
 
 `ListingTable` tells DataFusion "there's a directory of Parquet files, treat them all as one table." DataFusion handles the rest: listing files, reading row groups, applying predicate pushdown, columnar filtering. You get the full SQL engine over your log archives for free.
 
-The `ListingTableUrl` abstraction is what makes this work with both local paths and remote URLs. With the `fs` feature of `object_store`, local paths work out of the box. Adding `aws` or `gcp` features would enable `s3://` and `gs://` URLs with no code changes.
+The `ListingTableUrl` abstraction is what lets one code path take both a local path and a URL. We wrote here, for a long time, that turning on the `object_store` crate's `aws` and `gcp` features would make `s3://` and `gs://` URLs work "with no code changes". It didn't. The features were on, the export side used them every hour, and `relish logs-search s3://soak-export/logs` failed every time:
+
+```text
+error: API error (status 0): search failed: io error: query execution failed: Internal error: No suitable object store found for s3://soak-export/logs/rb-ff2a335793f9-1. See `RuntimeEnv::register_object_store`.
+```
+
+The 0.4.1 release gate's dry run found it, searching node 1's real export: 1,691 objects in the bucket, and not one search answered (#3069). The same files copied to a local directory answered at once.
+
+A DataFusion session doesn't go and build a store for whatever scheme a URL names. It keeps a registry, keyed by `scheme://bucket`, and out of the box that registry holds the local filesystem and nothing else. Compiling the S3 client into the binary makes an S3 store *possible*; somebody still has to build one, with credentials, a region and an endpoint, and hand it to the session. The listing table only asks the registry at execution time, which is why the error came from the query rather than from parsing the URL.
+
+We already had the somebody. `crate::object_storage::open` is how export, council backups and snapshot uploads open a bucket, configured from the backend's standard variables (`AWS_*` for S3, `GOOGLE_*` for GCS). The search now goes through it too:
+
+```rust
+fn register_source_store<I>(
+    ctx: &SessionContext,
+    table_url: &ListingTableUrl,
+    env: I,
+) -> Result<(), KetchupError>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    match table_url.scheme() {
+        "file" => return Ok(()),
+        "s3" | "gs" => {}
+        other => {
+            return Err(KetchupError::QueryRejected {
+                reason: format!(
+                    "can't search a {other}:// archive: give a local directory, an s3:// URL or a gs:// URL"
+                ),
+            });
+        }
+    }
+    // `object_store()` is the URL with its path dropped: `s3://bucket/`.
+    let bucket_url = table_url.object_store();
+    let (store, _) =
+        crate::object_storage::open_with_env(bucket_url.as_ref(), env).map_err(/* ... */)?;
+    ctx.register_object_store(bucket_url.as_ref(), Arc::from(store));
+    Ok(())
+}
+```
+
+Two bits of Rust are worth a look. The environment comes in as a generic `I: IntoIterator<Item = (String, String)>` rather than being read inside, so production passes `std::env::vars()` and a test passes a `Vec` of made-up credentials. Setting a real environment variable from a test is `unsafe` in Rust 2024, because another thread may be reading the environment at that moment. And `open_with_env` hands back a `Box<dyn ObjectStore>` (one owner), while the session wants an `Arc<dyn ObjectStore>` (shared, reference-counted, since every file the query reads borrows the store). `Arc::from(store)` moves the boxed value into a reference-counted allocation. In Go you'd just pass the interface value around and let the garbage collector sort out who holds it; Rust makes you say that it's now shared.
+
+The store is registered for the bucket, not the prefix. DataFusion looks a URL's store up by `scheme://bucket` and puts the path inside the bucket in each request, so one registration covers `s3://soak-export/logs/node-1` and every other prefix in that bucket. A scheme we don't support (`ftp://`, say) is refused before the query is planned, with a message that says what would work, instead of the "this is probably a bug in DataFusion" text the registry's miss produces.
+
+The tests come in two halves. Three portable unit tests build a session, register a store from a fake environment and ask the session's runtime for it: an `s3://` URL gets a store for its bucket (and only that bucket), carrying the region from the environment; a `gs://` URL gets one too; a local path adds nothing. A fourth checks that `ftp://` is refused as `QueryRejected`. Then `logs_search_reads_an_s3_archive` runs under `make test-s3`, against the throwaway SeaweedFS server that `scripts/test-s3.sh` starts. It uploads the checked-in Parquet fixture into a node's subdirectory of a bucket, runs `SELECT count(*) AS n FROM logs` over the `s3://` URL, and checks the answer matches the same file searched locally. Before the fix it failed with exactly the dry run's "No suitable object store found".
+
+The lesson is about our own sentence, not DataFusion's. "Works with no code changes" was a prediction nobody had run, and it sat in the book and the code's doc comment for months because every test searched a temporary directory. A path that only ever gets tested with `file://` is a `file://` feature.
 
 ### Two CLI commands
 
 `relish logs-export --dest /tmp/backup/` copies a node's Parquet files to a directory on your machine, over the API, into `/tmp/backup/<node>/`. It skips what you already have and tells you what it copied and where. Give it an `s3://` or `gs://` URL and the node ships them itself. Chapter 6 tells the story of how `--dest` came to mean "here".
 
-`relish logs-search /tmp/backup/ "SELECT app, COUNT(*) FROM logs GROUP BY app"` runs SQL directly against the exported files, every node's under that directory (or point it at `/tmp/backup/node-1/` for one node). No running agent needed. DataFusion reads Parquet, executes the query, and prints JSON results. Aggregations, joins, window functions, LIKE patterns -- the full SQL dialect.
+`relish logs-search /tmp/backup/ "SELECT app, COUNT(*) FROM logs GROUP BY app"` runs SQL directly against the exported files, every node's under that directory (or point it at `/tmp/backup/node-1/` for one node). Give it the `s3://` or `gs://` URL a node exports to instead, and it reads the bucket with the credentials in your environment. No running agent needed. DataFusion reads Parquet, executes the query, and prints JSON results. Aggregations, joins, window functions, LIKE patterns -- the full SQL dialect.
 
 ## Disk pressure: export before you delete
 

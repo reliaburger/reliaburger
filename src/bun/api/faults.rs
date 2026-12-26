@@ -86,7 +86,7 @@ async fn admit_console_kill(
         Some(status.id.as_str()) == request.target_instance.as_deref()
             && status.app_name == request.target_service
             && status.namespace == namespace
-            && status.state == "running"
+            && status.is_ready()
     });
     if !runs_here {
         return Err(forbidden(format!(
@@ -143,6 +143,18 @@ pub(super) async fn fault_inject_handler(
             return response;
         }
         *context = crate::sesame::auth::console_kill_context();
+    }
+    // An agent token with the fault grant (#2845): its own rails, then the
+    // granted role for this request only, as the console's above.
+    if let Some(axum::Extension(context)) = auth.as_mut()
+        && let Some(token) = super::agent_faults::granted_agent_token(&state, context).await
+    {
+        match super::agent_faults::admit_agent_injection(&state, context, &token, &mut request)
+            .await
+        {
+            Ok(admitted) => *context = admitted,
+            Err(response) => return response,
+        }
     }
     if let Err(resp) = crate::sesame::auth::authorize_user(
         auth.as_deref(),
@@ -284,6 +296,9 @@ pub(super) async fn fault_inject_handler(
         .as_deref()
         .map(|auth| auth.token_name.clone())
         .unwrap_or_else(|| "local-bootstrap".to_string());
+    // Before the reservation: a node fault's grant must match the request
+    // the agent applies exactly, and `apply_fault_locally` sets this too.
+    request.author = super::agent_faults::fault_author(&state, auth.as_deref()).await;
     let reservation = if request.fault_type.is_node_targeted() {
         match prepare_and_reserve_node_fault(&state, request.clone()).await {
             Ok(grant) => {
@@ -334,6 +349,7 @@ pub(super) async fn apply_fault_locally(
     request.injected_by = auth
         .map(|auth| auth.token_name.clone())
         .unwrap_or_else(|| "local-bootstrap".to_string());
+    request.author = super::agent_faults::fault_author(state, auth).await;
     let audit_principal = auth
         .map(|auth| auth.principal_id.clone())
         .unwrap_or_else(|| "local-bootstrap".to_string());
@@ -447,8 +463,11 @@ pub(super) struct FaultAudit<'a> {
 pub(super) async fn record_fault_audit(
     state: &ApiState,
     auth: Option<&crate::sesame::auth::AuthContext>,
-    audit: FaultAudit<'_>,
+    mut audit: FaultAudit<'_>,
 ) {
+    audit
+        .details
+        .extend(super::agent_faults::agent_audit_details(state, auth).await);
     record_caller_action(
         state,
         auth,
@@ -536,6 +555,7 @@ pub(super) async fn check_node_fault_cluster_safety(
         nodes_with_active_faults: unavailable_council_nodes,
         target_service_replicas: 0,
         target_service_faulted_replicas: 0,
+        settling_kills: Vec::new(),
     };
     let decision = crate::smoker::safety::evaluate_safety(request, &context);
     if decision.approved {
@@ -921,6 +941,7 @@ pub(super) async fn route_workload_fault(
 ) -> Response {
     use crate::smoker::routing::{
         WorkloadInstance, plan_workload_fault, replica_evidence, scope_workload_fault,
+        settling_kills,
     };
 
     if request.fault_type.acts_on_callers() {
@@ -944,7 +965,7 @@ pub(super) async fn route_workload_fault(
                 && status.instance.namespace == namespace
         })
         .map(|status| WorkloadInstance {
-            running: status.instance.state == "running",
+            running: status.instance.is_ready(),
             node: status.node,
             instance_id: status.instance.id,
             task_index: None,
@@ -979,18 +1000,11 @@ pub(super) async fn route_workload_fault(
         nodes_with_active_faults: 0,
         target_service_replicas: evidence.replicas,
         target_service_faulted_replicas: evidence.faulted_replicas,
+        settling_kills: settling_kills(&request, &faults.0),
     };
     let check = crate::smoker::safety::evaluate_safety(&request, &context);
     if !check.approved {
-        let reason = check
-            .violation
-            .map(|violation| violation.to_string())
-            .unwrap_or_else(|| "safety check failed".to_string());
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": reason })),
-        )
-            .into_response();
+        return workload_safety_refusal(check.violation);
     }
 
     let plan = match plan_workload_fault(&request, &instances) {
@@ -1014,6 +1028,66 @@ pub(super) async fn route_workload_fault(
         injection,
     )
     .await
+}
+
+/// The 400 a workload fault refused by a safety rail answers with.
+///
+/// `error` is the rail's sentence. A replica-minimum refusal also carries
+/// what the rail counted as fields (#2833): `code` is `replica_minimum`, and
+/// `replica_minimum` holds the service, its replicas, how many would survive
+/// and each recent kill still counted as out (`settling`). When waiting for
+/// those kills to settle would let the same fault through,
+/// `retry_after_secs` and `hint` say so, and so does a `Retry-After` header.
+fn workload_safety_refusal(violation: Option<crate::smoker::types::SafetyViolation>) -> Response {
+    use crate::smoker::types::SafetyViolation;
+
+    let Some(violation) = violation else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "safety check failed" })),
+        )
+            .into_response();
+    };
+    let reason = violation.to_string();
+    let retry_after = violation.retry_after_secs();
+    let SafetyViolation::ReplicaMinimum {
+        service,
+        current_replicas,
+        surviving,
+        settling,
+    } = violation
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    };
+    let mut body = serde_json::json!({
+        "error": reason,
+        "code": "replica_minimum",
+        "replica_minimum": {
+            "service": service,
+            "replicas": current_replicas,
+            "surviving": surviving,
+            "settling": settling,
+        },
+    });
+    let Some(wait) = retry_after else {
+        return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+    };
+    body["retry_after_secs"] = wait.into();
+    body["hint"] = format!(
+        "wait {wait}s for the recent kills to settle, then send the same fault again; \
+         `relish fault list` shows them until then"
+    )
+    .into();
+    (
+        StatusCode::BAD_REQUEST,
+        [(axum::http::header::RETRY_AFTER, wait.to_string())],
+        Json(body),
+    )
+        .into_response()
 }
 
 /// Route a network fault to the nodes that run its callers.
@@ -1051,7 +1125,7 @@ pub(super) async fn route_network_fault(
                     status.instance.app_name == source && status.instance.namespace == namespace
                 })
                 .map(|status| WorkloadInstance {
-                    running: status.instance.state == "running",
+                    running: status.instance.is_ready(),
                     node: status.node,
                     instance_id: status.instance.id,
                     task_index: None,
@@ -1454,6 +1528,16 @@ pub(super) async fn fault_clear_handler(
     Path(id): Path<u64>,
     Query(query): Query<FaultClearQuery>,
 ) -> Response {
+    let mut auth = auth;
+    if let Some(axum::Extension(context)) = auth.as_mut()
+        && let Some(token) = super::agent_faults::granted_agent_token(&state, context).await
+    {
+        match super::agent_faults::admit_agent_clear(&state, context, &token, query.node.is_some())
+        {
+            Ok(admitted) => *context = admitted,
+            Err(response) => return response,
+        }
+    }
     if let Err(resp) = crate::sesame::auth::authorize_user(
         auth.as_deref(),
         crate::sesame::types::ApiRole::Deployer,
@@ -1843,6 +1927,15 @@ pub(super) async fn fault_clear_all_handler(
     headers: HeaderMap,
     Query(mut params): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
+    let mut auth = auth;
+    if let Some(axum::Extension(context)) = auth.as_mut()
+        && let Some(token) = super::agent_faults::granted_agent_token(&state, context).await
+    {
+        match super::agent_faults::admit_agent_clear(&state, context, &token, false) {
+            Ok(admitted) => *context = admitted,
+            Err(response) => return response,
+        }
+    }
     if let Err(resp) = crate::sesame::auth::authorize_user(
         auth.as_deref(),
         crate::sesame::types::ApiRole::Deployer,
@@ -1860,7 +1953,7 @@ pub(super) async fn fault_clear_all_handler(
         }
         params.insert("local".to_string(), "true".to_string());
     }
-    if params.contains_key("injection_node") {
+    if params.contains_key("injection_node") || params.contains_key("agent_token") {
         return clear_faults_in_scope(&state, auth.as_deref(), &headers, &params).await;
     }
     // `?service=NAME` clears only that service's faults; no query clears all
@@ -2079,7 +2172,7 @@ pub(super) fn fault_ids_in_clear_scope(
 /// Each peer gets the caller's own credential and repeats every check, so
 /// none clears more than the caller's scope. Audited on each node with the
 /// ids it cleared.
-async fn clear_faults_in_scope(
+pub(super) async fn clear_faults_in_scope(
     state: &ApiState,
     auth: Option<&crate::sesame::auth::AuthContext>,
     headers: &HeaderMap,
@@ -2114,6 +2207,18 @@ async fn clear_faults_in_scope(
     if let Some(injection) = &injection {
         let here = local_node_name(state);
         faults.retain(|fault| fault.injection_on(&here) == *injection);
+    }
+    // `?agent_token=NAME`: only the faults that agent token injected, as a
+    // revoke clears them (#2845).
+    let revoked = params.get("agent_token").filter(|name| !name.is_empty());
+    if let Some(name) = revoked {
+        faults.retain(|fault| {
+            fault.injected_by == *name
+                && fault
+                    .author
+                    .as_ref()
+                    .is_some_and(crate::smoker::types::FaultAuthor::is_agent)
+        });
     }
     let permissions = permission_map(state).await;
     let ids = fault_ids_in_clear_scope(auth, &faults, namespace.as_deref(), &permissions);
@@ -2157,11 +2262,16 @@ async fn clear_faults_in_scope(
             format!("{}/{}", injection.node, injection.id),
         );
     }
+    if let Some(name) = revoked {
+        details.insert("revoked_token".to_string(), name.clone());
+    }
     record_fault_audit(
         state,
         auth,
         FaultAudit {
-            action: if injection.is_some() {
+            action: if revoked.is_some() {
+                "fault.cleared-on-revoke"
+            } else if injection.is_some() {
                 "fault.cleared-copies"
             } else {
                 "fault.cleared-in-scope"
@@ -2302,7 +2412,7 @@ async fn send_peer_clear(
         .filter(|(key, _)| {
             matches!(
                 key.as_str(),
-                "service" | "namespace" | "injection_node" | "injection_id"
+                "service" | "namespace" | "injection_node" | "injection_id" | "agent_token"
             )
         })
         .map(|(key, value)| (key.as_str(), value.as_str()))
@@ -2349,20 +2459,22 @@ pub struct ClusterFaultList {
 /// `?cluster=true`, one row per injection with the nodes it's on.
 ///
 /// A scoped caller (a workload's JWT, or a tenant token) sees only the faults
-/// on its own apps, here and cluster-wide (#2844). Node faults belong to no
-/// tenant, so only an unscoped caller sees them.
+/// on its own apps, here and cluster-wide (#2844), and a caller with a
+/// `[permission]` block only those it grants `fault` on (#2986). Node faults
+/// belong to no tenant, so only an unscoped caller sees them.
 pub(super) async fn fault_list_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
     Query(query): Query<FaultListQuery>,
 ) -> Response {
+    let permissions = permission_map(&state).await;
     if query.cluster {
         // Peers answer the service token with every fault they hold, so the
         // scope filter runs here, on the node the caller asked.
         let (faults, warnings) = collect_cluster_faults(&state, CLUSTER_STATUS_TIMEOUT).await;
         let faults = faults
             .into_iter()
-            .filter(|fault| fault_visible_to(auth.as_deref(), fault))
+            .filter(|fault| fault_visible_to(auth.as_deref(), fault, &permissions))
             .collect();
         // One row per injection, however many nodes it's on (#2876).
         let faults = crate::smoker::types::group_injections(faults);
@@ -2376,7 +2488,7 @@ pub(super) async fn fault_list_handler(
         Ok(summaries) => {
             let visible: Vec<_> = summaries
                 .into_iter()
-                .filter(|fault| fault_visible_to(auth.as_deref(), fault))
+                .filter(|fault| fault_visible_to(auth.as_deref(), fault, &permissions))
                 .collect();
             Json(serde_json::json!(visible)).into_response()
         }
@@ -2384,8 +2496,13 @@ pub(super) async fn fault_list_handler(
     }
 }
 
-/// Whether `auth` may see `fault` in a list: always when unscoped, otherwise
-/// only a workload fault on an app in its scope.
+/// Whether `auth` may see `fault` in a list: exactly when it could clear it.
+///
+/// A workload fault needs the caller's scope to cover its target app and
+/// namespace, and its `[permission]` block, if it has one, to grant `fault`
+/// there, the two checks [`fault_ids_in_clear_scope`] makes (#2986). A node
+/// fault belongs to no tenant, so it needs an unscoped caller whose block,
+/// if any, grants `fault` across the cluster.
 ///
 /// A network fault counts as its target's, never its source's. Its source
 /// app is always in the fault's own namespace, so for a namespace-scoped
@@ -2395,15 +2512,44 @@ pub(super) async fn fault_list_handler(
 pub(super) fn fault_visible_to(
     auth: Option<&crate::sesame::auth::AuthContext>,
     fault: &crate::smoker::types::FaultSummary,
+    permissions: &std::collections::BTreeMap<String, crate::config::PermissionSpec>,
 ) -> bool {
-    if crate::sesame::auth::require_unscoped(auth).is_ok() {
-        return true;
-    }
-    match fault.namespace.as_deref() {
-        Some(namespace) if !fault.target_service.is_empty() => {
-            crate::sesame::auth::authorize_scoped(auth, &fault.target_service, namespace).is_ok()
+    fault_target_visible_to(
+        auth,
+        &fault.target_service,
+        fault.namespace.as_deref(),
+        permissions,
+    )
+}
+
+/// [`fault_visible_to`] for a fault known only by its target: `service` in
+/// `namespace` for a workload fault, no namespace or no service for a node
+/// fault. The cluster summary's fault lines carry no more than that, and
+/// pass the same check (#3019).
+pub(super) fn fault_target_visible_to(
+    auth: Option<&crate::sesame::auth::AuthContext>,
+    service: &str,
+    namespace: Option<&str>,
+    permissions: &std::collections::BTreeMap<String, crate::config::PermissionSpec>,
+) -> bool {
+    let action = crate::config::PermissionAction::Fault;
+    match namespace {
+        Some(namespace) if !service.is_empty() => {
+            crate::sesame::auth::authorize_scoped(auth, service, namespace).is_ok()
+                && crate::sesame::auth::authorize_permission(
+                    auth,
+                    action,
+                    service,
+                    namespace,
+                    permissions,
+                )
+                .is_ok()
         }
-        _ => false,
+        _ => {
+            crate::sesame::auth::require_unscoped(auth).is_ok()
+                && crate::sesame::auth::authorize_cluster_permission(auth, action, permissions)
+                    .is_ok()
+        }
     }
 }
 
@@ -2419,8 +2565,10 @@ mod tests {
         namespace: Option<&str>,
     ) -> crate::smoker::types::FaultSummary {
         crate::smoker::types::FaultSummary {
+            author: None,
             id,
             fault_type: "pause".to_string(),
+            kind: crate::smoker::types::FaultType::Pause,
             target_service: service.to_string(),
             namespace: namespace.map(str::to_string),
             target_instance: None,
@@ -2516,5 +2664,50 @@ mod tests {
             )),
             vec![1]
         );
+    }
+
+    #[test]
+    fn a_list_leaves_out_the_apps_its_permission_block_does_not_grant() {
+        // A token scoped to `shop` whose block grants `fault` on `web` only
+        // sees `shop/web`'s fault, and not `shop/api`'s (#2986).
+        let mut permissions = std::collections::BTreeMap::new();
+        permissions.insert(
+            "chaos".to_string(),
+            crate::config::PermissionSpec {
+                actions: vec!["fault".to_string()],
+                apps: vec!["web".to_string()],
+                namespaces: None,
+            },
+        );
+        let on_web = fault(1, "web", Some("shop"));
+        let on_api = fault(2, "api", Some("shop"));
+        let on_node = fault(3, "", None);
+        let scoped = deployer(Some(&["shop"]));
+        assert!(fault_visible_to(Some(&scoped), &on_web, &permissions));
+        assert!(!fault_visible_to(Some(&scoped), &on_api, &permissions));
+        assert!(!fault_visible_to(Some(&scoped), &on_node, &permissions));
+        // The block narrows an unscoped token the same way, and a grant on
+        // one app doesn't reach the node faults, which need it cluster-wide.
+        let unscoped = deployer(None);
+        assert!(fault_visible_to(Some(&unscoped), &on_web, &permissions));
+        assert!(!fault_visible_to(Some(&unscoped), &on_api, &permissions));
+        assert!(!fault_visible_to(Some(&unscoped), &on_node, &permissions));
+    }
+
+    #[test]
+    fn a_list_without_a_permission_block_follows_the_scope_alone() {
+        let none = std::collections::BTreeMap::new();
+        let on_api = fault(2, "api", Some("shop"));
+        let elsewhere = fault(4, "api", Some("other"));
+        let on_node = fault(3, "", None);
+        let scoped = deployer(Some(&["shop"]));
+        assert!(fault_visible_to(Some(&scoped), &on_api, &none));
+        assert!(!fault_visible_to(Some(&scoped), &elsewhere, &none));
+        assert!(!fault_visible_to(Some(&scoped), &on_node, &none));
+        let unscoped = deployer(None);
+        for listed in [&on_api, &elsewhere, &on_node] {
+            assert!(fault_visible_to(Some(&unscoped), listed, &none));
+            assert!(fault_visible_to(None, listed, &none));
+        }
     }
 }

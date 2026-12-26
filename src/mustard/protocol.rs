@@ -453,13 +453,14 @@ impl<T: MustardTransport> MustardNode<T> {
         let mut membership = MembershipTable::new();
         // Register ourselves
         membership.add_node(node_id.clone(), address, 1, BTreeMap::new(), Instant::now());
+        let stats = super::stats::GossipStats::default();
 
         Self {
             node_id,
             address,
             incarnation: 1,
             membership,
-            dissemination: DisseminationQueue::new(),
+            dissemination: DisseminationQueue::with_stats(stats.clone()),
             config,
             transport,
             membership_watch: None,
@@ -505,7 +506,7 @@ impl<T: MustardTransport> MustardNode<T> {
             send_failures: SendFailureLog::default(),
             implausible: ImplausibleLog::default(),
             oversize_extension_logged: false,
-            stats: super::stats::GossipStats::default(),
+            stats,
         }
     }
 
@@ -3959,6 +3960,10 @@ mod tests {
         );
         assert!(synced);
         serve(&mut behind, Duration::from_millis(30)).await;
+        // Datagrams that missed those windows on a slow host are still
+        // queued: handle them too, so each cycle's exchange completes
+        // (#2955, as #2801).
+        settle(&mut behind, &mut peer).await;
         let knows_all = |node: &MustardNode<InMemoryTransport>| {
             lost.iter()
                 .all(|name| node.membership.get(&NodeId::new(*name)).is_some())
@@ -3970,6 +3975,7 @@ mod tests {
                 serve(&mut peer, Duration::from_millis(60))
             );
             serve(&mut behind, Duration::from_millis(30)).await;
+            settle(&mut behind, &mut peer).await;
             cycles += 1;
         }
         assert!(
@@ -4448,8 +4454,11 @@ mod tests {
                 serve(&mut peer, Duration::from_millis(100))
             );
             assert!(synced);
-            assert_eq!(requests, 1);
             serve(&mut behind, Duration::from_millis(50)).await;
+            // A request or reply that missed those windows on a slow host
+            // is still queued (#2955, as #2801).
+            let requests = requests + settle(&mut behind, &mut peer).await;
+            assert_eq!(requests, 1);
             assert_eq!(
                 behind.membership.active_len(),
                 peer.membership.active_len(),
@@ -4522,11 +4531,13 @@ mod tests {
             .await;
         assert_eq!(node.directory().leader, None);
 
-        node.handle_message(addr(3), from("p2", hint("leader", 4), 59_000))
+        // Half the expiry: a hint a second short of it expired before the
+        // relay read it whenever a busy host took that second (#2955).
+        node.handle_message(addr(3), from("p2", hint("leader", 4), 30_000))
             .await;
         let relayed = node.local_extension().unwrap();
         assert_eq!(relayed.leader.unwrap().node_id, NodeId::new("leader"));
-        assert!(relayed.leader_age_ms >= 59_000, "{}", relayed.leader_age_ms);
+        assert!(relayed.leader_age_ms >= 30_000, "{}", relayed.leader_age_ms);
     }
 
     #[tokio::test]
@@ -6177,9 +6188,11 @@ mod tests {
         assert!(reflector.try_recv().is_none(), "we answered our own ping");
     }
 
-    /// Poll `done` every 10 ms for up to five seconds.
+    /// Poll `done` every 10 ms for up to 30 seconds: a hang guard, since two
+    /// real-time gossip loops on a busy host can take far longer than on a
+    /// quiet one (#2955).
     async fn wait_until(what: &str, done: impl Fn() -> bool) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while !done() {
             assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
             tokio::time::sleep(Duration::from_millis(10)).await;

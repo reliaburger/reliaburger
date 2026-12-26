@@ -595,6 +595,84 @@ async fn an_agent_token_is_never_admin_and_short_lived() {
     );
 }
 
+/// #2923: `relish mcp`, started from an admin context, makes its own agent
+/// tokens through this API: a read-only one, and a deployer one for
+/// `--propose`. Its stand-in clusters took any lifetime, so it asked for
+/// one in days, which an agent token refuses, and on a real cluster every
+/// tool that needs the cluster failed with `api`. Here it asks the real
+/// router.
+#[tokio::test]
+async fn relish_mcp_makes_its_own_agent_tokens_on_a_real_cluster() {
+    use crate::relish::mcp::credentials::{self, Credential, Obtained, Purpose, Scope};
+
+    let cluster = cluster("proposal-relish-mcp-token").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let app = cluster.app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+    let admin = crate::relish::client::BunClient::new_with_token(&endpoint, Some(&cluster.alice));
+    let directory = tempfile::tempdir().unwrap();
+    for (purpose, namespace, role) in [
+        (Purpose::Read, None, ApiRole::ReadOnly),
+        (Purpose::Propose, Some("shop"), ApiRole::Deployer),
+        (Purpose::Chaos, Some("shop"), ApiRole::Deployer),
+    ] {
+        let scope = Scope {
+            owner: "laptop".to_string(),
+            endpoint: endpoint.clone(),
+            namespace: namespace.map(str::to_string),
+            purpose,
+        };
+        let path = directory.path().join(format!("{purpose:?}.json"));
+        let now = credentials::now();
+        let (credential, obtained) = credentials::obtain(&path, &scope, &admin, now, None)
+            .await
+            .unwrap_or_else(|error| panic!("{role}: {error}"));
+        assert_eq!(obtained, Obtained::Minted, "{role}");
+        let Credential::Minted(token) = credential else {
+            panic!("{role}: the admin context minted nothing");
+        };
+
+        let stored = credentials::StoredToken::load(&path).unwrap().unwrap();
+        assert!(credentials::made_by_relish_mcp(&stored.name), "{role}");
+        let day = credentials::TOKEN_TTL_DAYS * 24 * 60 * 60;
+        let expires = stored.expires_at.expect("an agent token expires");
+        assert!(
+            (now + day - 60..=now + day + 60).contains(&expires),
+            "{role}: expires at {expires}, not a day after {now}"
+        );
+
+        // The cluster holds it as an agent token with the role asked for.
+        let security = cluster.council.security_state().await;
+        let made = security
+            .api_tokens
+            .iter()
+            .find(|token| token.name == stored.name)
+            .unwrap_or_else(|| panic!("{role}: {} isn't on the cluster", stored.name));
+        assert_eq!(made.role, role);
+        assert_eq!(made.kind, TokenKind::Agent);
+        // Only `--chaos`'s token holds the fault grant (#2845), sponsored by
+        // the admin context that made it.
+        assert_eq!(
+            made.fault_grant
+                .as_ref()
+                .map(|grant| grant.sponsor.as_str()),
+            (purpose == Purpose::Chaos).then_some("alice"),
+            "{role}"
+        );
+
+        // And the agent's tools can read with it.
+        let (status, body) = cluster.get("/v1/apps", &token).await;
+        assert_eq!(status, StatusCode::OK, "{role}: {body}");
+    }
+}
+
 /// The example guardrails (#1682).
 const GUARDRAILS: &str = include_str!("../../../examples/agents/guardrails.toml");
 
@@ -923,6 +1001,48 @@ async fn an_agents_undo_starts_from_what_the_original_left() {
     );
 }
 
+/// #2865: the revisions a reader sees cover only what the redacted spec
+/// shows. Two proposals that differ only in a weak secret, one per guess,
+/// show the same `after`, so the answer can't confirm a guess offline; the
+/// field keeps its shape, 12 hex digits per end.
+#[tokio::test]
+async fn proposal_revisions_reveal_nothing_about_a_secret() {
+    let cluster = cluster("proposal-revision-secret").await;
+    let apply = |password: &str| {
+        serde_json::json!({
+            "kind": "apply", "namespace": "shop", "reason": "set the password",
+            "config": format!(
+                "[app.web]\nimage = \"web:1.4\"\nreplicas = 3\nnamespace = \"shop\"\n\
+                 [app.web.env]\nDB_PASSWORD = \"{password}\"\n"
+            ),
+        })
+    };
+    let (status, real) = cluster
+        .post(
+            "/v1/proposals?dry_run=true",
+            &cluster.holmes,
+            apply("hunter2").to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{real}");
+    let (_, guess) = cluster
+        .post(
+            "/v1/proposals?dry_run=true",
+            &cluster.holmes,
+            apply("letmein").to_string(),
+        )
+        .await;
+    let revision = &real["revisions"][0];
+    assert_eq!(revision["app"], "shop/web", "{real}");
+    for end in ["before", "after"] {
+        let shown = revision[end].as_str().unwrap();
+        assert_eq!(shown.len(), 12, "{real}");
+        assert!(shown.chars().all(|c| c.is_ascii_hexdigit()), "{real}");
+    }
+    assert_eq!(revision["after"], guess["revisions"][0]["after"]);
+    assert!(!real.to_string().contains("hunter2"), "{real}");
+}
+
 /// `relish status`'s agents line reads the summary: the lease a proposal
 /// pins and the proposal waiting, within the caller's scope, and the
 /// proposal turns stale once a person changes its app.
@@ -1078,6 +1198,161 @@ async fn a_proposals_app_records_name_the_agent_author_and_every_record_its_prin
         .get("/v1/audit?principal_kind=robot", &cluster.alice)
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// #2116's exit test, at the router: a person's `relish undo` of an
+/// agent's proposal is audited with the same attribution as its apply.
+/// `proposal.undone` and the undo's app records name the agent that
+/// proposed it, the person who approved it and, as their principal, the
+/// person who undid it, so the audit log answers "who" at every step.
+#[tokio::test]
+async fn a_persons_undo_names_the_agent_author_and_the_approver() {
+    let cluster = cluster("proposal-undo-records").await;
+    let (status, body) = cluster.scale(&cluster.holmes, "shop", "web", 5).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = cluster
+        .post("/v1/proposals/1/approve", &cluster.bob, String::new())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = cluster
+        .post("/v1/proposals/1/undo", &cluster.alice, String::new())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["approval"]["undone_by"], "alice", "{body}");
+
+    let undone = cluster.records("proposal.undone").await;
+    assert_eq!(undone.len(), 1, "{undone:?}");
+    let record = &undone[0];
+    assert_eq!(record.details["proposal"], "1");
+    assert_eq!(record.details["author"], "holmes");
+    assert_eq!(record.details["author_kind"], "agent");
+    assert_eq!(record.details["approved_by"], "bob");
+    assert_eq!(record.details["reason"], "p99 over the SLO");
+    assert_eq!(record.details["state"], "undone");
+    assert_eq!(record.details["token_name"], "alice");
+    assert_eq!(
+        record.principal_kind,
+        crate::sesame::types::PrincipalKind::Human
+    );
+
+    // Two app records for web: the apply, as bob, and the undo, as alice.
+    let applied = cluster.records("app.applied").await;
+    assert_eq!(applied.len(), 2, "{applied:?}");
+    let undo: Vec<&AuditRecord> = applied
+        .iter()
+        .filter(|record| record.details.get("undo").map(String::as_str) == Some("true"))
+        .collect();
+    assert_eq!(undo.len(), 1, "{applied:?}");
+    let record = undo[0];
+    assert_eq!(record.app.as_deref(), Some("web"));
+    assert_eq!(record.namespace.as_deref(), Some("shop"));
+    assert_eq!(record.details["proposal"], "1");
+    assert_eq!(record.details["author"], "holmes");
+    assert_eq!(record.details["author_kind"], "agent");
+    assert_eq!(record.details["approved_by"], "bob");
+    assert_eq!(record.details["reason"], "p99 over the SLO");
+    assert_eq!(record.details["token_name"], "alice");
+    assert_eq!(
+        record.principal_kind,
+        crate::sesame::types::PrincipalKind::Human
+    );
+
+    // `relish audit --proposal 1` finds the whole story: created by the
+    // agent, applied and undone by people, every record naming the agent.
+    let (status, body) = cluster.get("/v1/audit?proposal=1", &cluster.alice).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut story: Vec<(String, String)> = body["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| {
+            (
+                record["action"].as_str().unwrap().to_string(),
+                record["principal_kind"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    story.sort();
+    let expected: Vec<(String, String)> = [
+        ("app.applied", "human"),
+        ("app.applied", "human"),
+        ("proposal.applied", "human"),
+        ("proposal.created", "agent"),
+        ("proposal.undone", "human"),
+    ]
+    .iter()
+    .map(|(action, kind)| (action.to_string(), kind.to_string()))
+    .collect();
+    assert_eq!(story, expected);
+    for record in body["records"].as_array().unwrap() {
+        assert_eq!(record["details"]["author"], "holmes", "{record}");
+    }
+}
+
+/// The other way to undo (#1682): the agent proposes the undo and a
+/// person approves it. The undo proposal's records and its app record
+/// name the agent, the approver and the proposal it undoes, and the
+/// original says who undid it.
+#[tokio::test]
+async fn an_agents_undo_proposal_names_the_agent_the_approver_and_the_original() {
+    let cluster = cluster("proposal-agent-undo-records").await;
+    let (status, body) = cluster.scale(&cluster.holmes, "shop", "web", 5).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = cluster
+        .post("/v1/proposals/1/approve", &cluster.bob, String::new())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let undo = serde_json::json!({
+        "kind": "undo", "namespace": "shop", "of": 1, "reason": "the scale didn't help",
+    });
+    let (status, body) = cluster.propose(&cluster.holmes, undo).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["id"], 2);
+    let (status, body) = cluster
+        .post("/v1/proposals/2/approve", &cluster.bob, String::new())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "applied");
+    assert_eq!(
+        cluster.replicas("web", "shop").await,
+        crate::config::Replicas::Fixed(3)
+    );
+    let (_, original) = cluster.get("/v1/proposals/1", &cluster.alice).await;
+    assert_eq!(original["state"], "undone", "{original}");
+    assert_eq!(original["approval"]["approved_by"], "bob", "{original}");
+    assert_eq!(original["approval"]["undone_by"], "bob", "{original}");
+
+    let of_two = |records: Vec<AuditRecord>| {
+        records
+            .into_iter()
+            .find(|record| record.details.get("proposal").map(String::as_str) == Some("2"))
+            .unwrap()
+    };
+    let created = of_two(cluster.records("proposal.created").await);
+    assert_eq!(created.details["author"], "holmes");
+    assert_eq!(created.details["author_kind"], "agent");
+    assert_eq!(created.details["undo_of"], "1");
+    assert_eq!(
+        created.principal_kind,
+        crate::sesame::types::PrincipalKind::Agent
+    );
+    let applied = of_two(cluster.records("proposal.applied").await);
+    assert_eq!(applied.details["author"], "holmes");
+    assert_eq!(applied.details["approved_by"], "bob");
+    assert_eq!(applied.details["undo_of"], "1");
+    assert_eq!(applied.details["token_name"], "bob");
+
+    let app_record = of_two(cluster.records("app.applied").await);
+    assert_eq!(app_record.app.as_deref(), Some("web"));
+    assert_eq!(app_record.details["author"], "holmes");
+    assert_eq!(app_record.details["author_kind"], "agent");
+    assert_eq!(app_record.details["approved_by"], "bob");
+    assert_eq!(app_record.details["undo_of"], "1");
+    assert_eq!(app_record.details["token_name"], "bob");
+    assert_eq!(
+        app_record.principal_kind,
+        crate::sesame::types::PrincipalKind::Human
+    );
 }
 
 /// A restart (#1682) stamps the spec when a person approves it, so the
@@ -1558,7 +1833,8 @@ fn a_clear_refuses_a_fault_that_took_the_same_id_on_another_app() {
     };
     let listed = |service: &str, kind: &str| -> crate::smoker::types::FaultSummary {
         serde_json::from_value(serde_json::json!({
-            "id": 1, "fault_type": kind, "target_service": service, "namespace": "shop",
+            "id": 1, "fault_type": kind, "kind": {"type": "Pause"},
+            "target_service": service, "namespace": "shop",
             "target_instance": null, "target_node": null, "remaining_secs": 100,
             "injected_by": "bob", "node": "node-b",
         }))

@@ -159,6 +159,17 @@ pub struct ImageCollectionEvidence {
     pub unpacked_bytes: u64,
 }
 
+/// A node whose move fence keeps its placement reconciler from acting on
+/// the leader's answers (#3099 review F1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveFenceEvidence {
+    /// What's wrong.
+    pub problem: crate::moves::fence::FenceProblem,
+    /// Unix seconds since when.
+    pub since: u64,
+}
+
 /// Capacity evidence for one configured storage domain.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -224,6 +235,202 @@ pub struct CpuThrottleMinute {
     pub throttled_seconds: f64,
 }
 
+/// One instance's latency histogram over a window of its stored history,
+/// minute by minute (#2849): how much each bucket grew in the samples
+/// taken that minute. A minute's `+Inf` bucket is its request count, so
+/// `relish wtf` can relate the app's latency to its load after adding up
+/// its instances on every node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LatencyEvidence {
+    /// Application name.
+    pub app: String,
+    /// Application namespace.
+    pub namespace: String,
+    /// Instance identifier.
+    pub instance: String,
+    /// The histogram read, by its base name
+    /// ([`crate::mayo::series::pick_latency_histogram`]).
+    pub metric: String,
+    /// The buckets' upper bounds as their `le` labels, lowest first, `+Inf`
+    /// last. JSON has no infinity, so the bounds travel as text.
+    pub bounds: Vec<String>,
+    /// Minutes with samples, oldest first.
+    pub minutes: Vec<LatencyMinute>,
+}
+
+/// One minute of an instance's latency histogram (#2849). Minutes start
+/// on whole multiples of 60 s of Unix time, like [`CpuThrottleMinute`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LatencyMinute {
+    /// Unix timestamp, in seconds, the minute starts at.
+    pub minute: u64,
+    /// Each bucket's increase that minute, in the order of
+    /// [`LatencyEvidence::bounds`].
+    pub counts: Vec<f64>,
+}
+
+/// An instance's latency minutes, `bounds` and all, back as
+/// [`crate::mayo::load::LoadMinute`]s. A bound that isn't a number is
+/// skipped with its counts.
+pub fn load_minutes(
+    bounds: &[String],
+    minutes: &[LatencyMinute],
+) -> Vec<crate::mayo::load::LoadMinute> {
+    let bounds: Vec<Option<f64>> = bounds
+        .iter()
+        .map(|le| crate::mayo::series::parse_bound(le))
+        .collect();
+    minutes
+        .iter()
+        .map(|minute| crate::mayo::load::LoadMinute {
+            minute: minute.minute,
+            buckets: bounds
+                .iter()
+                .zip(&minute.counts)
+                .filter_map(|(bound, count)| {
+                    Some(crate::mayo::series::Bucket {
+                        upper_bound: (*bound)?,
+                        count: *count,
+                    })
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// A bucket bound as its `le` label: `+Inf` for infinity.
+fn bound_label(bound: f64) -> String {
+    if bound.is_infinite() {
+        "+Inf".to_string()
+    } else {
+        bound.to_string()
+    }
+}
+
+/// One app's latency histogram on a node, from its stored `_bucket` rows:
+/// the histogram picked for the app and each instance's bucket increases
+/// (#2849).
+#[derive(Debug, Clone)]
+pub(crate) struct AppLatencyHistogram {
+    /// Application name.
+    pub app: String,
+    /// Application namespace.
+    pub namespace: String,
+    /// The histogram read, by its base name
+    /// ([`crate::mayo::series::pick_latency_histogram`]).
+    pub metric: String,
+    /// Each instance's bucket increases per scrape interval.
+    pub instances: Vec<crate::mayo::series::InstanceHistogram>,
+}
+
+/// Each app's latency histogram from stored `(timestamp, name, labels
+/// JSON, value)` rows of `_bucket` series (#2849). Rows are grouped by
+/// app, and each app's latency histogram is picked from the ones it has.
+/// Rows without an app, namespace and instance label (the node's own
+/// histograms) are skipped. `/v1/diagnostics` and `relish top` both read
+/// latency this way.
+pub(crate) fn app_latency_histograms(
+    rows: &[(u64, String, String, f64)],
+) -> Vec<AppLatencyHistogram> {
+    use crate::mayo::rollup::MetricsQueryRow;
+    use crate::mayo::series;
+    type AppKey = (String, String);
+    let mut apps: BTreeMap<AppKey, BTreeMap<&str, Vec<MetricsQueryRow>>> = BTreeMap::new();
+    for (timestamp, name, labels, value) in rows {
+        let Some(base) = name.strip_suffix("_bucket") else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<BTreeMap<String, String>>(labels) else {
+            continue;
+        };
+        let (Some(app_label), Some(namespace), Some(_)) = (
+            parsed.get("app"),
+            parsed.get("namespace"),
+            parsed.get(series::INSTANCE_LABEL),
+        ) else {
+            continue;
+        };
+        // The collector labels an instance's app `namespace/app`.
+        let app = app_label
+            .strip_prefix(&format!("{namespace}/"))
+            .unwrap_or(app_label);
+        apps.entry((app.to_string(), namespace.clone()))
+            .or_default()
+            .entry(base)
+            .or_default()
+            .push(MetricsQueryRow {
+                timestamp: *timestamp,
+                metric_name: name.clone(),
+                labels: labels.clone(),
+                value: *value,
+            });
+    }
+    apps.into_iter()
+        .filter_map(|((app, namespace), histograms)| {
+            let metric = series::pick_latency_histogram(histograms.keys().copied())?;
+            Some(AppLatencyHistogram {
+                instances: series::bucket_increases(&histograms[metric]),
+                metric: metric.to_string(),
+                app,
+                namespace,
+            })
+        })
+        .collect()
+}
+
+/// Each instance's latency histogram over the window, minute by minute,
+/// from the stored rows of `_bucket` series (#2849): each app's latency
+/// histogram ([`app_latency_histograms`]) with each instance's bucket
+/// increases cut into whole minutes. Pure, so the tests run it over rows.
+pub(crate) fn latency_history(rows: &[(u64, String, String, f64)]) -> Vec<LatencyEvidence> {
+    let mut evidence = Vec::new();
+    for app in app_latency_histograms(rows) {
+        for histogram in app.instances {
+            let minutes = crate::mayo::load::instance_minutes(&histogram);
+            let mut bounds: Vec<f64> = minutes
+                .iter()
+                .flat_map(|minute| minute.buckets.iter().map(|bucket| bucket.upper_bound))
+                .collect();
+            bounds.sort_by(f64::total_cmp);
+            bounds.dedup();
+            let minutes = minutes
+                .iter()
+                .map(|minute| LatencyMinute {
+                    minute: minute.minute,
+                    counts: bounds
+                        .iter()
+                        .map(|bound| {
+                            minute
+                                .buckets
+                                .iter()
+                                .find(|bucket| bucket.upper_bound == *bound)
+                                .map_or(0.0, |bucket| bucket.count)
+                        })
+                        .collect(),
+                })
+                .collect();
+            evidence.push(LatencyEvidence {
+                app: app.app.clone(),
+                namespace: app.namespace.clone(),
+                instance: histogram.instance,
+                metric: app.metric.clone(),
+                bounds: bounds.into_iter().map(bound_label).collect(),
+                minutes,
+            });
+        }
+    }
+    evidence
+}
+
+/// The `latency` a node that doesn't report it is read as.
+fn latency_not_reported() -> DiagnosticSource<Vec<LatencyEvidence>> {
+    DiagnosticSource::Unsupported {
+        reason: "this node doesn't report latency".to_string(),
+    }
+}
+
 /// Certificate metadata safe to return from an authenticated read endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -259,6 +466,10 @@ pub struct LocalDiagnosticSnapshot {
     pub disks: DiagnosticSource<Vec<DiskUsageEvidence>>,
     /// Each instance's CPU throttling over the window, from stored metrics.
     pub cpu_throttling: DiagnosticSource<Vec<CpuThrottleEvidence>>,
+    /// Each instance's latency histogram over the window, minute by
+    /// minute, from stored metrics (#2849).
+    #[serde(default = "latency_not_reported")]
+    pub latency: DiagnosticSource<Vec<LatencyEvidence>>,
     /// Public certificate lifecycle metadata.
     pub certificates: DiagnosticSource<Vec<PublicCertificateMetadata>>,
     /// This node's council backup loop (#2016); unsupported on a standalone
@@ -271,6 +482,10 @@ pub struct LocalDiagnosticSnapshot {
     /// refused (#2524).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_collection: Option<ImageCollectionEvidence>,
+    /// The node's move fence, when it keeps the placement reconciler from
+    /// acting (#3099 review F1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_fence: Option<MoveFenceEvidence>,
 }
 
 /// Desired service state used to distinguish an intentionally empty service
@@ -312,11 +527,32 @@ pub struct DesiredAppEvidence {
     /// (#482). Empty for an app without a managed volume.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volume_homes: Vec<String>,
+    /// The container mount paths of the managed volumes the app's spec
+    /// declares. A volume on a node that no app declares any more is one
+    /// `relish volumes delete` may remove (#2121).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_volumes: Vec<String>,
+    /// `relish stop` holds the app at no replicas until it's applied again.
+    /// It keeps its volumes to start on, but removing one is allowed: the
+    /// app then starts on an empty volume (#2121).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+    /// The nodes whose copy of the app's managed volumes a cold move holds
+    /// (#657): the source and the target of every move in flight, and of
+    /// one that needs recovery. Neither copy may be removed while it does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moving_copies: Vec<String>,
     /// The app's current spec failed to roll out on a node (#692): the
     /// leader holds every other node on the previous spec until a different
     /// spec is applied. `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_failed: Option<crate::meat::deploy_types::RolloutFailure>,
+    /// Steps of the app's rollout held by nodes that are out of the
+    /// cluster (#3082). Each holds part of the rollout's budget until the
+    /// node comes back or leaves the placement, so the rest of the
+    /// rollout waits. Empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rollout_waiting_on: Vec<crate::cluster::rollout::RolloutWait>,
     /// The token that manages the app, when a controller owns it (#1125).
     /// A controller reads this to find the apps it claimed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -387,7 +623,7 @@ pub struct RolloutEvidence {
 pub const CPU_THROTTLE_WINDOW_SECONDS: u64 = 1200;
 
 /// Current diagnostics wire schema.
-pub const LOCAL_DIAGNOSTIC_SCHEMA_VERSION: u32 = 3;
+pub const LOCAL_DIAGNOSTIC_SCHEMA_VERSION: u32 = 4;
 
 /// Resolve a fixed or daemon-set replica declaration for current membership.
 pub fn desired_replica_count(replicas: Replicas, live_nodes: usize) -> u32 {
@@ -784,6 +1020,10 @@ mod tests {
                 observed_at: 10,
                 value: Vec::new(),
             },
+            latency: DiagnosticSource::Available {
+                observed_at: 10,
+                value: Vec::new(),
+            },
             certificates: DiagnosticSource::Degraded {
                 observed_at: 10,
                 value: vec![PublicCertificateMetadata {
@@ -803,6 +1043,7 @@ mod tests {
             },
             export_holds: Vec::new(),
             image_collection: None,
+            move_fence: None,
         };
 
         let json = serde_json::to_string(&snapshot).unwrap();
@@ -861,6 +1102,70 @@ mod tests {
             "node": "node-1", "pid": pid.to_string(),
         });
         (timestamp, name.to_string(), labels.to_string(), value)
+    }
+
+    fn bucket_row(
+        timestamp: u64,
+        name: &str,
+        instance: &str,
+        le: &str,
+        value: f64,
+    ) -> (u64, String, String, f64) {
+        let labels = serde_json::json!({
+            "app": "shop/web", "namespace": "shop", "instance": instance, "le": le,
+        });
+        (timestamp, name.to_string(), labels.to_string(), value)
+    }
+
+    /// #2849: each instance's latency buckets minute by minute, from the
+    /// app's latency histogram, not its other histograms.
+    #[test]
+    fn latency_history_is_each_instances_bucket_rise_per_minute() {
+        let latency = "http_request_duration_seconds_bucket";
+        let mut rows = Vec::new();
+        for (at, fast, all) in [(50, 0.0, 0.0), (70, 30.0, 40.0), (130, 50.0, 70.0)] {
+            rows.push(bucket_row(at, latency, "web-0", "0.1", fast));
+            rows.push(bucket_row(at, latency, "web-0", "+Inf", all));
+            // A histogram that isn't latency is left out.
+            rows.push(bucket_row(at, "payload_bytes_bucket", "web-0", "+Inf", all));
+        }
+        // The node's own histograms carry no app.
+        rows.push((
+            70,
+            "job_task_duration_ms_bucket".to_string(),
+            r#"{"le":"+Inf"}"#.to_string(),
+            9.0,
+        ));
+        let history = latency_history(&rows);
+        assert_eq!(history.len(), 1, "{history:?}");
+        let web = &history[0];
+        assert_eq!(
+            (
+                web.app.as_str(),
+                web.namespace.as_str(),
+                web.instance.as_str()
+            ),
+            ("web", "shop", "web-0")
+        );
+        assert_eq!(web.metric, "http_request_duration_seconds");
+        assert_eq!(web.bounds, vec!["0.1", "+Inf"]);
+        assert_eq!(
+            web.minutes,
+            vec![
+                LatencyMinute {
+                    minute: 60,
+                    counts: vec![30.0, 40.0]
+                },
+                LatencyMinute {
+                    minute: 120,
+                    counts: vec![20.0, 30.0]
+                },
+            ]
+        );
+        // And back as load minutes: 40 requests in minute 60.
+        let minutes = load_minutes(&web.bounds, &web.minutes);
+        assert_eq!(minutes[0].requests(), 40.0);
+        assert_eq!(minutes[0].buckets[1].upper_bound, f64::INFINITY);
     }
 
     /// #2847: the window's rise of each counter, per instance, from stored

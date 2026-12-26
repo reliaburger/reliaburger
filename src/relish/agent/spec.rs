@@ -38,6 +38,7 @@ pub struct SpecData {
     /// Its namespace.
     pub namespace: String,
     /// The controller token that owns it, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     /// Whether GitOps owns it.
     pub gitops_owned: bool,
@@ -47,7 +48,8 @@ pub struct SpecData {
     /// name or shape) read `[redacted]`. A provider reference stays.
     pub spec: Value,
     /// The spec as declared, when it differs from the one the cluster
-    /// runs; `null` when they're the same.
+    /// runs; absent when they're the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub declared: Option<Value>,
     /// Every field whose value was left out, as a dotted path such as
     /// `spec.env.DB_PASSWORD`.

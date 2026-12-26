@@ -88,14 +88,28 @@ impl ClusterHttp {
         identity: LiveNodeIdentity,
         crl: CrlHandle,
     ) -> Result<Self, crate::sesame::mtls::MtlsError> {
+        Self::live_with_default_bearer(identity, crl, None)
+    }
+
+    /// [`Self::live`] for a client that sends `bearer` as a default
+    /// `Authorization` header on every request, as Bun's registry client
+    /// does: Pickle authorises node-to-node writes by the service token, and
+    /// its P2P pulls use `reqwest` directly rather than [`Self::get`]. Each
+    /// client rebuilt after a renewal carries the header too (#2770).
+    pub fn live_with_default_bearer(
+        identity: LiveNodeIdentity,
+        crl: CrlHandle,
+        bearer: Option<&str>,
+    ) -> Result<Self, crate::sesame::mtls::MtlsError> {
         let serial = identity.snapshot().serial;
         let client =
-            crate::sesame::mtls::build_live_cluster_http_client(&identity, crl.clone(), None)?;
+            crate::sesame::mtls::build_live_cluster_http_client(&identity, crl.clone(), bearer)?;
         Ok(Self {
             scheme: "https",
             client: Clients::Live(Arc::new(LiveClient {
                 identity,
                 crl,
+                default_bearer: bearer.map(str::to_owned),
                 built: Mutex::new((serial, client)),
             })),
             bearer: None,
@@ -165,6 +179,9 @@ enum Clients {
 struct LiveClient {
     identity: LiveNodeIdentity,
     crl: CrlHandle,
+    /// Sent as `Authorization: Bearer` on every request, by every client
+    /// built here.
+    default_bearer: Option<String>,
     // A std mutex: it's held only inside the synchronous `client()`, for a
     // comparison and, once per renewal, a client build; never across an await.
     built: Mutex<(SerialNumber, Client)>,
@@ -184,7 +201,7 @@ impl LiveClient {
             match crate::sesame::mtls::build_live_cluster_http_client(
                 &self.identity,
                 self.crl.clone(),
-                None,
+                self.default_bearer.as_deref(),
             ) {
                 Ok(client) => built.1 = client,
                 // The identity was validated when it was installed, so this

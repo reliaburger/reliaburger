@@ -16,6 +16,11 @@ use reliaburger::pickle::types::{Digest, ManifestCatalog};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
+/// A peer that refuses every connection at once: port 1, below every
+/// ephemeral range. A port bound and dropped can be handed to another
+/// process that answers for the "dead" peer (#1844, #3030).
+const DEAD_PORT: u16 = 1;
+
 /// A real Pickle registry serving over HTTP.
 struct Registry {
     state: PickleState,
@@ -84,8 +89,9 @@ impl Registry {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let shutdown = CancellationToken::new();
-        let app =
-            router(state.clone()).layer(axum::Extension(ReplicaClient(reqwest::Client::new())));
+        let app = router(state.clone()).layer(axum::Extension(ReplicaClient(
+            reliaburger::cluster::ClusterHttp::plaintext_with_client(reqwest::Client::new()),
+        )));
         let serve_shutdown = shutdown.clone();
         tokio::spawn(async move {
             axum::serve(listener, app)
@@ -366,7 +372,9 @@ async fn replication_copies_layers_to_peer() {
 /// peer before deploy.
 #[tokio::test]
 async fn pull_fetches_missing_layers_from_peer() {
-    use reliaburger::pickle::pull::{image_available_locally, pull_manifest_layers};
+    use reliaburger::pickle::pull::{
+        PeerTransferLimits, image_available_locally, pull_manifest_layers,
+    };
 
     let holder = Registry::start(1, false).await;
     push_test_image(&holder.base_url(), "shared", "v3").await;
@@ -391,7 +399,7 @@ async fn pull_fetches_missing_layers_from_peer() {
         &peers,
         &local_store,
         &reqwest::Client::new(),
-        Duration::from_secs(5),
+        PeerTransferLimits::default(),
     )
     .await
     .unwrap();
@@ -729,7 +737,7 @@ fn cluster_source_for(registry: &Registry) -> reliaburger::pickle::p2p::ClusterS
         registry_port: 0,
         peer_scheme: "http".to_string(),
         concurrency: 4,
-        client: reqwest::Client::new(),
+        client: reliaburger::cluster::ClusterHttp::plaintext_with_client(reqwest::Client::new()),
         upstream: None,
         pull_through: true,
         cache_recheck_secs: 3600,
@@ -875,11 +883,7 @@ async fn p2p_pull_spreads_across_holders() {
 /// alternate holder and succeeds.
 #[tokio::test]
 async fn p2p_pull_retries_alternate_holder() {
-    // A dead peer: bind, take the port, drop the listener.
-    let dead_port = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    let dead_port = DEAD_PORT;
 
     let real = Registry::start(2, false).await;
     let config_bytes = br#"{"architecture":"arm64"}"#.to_vec();
@@ -931,10 +935,7 @@ async fn p2p_pull_retries_alternate_holder() {
 /// fall back silently (the caller decides).
 #[tokio::test]
 async fn p2p_pull_fails_when_all_holders_unreachable() {
-    let dead_port = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    let dead_port = DEAD_PORT;
 
     let config_bytes = br#"{"architecture":"arm64"}"#.to_vec();
     let config_digest = compute_sha256(&config_bytes);
@@ -1217,10 +1218,7 @@ async fn pull_through_serves_stale_when_upstream_down() {
     use reliaburger::grill::image::ImageReference;
 
     // The upstream host is a dead port.
-    let dead_port = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    let dead_port = DEAD_PORT;
     let image = ImageReference::parse(&format!("127.0.0.1:{dead_port}/library/redis:v1")).unwrap();
     let cached_repo = format!("cache/127.0.0.1:{dead_port}/library/redis");
 

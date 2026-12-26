@@ -1458,7 +1458,7 @@ mod tests {
         roots.add(CertificateDer::from(root.to_vec())).unwrap();
         let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
             std::sync::Arc::new(roots),
-            std::sync::Arc::new(rustls::crypto::ring::default_provider()),
+            std::sync::Arc::new(crate::tls_provider::ring()),
         )
         .build()
         .unwrap();

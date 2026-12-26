@@ -252,8 +252,8 @@ secrets_read_request() {
 }
 
 # Run the read in APP's instance on NODE, through that node's own API (it
-# runs only its own instances; `relish exec` would pick the first node that
-# has one). Prints the agent's JSON answer.
+# runs only its own instances; `relish exec` falls back to another node's
+# instance when NODE's isn't running, #2682). Prints the agent's JSON answer.
 secrets_exec() {
     local node=$1 app=$2 namespace=$3
     secrets_read_request | curl -fsS --max-time 60 --cacert "$ca" -H @"$evidence/.auth-header" \
@@ -277,7 +277,7 @@ secrets_node_of() {
     name=$(instances_json 2>/dev/null | python3 -c '
 import json, sys
 for instance in json.load(sys.stdin):
-    if instance.get("app_name") == sys.argv[1] and instance.get("state") == "running":
+    if instance.get("app_name") == sys.argv[1] and instance.get("state") == "ready":
         print(instance.get("node", "")); break' "$1" 2>/dev/null) || return 0
     [ -z "$name" ] || node_index "$name" || true
 }

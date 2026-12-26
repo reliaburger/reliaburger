@@ -62,6 +62,18 @@ config and each built manifest, and CI's seeded pair builds the tour's burger
 on two appliances. With no node able to build, bun still refuses with
 `NO_BUILDER_ERROR` (`src/bun/build_runner.rs`), which names the ways out.
 
+The image's runc isn't Ubuntu's package (#2909). `mkosi.conf` pins an
+upstream release, `RUNC_VERSION` and the SHA-256 of its `runc.tar.xz`, in
+`Environment=`. `mkosi.prepare.chroot` fetches the tarball in the build
+overlay and checks it, and `mkosi.build.chroot` builds it there, offline,
+with the image's `golang-go` against its `libseccomp2`, and installs
+`/usr/bin/runc`. The build overlay and its `BuildPackages=` never reach the
+image. `image/tests/runc_pin.py` checks the config in the unit tests, each
+built manifest (no `runc` package, `libseccomp2` present) in CI, and a
+booted node's `runc --version` in the seeded pair; its `newer` command is a
+step of every dependency refresh (`docs/releasing.md`). Linux servers keep
+their distribution's runc.
+
 Lab builds add `openssh-server` for debugging. Published images don't have
 it, and `image/tests/no_ssh_server.py` checks it twice. Its unit test reads
 the mkosi configs, where only a `Profiles=lab` drop-in may name an SSH
@@ -79,6 +91,64 @@ routes itself (#2620). A physical NIC has no kind, so it still matches.
 Bridges and WireGuard links aren't `Type=ether`, so no file matches them.
 `image/tests/test_networkd.py` holds every `.network` file in `image/` to
 this; on a booted node, `networkctl list` shows the veths `unmanaged`.
+
+`reliaburger-link-check` (#2583) logs, on every boot, when a wired NIC got
+its link: `reliaburger-link-check: link up on enp1s0 (r8169), 34 s after
+the kernel started`. A wired NIC is one with a device behind it, of type
+Ethernet and not wireless, so bridges, veths and Wi-Fi don't count. If none
+has a link 60 s after systemd-networkd started, it logs what the kernel
+sees of each (driver, PCI address, operstate, carrier, speed, PCI power
+state, PHY driver, `ip -d -s link`, the driver's and `AER:` kernel lines),
+then tries two things and says which one brought the link back: `ip link
+set down` and `up` on each (15 s), which restarts autonegotiation as a
+replug does, then an unbind and bind of each NIC's driver (30 s), which
+resets the chip and its PHY as a cold boot's probe does. If neither works it
+logs the state again and says a power cycle is the remedy. It runs only
+when no wired NIC has a link, so a machine with one cable in two ports is
+left alone, and a node it acts on is offline anyway. It's done under 110 s
+after networkd started, so on a node whose networkd starts in the first
+minute it ends inside the boot deadline's 180 s, and a counted boot whose
+link a rebind brought back can still pass its check. It's `Type=exec`, holds nothing up and never fails the boot. It
+exists because wyse-1 came back from a warm reboot on 23 November with no
+link (#2245): a replug didn't fix it, a power cycle did, and nothing
+recorded the NIC's state. In QEMU (an e1000e with its link set off through
+the monitor) the rebind works on the Ubuntu 26.04 kernel: the interface
+comes back under the same name and networkd configures it again.
+
+With no login, the local keyboard reaches only tty1's status screen
+(`reliaburger-console.service`, #2279). A logind drop-in sets `NAutoVTs=0`
+and `ReserveVT=0`, so tty2 to tty6 get no getty, and Ubuntu's
+`getty-static.service`, which starts them when logind is missing, is masked.
+`ctrl-alt-del.target` is masked, and the image's preset disables
+`reboot.target`: the target is its alias, and systemd's 90-systemd.preset
+enabling it made `preset-all` replace the mask with the alias in the first CI
+build. `CtrlAltDelBurstAction=none` stops PID 1 forcing a reboot on seven
+quick presses. `kernel.sysrq = 176` keeps only
+SysRq's sync (16), read-only remount (32) and reboot (128): the gentlest way
+to restart a hung node with no login, and nothing the power button doesn't
+already give someone at the keyboard. Killing processes (64) and dumping
+tasks or memory (8) stay off. Physical access is still root. The drop-ins and
+the sysctl live in `/usr`, so an update brings them; the masks are in `/etc`,
+where etc-sync adds them on existing nodes. `image/tests/local_keyboard.py`
+checks the config in its unit test and each built image's `/usr` partition
+(with its factory `/etc`) in CI, settling every value as systemd would. It
+also holds the two things the hardening mustn't take away: the console unit
+is present, unmasked and still owns tty1 (`StandardInput=tty`,
+`TTYPath=/dev/tty1`), and the SysRq mask keeps all three of S, U and B. A
+value of 0 fails as surely as one that adds signalling, because it leaves a
+hung node with no login nothing but the plug. In the image's own config
+(`local_keyboard.py config`) the mask in `/etc` is required; only a built
+image may instead have no `ctrl-alt-del.target` at all.
+
+`kernel.sysrq` gates the keyboard and a serial break only. Root writing
+`/proc/sysrq-trigger` can use every function whatever the mask says, so the
+boot check's `echo b` fallback (section 4.4) and the Wyse lab's hard
+resets over SSH (`echo b > /proc/sysrq-trigger`) are untouched. The serial
+console keeps the getty `systemd-getty-generator` starts for the last
+`console=` argument; root is locked, so it gives no shell. The SysRq setting
+is the only line in `60-reliaburger-sysrq.conf`; other sysctls the appliance
+sets, such as `vm.compact_unevictable_allowed` (#3012), get files of their
+own.
 
 ## 2. `relish netboot`
 
@@ -173,7 +243,10 @@ passes the kernel command line, and with Secure Boot on a UKI ignores it.
   reported.
 - A recorded machine gets `exit 1`, with `reliaburger-next` set, and boots
   its disk on relish's first answer. With `--reinstall` it
-  gets the installer once per run.
+  gets the installer once per run, and the run writes `reinstalled_at` into
+  the record: a later `--reinstall` run gives `exit` to a machine whose
+  `reinstalled_at` is under 24 hours old, unless `--reinstall-again` is
+  passed (#2885).
 - A machine whose wipe was declined this run gets a script that boots its
   disk.
 - With `--stream-logs` (and in `relish machines logs`), boot log lines from
@@ -215,6 +288,8 @@ The installer never wipes a disk that isn't blank on its own. The protocol
    `install`, `wipe` or `decline`. An unknown ticket is 404.
 3. netboot decides:
    - a blank disk gets `install`;
+   - a disk holding a node's data (a filesystem labelled `reliaburger-node`,
+     below) is always asked about, `--wipe` or not (#2885);
    - a machine listed with `--wipe <MAC>` gets `wipe`;
    - otherwise the operator is asked `wipe? [y/N]` at the netboot terminal,
      and only `y` or `yes` means `wipe`;
@@ -222,13 +297,26 @@ The installer never wipes a disk that isn't blank on its own. The protocol
      `decline`.
 
    Questions come one at a time.
-4. On `decline` the machine leaves the installed record, is remembered as
-   declined for the run, and powers off after 60 seconds. The installer gives
-   up by itself after 15 minutes.
+4. On `decline` the machine leaves the installed record and is remembered as
+   declined for the run. The installer gives up by itself after 15 minutes,
+   which counts as a decline. Either way it hands the disk to `leave-disk`
+   (§2.7), which boots a disk that holds Reliaburger OS and powers anything
+   else off after 60 seconds (#3023).
 
 No route takes a decision from the machine. The machine can only report what
 it sees, and the answer comes from the operator or from `--wipe`. There's no
 "wipe everything" flag: each machine is named.
+
+A node marks its own disk. Once `node.toml` is in place, `bun appliance
+prepare` (and bun on each start on an appliance) relabels the data
+partition's btrfs filesystem from `reliaburger-data` to `reliaburger-node`
+(`NODE_DATA_LABEL`, `mark_node_disk` in `src/appliance/prepare.rs`) with
+`btrfs filesystem label /`. The GPT partition name stays `reliaburger-data`.
+lsblk reads the label without the btrfs driver, which the installer doesn't
+carry, so the report above carries it with no mount and no extra round trip.
+The installer's `holds-node` script reads the same label, and
+`reliaburger.wipe=1` alone refuses a disk that holds a node, which then
+boots its disk (`leave-disk`).
 
 ### 2.7 The installer
 
@@ -242,15 +330,27 @@ The installer is a UKI whose initrd is a small Ubuntu system
    non-removable disk.
 3. Treats a used disk that already has a `reliaburger-data` partition as
    installed. Unless wipe or reinstall is set, it puts that disk first in the
-   boot order, sets `BootNext` and reboots.
-4. Otherwise asks to wipe (§2.6), then runs `wipefs -a`.
+   boot order (`boot-entry`), sets `BootNext` and reboots.
+4. Otherwise asks to wipe (§2.6), or with `reliaburger.wipe=1` checks that
+   the disk holds no node (`holds-node`), then runs `wipefs -a`. A disk it
+   won't write (a `decline`, no answer, or a node's disk under
+   `reliaburger.wipe=1`) goes to `leave-disk` instead. If the disk has a
+   `reliaburger-data` partition, `leave-disk` boots it as step 3 does, so a
+   node that a netboot run reached by mistake comes straight back rather
+   than staying off (#3023). Any other disk, or one it can't read or make a
+   boot entry for, powers off after 60 seconds: rebooting without
+   `BootNext` would only network-boot the installer again. kexec would skip
+   the firmware, but the installer doesn't carry kexec-tools, and it would
+   have to pick a UKI itself, bypassing systemd-boot's choice and its boot
+   counting; going through the firmware boots the node exactly as a
+   power-on would.
 5. Streams the image with `curl | tee | zstd -dc | dd oflag=direct`, hashing
    the compressed bytes on the way, so a 2 GiB machine installs a 1.7 GB image
    without holding it. A hash mismatch or failed write runs `wipefs` again and
    fails, so a tampered or half-written disk never gets a boot entry.
 6. Moves the backup GPT to the end of the disk (`sgdisk -e`).
 7. Replaces any old "Reliaburger OS" boot entries with one for the disk's
-   systemd-boot, puts it first, and reboots. The removable-media path
+   systemd-boot, puts it first (`boot-entry`), and reboots. The removable-media path
    `\EFI\BOOT` stays as a fallback.
 
 ### 2.8 Without network boot
@@ -481,7 +581,7 @@ publishes a channel,
 | `relish os list [--channel URL] [--key PEM]` | the newest version on the channel, and each node's |
 | `relish os upgrade [VERSION] [--channel URL] [--key PEM] [--allow-downgrade]` | start a rollout, to the newest version by default, once the image's bun formats match the cluster's |
 | `relish os status` | the active rollout, and the last one |
-| `relish os resume` | restart a paused rollout |
+| `relish os resume [--skip-drain NODE]` | restart a paused rollout; with `--skip-drain`, reboot a node whose drain stalled without waiting on it |
 | `relish os abort` | stop a rollout |
 | `relish os boot-logs [--to ADDRESS[:PORT] \| --off] [--node NODE]…` | where each node streams its boot logs (#2149), or change it |
 
@@ -526,13 +626,39 @@ already on the target is skipped.
 **Each node.** The leader ticks every 5 seconds and makes at most one node
 transition per tick:
 
-1. **Pending → Draining.** The node is cordoned. A council member moves only
+1. **Pending → Draining.** The node is drained (#661): the entry that moves
+   it writes the OS rollout's mark in the council's cordon record (#2106)
+   and a drain record (`DesiredState::drains`, set by `OS rollout <id>`,
+   timed from the node's `since` when this run first drains it and kept
+   through `Updating`, 30-minute timeout, never forced), so the
+   drain planner moves its work as `relish drain` does (scheduler §7.7):
+   surge first, never below an app's budget. An operator's own drain on the
+   node is left alone and outlives the rollout. A council member moves only
    when the council can lose it and keep a majority.
-2. **Draining → Updating.** Once its workloads have moved, or after 5
-   minutes, the leader sends the stage directive. Apps with a managed volume
-   or a host-path mount aren't waited for: the scheduler keeps their
-   replicas on the node through the drain and the reboot (#2120).
-3. **Updating → Done.** The node reports the target version and is healthy.
+2. **Draining → Updating.** Once the drain has nothing left that moves
+   (`left_on`: no replica moving or still stopping, no job chunks held, and a
+   fresh report from the node), the leader sends the stage directive. What's
+   blocked (an app with a managed volume or a host-path mount) isn't waited
+   for: the scheduler keeps it on the node through the drain and the reboot
+   (#2120). Until cold moves (#657) that's every volume app, which goes down
+   with the node for the reboot. A cluster with one live gossip member (the
+   leader counts itself) doesn't wait on the drain at all: there's nowhere
+   to move to. Nor does a node `relish os resume --skip-drain NODE` named,
+   which must have stalled (audited, `skip_drain`). While a rollout runs,
+   the score weighs nodes already on the target at 10 of 100 (`updated`,
+   `ClusterStateCache::set_preferred_targets`), so most workloads move once
+   without piling onto the first node done.
+3. **Updating → Done.** The node reports the target version, healthy, on a
+   blessed boot. The same entry removes the node's drain record and both
+   marks: the node is uncordoned.
+
+A node's drain record is the rollout's (`DrainOwner::OsRollout`) while the
+rollout holds the node. `DrainStart`, `Uncordon` of the operator's reason
+(which ends a drain, #3098) and `DecommissionNode` end with the same sync as
+the rollout's entries, so `relish uncordon` ends an operator's drain there
+and the rollout's is back in the same entry. The uncordon leaves a drain the
+running rollout owns on a node it holds untouched, start time included;
+`relish os abort` ends the rollout's.
 
 **Pauses.** The rollout pauses, marking the node Failed, when:
 - the node refuses the directive;
@@ -540,8 +666,14 @@ transition per tick:
 - the node reports `Failed` for this target;
 - it isn't back on the target within 45 minutes.
 
-**Resume and abort.** `resume` resets Failed nodes to Pending under a new
-rollout id. `abort` clears the rollout: nodes keep whatever version they're
+It also pauses when a node's drain hasn't finished 30 minutes after it
+started, marking the node `DrainStalled` with what's left. Unlike a failed
+node, a stalled one stays cordoned and drained while the rollout is paused,
+so its moves carry on and nothing comes back onto a node that's still due a
+reboot (plan question 15: the rollout stays bounded and names the slow app).
+
+**Resume and abort.** `resume` resets Failed nodes to Pending and stalled
+ones to Draining with a fresh timeout, under a new rollout id. `abort` clears the rollout: nodes keep whatever version they're
 on, and one mid-update finishes its reboot.
 
 **Two Raft writes.** `OsRolloutStart` (start and resume) applies only when

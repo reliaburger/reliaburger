@@ -225,6 +225,8 @@ fi
 # The day tier asks Bun's malloc what it holds at hours 6, 12, 18 and 24
 # (#1417); no gated tier attaches a debugger to Bun.
 malloc_points=false
+# Whether the record already says the harness trims after slow-fsync holds.
+malloc_after_recorded=false
 [ "$tier" != day ] || malloc_points=true
 [ -z "$seed" ] || [[ $seed =~ ^[0-9]+$ ]] || fail '--seed must be a whole number'
 # A final tier owes every upgrade walk and a candidate it verified itself
@@ -560,6 +562,25 @@ api_get() {
     local node=$1 path=$2
     curl -fsS --max-time 20 --cacert "$ca" -H @"$evidence/.auth-header" \
         --connect-to "${vm[node]}:9117:127.0.0.1:$(( api_port + node - 1 ))" "https://${vm[node]}:9117$path"
+}
+# Run SCRIPT under /bin/sh in NAMESPACE/APP's instance on NODE, through
+# NODE's own /v1/exec, which runs only that node's instances and answers 404
+# when it has none. `relish exec` sent to NODE falls back to another node's
+# instance instead, so evidence named for NODE could hold another node's
+# answer (#2682). Prints the command's output (stdout, then stderr) and
+# fails when the request or the command does.
+node_exec() {
+    local node=$1 app=$2 namespace=$3 script=$4
+    python3 -c 'import json, sys; print(json.dumps({"command": ["/bin/sh", "-c", sys.argv[1]]}))' "$script" \
+        | curl -fsS --max-time 60 --cacert "$ca" -H @"$evidence/.auth-header" \
+            -H 'Content-Type: application/json' --data-binary @- \
+            --connect-to "${vm[node]}:9117:127.0.0.1:$(( api_port + node - 1 ))" \
+            "https://${vm[node]}:9117/v1/exec/$app/$namespace" \
+        | python3 -c '
+import json, sys
+answer = json.load(sys.stdin)
+sys.stdout.write(answer.get("output") or "")
+raise SystemExit(0 if answer.get("exit_code") == 0 else 1)'
 }
 kill_bun() {
     local node=$1
@@ -994,11 +1015,30 @@ malloc_point() {
     say "malloc point, hour $hour: malloc_stats and malloc_trim(0) in each node's Bun"
     for node in 1 2 3; do
         [ "${down[node]}" = 0 ] || continue
-        { printf 'bun_memory_awk=%q\n' "$(cat "$bun_memory_awk")"; cat "$malloc_script"; } \
+        { printf 'bun_memory_awk=%q\nmalloc_via=gdb\n' "$(cat "$bun_memory_awk")"; cat "$malloc_script"; } \
             | gsh_in "$node" > "$directory/${vm[node]}.txt" 2>&1 || true
         check malloc-point "$evidence" --node "${vm[node]}" --hour "$hour" --report "$directory/${vm[node]}.txt" \
             || event --phase harness-error --target malloc-point --detail "${vm[node]} hour $hour"
     done
+}
+
+# A malloc point on one node after a fault, every tier (#2946): Bun takes
+# it itself on SIGUSR2, so no debugger and no pause. A slow-disk hold fills
+# queues that Bun frees once the disk catches up, and glibc keeps those
+# pages until Bun's ten-minute trim; without this, leak-rss judged the
+# node on that high-water mark. The report is kept in malloc/after-FAULT/.
+malloc_point_after() {
+    local node=$1 fault=$2 directory=$evidence/malloc/after-$2
+    mkdir -p "$directory"
+    say "malloc point after $fault on ${vm[node]}: SIGUSR2 for malloc_stats and malloc_trim(0)"
+    [ "$malloc_after_recorded" = true ] || {
+        meta deviations+ "after each \`node-slow-fsync\` hold the harness sent the throttled node's Bun SIGUSR2, which prints \`malloc_stats()\` and calls \`malloc_trim(0)\`, before the settle's checks judged its RSS (#2946): \`leak-rss\` there reads Bun's memory after a trim, not glibc's high-water mark (malloc/after-*/, \`malloc.jsonl\`)"
+        malloc_after_recorded=true
+    }
+    { printf 'bun_memory_awk=%q\nmalloc_via=signal\n' "$(cat "$bun_memory_awk")"; cat "$malloc_script"; } \
+        | gsh_in "$node" > "$directory/${vm[node]}.txt" 2>&1 || true
+    check malloc-point "$evidence" --node "${vm[node]}" --after "$fault" --report "$directory/${vm[node]}.txt" \
+        || event --phase harness-error --target malloc-point --detail "${vm[node]} after $fault"
 }
 
 wait_cluster() {
@@ -1117,7 +1157,7 @@ import json, sys
 want = {app: int(count) for app, count in (item.split("=", 1) for item in sys.argv[2:])}
 running = {}
 for instance in json.load(open(sys.argv[1])):
-    if instance["state"] == "running":
+    if instance["state"] == "ready":
         running[instance["app_name"]] = running.get(instance["app_name"], 0) + 1
 sys.exit(0 if all(running.get(app, 0) >= n for app, n in want.items()) else 1)
 PY
@@ -1344,6 +1384,9 @@ section api
 echo | timeout 5 openssl s_client -connect 127.0.0.1:9117 2>/dev/null | openssl x509 -noout -serial -enddate 2>/dev/null
 section export
 for kind in logs metrics; do
+    # A soak feature that exports this kind elsewhere checks it itself
+    # (features/s3.sh: node 1's logs go to an S3 bucket).
+    [ ! -e "/var/lib/reliaburger/soak-export/$kind.elsewhere" ] || continue
     source=/var/lib/reliaburger/$kind
     [ "$kind" = metrics ] || source=$source/parquet
     find "$source" -maxdepth 1 -name '*.parquet' -type f 2>/dev/null | while read -r file; do
@@ -1528,12 +1571,17 @@ collect() {
             api_get "$node" /v1/diagnostics > "$directory/diagnostics-${vm[node]}.json" 2>/dev/null || true
             guest_report | gsh_in "$node" 2>/dev/null | split_report "$directory" "${vm[node]}" || true
             memory_report "$node" cursor > "$directory/memory-${vm[node]}.txt" || true
-            rel_on "$node" exec soak-identity cat /run/reliaburger/identity/cert.pem 2>/dev/null \
+            node_exec "$node" soak-identity default 'cat /run/reliaburger/identity/cert.pem' 2>/dev/null \
                 | openssl x509 -noout -serial -enddate > "$directory/identity-${vm[node]}.txt" 2>/dev/null || true
         else
             guest_report | sed '/^section ingress/,$d' | gsh_in "$node" 2>/dev/null | split_report "$directory" "${vm[node]}" || true
         fi
     done
+    # The instance list again, now the inventories are in: one read before
+    # them misses an instance placed while they were read, and the checker
+    # took its runc, netns and lease for leaks (#2925). The checker accepts
+    # an owner from either list.
+    instances_json > "$directory/status-after.json" 2>/dev/null || rm -f "$directory/status-after.json"
     if [ "$kind" = heavy ]; then
         # The writer's volume lives on node 2; exec reaches the local instance.
         # One pass over the whole file: the first line out of place, then
@@ -1660,7 +1708,7 @@ settle_timed_out() {
     local label=$1 deadline=$2 elapsed=$3
     close_window close
     event --phase "$label" --verdict fail --settle-seconds "$elapsed" --detail "not settled within $deadline s"
-    record_failure settle "$label did not settle within $deadline s" "${last_snapshot:-}"
+    record_failure settle "$label did not settle within $deadline s" "${last_snapshot:-}" '' '' "${4:-open}"
 }
 settle_succeeded() {
     local label=$1 seconds=$2
@@ -1814,6 +1862,8 @@ slot_node_fault() {
     done
     gsh "$node" "$(node_fault_script "$kind" stop)" >> "$log" 2>&1 \
         || record_failure "node-$kind" "could not remove $kind from ${vm[node]}; see ${log##*/}"
+    # Before the settle's checks judge the node's RSS (#2946).
+    [ "$kind" != slow-fsync ] || malloc_point_after "$node" "node-$kind-$node_fault_index"
     settle "fault:node-$kind" 300 || true
     avoid=0
 }
@@ -1828,7 +1878,7 @@ one_of_several() {
     instances_json > "$evidence/.chaos-status.json" 2>/dev/null || return 0
     python3 - "$evidence/.chaos-status.json" "$1" <<'PY'
 import json, sys
-ids = sorted(i["id"] for i in json.load(open(sys.argv[1])) if i["app_name"] == sys.argv[2] and i["state"] == "running")
+ids = sorted(i["id"] for i in json.load(open(sys.argv[1])) if i["app_name"] == sys.argv[2] and i["state"] == "ready")
 print(ids[0] if len(ids) >= 2 else "")
 PY
 }

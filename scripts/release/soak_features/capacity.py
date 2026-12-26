@@ -68,12 +68,12 @@ def instances_of(instances, key, running_only=False):
     """How many instances of (namespace, name) the nodes report."""
     return sum(1 for row in instances if isinstance(row, dict)
                and (row.get("namespace"), row.get("app_name")) == key
-               and (not running_only or row.get("state") == "running"))
+               and (not running_only or row.get("state") == "ready"))
 
 
 def namespace_running(instances, namespace):
     return sum(1 for row in instances if isinstance(row, dict)
-               and row.get("namespace") == namespace and row.get("state") == "running")
+               and row.get("namespace") == namespace and row.get("state") == "ready")
 
 
 def app_view(diagnostics, instances, key):

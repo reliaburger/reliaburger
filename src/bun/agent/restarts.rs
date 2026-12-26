@@ -186,6 +186,9 @@ struct CreateInput {
     namespace: String,
     /// The node's secret providers: a restart asks them again (#1123).
     secrets: crate::sesame::secret_provider::SecretProviders,
+    /// The perimeter's `published` set, which the restart's create covers
+    /// its host port in first (#2537).
+    perimeter: crate::firewall::published::PublishedPorts,
     /// The node gate's verdict on the stored spec's runtime knobs, taken
     /// on the loop from this node's allowlist as it is now (#1316).
     knobs: Result<(), crate::grill::knobs::KnobRefusal>,
@@ -287,15 +290,17 @@ pub(super) fn restart_refusal(
 /// What a restart step does to the instance's sidecars (#1120): the Clear
 /// and Cleanup steps kill them after the instance, and the Start step
 /// starts them before it.
-#[derive(Default)]
 struct RestartSidecars {
     /// The registered sidecars, killed after the instance.
     ids: Vec<InstanceId>,
     /// What the Start step creates and starts before the instance.
     launches: Vec<super::sidecars::SidecarLaunch>,
     secrets: crate::sesame::secret_provider::SecretProviders,
+    perimeter: crate::firewall::published::PublishedPorts,
     app_name: String,
     namespace: String,
+    /// The loop, to bind each sidecar's cgroup before it starts (#1315).
+    network: Option<super::deploy_ops::DeployOps>,
 }
 
 /// Run one step against the runtime, unless the restart was cancelled.
@@ -315,9 +320,20 @@ async fn run_step<G: Grill>(
     let done = match step {
         RestartStep::Cleanup | RestartStep::Clear => {
             match kill_runtime_instance(&grill, &id, confirmation_timeout).await {
+                Ok(()) if sidecars.ids.is_empty() => Ok(()),
+                // Its network outlived it for its sidecars (#1315); with
+                // them gone, asking for the instance again releases it.
                 Ok(()) => {
-                    super::sidecars::kill_sidecars(&grill, &sidecars.ids, confirmation_timeout)
-                        .await
+                    match super::sidecars::kill_sidecars(
+                        &grill,
+                        &sidecars.ids,
+                        confirmation_timeout,
+                    )
+                    .await
+                    {
+                        Ok(()) => kill_runtime_instance(&grill, &id, confirmation_timeout).await,
+                        Err(error) => Err(error),
+                    }
                 }
                 Err(error) => Err(error),
             }
@@ -326,9 +342,13 @@ async fn run_step<G: Grill>(
             match super::sidecars::launch_sidecars(
                 &grill,
                 &sidecars.secrets,
+                &sidecars.perimeter,
                 &sidecars.app_name,
                 &sidecars.namespace,
                 &sidecars.launches,
+                sidecars.network.as_ref(),
+                None,
+                &|| gate.is_cancelled(),
             )
             .await
             {
@@ -351,6 +371,7 @@ async fn run_step<G: Grill>(
                 match super::launch::create_with_secrets(
                     &grill,
                     &create.secrets,
+                    &create.perimeter,
                     super::launch::LaunchTarget {
                         instance_id: &id,
                         app_name: &create.app_name,
@@ -412,14 +433,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let create = match (step, launch.as_ref()) {
             (RestartStep::Create, Some(launch)) => Some(CreateInput {
                 oci_spec: launch.oci_spec.clone(),
-                app_spec: self
-                    .deployed_specs
-                    .get(&(launch.app_name.clone(), launch.namespace.clone()))
-                    .cloned(),
+                // The instance's own version, not a newer one its app may
+                // record by now (#2619): its OCI spec is that version's too.
+                app_spec: self.launch_spec_of(&id),
                 egress: self.egress_resolver(),
                 app_name: launch.app_name.clone(),
                 namespace: launch.namespace.clone(),
                 secrets: self.secret_providers.clone(),
+                perimeter: self.published_ports.clone(),
                 knobs: self
                     .supervisor
                     .check_runtime_knobs(launch.oci_spec.runtime_knobs.as_ref()),
@@ -465,7 +486,15 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     ) -> RestartSidecars {
         let ids = self.sidecars.of(id);
         if ids.is_empty() {
-            return RestartSidecars::default();
+            return RestartSidecars {
+                ids,
+                launches: Vec::new(),
+                secrets: Default::default(),
+                perimeter: self.published_ports.clone(),
+                app_name: String::new(),
+                namespace: String::new(),
+                network: None,
+            };
         }
         let launches = match (step, launch) {
             (RestartStep::Start, Some(launch)) => self.sidecar_launches_of(id, &launch.oci_spec),
@@ -475,8 +504,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             ids,
             launches,
             secrets: self.secret_providers.clone(),
+            perimeter: self.published_ports.clone(),
             app_name: launch.map(|l| l.app_name.clone()).unwrap_or_default(),
             namespace: launch.map(|l| l.namespace.clone()).unwrap_or_default(),
+            network: self.sidecar_network(),
         }
     }
 
@@ -808,14 +839,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         }
         // Close the restart window too: the recreated cgroup gets its egress
         // programmed before start (the crash gave the instance a fresh cgroup
-        // id). The AppSpec comes from the stored deploy record, the cgroup
-        // path from the stored OCI spec. On failure the created container is
+        // id). The AppSpec is the one the instance was launched from, the
+        // cgroup path from the stored OCI spec. On failure the created container is
         // stopped and the restart refused — fail closed, same as a fresh
         // deploy.
-        let restart_spec = self
-            .deployed_specs
-            .get(&(launch.app_name.clone(), launch.namespace.clone()))
-            .cloned();
+        let restart_spec = self.launch_spec_of(&id);
         let cgroup_path = launch.oci_spec.linux.host_cgroup_path();
         if cgroup_path.is_none()
             && let Ok(Some(reference)) = retained.as_ref()
@@ -988,11 +1016,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         if let Some(instance) = self.supervisor.get_instance_mut(&id) {
             if let Ok(state) = instance.state.transition_to(ContainerState::HealthWait) {
                 instance.state = state;
+                // Its startup window starts again (#634).
+                instance.health_counters.start_startup(Instant::now());
             }
             if instance.health_config.is_none()
                 && let Ok(state) = instance.state.transition_to(ContainerState::Running)
             {
                 instance.state = state;
+                instance.became_ready = true;
             }
         }
     }
@@ -1063,10 +1094,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                         ContainerState::Stopping | ContainerState::Stopped
                     )
                     && !self.restarting(&instance.id)
-                    // Deferred, not dropped: it restarts once the restore ends.
-                    && !self
+                    // Deferred, not dropped: it restarts once the restore or
+                    // removal ends.
+                    && self
                         .volume_maintenance
-                        .restoring(&instance.namespace, &instance.app_name)
+                        .blocking_start(&instance.namespace, &instance.app_name)
+                        .is_none()
             })
             .map(|instance| (instance.id.clone(), instance.state))
             .collect();
@@ -1254,14 +1287,16 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     }
 
     /// Run one tick's restart work to completion, runtime steps included,
-    /// the way the old inline restart did. For tests that drive the agent
-    /// without running its loop.
+    /// the way the old inline restart did, and give each restarted
+    /// instance's TCP check its first probe (`settle_tcp_checks`). For tests
+    /// that drive the agent without running its loop.
     #[cfg(test)]
     pub(super) async fn drive_pending_restarts_to_completion(&mut self) {
         self.begin_restart_cleanups().await;
         self.settle_restart_steps().await;
         self.begin_restart_launches().await;
         self.settle_restart_steps().await;
+        self.settle_tcp_checks().await;
     }
 
     /// Retain a partially created runtime for observed cleanup and bounded retry.

@@ -407,8 +407,67 @@ pub enum RaftRequest {
     OsRolloutUpdate {
         rollout: Box<crate::os::rollout::OsRollout>,
     },
+    /// Start, advance, cancel or hold a cold move of one replica (#657).
+    /// The state machine admits a request against desired state, and an
+    /// activation places the replica on its target in the same entry.
+    Move(Box<crate::moves::MoveChange>),
     /// Finish an OS rollout: archive it to history and clear the slot.
     OsRolloutClear { rollout_id: String },
+    /// Cordon a node for `reason`, set by `set_by` at `set_at_unix_ms`
+    /// (#2106): it takes no new work until every reason it holds is
+    /// cleared. Only a reason
+    /// [`crate::cluster::cordon::CordonReason::set_directly`] allows is
+    /// accepted; the bun upgrade, the OS rollout and the node-drain fault
+    /// write their own marks. A node holds one operator mark: a second
+    /// cordon replaces who set it and when.
+    ///
+    /// Refused for a node name that isn't one DNS label, a retired node, a
+    /// new node once the record holds
+    /// [`crate::cluster::cordon::MAX_CORDONED_NODES`], an empty or
+    /// over-long `set_by` or one with a control character, and a zero
+    /// time. The council can't see gossip membership when it applies an
+    /// entry, so whoever writes this checks the node is a member first.
+    ///
+    /// `POST /v1/nodes/{node}/cordon` (#656, `src/bun/api/drain.rs`) is
+    /// that writer: it takes `set_by` from the name of the request's
+    /// authenticated principal, never from the request body, stamps `set_at_unix_ms` from
+    /// the leader's clock as `DecommissionNode` does, and refuses a node
+    /// that isn't a gossip member.
+    Cordon {
+        node_id: String,
+        reason: crate::cluster::cordon::CordonReason,
+        set_by: String,
+        set_at_unix_ms: u64,
+    },
+    /// Clear one reason from a node's cordon, whoever set it: any operator's
+    /// uncordon clears the operator mark. The node stays cordoned while it
+    /// holds any other reason. Clearing a reason it doesn't hold changes
+    /// nothing.
+    ///
+    /// Clearing the operator's reason is `relish uncordon`, which puts the
+    /// node back into service, so the same entry also ends the node's drain
+    /// if it has one: it forgets the record and clears the drain mark
+    /// (#3098). One entry, so no crash leaves the node half put back.
+    Uncordon {
+        node_id: String,
+        reason: crate::cluster::cordon::CordonReason,
+    },
+    /// Start draining a node, or change a drain already running (#656):
+    /// the council records the drain and, in the same entry, cordons the
+    /// node for [`crate::cluster::cordon::CordonReason::Drain`], which moves
+    /// its work. With `force`, the replicas that can't move are recorded as
+    /// stopped, and stay stopped until the drain ends, which
+    /// [`RaftRequest::Uncordon`] does. Refused for a retired node.
+    DrainStart {
+        node_id: String,
+        set_by: String,
+        started_at_unix_secs: u64,
+        timeout_secs: u64,
+        force: bool,
+        /// Move volume apps cold (`--move-volumes`, #657).
+        #[serde(default)]
+        move_volumes: bool,
+    },
     /// Set how many voters the council grows to, cluster-wide. The node
     /// that bootstraps an appliance cluster commits it straight after the
     /// security state, so every later leader's reconciler reads the same
@@ -471,9 +530,15 @@ pub enum RaftRequest {
         private_key_wrapped: crate::sesame::types::WrappedKey,
     },
     /// A node has installed the trust set that includes Node CA
-    /// `generation` (F04 R4). The leader proposes it for the node that
-    /// authenticated the request.
-    AcknowledgeNodeTrust { node_id: String, generation: u64 },
+    /// `generation` (F04 R4), and authenticated the request with a leaf
+    /// that Node CA `leaf_generation` signed (#2720). The leader proposes it
+    /// for the node that authenticated the request, and reads
+    /// `leaf_generation` from the presented certificate, never the body.
+    AcknowledgeNodeTrust {
+        node_id: String,
+        generation: u64,
+        leaf_generation: u64,
+    },
     /// Sign workload JWTs with `signing_key` from now on (#709). The old key
     /// keeps verifying until `retire_after_unix_secs`; `now_unix_secs` is
     /// the proposer's clock, so every replica drops the same expired keys.
@@ -515,6 +580,16 @@ pub enum RaftRequest {
         config: Option<Box<crate::lettuce::types::StoredGitOpsConfig>>,
         seed: bool,
     },
+    /// Change the cluster's ACME state (#1667): its settings, its account,
+    /// a pending HTTP-01 challenge, or a host's certificate or failure
+    /// record. Only the leader proposes these; see
+    /// [`crate::wrapper::acme::state`].
+    Acme(Box<crate::wrapper::acme::AcmeChange>),
+    /// Change the cluster's failover addresses (#2109): declare or remove
+    /// one, grant it to a node, or record its release. Grants and releases
+    /// name the generation they were decided at and are refused when the
+    /// record has moved on; see [`crate::address::types`].
+    Address(Box<crate::address::AddressChange>),
     /// Remove an app from a test lease's namespace. A plain `AppDelete` is
     /// refused there, so only the lease's cleanup removes its apps.
     TestLeaseAppDelete { lease_id: String, app_id: AppId },
@@ -525,6 +600,12 @@ pub enum RaftRequest {
     /// it is still untagged since the same moment and that no app or job
     /// pins it, and answers `Refused` otherwise.
     ExpireManifest(crate::pickle::types::ExpireManifest),
+    /// Untag one tag that `[images] keep_tags` retention found beyond its
+    /// repository's newest N (#2539). The leader proposes it; apply
+    /// rechecks that the tag wasn't pushed again, isn't now among the
+    /// newest N, and that no app, job or active upgrade pins it, and
+    /// answers `Refused` otherwise.
+    PruneTag(crate::pickle::types::PruneTag),
     /// A node aborted its rollout of an app's current spec (#692, D11-B).
     /// The leader stops handing that spec to nodes until a different one is
     /// applied. Refused when the fingerprint isn't the app's current spec:
@@ -583,6 +664,21 @@ pub enum RaftRequest {
     /// `AppDelete` or `AppRelease`.
     LeaseFenced {
         lease_generation: u64,
+        change: Box<RaftRequest>,
+    },
+    /// A stored-spec change (`relish scale`, `relish set env`) the leader
+    /// built from `app_id`'s spec at `revision`, the hash
+    /// [`crate::proposal::revision::current_revision`] gives (#2872). The
+    /// state machine applies `change` only while the app's revision is
+    /// still `revision`, and otherwise answers `RevisionMoved`: someone
+    /// else's write landed between the leader's read and this one, and
+    /// writing the whole spec back would undo it.
+    ///
+    /// `change` is a write to `app_id`: an `AppSpec`, possibly inside a
+    /// `PolicyFenced` and a `LeaseFenced`.
+    RevisionFenced {
+        app_id: AppId,
+        revision: String,
         change: Box<RaftRequest>,
     },
     /// Take a lease on an app or a namespace for the caller (#1686), or
@@ -678,6 +774,15 @@ pub enum RaftRequest {
         rollout: Box<crate::os::rollout::OsRollout>,
         replaces: Option<ReplacesPaused>,
     },
+    /// The leader's rollout plan for this tick (#1776): per app, a rollout
+    /// started, steps finished, steps granted within the cluster-wide
+    /// budget, or the rollout completed. Each advance applies all or
+    /// nothing, and only to the record generation it was planned from, so
+    /// one planned by a leader that has since been replaced changes nothing.
+    /// Refused advances are named in a `Refused` answer; the others apply.
+    RolloutsAdvanced {
+        advances: Vec<crate::meat::deploy_types::RolloutAdvance>,
+    },
 }
 
 /// What a start does with the paused run it replaces, named by id so a
@@ -756,6 +861,9 @@ pub enum CouncilResponse {
     /// generation; the leases are now at `current`. Nothing applied; the
     /// leader checks the leases again and retries (#1686).
     LeaseGenerationMoved { current: u64 },
+    /// A `RevisionFenced` write was built from a spec that has changed
+    /// since. Nothing applied (#2872).
+    RevisionMoved,
     /// What a lease entry did, or why it changed nothing (#1686).
     AgentLease(Box<crate::proposal::lease::LeaseOutcome>),
     /// What a proposal entry did, or why it changed nothing (#1682).
@@ -956,6 +1064,17 @@ pub struct DesiredState {
     /// Finished OS rollouts, newest last (bounded to 20).
     #[serde(default)]
     pub os_rollout_history: Vec<crate::os::rollout::OsRollout>,
+    /// Every cordoned node and each reason it's cordoned for, with who set
+    /// it (#2106). The bun upgrade, the OS rollout and the node-drain fault
+    /// write their marks in the entry that moves their own state; an
+    /// operator's goes through [`RaftRequest::Cordon`]. No serde default: a
+    /// snapshot that lost it would put work back on every cordoned node.
+    pub cordons: crate::cluster::cordon::Cordons,
+    /// Every node being drained, with who started it, its timeout and
+    /// what a forced drain stopped (#656). The state machine keeps the
+    /// cordon record's drain marks equal to its keys. No serde default,
+    /// for the same reason as `cordons`.
+    pub drains: std::collections::BTreeMap<String, crate::cluster::drain::DrainRecord>,
     /// The id counter task arrays, job runs and manifests share, so a new
     /// leader never hands out an id twice.
     pub batch_ids: crate::meat::batch_ids::BatchIds,
@@ -1021,6 +1140,19 @@ pub struct DesiredState {
     /// Agent proposals (#1682): pending ones, applied ones inside the undo
     /// window, compacted records, and the id counter.
     pub proposals: Shared<crate::proposal::Proposals>,
+    /// ACME settings, account, pending challenges and issued certificates
+    /// for `tls = "acme"` ingress routes (#1667). Keys are sealed. No serde
+    /// default: a snapshot that lost it would drop every certificate.
+    pub acme: Shared<crate::wrapper::acme::AcmeState>,
+    /// Failover addresses (#2109): each declared address, the node that
+    /// holds it, and its generation. No serde default: a snapshot that lost
+    /// it would forget who holds the cluster's front door, and a new grant
+    /// could then put the address on a second node.
+    pub addresses: crate::address::FailoverAddresses,
+    /// Cold moves (#657): every move in flight, the last ones that ended,
+    /// and each moved replica's ownership epoch. No serde default: a
+    /// snapshot that lost it would forget which node may run a replica.
+    pub moves: crate::moves::Moves,
     /// Durable ownership of the single cluster-wide node-chaos slot.
     pub node_fault_reservations: crate::smoker::reservation::NodeFaultReservations,
     /// How many voters the council grows to, when the cluster was created
@@ -1040,6 +1172,32 @@ impl DesiredState {
     /// rollback targets in each app's rollout record (#692), job definitions
     /// and task-array templates. Registry expiry never removes these.
     pub fn pinned_image_digests(&self) -> std::collections::HashSet<String> {
+        self.image_references()
+            .filter_map(|image| crate::pickle::types::image_pin_digest(image))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// What registry tag retention must leave alone (#2539): every tag an
+    /// app, rollback target, job or task array names, every digest they
+    /// pin, and the binaries of an active upgrade (paused included).
+    pub fn tag_pins(&self) -> crate::pickle::types::TagPins {
+        let mut pins = crate::pickle::types::TagPins::default();
+        for image in self.image_references() {
+            pins.pin_image(image);
+        }
+        if let Some(upgrade) = &self.active_upgrade {
+            for digest in upgrade.binary_digests() {
+                pins.pin_digest(&digest);
+            }
+        }
+        pins
+    }
+
+    /// Every image reference in desired state: app, init-container and
+    /// sidecar images, rollback targets, job definitions and task-array
+    /// templates.
+    fn image_references(&self) -> impl Iterator<Item = &str> {
         let rollback_targets = self
             .rollouts
             .values()
@@ -1058,11 +1216,7 @@ impl DesiredState {
             .task_arrays
             .iter()
             .filter_map(|(_, record)| record.template.image.as_deref());
-        apps.chain(jobs)
-            .chain(arrays)
-            .filter_map(|image| crate::pickle::types::image_pin_digest(image))
-            .map(str::to_string)
-            .collect()
+        apps.chain(jobs).chain(arrays)
     }
 
     /// Turn a restored state into the first state of a new recovery epoch
@@ -1221,9 +1375,15 @@ pub const MAX_PAYLOAD_ENTRIES: u64 = 300;
 /// (150 ms) to complete. 4 MiB crosses a 1 Gbit/s link in about 35 ms, so a
 /// batch of large entries fits its deadline with room for encoding and the
 /// follower's fsync. Entries are stored as JSON, the encoding they travel
-/// in, so stored bytes are close to frame bytes. On a slower link or CPU, a
-/// batch that misses the deadline asks openraft for half as many entries
-/// (#2783).
+/// in, so stored bytes are close to frame bytes.
+///
+/// The budget doesn't make every link fast enough. On a slower link or
+/// CPU, a batch that can't be sent within the deadline asks openraft for
+/// half as many entries (#2783), and a single entry over 256 KiB, or too
+/// slow to send within it, is sent on, between openraft's attempts at it
+/// (#2786). What's left is the transport's own
+/// 10 s limit on one RPC: an entry of [`MAX_ENTRY_BYTES`] needs about
+/// 27 Mbit/s to cross in time.
 pub const LOG_READ_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 
 /// The largest request, as JSON, a council write accepts (#2370).
@@ -1232,7 +1392,10 @@ pub const LOG_READ_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 /// and every later commit would wait behind it. 32 MiB leaves room under
 /// the transport's send limit (48 MiB) and its receive limit (64 MiB), and
 /// above the largest entry the council admits on purpose: a placement pass
-/// of 131,072 placements is about 20 MB.
+/// of 131,072 placements is about 20 MB. An entry this size takes longer
+/// than openraft's 150 ms to cross most links; its send carries on between
+/// openraft's attempts at it, for up to the transport's 10 s (#2786). An
+/// entry slower than that still never arrives.
 pub const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
 
 /// The length of `value` encoded as JSON, counted without building the
@@ -1257,6 +1420,296 @@ pub fn json_len<T: Serialize>(value: &T) -> usize {
     // write path then fails at the log store's own encode, with its error.
     let _ = serde_json::to_writer(&mut counter, value);
     counter.0
+}
+
+/// Whether `value`'s JSON is longer than `limit` bytes, by an estimate
+/// that never reads a string's contents (#2787).
+///
+/// [`json_len`] is exact, but `serde_json` scans each string for
+/// characters to escape before it writes a byte of it, so even a counter
+/// that gives up at the limit pays for the whole of a 32 MiB string. This
+/// counts each string as its length plus its quotes and stops at the
+/// first item that takes it past `limit`, so it costs at most `limit`
+/// items of work, however large the value. It leaves out commas, and
+/// escapes only lengthen JSON, so the estimate is never above
+/// [`json_len`]: it answers "is this large?", for deciding where to
+/// encode, not "will this fit?".
+pub fn json_len_exceeds<T: Serialize>(value: &T, limit: usize) -> bool {
+    let mut estimate = JsonLenEstimate { bytes: 0, limit };
+    value.serialize(&mut estimate).is_err() && estimate.bytes > limit
+}
+
+/// The running estimate behind [`json_len_exceeds`].
+struct JsonLenEstimate {
+    bytes: usize,
+    limit: usize,
+}
+
+/// The estimate passed its limit, or the value refused to serialise.
+#[derive(Debug)]
+struct OverTheLimit;
+
+impl fmt::Display for OverTheLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("over the limit")
+    }
+}
+
+impl std::error::Error for OverTheLimit {}
+
+impl serde::ser::Error for OverTheLimit {
+    fn custom<T: fmt::Display>(_message: T) -> Self {
+        Self
+    }
+}
+
+impl JsonLenEstimate {
+    fn add(&mut self, bytes: usize) -> Result<(), OverTheLimit> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > self.limit {
+            Err(OverTheLimit)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn add_number(&mut self, digits: String) -> Result<(), OverTheLimit> {
+        self.add(digits.len())
+    }
+}
+
+impl serde::ser::Serializer for &mut JsonLenEstimate {
+    type Ok = ();
+    type Error = OverTheLimit;
+    type SerializeSeq = Self;
+    type SerializeTuple = Self;
+    type SerializeTupleStruct = Self;
+    type SerializeTupleVariant = Self;
+    type SerializeMap = Self;
+    type SerializeStruct = Self;
+    type SerializeStructVariant = Self;
+
+    fn serialize_bool(self, value: bool) -> Result<(), OverTheLimit> {
+        self.add(if value { 4 } else { 5 })
+    }
+    fn serialize_i8(self, value: i8) -> Result<(), OverTheLimit> {
+        self.add_number(value.to_string())
+    }
+    fn serialize_i16(self, value: i16) -> Result<(), OverTheLimit> {
+        self.add_number(value.to_string())
+    }
+    fn serialize_i32(self, value: i32) -> Result<(), OverTheLimit> {
+        self.add_number(value.to_string())
+    }
+    fn serialize_i64(self, value: i64) -> Result<(), OverTheLimit> {
+        self.add_number(value.to_string())
+    }
+    fn serialize_i128(self, value: i128) -> Result<(), OverTheLimit> {
+        self.add_number(value.to_string())
+    }
+    fn serialize_u8(self, value: u8) -> Result<(), OverTheLimit> {
+        self.add_number(value.to_string())
+    }
+    fn serialize_u16(self, value: u16) -> Result<(), OverTheLimit> {
+        self.add_number(value.to_string())
+    }
+    fn serialize_u32(self, value: u32) -> Result<(), OverTheLimit> {
+        self.add_number(value.to_string())
+    }
+    fn serialize_u64(self, value: u64) -> Result<(), OverTheLimit> {
+        self.add_number(value.to_string())
+    }
+    fn serialize_u128(self, value: u128) -> Result<(), OverTheLimit> {
+        self.add_number(value.to_string())
+    }
+    fn serialize_f32(self, _value: f32) -> Result<(), OverTheLimit> {
+        self.add(1)
+    }
+    fn serialize_f64(self, _value: f64) -> Result<(), OverTheLimit> {
+        self.add(1)
+    }
+    fn serialize_char(self, value: char) -> Result<(), OverTheLimit> {
+        self.add(value.len_utf8() + 2)
+    }
+    fn serialize_str(self, value: &str) -> Result<(), OverTheLimit> {
+        self.add(value.len() + 2)
+    }
+    fn serialize_bytes(self, value: &[u8]) -> Result<(), OverTheLimit> {
+        // An array of numbers: at least a digit each.
+        self.add(2 + value.len())
+    }
+    fn serialize_none(self) -> Result<(), OverTheLimit> {
+        self.add(4)
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<(), OverTheLimit> {
+        value.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<(), OverTheLimit> {
+        self.add(4)
+    }
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<(), OverTheLimit> {
+        self.add(4)
+    }
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        _index: u32,
+        variant: &'static str,
+    ) -> Result<(), OverTheLimit> {
+        self.add(variant.len() + 2)
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> Result<(), OverTheLimit> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        _index: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> Result<(), OverTheLimit> {
+        self.add(variant.len() + 5)?;
+        value.serialize(self)
+    }
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Self, OverTheLimit> {
+        self.add(2)?;
+        Ok(self)
+    }
+    fn serialize_tuple(self, _len: usize) -> Result<Self, OverTheLimit> {
+        self.add(2)?;
+        Ok(self)
+    }
+    fn serialize_tuple_struct(
+        self,
+        _name: &'static str,
+        _len: usize,
+    ) -> Result<Self, OverTheLimit> {
+        self.add(2)?;
+        Ok(self)
+    }
+    fn serialize_tuple_variant(
+        self,
+        _name: &'static str,
+        _index: u32,
+        variant: &'static str,
+        _len: usize,
+    ) -> Result<Self, OverTheLimit> {
+        self.add(variant.len() + 7)?;
+        Ok(self)
+    }
+    fn serialize_map(self, _len: Option<usize>) -> Result<Self, OverTheLimit> {
+        self.add(2)?;
+        Ok(self)
+    }
+    fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Self, OverTheLimit> {
+        self.add(2)?;
+        Ok(self)
+    }
+    fn serialize_struct_variant(
+        self,
+        _name: &'static str,
+        _index: u32,
+        variant: &'static str,
+        _len: usize,
+    ) -> Result<Self, OverTheLimit> {
+        self.add(variant.len() + 7)?;
+        Ok(self)
+    }
+}
+
+impl serde::ser::SerializeSeq for &mut JsonLenEstimate {
+    type Ok = ();
+    type Error = OverTheLimit;
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), OverTheLimit> {
+        value.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), OverTheLimit> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeTuple for &mut JsonLenEstimate {
+    type Ok = ();
+    type Error = OverTheLimit;
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), OverTheLimit> {
+        value.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), OverTheLimit> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeTupleStruct for &mut JsonLenEstimate {
+    type Ok = ();
+    type Error = OverTheLimit;
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), OverTheLimit> {
+        value.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), OverTheLimit> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeTupleVariant for &mut JsonLenEstimate {
+    type Ok = ();
+    type Error = OverTheLimit;
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), OverTheLimit> {
+        value.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), OverTheLimit> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeMap for &mut JsonLenEstimate {
+    type Ok = ();
+    type Error = OverTheLimit;
+    fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), OverTheLimit> {
+        key.serialize(&mut **self)
+    }
+    fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), OverTheLimit> {
+        self.add(1)?;
+        value.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), OverTheLimit> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeStruct for &mut JsonLenEstimate {
+    type Ok = ();
+    type Error = OverTheLimit;
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), OverTheLimit> {
+        self.add(key.len() + 3)?;
+        value.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), OverTheLimit> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeStructVariant for &mut JsonLenEstimate {
+    type Ok = ();
+    type Error = OverTheLimit;
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), OverTheLimit> {
+        self.add(key.len() + 3)?;
+        value.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), OverTheLimit> {
+        Ok(())
+    }
 }
 
 impl CouncilConfig {
@@ -1286,6 +1739,41 @@ pub type CouncilLogState = LogState<TypeConfig>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The size gate for encoding off the runtime (#2787): a large string
+    /// is over, a small one isn't, and the estimate never goes above the
+    /// exact length, whatever needs escaping.
+    #[test]
+    fn json_len_exceeds_judges_size_without_overestimating() {
+        let limit = 256 * 1024;
+        let large = RaftRequest::ConfigSet {
+            key: "large".into(),
+            value: "x".repeat(limit + 1),
+        };
+        let small = RaftRequest::ConfigSet {
+            key: "small".into(),
+            value: "x".repeat(100),
+        };
+        assert!(json_len_exceeds(&large, limit));
+        assert!(!json_len_exceeds(&small, limit));
+        // Every quote needs an escape: the exact JSON is twice as long.
+        let escaped = RaftRequest::ConfigSet {
+            key: "escaped".into(),
+            value: "\"".repeat(limit / 2 + 1),
+        };
+        assert!(json_len(&escaped) > limit);
+        assert!(
+            !json_len_exceeds(&escaped, limit),
+            "the estimate counts raw lengths, never more than the JSON"
+        );
+        for value in [&large, &small, &escaped] {
+            let exact = json_len(value);
+            assert!(
+                !json_len_exceeds(value, exact),
+                "never above the exact length"
+            );
+        }
+    }
 
     #[test]
     fn raft_request_serialisation_round_trip() {
@@ -1364,6 +1852,13 @@ mod tests {
                 ),
                 untagged_at_unix_ms: 1,
             }),
+            RaftRequest::PruneTag(crate::pickle::types::PruneTag {
+                repository: "myapp".to_string(),
+                tag: "build-1".to_string(),
+                tagged_at_unix_ms: 1,
+                keep: std::num::NonZeroU32::MIN,
+                pruned_at_unix_ms: 2,
+            }),
             RaftRequest::AttachSignature(AttachSignature {
                 manifest_digest: crate::pickle::types::Digest::from_sha256_hex(
                     "0000000000000000000000000000000000000000000000000000000000000005",
@@ -1393,6 +1888,7 @@ mod tests {
                 token_hash: [0xAB; 32],
             },
             RaftRequest::CreateApiToken(crate::sesame::types::ApiToken {
+                fault_grant: None,
                 name: "ci-deploy".to_string(),
                 token_hash: vec![1, 2, 3],
                 role: crate::sesame::types::ApiRole::Deployer,
@@ -1486,6 +1982,13 @@ mod tests {
             RaftRequest::AppRelease {
                 app_id: AppId::new("db", "pg"),
             },
+            RaftRequest::RevisionFenced {
+                app_id: AppId::new("web", "default"),
+                revision: "ab".repeat(32),
+                change: Box::new(RaftRequest::AppDelete {
+                    app_id: AppId::new("web", "default"),
+                }),
+            },
         ];
         for req in &requests {
             let json = serde_json::to_string(req).unwrap();
@@ -1502,6 +2005,22 @@ mod tests {
             let error = serde_json::from_value::<DesiredState>(snapshot).unwrap_err();
             assert!(error.to_string().contains(field), "{error}");
         }
+    }
+
+    #[test]
+    fn snapshot_must_not_forget_who_holds_each_address() {
+        let mut snapshot = serde_json::to_value(DesiredState::default()).unwrap();
+        snapshot.as_object_mut().unwrap().remove("addresses");
+        let error = serde_json::from_value::<DesiredState>(snapshot).unwrap_err();
+        assert!(error.to_string().contains("addresses"), "{error}");
+    }
+
+    #[test]
+    fn snapshot_must_not_forget_its_acme_certificates() {
+        let mut snapshot = serde_json::to_value(DesiredState::default()).unwrap();
+        snapshot.as_object_mut().unwrap().remove("acme");
+        let error = serde_json::from_value::<DesiredState>(snapshot).unwrap_err();
+        assert!(error.to_string().contains("acme"), "{error}");
     }
 
     #[test]

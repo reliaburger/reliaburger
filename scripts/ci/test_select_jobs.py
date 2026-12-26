@@ -256,7 +256,8 @@ class SelectJobsTests(unittest.TestCase):
         # #1534: what `make test-s3` sends to its server, and the script
         # that starts the server.
         for path in ["src/ketchup/export.rs", "src/council/backup.rs",
-                     "src/object_storage.rs", "scripts/test-s3.sh"]:
+                     "src/object_storage.rs", "scripts/test-s3.sh",
+                     "src/ketchup/remote_query.rs"]:
             with self.subTest(path=path):
                 repo = Repository(tempfile.mkdtemp(dir=self.tmp.name))
                 main = repo.git("rev-parse", "HEAD")

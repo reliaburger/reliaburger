@@ -115,9 +115,27 @@
   },
   {
     "source": "src/grill/runc.rs",
+    "function": "runc_an_exec_health_check_follows_the_redis_server",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_an_exec_health_check_follows_the_redis_server"
+  },
+  {
+    "source": "src/grill/runc.rs",
+    "function": "runc_a_hanging_exec_health_check_leaves_no_process_in_the_container",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_a_hanging_exec_health_check_leaves_no_process_in_the_container"
+  },
+  {
+    "source": "src/grill/runc.rs",
     "function": "runc_a_local_user_cannot_reach_a_containers_set_id_files",
     "binary": "reliaburger",
     "test": "grill::runc::tests::runc_a_local_user_cannot_reach_a_containers_set_id_files"
+  },
+  {
+    "source": "src/grill/runc.rs",
+    "function": "runc_stops_an_image_with_its_stopsignal_unless_the_app_names_one",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_stops_an_image_with_its_stopsignal_unless_the_app_names_one"
   },
   {
     "source": "src/grill/runc.rs",
@@ -142,6 +160,12 @@
     "function": "runc_sidecar_reaches_its_app_on_localhost",
     "binary": "reliaburger",
     "test": "grill::runc::tests::runc_sidecar_reaches_its_app_on_localhost"
+  },
+  {
+    "source": "src/grill/runc.rs",
+    "function": "runc_sidecar_keeps_its_apps_network_until_it_exits",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_sidecar_keeps_its_apps_network_until_it_exits"
   },
   {
     "source": "src/grill/runc.rs",
@@ -240,10 +264,16 @@
     "test": "grill::volume::tests::btrfs_quota_blocks_writes_beyond_limit"
   },
   {
-    "source": "src/bun/resident_code.rs",
-    "function": "resident_code_is_locked_once_it_has_run",
+    "source": "src/grill/volume/retire.rs",
+    "function": "removing_a_loop_volume_unmounts_it_and_deletes_its_image",
     "binary": "reliaburger",
-    "test": "bun::resident_code::tests::resident_code_is_locked_once_it_has_run"
+    "test": "grill::volume::retire::tests::removing_a_loop_volume_unmounts_it_and_deletes_its_image"
+  },
+  {
+    "source": "src/bun/resident_code.rs",
+    "function": "every_page_of_the_code_is_locked_from_the_start",
+    "binary": "reliaburger",
+    "test": "bun::resident_code::tests::every_page_of_the_code_is_locked_from_the_start"
   },
   {
     "source": "src/sesame/identity.rs",
@@ -300,10 +330,22 @@
     "test": "bun::agent::tests::cgroup_faults::paused_instance_resumes_after_bun_is_killed"
   },
   {
+    "source": "tests/agent_chaos.rs",
+    "function": "runc_an_agent_tokens_delay_and_kill_take_effect_under_the_rails",
+    "binary": "reliaburger::agent_chaos",
+    "test": "runc_an_agent_tokens_delay_and_kill_take_effect_under_the_rails"
+  },
+  {
     "source": "tests/autoscale_memory.rs",
     "function": "runc_autoscaler_scales_up_on_real_memory_growth",
     "binary": "reliaburger::autoscale_memory",
     "test": "runc_autoscaler_scales_up_on_real_memory_growth"
+  },
+  {
+    "source": "tests/runc_cron.rs",
+    "function": "runc_a_one_node_clusters_minute_cron_job_succeeds",
+    "binary": "reliaburger::runc_cron",
+    "test": "runc_a_one_node_clusters_minute_cron_job_succeeds"
   },
   {
     "source": "tests/build.rs",
@@ -361,6 +403,24 @@
   },
   {
     "source": "tests/cluster_failover.rs",
+    "function": "a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_restart",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_not_ready_instance_leaves_every_nodes_view_and_returns_without_a_restart"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "a_blue_green_whose_green_is_never_ready_never_takes_traffic",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_blue_green_whose_green_is_never_ready_never_takes_traffic"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_stays",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_rollout_whose_port_opens_after_twenty_seconds_serves_throughout_and_stays"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
     "function": "lease_retirement_waits_for_paused_worker_across_leader_change",
     "binary": "reliaburger::cluster_failover",
     "test": "lease_retirement_waits_for_paused_worker_across_leader_change"
@@ -370,6 +430,48 @@
     "function": "decommissioned_worker_releases_cleanup_and_stays_retired_after_leader_change",
     "binary": "reliaburger::cluster_failover",
     "test": "decommissioned_worker_releases_cleanup_and_stays_retired_after_leader_change"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "an_operator_cordon_survives_a_leader_change_and_outlasts_one_of_two_reasons",
+    "binary": "reliaburger::cluster_failover",
+    "test": "an_operator_cordon_survives_a_leader_change_and_outlasts_one_of_two_reasons"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again",
+    "binary": "reliaburger::cluster_failover",
+    "test": "draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work_again"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "a_drain_reads_back_in_the_timeline_from_its_request_to_its_end",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_drain_reads_back_in_the_timeline_from_its_request_to_its_end"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after",
+    "binary": "reliaburger::cluster_failover",
+    "test": "an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "a_drain_and_a_rolling_deploy_spend_one_availability_budget",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_drain_and_a_rolling_deploy_spend_one_availability_budget"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "a_leader_killed_mid_drain_and_rollout_does_not_spend_the_budget_twice",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_leader_killed_mid_drain_and_rollout_does_not_spend_the_budget_twice"
   },
   {
     "source": "tests/cluster_failover.rs",
@@ -442,6 +544,12 @@
     "function": "the_dashboard_clears_a_fault_another_node_holds",
     "binary": "reliaburger::cluster_failover",
     "test": "the_dashboard_clears_a_fault_another_node_holds"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "revoking_an_agents_chaos_token_clears_its_faults_on_every_node",
+    "binary": "reliaburger::cluster_failover",
+    "test": "revoking_an_agents_chaos_token_clears_its_faults_on_every_node"
   },
   {
     "source": "tests/cluster_failover.rs",
@@ -691,6 +799,12 @@
   },
   {
     "source": "tests/ebpf.rs",
+    "function": "egress_allowlist_exempts_vips_but_not_the_backends_real_address",
+    "binary": "reliaburger::ebpf",
+    "test": "egress_allowlist_exempts_vips_but_not_the_backends_real_address"
+  },
+  {
+    "source": "tests/ebpf.rs",
     "function": "a_rewritten_backend_entry_keeps_its_round_robin_position",
     "binary": "reliaburger::ebpf",
     "test": "a_rewritten_backend_entry_keeps_its_round_robin_position"
@@ -793,6 +907,24 @@
   },
   {
     "source": "tests/ebpf.rs",
+    "function": "a_sidecar_is_held_to_its_apps_egress_allowlist",
+    "binary": "reliaburger::ebpf",
+    "test": "a_sidecar_is_held_to_its_apps_egress_allowlist"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup",
+    "binary": "reliaburger::ebpf",
+    "test": "a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere",
+    "binary": "reliaburger::ebpf",
+    "test": "no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere"
+  },
+  {
+    "source": "tests/ebpf.rs",
     "function": "egress_allowlist_still_resolves_dns",
     "binary": "reliaburger::ebpf",
     "test": "egress_allowlist_still_resolves_dns"
@@ -892,6 +1024,36 @@
     "function": "egress_policy_survives_actual_loader_process_death",
     "binary": "reliaburger::ebpf",
     "test": "egress_policy_survives_actual_loader_process_death"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "deleting_a_stopped_owners_data_leaves_no_hook_attached",
+    "binary": "reliaburger::ebpf",
+    "test": "deleting_a_stopped_owners_data_leaves_no_hook_attached"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "orphan_cleanup_keeps_a_live_or_stopped_owners_hooks",
+    "binary": "reliaburger::ebpf",
+    "test": "orphan_cleanup_keeps_a_live_or_stopped_owners_hooks"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "retiring_a_stopped_owner_removes_its_hooks_and_record",
+    "binary": "reliaburger::ebpf",
+    "test": "retiring_a_stopped_owner_removes_its_hooks_and_record"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "an_unmounted_same_filesystem_bind_mount_keeps_its_pins",
+    "binary": "reliaburger::ebpf",
+    "test": "an_unmounted_same_filesystem_bind_mount_keeps_its_pins"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "bun_retire_and_cleanup_remove_a_stopped_nodes_hooks",
+    "binary": "reliaburger::ebpf",
+    "test": "bun_retire_and_cleanup_remove_a_stopped_nodes_hooks"
   },
   {
     "source": "tests/ebpf.rs",
@@ -1387,6 +1549,12 @@
   },
   {
     "source": "tests/owned_network.rs",
+    "function": "a_batch_that_fails_part_way_is_torn_down_like_single_commands",
+    "binary": "reliaburger::owned_network",
+    "test": "a_batch_that_fails_part_way_is_torn_down_like_single_commands"
+  },
+  {
+    "source": "tests/owned_network.rs",
     "function": "a_sweep_leaves_a_claimed_namespace_alone_and_its_guard_deletes_it",
     "binary": "reliaburger::owned_network",
     "test": "a_sweep_leaves_a_claimed_namespace_alone_and_its_guard_deletes_it"
@@ -1396,6 +1564,12 @@
     "function": "a_sweep_releases_the_namespace_of_a_test_that_died",
     "binary": "reliaburger::owned_network",
     "test": "a_sweep_releases_the_namespace_of_a_test_that_died"
+  },
+  {
+    "source": "tests/owned_network.rs",
+    "function": "an_outsider_reaches_an_unused_port_in_the_range_but_not_the_published_ones",
+    "binary": "reliaburger::owned_network",
+    "test": "an_outsider_reaches_an_unused_port_in_the_range_but_not_the_published_ones"
   },
   {
     "source": "tests/owned_rootless.rs",
@@ -1645,6 +1819,12 @@
   },
   {
     "source": "tests/placement.rs",
+    "function": "a_scale_leaves_the_running_replicas_alone",
+    "binary": "reliaburger::placement",
+    "test": "a_scale_leaves_the_running_replicas_alone"
+  },
+  {
+    "source": "tests/placement.rs",
     "function": "apply_wait_returns_once_the_apps_run_and_names_what_never_does",
     "binary": "reliaburger::placement",
     "test": "apply_wait_returns_once_the_apps_run_and_names_what_never_does"
@@ -1708,6 +1888,12 @@
     "function": "an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable",
     "binary": "reliaburger::placement",
     "test": "an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "every_reader_calls_an_app_pinned_to_a_partitioned_node_unknown",
+    "binary": "reliaburger::placement",
+    "test": "every_reader_calls_an_app_pinned_to_a_partitioned_node_unknown"
   },
   {
     "source": "tests/placement.rs",
@@ -1840,6 +2026,24 @@
     "function": "three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy",
     "binary": "reliaburger::placement",
     "test": "three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_rollout_finishes_once_through_a_leader_kill",
+    "binary": "reliaburger::placement",
+    "test": "a_rollout_finishes_once_through_a_leader_kill"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_superseding_deploy_mid_rollout_ends_at_the_newer_version",
+    "binary": "reliaburger::placement",
+    "test": "a_superseding_deploy_mid_rollout_ends_at_the_newer_version"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place",
+    "binary": "reliaburger::placement",
+    "test": "a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place"
   },
   {
     "source": "tests/placement.rs",
@@ -2076,6 +2280,24 @@
     "test": "runc_a_test_after_a_killed_test_releases_its_root_and_takes_the_same_address"
   },
   {
+    "source": "tests/owned_runc.rs",
+    "function": "runc_never_mounts_a_host_path_swapped_for_a_symlink_after_the_check",
+    "binary": "reliaburger::owned_runc",
+    "test": "runc_never_mounts_a_host_path_swapped_for_a_symlink_after_the_check"
+  },
+  {
+    "source": "tests/owned_runc.rs",
+    "function": "runc_mounts_an_approved_host_path_through_a_staging_point_it_then_detaches",
+    "binary": "reliaburger::owned_runc",
+    "test": "runc_mounts_an_approved_host_path_through_a_staging_point_it_then_detaches"
+  },
+  {
+    "source": "tests/owned_runc.rs",
+    "function": "forgetting_a_bundle_detaches_a_leftover_staging_point_before_removing_it",
+    "binary": "reliaburger::owned_runc",
+    "test": "forgetting_a_bundle_detaches_a_leftover_staging_point_before_removing_it"
+  },
+  {
     "source": "tests/cluster_task_arrays.rs",
     "function": "a_task_array_survives_losing_a_node_mid_run",
     "binary": "reliaburger::cluster_task_arrays",
@@ -2128,6 +2350,12 @@
     "function": "a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node",
     "binary": "reliaburger::cluster_task_arrays",
     "test": "a_cron_run_due_while_its_usual_node_is_drained_runs_on_another_ready_node"
+  },
+  {
+    "source": "tests/cluster_task_arrays.rs",
+    "function": "a_run_waiting_on_drained_nodes_names_them_from_any_node",
+    "binary": "reliaburger::cluster_task_arrays",
+    "test": "a_run_waiting_on_drained_nodes_names_them_from_any_node"
   },
   {
     "source": "tests/cluster_task_arrays.rs",
@@ -2370,6 +2598,12 @@
     "test": "killing_attempts_mid_array_still_completes_every_task"
   },
   {
+    "source": "tests/cluster_task_arrays.rs",
+    "function": "a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_back",
+    "binary": "reliaburger::cluster_task_arrays",
+    "test": "a_drained_node_is_drained_only_once_it_has_stopped_the_chunks_taken_back"
+  },
+  {
     "source": "tests/owned_task_arrays.rs",
     "function": "runc_array_attempt_can_be_paused_and_resumed",
     "binary": "reliaburger::owned_task_arrays",
@@ -2428,5 +2662,131 @@
     "function": "exec_attach_through_the_relay_reaches_another_node",
     "binary": "reliaburger::placement",
     "test": "exec_attach_through_the_relay_reaches_another_node"
+  },
+  {
+    "source": "src/address/layer.rs",
+    "function": "netns_failover_address_adds_refreshes_and_removes_v4_and_v6",
+    "binary": "reliaburger",
+    "test": "address::layer::netns_tests::netns_failover_address_adds_refreshes_and_removes_v4_and_v6"
+  },
+  {
+    "source": "src/address/layer.rs",
+    "function": "netns_failover_address_expires_by_itself_when_its_lifetime_runs_out",
+    "binary": "reliaburger",
+    "test": "address::layer::netns_tests::netns_failover_address_expires_by_itself_when_its_lifetime_runs_out"
+  },
+  {
+    "source": "src/address/layer.rs",
+    "function": "netns_failover_address_probes_and_announces_through_a_packet_socket",
+    "binary": "reliaburger",
+    "test": "address::layer::netns_tests::netns_failover_address_probes_and_announces_through_a_packet_socket"
+  },
+  {
+    "source": "src/address/layer.rs",
+    "function": "netns_failover_address_observes_who_answers_and_lists_the_nodes_macs",
+    "binary": "reliaburger",
+    "test": "address::layer::netns_tests::netns_failover_address_observes_who_answers_and_lists_the_nodes_macs"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss"
+  },
+  {
+    "source": "tests/process_recovery.rs",
+    "function": "cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts",
+    "binary": "reliaburger::process_recovery",
+    "test": "cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_cold_move_carries_a_replica_to_another_node",
+    "binary": "reliaburger::placement",
+    "test": "a_cold_move_carries_a_replica_to_another_node"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "a_switched_in_copy_keeps_its_data_as_root",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::a_switched_in_copy_keeps_its_data_as_root"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "a_moved_loop_volume_is_mounted_by_the_next_deploy_with_its_data",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::a_moved_loop_volume_is_mounted_by_the_next_deploy_with_its_data"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "a_switch_moves_aside_an_old_copy_still_mounted_at_the_live_path",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::a_switch_moves_aside_an_old_copy_still_mounted_at_the_live_path"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "a_same_size_same_mtime_change_is_caught_on_a_loop_volume",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::a_same_size_same_mtime_change_is_caught_on_a_loop_volume"
+  },
+  {
+    "source": "src/grill/volume.rs",
+    "function": "btrfs_a_same_size_same_mtime_change_is_caught_on_a_subvolume",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::btrfs_a_same_size_same_mtime_change_is_caught_on_a_subvolume"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_cold_move_carries_a_volume_and_its_data_to_another_node",
+    "binary": "reliaburger::placement",
+    "test": "a_cold_move_carries_a_volume_and_its_data_to_another_node"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_seatless_source_carries_a_volume_to_another_node",
+    "binary": "reliaburger::placement",
+    "test": "a_seatless_source_carries_a_volume_to_another_node"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "draining_with_move_volumes_carries_every_acknowledged_write",
+    "binary": "reliaburger::placement",
+    "test": "draining_with_move_volumes_carries_every_acknowledged_write"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "drain_exit_on_a_loop_volume_carries_every_acknowledged_write",
+    "binary": "reliaburger::placement",
+    "test": "drain_exit_on_a_loop_volume_carries_every_acknowledged_write"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "btrfs_drain_exit_carries_every_acknowledged_write",
+    "binary": "reliaburger::placement",
+    "test": "btrfs_drain_exit_carries_every_acknowledged_write"
+  },
+  {
+    "source": "src/grill/process.rs",
+    "function": "an_owned_host_workload_reports_its_own_cgroup_inode",
+    "binary": "reliaburger",
+    "test": "grill::process::tests::an_owned_host_workload_reports_its_own_cgroup_inode"
+  },
+  {
+    "source": "src/grill/mixed.rs",
+    "function": "the_host_route_reports_a_host_workloads_own_cgroup_inode",
+    "binary": "reliaburger",
+    "test": "grill::mixed::tests::the_host_route_reports_a_host_workloads_own_cgroup_inode"
+  },
+  {
+    "source": "tests/ebpf.rs",
+    "function": "a_restarted_agent_adopts_a_live_host_app_bound_to_its_namespace",
+    "binary": "reliaburger::ebpf",
+    "test": "a_restarted_agent_adopts_a_live_host_app_bound_to_its_namespace"
   }
 ]

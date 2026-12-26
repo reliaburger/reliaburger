@@ -177,6 +177,7 @@ pub fn spawn_gitops_sync(
             let current_namespaces = desired.namespaces.clone();
             let current_permissions = desired.permissions.clone();
             let current_policies = desired.policies.clone();
+            let current_addresses = desired.addresses.specs();
             let owned = desired.gitops_owned.clone();
             let overrides = desired.autoscale_overrides.clone();
             let last_sha = desired
@@ -214,6 +215,7 @@ pub fn spawn_gitops_sync(
                     namespaces: &current_namespaces,
                     permissions: &current_permissions,
                     policies: &current_policies,
+                    addresses: &current_addresses,
                     owned: &owned,
                 };
                 Ok::<_, LettuceError>(execute_sync(
@@ -1073,6 +1075,12 @@ fn payload_to_request(resource_id: &str, payload: &ChangePayload) -> Option<Raft
             name: resource_id.strip_prefix("policy.")?.to_string(),
             spec: spec.clone(),
         }),
+        ChangePayload::Address(spec) => Some(RaftRequest::Address(Box::new(
+            crate::address::AddressChange::Declare {
+                name: resource_id.strip_prefix("address.")?.parse().ok()?,
+                spec: (**spec).clone(),
+            },
+        ))),
         // Jobs (run to completion) and builds (imperative) aren't
         // reconciled desired state; nothing to write.
         ChangePayload::Generic => None,
@@ -1098,6 +1106,13 @@ fn remove_to_request(resource_id: &str) -> Option<RaftRequest> {
         return Some(RaftRequest::PolicyDelete {
             name: name.to_string(),
         });
+    }
+    if let Some(name) = resource_id.strip_prefix("address.") {
+        return Some(RaftRequest::Address(Box::new(
+            crate::address::AddressChange::Remove {
+                name: name.parse().ok()?,
+            },
+        )));
     }
     None
 }
@@ -1220,6 +1235,27 @@ mod tests {
             payload_to_request("permission.dep", &ChangePayload::Permission(Box::new(perm))),
             Some(RaftRequest::PermissionSpec { .. })
         ));
+    }
+
+    /// #2109: an address in git declares it; one git dropped is removed,
+    /// which gives it up first if a node holds it.
+    #[test]
+    fn address_changes_become_declare_and_remove_writes() {
+        let spec = crate::address::AddressSpec {
+            network: "192.168.1.50/24".parse().unwrap(),
+            serves: crate::address::AddressPurpose::Ingress,
+        };
+        assert!(matches!(
+            payload_to_request("address.front", &ChangePayload::Address(Box::new(spec))),
+            Some(RaftRequest::Address(change))
+                if matches!(change.as_ref(), crate::address::AddressChange::Declare { name, .. } if name.as_str() == "front")
+        ));
+        assert!(matches!(
+            remove_to_request("address.front"),
+            Some(RaftRequest::Address(change))
+                if matches!(change.as_ref(), crate::address::AddressChange::Remove { name } if name.as_str() == "front")
+        ));
+        assert!(remove_to_request("address.Not-A-Name!").is_none());
     }
 
     #[test]
@@ -1516,8 +1552,21 @@ mod tests {
             app_appears(&council, "first", Duration::from_secs(10)).await,
             "the initial sync never applied the repository"
         );
-        // Let the loop settle after recording its sync.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Let the loop settle after recording its sync: wait until its
+        // reads of the desired state stop for a whole second. A fixed
+        // 200 ms let a busy host's late post-sync read land after a test's
+        // baseline (#2955).
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let reads = council.full_desired_reads();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if council.full_desired_reads() == reads {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the loop kept reading the desired state after its sync");
         harness
     }
 

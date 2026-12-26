@@ -686,6 +686,8 @@ fn ingress_table() -> &'static crate::wrapper::routing::RoutingTable {
                     websocket: None,
                     rate_limit_rps: None,
                     rate_limit_burst: None,
+                    idle_timeout: None,
+                    max_request_body: None,
                 },
             );
         }
@@ -1044,7 +1046,8 @@ fn jwt_signing_key() -> ring::signature::Ed25519KeyPair {
 }
 
 /// The API's token store while fuzzing: a person's deployer token and an
-/// agent's, both stored as the SHA-256 of their plaintext.
+/// agent's with the fault grant, both stored as the SHA-256 of their
+/// plaintext.
 fn bearer_tokens() -> &'static [crate::sesame::types::ApiToken] {
     use crate::sesame::types::{ApiRole, ApiToken, TokenKind, TokenScope};
 
@@ -1056,6 +1059,12 @@ fn bearer_tokens() -> &'static [crate::sesame::types::ApiToken] {
         ]
         .into_iter()
         .map(|(name, plaintext, kind)| ApiToken {
+            // The agent's holds the fault grant (#2845), which only the
+            // fault routes read: it still authenticates read-only.
+            fault_grant: (kind == TokenKind::Agent).then(|| crate::sesame::types::FaultGrant {
+                sponsor: "person".to_string(),
+                sponsor_principal: "token:person".to_string(),
+            }),
             name: name.to_string(),
             token_hash: crate::sesame::token::hash_secret(plaintext)
                 .expect("a fuzz token is shaped like a real one"),

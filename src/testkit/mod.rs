@@ -13,16 +13,19 @@
 //! - [`cases`] — the integration catalogue.
 //! - [`chaos`] — the chaos scenarios, selected by `--chaos`.
 //! - [`bun_binary`] — the Bun binary the runtime tests run as their owner.
+//! - [`ports`] — leased loopback ports for the crate's own tests.
 
 pub mod bench;
 pub mod bun_binary;
 pub mod cases;
 pub mod chaos;
+pub mod conformance;
 pub mod context;
 pub mod deadline;
 pub mod lease;
 pub mod oci;
 pub mod pinned_images;
+pub mod ports;
 pub(crate) mod probe;
 pub mod registry;
 pub mod report;

@@ -73,10 +73,25 @@ pub enum OutputStream {
 }
 
 /// How a streamed command ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExecExit {
     /// The command's exit code, or `None` when a signal killed it.
     pub code: Option<i32>,
+    /// Why the command never started, when the runtime couldn't run it
+    /// (#2830); `code` is then the runtime's, not the command's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_failure: Option<super::StartFailure>,
+}
+
+impl ExecExit {
+    /// A command that ran and exited with `code` (`None`: a signal killed
+    /// it).
+    pub fn exited(code: Option<i32>) -> Self {
+        ExecExit {
+            code,
+            start_failure: None,
+        }
+    }
 }
 
 /// One thing that happened in a session, in order.
@@ -383,9 +398,7 @@ pub(crate) fn spawn_unowned(
         if let Some(group) = group.as_mut() {
             group.disarm();
         }
-        Ok(ExecExit {
-            code: status?.code(),
-        })
+        Ok(ExecExit::exited(status?.code()))
     };
     Ok(spawn_fd_session(local, exit))
 }
@@ -623,9 +636,7 @@ mod tests {
 
     async fn exit_of(mut child: tokio::process::Child) -> io::Result<ExecExit> {
         let status = child.wait().await?;
-        Ok(ExecExit {
-            code: status.code(),
-        })
+        Ok(ExecExit::exited(status.code()))
     }
 
     #[tokio::test]
@@ -643,7 +654,7 @@ mod tests {
         let (stdout, stderr, last) = collect(&mut session).await;
         assert_eq!(stdout, b"out\n");
         assert_eq!(stderr, b"err\n");
-        assert_eq!(last, Some(ExecEvent::Exit(ExecExit { code: Some(7) })));
+        assert_eq!(last, Some(ExecEvent::Exit(ExecExit::exited(Some(7)))));
     }
 
     #[tokio::test]
@@ -662,7 +673,7 @@ mod tests {
         drop(stdin);
         let (stdout, _, last) = collect(&mut session).await;
         assert_eq!(stdout, b"hello world\ndone\n");
-        assert_eq!(last, Some(ExecEvent::Exit(ExecExit { code: Some(0) })));
+        assert_eq!(last, Some(ExecEvent::Exit(ExecExit::exited(Some(0)))));
     }
 
     #[tokio::test]
@@ -692,7 +703,7 @@ mod tests {
         stdin.send(b"more\n".to_vec()).await.unwrap();
         let (stdout, _, last) = collect(&mut session).await;
         assert_eq!(stdout, b"got more\n");
-        assert_eq!(last, Some(ExecEvent::Exit(ExecExit { code: Some(0) })));
+        assert_eq!(last, Some(ExecEvent::Exit(ExecExit::exited(Some(0)))));
     }
 
     #[tokio::test]
@@ -714,7 +725,7 @@ mod tests {
         assert!(text.contains("33 101"), "{text:?}");
         assert!(text.contains("err"), "{text:?}");
         assert!(stderr.is_empty());
-        assert_eq!(last, Some(ExecEvent::Exit(ExecExit { code: Some(0) })));
+        assert_eq!(last, Some(ExecEvent::Exit(ExecExit::exited(Some(0)))));
     }
 
     #[tokio::test]

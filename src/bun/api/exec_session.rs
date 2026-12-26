@@ -28,6 +28,8 @@ pub(crate) const MAX_EXEC_SESSIONS: usize = 16;
 pub(super) enum SessionEnd {
     /// The command exited with this code, or was killed by a signal.
     Exited(Option<i32>),
+    /// The runtime couldn't start the command (#2830).
+    NotStarted(crate::grill::StartFailure),
     /// The client closed the socket or went away.
     ClientGone,
     /// No input or output for [`IDLE_TIMEOUT`].
@@ -43,6 +45,7 @@ impl SessionEnd {
         match self {
             SessionEnd::Exited(Some(code)) => format!("exited with code {code}"),
             SessionEnd::Exited(None) => "killed by a signal".to_string(),
+            SessionEnd::NotStarted(failure) => format!("not started: {}", failure.reason),
             SessionEnd::ClientGone => "client disconnected".to_string(),
             SessionEnd::Idle => format!("idle for {} minutes", IDLE_TIMEOUT.as_secs() / 60),
             SessionEnd::CredentialEnded => "token revoked or expired".to_string(),
@@ -321,7 +324,10 @@ pub(super) async fn run_session(
                         };
                         outgoing = Some(Message::Binary(exec_wire::data_message(stream, &bytes).into()));
                     }
-                    Some(ExecEvent::Exit(exit)) => break SessionEnd::Exited(exit.code),
+                    Some(ExecEvent::Exit(exit)) => break match exit.start_failure {
+                        Some(failure) => SessionEnd::NotStarted(failure),
+                        None => SessionEnd::Exited(exit.code),
+                    },
                     Some(ExecEvent::Failed(reason)) => break SessionEnd::Failed(reason),
                     None => break SessionEnd::Failed("the session ended without an exit".into()),
                 }
@@ -384,6 +390,7 @@ pub(super) async fn run_session(
     drop(events);
     let last = match &end {
         SessionEnd::Exited(code) => Some(ServerControl::Exit { code: *code }),
+        SessionEnd::NotStarted(failure) => Some(ServerControl::NotStarted(failure.clone())),
         SessionEnd::ClientGone => None,
         SessionEnd::CredentialEnded => Some(ServerControl::Error {
             message: crate::sesame::auth::CREDENTIAL_ENDED_MESSAGE.to_string(),

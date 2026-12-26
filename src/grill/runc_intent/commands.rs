@@ -457,6 +457,44 @@ impl IntentCommands {
             .await
     }
 
+    /// Run a command that only reads, such as `runc state` or `nft list`,
+    /// without a durable command record (#2628).
+    ///
+    /// A mutation's record exists so that a crash never leaves one half
+    /// done with nobody knowing it ran: recovery retires it before any
+    /// cleanup. A read leaves nothing to retire. If Bun dies during one, it
+    /// ends on its own and changed nothing, so its record and the 13
+    /// flushes that keep it would protect nothing. It is admitted as a
+    /// mutation is, though, while this generation is owned or drained for
+    /// cleanup, and only once every earlier mutation has retired, so it
+    /// never reads ahead of one. Unlike [`run`](Self::run), it borrows the
+    /// claim: a failed read leaves nothing for recovery to settle.
+    pub async fn query(
+        &self,
+        program: &Path,
+        arguments: &[String],
+        timeout: Duration,
+    ) -> io::Result<CommandOutput> {
+        let record = self
+            .record()
+            .ok_or_else(|| io::Error::other("missing runtime intent"))?;
+        let admitted = match record.phase {
+            IntentPhase::Owned => !record.from_previous_boot().await?,
+            IntentPhase::Retiring => self.drained,
+            IntentPhase::Retired { .. } => false,
+        };
+        if !admitted {
+            return Err(io::Error::other(
+                "runtime query admission is sealed or cleanup is undrained",
+            ));
+        }
+        self.validate_roles().await?;
+        self.await_terminal_commands().await?;
+        crate::grill::command::run_query(program, arguments, timeout)
+            .await
+            .map_err(io::Error::other)
+    }
+
     /// Run a cleanup mutation only after sealing and draining this generation.
     /// Every earlier cleanup command must also have positively retired.
     pub async fn run_cleanup(
@@ -571,6 +609,15 @@ impl IntentCommands {
     /// Persist a discovery hold while retaining exclusive generation authority.
     pub async fn retain_network(mut self, container_index: u16) -> io::Result<Self> {
         self.claim = self.claim.retain_network(container_index).await?;
+        Ok(self)
+    }
+
+    /// Persist the image's stop signal beside the intent (#1309).
+    pub async fn record_image_stop_signal(
+        mut self,
+        signal: crate::grill::stop::StopSignal,
+    ) -> io::Result<Self> {
+        self.claim = self.claim.record_image_stop_signal(signal).await?;
         Ok(self)
     }
 

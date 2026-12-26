@@ -23,6 +23,7 @@
 use std::collections::HashSet;
 
 use super::types::{KetchupError, LogEntry, LogQuery, LogQueryWarning, NodeFailureReason};
+use crate::mustard::state::NodeState;
 
 /// One node's contribution to a fan-out: its id and the entries it returned.
 pub struct NodeLogs {
@@ -46,6 +47,7 @@ impl From<NodeFailure> for LogQueryWarning {
         LogQueryWarning::NodeFailed {
             node_id: failure.node_id,
             reason: failure.reason,
+            suspect: false,
         }
     }
 }
@@ -70,16 +72,44 @@ pub struct FanOutResult {
     pub failures: Vec<NodeFailure>,
 }
 
+/// A gossip member a cluster-wide log query might ask.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryMember {
+    /// The member's node id.
+    pub node_id: String,
+    /// The member's API base URL.
+    pub address: String,
+    /// What gossip last said about it.
+    pub state: NodeState,
+}
+
 /// Which nodes a cluster-wide log query asks, and which it can't reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryTargets {
     /// `(node id, API address)` for every node to ask.
     pub reachable: Vec<(String, String)>,
-    /// Nodes the query should ask but that have no live membership entry.
+    /// The asked nodes gossip marks suspect.
+    pub suspect: HashSet<String>,
+    /// Nodes the query should ask but can't: gossip marks them dead or
+    /// left, or has no entry for them.
     pub unreachable: Vec<NodeFailure>,
 }
 
-/// Pick the nodes a log query fans out to: every live member.
+impl QueryTargets {
+    /// The warning for a node that failed to answer, saying whether gossip
+    /// marked it suspect.
+    pub fn warning(&self, failure: NodeFailure) -> LogQueryWarning {
+        let suspect = self.suspect.contains(&failure.node_id);
+        LogQueryWarning::NodeFailed {
+            node_id: failure.node_id,
+            reason: failure.reason,
+            suspect,
+        }
+    }
+}
+
+/// Pick the nodes a log query fans out to: every member gossip calls alive
+/// or suspect.
 ///
 /// A node stores the lines of the instances it ran, and keeps them after the
 /// app moves on. So an app's history is spread over every node it ever ran
@@ -87,18 +117,35 @@ pub struct QueryTargets {
 /// placed nodes returned whatever those nodes last stored as "the tail",
 /// however old. A node that never ran the app answers with nothing.
 ///
-/// `placed` is where the scheduler runs the app now; a placed node missing
-/// from `members` (every live member as `(node id, API address)`) is
-/// reported unreachable, because its lines are certainly wanted.
-pub fn query_targets(placed: &[String], members: &[(String, String)]) -> QueryTargets {
+/// `placed` is where the scheduler runs the app now; a placed node that
+/// isn't asked is reported unreachable, because its lines are certainly
+/// wanted.
+pub fn query_targets(placed: &[String], members: &[QueryMember]) -> QueryTargets {
+    let asked: Vec<&QueryMember> = members
+        .iter()
+        .filter(|member| matches!(member.state, NodeState::Alive | NodeState::Suspect))
+        .collect();
     QueryTargets {
-        reachable: members.to_vec(),
+        reachable: asked
+            .iter()
+            .map(|member| (member.node_id.clone(), member.address.clone()))
+            .collect(),
+        suspect: asked
+            .iter()
+            .filter(|member| member.state == NodeState::Suspect)
+            .map(|member| member.node_id.clone())
+            .collect(),
         unreachable: placed
             .iter()
-            .filter(|node| !members.iter().any(|(id, _)| id == *node))
+            .filter(|node| !asked.iter().any(|member| &member.node_id == *node))
             .map(|node| NodeFailure {
                 node_id: node.clone(),
-                reason: NodeFailureReason::NotInMembership,
+                reason: match members.iter().find(|member| &member.node_id == node) {
+                    Some(member) => NodeFailureReason::MemberDown {
+                        state: member.state,
+                    },
+                    None => NodeFailureReason::NotInMembership,
+                },
             })
             .collect(),
     }
@@ -410,8 +457,10 @@ mod tests {
     async fn node_deadline_includes_a_stalled_response_body() {
         let (url, _ready, mut server) = stalled_body_server().await;
         let client = reqwest::Client::new();
+        // The body never finishes, so a query the node deadline didn't bound
+        // never returns: the outer bound only catches that hang (#2955).
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(30),
             fan_out_query(
                 &log_query(None),
                 &[("stalled".into(), url)],
@@ -446,23 +495,31 @@ mod tests {
             )
             .await
         });
-        tokio::time::timeout(std::time::Duration::from_secs(2), ready)
+        // Hang guards: the headers arrive and the socket closes, or never
+        // do (#2955).
+        tokio::time::timeout(std::time::Duration::from_secs(30), ready)
             .await
             .unwrap()
             .unwrap();
         task.abort();
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));
-        let closed = tokio::time::timeout(std::time::Duration::from_secs(2), &mut server).await;
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(30), &mut server).await;
         server.abort();
         closed
             .expect("cancelled query left a detached request")
             .unwrap();
     }
 
-    fn members(ids: &[&str]) -> Vec<(String, String)> {
-        ids.iter()
-            .map(|id| (id.to_string(), format!("https://{id}:9117")))
-            .collect()
+    fn members(ids: &[&str]) -> Vec<QueryMember> {
+        ids.iter().map(|id| member(id, NodeState::Alive)).collect()
+    }
+
+    fn member(id: &str, state: NodeState) -> QueryMember {
+        QueryMember {
+            node_id: id.to_string(),
+            address: format!("https://{id}:9117"),
+            state,
+        }
     }
 
     fn reachable_ids(targets: &QueryTargets) -> Vec<&str> {
@@ -505,6 +562,94 @@ mod tests {
                 node_id: "n4".to_string(),
                 reason: NodeFailureReason::NotInMembership,
             }]
+        );
+    }
+
+    /// #2926: a node gossip marked suspect for a moment, 1 s after a fault
+    /// window closed, was left out, and `relish logs --tail` returned another
+    /// node's half-hour-old lines as the tail. A suspect node usually
+    /// answers, so it's asked; the per-node deadline bounds the cost when it
+    /// doesn't.
+    #[test]
+    fn a_suspect_member_is_still_asked() {
+        let targets = query_targets(
+            &["n2".to_string()],
+            &[
+                member("n1", NodeState::Alive),
+                member("n2", NodeState::Suspect),
+            ],
+        );
+        assert_eq!(reachable_ids(&targets), vec!["n1", "n2"]);
+        assert!(targets.unreachable.is_empty());
+        assert_eq!(targets.suspect, HashSet::from(["n2".to_string()]));
+    }
+
+    /// A dead or departed member isn't asked, and a placed one is named
+    /// with the state gossip gives it, not as missing from the table.
+    #[test]
+    fn a_placed_dead_or_departed_member_is_named_with_its_state() {
+        let targets = query_targets(
+            &["n2".to_string(), "n3".to_string(), "n4".to_string()],
+            &[
+                member("n1", NodeState::Alive),
+                member("n2", NodeState::Dead),
+                member("n3", NodeState::Left),
+            ],
+        );
+        assert_eq!(reachable_ids(&targets), vec!["n1"]);
+        assert_eq!(
+            targets.unreachable,
+            vec![
+                NodeFailure {
+                    node_id: "n2".to_string(),
+                    reason: NodeFailureReason::MemberDown {
+                        state: NodeState::Dead
+                    },
+                },
+                NodeFailure {
+                    node_id: "n3".to_string(),
+                    reason: NodeFailureReason::MemberDown {
+                        state: NodeState::Left
+                    },
+                },
+                NodeFailure {
+                    node_id: "n4".to_string(),
+                    reason: NodeFailureReason::NotInMembership,
+                },
+            ]
+        );
+    }
+
+    /// A suspect node that fails to answer is flagged as suspect in its
+    /// warning; an alive one isn't.
+    #[test]
+    fn a_failure_warning_says_whether_gossip_suspected_the_node() {
+        let targets = query_targets(
+            &[],
+            &[
+                member("n1", NodeState::Alive),
+                member("n2", NodeState::Suspect),
+            ],
+        );
+        let timed_out = |node: &str| NodeFailure {
+            node_id: node.to_string(),
+            reason: NodeFailureReason::TimedOut { after_ms: 10_000 },
+        };
+        assert_eq!(
+            targets.warning(timed_out("n2")),
+            LogQueryWarning::NodeFailed {
+                node_id: "n2".to_string(),
+                reason: NodeFailureReason::TimedOut { after_ms: 10_000 },
+                suspect: true,
+            }
+        );
+        assert_eq!(
+            targets.warning(timed_out("n1")),
+            LogQueryWarning::NodeFailed {
+                node_id: "n1".to_string(),
+                reason: NodeFailureReason::TimedOut { after_ms: 10_000 },
+                suspect: false,
+            }
         );
     }
 
@@ -779,8 +924,10 @@ mod tests {
     /// a silent empty success (OBS6).
     #[tokio::test]
     async fn unreachable_node_is_a_partial_failure() {
+        // Generous timeouts: the refusal is immediate, and 200-500 ms turned
+        // a busy host's slow refusal into a timeout instead (#2955).
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(200))
+            .timeout(Duration::from_secs(10))
             .build()
             .unwrap();
         // Port 1 on loopback refuses connections immediately.
@@ -790,7 +937,7 @@ mod tests {
             &log_query(None),
             &nodes,
             &client,
-            Duration::from_millis(500),
+            Duration::from_secs(20),
             None,
         )
         .await

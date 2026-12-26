@@ -35,6 +35,12 @@ impl CheckKind {
     }
 }
 
+/// Checks whose OK row is a note worth reading rather than a bare pass, so
+/// the default table shows it. `runc` gives a row only for a runc the exec
+/// helper has to work around (#2897), and `cordons` only for a cordoned
+/// node (#656).
+pub const NOTE_CHECKS: &[&str] = &["runc", "health", "cordons"];
+
 /// Every check, in the order `wtf` runs them.
 pub const CHECKS: &[CheckKind] = &[
     CheckKind {
@@ -78,6 +84,18 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "appliance",
     },
     CheckKind {
+        id: "runc",
+        findings: &[],
+        sources: &[],
+        tests: "Reads the runc version each node reports. A runc that can miss a fast \
+                `runc exec` command's exit (1.3.0 to 1.3.5 and 1.4.0 to 1.4.1, runc#5208) \
+                gives an OK row that says so and names the releases that fix it: the exec \
+                helper answers for a missed exit, so nothing needs doing now. Nodes on any \
+                other runc, or none, give no row.",
+        docs: "07_diagnostics.md#a-runc-that-loses-exec-exits",
+        manual: "diagnostics",
+    },
+    CheckKind {
         id: "council",
         findings: &[
             "council-recovery-split",
@@ -113,6 +131,31 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "chaos",
     },
     CheckKind {
+        id: "cordons",
+        findings: &[
+            "drain-blocked",
+            "drain-timed-out",
+            "drain-forced-stops",
+            "drain-move-unfinished",
+            "drain-move-released",
+            "drain-move-stuck",
+        ],
+        sources: &["cordons"],
+        tests: "Asks the leader which nodes the cordon record holds, with every reason \
+                (an operator, a drain, a bun upgrade, an OS rollout, a node-drain fault) \
+                and who set it, and reads each draining node's drain as `relish drain \
+                status` does. A cordon by itself, a drain still moving work and a drained \
+                node each give an OK row that says so. A drain with workloads that can't \
+                move, a drain past its timeout with work left, and a forced drain holding \
+                replicas stopped are warnings. A drain names each cold move it waits on \
+                with its target and phase, or why it has no move yet; one that needs recovery, or sat in a phase \
+                past the leader's deadline, is a warning, and so is a released move that \
+                left what may be a replica's last good copy on the node. With no node \
+                cordoned there's no row.",
+        docs: "12_operations.md#taking-a-node-out-of-service",
+        manual: "operations",
+    },
+    CheckKind {
         id: "disks",
         findings: &["disk-high"],
         sources: &["disks"],
@@ -144,6 +187,29 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "images-and-volumes",
     },
     CheckKind {
+        id: "volumes",
+        findings: &["volume-orphaned"],
+        sources: &["orphan_volumes"],
+        tests: "Lists every node's managed volumes and asks the desired state which app \
+                still claims each. A volume whose app was deleted, no longer declares it, or \
+                keeps its volume on another node now holds disk until someone removes it, so \
+                each is a warning naming its node, size and the command that removes it.",
+        docs: "11_images-and-volumes.md#removing-a-volume",
+        manual: "images-and-volumes",
+    },
+    CheckKind {
+        id: "move-fence",
+        findings: &["move-fence-blocked"],
+        sources: &["move_fence"],
+        tests: "Asks every node whether its move fence keeps its placement reconciler from \
+                acting. A fence it can't read stops the node acting on any placement, which \
+                is critical; answers that name a council the fence has left are skipped for \
+                about a minute before the node follows that council, which is a warning. \
+                With no fence in the way there's no row.",
+        docs: "12_operations.md#moving-a-replica-to-another-node",
+        manual: "operations",
+    },
+    CheckKind {
         id: "certificates",
         findings: &["cert-expired", "cert-expiring"],
         sources: &["certificates", "certificate_rotation"],
@@ -160,13 +226,16 @@ pub const CHECKS: &[CheckKind] = &[
             "registry-lost-images",
             "registry-needs-mtls",
             "registry-redundancy",
+            "api-listen-misses-advertise",
         ],
         sources: &["registry"],
         tests: "Asks every node's Pickle registry whether it's listening, reaches its peers \
                 and holds enough copies of each layer. An image with a layer no live node \
                 holds is critical; a plaintext cluster, a registry that's down or \
                 unreachable, or layers below `[images] redundancy` is a warning. On a \
-                one-node cluster one copy is all there can be, so that row stays OK.",
+                one-node cluster one copy is all there can be, so that row stays OK. A \
+                node whose API listener misses its advertise address is a warning too: \
+                the registry's own replication calls the API there.",
         docs: "11_images-and-volumes.md#image-durability-and-cleanup",
         manual: "images-and-volumes",
     },
@@ -201,6 +270,45 @@ pub const CHECKS: &[CheckKind] = &[
                 eBPF hooks and runtime can keep them apart. With two or more namespaces, a \
                 node that can't is a warning; with one there's nothing to keep apart.",
         docs: "03_networking.md#who-may-connect",
+        manual: "networking",
+    },
+    CheckKind {
+        id: "acme",
+        findings: &[
+            "acme-no-account",
+            "acme-no-certificate",
+            "acme-renewal-overdue",
+            "acme-expiring",
+        ],
+        sources: &["acme"],
+        tests: "Reads the cluster's ACME state from any node. An account the leader can't \
+                create or open is critical. A `tls = \"acme\"` host with \
+                no certificate whose last order failed is critical, and so is a \
+                certificate with seven days or less left. One that passed its renewal \
+                point a third of its remaining life ago is a warning. Without `acme` \
+                routes there's no row.",
+        docs: "03_networking.md#ingress",
+        manual: "networking",
+    },
+    CheckKind {
+        id: "addresses",
+        findings: &[
+            "address-unheld",
+            "address-conflict",
+            "address-intruder",
+            "address-unreachable",
+        ],
+        sources: &["addresses"],
+        tests: "Reads the cluster's failover addresses from the leader. An address no node \
+                holds is critical, with the leader's reason: no eligible node (each node's \
+                own reason, such as a rootless Bun or no interface on the segment), or \
+                another device answering for it, named by its MAC. Every 30 s each other \
+                ingress node probes a held address and sends it a plain HTTP request: a \
+                device other than the holder answering the probe is critical and named \
+                (`address-intruder`), \
+                and an address no node's request reaches is critical (a warning when \
+                only some can't). Without addresses there's no row.",
+        docs: "03_networking.md#an-address-that-moves",
         manual: "networking",
     },
     CheckKind {
@@ -253,6 +361,18 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "diagnostics",
     },
     CheckKind {
+        id: "orphaned-workloads",
+        findings: &["orphaned-workload-refused"],
+        sources: &["orphan_refusals"],
+        tests: "Reads every node's `orphaned-workload` events (the same ones `relish events` \
+                shows). A host workload whose process owner died and that Bun refused to \
+                stop is critical, until a later event on that node names the instance \
+                again: a kill, or a restart after someone stopped it by hand. The finding \
+                names the node, the reason and the process group to kill.",
+        docs: "07_diagnostics.md#every-finding",
+        manual: "diagnostics",
+    },
+    CheckKind {
         id: "services",
         findings: &["no-backends"],
         sources: &["services"],
@@ -266,6 +386,8 @@ pub const CHECKS: &[CheckKind] = &[
         findings: &[
             "launch-failed",
             "sidecar-refused",
+            "sidecar-crash-loop",
+            "sidecar-down",
             "quota-blocked",
             "volume-home-away",
             "replicas-unknown",
@@ -278,17 +400,50 @@ pub const CHECKS: &[CheckKind] = &[
                 the launch or the volume's home node is away (critical), or the namespace \
                 quota, the scheduler or a lost node left replicas unplaced (warning). \
                 Replicas placed on a suspect or dead node that make up the shortfall \
-                are unknown, not missing: a warning naming the node. A running app whose sidecar the node refused to start again is a warning too.",
+                are unknown, not missing: a warning naming the node. A running app whose sidecar the node refused to start again is a warning too, \
+                and so is one whose sidecar keeps crashing (in backoff or restarting after \
+                three or more restarts).",
         docs: "01_deploy-an-app.md#when-some-replicas-dont-fit",
         manual: "deploy-an-app",
     },
     CheckKind {
+        id: "jobs",
+        findings: &["jobs-waiting-on-nodes"],
+        sources: &["job_waits"],
+        tests: "Asks the leader which job runs wait because every node that could run \
+                them is withheld from new work: not ready, egress enforcement degraded, \
+                retired, or cordoned (by an operator, a drain, a bun upgrade, an OS \
+                rollout or a node-drain fault). Each such run is a warning naming the \
+                nodes and why, with every reason a cordoned node is held for and who set \
+                it. With none there's no row.",
+        docs: "14_batch-jobs.md#runs-waiting-for-a-node",
+        manual: "batch-jobs",
+    },
+    CheckKind {
+        id: "health",
+        findings: &["never-ready", "health-flapping"],
+        sources: &[],
+        tests: "Reads each instance's health phase from its node and the node's \
+                `restart.never_healthy` decisions. An instance given up as never ready \
+                within its `startup_timeout`, and still failed, is a warning; so is one \
+                withdrawn four times in an hour without a restart. One past half its \
+                startup window gives an OK row that says so. With none of those there's no \
+                row.",
+        docs: "07_diagnostics.md#relish-wtf-whats-broken-and-why",
+        manual: "diagnostics",
+    },
+    CheckKind {
         id: "rollouts",
-        findings: &["rollout-failed"],
+        findings: &[
+            "rollout-failed",
+            "rollout-waiting",
+            "rollout-waiting-for-drain",
+        ],
         sources: &[],
         tests: "Reads whether an app's current spec failed to roll out on a node, which \
-                holds its other nodes on the previous spec. Each one is a warning. With \
-                none there's no row.",
+                holds its other nodes on the previous spec, and whether a node out of the \
+                cluster holds a step of an app's rollout (#3082). Each one is a warning. \
+                With none there's no row.",
         docs: "01_deploy-an-app.md#rolling-deploys",
         manual: "deploy-an-app",
     },
@@ -319,6 +474,18 @@ pub const CHECKS: &[CheckKind] = &[
                 its periods over the last 5 minutes, and at every minute for 15, is a \
                 warning: the app wants more CPU than its limit. A CPU autoscaler with \
                 room makes it an OK row instead.",
+        docs: "07_diagnostics.md#every-finding",
+        manual: "diagnostics",
+    },
+    CheckKind {
+        id: "latency",
+        findings: &["latency-knee"],
+        sources: &["latency"],
+        tests: "Reads each instance's stored latency histogram over the last 20 minutes, \
+                adds them up per app minute by minute, and groups the minutes into five \
+                rate bands. A busiest band of 3 minutes or more whose p99 is 3 times the \
+                quieter half's, twice what the extra load explains and at least 100 ms is \
+                a warning: latency takes off at that rate.",
         docs: "07_diagnostics.md#every-finding",
         manual: "diagnostics",
     },

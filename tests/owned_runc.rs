@@ -7,6 +7,8 @@ use std::time::Duration;
 use reliaburger::grill::runc::RuncGrill;
 use reliaburger::grill::{ContainerState, Grill, ImageStore, InstanceId, OciSpec};
 
+#[path = "support/host_lateness.rs"]
+mod host_lateness;
 #[path = "support/runc_residue.rs"]
 mod runc_residue;
 
@@ -111,11 +113,9 @@ fn assert_absent(root: &Path, id: &InstanceId) {
         );
     }
     assert!(!reliaburger::grill::netns::namespace_path(id).exists());
-    assert!(
-        !Path::new("/sys/class/net")
-            .join(reliaburger::grill::netns::host_veth_name(id))
-            .exists()
-    );
+    assert!(!runc_residue::link_exists(
+        &reliaburger::grill::netns::host_veth_name(id)
+    ));
 }
 
 #[tokio::test]
@@ -664,7 +664,7 @@ async fn runc_owned_cancelled_preparation_keeps_its_worker_until_queued_cleanup(
     let ready = root.path().join("prepare-ready");
     let release = root.path().join("release-preparation");
     let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = netns ] && [ \"$2\" = add ]; then\n  touch {}\n  i=0\n  while [ ! -f {} ]; do i=$((i+1)); if [ \"$i\" -gt 1000 ]; then exit 90; fi; sleep 0.02; done\nfi\nexec {} \"$@\"\n",
+        "#!/bin/sh\nif [ \"$1\" = -batch ]; then\n  touch {}\n  i=0\n  while [ ! -f {} ]; do i=$((i+1)); if [ \"$i\" -gt 1000 ]; then exit 90; fi; sleep 0.02; done\nfi\nexec {} \"$@\"\n",
         quote(&ready),
         quote(&release),
         quote(&real_ip)
@@ -825,6 +825,7 @@ async fn following_a_large_capture_after_a_restart_does_not_hold_the_runtime() {
         }
         last
     });
+    let host = host_lateness::HostLateness::start();
     let mut longest_stall = Duration::ZERO;
     let started = std::time::Instant::now();
     while !consumer.is_finished() && started.elapsed() < Duration::from_secs(120) {
@@ -832,6 +833,8 @@ async fn following_a_large_capture_after_a_restart_does_not_hold_the_runtime() {
         tokio::time::sleep(Duration::from_millis(1)).await;
         longest_stall = longest_stall.max(tick.elapsed());
     }
+    let lateness = host.worst();
+    drop(host);
     let last = consumer.await.unwrap();
     stream.abort();
     restarted.kill(&id).await.unwrap();
@@ -843,9 +846,13 @@ async fn following_a_large_capture_after_a_restart_does_not_hold_the_runtime() {
         last.position.unwrap().end_offset,
         LINES * (LINE.len() as u64 + 1)
     );
+    // The bug held the runtime for minutes. A host too busy to run a thread
+    // on time stalls the 1 ms timer too, whatever the replay does, so the
+    // probe's worst stall is added to the second (#2955).
     assert!(
-        longest_stall < Duration::from_secs(1),
-        "replaying the capture held the runtime for {longest_stall:?}"
+        longest_stall < Duration::from_secs(1) + lateness,
+        "replaying the capture held the runtime for {longest_stall:?}, \
+         with the host up to {lateness:?} late"
     );
 }
 
@@ -921,15 +928,27 @@ async fn a_memory_request_smaller_than_runc_init_does_not_hold_the_start() {
     if started.is_ok() {
         wait_file(&root.path().join("shared/started")).await;
     }
+    // Read after the workload has started, so the count covers runc init.
+    let memory_events = std::fs::read_to_string(format!("{host_path}/memory.events"));
     runtime.kill(&id).await.unwrap();
     if Path::new(&host_path).exists() {
         std::fs::remove_dir(&host_path).unwrap();
     }
     assert_absent(root.path(), &id);
     started.unwrap();
-    assert!(took < Duration::from_secs(5), "start took {took:?}");
+    // The kernel's own record of throttling, not a wall-clock guess at it:
+    // a cgroup pushed past `memory.high` counts a `high` event each time
+    // its tasks are throttled into reclaim (#1955, #2801).
+    let memory_events = memory_events.unwrap();
+    let throttled = memory_events
+        .lines()
+        .find_map(|line| line.strip_prefix("high "))
+        .map(|count| count.trim().parse::<u64>().unwrap());
+    assert_eq!(throttled, Some(0), "memory.events: {memory_events}");
     assert_eq!(memory_high.unwrap().trim(), "max");
     assert_eq!(memory_max.unwrap().trim(), (64u64 << 20).to_string());
+    // A hang guard only: the throttling itself is the `high` count above.
+    assert!(took < Duration::from_secs(30), "start took {took:?}");
 }
 
 /// A program runc can't execute fails the start, naming the program. An
@@ -1458,11 +1477,9 @@ async fn actual_host_reboot_preserves_holds_and_retires_original_execution() {
             let reference: reliaburger::grill::runc_intent::NetworkReference =
                 serde_json::from_value(evidence["reference"].clone()).unwrap();
             assert!(!reliaburger::grill::netns::namespace_path(&id).exists());
-            assert!(
-                !Path::new("/sys/class/net")
-                    .join(reliaburger::grill::netns::host_veth_name(&id))
-                    .exists()
-            );
+            assert!(!runc_residue::link_exists(
+                &reliaburger::grill::netns::host_veth_name(&id)
+            ));
             assert!(!Path::new("/sys/fs/cgroup").join(&id.0).exists());
             assert!(
                 root.join("state").join(&id.0).exists(),
@@ -1757,11 +1774,9 @@ async fn runc_a_panicking_test_leaves_no_container_or_network_behind() {
     wait_gone(init).await;
     assert!(!root.exists(), "{} survived the panic", root.display());
     assert!(!reliaburger::grill::netns::namespace_path(&id).exists());
-    assert!(
-        !Path::new("/sys/class/net")
-            .join(reliaburger::grill::netns::host_veth_name(&id))
-            .exists()
-    );
+    assert!(!runc_residue::link_exists(
+        &reliaburger::grill::netns::host_veth_name(&id)
+    ));
     assert!(!routed(address), "{address} is still routed");
 }
 
@@ -2358,13 +2373,9 @@ mod capacity_contract {
                     assert!(
                         !reliaburger::grill::netns::namespace_path(&entry.instance_id).exists()
                     );
-                    assert!(
-                        !Path::new("/sys/class/net")
-                            .join(reliaburger::grill::netns::host_veth_name(
-                                &entry.instance_id
-                            ))
-                            .exists()
-                    );
+                    assert!(!crate::runc_residue::link_exists(
+                        &reliaburger::grill::netns::host_veth_name(&entry.instance_id)
+                    ));
                 }
             })
             .await
@@ -2862,4 +2873,153 @@ async fn a_port_forward_reaches_a_port_inside_a_runc_instances_own_network() {
     runtime.kill(&id).await.unwrap();
     assert_absent(root.path(), &id);
     assert_eq!(answer, "inside-the-instance\nthrough-the-tunnel\n");
+}
+
+/// A spec mounting `source` at `/work` as an approved host path (#2644),
+/// with an allowed prefix and, outside it, a `secret` directory.
+fn host_path_spec(root: &Path, script: &str) -> (OciSpec, std::path::PathBuf) {
+    let base = std::fs::canonicalize(root).unwrap();
+    let source = base.join("allowed/data");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("marker"), "approved").unwrap();
+    std::fs::create_dir_all(base.join("secret")).unwrap();
+    std::fs::write(base.join("secret/marker"), "secret").unwrap();
+    let mut spec = spec(root, script);
+    spec.mounts
+        .retain(|mount| mount.destination != Path::new("/work"));
+    spec.mounts.push(reliaburger::grill::oci::OciMount {
+        destination: "/work".into(),
+        source: Some(source.clone()),
+        mount_type: Some("bind".into()),
+        options: vec!["bind".into(), "rw".into()],
+    });
+    spec.host_path_sources = vec![source.clone()];
+    (spec, source)
+}
+
+/// The race #2644 names: the node approved the host path, and before runc
+/// mounted it, someone who can write under the allowed prefix replaced the
+/// directory with a symlink to somewhere the policy refuses. runc must
+/// never mount the symlink's target; the start fails instead.
+#[tokio::test]
+#[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
+async fn runc_never_mounts_a_host_path_swapped_for_a_symlink_after_the_check() {
+    let root = crate::runc_residue::RuncRoot::new();
+    let id = instance(root.path());
+    let runtime = runtime(root.path());
+    let (specification, source) = host_path_spec(
+        root.path(),
+        "cat /work/marker; echo leaked > /work/written; exit 0",
+    );
+    runtime.create(&id, &specification).await.unwrap();
+    install_fixture(root.path(), &id);
+    let secret = source.parent().unwrap().parent().unwrap().join("secret");
+    std::fs::rename(&source, source.with_extension("moved")).unwrap();
+    std::os::unix::fs::symlink(&secret, &source).unwrap();
+
+    let started = runtime.start(&id).await;
+    if started.is_ok() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while runtime.state(&id).await.unwrap() != ContainerState::Stopped {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let _ = runtime.kill(&id).await;
+
+    assert!(
+        !secret.join("written").exists(),
+        "the container wrote through the swapped symlink"
+    );
+    let error = started.expect_err("a host path that became a symlink fails the start");
+    assert!(error.to_string().contains("symlink"), "{error}");
+    assert_absent(root.path(), &id);
+}
+
+/// The staged mount is the approved directory, readable and writable, and
+/// it stays mounted in the container after the node has detached its
+/// staging point.
+#[tokio::test]
+#[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
+async fn runc_mounts_an_approved_host_path_through_a_staging_point_it_then_detaches() {
+    let root = crate::runc_residue::RuncRoot::new();
+    let id = instance(root.path());
+    let runtime = runtime(root.path());
+    let (specification, source) = host_path_spec(
+        root.path(),
+        "cat /work/marker > /work/read-back; \
+         while [ ! -e /work/ping ]; do /bin/busybox sleep 0.1; done; \
+         cp /work/ping /work/pong; exec /bin/busybox sleep 60",
+    );
+    runtime.create(&id, &specification).await.unwrap();
+    install_fixture(root.path(), &id);
+
+    runtime.start(&id).await.unwrap();
+    let bundle = root.path().join("bundles").join(&id.0);
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(bundle.join("config.json")).unwrap()).unwrap();
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    // Written after the start returned, so after the staging point went.
+    std::fs::write(source.join("ping"), "late").unwrap();
+    wait_file(&source.join("pong")).await;
+    let _ = runtime.kill(&id).await;
+
+    assert_eq!(
+        std::fs::read_to_string(source.join("read-back")).unwrap(),
+        "approved"
+    );
+    assert_eq!(
+        std::fs::read_to_string(source.join("pong")).unwrap(),
+        "late"
+    );
+    let work = config["mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mount| mount["destination"] == "/work")
+        .unwrap();
+    let staged = Path::new(work["source"].as_str().unwrap());
+    assert!(staged.starts_with(bundle.join("host-paths")), "{work}");
+    let staged = std::fs::canonicalize(staged).unwrap();
+    assert!(
+        !mountinfo
+            .lines()
+            .any(|line| line.split_whitespace().nth(4) == staged.to_str()),
+        "the staging point is detached once runc has the container"
+    );
+    assert_absent(root.path(), &id);
+}
+
+/// A launch that died with its staging point still mounted must not let
+/// the bundle's removal descend into the host directory behind it.
+#[tokio::test]
+#[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux or scripts/release/qualify-oci-interruptions.sh"]
+async fn forgetting_a_bundle_detaches_a_leftover_staging_point_before_removing_it() {
+    let root = crate::runc_residue::RuncRoot::new();
+    let id = instance(root.path());
+    let runtime = runtime(root.path());
+    let (specification, source) = host_path_spec(root.path(), "exit 0");
+    runtime.create(&id, &specification).await.unwrap();
+    runtime.kill(&id).await.unwrap();
+    // What a Bun killed between staging and detaching leaves behind.
+    let mountpoint = root.path().join("bundles").join(&id.0).join("host-paths/9");
+    std::fs::create_dir_all(&mountpoint).unwrap();
+    let status = std::process::Command::new("mount")
+        .args(["--bind"])
+        .arg(&source)
+        .arg(&mountpoint)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    runtime.forget_retired(&id).await.unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(source.join("marker")).unwrap(),
+        "approved",
+        "the host directory survived the bundle's removal"
+    );
+    assert!(!root.path().join("bundles").join(&id.0).exists());
 }

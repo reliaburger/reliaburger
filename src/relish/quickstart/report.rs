@@ -5,18 +5,22 @@
 //! run next. `-o json` prints the same facts as one document, so an agent
 //! that ran setup can quote what it built (the nodes, the API, the app, how
 //! to take it down) instead of scraping the progress lines, which go to
-//! standard error then.
+//! standard error then. Over SSH that document is the `relish.agent`
+//! envelope, as the removal's is (#2557): [`SetupData`] is its `data`, and
+//! the report's `next` and `warnings` are the envelope's.
 
 use std::{fmt, net::Ipv4Addr, path::PathBuf};
 
 use super::{
     progress::{StageTiming, Timings},
     security::RootBackupFiles,
+    ssh::HostKey,
     state::Operation,
 };
+use crate::relish::agent::{BuildInfo, CommandName, Envelope, NextStep};
 
 /// Which kind of cluster setup built.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ClusterKind {
     /// Lima VMs on this machine (`--quickstart`).
@@ -26,7 +30,7 @@ pub enum ClusterKind {
 }
 
 /// One node setup built.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct BuiltNode {
     /// The node's name in the cluster.
     pub name: String,
@@ -34,22 +38,17 @@ pub struct BuiltNode {
     pub address: Option<Ipv4Addr>,
     /// The SSH destination setup used, for a cluster built over SSH.
     pub ssh: Option<String>,
-}
-
-/// A command worth running next.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct NextStep {
-    /// The command line.
-    pub run: String,
-    /// What it shows.
-    pub why: String,
+    /// The machine's SSH host key, for a cluster built over SSH: compare a
+    /// newly accepted one with the machine's console (#2557, gap 1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<HostKey>,
 }
 
 /// How to take the cluster down again.
 ///
 /// A tagged enum with one variant, so the JSON keeps its `kind`: an agent
 /// matches `"kind": "command"`, and another kind would be a deliberate change.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Teardown {
     /// One command removes the cluster and its credentials.
@@ -59,9 +58,23 @@ pub enum Teardown {
     },
 }
 
-/// Everything a finished setup built, as `-o json` prints it.
+/// Everything a finished setup built, as `-o json` prints it: the facts,
+/// then what to run next and what to deal with first.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SetupReport {
+    /// What setup built.
+    #[serde(flatten)]
+    pub data: SetupData,
+    /// Commands worth running next. All of them only read.
+    pub next: Vec<NextStep>,
+    /// Things to deal with before the `next` commands work.
+    pub warnings: Vec<String>,
+}
+
+/// What a finished setup built: the report without its `next` and
+/// `warnings`, and over SSH the envelope's `data`.
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
+pub struct SetupData {
     /// The cluster's name.
     pub cluster: String,
     /// Laptop VMs or machines over SSH.
@@ -91,12 +104,8 @@ pub struct SetupReport {
     /// The only copy of the root CA's key and the identity that opens it,
     /// on this machine, to move offline (#709).
     pub root_backup: Option<RootBackupFiles>,
-    /// Commands worth running next. All of them only read.
-    pub next: Vec<NextStep>,
     /// How to take the cluster down.
     pub teardown: Teardown,
-    /// Things to deal with before the `next` commands work.
-    pub warnings: Vec<String>,
 }
 
 /// What a laptop setup knows when it finishes.
@@ -130,15 +139,18 @@ pub struct ServerFacts<'a> {
     pub context: PathBuf,
     /// The security directory to back up.
     pub back_up: PathBuf,
-    /// Why `relish` can't reach the API yet, when it can't.
-    pub unreachable: Option<String>,
+    /// What to deal with first: why `relish` can't reach the API yet, when
+    /// it can't, then anything else setup noticed.
+    pub warnings: Vec<String>,
+    /// Each machine's SSH host key, in `--ssh` order.
+    pub host_keys: Vec<HostKey>,
     /// How to invoke this `relish`.
     pub relish: &'a str,
     /// The root CA backup and its identity.
     pub root_backup: Option<RootBackupFiles>,
 }
 
-fn nodes(operation: &Operation) -> Vec<BuiltNode> {
+fn nodes(operation: &Operation, host_keys: &[HostKey]) -> Vec<BuiltNode> {
     let targets = &operation.state.spec.ssh;
     operation
         .state
@@ -149,6 +161,7 @@ fn nodes(operation: &Operation) -> Vec<BuiltNode> {
             name: node.name.clone(),
             address: node.address,
             ssh: targets.get(index).map(ToString::to_string),
+            host_key: host_keys.get(index).cloned(),
         })
         .collect()
 }
@@ -159,10 +172,12 @@ fn version(operation: &Operation) -> String {
     version.trim_start_matches('v').to_string()
 }
 
+/// A next step; every one setup suggests only reads.
 fn step(run: String, why: &str) -> NextStep {
     NextStep {
         run,
         why: why.to_string(),
+        read_only: true,
     }
 }
 
@@ -172,19 +187,24 @@ impl SetupReport {
         let spec = &facts.operation.state.spec;
         let relish = facts.relish;
         Self {
-            cluster: spec.name.clone(),
-            kind: ClusterKind::Laptop,
-            version: version(facts.operation),
-            seconds: facts.timings.total_seconds,
-            stages: facts.timings.stages(),
-            nodes: nodes(facts.operation),
-            api: facts.api,
-            context: facts.context,
-            app: format!("http://localhost:{}", spec.ingress_port),
-            state_directory: facts.operation.directory.clone(),
-            timings_file: Some(facts.timings_file),
-            back_up: None,
-            root_backup: facts.root_backup,
+            data: SetupData {
+                cluster: spec.name.clone(),
+                kind: ClusterKind::Laptop,
+                version: version(facts.operation),
+                seconds: facts.timings.total_seconds,
+                stages: facts.timings.stages(),
+                nodes: nodes(facts.operation, &[]),
+                api: facts.api,
+                context: facts.context,
+                app: format!("http://localhost:{}", spec.ingress_port),
+                state_directory: facts.operation.directory.clone(),
+                timings_file: Some(facts.timings_file),
+                back_up: None,
+                root_backup: facts.root_backup,
+                teardown: Teardown::Command {
+                    run: format!("{relish} local destroy --name {} --yes", spec.name),
+                },
+            },
             next: vec![
                 step(
                     format!("{relish} manual tour"),
@@ -197,9 +217,6 @@ impl SetupReport {
                     "each VM and its API",
                 ),
             ],
-            teardown: Teardown::Command {
-                run: format!("{relish} local destroy --name {} --yes", spec.name),
-            },
             warnings: Vec::new(),
         }
     }
@@ -214,29 +231,46 @@ impl SetupReport {
             .map(|target| format!("http://{}", target.host))
             .unwrap_or_default();
         Self {
-            cluster: spec.name.clone(),
-            kind: ClusterKind::Servers,
-            version: version(facts.operation),
-            seconds: facts.timings.total_seconds,
-            stages: facts.timings.stages(),
-            nodes: nodes(facts.operation),
-            api: facts.api,
-            context: facts.context,
-            app,
-            state_directory: facts.operation.directory.clone(),
-            timings_file: None,
-            back_up: Some(facts.back_up),
-            root_backup: facts.root_backup,
+            data: SetupData {
+                cluster: spec.name.clone(),
+                kind: ClusterKind::Servers,
+                version: version(facts.operation),
+                seconds: facts.timings.total_seconds,
+                stages: facts.timings.stages(),
+                nodes: nodes(facts.operation, &facts.host_keys),
+                api: facts.api,
+                context: facts.context,
+                app,
+                state_directory: facts.operation.directory.clone(),
+                timings_file: None,
+                back_up: Some(facts.back_up),
+                root_backup: facts.root_backup,
+                teardown: Teardown::Command {
+                    run: super::server_removal::command_line(relish, &spec.name, &spec.ssh),
+                },
+            },
             next: vec![
                 step(format!("{relish} status"), "every app and node"),
                 step(format!("{relish} logs hello"), "the demo app's logs"),
                 step(format!("{relish} wtf"), "anything that needs attention"),
             ],
-            teardown: Teardown::Command {
-                run: super::server_removal::command_line(relish, &spec.name, &spec.ssh),
-            },
-            warnings: facts.unreachable.into_iter().collect(),
+            warnings: facts.warnings,
         }
+    }
+
+    /// The report as the `relish.agent` envelope `setup --ssh -o json`
+    /// prints: [`SetupData`] as `data`, and the report's `next` and
+    /// `warnings` as the envelope's.
+    pub fn into_envelope(self) -> Envelope<SetupData> {
+        let mut envelope =
+            Envelope::answered(CommandName::SetupSsh, BuildInfo::current(), self.data);
+        for step in self.next {
+            envelope = envelope.with_next(step);
+        }
+        for warning in self.warnings {
+            envelope = envelope.with_warning(warning);
+        }
+        envelope
     }
 }
 
@@ -259,28 +293,35 @@ impl SetupReport {
 
 impl fmt::Display for SetupReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "cluster {} ready in {:.1}s", self.cluster, self.seconds)?;
-        writeln!(f, "  app: {}", self.app)?;
+        let data = &self.data;
+        writeln!(f, "cluster {} ready in {:.1}s", data.cluster, data.seconds)?;
+        writeln!(f, "  app: {}", data.app)?;
         for next in &self.next {
             writeln!(f, "  next: {:<36} ({})", next.run, next.why)?;
         }
-        let Teardown::Command { run } = &self.teardown;
+        let Teardown::Command { run } = &data.teardown;
         writeln!(f, "  remove it: {run}")?;
-        if let Some(directory) = &self.back_up {
+        for node in &data.nodes {
+            let (Some(ssh), Some(key)) = (&node.ssh, &node.host_key) else {
+                continue;
+            };
+            writeln!(f, "  {}", key.line(ssh))?;
+        }
+        if let Some(directory) = &data.back_up {
             writeln!(
                 f,
                 "  back up {}: it holds the cluster's master key",
                 directory.display()
             )?;
         }
-        if let Some(root) = &self.root_backup {
+        if let Some(root) = &data.root_backup {
             writeln!(
                 f,
                 "  root CA: only in {}, which {} opens; move both offline, apart from each other",
                 root.backup.display(),
                 root.identity.display()
             )?;
-            if self.kind == ClusterKind::Laptop {
+            if data.kind == ClusterKind::Laptop {
                 writeln!(
                     f,
                     "  (on a laptop cluster the root is offline only in name: this machine \
@@ -381,7 +422,7 @@ mod tests {
         })
     }
 
-    fn servers_report(unreachable: Option<String>) -> SetupReport {
+    fn servers_report(warnings: Vec<String>) -> SetupReport {
         let root = tempfile::tempdir().unwrap();
         let mut operation = operation(
             root.path(),
@@ -395,7 +436,25 @@ mod tests {
             api: Some("https://10.0.0.1:9117".to_string()),
             context: PathBuf::from("/home/me/.reliaburger/context.json"),
             back_up: PathBuf::from("/home/me/.reliaburger/clusters/servers/security"),
-            unreachable,
+            warnings,
+            host_keys: vec![
+                HostKey {
+                    fingerprints: vec![
+                        "SHA256:6addbOnt1wmoU22a0tQG+yNQKb0Rey3yNAOlkmABOac (ED25519)".to_string(),
+                    ],
+                    newly_accepted: true,
+                },
+                HostKey {
+                    fingerprints: vec![
+                        "SHA256:T1XxOa/XjghwiYulCM59lr3MuWBVBkV66URyYCaFj40 (ED25519)".to_string(),
+                    ],
+                    newly_accepted: false,
+                },
+                HostKey {
+                    fingerprints: Vec::new(),
+                    newly_accepted: false,
+                },
+            ],
             relish: "relish",
             root_backup: Some(RootBackupFiles {
                 backup: PathBuf::from(
@@ -426,7 +485,71 @@ mod tests {
 
     #[test]
     fn snapshot_of_a_setup_over_ssh_as_json() {
-        insta::assert_snapshot!(format_output(&servers_report(None), OutputFormat::Json).unwrap());
+        let envelope = servers_report(Vec::new()).into_envelope();
+        let mut json = serde_json::to_value(&envelope).unwrap();
+        // The build changes with every commit; the rest is the contract.
+        json["relish"] = serde_json::json!({"version": "0.0.0"});
+        insta::assert_snapshot!(serde_json::to_string_pretty(&json).unwrap());
+    }
+
+    /// `setup --ssh -o json` is the envelope the agent guide tells agents
+    /// to read: `ok`, `schema`, the report as `data`, and `next` steps that
+    /// say they only read (#2557, gap 3).
+    #[test]
+    fn a_setup_over_ssh_answers_in_the_agent_envelope() {
+        let report = servers_report(vec!["open port 9117".to_string()]);
+        let json = serde_json::to_value(report.into_envelope()).unwrap();
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["schema"], "relish.agent/v2");
+        assert_eq!(json["command"], "setup ssh");
+        assert_eq!(json["data"]["kind"], "servers");
+        assert_eq!(json["data"]["app"], "http://10.0.0.1");
+        assert!(json["data"]["teardown"]["run"].is_string(), "{json}");
+        assert!(json["data"].get("next").is_none(), "{json}");
+        assert_eq!(json["warnings"], serde_json::json!(["open port 9117"]));
+        let next = json["next"].as_array().unwrap();
+        assert!(!next.is_empty());
+        assert!(next.iter().all(|step| step["read_only"] == true), "{json}");
+    }
+
+    /// Each machine's host key fingerprint is in the report, and whether
+    /// this run accepted it, so the human can compare a new one with the
+    /// machine's console (#2557, gap 1).
+    #[test]
+    fn a_setup_over_ssh_lists_each_machines_host_key_and_whether_it_is_new() {
+        let report = servers_report(Vec::new());
+        let json = serde_json::to_value(report.clone().into_envelope()).unwrap();
+        let first = &json["data"]["nodes"][0]["host_key"];
+        assert_eq!(
+            first["fingerprints"],
+            serde_json::json!(["SHA256:6addbOnt1wmoU22a0tQG+yNQKb0Rey3yNAOlkmABOac (ED25519)"])
+        );
+        assert_eq!(first["newly_accepted"], true);
+        assert_eq!(
+            json["data"]["nodes"][1]["host_key"]["newly_accepted"],
+            false
+        );
+
+        let human = report.to_string();
+        assert!(
+            human.contains(
+                "host key of ubuntu@10.0.0.1: SHA256:6addbOnt1wmoU22a0tQG+yNQKb0Rey3yNAOlkmABOac \
+                 (ED25519), accepted now: compare it with the machine's console"
+            ),
+            "{human}"
+        );
+        assert!(
+            human.contains(
+                "host key of ubuntu@10.0.0.2: SHA256:T1XxOa/XjghwiYulCM59lr3MuWBVBkV66URyYCaFj40 \
+                 (ED25519)\n"
+            ),
+            "{human}"
+        );
+        assert!(
+            human.contains("host key of ubuntu@10.0.0.3:2222: not recorded\n"),
+            "{human}"
+        );
+        assert!(!laptop_report().to_string().contains("host key"));
     }
 
     #[test]
@@ -440,7 +563,7 @@ mod tests {
     /// to move offline, and a laptop setup says that's only nominal there.
     #[test]
     fn setup_says_where_the_root_backup_is_and_to_move_it_offline() {
-        let servers = servers_report(None).to_string();
+        let servers = servers_report(Vec::new()).to_string();
         assert!(servers.contains("root-ca-backup.age"), "{servers}");
         assert!(
             servers.contains("root-fedcba9876543210.age-identity"),
@@ -457,18 +580,23 @@ mod tests {
     fn a_laptop_cluster_is_removed_by_one_command() {
         let report = laptop_report();
         assert_eq!(
-            report.teardown,
+            report.data.teardown,
             Teardown::Command {
                 run: "relish local destroy --name laptop --yes".to_string()
             }
         );
-        assert!(report.back_up.is_none());
+        assert!(report.data.back_up.is_none());
     }
 
     #[test]
     fn a_cluster_over_ssh_names_its_machines_and_what_to_back_up() {
-        let report = servers_report(None);
-        let ssh: Vec<_> = report.nodes.iter().map(|node| node.ssh.clone()).collect();
+        let report = servers_report(Vec::new());
+        let ssh: Vec<_> = report
+            .data
+            .nodes
+            .iter()
+            .map(|node| node.ssh.clone())
+            .collect();
         assert_eq!(
             ssh,
             [
@@ -477,16 +605,16 @@ mod tests {
                 Some("ubuntu@10.0.0.3:2222".to_string()),
             ]
         );
-        assert_eq!(report.app, "http://10.0.0.1");
+        assert_eq!(report.data.app, "http://10.0.0.1");
     }
 
     /// #2574: a cluster over SSH comes off its machines with one command,
     /// which names them all, as the laptop's does its VMs.
     #[test]
     fn a_cluster_over_ssh_is_removed_by_one_command_naming_its_machines() {
-        let report = servers_report(None);
+        let report = servers_report(Vec::new());
         assert_eq!(
-            report.teardown,
+            report.data.teardown,
             Teardown::Command {
                 run: "relish setup --ssh ubuntu@10.0.0.1,ubuntu@10.0.0.2,ubuntu@10.0.0.3:2222 \
                       --name servers --remove --yes"
@@ -585,7 +713,10 @@ mod tests {
     #[test]
     fn the_playbook_names_only_fields_both_setups_report() {
         let named = fields_the_playbook_names();
-        for (shape, report) in [("laptop", laptop_report()), ("ssh", servers_report(None))] {
+        for (shape, report) in [
+            ("laptop", laptop_report()),
+            ("ssh", servers_report(Vec::new())),
+        ] {
             let reported = json_fields(&report);
             let missing: Vec<_> = named.difference(&reported).collect();
             assert!(
@@ -605,7 +736,10 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         assert!(named.is_disjoint(&unnamed), "{named:?} {unnamed:?}");
-        for (shape, report) in [("laptop", laptop_report()), ("ssh", servers_report(None))] {
+        for (shape, report) in [
+            ("laptop", laptop_report()),
+            ("ssh", servers_report(Vec::new())),
+        ] {
             let unaccounted: Vec<_> = json_fields(&report)
                 .into_iter()
                 .filter(|field| !named.contains(field) && !unnamed.contains(field))
@@ -622,8 +756,8 @@ mod tests {
     /// chapter of manual steps.
     #[test]
     fn the_playbook_quotes_the_teardown_command_for_both_kinds() {
-        for report in [laptop_report(), servers_report(None)] {
-            let Teardown::Command { run } = report.teardown;
+        for report in [laptop_report(), servers_report(Vec::new())] {
+            let Teardown::Command { run } = report.data.teardown;
             assert!(run.ends_with(" --yes"), "{run}");
         }
         let playbook = playbook();
@@ -643,7 +777,7 @@ mod tests {
 
     #[test]
     fn an_unreachable_api_is_the_last_thing_people_read() {
-        let text = servers_report(Some("open port 9117".to_string())).to_string();
+        let text = servers_report(vec!["open port 9117".to_string()]).to_string();
         assert!(text.ends_with("\nwarning: open port 9117\n"), "{text}");
         assert!(text.contains("back up /home/me/.reliaburger/clusters/servers/security"));
     }

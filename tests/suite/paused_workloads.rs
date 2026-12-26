@@ -102,6 +102,32 @@ fn is_stopped(pid: u32) -> bool {
         .starts_with('T')
 }
 
+/// Wait until `pid` runs `command`, as `ps` names it.
+///
+/// A workload that touches its ready file and then `exec`s is still in the
+/// middle of that `exec` when the test sees the file. macOS drops a SIGSTOP
+/// that lands there: the process comes out of the `exec` running, and the
+/// pause never takes (#3126). Pausing only once the `exec` is done keeps
+/// the test about the runtime, not about that race.
+async fn wait_until_running(pid: u32, command: &str) {
+    let running = || {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "comm=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .ends_with(command)
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !running() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("pid {pid} never ran {command}"));
+}
+
 /// Wait until `ps` reports `pid` as `stopped`, then give the owner time to
 /// see it.
 ///
@@ -147,12 +173,13 @@ fn gone(pid: u32) -> bool {
 
 #[tokio::test]
 async fn a_paused_then_resumed_workload_keeps_its_evidence_and_stops() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = crate::root_processes::tempdir_in("/tmp");
     let ready = dir.path().join("ready");
     let grill = runtime(&dir.path().join("owners"));
     let id = InstanceId("gym-staging__paused-0".into());
     let script = format!("touch {}; exec sleep 300", ready.display());
     let pid = started(&grill, &id, &script, &ready).await;
+    wait_until_running(pid, "sleep").await;
 
     pause_process(pid as i32).unwrap();
     wait_until_stopped(pid, true).await;
@@ -179,7 +206,7 @@ async fn a_paused_then_resumed_workload_keeps_its_evidence_and_stops() {
 /// cleared, nor fall back on the force-kill.
 #[tokio::test]
 async fn a_still_paused_workload_takes_its_stop_signal_at_once() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = crate::root_processes::tempdir_in("/tmp");
     let (log, ready) = (dir.path().join("log"), dir.path().join("ready"));
     let grill = runtime(&dir.path().join("owners"));
     let id = InstanceId("gym-staging__paused-stop-0".into());

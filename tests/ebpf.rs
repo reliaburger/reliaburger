@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use reliaburger::onion::ebpf::loader::OnionEbpf;
 use reliaburger::onion::ebpf::maps::BpfServiceMap;
+use reliaburger::onion::kernel_owners;
 use reliaburger::onion::service_id::ServiceId;
 use reliaburger::onion::service_map::ServiceMap;
 use reliaburger::onion::types::BackendInstance;
@@ -861,8 +862,10 @@ async fn agent_deploy_populates_backend_map() {
     // Let the instance reach Running and register its backend.
     let vip = VirtualIP::from_service_id(&ServiceId::new("default", name.as_str()));
     let bpf = BpfServiceMap::new();
+    // A hang guard, not a budget: deploy, health and publish take about a
+    // second, but a busy host can stretch them many times over (#2955).
     let populated = {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut ok = false;
         while tokio::time::Instant::now() < deadline {
             let has_backend = {
@@ -919,11 +922,9 @@ async fn a_host_apps_vip_reaches_the_port_it_listens_on() {
     let agent_task = tokio::spawn(async move { agent.run().await });
     let _tasks = TestTasks::new(shutdown.clone(), vec![agent_task]);
 
-    let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Leased, not from `bind(0)`: the app binds this port later, and a
+    // released port can be another process's by then (#3030).
+    let port = reliaburger::testkit::ports::reserve_port_block(1).unwrap();
     // `timeout` ends the app on its own: Bun's shutdown leaves host
     // workloads running for the next Bun to adopt.
     let config = Config::parse(&format!(
@@ -1066,11 +1067,9 @@ async fn a_container_reaches_a_same_node_host_app_through_its_vip() {
     let agent_task = tokio::spawn(async move { agent.run().await });
     let _tasks = TestTasks::new(shutdown.clone(), vec![agent_task]);
 
-    let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Leased, not from `bind(0)`: the app binds this port later, and a
+    // released port can be another process's by then (#3030).
+    let port = reliaburger::testkit::ports::reserve_port_block(1).unwrap();
     let config = Config::parse(&format!(
         r#"
         [app.{name}]
@@ -1182,7 +1181,10 @@ async fn agent_drop_fault_refuses_vip_with_eperm() {
     let vip = VirtualIP::from_service_id(&ServiceId::new("default", name.as_str()));
     let bpf = BpfServiceMap::new();
     // Wait for the backend to register so the VIP resolves to a real entry.
-    for _ in 0..25 {
+    // Without one, the control below proves nothing, so a wait that runs out
+    // fails here rather than carrying on with half a setup (#2955).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
         let has = {
             let mut e = ebpf.lock().await;
             bpf.read_backends(&mut e, vip, service_port)
@@ -1192,6 +1194,10 @@ async fn agent_drop_fault_refuses_vip_with_eperm() {
         if has {
             break;
         }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the agent never mirrored the faulty app's backend into backend_map"
+        );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
@@ -1214,6 +1220,7 @@ async fn agent_drop_fault_refuses_vip_with_eperm() {
             replica_evidence: None,
             injection: None,
             request: FaultRequest {
+                author: None,
                 workload: Default::default(),
                 task_index: None,
                 fault_type: FaultType::Drop { probability: 100 },
@@ -1435,6 +1442,7 @@ async fn partition_answers_only_once_every_source_instance_is_covered() {
             replica_evidence: None,
             injection: None,
             request: FaultRequest {
+                author: None,
                 workload: Default::default(),
                 task_index: None,
                 fault_type: FaultType::Partition {
@@ -1576,6 +1584,7 @@ async fn partition_from_an_array_attempt_blocks_its_cgroup() {
             replica_evidence: None,
             injection: None,
             request: FaultRequest {
+                author: None,
                 workload: Default::default(),
                 task_index: None,
                 fault_type: FaultType::Partition {
@@ -1718,6 +1727,63 @@ async fn egress_denied_by_default_allowed_when_listed() {
 
     egress::delete_cgroup_egress_state(&mut ebpf.bpf, cgroup_id).expect("scrub");
     ebpf.detach().unwrap();
+}
+
+/// #2685: an egress allowlist covers real addresses, not service VIPs. A
+/// caller whose allowlist names nothing still reaches a service in its own
+/// namespace through the VIP (isolation decides that path), but not the same
+/// backend at its real address. The manual and Chapter 10 promise both.
+#[tokio::test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn egress_allowlist_exempts_vips_but_not_the_backends_real_address() {
+    use reliaburger::sesame::{egress, firewall};
+
+    let mut ebpf = load_ebpf();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let backend_port = listener.local_addr().unwrap().port();
+    let mut map = ServiceMap::new();
+    map.register_app("vip-exempt", "shop", 7791, None).unwrap();
+    let service = ServiceId::new("shop", "vip-exempt");
+    map.add_backend(
+        &service,
+        BackendInstance {
+            instance_id: "vip-exempt-0".to_string(),
+            node_ip: Ipv4Addr::LOCALHOST,
+            host_port: backend_port,
+            healthy: true,
+            local: true,
+        },
+    )
+    .unwrap();
+    let entry = map.resolve(&service).unwrap().clone();
+    BpfServiceMap::new()
+        .update_backends_bpf(&mut ebpf, entry.vip, entry.port, &entry)
+        .expect("write backend entry");
+    let vip = SocketAddr::new(entry.vip.0.into(), entry.port);
+    let real = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), backend_port);
+
+    // A caller in the service's namespace whose allowlist is empty: the
+    // enforcement flag with no allow entries denies every real address.
+    let probe = ProbeCgroup::new("egress-vip-exempt");
+    firewall::write_cgroup_namespace_entry(&mut ebpf.bpf, probe.id, entry.namespace_id).unwrap();
+    egress::set_egress_enforced(&mut ebpf.bpf, probe.id).expect("enable egress enforcement");
+    assert_runner_cgroup_unrestricted(real);
+
+    let through_vip = probe.connect(vip);
+    let to_real_address = probe.connect(real);
+
+    egress::delete_cgroup_egress_state(&mut ebpf.bpf, probe.id).expect("scrub egress");
+    firewall::delete_cgroup_firewall_state(&mut ebpf.bpf, probe.id).unwrap();
+    ebpf.detach().unwrap();
+
+    assert!(
+        through_vip.is_ok(),
+        "the VIP should bypass the egress allowlist: {through_vip:?}"
+    );
+    assert!(
+        denied(&to_real_address),
+        "the backend's real address should meet the allowlist and be denied, got {to_real_address:?}"
+    );
 }
 
 /// NET6: clearing a cgroup's egress must delete its allow entries, not just
@@ -2676,6 +2742,151 @@ async fn exec_workload_is_held_to_its_namespace() {
     );
 }
 
+/// Kills whatever still runs in an app's first instance cgroup when the
+/// test ends, pass or fail, before [`AppCgroups`] removes the directories.
+struct KillInstanceCgroup(std::path::PathBuf);
+
+impl Drop for KillInstanceCgroup {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.0.join("cgroup.kill"), "1");
+        for _ in 0..200 {
+            let populated = std::fs::read_to_string(self.0.join("cgroup.procs"))
+                .is_ok_and(|members| !members.trim().is_empty());
+            if !populated {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// #3202: a host app on a rootful cgroup v2 node with eBPF runs in its own
+/// cgroup, which the agent binds to its namespace before start. A Bun
+/// restart then refused that binding, because the process runtime reported
+/// no workload cgroup to match it ("original runtime cgroup identity is
+/// unavailable"): adoption killed the app and Bun exited. The V02 soak hit
+/// it on every Bun restart of the node running its controller lane. This
+/// runs the runtime pair production runs, with a real owned host process:
+/// the restarted agent adopts the app and its process lives on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn a_restarted_agent_adopts_a_live_host_app_bound_to_its_namespace() {
+    use reliaburger::bun::agent::{AgentCommand, ApplyEvent};
+    use reliaburger::config::Config;
+    use reliaburger::grill::mixed::MixedGrill;
+    use reliaburger::grill::mock::MockGrill;
+    use reliaburger::grill::port::PortAllocator;
+    use reliaburger::grill::process::ProcessGrill;
+    use reliaburger::grill::records::RuntimeKind;
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, mpsc};
+
+    let ebpf = Arc::new(Mutex::new(load_ebpf()));
+    let root = tempfile::tempdir().unwrap();
+    let instances = root.path().join("instances");
+    std::fs::create_dir(&instances).unwrap();
+    let volumes = TestVolumes::new();
+    let name = root_app_name("hostrestart", volumes.path());
+    let _cgroups = AppCgroups::new("default", &name);
+    let _workload =
+        KillInstanceCgroup(reliaburger::grill::cgroup::cgroup_path("default", &name, 0));
+    // The pair `bun` builds on a rootful node: runc for images, the owned
+    // process runtime for host apps, and the routes between them.
+    let runtime = || async {
+        let image = MockGrill::new();
+        image.set_runtime_kind(RuntimeKind::Runc);
+        image.set_launch_inventory(vec![]).await;
+        MixedGrill::new(
+            image,
+            ProcessGrill::with_owner(instances.clone(), env!("CARGO_BIN_EXE_bun").into()),
+            instances.join("runtime-routes"),
+        )
+    };
+    let (commands, receiver) = mpsc::channel(64);
+    let mut agent = test_agent(
+        runtime().await,
+        PortAllocator::new(43600, 43700),
+        receiver,
+        CancellationToken::new(),
+        volumes.path(),
+    );
+    agent.set_records_dir(instances.clone());
+    agent.set_onion_ebpf(Arc::clone(&ebpf)).await;
+    let task = tokio::spawn(async move { agent.run().await });
+
+    let pid_file = root.path().join("pid");
+    let config = Config::parse(&format!(
+        "[app.{name}]\nscript = \"echo $$ > {}; exec sleep 600\"\n",
+        pid_file.display()
+    ))
+    .unwrap();
+    let (events, mut results) = mpsc::channel(64);
+    commands
+        .send(AgentCommand::Deploy { config, events })
+        .await
+        .unwrap();
+    while let Some(event) = results.recv().await {
+        assert!(!matches!(event, ApplyEvent::Error { .. }), "{event:?}");
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let pid: i32 = loop {
+        let text = std::fs::read_to_string(&pid_file).unwrap_or_default();
+        if text.ends_with('\n') {
+            break text.trim().parse().unwrap();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the host app never started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let alive = |pid: i32| nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+    // The binding adoption has to match was recorded.
+    let bound = instances.join("egress-owners.checkpoint").exists();
+
+    // Bun goes away without stopping its workloads, as a crash, a SIGKILL
+    // or an in-place upgrade leaves them.
+    task.abort();
+    let _ = task.await;
+    let shutdown = CancellationToken::new();
+    let (commands, receiver) = mpsc::channel(64);
+    let mut restored = test_agent(
+        runtime().await,
+        PortAllocator::new(43600, 43700),
+        receiver,
+        shutdown.clone(),
+        volumes.path(),
+    );
+    restored.set_records_dir(instances.clone());
+    restored.set_onion_ebpf(Arc::clone(&ebpf)).await;
+    let adopted = restored.adopt_recorded_instances().await;
+    let survived = alive(pid);
+
+    // Stop the app through the restored agent, so no owned process
+    // outlives the test.
+    let task = tokio::spawn(async move { restored.run().await });
+    let _tasks = TestTasks::new(shutdown.clone(), vec![task]);
+    let (response, stopped) = tokio::sync::oneshot::channel();
+    commands
+        .send(AgentCommand::Stop {
+            app_name: name.clone(),
+            namespace: "default".into(),
+            response,
+        })
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(30), stopped).await;
+    shutdown.cancel();
+
+    assert!(bound, "the host app's namespace binding was never recorded");
+    assert_eq!(
+        adopted.map_err(|error| error.to_string()),
+        Ok(1),
+        "the restarted agent refused the live host app"
+    );
+    assert!(survived, "adoption killed the host app");
+}
+
 /// #1426: a sidecar runs in a cgroup of its own, beside its app's. The agent
 /// binds it to the app's namespace and grants it the app's `allow_from`, so
 /// a sidecar is refused another namespace, and reaches what its app may.
@@ -2840,6 +3051,332 @@ async fn a_sidecar_is_held_to_its_apps_namespace() {
         reached.is_ok(),
         "a sidecar lost its app's allow_from grant: {reached:?}"
     );
+}
+
+/// #1315: a sidecar runs in a cgroup of its own, so its app's egress
+/// allowlist must bind that cgroup too. The agent makes the sidecar's
+/// cgroup and programs the allowlist on it before the sidecar is created,
+/// and lifts it when the app stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn a_sidecar_is_held_to_its_apps_egress_allowlist() {
+    use reliaburger::bun::agent::AgentCommand;
+    use reliaburger::config::Config;
+    use reliaburger::grill::mock::MockGrill;
+    use reliaburger::grill::port::PortAllocator;
+    use reliaburger::grill::{ContainerState, InstanceId};
+    use reliaburger::sesame::egress;
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, mpsc};
+
+    let ebpf = Arc::new(Mutex::new(load_ebpf()));
+    let volumes = TestVolumes::new();
+    let web = root_app_name("sidecaregress", volumes.path());
+    let _web_cgroups = AppCgroups::new("default", &web);
+    let (_listed, listed) = private_listener(82);
+    let (_unlisted, unlisted) = private_listener(83);
+
+    let grill = MockGrill::new();
+    grill.set_honours_cgroup_path(true);
+    let (cmd_tx, cmd_rx) = mpsc::channel(64);
+    let shutdown = CancellationToken::new();
+    let mut agent = test_agent(
+        grill.clone(),
+        PortAllocator::new(42700, 42800),
+        cmd_rx,
+        shutdown.clone(),
+        volumes.path(),
+    );
+    agent.set_onion_ebpf(Arc::clone(&ebpf)).await;
+    let agent_task = tokio::spawn(async move { agent.run().await });
+    let _tasks = TestTasks::new(shutdown.clone(), vec![agent_task]);
+
+    let config = Config::parse(&format!(
+        r#"
+        [app.{web}]
+        image = "mock:image"
+        command = ["sleep", "600"]
+
+        stop_grace = "4s"
+
+        [app.{web}.egress]
+        allow = ["{listed}"]
+
+        [[app.{web}.sidecar]]
+        name = "proxy"
+        stop_grace = "4s"
+    "#
+    ))
+    .unwrap();
+    let (events, mut event_rx) = mpsc::channel(64);
+    cmd_tx
+        .send(AgentCommand::Deploy { config, events })
+        .await
+        .unwrap();
+    while let Some(event) = event_rx.recv().await {
+        assert!(
+            !matches!(event, reliaburger::bun::agent::ApplyEvent::Error { .. }),
+            "sidecar deploy failed: {event:?}"
+        );
+    }
+
+    // The mock runtime runs nothing, but the agent made the sidecar's
+    // cgroup itself, where runc would start it; a probe connects from it.
+    let sidecar = grill
+        .calls()
+        .into_iter()
+        .find(|(op, id)| op == "create" && id.0.ends_with("__sidecar-proxy"))
+        .map(|(_, id)| id)
+        .expect("the agent never created the sidecar");
+    let path = grill
+        .created_spec(&sidecar)
+        .and_then(|spec| spec.linux.host_cgroup_path())
+        .expect("the sidecar has no cgroup path");
+    assert!(
+        path.exists(),
+        "the agent didn't make the sidecar's cgroup before creating it"
+    );
+    let probe = ProbeCgroup::at(path);
+    let enforced_at_start = {
+        let mut e = ebpf.lock().await;
+        egress::list_enforced_cgroups(&mut e.bpf)
+            .unwrap()
+            .contains(&probe.id)
+    };
+    let reached = probe.connect(listed);
+    let refused = probe.connect(unlisted);
+
+    // #1315 (review): both ignore their signals, so the app stops over its
+    // 4 s grace, then the sidecar over its own 4 s. Throughout, the sidecar
+    // still runs, and its allowlist must hold.
+    let parent = InstanceId(sidecar.0.split("__sidecar-").next().unwrap().to_string());
+    grill.set_ignore_stop(true);
+    grill.set_state(&parent, ContainerState::Running);
+    grill.set_state(&sidecar, ContainerState::Running);
+    let (reply, stopped) = tokio::sync::oneshot::channel();
+    cmd_tx
+        .send(AgentCommand::Stop {
+            app_name: web.clone(),
+            namespace: "default".into(),
+            response: reply,
+        })
+        .await
+        .unwrap();
+    let mut while_stopping = Vec::new();
+    for wait in [3, 3] {
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        let enforced = {
+            let mut e = ebpf.lock().await;
+            egress::list_enforced_cgroups(&mut e.bpf)
+                .unwrap()
+                .contains(&probe.id)
+        };
+        while_stopping.push((enforced, probe.connect(unlisted)));
+    }
+    stopped.await.unwrap().unwrap();
+    let enforced_after_stop = {
+        let mut e = ebpf.lock().await;
+        egress::list_enforced_cgroups(&mut e.bpf)
+            .unwrap()
+            .contains(&probe.id)
+    };
+    shutdown.cancel();
+    {
+        let mut e = ebpf.lock().await;
+        egress::delete_cgroup_egress_state(&mut e.bpf, probe.id).ok();
+        reliaburger::sesame::firewall::delete_cgroup_firewall_state(&mut e.bpf, probe.id).ok();
+    }
+
+    assert!(
+        enforced_at_start,
+        "the sidecar's cgroup wasn't held to the allowlist when it was created"
+    );
+    assert!(
+        reached.is_ok(),
+        "a sidecar couldn't reach what its app's allowlist lists: {reached:?}"
+    );
+    assert!(
+        denied(&refused),
+        "a sidecar reached what its app's allowlist doesn't list: {refused:?}"
+    );
+    assert!(
+        !enforced_after_stop,
+        "the sidecar's allowlist outlived its app"
+    );
+    for (moment, (enforced, attempt)) in ["app stopping", "sidecar stopping"]
+        .iter()
+        .zip(&while_stopping)
+    {
+        assert!(
+            *enforced && denied(attempt),
+            "the sidecar ran without its allowlist while {moment}: {attempt:?}"
+        );
+    }
+}
+
+/// An agent on the mock runtime with the real eBPF programs loaded, and
+/// `config` deployed: its command sender, its shutdown and the runtime.
+async fn sidecar_agent(
+    ebpf: &std::sync::Arc<tokio::sync::Mutex<OnionEbpf>>,
+    volumes: &std::path::Path,
+    honours_cgroup_path: bool,
+    config: reliaburger::config::Config,
+) -> (
+    tokio::sync::mpsc::Sender<reliaburger::bun::agent::AgentCommand>,
+    CancellationToken,
+    reliaburger::grill::mock::MockGrill,
+    TestTasks,
+) {
+    use reliaburger::bun::agent::AgentCommand;
+    let grill = reliaburger::grill::mock::MockGrill::new();
+    grill.set_honours_cgroup_path(honours_cgroup_path);
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(64);
+    let shutdown = CancellationToken::new();
+    let mut agent = test_agent(
+        grill.clone(),
+        reliaburger::grill::port::PortAllocator::new(42700, 42800),
+        cmd_rx,
+        shutdown.clone(),
+        volumes,
+    );
+    agent.set_onion_ebpf(std::sync::Arc::clone(ebpf)).await;
+    let agent_task = tokio::spawn(async move { agent.run().await });
+    let tasks = TestTasks::new(shutdown.clone(), vec![agent_task]);
+    let (events, mut event_rx) = tokio::sync::mpsc::channel(64);
+    cmd_tx
+        .send(AgentCommand::Deploy { config, events })
+        .await
+        .unwrap();
+    while let Some(event) = event_rx.recv().await {
+        assert!(
+            !matches!(event, reliaburger::bun::agent::ApplyEvent::Error { .. }),
+            "sidecar deploy failed: {event:?}"
+        );
+    }
+    (cmd_tx, shutdown, grill, tasks)
+}
+
+/// The id and cgroup path of the sidecar named `name` the agent created.
+fn created_sidecar(
+    grill: &reliaburger::grill::mock::MockGrill,
+    name: &str,
+) -> (reliaburger::grill::InstanceId, PathBuf) {
+    let sidecar = grill
+        .calls()
+        .into_iter()
+        .rev()
+        .find(|(op, id)| op == "create" && id.0.ends_with(&format!("__sidecar-{name}")))
+        .map(|(_, id)| id)
+        .expect("the agent never created the sidecar");
+    let path = grill
+        .created_spec(&sidecar)
+        .and_then(|spec| spec.linux.host_cgroup_path())
+        .expect("the sidecar has no cgroup path");
+    (sidecar, path)
+}
+
+/// #1315 (review): a sidecar restarted alone gets a new cgroup, as runc
+/// gives a new container one, and its app's allowlist binds the new cgroup
+/// before the restart creates the sidecar in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn a_sidecar_restarted_alone_is_held_to_the_allowlist_in_its_new_cgroup() {
+    use reliaburger::grill::ContainerState;
+    use reliaburger::sesame::egress;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let ebpf = Arc::new(Mutex::new(load_ebpf()));
+    let volumes = TestVolumes::new();
+    let web = root_app_name("sidecarrestart", volumes.path());
+    let _cgroups = AppCgroups::new("default", &web);
+    let config = reliaburger::config::Config::parse(&format!(
+        r#"
+        [app.{web}]
+        image = "mock:image"
+        command = ["sleep", "600"]
+        [app.{web}.egress]
+        allow = ["203.0.113.9:443"]
+        [[app.{web}.sidecar]]
+        name = "proxy"
+    "#
+    ))
+    .unwrap();
+    let (_commands, shutdown, grill, _tasks) =
+        sidecar_agent(&ebpf, volumes.path(), true, config).await;
+    let (sidecar, path) = created_sidecar(&grill, "proxy");
+    let first = egress::cgroup_id_of_path(&path).unwrap();
+
+    // It crashes: runc deletes its cgroup with it.
+    std::fs::remove_dir(&path).unwrap();
+    grill.set_state(&sidecar, ContainerState::Stopped);
+    // The restart makes the new cgroup, checkpoints it as the app's and
+    // binds the allowlist to it, and only then creates the sidecar. The new
+    // cgroup alone is no sign the restart got that far: on a loaded host
+    // the checkpoint and the bind can outlast many polls (#3135). So wait
+    // for the restart's create, which comes last.
+    let creates = || {
+        grill
+            .calls()
+            .iter()
+            .filter(|(op, id)| op == "create" && *id == sidecar)
+            .count()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while creates() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    grill.set_state(&sidecar, ContainerState::Running);
+    let created_after = creates();
+    let second = egress::cgroup_id_of_path(&path).filter(|id| *id != first);
+    let enforced = {
+        let mut e = ebpf.lock().await;
+        egress::list_enforced_cgroups(&mut e.bpf).unwrap()
+    };
+    shutdown.cancel();
+    {
+        let mut e = ebpf.lock().await;
+        for cgroup in std::iter::once(first).chain(second) {
+            egress::delete_cgroup_egress_state(&mut e.bpf, cgroup).ok();
+            reliaburger::sesame::firewall::delete_cgroup_firewall_state(&mut e.bpf, cgroup).ok();
+        }
+    }
+    assert!(created_after >= 2, "the sidecar was never restarted");
+    let second = second.expect("the restart never made the sidecar a new cgroup");
+    assert!(
+        enforced.contains(&second),
+        "the restarted sidecar's new cgroup isn't held to the allowlist"
+    );
+}
+
+/// #1315 (review): where the runtime doesn't start a sidecar in the cgroup
+/// its spec names (rootless runc), Bun makes and binds no cgroup for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn no_cgroup_is_made_for_a_sidecar_the_runtime_starts_elsewhere() {
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let ebpf = Arc::new(Mutex::new(load_ebpf()));
+    let volumes = TestVolumes::new();
+    let web = root_app_name("sidecarelsewhere", volumes.path());
+    let _cgroups = AppCgroups::new("default", &web);
+    let config = reliaburger::config::Config::parse(&format!(
+        r#"
+        [app.{web}]
+        image = "mock:image"
+        command = ["sleep", "600"]
+        [[app.{web}.sidecar]]
+        name = "proxy"
+    "#
+    ))
+    .unwrap();
+    let (_commands, shutdown, grill, _tasks) =
+        sidecar_agent(&ebpf, volumes.path(), false, config).await;
+    let (_, path) = created_sidecar(&grill, "proxy");
+    let made = path.exists();
+    shutdown.cancel();
+    assert!(!made, "Bun made a cgroup the runtime would never use");
 }
 
 /// Whitepaper §10: an allowlist implicitly permits DNS. Every allowlist the
@@ -3143,7 +3680,7 @@ async fn dns_responder_resolves_internal_name() {
 
     // Use a high port to avoid needing root for port 53
     let config = reliaburger::onion::dns::DnsConfig {
-        listen_addr: "127.0.0.1:15353".parse().unwrap(),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
         upstreams: vec!["192.0.2.1:53".parse().unwrap()],
         upstream_timeout: Duration::from_secs(2),
         source_namespaces: tokio::sync::watch::channel(
@@ -3158,23 +3695,25 @@ async fn dns_responder_resolves_internal_name() {
 
     let (_fault_tx, fault_rx) =
         tokio::sync::watch::channel(reliaburger::onion::dns::DnsFaultState::default());
+    // Bind before spawning, so the socket is listening before the query goes
+    // out, however long the spawned task takes to be scheduled (#2955).
+    let responder = reliaburger::onion::dns::BoundDnsResponder::bind(config)
+        .await
+        .unwrap();
+    let address = responder.local_addr().unwrap();
     let shutdown_clone = shutdown.clone();
     tokio::spawn(async move {
-        let _ =
-            reliaburger::onion::dns::run_dns_responder(config, map_rx, fault_rx, shutdown_clone)
-                .await;
+        responder.run(map_rx, fault_rx, shutdown_clone).await;
     });
-
-    // Give the responder a moment to bind
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Send a DNS query for redis.internal
     let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
     let query = build_dns_query("redis.internal");
-    socket.send_to(&query, "127.0.0.1:15353").await.unwrap();
+    socket.send_to(&query, address).await.unwrap();
 
+    // A hang guard: the answer comes from the service map, with no upstream.
     let mut buf = [0u8; 512];
-    let (len, _) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+    let (len, _) = tokio::time::timeout(Duration::from_secs(30), socket.recv_from(&mut buf))
         .await
         .expect("DNS response timed out")
         .expect("recv failed");
@@ -3207,7 +3746,7 @@ async fn dns_responder_non_internal_times_out() {
     // even for TEST-NET addresses, so an external address cannot prove timeout.
     let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let config = reliaburger::onion::dns::DnsConfig {
-        listen_addr: "127.0.0.1:15354".parse().unwrap(),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
         upstreams: vec![upstream.local_addr().unwrap()],
         upstream_timeout: Duration::from_millis(500),
         source_namespaces: tokio::sync::watch::channel(
@@ -3222,21 +3761,25 @@ async fn dns_responder_non_internal_times_out() {
 
     let (_fault_tx, fault_rx) =
         tokio::sync::watch::channel(reliaburger::onion::dns::DnsFaultState::default());
+    // Bind before spawning, so the socket is listening before the query goes
+    // out, however long the spawned task takes to be scheduled (#2955).
+    let responder = reliaburger::onion::dns::BoundDnsResponder::bind(config)
+        .await
+        .unwrap();
+    let address = responder.local_addr().unwrap();
     let shutdown_clone = shutdown.clone();
     tokio::spawn(async move {
-        let _ =
-            reliaburger::onion::dns::run_dns_responder(config, map_rx, fault_rx, shutdown_clone)
-                .await;
+        responder.run(map_rx, fault_rx, shutdown_clone).await;
     });
-
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
     let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
     let query = build_dns_query("example.com");
-    socket.send_to(&query, "127.0.0.1:15354").await.unwrap();
+    socket.send_to(&query, address).await.unwrap();
 
+    // The SERVFAIL comes once the 500 ms upstream timeout runs out. Silence
+    // lasts for ever, so a hang guard far past that still tells them apart.
     let mut buf = [0u8; 512];
-    let (len, _) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+    let (len, _) = tokio::time::timeout(Duration::from_secs(30), socket.recv_from(&mut buf))
         .await
         .expect("expected a SERVFAIL response, not silence")
         .expect("recv failed");
@@ -3782,7 +4325,9 @@ async fn live_egress_hook_loss_stops_protected_workload() {
             .can_enforce_allowlist()
     );
     ebpf.lock().await.detach().unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+    // A hang guard: the agent notices on its next sync tick, which a busy
+    // host can delay well past a few ticks' worth of seconds (#2955).
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             if grill
                 .calls()
@@ -4316,6 +4861,12 @@ impl Drop for OwnedPolicyFixture {
             eprintln!("test kernel ownership cleanup failed: {error}");
         }
         let _ = std::fs::remove_dir(&self.pin);
+        // A test that left its owner record behind (a refused load, a deleted
+        // ownership directory) mustn't leave it in the shared host's /run.
+        let _ = std::fs::remove_file(
+            std::path::Path::new(kernel_owners::RECORD_DIRECTORY)
+                .join(self.pin.file_name().unwrap()),
+        );
         let _ = std::fs::remove_dir(self.cgroup.join("probe"));
         let _ = std::fs::remove_dir(&self.cgroup);
     }
@@ -4539,6 +5090,325 @@ fn persistent_policy_refuses_conflicting_owners_and_retired_state() {
     )
     .unwrap();
     assert_eq!(std::fs::read_dir(&owned.pin).unwrap().count(), 0);
+}
+
+/// Unpins whatever a test leaves in a pin directory, and removes the
+/// directory and its owner record, so the shared host's /run stays clean.
+/// Removing a link's last pin detaches it.
+struct RemovePins(PathBuf);
+
+impl Drop for RemovePins {
+    fn drop(&mut self) {
+        if let Ok(entries) = std::fs::read_dir(&self.0) {
+            for entry in entries.flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        let _ = std::fs::remove_dir(&self.0);
+        if let Some(name) = self.0.file_name() {
+            let _ = std::fs::remove_file(
+                std::path::Path::new(kernel_owners::RECORD_DIRECTORY).join(name),
+            );
+        }
+    }
+}
+
+/// The link pins left in a pin directory, sorted.
+fn link_pins(pin: &std::path::Path) -> Vec<String> {
+    let mut left: Vec<String> = std::fs::read_dir(pin)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with("_link"))
+                .collect()
+        })
+        .unwrap_or_default();
+    left.sort();
+    left
+}
+
+fn owner_records() -> &'static std::path::Path {
+    std::path::Path::new(kernel_owners::RECORD_DIRECTORY)
+}
+
+/// A Bun that stops cleanly drops its loader and keeps its pins, so the next
+/// Bun adopts them with no gap in enforcement. If the data directory, which
+/// holds the ownership manifest, is then deleted, no Bun can ever adopt them
+/// again. The owner record in /run says whose they were, so orphan cleanup
+/// (`bun cleanup --orphans`) can tell them from a live or stopped Bun's and
+/// unhook them (#3033).
+#[test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+fn deleting_a_stopped_owners_data_leaves_no_hook_attached() {
+    assert!(ebpf_tests_enabled());
+    let owned = OwnedPolicyFixture::new();
+    // Declared after the fixture, so it unpins before the fixture's own
+    // cleanup removes the then-empty pin directory and the cgroup.
+    let _orphans = RemovePins(owned.pin.clone());
+    let loader = owned.load().unwrap();
+    assert!(loader.is_attached() && loader.sendmsg6_attached());
+    assert_eq!(
+        kernel_owners::classify(owner_records(), &owned.pin).unwrap(),
+        kernel_owners::PinOwner::Live
+    );
+    // A clean stop: Bun exits and its handle goes, the pins stay.
+    drop(loader);
+    assert!(matches!(
+        kernel_owners::classify(owner_records(), &owned.pin).unwrap(),
+        kernel_owners::PinOwner::Stopped { .. }
+    ));
+    assert_eq!(link_pins(&owned.pin).len(), 4, "a stop keeps every hook");
+    std::fs::remove_dir_all(owned.root.path().join("ownership")).unwrap();
+    let found = kernel_owners::remove_orphan(owner_records(), &owned.pin).unwrap();
+    assert!(
+        matches!(
+            found,
+            kernel_owners::PinOwner::Orphaned {
+                reason: kernel_owners::OrphanReason::DataDirectoryGone,
+                ..
+            }
+        ),
+        "{found:?}"
+    );
+    let left = link_pins(&owned.pin);
+    assert!(
+        left.is_empty(),
+        "hooks still attached after the data directory was deleted: {left:?}"
+    );
+    assert!(!owned.pin.exists());
+    assert!(
+        !owner_records()
+            .join(owned.pin.file_name().unwrap())
+            .exists()
+    );
+}
+
+/// Orphan cleanup never touches a live or stopped owner's hooks: they're
+/// what keeps surviving workloads isolated (#3033).
+#[test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+fn orphan_cleanup_keeps_a_live_or_stopped_owners_hooks() {
+    assert!(ebpf_tests_enabled());
+    let owned = OwnedPolicyFixture::new();
+    let loader = owned.load().unwrap();
+    // A running Bun whose data directory was deleted under it still holds
+    // its record, so it is live, not orphaned.
+    std::fs::rename(
+        owned.root.path().join("ownership"),
+        owned.root.path().join("moved"),
+    )
+    .unwrap();
+    assert_eq!(
+        kernel_owners::remove_orphan(owner_records(), &owned.pin).unwrap(),
+        kernel_owners::PinOwner::Live
+    );
+    assert_eq!(link_pins(&owned.pin).len(), 4);
+    std::fs::rename(
+        owned.root.path().join("moved"),
+        owned.root.path().join("ownership"),
+    )
+    .unwrap();
+    drop(loader);
+    assert!(matches!(
+        kernel_owners::remove_orphan(owner_records(), &owned.pin).unwrap(),
+        kernel_owners::PinOwner::Stopped { .. }
+    ));
+    assert_eq!(link_pins(&owned.pin).len(), 4);
+    // The next Bun adopts what was kept.
+    let loader = owned.load().unwrap();
+    assert!(loader.is_attached() && loader.sendmsg6_attached());
+}
+
+/// Retiring a stopped owner, as `bun retire` does, unhooks it and removes
+/// its owner record, so deleting the data directory afterwards leaves
+/// nothing behind (#3033).
+/// A data directory bind-mounted from the same filesystem has its source's
+/// device, so once it's unmounted only the recorded mount ID shows that its
+/// pins may still have an owner (#3055). Real mounts, real `statx`; the
+/// classification needs no kernel pins, so private directories stand in
+/// for bpffs and /run.
+#[test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+fn an_unmounted_same_filesystem_bind_mount_keeps_its_pins() {
+    use nix::mount::{MsFlags, mount, umount};
+    use std::os::unix::fs::MetadataExt;
+    assert!(ebpf_tests_enabled());
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let source = root.join("source");
+    let data = root.join("data");
+    std::fs::create_dir_all(source.join("kernel-policy")).unwrap();
+    std::fs::create_dir(&data).unwrap();
+    mount(
+        Some(&source),
+        &data,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .unwrap();
+    struct Unmount(PathBuf);
+    impl Drop for Unmount {
+        fn drop(&mut self) {
+            let _ = umount(&self.0);
+        }
+    }
+    let mounted = Unmount(data.clone());
+    let pins = root.join("bpf/reliaburger-bind");
+    std::fs::create_dir_all(&pins).unwrap();
+    std::fs::write(pins.join("onion_connect_link"), "pin").unwrap();
+    let state = data.join("kernel-policy");
+    std::fs::write(
+        state.join("owner.json"),
+        serde_json::json!({ "pin_directory": pins }).to_string(),
+    )
+    .unwrap();
+    let records = root.join("records");
+    drop(kernel_owners::claim_record(&records, &pins, &state).unwrap());
+    assert_eq!(
+        std::fs::metadata(&data).unwrap().dev(),
+        std::fs::metadata(&root).unwrap().dev(),
+        "the bind mount shares its source's device"
+    );
+    assert_ne!(
+        kernel_owners::mount_id(&data),
+        kernel_owners::mount_id(&root)
+    );
+    assert!(matches!(
+        kernel_owners::classify(&records, &pins).unwrap(),
+        kernel_owners::PinOwner::Stopped { .. }
+    ));
+    drop(mounted);
+    // An empty mount point on the parent's own device is left.
+    assert!(data.is_dir() && !state.exists());
+    assert!(matches!(
+        kernel_owners::remove_orphan(&records, &pins).unwrap(),
+        kernel_owners::PinOwner::Unverifiable { .. }
+    ));
+    assert!(pins.join("onion_connect_link").exists());
+    // A plain deletion of an ordinary directory is still proven.
+    std::fs::remove_dir(&data).unwrap();
+    std::fs::create_dir_all(root.join("plain/kernel-policy")).unwrap();
+    let plain_pins = root.join("bpf/reliaburger-plain");
+    std::fs::create_dir(&plain_pins).unwrap();
+    std::fs::write(
+        root.join("plain/kernel-policy/owner.json"),
+        serde_json::json!({ "pin_directory": plain_pins }).to_string(),
+    )
+    .unwrap();
+    drop(
+        kernel_owners::claim_record(&records, &plain_pins, &root.join("plain/kernel-policy"))
+            .unwrap(),
+    );
+    std::fs::remove_dir_all(root.join("plain")).unwrap();
+    assert!(matches!(
+        kernel_owners::remove_orphan(&records, &plain_pins).unwrap(),
+        kernel_owners::PinOwner::Orphaned { .. }
+    ));
+    assert!(!plain_pins.exists());
+}
+
+#[test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+fn retiring_a_stopped_owner_removes_its_hooks_and_record() {
+    assert!(ebpf_tests_enabled());
+    let owned = OwnedPolicyFixture::new();
+    drop(owned.load().unwrap());
+    let record = owner_records().join(owned.pin.file_name().unwrap());
+    let written: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    assert_eq!(
+        written["state_directory"],
+        serde_json::json!(std::fs::canonicalize(owned.root.path().join("ownership")).unwrap())
+    );
+    OnionEbpf::retire_owned_state(
+        &owned.cgroup,
+        &owned.root.path().join("ownership"),
+        &owned.pin,
+    )
+    .unwrap();
+    assert!(link_pins(&owned.pin).is_empty());
+    assert!(!record.exists());
+    std::fs::remove_dir_all(owned.root.path().join("ownership")).unwrap();
+    assert!(link_pins(&owned.pin).is_empty());
+}
+
+/// `bun retire` and `bun cleanup --orphans`, run as an operator runs them.
+#[test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+fn bun_retire_and_cleanup_remove_a_stopped_nodes_hooks() {
+    assert!(ebpf_tests_enabled());
+    let bun =
+        reliaburger::testkit::bun_binary::bun_binary().unwrap_or_else(|error| panic!("{error}"));
+    let cgroup = OwnedPolicyFixture::new();
+    let data = tempfile::tempdir().unwrap();
+    let data_path = std::fs::canonicalize(data.path()).unwrap();
+    let pin = kernel_owners::pin_directory_for(&data_path);
+    let _pins = RemovePins(pin.clone());
+    let config = data.path().join("node.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[storage]\ndata = \"{}\"\n\n[ebpf]\nenabled = true\ncgroup_path = \"{}\"\n",
+            data_path.display(),
+            cgroup.cgroup.display()
+        ),
+    )
+    .unwrap();
+    let load =
+        || OnionEbpf::load_owned(None, &cgroup.cgroup, &data_path.join("kernel-policy"), &pin);
+
+    // A running owner: retire refuses and leaves its hooks.
+    let loader = load().unwrap();
+    let refused = std::process::Command::new(&bun)
+        .arg("--config")
+        .arg(&config)
+        .arg("retire")
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("a running Bun holds"), "{stderr}");
+    assert_eq!(link_pins(&pin).len(), 4);
+    drop(loader);
+
+    // Stopped: retire removes everything. With `--data` and no config, the
+    // test's private cgroup comes from the manifest.
+    let retired = std::process::Command::new(&bun)
+        .arg("retire")
+        .arg("--data")
+        .arg(&data_path)
+        .output()
+        .unwrap();
+    assert!(
+        retired.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retired.stderr)
+    );
+    assert!(!pin.exists(), "retire left the pin directory");
+
+    // An orphan: cleanup removes it, with --yes and nobody to ask.
+    std::fs::remove_dir_all(data_path.join("kernel-policy")).unwrap();
+    drop(load().unwrap());
+    std::fs::remove_dir_all(data_path.join("kernel-policy")).unwrap();
+    let cleaned = std::process::Command::new(&bun)
+        .args(["cleanup", "--orphans", "--yes", "--pin-directory"])
+        .arg(&pin)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&cleaned.stdout);
+    assert!(
+        cleaned.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&cleaned.stderr)
+    );
+    assert!(
+        stdout.contains(&format!("removed {}", pin.display())),
+        "{stdout}"
+    );
+    assert!(!pin.exists());
 }
 
 #[test]
@@ -4836,7 +5706,7 @@ async fn agent_adoption_restores_durable_egress_ownership_before_live_checks() {
     let instances = status.await.unwrap();
     let running = instances
         .iter()
-        .any(|instance| instance.id == id.0 && instance.state == "running");
+        .any(|instance| instance.id == id.0 && instance.is_ready());
     let (response, retired) = oneshot::channel();
     commands
         .send(AgentCommand::Retire {
@@ -4896,8 +5766,11 @@ async fn a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries() {
     let task = tokio::spawn(async move { agent.run().await });
     let name = root_app_name("sidecar-adoption", root.path());
     let _cgroups = AppCgroups::new("default", &name);
+    // #1315: with an allowlist, which adoption must restore on the
+    // sidecar's cgroup as well as the instance's.
     let config = Config::parse(&format!(
         "[app.{name}]\nimage = 'mock:image'\ncommand = ['sleep', '600']\n\
+         [app.{name}.egress]\nallow = ['203.0.113.9:443']\n\
          [[app.{name}.sidecar]]\nname = 'helper'\n",
     ))
     .unwrap();
@@ -4947,9 +5820,20 @@ async fn a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries() {
                 .is_some_and(|cgroups| cgroups.contains(&sidecar_cgroup.into()))
     });
 
-    // Bun dies; the pinned maps and the workloads stay.
+    // Bun dies; the pinned maps and the workloads stay. The sidecar's
+    // allowlist entries are lost meanwhile, as a map rewrite cut short
+    // would lose them; adoption writes them again.
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
+    let enforced_before = {
+        let mut e = ebpf.lock().await;
+        let enforced = reliaburger::sesame::egress::list_enforced_cgroups(&mut e.bpf)
+            .unwrap()
+            .contains(&sidecar_cgroup);
+        reliaburger::sesame::egress::delete_cgroup_egress_state(&mut e.bpf, sidecar_cgroup)
+            .unwrap();
+        enforced
+    };
     grill.set_adopt_result(&id, true);
     grill.set_adopt_result(&sidecar, true);
     let shutdown = CancellationToken::new();
@@ -4964,6 +5848,12 @@ async fn a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries() {
     restored.set_records_dir(records.clone());
     restored.set_onion_ebpf(Arc::clone(&ebpf)).await;
     let adopted = restored.adopt_recorded_instances().await;
+    let enforced_after_adoption = {
+        let mut e = ebpf.lock().await;
+        reliaburger::sesame::egress::list_enforced_cgroups(&mut e.bpf)
+            .unwrap()
+            .contains(&sidecar_cgroup)
+    };
     let task = tokio::spawn(async move { restored.run().await });
     let (response, retired) = oneshot::channel();
     commands
@@ -4995,6 +5885,14 @@ async fn a_restarted_bun_adopts_an_instance_whose_sidecar_has_kernel_entries() {
     assert!(
         adopted.is_ok(),
         "a restart refused an instance with a sidecar: {adopted:?}"
+    );
+    assert!(
+        enforced_before,
+        "the sidecar's allowlist was never enforced"
+    );
+    assert!(
+        enforced_after_adoption,
+        "adoption didn't restore the sidecar's allowlist"
     );
     retired.unwrap();
     assert!(
@@ -6078,7 +6976,9 @@ async fn source_namespace_loss_fences_a_live_workload() {
     let path = reliaburger::grill::cgroup::cgroup_path("default", name, 0);
     let cgroup = egress::cgroup_id_of_path(&path).unwrap();
     firewall::delete_cgroup_namespace_entry(&mut fixture.ebpf.lock().await.bpf, cgroup).unwrap();
-    let stopped = tokio::time::timeout(Duration::from_secs(4), async {
+    // A hang guard: the agent fences on its next sync tick, which a busy
+    // host can delay well past a few ticks' worth of seconds (#2955).
+    let stopped = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if reliaburger::grill::Grill::state(&fixture.grill, &id)
                 .await
@@ -7072,7 +7972,9 @@ async fn refused_backend_publication_cannot_report_a_completed_deployment() {
         .send(AgentCommand::Deploy { config, events })
         .await
         .unwrap();
-    let observation = tokio::time::timeout(Duration::from_secs(5), async {
+    // A hang guard on the whole deploy's event stream: the refusal comes in
+    // about a second, but a busy host can stretch that (#2955).
+    let observation = tokio::time::timeout(Duration::from_secs(60), async {
         let mut completed = false;
         let mut failed = false;
         while let Some(event) = results.recv().await {
@@ -7493,9 +8395,13 @@ async fn refused_health_publication_prevents_restart_and_preserves_ownership() {
     let task = tokio::spawn(async move { agent.run().await });
     let name = root_app_name("health-refusal", root.path());
     let id = InstanceId(format!("default__{name}-0"));
-    let exercise = tokio::time::timeout(Duration::from_secs(12), async {
+    // A hang guard: a quiet host deploys, fails a probe and watches the
+    // 2 s window in about 5 s. A loaded VM can take several times that to
+    // start the process and run its probes, so the guard is a minute, under
+    // nextest's 120 s kill (#2801).
+    let exercise = tokio::time::timeout(Duration::from_secs(60), async {
         let config = reliaburger::config::Config::parse(&format!(
-            "[app.{name}]\nscript = 'exec sleep 60'\nport = 8080\n[app.{name}.health]\npath = '/'\nport = {health_port}\ninterval = 1\ntimeout = 1\nthreshold_unhealthy = 1\nthreshold_healthy = 1\n"
+            "[app.{name}]\nscript = 'exec sleep 600'\nport = 8080\n[app.{name}.health]\npath = '/'\nport = {health_port}\ninterval = 1\ntimeout = 1\nthreshold_unhealthy = 1\nthreshold_healthy = 1\n"
         ))?;
         let (events, mut results) = mpsc::channel(64);
         commands.send(AgentCommand::Deploy { config, events }).await?;
@@ -7510,13 +8416,13 @@ async fn refused_health_publication_prevents_restart_and_preserves_ownership() {
             let instances = result.await?;
             let instance = instances.iter().find(|instance| instance.id == id.0)
                 .ok_or_else(|| anyhow::anyhow!("health owner disappeared"))?;
-            if !frozen && instance.state == "running" {
+            if !frozen && instance.is_ready() {
                 freeze_egress_map(&*ebpf.lock().await, "backend_map");
                 healthy.store(false, Ordering::SeqCst);
                 frozen = true;
             }
             anyhow::ensure!(instance.restart_count == 0, "restart began before kernel health withdrawal was confirmed: {instance:?}");
-            if frozen && instance.state == "unhealthy" {
+            if frozen && instance.state == "not-ready" {
                 let since = unhealthy_since.get_or_insert_with(std::time::Instant::now);
                 if since.elapsed() >= Duration::from_secs(2) { break; }
             }

@@ -1,0 +1,61 @@
+total 237289335
+100.00% incl   0.00% self  <std::sys::thread::unix::Thread>::new::thread_start
+100.00% incl 100.00% self  __schedule
+100.00% incl   0.00% self  [libc.so.6]
+ 99.97% incl   0.00% self  schedule
+ 99.93% incl   0.00% self  el0t_64_sync_handler
+ 99.93% incl   0.00% self  el0_svc
+ 99.93% incl   0.00% self  el0t_64_sync
+ 99.10% incl   0.00% self  el0_svc_common.constprop.0
+ 99.10% incl   0.00% self  do_el0_svc
+ 99.10% incl   0.00% self  invoke_syscall
+ 99.01% incl   0.00% self  state=S
+ 97.93% incl   0.00% self  <std::thread::lifecycle::spawn_unchecked<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure}, ()>::{closure} as core::ops::function::FnOnce<()>>:
+ 97.93% incl   0.00% self  std::sys::backtrace::__rust_begin_short_backtrace<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure}, ()>
+ 96.39% incl   0.00% self  syscall
+ 95.78% incl   0.00% self  __arm64_sys_futex
+ 95.78% incl   0.00% self  futex_wait
+ 95.78% incl   0.00% self  futex_wait_queue
+ 95.78% incl   0.00% self  __futex_wait
+ 95.78% incl   0.00% self  do_futex
+ 95.74% incl   0.00% self  <parking_lot::condvar::Condvar>::wait_until_internal
+ 90.52% incl   0.00% self  tokio-blocking
+  7.41% incl   0.00% self  tokio::runtime::scheduler::multi_thread::worker::run
+  7.41% incl   0.00% self  tokio::runtime::task::raw::poll<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::maybe_move_runtime::{closure}::{cl
+  7.41% incl   0.00% self  tokio-rt-worker
+  6.65% incl   0.00% self  <tokio::runtime::scheduler::multi_thread::worker::Context>::park_internal
+  2.06% incl   0.00% self  clock_nanosleep
+  2.06% incl   0.00% self  hrtimer_nanosleep
+  2.06% incl   0.00% self  __arm64_sys_clock_nanosleep
+  2.06% incl   0.00% self  std::thread::functions::sleep
+  2.06% incl   0.00% self  common_nsleep_timens
+  2.06% incl   0.00% self  do_nanosleep
+  2.05% incl   0.00% self  <std::thread::lifecycle::spawn_unchecked<<reliaburger::bun::loop_watchdog::LoopWatchdog>::spawn<<reliaburger::bun::loop_watchdog::LoopWatchdog>::spawn_to_stderr
+  2.05% incl   0.00% self  std::sys::backtrace::__rust_begin_short_backtrace<<reliaburger::bun::loop_watchdog::LoopWatchdog>::spawn<<reliaburger::bun::loop_watchdog::LoopWatchdog>::spawn_
+  2.05% incl   0.00% self  loop-watchdog
+  1.17% incl   0.00% self  <tokio::runtime::time::Driver>::park_internal
+  1.17% incl   0.00% self  <tokio::runtime::time::Driver>::park_thread_timeout
+  1.17% incl   0.00% self  <tokio::runtime::io::driver::Driver>::turn
+  1.17% incl   0.00% self  <mio::poll::Poll>::poll
+  1.17% incl   0.00% self  epoll_pwait
+  1.17% incl   0.00% self  do_epoll_wait
+  1.17% incl   0.00% self  ep_poll
+  1.17% incl   0.00% self  do_epoll_pwait.part.0
+  1.17% incl   0.00% self  __arm64_sys_epoll_pwait
+  1.17% incl   0.00% self  schedule_hrtimeout_range
+  1.17% incl   0.00% self  schedule_hrtimeout_range_clock
+  0.93% incl   0.00% self  state=R
+  0.90% incl   0.00% self  do_notify_resume
+  0.76% incl   0.00% self  <tokio::runtime::scheduler::multi_thread::worker::Context>::run_task
+  0.57% incl   0.00% self  <parking_lot::condvar::Condvar>::notify_one_slow
+  0.37% incl   0.00% self  tokio::runtime::task::raw::poll<<reliaburger::bun::task_executor::TaskPool<reliaburger::bun::task_array_node::NodeRunner>>::resume_chunk_streaming::{closure}::{
+  0.36% incl   0.00% self  <reliaburger::bun::task_executor::TaskPool<reliaburger::bun::task_array_node::NodeRunner>>::resume_chunk_streaming::{closure}::{closure}
+  0.35% incl   0.00% self  <reliaburger::bun::task_runtime::OwnedRunner<reliaburger::grill::AnyGrill> as reliaburger::bun::task_executor::TaskRunner>::run::{closure}
+  0.35% incl   0.00% self  <reliaburger::bun::reusable_executor::pool::ReusablePool<reliaburger::grill::AnyGrill>>::run<<reliaburger::bun::task_runtime::OwnedRunner<reliaburger::grill::An
+  0.12% incl   0.00% self  recv
+  0.12% incl   0.00% self  reliaburger::bun::reusable_executor::protocol::receive<tokio::net::unix::stream::UnixStream>::{closure}
+  0.12% incl   0.00% self  <tokio::net::unix::stream::UnixStream>::poll_read_priv
+  0.12% incl   0.00% self  <&std::os::unix::net::stream::UnixStream as std::io::Read>::read
+  0.12% incl   0.00% self  <&mio::net::uds::stream::UnixStream as std::io::Read>::read
+  0.08% incl   0.00% self  <reliaburger::bun::task_namespace::TaskNamespacePolicy>::check::{closure}
+  0.07% incl   0.00% self  el0_interrupt

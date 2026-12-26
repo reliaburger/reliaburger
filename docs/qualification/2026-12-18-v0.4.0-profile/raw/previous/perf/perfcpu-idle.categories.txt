@@ -1,0 +1,13 @@
+samples 39920, Bun 122
+ 99.57%                   idle (no runnable work)
+  0.00%    0.82% of Bun    Bun: GitOps loop
+  0.00%    0.82% of Bun    Bun: pool path, rest of ReusablePool::run (slots lock, timers, logs)
+  0.04%   11.48% of Bun    Bun: Raft core and log
+  0.03%    8.20% of Bun    Bun: agent loop and supervisor
+  0.03%    8.20% of Bun    Bun: API server
+  0.03%   10.66% of Bun    Bun: metrics (Mayo)
+  0.10%   31.15% of Bun    Bun: containers (Grill)
+  0.05%   14.75% of Bun    Bun: other Reliaburger code
+  0.04%   13.93% of Bun    Bun: async runtime (scheduler, timers, parking)
+  0.12%                   other processes and kernel threads
+other by command: exe 0.04%, lima-guestagent 0.04%, containerd 0.02%, buildkitd 0.01%, kworker/u8:4-ev 0.01%, multipathd 0.01%, vmstat 0.01%, containerd-star 0.00%, gmain 0.00%, khungtaskd 0.00%, kworker/u8:6-ev 0.00%, rcu_preempt 0.00%

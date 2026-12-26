@@ -283,8 +283,8 @@ pub struct LocalMetadataBlob {
 pub struct PulledImage {
     /// The shared, read-only rootfs generation.
     pub rootfs: PathBuf,
-    /// The image's `Entrypoint`, `Cmd`, `Env`, `WorkingDir` and `User`,
-    /// parsed from the digest-verified config blob.
+    /// The image's `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User` and
+    /// `StopSignal`, parsed from the digest-verified config blob.
     pub config: super::image_config::ImageConfig,
 }
 
@@ -1431,6 +1431,16 @@ pub fn unpack_layers_with_owner(
                 continue;
             }
 
+            // tar 0.4.47 sets a directory's mtime by opening the directory
+            // read-only (through filetime), which fails for a rootless Bun
+            // when the layer gives it no read bit (`0311`). tar 0.4.46 never
+            // set it here, and in the usual order, a directory before its
+            // entries, writing those entries changes it anyway. Files keep
+            // theirs.
+            if entry_type.is_dir() {
+                entry.set_preserve_mtime(false);
+            }
+
             // Unpack the entry
             let unpacked = entry
                 .unpack_in(rootfs)
@@ -1832,6 +1842,13 @@ mod tests {
         layer
     }
 
+    /// How long a test waits before calling a call hung. Not a speed
+    /// budget: a real unpack flushes the filesystem, which a loaded host can
+    /// stretch to seconds (#3046), so these tests prove their claims by
+    /// ordering or by request counts instead. Under nextest's 60 s kill, so
+    /// the test's own message is what's reported.
+    const HANG_GUARD: Duration = Duration::from_secs(45);
+
     #[tokio::test]
     async fn a_published_generation_is_returned_while_another_unpack_holds_the_lock() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1847,11 +1864,10 @@ mod tests {
         // or a second pull of it would.
         let lock = store.generation_lock(&generation).await;
         let _busy = lock.lock().await;
-        let again = tokio::time::timeout(
-            Duration::from_secs(1),
-            store.unpack_to(vec![layer], tag_root),
-        )
-        .await;
+        // The lock stays held until the end of the test, so a call that
+        // waited for it would never return: finishing at all proves it
+        // didn't wait. The timeout only turns that hang into a failure.
+        let again = tokio::time::timeout(HANG_GUARD, store.unpack_to(vec![layer], tag_root)).await;
 
         assert!(
             matches!(&again, Ok(Ok(path)) if *path == generation),
@@ -1869,15 +1885,22 @@ mod tests {
         // The slow image's unpack holds its generation's lock throughout.
         let slow_generation = store.rootfs_generation_path(&tag_root, &[slow]);
         let lock = store.generation_lock(&slow_generation).await;
-        let _unpacking = lock.lock().await;
+        let unpacking = lock.lock().await;
 
-        let unpacked = tokio::time::timeout(
-            Duration::from_secs(5),
-            store.unpack_to(vec![other], tag_root),
-        )
-        .await;
+        // The other image's unpack extracts, flushes and measures a real
+        // tree; on macOS the flush is a whole-system `sync()`, which on a
+        // busy host takes seconds (#3046). So the proof is ordering, not
+        // speed: it finishes while the slow lock is still held, which it
+        // couldn't if it waited for it. The timeout only catches a hang.
+        let unpacked =
+            tokio::time::timeout(HANG_GUARD, store.unpack_to(vec![other], tag_root)).await;
 
         assert!(matches!(unpacked, Ok(Ok(_))), "{unpacked:?}");
+        assert!(
+            lock.try_lock().is_err(),
+            "the slow unpack's lock was still held when the other finished"
+        );
+        drop(unpacking);
     }
 
     #[tokio::test]
@@ -2646,6 +2669,36 @@ mod tests {
         result.unwrap();
         assert!(!gone, "the whiteout was not applied");
         assert!(kept);
+    }
+
+    /// A file keeps the modification time its layer gives it: tools in the
+    /// image (Python's bytecode cache, `make`) compare them. Directories
+    /// are the exception, because writing their entries changes them anyway.
+    #[test]
+    fn unpacked_files_keep_their_layer_mtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layer = tmp.path().join("layer.tar.gz");
+        // The test layers' headers carry mtime 0, which tar unpacks as 1
+        // so no file claims the epoch itself.
+        create_layer(
+            &layer,
+            &[
+                TestEntry::Directory("d/"),
+                TestEntry::File("d/file.txt", b"content"),
+            ],
+        );
+
+        let rootfs = tmp.path().join("rootfs");
+        unpack_layers(&[layer], &rootfs).unwrap();
+
+        let modified = std::fs::metadata(rootfs.join("d/file.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(
+            modified,
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)
+        );
     }
 
     /// An image can make a lower directory read-only (`0555`). Root removes
@@ -4033,7 +4086,7 @@ mod tests {
     /// Let one stalled request hit its per-attempt ceiling in simulated time,
     /// then return to real time so the retry reaches the real HTTP fixture.
     async fn expire_stalled_attempt(received: &tokio::sync::Notify, ceiling: std::time::Duration) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), received.notified())
+        tokio::time::timeout(HANG_GUARD, received.notified())
             .await
             .unwrap();
         // Pause only after the real HTTP server receives the request, so
@@ -4259,8 +4312,11 @@ mod tests {
         .await;
         let tmp = tempfile::tempdir().unwrap();
         let store = ImageStore::new(tmp.path().to_path_buf());
+        // A hang guard over four attempts and their real 1 + 2 + 4 s
+        // backoff; the attempt count is the verdict. 15 s left a busy host
+        // under 2x of the backoff alone (#2955).
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
+            std::time::Duration::from_secs(50),
             store.pull_and_unpack(&fixture.reference),
         )
         .await
@@ -4790,10 +4846,13 @@ mod tests {
                 tokio::spawn(async move { store.pull_and_unpack(&reference).await })
             })
             .collect();
+        // A hang guard: a pull that asked the registry fails on its 429s,
+        // and the request count below says so, whatever the host's load
+        // did to 32 local verifications (#2955).
         for pull in burst {
-            let pulled = tokio::time::timeout(std::time::Duration::from_secs(5), pull)
+            let pulled = tokio::time::timeout(HANG_GUARD, pull)
                 .await
-                .expect("a warm pull waited on the rate-limited registry")
+                .expect("a warm pull hung")
                 .unwrap()
                 .unwrap();
             assert!(pulled.rootfs.join("bin/sh").exists());

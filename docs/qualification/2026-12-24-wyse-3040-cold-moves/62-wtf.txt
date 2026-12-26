@@ -1,0 +1,27 @@
+Reliaburger diagnosis: wyse (3 nodes)
+collected at unix 1798148615
+
+CHECK                STATUS    SUMMARY
+volumes              warning   volume /data of default/xt-ledger on node wyse-1 belongs to no app (32.0 KiB)
+nodes                ok
+builds               ok
+os                   ok
+council              ok
+faults               ok
+cordons              ok        node wyse-3 is drained and stays cordoned (started by bare-metal-admin at 2026-12-24T21:42:04Z): do the maintenance, then `relish uncordon wyse-3`
+disks                ok
+certificates         ok
+registry             ok
+tokens               ok
+environment          ok
+namespace-isolation  ok
+backups              ok
+crashloops           ok
+orphaned-workloads   ok
+services             ok
+replicas             ok
+deploys              ok
+alerts               ok
+cpu-throttling       ok
+
+Summary: 0 critical, 1 warning, 0 unknown, 20 OK

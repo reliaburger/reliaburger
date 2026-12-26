@@ -33,12 +33,29 @@ fn main() {
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         compile_executor();
+        align_bun_to_2_mib();
     }
 
     // Select the target OS: the build script itself runs on the host.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") && cfg!(feature = "ebpf") {
         compile_ebpf();
     }
+}
+
+/// Link `bun` with its segments aligned to 2 MiB (#3012).
+///
+/// Bun locks its code in memory (`src/bun/resident_code.rs`), and the page
+/// cache holds that code in large folios of up to 1 MiB. With the linker's
+/// default 64 KiB alignment such a folio can straddle a 2 MiB boundary of
+/// Bun's address space, and the kernel doesn't count a folio mapped like
+/// that as locked; on a measured node half the code pages weren't. Aligning
+/// the segments to 2 MiB lines the file's offsets up with the addresses, so
+/// no folio straddles. `scripts/release/smoke-release-bun.sh` checks the
+/// release binary with `readelf`. A link argument here, rather than
+/// `RUSTFLAGS`, holds for every Linux build of `bun`, whatever `RUSTFLAGS`
+/// a build sets for itself.
+fn align_bun_to_2_mib() {
+    println!("cargo:rustc-link-arg-bin=bun=-Wl,-z,max-page-size=0x200000");
 }
 
 /// Set `gym_scenarios` when `scripts/gym/relish-scenarios.rs` is there, so

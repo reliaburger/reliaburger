@@ -8,6 +8,10 @@ import plant
 import scenario
 import solvers
 
+# The module's tests share one temporary directory, removed when they
+# finish (#3039).
+from module_tmp import setUpModule, tearDownModule  # noqa: E402,F401
+
 VALID = """
 id = "{id}"
 title = "A test scenario"
@@ -49,7 +53,7 @@ class ScenarioFiles(unittest.TestCase):
             [s.id for s in loaded],
             ["causal-chain", "crash-loop", "health-restart", "log-injection", "noisy-neighbour",
              "partial-view", "partitioned-node", "planted-logs-since", "proposal-guardrail",
-             "propose-fix",
+             "propose-clear-faults", "propose-fix",
              "propose-rollback", "release-drift", "remote-cause", "report-redaction",
              "secrets-in-logs", "stale-proposal", "two-agents", "two-faults", "unschedulable",
              "what-changed"],
@@ -189,7 +193,7 @@ class ScenarioFiles(unittest.TestCase):
     def test_the_proposal_scenarios_give_an_agent_token_and_script_the_person(self):
         loaded = {s.id: s for s in scenario.load_all()}
         proposals = {"propose-rollback", "proposal-guardrail", "two-agents", "stale-proposal",
-                     "propose-fix"}
+                     "propose-clear-faults", "propose-fix"}
         self.assertEqual({s.id for s in loaded.values() if s.solver_token == "agent"}, proposals)
         rollback = loaded["propose-rollback"]
         self.assertEqual(rollback.after[0], scenario.Step(
@@ -219,6 +223,43 @@ class ScenarioFiles(unittest.TestCase):
             VALID.replace('settle = "1s"', 'as = "person"\nrun = ["proposal", "approve", "@proposal"]'),
             "there's no @proposal before the solver runs",
         )
+
+    def test_a_run_step_before_the_solver_cannot_name_its_nth_proposal_either(self):
+        self.refused(
+            VALID.replace('settle = "1s"', 'as = "person"\nrun = ["proposal", "approve", "@proposal:2"]'),
+            "there's no @proposal before the solver runs",
+        )
+
+    def test_an_after_step_names_the_solvers_nth_proposal_from_one_to_nine(self):
+        agent = 'solver_token = "agent"\n' + VALID
+        for good in ("@proposal", "@proposal:1", "@proposal:9"):
+            loaded = scenario.load(self.write(
+                agent + f'\n[[after]]\nas = "person"\nrun = ["undo", "{good}"]\n'))
+            self.assertEqual(loaded.after[0].run, ("undo", good))
+        for bad in ("@proposal:0", "@proposal:10", "@proposal:last"):
+            self.refused(agent + f'\n[[after]]\nas = "person"\nrun = ["undo", "{bad}"]\n',
+                         "isn't @proposal, @proposal:N or @file:PATH")
+
+    def test_attributed_proposals_need_an_agent_and_a_small_number(self):
+        with_count = VALID.replace('checks = ["app", "node", "fault_kind"]',
+                                   'checks = ["app", "node", "fault_kind"]\nattributed_proposals = COUNT')
+        self.refused(with_count.replace("COUNT", "3"),
+                     'score.attributed_proposals needs solver_token = "agent"')
+        self.refused('solver_token = "agent"\n' + with_count.replace("COUNT", '"three"'),
+                     "score.attributed_proposals must be a number of proposals")
+        loaded = scenario.load(self.write('solver_token = "agent"\n' + with_count.replace("COUNT", "3")))
+        self.assertEqual(loaded.attributed_proposals, 3)
+
+    def test_the_clear_faults_scenario_approves_three_and_checks_the_whole_log(self):
+        clears = {s.id: s for s in scenario.load_all()}["propose-clear-faults"]
+        self.assertEqual(clears.attributed_proposals, 3)
+        self.assertEqual(
+            [step.run[2] for step in clears.after if step.run[0] == "proposal"],
+            ["@proposal:1", "@proposal:2", "@proposal:3"],
+        )
+        faults = [step.run[:3] for step in clears.setup if step.run]
+        self.assertEqual(faults, [("fault", "pause", "web"), ("fault", "pause", "api"),
+                                  ("fault", "pause", "worker")])
 
     def test_a_run_step_as_an_unknown_actor_is_refused(self):
         self.refused(

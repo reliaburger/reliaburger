@@ -341,22 +341,30 @@ pub(super) async fn top_handler(
     Json(crate::bun::top::ClusterTop { rows, warnings }).into_response()
 }
 
+/// Each instance's latency, keyed by namespace, app and instance id.
+type LocalLatency =
+    std::collections::HashMap<(String, String, String), crate::bun::top::TopLatency>;
+
 /// The CPU and memory samples since `since` in this node's metrics store,
-/// newest per instance, and the throttled percent over the newest interval
-/// of its CPU period counters. The store's read guard is held only to copy a
-/// snapshot, in one statement, not through the query (#2530): `relish top`
-/// used to hold it through its query, and the collector's write and every
-/// read queued behind that write waited for it. Missing samples give an
-/// empty map.
-pub(super) async fn latest_local_usage(
+/// newest per instance, the throttled percent over the newest interval of
+/// its CPU period counters, and each instance's request rate and latency
+/// (#2849). Both queries run on one snapshot. The store's read guard is
+/// held only to copy that snapshot, in one statement, not through the
+/// queries (#2530): `relish top` used to hold it through its query, and the
+/// collector's write and every read queued behind that write waited for
+/// it. Missing samples give empty maps.
+pub(super) async fn local_top_samples(
     mayo: &tokio::sync::RwLock<crate::mayo::store::MayoStore>,
     since: u64,
-) -> std::collections::HashMap<(String, u32), crate::bun::top::Usage> {
+) -> (
+    std::collections::HashMap<(String, u32), crate::bun::top::Usage>,
+    LocalLatency,
+) {
     use crate::bun::top::{CPU_METRIC, MEMORY_METRIC, PERIODS_METRIC, THROTTLED_PERIODS_METRIC};
     let Ok(snapshot) = mayo.read().await.snapshot_since(since).await else {
-        return std::collections::HashMap::new();
+        return Default::default();
     };
-    match snapshot
+    let usage = snapshot
         .query_names_since(
             &[
                 CPU_METRIC,
@@ -367,34 +375,40 @@ pub(super) async fn latest_local_usage(
             since,
         )
         .await
-    {
-        Ok(samples) => crate::bun::top::latest_usage(&samples),
-        Err(_) => std::collections::HashMap::new(),
-    }
+        .map(|samples| crate::bun::top::latest_usage(&samples))
+        .unwrap_or_default();
+    let latency = super::node_info::stored_latency_rows(&snapshot, since)
+        .await
+        .map(|rows| crate::bun::top::latest_latency(&rows))
+        .unwrap_or_default();
+    (usage, latency)
 }
 
 /// This node's workloads joined to their latest samples in its own store.
 pub(super) async fn local_top_rows(
     state: &ApiState,
 ) -> Result<Vec<crate::bun::top::TopRow>, String> {
-    use crate::bun::top::USAGE_WINDOW_SECS;
-
     let statuses = local_statuses(state).await?;
-    let usage = match &state.mayo {
+    let (usage, latency) = match &state.mayo {
         Some(mayo) => {
+            let window = crate::bun::top::usage_window_secs(
+                state.static_capabilities.app_scrape_interval_secs,
+            );
             let since = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs()
-                .saturating_sub(USAGE_WINDOW_SECS);
+                .saturating_sub(window);
             // Missing samples leave the columns empty; they don't hide the
             // workloads themselves.
-            latest_local_usage(mayo, since).await
+            local_top_samples(mayo, since).await
         }
-        None => std::collections::HashMap::new(),
+        None => Default::default(),
     };
     let node = local_node_name(state);
     let mut rows = crate::bun::top::node_rows(&node, statuses, &usage);
+    // #2849: request rate beside latency, for apps with a latency histogram.
+    crate::bun::top::add_latency(&mut rows, &latency);
     // Array tasks run outside the supervisor, so they have no instance
     // status; the executor's telemetry says what runs here and what it uses.
     if let Some(executor) = &state.task_arrays.node {
@@ -450,6 +464,8 @@ pub(super) async fn common_local_statuses(state: &ApiState) -> Vec<InstanceStatu
             data_on_node: false,
             sidecars: Vec::new(),
             reason: None,
+            health: None,
+            runtime_state: None,
         };
         if let Some((runtime, physical, binding)) = node.singleton_runtime(id) {
             let index = rows.len();
@@ -789,7 +805,8 @@ async fn cluster_recent_events(
 }
 
 /// Copy this node's new events into `events`, each tagged with this node's
-/// name, until `events` closes. `None` when the node keeps no events.
+/// name as its recorder (and as its node, when it names none), until
+/// `events` closes. `None` when the node keeps no events.
 /// Subscribes before it returns, so nothing recorded afterwards is missed.
 async fn spawn_local_event_relay(
     state: &ApiState,
@@ -805,6 +822,7 @@ async fn spawn_local_event_relay(
                     event = receiver.recv() => match event {
                         Ok(mut event) => {
                             event.node.get_or_insert_with(|| node.clone());
+                            event.recorder = Some(node.clone());
                             if events.send(event).await.is_err() {
                                 return;
                             }
@@ -873,8 +891,8 @@ async fn relay_peer_events(
     }
 }
 
-/// Read one member's SSE feed of new events into `events`, tagging each
-/// with `node` when the member didn't.
+/// Read one member's SSE feed of new events into `events`, each with
+/// `node` as its recorder, and as its node when the member named none.
 async fn relay_one_peer_feed(
     request: reqwest::RequestBuilder,
     node: &str,
@@ -901,6 +919,7 @@ async fn relay_one_peer_feed(
                 continue;
             };
             event.node.get_or_insert_with(|| node.to_string());
+            event.recorder = Some(node.to_string());
             if events.send(event).await.is_err() {
                 return Ok(());
             }
@@ -935,8 +954,8 @@ const LIVE_EVENTS_BACKLOG: usize = 50;
 /// every member's new ones as they happen, each tagged with its node.
 ///
 /// This node's feed subscribes before the backlog is read, so an event that
-/// lands in between arrives in both; it's dropped from the live half by its
-/// node, sequence and time. A member's events are relayed from its own
+/// lands in between arrives in both; it's dropped from the live half by
+/// [`live_event_identity`]. A member's events are relayed from its own
 /// `follow=true&local=true` feed, so a peer never fans out again.
 pub(super) async fn ws_events_session(
     mut socket: WebSocket,
@@ -959,12 +978,7 @@ pub(super) async fn ws_events_session(
     let backlog = cluster_recent_events(&state, &backlog_query, LIVE_EVENTS_BACKLOG, None)
         .await
         .events;
-    // Sequences are per process, so a member that restarts reuses them; the
-    // timestamp keeps its new events from passing as the backlog's.
-    let identity = |event: &crate::bun::events::ClusterEvent| {
-        (event.node.clone(), event.sequence, event.timestamp)
-    };
-    let sent: std::collections::HashSet<_> = backlog.iter().map(identity).collect();
+    let sent: std::collections::HashSet<_> = backlog.iter().map(live_event_identity).collect();
     let peers = tokio::spawn(relay_peer_events(state.clone(), events_tx));
     let send = |event: &crate::bun::events::ClusterEvent| {
         serde_json::to_string(event)
@@ -985,7 +999,7 @@ pub(super) async fn ws_events_session(
             tokio::select! {
                 event = events_rx.recv() => {
                     let Some(event) = event else { break 'session };
-                    if sent.contains(&identity(&event)) {
+                    if sent.contains(&live_event_identity(&event)) {
                         continue;
                     }
                     if let Some(message) = send(&event)
@@ -1004,6 +1018,17 @@ pub(super) async fn ws_events_session(
     }
     local_feed.abort();
     peers.abort();
+}
+
+/// What tells one streamed event from another: the node that recorded it,
+/// its sequence there and its time. Sequences are per process, so the
+/// recorder, not the node the event is about, owns them (#3170); and a
+/// member that restarts reuses them, so the timestamp keeps its new events
+/// from passing as the backlog's.
+pub(super) fn live_event_identity(
+    event: &crate::bun::events::ClusterEvent,
+) -> (Option<String>, u64, u64) {
+    (event.recorder.clone(), event.sequence, event.timestamp)
 }
 
 /// Status for a specific app.

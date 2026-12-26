@@ -29,7 +29,7 @@ async fn rolling_deploy_keeps_the_app_running(ctx: TestContext) -> Result<(), St
         let running = ctx
             .cluster_instances(app)
             .await
-            .map(|v| v.iter().filter(|i| i.state == "running").count() as u32)
+            .map(|v| v.iter().filter(|i| i.is_ready()).count() as u32)
             .unwrap_or(0);
         min_running = min_running.min(running);
         if redeploy.is_finished() {
@@ -66,7 +66,7 @@ async fn failed_deploy_rolls_back_automatically(ctx: TestContext) -> Result<(), 
         .cluster_instances(app)
         .await?
         .iter()
-        .all(|i| i.state == "running");
+        .all(|i| i.is_ready());
     if !running_only {
         return Err("app did not return to a clean running state after auto-rollback".to_string());
     }
@@ -208,7 +208,7 @@ mod tests {
             }))
             .route("/v1/cluster/nodes", axum::routing::get(|| async { axum::Json(serde_json::json!([])) }))
             .route("/v1/status", axum::routing::get(|| async { axum::Json(serde_json::json!([
-                {"id":"history-0", "app_name":"history", "namespace":"rbtest-history-00", "state":"running", "restart_count":0,"host_port":null,"pid":null}
+                {"id":"history-0", "app_name":"history", "namespace":"rbtest-history-00", "state":"ready", "restart_count":0,"host_port":null,"pid":null}
             ])) }))
             .route("/v1/deploys/history/history", axum::routing::get(move || {
                 let reads = Arc::clone(&reads);
@@ -219,6 +219,9 @@ mod tests {
                         history: reads.lock().await.clone(),
                         warnings: Vec::new(),
                         spec_redaction: Default::default(),
+                rollouts: Vec::new(),
+                rollout_in_flight: None,
+                rollout_waiting_on: Vec::new(),
                     })
                 }
             }));

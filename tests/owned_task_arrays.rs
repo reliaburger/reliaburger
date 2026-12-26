@@ -687,15 +687,13 @@ async fn runc_cancelling_an_array_interrupts_a_slow_cold_pull() {
         () = fixture.registry.wait_for_blob_bytes(INTO_THE_LAYER, Duration::from_secs(60)) => {}
     }
     cancel.cancel();
-    let cancelled_at = std::time::Instant::now();
+    // The pull takes 600 s, so a cancel that waited for it would run past
+    // this guard by minutes. Tearing the partial launch down takes about a
+    // second, which a busy host stretches; a 5 s bound on it said nothing
+    // the guard doesn't (#2955).
     let outcome = tokio::time::timeout(Duration::from_secs(30), running)
         .await
         .expect("cancel did not interrupt the cold pull");
-    assert!(
-        cancelled_at.elapsed() < Duration::from_secs(5),
-        "cancel waited {:?} for the cold pull",
-        cancelled_at.elapsed()
-    );
     assert_eq!(outcome.result.not_run, TASKS, "{outcome:?}");
     assert_eq!(outcome.result.succeeded, 0, "{outcome:?}");
     assert_eq!(outcome.result.failed_count, 0, "{outcome:?}");
@@ -730,9 +728,12 @@ async fn runc_a_deadline_interrupts_a_slow_cold_pull() {
     .await
     .expect("the deadline did not interrupt the cold pull");
     let elapsed = started.elapsed();
+    // At SLOW_PULL_RATE the uninterrupted pull takes about 30 s, so ending
+    // by 20 s proves the deadline cut it short, with seconds to spare for a
+    // busy host's cleanup (#2801).
     assert!(
         elapsed >= Duration::from_secs(u64::from(DEADLINE_SECS))
-            && elapsed < Duration::from_secs(u64::from(DEADLINE_SECS) + 5),
+            && elapsed < Duration::from_secs(20),
         "the attempt ended after {elapsed:?}, not at its {DEADLINE_SECS}s deadline"
     );
     assert!(
@@ -1435,7 +1436,7 @@ async fn runc_common_job_api_runs_encrypted_singletons_and_gates_hooks_on_accept
         )]))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !council.is_leader().await {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1816,7 +1817,9 @@ async fn runc_reusable_commands_keep_the_container_but_retire_task_state_and_idl
         Some(launcher),
         "a second command must retain the same owned container"
     );
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // Hang guards here and below: the executor may start cold, and a busy
+    // host stretches that well past a few seconds (#2955).
+    tokio::time::timeout(Duration::from_secs(30), async {
         while budget.available() != Resources::new(500, 64 << 20, 0) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1904,7 +1907,7 @@ async fn runc_reusable_commands_keep_the_container_but_retire_task_state_and_idl
         let long = long.clone();
         async move { runner.run(&long, Duration::from_secs(20), &stopped).await }
     });
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if std::fs::read_to_string(base.join("task/cgroup.procs")).is_ok_and(|p| !p.is_empty())
             {
@@ -1915,7 +1918,7 @@ async fn runc_reusable_commands_keep_the_container_but_retire_task_state_and_idl
     })
     .await
     .expect("cancel regression never started its task");
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while runner.active_commands(42, Some(&template)).await != Some(1) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2089,7 +2092,15 @@ async fn runc_mixed_runtimes_run_host_and_container_jobs_and_recover_both_origin
     );
     assert_eq!(live.container_ip(&host).await, None);
     assert!(live.container_ip(&container).await.is_some());
-    assert!(live.workload_cgroup(&host).await.unwrap().is_none());
+    // A host job runs in its own cgroup on rootful cgroup v2, and reports
+    // that cgroup's inode as a container does (#3202).
+    let host_cgroup = std::fs::metadata("/sys/fs/cgroup/reliaburger/rbtest-mixed/host/0")
+        .map(|metadata| std::os::unix::fs::MetadataExt::ino(&metadata))
+        .unwrap();
+    assert_eq!(
+        live.workload_cgroup(&host).await.unwrap(),
+        Some(host_cgroup)
+    );
     assert!(live.workload_cgroup(&container).await.unwrap().is_some());
     let original = live.launch_inventory().await.unwrap().unwrap();
     assert_eq!(original.len(), 2);
@@ -2538,7 +2549,7 @@ async fn runc_reusable_admission_preserves_warm_capacity_and_rechecks_queued_sec
         )]))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !council.is_leader().await {
             tokio::time::sleep(Duration::from_millis(10)).await
         }
@@ -2593,13 +2604,25 @@ async fn runc_reusable_admission_preserves_warm_capacity_and_rechecks_queued_sec
         let task = task.clone();
         async move { runner.run(&task, Duration::from_secs(30), &cancel).await }
     });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while runner.active_commands(42, Some(&template)).await != Some(1) {
-            tokio::time::sleep(Duration::from_millis(10)).await
+    // Wait until the first command runs, or its attempt ends without ever
+    // running. No wall-clock budget of its own: a 10 s one timed out on a
+    // loaded runner while the container was still starting (#2679). The
+    // attempt's own 30 s deadline bounds this wait, and an attempt that
+    // ended can't become active, so its outcome is the failure to report.
+    let launched = std::time::Instant::now();
+    loop {
+        if runner.active_commands(42, Some(&template)).await == Some(1) {
+            eprintln!("first command active after {:?}", launched.elapsed());
+            break;
         }
-    })
-    .await
-    .unwrap();
+        if active.is_finished() {
+            panic!(
+                "the first command's attempt ended before it ran: {:?}",
+                active.await.unwrap()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await
+    }
     task.index = 1;
     task.args = vec![
         "/bin/sh".into(),
@@ -2867,7 +2890,9 @@ async fn cgroup_host_jobs_reuse_owned_helpers_with_fresh_processes_and_enforced_
     };
     let execution = runner.run(&task, Duration::from_secs(10), &cancel_command);
     let trigger = async {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        // A hang guard: the helper may start cold, and a busy host
+        // stretches that well past a few seconds (#2955).
+        tokio::time::timeout(Duration::from_secs(30), async {
             while runner.active_commands(77, task.template.as_deref()).await != Some(1) {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -3308,6 +3333,20 @@ async fn running_helper(runtime: &reliaburger::grill::ProcessGrill) -> nix::unis
     .expect("timed out waiting for the executor helper")
 }
 
+/// Asserts the captured output's last bytes are the executor's marker for
+/// output cut off after exit. They're the end of `tail`, or of `head` when
+/// the whole output fit there: `tail` only fills once `head` is full, and
+/// `head` and `tail` are contiguous while `tail` is shorter than the marker.
+fn assert_ends_with_truncation_marker(output: &reliaburger::bun::task_executor::CapturedOutput) {
+    let end = [output.head.as_slice(), output.tail.as_slice()].concat();
+    assert!(
+        end.ends_with(b"\n[reliaburger: output written after exit truncated]\n"),
+        "{} bytes, ending {:?}",
+        output.total_bytes,
+        String::from_utf8_lossy(&end[end.len().saturating_sub(80)..])
+    );
+}
+
 /// Output still buffered in an enlarged pipe at exit must all arrive; output
 /// that never stops after exit is cut off with a visible marker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3335,15 +3374,29 @@ async fn cgroup_host_executor_drains_output_buffered_at_exit() {
     // helper sees the exit. Running, it would drain them as they arrive.
     // Look the helper up only once the command holds its slot: the pool
     // retires an executor idle for a second, and on a loaded host the warm
-    // one can go before the command starts, leaving a stale pid (#715).
-    let python = shell_task(
+    // one can go before the command starts, leaving a stale pid (#715). A
+    // fixed 200 ms used to stand in for "holds its slot"; the pool's own
+    // count of started commands says it (#2955). The task carries a run so
+    // the pool can count it.
+    let mut python = shell_task(
         &template,
         1,
         "exec /usr/bin/python3 -c 'import fcntl, os, time; fcntl.fcntl(1, 1031, 1 << 20); time.sleep(0.5); os.write(1, b\"x\" * 500000)'",
     );
+    python.run = Some(reliaburger::bun::task_executor::RunIdentity {
+        batch_id: 91,
+        task_count: 2,
+        job_name: None,
+    });
     let buffered = runner.run(&python, Duration::from_secs(10), &cancel);
     let pause = async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while runner.active_commands(91, Some(&template)).await != Some(1) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the buffered command never started");
         let helper = running_helper(&runtime).await;
         kill(helper, Signal::SIGSTOP).unwrap();
         tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -3360,13 +3413,19 @@ async fn cgroup_host_executor_drains_output_buffered_at_exit() {
         )
         .await;
     assert!(endless.outcome.succeeded(), "{endless:?}");
-    let tail = &endless.output.tail;
-    assert!(
-        tail.ends_with(b"\n[reliaburger: output written after exit truncated]\n"),
-        "{} bytes, tail {:?}",
-        endless.output.total_bytes,
-        String::from_utf8_lossy(&tail[tail.len().saturating_sub(80)..])
-    );
+    assert_ends_with_truncation_marker(&endless.output);
+    // A descendant that hasn't written by the time the command exits (on a
+    // loaded host, `yes` above may not have run yet) leaves the marker as the
+    // whole output. That fits in `head`, and `tail` stays empty (#3029).
+    let silent = runner
+        .run(
+            &shell_task(&template, 3, "(sleep 2; /usr/bin/yes) & exit 0"),
+            Duration::from_secs(30),
+            &cancel,
+        )
+        .await;
+    assert!(silent.outcome.succeeded(), "{silent:?}");
+    assert_ends_with_truncation_marker(&silent.output);
     wait_until("the executor retires", || {
         budget.available() == budget.capacity()
     })
@@ -3710,8 +3769,15 @@ async fn cgroup_host_executor_adds_no_drain_wait_to_quiet_commands() {
         )
         .await;
     assert!(warm.outcome.succeeded(), "{warm:?}");
-    let started = std::time::Instant::now();
+    // The drain wait was a 10 ms `poll` timeout on every command, so with
+    // it no command can finish in under 10 ms; without it a quiet command
+    // takes about a millisecond. A busy host slows some commands past
+    // 10 ms, never all of them, so the test counts the fast ones instead of
+    // timing the whole run (#2801).
+    const DRAIN_WAIT: Duration = Duration::from_millis(10);
+    let mut took = Vec::with_capacity(200);
     for index in 1..=200 {
+        let started = std::time::Instant::now();
         let outcome = runner
             .run(
                 &shell_task(&template, index, "true"),
@@ -3719,12 +3785,22 @@ async fn cgroup_host_executor_adds_no_drain_wait_to_quiet_commands() {
                 &cancel,
             )
             .await;
+        took.push(started.elapsed());
         assert!(outcome.outcome.succeeded(), "{outcome:?}");
     }
-    let elapsed = started.elapsed();
-    eprintln!("200 sequential quiet commands took {elapsed:?}");
-    // A 10 ms wait per command alone would take 2 seconds.
-    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    took.sort();
+    let fast = took.iter().filter(|took| **took < DRAIN_WAIT).count();
+    eprintln!(
+        "200 sequential quiet commands: {fast} under {DRAIN_WAIT:?}, fastest {:?}, median {:?}, total {:?}",
+        took[0],
+        took[100],
+        took.iter().sum::<Duration>()
+    );
+    assert!(
+        fast >= 20,
+        "only {fast} of 200 quiet commands beat the {DRAIN_WAIT:?} drain wait; median {:?}",
+        took[100]
+    );
     wait_until("the executor retires", || {
         budget.available() == budget.capacity()
     })
@@ -4015,6 +4091,8 @@ const LEADER_LOSS_TASKS: u64 = 3000;
 /// network namespaces with their host veths, and executor cgroups. A run
 /// that fails before its executors retire must still release them, or the
 /// next runc test on the host meets `RTNETLINK answers: File exists` (#786).
+/// Once they're released, the fixture's root goes too, mounts and all
+/// (#3151): the residue owns the directory its test made.
 struct ExecutorResidue {
     root: std::path::PathBuf,
 }
@@ -4131,6 +4209,12 @@ impl ExecutorResidue {
 impl Drop for ExecutorResidue {
     fn drop(&mut self) {
         self.release();
+        if let Err(error) = cluster_support::clear_fixture_dir(&self.root) {
+            eprintln!(
+                "test cleanup: cannot remove {}: {error}",
+                self.root.display()
+            );
+        }
     }
 }
 
@@ -4256,8 +4340,7 @@ async fn leader_loss_mid_array(template: serde_json::Value) {
                     vec![cluster_support::local(gossip_port(0))]
                 },
                 shutdown: shutdown.child_token(),
-                data_dir_prefix: "rb-leader-loss",
-                data_root: Some(root.clone()),
+                data_root: root.clone(),
                 stale_report_timeout_secs: 10,
                 stale_node_grace: None,
                 metrics_rollup: None,

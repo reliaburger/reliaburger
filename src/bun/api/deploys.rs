@@ -348,12 +348,58 @@ pub(super) async fn cluster_deploy_history(
         }));
         warnings = failures;
     }
+    // The council's rollouts are the same on every member, so the node
+    // answering for the cluster reads them once.
+    let (rollouts, rollout_in_flight) = match (&state.council, local_only) {
+        (Some(council), false) => {
+            let app_id = crate::meat::AppId::new(app, namespace);
+            council
+                .read_desired(|desired| {
+                    desired
+                        .rollouts
+                        .get(&app_id)
+                        .map(|rollouts| (rollouts.history.clone(), rollouts.active.clone()))
+                        .unwrap_or_default()
+                })
+                .await
+        }
+        _ => (Vec::new(), None),
+    };
+    // Which steps wait on a node the cluster no longer counts alive
+    // (#3082). Only the node answering for the cluster says.
+    let rollout_waiting_on = match (&state.council, &state.membership, local_only) {
+        (Some(council), Some(membership), false) => {
+            let mut live: std::collections::HashSet<String> = membership
+                .read()
+                .await
+                .iter()
+                .map(|member| member.node_id.0.clone())
+                .collect();
+            if !state.static_capabilities.node_id.is_empty() {
+                live.insert(state.static_capabilities.node_id.clone());
+            }
+            let app_id = crate::meat::AppId::new(app, namespace);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or_default();
+            council
+                .read_desired(|desired| {
+                    crate::cluster::rollout::rollout_waits(desired, &app_id, &live, now)
+                })
+                .await
+        }
+        _ => Vec::new(),
+    };
     crate::bun::cluster_view::ClusterDeployHistory {
         app: app.to_string(),
         namespace: namespace.to_string(),
         history: crate::bun::cluster_view::merge_deploy_history(answers),
         warnings,
         spec_redaction,
+        rollouts,
+        rollout_in_flight,
+        rollout_waiting_on,
     }
 }
 
@@ -598,6 +644,7 @@ pub(super) async fn rollback_handler(
             None,
             binder,
             auth.map(|extension| extension.0),
+            None,
         )
         .await;
         return crate::sesame::auth::end_with_credential(
@@ -726,9 +773,12 @@ pub(super) async fn forward_streamed_to_leader(
             if let Some(content_type) = response.headers().get(axum::http::header::CONTENT_TYPE) {
                 builder = builder.header(axum::http::header::CONTENT_TYPE, content_type);
             }
-            builder
+            let headers = response.headers().clone();
+            let mut relayed = builder
                 .body(axum::body::Body::from_stream(response.bytes_stream()))
-                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+            carry_leader_audit(&headers, &mut relayed);
+            relayed
         }
         Ok(Err(error)) => (
             StatusCode::BAD_GATEWAY,

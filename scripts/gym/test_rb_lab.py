@@ -25,6 +25,10 @@ import k8s_cluster
 import rb_lab_cluster
 import scenario
 
+# The module's tests share one temporary directory, removed when they
+# finish (#3039).
+from module_tmp import setUpModule, tearDownModule  # noqa: E402,F401
+
 GYM_DIR = Path(__file__).resolve().parent
 LAB = GYM_DIR / "rb-lab" / "lab.sh"
 PINS = k8s_cluster.read_versions()
@@ -78,7 +82,10 @@ class LabScript(unittest.TestCase):
 
     def test_reset_opens_workload_faults_on_each_node_and_nothing_on_nodes(self):
         steps = dry_run("reset", "--nodes", "3").stdout
-        self.assertEqual(steps.count('allowed_operations = ["inject_workload_faults"]'), 3)
+        # People's workload faults, and an agent token's with the fault
+        # grant (#2845), which the game day and the staging faults use.
+        self.assertEqual(steps.count('allowed_operations = ["inject_workload_faults", '
+                                     '"inject_agent_workload_faults"]'), 3)
         self.assertNotIn("alter_node_state", steps)
         # Each node restarts once, and once more only if the first try failed.
         self.assertEqual(steps.count("{ systemctl restart reliaburger.service ||"), 3)

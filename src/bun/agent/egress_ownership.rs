@@ -321,11 +321,15 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         if !protected {
             return Ok(());
         }
-        let cgroup_id = binding.cgroup_id;
+        // Its adopted sidecars' cgroups carry its allowlist too (#1315).
+        let cgroups: Vec<u64> = binding.source_cgroups().collect();
         drop(ebpf);
-        self.reprogram_cgroup_egress(cgroup_id, None)
-            .await
-            .map_err(|error| BunError::AdoptionState(error.to_string()))
+        for cgroup in cgroups {
+            self.reprogram_cgroup_egress(cgroup, None)
+                .await
+                .map_err(|error| BunError::AdoptionState(error.to_string()))?;
+        }
+        Ok(())
     }
 
     #[cfg(not(all(feature = "ebpf", target_os = "linux")))]

@@ -26,6 +26,16 @@ pub const MAX_DATAGRAM_BYTES: usize = 1400;
 /// and this count only bounds the work per message.
 pub const MAX_PIGGYBACK_UPDATES: usize = 8;
 
+/// Most piggybacked updates one gossip message carries when they are
+/// failure rumours (`Suspect`, `Dead`, `Left`) or urgent refutations, as
+/// far as the byte budget allows (#2605). Ordinary updates still stop at
+/// [`MAX_PIGGYBACK_UPDATES`]. After a tenth of a 1,000-node fleet failed
+/// together, each node held about a hundred fresh failure rumours and
+/// eight slots a datagram gave each of them one send every few seconds,
+/// so the news took ten times as long to reach every node as one failure's
+/// did. Kept under 128, so the list's varint length prefix stays one byte.
+pub const MAX_FAILURE_PIGGYBACK_UPDATES: usize = 32;
+
 /// Most datagrams one side sends in a single anti-entropy exchange.
 ///
 /// Each [`GossipPayload::Sync`] datagram carries at most
@@ -332,8 +342,9 @@ impl MembershipUpdate {
     /// `usize::MAX` if it can't be encoded, so it never fits.
     ///
     /// The list's own length prefix is a varint, one byte for up to 127
-    /// entries, and a message carries at most [`MAX_PIGGYBACK_UPDATES`], so
-    /// adding an update never grows the prefix.
+    /// entries, and a message carries at most
+    /// [`MAX_FAILURE_PIGGYBACK_UPDATES`], so adding an update never grows
+    /// the prefix.
     pub fn encoded_len(&self) -> usize {
         encoded_size(self)
     }

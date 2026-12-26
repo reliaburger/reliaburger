@@ -14,8 +14,10 @@
 
 #[path = "support/bun_process.rs"]
 mod bun_process;
-#[path = "support/root_processes.rs"]
-mod root_processes;
+#[path = "support/fixture_dir.rs"]
+mod fixture_dir;
+// `bun_process` includes `root_processes.rs` itself (#3017).
+use bun_process::root_processes;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -32,6 +34,9 @@ const APPS: [&str; 4] = ["frontend", "backend", "redis", "loadgen"];
 struct Cleanup {
     root: PathBuf,
     api: Option<std::net::SocketAddr>,
+    // Removed by `drop` (mounts and all) before this drops and finds
+    // nothing left to remove.
+    _dir: tempfile::TempDir,
 }
 
 impl Drop for Cleanup {
@@ -64,6 +69,15 @@ impl Drop for Cleanup {
         for app in APPS {
             remove_network(&format!("default__{app}"));
             remove_cgroup(&Path::new("/sys/fs/cgroup/reliaburger/default").join(app));
+        }
+        // Last, once nothing runs from the root: a root Bun's identity
+        // tmpfs stay mounted beneath it after the process dies, and
+        // `remove_dir_all` can't remove a mount point (#3151).
+        if let Err(error) = fixture_dir::clear_fixture_dir(&self.root) {
+            eprintln!(
+                "test cleanup: cannot remove {}: {error}",
+                self.root.display()
+            );
         }
     }
 }
@@ -211,10 +225,12 @@ fn inline_mirrors() -> String {
 /// name. `extra_config` is appended to the node config.
 async fn start_demo(extra_config: &str) -> Demo {
     assert!(nix::unistd::geteuid().is_root(), "run as root");
-    let root = tempfile::tempdir().unwrap().keep();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
     let mut cleanup = Cleanup {
         root: root.clone(),
         api: None,
+        _dir: dir,
     };
     let ingress = reserve_address().port();
     let config = root.join("node.toml");
@@ -416,6 +432,7 @@ allowed_operations = ["inject_workload_faults"]
     .await;
     let client = demo.client();
     let fault = |fault_type| FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type,
@@ -519,8 +536,12 @@ allowed_operations = ["inject_workload_faults"]
         median >= 290.0,
         "median connect {median} ms under a 300ms delay"
     );
+    // The delay is a floor: a busy host can only add to each read, so the
+    // check is against the delay itself, not against `before`, which a load
+    // spike may have inflated (#2955). Two commands each held back at least
+    // 290 ms, the slack the connect check above allows.
     assert!(
-        during >= before + Duration::from_millis(500),
+        during >= Duration::from_millis(2 * 290),
         "a 300ms delay only moved the cache read from {before:?} to {during:?}"
     );
 
@@ -577,18 +598,30 @@ allowed_operations = ["inject_workload_faults"]
             "frontend-{replica} kept its delay: {qdisc}"
         );
     }
-    let after = demo.median_cache_read().await;
-    eprintln!("cache read median after clearing the delay: {after:?}");
-    let healed = demo.path_frontend_to_redis().await;
-    assert_eq!(healed.overall_result, TraceVerdict::Pass);
+    // A delay that outlived its clear would hold every read back for good,
+    // while a busy host slows only some of them. So wait for a quiet median
+    // rather than judge one taken during a load spike (#2955).
+    let after = eventually(Duration::from_secs(60), || async {
+        let after = demo.median_cache_read().await;
+        eprintln!("cache read median after clearing the delay: {after:?}");
+        (after < before + Duration::from_millis(200)).then_some(after)
+    })
+    .await;
     assert!(
-        healed.latency_ms.is_some_and(|median| median < 100.0),
-        "{:?}",
-        healed.latency_ms
+        after.is_some(),
+        "the delay outlived its clear: {before:?} before"
     );
+    let healed = eventually(Duration::from_secs(60), || async {
+        let healed = demo.path_frontend_to_redis().await;
+        (healed.overall_result == TraceVerdict::Pass
+            && healed.latency_ms.is_some_and(|median| median < 100.0))
+        .then_some(healed)
+    })
+    .await;
     assert!(
-        after < before + Duration::from_millis(200),
-        "the delay outlived its clear: {before:?} before, {after:?} after"
+        healed.is_some(),
+        "the path never healed: {}",
+        serde_json::to_string_pretty(&demo.path_frontend_to_redis().await).unwrap()
     );
 }
 
@@ -617,7 +650,7 @@ async fn frontend_restarts(client: &BunClient, instance: &str) -> u32 {
         .await
         .unwrap_or_default()
         .into_iter()
-        .find(|status| status.id == instance && status.state == "running")
+        .find(|status| status.id == instance && status.is_ready())
         .map(|status| status.restart_count)
         .unwrap_or_default()
 }

@@ -41,8 +41,15 @@ pattern with `$` rather than `^`.
 
 `-f` follows every replica on every node and prefixes each line with its node
 and instance, like `[rb-4f2a9c1e07b3-2 default__web-0] GET /healthz 200`. It
-picks up replicas scheduled onto new nodes as they appear. If a node goes
-away mid-stream, you get a `warning:` on stderr and the rest keep streaming.
+picks up replicas scheduled onto new nodes as they appear. A node gossip
+marks suspect is still followed, since it usually still answers. If a node
+goes away mid-stream, you get one `warning:` on stderr naming what gossip
+says about it, like `warning: node rb-4f2a9c1e07b3-2: gossip marks it dead;
+no longer following its logs`, and the rest keep streaming. When it comes
+back, its new lines join the stream again. A node the app is placed on that
+is already down when you start gets the same warning, ending `not following
+its logs`. If a suspect node's stream fails, the warning says
+`(gossip marks it suspect)` after its name, once, while it stays suspect.
 
 Without `-f`, lines from one instance print bare. Once the tail spans more
 than one instance, each line starts with `[default__web-0]`, and an instance
@@ -51,12 +58,17 @@ that moved nodes keeps its name, so its two runs show as
 wrote them. Lines from different runs are interleaved by their nodes' clocks,
 so near-simultaneous lines from two runs can appear in either order.
 
-A node that contributes nothing gets a `warning:` line on stderr naming it and
-the reason, and you still get every other node's lines:
+The query asks every node gossip calls alive or suspect. A suspect node
+usually still answers, so its lines are in the answer; if it doesn't answer
+within 10 seconds, the rest still come back. A node that contributes nothing
+gets a `warning:` line on stderr naming it and the reason, and you still get
+every other node's lines. A suspect node's warning says so, like
+`warning: no logs from node rb-4f2a9c1e07b3-2 (gossip marks it suspect): timed out after 10s`.
 
 | Warning ends with | What to look at |
 |---|---|
-| `not in the membership table` | the app is placed there but gossip doesn't see the node; `relish nodes` |
+| `gossip marks it dead` or `gossip marks it left` | the app is placed there but the node is down, so it wasn't asked; `relish nodes` |
+| `not in the membership table` | the app is placed there but gossip has never heard of the node; `relish nodes` |
 | `timed out after 10s` | the node is up but slow or stuck; its journal, `relish wtf` |
 | `request failed (connect or TLS): …` | network, firewall or certificates between the nodes |
 | `answered HTTP 403: …` (or another status) | the node refused or failed; the body says why |
@@ -172,6 +184,20 @@ the output says which node shipped what to where. For an archive that keeps up
 by itself, and that lets a node prune under disk pressure, set
 `[logs] export_path` instead.
 
+`relish logs-search` reads an object-store archive in place, every node's
+subdirectory under the URL (or one node's, if you name it):
+
+```sh
+relish logs-search s3://my-bucket/logs "SELECT app, count(*) AS n FROM logs GROUP BY app"
+relish logs-search gs://my-bucket/logs/node-1 "SELECT line FROM logs WHERE app = 'web'"
+```
+
+The search runs on your machine, with your credentials, not the node's: it
+reads the standard `AWS_*` variables for `s3://` (`AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, and `AWS_ENDPOINT` for an S3-compatible
+server other than AWS) and `GOOGLE_*` or `SERVICE_ACCOUNT` for `gs://`. Any
+other URL scheme is refused.
+
 To export a local store directly, including a custom store while its agent is
 stopped, run `relish logs-export --source /path/to/parquet --dest ./archive` on
 the node. This one uses the store's checkpoint and never contacts an agent. If
@@ -192,7 +218,13 @@ The TUI and the web dashboard (Brioche) chart live CPU and memory. The CLI
 namespace, state, PID, restarts, the latest CPU and memory sample each
 node's collector took (`process_cpu_percent`, `process_memory_bytes`), and
 `THROTTLED`, the share of the instance's CPU periods that ran out of its CPU
-limit between the last two samples. A `-` means no sample yet. Array tasks run outside the app supervisor, so they get
+limit between the last two samples. For an app that exports a latency
+histogram, `REQ/S`, `P50` and `P99` are different: not one sample but the
+instance's request rate and latency over the last two minutes (three
+scrapes, when `[metrics] app_scrape_interval_secs` is over 40), all from
+that histogram, so the rate is the traffic the percentiles describe (see
+[Latency against load](#latency-against-load)). A `-` means no sample yet,
+or no latency histogram. Array tasks run outside the app supervisor, so they get
 one row per job definition and profile on each node instead: the PID column
 shows how many tasks run there (`tasks:27`), and CPU and memory come from the
 tasks' cgroups on Linux (`job_cpu_percent`, `job_memory_bytes`). A node that
@@ -352,23 +384,85 @@ whichever node you talk to:
 relish metrics web                           # every metric, one number each
 relish metrics web --name http_requests_total   # per instance, with a trend
 relish metrics web --name http_request_duration_seconds --since 1h
+relish metrics web --name http_request_duration_seconds --quantile 0.999
+relish metrics web --by-load                 # latency by request rate
 ```
 
 ```text
 METRIC                         TYPE       SERIES  INSTANCES  VALUE
-http_request_duration_seconds  histogram       2          2  mean 11.9ms
+http_request_duration_seconds  histogram       2          2  mean 11.9ms  p50 52.5ms  p95 99.8ms  p99 500.0ms  at 8.40/s
 http_requests_total            counter         4          2  8.40/s
 up                             gauge           2          2  2
 ```
 
 A counter (`_total`) shows its per-second rate, a histogram its mean
-observation, anything else its latest value, each added up across instances.
-With `--name` you get one line per instance, a rate for counters and a
-sparkline; a histogram named by its base shows mean latency per instance.
+observation, its p50, p95 and p99 and the rate it observed at (for a latency
+histogram, the request rate), anything else its latest value, each added up
+across instances. With `--name` you get one line per instance, a
+rate for counters and a sparkline; a histogram named by its base shows mean
+latency and the percentiles per instance, over the whole `--since` window,
+with a sparkline of the mean. `--quantile` picks other percentiles, from 0 to
+1 (repeat it for several); they replace the default three.
+
+The percentiles come from the histogram's buckets, worked out the way
+Prometheus's
+[`histogram_quantile`](https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile)
+does: find the bucket the percentile falls in and assume its observations
+are spread evenly across it. So a percentile is only as precise as the
+buckets around it. One that falls above the highest finite bucket shows that
+bucket's bound: a p99 of `500.0ms` with a top bucket of `le="0.5"` means "more
+than 500 ms". A window with no observations, and a summary (which has no
+buckets), show `-`. A counter that went down counts as a restart, as with
+rates. Mean latency alone hides the tail: an app answering 99 requests in
+1 ms and one in 2 s has a mean of 21 ms and a p99 near 2 s.
 `up` is 1 while an instance's last scrape worked and 0 when it failed. The
-app's page in the web dashboard charts the same data, one line per instance.
+app's page in the web dashboard charts the same data, one line per instance,
+and adds a p99 latency chart when the latency histogram has buckets. The
+chart endpoint draws any percentile:
+`/v1/metrics/app/{app}/{namespace}/chart?name=X&kind=quantile&q=0.99` gives
+`X`'s p99 per instance for each scrape interval.
 Axes and legends pick a readable unit (`12 MiB`, `300 µs`, `1.5k req/s`),
 and the legend shows each line's newest value until you hover over a point.
+The requests chart sits beside the p99 chart, over the same fifteen minutes,
+so a p99 that climbs with the traffic reads straight across. An app with no
+request counter gets its rate from the latency histogram's `_count`.
+
+#### Latency against load
+
+"Slow at peak" asks a question about two series at once: at what request
+rate does p99 take off? `--by-load` answers it in one table. It cuts the
+window into whole minutes, groups them into five request-rate bands of equal
+width from the quietest minute to the busiest, and shows each band's p50 and
+p99:
+
+```sh
+relish metrics web --by-load --since 1h
+```
+
+```text
+default/web http_request_duration_seconds by request rate (last 1h, 59 whole minutes)
+REQ/S        MINUTES   REQUESTS        P50        P99
+5.00-12.00        22      11400     12.5ms     24.8ms
+12.00-19.00       14      12600     12.5ms     24.8ms
+19.00-26.00       12      16200     13.1ms     48.2ms
+26.00-33.00        0          0          -          -
+33.00-40.00       11      26400    550.0ms    991.0ms
+```
+
+Here p99 is flat up to about 26 req/s and forty times worse at 33 req/s and
+up: that's the knee. An empty band shows `-`, since nothing ran at that rate.
+Both the rate and the percentiles come from the app's latency histogram
+(`http_request_duration_seconds`, or the first histogram whose name says
+duration or latency): its `+Inf` bucket counts every request it timed, so the
+rate is exactly the traffic the latency describes. `--name` picks another
+histogram, `--quantile` other percentiles, and `-o json` carries each band's
+`low`, `high`, `minutes`, `requests` and `quantiles`. The minute the window
+opens in and the one still running are left out, because they hold only part
+of a minute's requests.
+
+`relish wtf` and `relish agent context` look for the same knee over the
+last twenty minutes; see `latency-knee` in
+[Diagnostics](07_diagnostics.md#every-finding).
 
 A scrape takes at most an 8 MiB response and 20,000 samples; one over either
 limit fails whole, so nothing from it is stored, `up` is 0 for that instance
@@ -493,6 +587,15 @@ Each job run records one event on the leader when it ends (`job-completed`,
 `job-failed`, `job-cancelled`), when its outcome becomes unknown
 (`job-unknown`) or when a cron occurrence is skipped for want of capacity
 (`job-skipped`), however many tasks it has.
+
+A node records `orphaned-workload` when a host app's process owner died while
+the app ran (an OOM kill of the owner, or `systemctl kill -s KILL
+reliaburger`). Its details name the `instance`, the `process_group`, how it
+was stopped (`stop`: `graceful` or `kill`) and the `outcome`: `killed`, a
+warning, with the `cgroup` it was killed through, after which the instance
+starts again; or `refused`, critical, with the `refusal` saying why Bun
+couldn't stop it, such as a node with no workload cgroup. See
+`deploy-an-app` for when that happens.
 
 Besides deploys, restarts, health, jobs, alerts and faults, the events record
 who changed trust: creating or revoking an API token (`token.created`,

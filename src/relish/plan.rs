@@ -176,7 +176,12 @@ pub fn generate_plan(config: &Config, current: Option<&[CurrentResource]>) -> Ap
             summary.push(("port".to_string(), port.to_string()));
         }
         if let Some(ref health) = app.health {
-            summary.push(("health".to_string(), health.path.clone()));
+            // An HTTP check shows its path, any other its kind.
+            let probe = health
+                .path
+                .clone()
+                .unwrap_or_else(|| health.protocol.to_string());
+            summary.push(("health".to_string(), probe));
         }
         if let Some(ref memory) = app.memory {
             summary.push(("memory".to_string(), memory.to_memory_string()));

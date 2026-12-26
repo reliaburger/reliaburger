@@ -40,8 +40,8 @@ pub enum ManualCommand {
     /// One chapter, or one section of it, as Markdown: `diagnostics` or
     /// `diagnostics#SECTION`.
     Show {
-        /// A chapter (its short name or part of its title), optionally with
-        /// `#` and a section's anchor.
+        /// A chapter (short name or part of its title), optionally with `#`
+        /// and a section's anchor.
         target: String,
     },
 }
@@ -321,9 +321,11 @@ pub struct ShowData {
     pub file: String,
     /// The chapter's title.
     pub title: String,
-    /// The section's heading, or `null` for the whole chapter.
+    /// The section's heading; absent for the whole chapter.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub heading: Option<String>,
-    /// The section's anchor, or `null` for the whole chapter.
+    /// The section's anchor; absent for the whole chapter.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub anchor: Option<String>,
     /// The first and last line shown, counting from 1 in `file`.
     pub lines: LineRange,

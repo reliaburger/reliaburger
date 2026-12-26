@@ -281,14 +281,14 @@ class SetupPeers(unittest.TestCase):
 
     def test_a_setup_peer_without_a_live_owner_is_a_leak(self):
         other="vtc-"+"0"*8
-        self.assertEqual(self.check([inventory.veth(OWNER),other]),["2 present, at most 1 expected"])
+        self.assertEqual(self.check([inventory.veth(OWNER),other]),[other+" has no instance"])
         # An owner that isn't proven live doesn't excuse its own peer either.
-        self.assertEqual(self.check([SETUP_PEER],owners=()),["2 present, at most 1 expected"])
+        self.assertEqual(self.check([SETUP_PEER],owners=()),[SETUP_PEER+" has no instance"])
 
     def test_a_setup_peer_still_present_in_the_next_inventory_is_a_leak(self):
         self.assertEqual(self.check([inventory.veth(OWNER),SETUP_PEER]),[])
-        self.assertEqual(self.check([inventory.veth(OWNER),SETUP_PEER]),["2 present, at most 1 expected"])
-        self.assertEqual(self.check([inventory.veth(OWNER),SETUP_PEER]),["2 present, at most 1 expected"])
+        self.assertEqual(self.check([inventory.veth(OWNER),SETUP_PEER]),[SETUP_PEER+" has no instance"])
+        self.assertEqual(self.check([inventory.veth(OWNER),SETUP_PEER]),[SETUP_PEER+" has no instance"])
 
     def test_a_new_setup_peer_in_the_next_inventory_is_excused_again(self):
         second="default__executor-"+PREFIX+"-154"
@@ -842,25 +842,20 @@ class HostForward(unittest.TestCase):
             def do_GET(self):
                 self.send_response(200); self.send_header("Content-Length","2"); self.end_headers(); self.wfile.write(b"ok")
             def log_message(self,*arguments): pass
-        server=http.server.HTTPServer(("127.0.0.1",0),handler or Answer)
+        import no_lookup_http  # binds without a reverse lookup (#3051)
+        server=no_lookup_http.HTTPServer(("127.0.0.1",0),handler or Answer)
         threading.Thread(target=server.serve_forever,daemon=True).start()
         self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
         return server.server_address[1]
 
     def closed_port(self, count=1):
-        """The first of `count` consecutive ports nothing listens on."""
-        import socket
-        while True:
-            with socket.socket() as first:
-                first.bind(("127.0.0.1",0)); port=first.getsockname()[1]
-                try:
-                    others=[socket.socket() for _ in range(count-1)]
-                    for offset,other in enumerate(others,1): other.bind(("127.0.0.1",port+offset))
-                except OSError:
-                    continue
-                finally:
-                    for other in others: other.close()
-                return port
+        """The first of `count` consecutive ports nothing listens on: port 1
+        up, as the Rust tests' refused_address() (#1844). A port probed with
+        bind(0) and released can be another process's listener by the time
+        the checker connects (#3030); port 1 and 2 sit below every ephemeral
+        range and nothing on a test host serves tcpmux or compressnet."""
+        assert count <= 2, count
+        return 1
 
     def fake_limactl(self, code="200", exit_code=0):
         """`limactl shell VM sudo curl …` answering from inside the guest."""

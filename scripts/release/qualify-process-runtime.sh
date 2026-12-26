@@ -9,7 +9,7 @@
 # (mTLS, as every cluster has) and starts Bun on the process runtime with an
 # `allowed_binaries` list. Then, on that node:
 #
-#   - an `exec` app (python3's HTTP server) comes up healthy;
+#   - an `exec` app (python3's HTTP server, by no_lookup_http.py) comes up ready;
 #   - killed, it's restarted;
 #   - applied with a new command, it rolls to it;
 #   - an app with an image is refused (#914);
@@ -24,7 +24,10 @@
 # one-node lane's, so the three-node lane goes straight to the profile, and
 # its verdict allows no required case to be skipped.
 #
-# It writes a Markdown record and the logs to the evidence directory. It
+# It writes a Markdown record and the logs to the evidence directory, with
+# each node's workload output (workload-logs-N.json, #3165). When
+# a step fails it also prints, to its own stderr, the command that failed,
+# the end of lane.log and the end of each Bun's log (#3159). It
 # needs sudo once, to put bun at /usr/local/bin/bun, where `relish test`'s
 # workload cases run it from; it removes it again if it wasn't there. With
 # --nodes 3 it also uses sudo for the namespaces and their bridge, and Bun
@@ -41,6 +44,8 @@
 #                           directory under /tmp)
 #   --nodes 1|3             one node (default), or three in network namespaces
 set -euo pipefail
+# -E: functions inherit the ERR trap that names a failing command (#3159).
+set -E
 
 usage() { sed -n '3,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
 fail() { printf 'process-runtime: %s\n' "$*" >&2; exit 1; }
@@ -78,6 +83,7 @@ esac
 python=/usr/bin/python3
 [ -x "$python" ] || fail "the exec app runs $python, and there's none"
 "$python" "$here/require_python.py"
+"$python" "$here/require_fast_lookup.py"
 for tool in curl sudo; do command -v "$tool" >/dev/null || fail "$tool is required"; done
 if [ "$nodes" = 3 ]; then
     for tool in ip setpriv openssl; do command -v "$tool" >/dev/null || fail "$tool is required for --nodes 3"; done
@@ -94,6 +100,11 @@ placed_bun=false
 bridge=rbpr0
 namespaces_made=false
 printf 'evidence: %s\nwork: %s\n' "$evidence" "$work"
+# A step sends its output to lane.log, and a failing command ends the lane
+# inside that redirection, so the EXIT trap would write there too. Keep the
+# caller's stdout and stderr on 3 and 4 for it (#3159); a Bun, which
+# outlives the step, gets neither.
+exec 3>&1 4>&2
 
 stage=preparing
 step_started=
@@ -103,16 +114,23 @@ version=
 commit=
 candidate_digest=
 test_summary='not run'
+failed_command=
+# errexit ends the lane at the first failing command, so this is it.
+trap 'failed_command=${failed_command:-"line $LINENO: $BASH_COMMAND"}' ERR
 
 finish() {
     local status=$?
-    trap - EXIT
+    trap - EXIT ERR
+    exec 1>&3 2>&4
     if [ "$status" = 0 ] && [ "$stage" = finished ]; then
         result=PASS
     else
         rows+="| $stage | $(( $(date +%s) - ${step_started:-$(date +%s)} )) s | FAIL ($status) |"$'\n'
-        tail -20 "$evidence/lane.log" >&2 || true
+        printf 'process-runtime: "%s" failed: %s (exit %s)\n' "$stage" "${failed_command:-unknown}" "$status" >&2
+        show_tail "$evidence/lane.log"
+        for log in "$work"/bun*.log; do [ -e "$log" ] && show_tail "$log"; done
     fi
+    keep_workload_logs
     if [ -n "$bun_pid" ]; then
         "$relish" delete web >/dev/null 2>&1 || true
         kill "$bun_pid" 2>/dev/null || true
@@ -124,6 +142,7 @@ finish() {
     {
         printf '# Process runtime lane: %s\n\n' "${version:-unknown}"
         printf -- '- **Result:** %s%s\n' "$result" "$([ "$result" = PASS ] || printf ' (at: %s)' "$stage")"
+        [ "$result" = PASS ] || printf -- '- **Failed command:** `%s`\n' "${failed_command:-unknown}"
         printf -- '- **Candidate:** `%s/candidate.json`, SHA-256 `%s`\n' "$base_url" "${candidate_digest:-unknown}"
         printf -- '- **Commit:** `%s`\n' "${commit:-unknown}"
         printf -- '- **Nodes:** %s\n' "$([ "$nodes" = 3 ] && echo 'three, one per network namespace' || echo one)"
@@ -139,6 +158,32 @@ finish() {
     exit "$status"
 }
 trap finish EXIT
+
+# Each node's workload output, from its log store, while its Bun still runs
+# (#3165). A workload that exits as it starts leaves its reason nowhere
+# else: the runtime removes its owner directory, capture files and all.
+# These are the newest rows from `relish test`'s namespaces plus every
+# stderr line, at most the endpoint's 10,000 per node. A node that doesn't
+# answer leaves its error in the file instead.
+workload_logs_sql="SELECT timestamp, namespace, app, instance, stream, line FROM logs \
+WHERE namespace LIKE 'rbtest-%' OR stream = 'stderr' ORDER BY timestamp DESC"
+keep_workload_logs() {
+    local index address
+    [ -n "${RELIABURGER_TOKEN:-}" ] || return 0
+    for index in $(seq "$nodes"); do
+        address=127.0.0.1
+        [ "$nodes" = 1 ] || address=10.88.0.$index
+        curl -sS --fail-with-body --max-time 30 --cacert "$RELIABURGER_CA_CERT" \
+            --header @<(printf 'Authorization: Bearer %s\n' "$RELIABURGER_TOKEN") \
+            --get --data-urlencode "q=$workload_logs_sql" "https://$address:9117/v1/logs/sql" \
+            > "$evidence/workload-logs-$index.json" 2>&1 || true
+    done
+}
+
+show_tail() { # show_tail FILE: its last 40 lines, on stderr
+    printf -- '--- the last 40 lines of %s\n' "${1##*/}" >&2
+    tail -40 "$1" >&2 || true
+}
 
 # One step: its name, then a command. It runs under errexit, not in a
 # conditional, so the first failing command in it ends the lane; the EXIT
@@ -166,8 +211,12 @@ within() {
 
 sha256() { sha256sum "$1" | awk '{print $1}'; }
 web() { "$relish" apps web -o json | "$python" -c "import json,sys; i=json.load(sys.stdin)[0]; print(i['$1'])"; }
-running() { [ "$(web state)" = running ]; }
-restarted() { [ "$(web restart_count)" -ge 1 ] && running; }
+# An instance whose check passes is `ready` (#634), whatever the runtime says.
+# A pull request that changes this lane runs it against the latest published
+# release (process-runtime.yml), and releases before 0.4.0 still call it
+# `running`, so both words count until 0.4.0 is the latest release.
+ready() { case "$(web state)" in ready | running) return 0 ;; *) return 1 ;; esac; }
+restarted() { [ "$(web restart_count)" -ge 1 ] && ready; }
 serves() { [ "$(curl -fsS --max-time 2 http://127.0.0.1:18080/version 2>/dev/null)" = "$1" ]; }
 
 fetch() {
@@ -208,7 +257,7 @@ make_cluster() {
         --passphrase-file "$work/passphrase")
     "$python" "$here/process_runtime.py" config "$config" "$work" "$python"
     export RELIABURGER_CA_CERT=$work/init/identity/root-ca.crt
-    (cd "$work" && exec "$bun" --cluster --runtime process --config "$config" > "$work/bun.log" 2>&1) &
+    (cd "$work" && exec "$bun" --cluster --runtime process --config "$config" > "$work/bun.log" 2>&1 3>&- 4>&-) &
     bun_pid=$!
     within 90 "$relish" status
     RELIABURGER_TOKEN=$("$relish" token create --name lane-admin --role admin -o json \
@@ -221,7 +270,7 @@ web_app() { # web_app <directory>
     cat > "$work/web.toml" <<EOF
 [app.web]
 exec = "$python"
-command = ["-m", "http.server", "18080", "--bind", "127.0.0.1", "--directory", "$work/site/$1"]
+command = ["$here/no_lookup_http.py", "18080", "--bind", "127.0.0.1", "--directory", "$work/site/$1"]
 port = 18080
 
 [app.web.health]
@@ -242,7 +291,7 @@ deploy() {
     within 60 serves v1
     # A cluster places the app after apply returns, and an instance that
     # already answers can still be waiting for its first health check.
-    within 30 running
+    within 30 ready
 }
 
 restart() {
@@ -319,13 +368,19 @@ make_namespaces() {
     done
 }
 
+# signal_namespace NAMESPACE SIGNAL: signal every process in it. A process
+# can exit between `ip netns pids` listing it and `kill` reaching it. kill
+# then fails, and xargs with it (exit 123), so the caller checks instead that
+# the namespace empties (#3159).
+signal_namespace() {
+    sudo ip netns pids "$1" 2>/dev/null | xargs -r sudo kill "-$2" 2>/dev/null || true
+}
+
 # Stop every process in the namespaces, then remove them and the bridge.
 remove_namespaces() {
     local index signal
     for signal in TERM KILL; do
-        for index in 1 2 3; do
-            sudo ip netns pids "rbpr$index" 2>/dev/null | xargs -r sudo kill "-$signal" 2>/dev/null || true
-        done
+        for index in 1 2 3; do signal_namespace "rbpr$index" "$signal"; done
         [ "$signal" = KILL ] || sleep 5
     done
     for index in 1 2 3; do sudo ip netns del "rbpr$index" 2>/dev/null || true; done
@@ -336,7 +391,7 @@ start_node() { # start_node INDEX LISTEN
     (cd "$work" && exec sudo ip netns exec "rbpr$1" setpriv --reuid="$(id -u)" --regid="$(id -g)" \
         --init-groups env HOME="$HOME" PATH="$PATH" \
         "$bun" --cluster --runtime process --config "$work/n$1.toml" --listen "$2" \
-        >> "$work/bun-$1.log" 2>&1 < /dev/null) &
+        >> "$work/bun-$1.log" 2>&1 < /dev/null 3>&- 4>&-) &
 }
 
 three_alive() {
@@ -362,7 +417,7 @@ make_three_nodes() {
     within 90 in_namespace rbpr1 env RELIABURGER_CA_CERT="$ca" "$relish" status
     token=$(in_namespace rbpr1 env RELIABURGER_CA_CERT="$ca" "$relish" token create \
         --name lane-admin --role admin -o json | "$python" -c 'import json,sys; print(json.load(sys.stdin)["token"])')
-    sudo ip netns pids rbpr1 | xargs -r sudo kill
+    signal_namespace rbpr1 TERM
     within 30 bash -c '[ -z "$(sudo ip netns pids rbpr1)" ]'
     start_node 1 0.0.0.0:9117
     export RELIABURGER_TOKEN=$token RELIABURGER_ENDPOINT=https://10.88.0.1:9117
@@ -405,7 +460,7 @@ if [ "$nodes" = 3 ]; then
     step "three-node cluster on the process runtime" make_three_nodes
 else
     step "one-node cluster on the process runtime" make_cluster
-    step "exec app healthy" deploy
+    step "exec app ready" deploy
     step "restart after a kill" restart
     step "roll to a new command" roll
     step "image app refused" refuse_image

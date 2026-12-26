@@ -326,7 +326,7 @@ pub fn render(inspection: &Inspection) -> String {
     for namespace in namespaces {
         let running = instances
             .iter()
-            .filter(|(_, instance)| instance.namespace == namespace && instance.state == "running")
+            .filter(|(_, instance)| instance.namespace == namespace && instance.is_ready())
             .count();
         let _ = writeln!(out, "App: {name} (namespace {namespace})");
         let wanted = desired.iter().find(|app| app.namespace == namespace);
@@ -434,7 +434,7 @@ mod tests {
             id: id.to_string(),
             app_name: "hello".to_string(),
             namespace: namespace.to_string(),
-            state: "running".to_string(),
+            state: "ready".to_string(),
             restart_count: 0,
             host_port: None,
             exit_code: None,
@@ -446,6 +446,8 @@ mod tests {
             data_on_node: false,
             sidecars: Vec::new(),
             reason: None,
+            health: None,
+            runtime_state: None,
         }
     }
 
@@ -465,6 +467,7 @@ mod tests {
 
     fn desired(replicas: u32, placements: &[(&str, u32)]) -> DesiredAppEvidence {
         DesiredAppEvidence {
+            moving_copies: Vec::new(),
             owner: None,
             app: "hello".to_string(),
             namespace: "default".to_string(),
@@ -479,7 +482,10 @@ mod tests {
             volume_home_away: None,
             unschedulable: None,
             volume_homes: Vec::new(),
+            managed_volumes: Vec::new(),
+            stopped: false,
             rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
             cpu_autoscale: None,
         }
     }

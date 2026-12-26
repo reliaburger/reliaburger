@@ -677,7 +677,8 @@ promises more, each with its issue.
   page reviewed against the release, pages that can't go stale, a cloud
   walkthrough, 1.0 criteria and a place to talk. Its first wave has merged;
   the rest runs beside 0.4.0.
-- [ ] **0.4.0: "The front door"**
+- [x] **0.4.0: "The front door".** [Released](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.0)
+  on 18 December 2026
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/13)). ACME certificates for the ingress ([#1667](https://github.com/reliaburger/reliaburger/issues/1667),
   [plan](plans/2026-11-06-plan-f08-acme.md)), an ingress address that fails
   over between nodes on bare metal ([#2109](https://github.com/reliaburger/reliaburger/issues/2109)), and TCP and exec health checks
@@ -694,8 +695,16 @@ promises more, each with its issue.
   address that fails over hold that team back more than missing drain does.
   Interactive exec, port-forward, Compose import and the configuration
   export were planned here too; on 6 December 2026 they moved to 0.3.6 with
-  the rest of the train. In progress.
-- [ ] **0.4.1: "Planned maintenance"**
+  the rest of the train. The third candidate passed the full gate, with one
+  agent-loop turn over the 1 s budget accepted for 0.4.0 and fixed in 0.4.1
+  ([#3012](https://github.com/reliaburger/reliaburger/issues/3012);
+  [closure](qualification/2026-12-17-v0.4.0-release-closure.md)), and the
+  failover address moved and failed over within its budgets on the Wyse
+  lab; #2109 stays open for the Wyse exit test. 0.4.0 moves the protocol
+  from 63 to 64 and the state format from 79 to 80, so a 0.3.6 cluster
+  starts afresh ([upgrading from 0.3.6](releasing.md#upgrading-from-036)).
+- [x] **0.4.1: "Planned maintenance".** [Released](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.1)
+  on 25 December 2026
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/7),
   [plan](plans/2026-12-06-plan-0.4.1.md),
   [review](plans/2026-11-19-review-0.4.x.md),
@@ -709,10 +718,25 @@ promises more, each with its issue.
   on a real drain ([#661](https://github.com/reliaburger/reliaburger/issues/661)). Alongside: one cluster-wide rollout budget
   ([#1776](https://github.com/reliaburger/reliaburger/issues/1776)), what small nodes pay to write and book-keep
   ([#2628](https://github.com/reliaburger/reliaburger/issues/2628), [#2621](https://github.com/reliaburger/reliaburger/issues/2621), [#2209](https://github.com/reliaburger/reliaburger/issues/2209)), peer pulls of large
-  images ([#2773](https://github.com/reliaburger/reliaburger/issues/2773)) and the leader at 1,000 nodes ([#2605](https://github.com/reliaburger/reliaburger/issues/2605)).
+  images ([#2773](https://github.com/reliaburger/reliaburger/issues/2773)), the leader at 1,000 nodes ([#2605](https://github.com/reliaburger/reliaburger/issues/2605)), eBPF pins a
+  stopped node leaves behind ([#3033](https://github.com/reliaburger/reliaburger/issues/3033)) and a retried deploy that
+  replaces its never-healthy replicas in place ([#2951](https://github.com/reliaburger/reliaburger/issues/2951)).
   Exit test: a rolling OS update of three appliance nodes under load, where a
   volume app keeps every acknowledged write and moves once, replicated apps
   never drop below their budget, and no instance dies without its stop hook.
+  On three Wyse 3040s an OS rollout drained each node before its reboot with
+  a six-replica app never below six, and three cold moves of volume apps
+  lost no acknowledged write. An OS rollout doesn't move volumes, so "moves
+  once" didn't apply, and #661 stays open for 0.4.2. The gate passed on its second
+  rehearsal and the candidate's own fast tiers, with the jobs final's one
+  `memory_high`, a soak placing too much on one node, accepted as a harness
+  artefact ([#3223](https://github.com/reliaburger/reliaburger/issues/3223);
+  [closure](qualification/2026-12-25-v0.4.1-release-closure.md)). It ships
+  with a drain that waits on a replica with nowhere to go as a known issue
+  ([#3218](https://github.com/reliaburger/reliaburger/issues/3218), fixed in
+  0.4.2). 0.4.1 moves the protocol from 64 to 65 and the state format from
+  80 to 81, so a 0.4.0 cluster starts afresh
+  ([upgrading from 0.4.0](releasing.md#upgrading-from-040)).
 - [ ] **0.4.2: "When a node dies"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/22),
   [plan](plans/2026-12-11-plan-0.4.2.md)). A volume app survives losing its node: a standby copy of the
@@ -725,7 +749,7 @@ promises more, each with its issue.
   standby reuses 0.4.1's volume transfer: it's a cold move's pre-sync that
   never cuts over. On 7 December 2026 the maintainer swapped 0.4.2 and
   0.4.3, so a dead node's volume app comes before plugging into a team's
-  tools.
+  tools. In progress, next after 0.4.1.
 - [ ] **0.4.3: "Plug into what you have"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/18),
   [research](plans/2026-10-18-research-ai-sre.md)). What 0.2.7 and 0.2.8 left
@@ -734,8 +758,7 @@ promises more, each with its issue.
   Alertmanager-compatible webhooks ([#1089](https://github.com/reliaburger/reliaburger/issues/1089)), custom alert rules
   ([#1773](https://github.com/reliaburger/reliaburger/issues/1773)), a Prometheus endpoint and remote-write ([#2113](https://github.com/reliaburger/reliaburger/issues/2113)), log
   patterns in Ketchup ([#1087](https://github.com/reliaburger/reliaburger/issues/1087)), the timeline's second half ([#1084](https://github.com/reliaburger/reliaburger/issues/1084)), a
-  remote MCP endpoint ([#1092](https://github.com/reliaburger/reliaburger/issues/1092)), agent token limits ([#1082](https://github.com/reliaburger/reliaburger/issues/1082)), a larger
-  local-model eval ([#1837](https://github.com/reliaburger/reliaburger/issues/1837)), and OIDC login for people ([#2112](https://github.com/reliaburger/reliaburger/issues/2112)). No LLM
+  remote MCP endpoint ([#1092](https://github.com/reliaburger/reliaburger/issues/1092)), agent token limits ([#1082](https://github.com/reliaburger/reliaburger/issues/1082)), and OIDC login for people ([#2112](https://github.com/reliaburger/reliaburger/issues/2112)). No LLM
   inside `bun`.
 - [ ] **0.4.4 and 0.4.5: "Stronger walls"**
   ([0.4.4](https://github.com/reliaburger/reliaburger/milestone/20),
@@ -849,13 +872,14 @@ What's still missing, with its issue where one exists. The
 [whitepaper](whitepaper.md) describes the full vision; this page tracks only
 what's shipped and what's scheduled.
 
-- **Agent-loop turns that wait on the disk (0.3.6).** Under heavy write
-  load, a runtime worker can still block on the ext4 journal (closing an
-  executor's control socket, or faulting in cold code after a restart) and
-  hold one agent-loop turn past its 1 s budget
-  ([#2924](https://github.com/reliaburger/reliaburger/issues/2924),
-  [#2726](https://github.com/reliaburger/reliaburger/issues/2726), both
-  planned for 0.4.0).
+- **Agent-loop turns that wait on the disk (0.4.0).** The kernel's memory
+  compaction can split the page-cache folios Bun locked its code into and
+  drop their mappings, so a runtime worker can still fault on code and
+  hold one agent-loop turn past its 1 s budget under heavy write load
+  ([#3012](https://github.com/reliaburger/reliaburger/issues/3012)).
+  0.4.1 stops the compaction from splitting Bun's code on the appliance and
+  the quickstart guest, and no 0.4.1 soak stalled on an instruction fetch;
+  #3012 stays open for 0.4.2 until more soaks show the stall is gone.
 
 - **Acceptance gates 0.1.0 didn't close.** V01, the live catalogue on three
   independent runc nodes

@@ -29,7 +29,7 @@ async fn workload_receives_spiffe_certificate(
     }
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(crate::tls_provider::ring()),
     )
     .build()
     .map_err(|error| format!("cannot configure workload certificate verification: {error}"))?;

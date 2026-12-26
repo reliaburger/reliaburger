@@ -105,6 +105,7 @@ REQUIRED_JOBS = (
     "benchmarks",
     "task-array benchmarks",
     "S3 round trip",
+    "ACME against Pebble",
 )
 
 

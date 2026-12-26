@@ -227,8 +227,9 @@ pub async fn serve(
     info: MachineInfo,
     seed_path: PathBuf,
 ) -> std::io::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let certified = rustls::ServerConfig::builder()
+    let _ = crate::tls_provider::ring().install_default();
+    let certified = crate::tls_provider::server_config_builder()
+        .map_err(std::io::Error::other)?
         .with_no_client_auth()
         .with_single_cert(
             vec![rustls::pki_types::CertificateDer::from(

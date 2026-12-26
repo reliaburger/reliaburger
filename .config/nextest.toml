@@ -1,5 +1,7 @@
-# 0.9.145 fixes sibling capture-pipe inheritance on Apple platforms. 0.9.151
-# is past GHSA-vc25-qg58-w57c, which needs run recording (not enabled here).
+# 0.9.145 fixes sibling capture-pipe inheritance on Apple platforms through
+# the pipe()-then-FD_CLOEXEC race (a spawn still holds pipes while it runs;
+# see the macOS leak window below). 0.9.151 is past GHSA-vc25-qg58-w57c,
+# which needs run recording (not enabled here).
 nextest-version = "0.9.151"
 
 [store]
@@ -33,15 +35,20 @@ upgrade-heavy = { max-threads = 1 }
 crash-recovery = { max-threads = 1 }
 
 # On macOS, tests that spawn nothing were sometimes reported as LEAK-FAIL
-# while other agents' builds loaded the host (#2863, #2690). Nothing
-# outlived them: they start no process, thread or task, and every test in
-# the workspace closes its stdout and stderr within 1 ms of exiting (11,447
-# tests at a 10 ms window and 20,474 lib tests at 1 ms, at load up to 35,
-# leaked nothing). So the 100 ms window was timing a stall of nextest or the
-# host, not the test. On macOS the window is 1 s: an orphan that lives
-# longer still fails its test, and Linux keeps 100 ms. Overrides in the
-# default profile apply to every profile, and no other override sets
-# `leak-timeout`, so this one covers every test.
+# while other agents' builds loaded the host (#2863, #2690). The test didn't
+# hold its pipes; nextest did. XNU's posix_spawn copies every descriptor of
+# the parent, close-on-exec ones included, and closes those only as the call
+# returns. nextest 0.9.151 runs its posix_spawns side by side (a read lock),
+# and a test's capture pipes stay open in nextest until that test's own spawn
+# returns. So a spawn for test B that starts in that window holds test A's
+# pipes until B's spawn finishes, and if that outlasts A's run plus the leak
+# window, A is reported as leaking. A spawn normally takes 1 to 3 ms (at most
+# 11 ms in 22,000 at load 18 to 27), so crossing the old window took a spawn
+# stalled for a few hundred milliseconds, longer than A's whole run. On macOS
+# the window is 1 s, so it now takes a spawn stalled for over a second; an
+# orphan that lives that long still fails its test, and Linux keeps 100 ms.
+# Overrides in the default profile apply to every profile, and no other
+# override sets `leak-timeout`, so this one covers every test.
 [[profile.default.overrides]]
 platform = { host = 'cfg(target_os = "macos")' }
 leak-timeout = { period = "1s", result = "fail" }
@@ -79,6 +86,14 @@ slow-timeout = { period = "120s", terminate-after = 5 }
 # so this precedes the host-network timeout its `runc_` name also matches.
 [[profile.default.overrides]]
 filter = 'binary(autoscale_memory)'
+test-group = "host-network"
+slow-timeout = { period = "120s", terminate-after = 4 }
+
+# An agent's game day pulls busybox, starts three runc replicas and waits
+# for a killed one to restart. The first matching override wins, so this
+# precedes the host-network timeout its `runc_` name also matches.
+[[profile.default.overrides]]
+filter = 'binary(agent_chaos)'
 test-group = "host-network"
 slow-timeout = { period = "120s", terminate-after = 4 }
 
@@ -156,6 +171,17 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 # limit only has to catch a hang.
 [[profile.default.overrides]]
 filter = '(binary(runc_intent) & test(=inventory_leaves_out_intents_forgotten_while_it_reads)) | test(=upgrade::manager::tests::preparing_a_large_binary_leaves_the_runtime_free)'
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+# The bundle size test compresses the whole source tarball, about 40 MB,
+# at zstd level 19, on one thread, to measure what a release would embed.
+# zstd itself is optimised in test builds (Cargo.toml), and level 19 is
+# simply that slow: about 13 s alone on a Mac Studio performance core. CI's
+# coverage run gives it a share of a small runner beside seven other tests,
+# where it ran out of the default 60 s (#3139). A cheaper level wouldn't
+# measure what ships. The limit only has to catch a hang.
+[[profile.default.overrides]]
+filter = 'test(=relish::source_bundle::tests::the_bundle_stays_under_ten_megabytes_at_release_level)'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
 # Two `relish agent patch` tests extract the whole embedded source bundle,
@@ -236,6 +262,14 @@ filter = 'binary(autoscale_memory)'
 test-group = "host-network"
 slow-timeout = { period = "120s", terminate-after = 4 }
 
+# An agent's game day pulls busybox, starts three runc replicas and waits
+# for a killed one to restart. The first matching override wins, so this
+# precedes the host-network timeout its `runc_` name also matches.
+[[profile.ci.overrides]]
+filter = 'binary(agent_chaos)'
+test-group = "host-network"
+slow-timeout = { period = "120s", terminate-after = 4 }
+
 # The delegated namespace override above (#2315).
 [[profile.ci.overrides]]
 filter = 'binary(owned_task_arrays) & test(=runc_delegated_namespace_isolation_and_policy_loss_retire_the_original_owner)'
@@ -279,6 +313,11 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 # The runc intent race and upgrade stall override above (#2009, #2021).
 [[profile.ci.overrides]]
 filter = '(binary(runc_intent) & test(=inventory_leaves_out_intents_forgotten_while_it_reads)) | test(=upgrade::manager::tests::preparing_a_large_binary_leaves_the_runtime_free)'
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+# The bundle size override above (#3139).
+[[profile.ci.overrides]]
+filter = 'test(=relish::source_bundle::tests::the_bundle_stays_under_ten_megabytes_at_release_level)'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
 # The agent patch and process job case overrides above (#2034, #2035).

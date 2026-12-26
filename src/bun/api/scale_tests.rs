@@ -153,6 +153,38 @@ async fn a_scale_changes_the_stored_spec_until_the_file_is_applied_again() {
     assert_eq!(cluster.web().await.replicas, Replicas::Fixed(1));
 }
 
+/// A scale is the same version at another count, for an app whose file
+/// names no namespace too: the stored spec keeps every field but the count,
+/// so its rollout fingerprint doesn't move and no node rolls the replicas
+/// it already runs. Writing `namespace = "default"` into a spec that had
+/// none made the scale a new version.
+#[tokio::test]
+async fn a_scale_of_an_app_with_no_namespace_in_its_file_keeps_its_version() {
+    let cluster = cluster("scale-version").await;
+    cluster
+        .apply("[app.ctl]\nimage = \"ctl:1\"\nreplicas = 3\n")
+        .await;
+    let ctl = AppId::new("ctl", "default");
+    let before = cluster.council.desired_state().await.apps[&ctl].clone();
+
+    for replicas in [5, 2] {
+        let (status, body) = cluster
+            .scale(&cluster.deployer, "/v1/scale/ctl/default", replicas)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let after = cluster.council.desired_state().await.apps[&ctl].clone();
+        assert_eq!(after.replicas, Replicas::Fixed(replicas));
+        assert_eq!(
+            crate::meat::deploy_types::rollout_fingerprint(&after),
+            crate::meat::deploy_types::rollout_fingerprint(&before),
+            "a scale to {replicas} changed the version"
+        );
+        let mut same_count = after;
+        same_count.replicas = before.replicas;
+        assert_eq!(same_count, before, "a scale changes only the count");
+    }
+}
+
 /// The scale is in the audit log under its own action, naming the caller.
 #[tokio::test]
 async fn a_scale_is_audited() {
@@ -364,4 +396,58 @@ async fn a_standalone_node_says_to_change_the_file() {
         "{bytes:?}"
     );
     shutdown.cancel();
+}
+
+/// A scale and an env change to one app at the same time both land
+/// (#2872): the count and the new key are in the stored spec afterwards,
+/// whichever committed first.
+#[tokio::test]
+async fn a_scale_and_an_env_change_at_once_both_land() {
+    let cluster = cluster("scale-and-env").await;
+    cluster.apply(WEB).await;
+
+    for round in 0..4u32 {
+        let replicas = round + 2;
+        let key = format!("ROUND_{round}");
+        let env_body = format!(r#"{{"set":{{"{key}":"yes"}}}}"#);
+        let ((scaled, scale_body), (changed, env_body)) = tokio::join!(
+            cluster.scale(&cluster.deployer, "/v1/scale/web/shop", replicas),
+            cluster.post("/v1/env/web/shop", &cluster.deployer, &env_body),
+        );
+        assert_eq!(scaled, StatusCode::OK, "{scale_body}");
+        assert!(scale_body.contains("committed"), "{scale_body}");
+        assert_eq!(changed, StatusCode::OK, "{env_body}");
+        assert!(env_body.contains("committed"), "{env_body}");
+        let web = cluster.web().await;
+        assert_eq!(web.replicas, Replicas::Fixed(replicas), "round {round}");
+        assert!(web.env.contains_key(&key), "round {round}: {:?}", web.env);
+    }
+}
+
+/// An apply that changes the image, landing while a scale is between its
+/// read and its write, keeps its image (#2872). The scale either lands on
+/// top of the applied spec or is refused as a conflict; it never writes the
+/// old image back.
+#[tokio::test]
+async fn an_apply_racing_a_scale_keeps_the_new_image() {
+    let cluster = cluster("scale-vs-apply").await;
+    cluster.apply(WEB).await;
+
+    for round in 0..4u32 {
+        let image = format!("web:{}", round + 2);
+        let manifest = WEB.replace("web:1", &image);
+        let ((applied, apply_body), (scaled, scale_body)) = tokio::join!(
+            cluster.post("/v1/apply", &cluster.deployer, &manifest),
+            cluster.scale(&cluster.deployer, "/v1/scale/web/shop", 3),
+        );
+        assert_eq!(applied, StatusCode::OK, "{apply_body}");
+        assert!(apply_body.contains("committed"), "{apply_body}");
+        assert_eq!(scaled, StatusCode::OK, "{scale_body}");
+        assert!(
+            scale_body.contains("committed") || scale_body.contains("changed while"),
+            "{scale_body}"
+        );
+        let web = cluster.web().await;
+        assert_eq!(web.image.as_deref(), Some(image.as_str()), "round {round}");
+    }
 }

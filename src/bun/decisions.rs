@@ -39,6 +39,9 @@ pub enum DecisionKind {
     Restart,
     /// Why the cluster refused a deploy.
     Refusal,
+    /// Why a node withdrew an instance from service or put it back,
+    /// without restarting it (#634).
+    Health,
 }
 
 /// One rule a decision can name.
@@ -88,6 +91,16 @@ pub const RULES: &[DecisionRule] = &[
                 "kept",
                 "replicas that stayed where they were, so weren't decided again",
             ),
+            (
+                "leaving",
+                "replicas a drain is moving off their node, which these replace, each as \
+                 instance on node; each keeps running until the app can spare it",
+            ),
+            (
+                "cordoned",
+                "cordoned nodes that could otherwise have run it, each with why (operator, \
+                 drain, upgrade, os_rollout or fault); four are named and the rest counted",
+            ),
         ],
     },
     DecisionRule {
@@ -109,6 +122,16 @@ pub const RULES: &[DecisionRule] = &[
                 "replicas that stayed where they were, so weren't decided again",
             ),
             ("yielded", "replicas placed on room job work holds"),
+            (
+                "leaving",
+                "replicas a drain is moving off their node, which these replace, each as \
+                 instance on node; each keeps running until the app can spare it",
+            ),
+            (
+                "cordoned",
+                "cordoned nodes that could otherwise have run it, each with why (operator, \
+                 drain, upgrade, os_rollout or fault); four are named and the rest counted",
+            ),
         ],
     },
     DecisionRule {
@@ -119,6 +142,11 @@ pub const RULES: &[DecisionRule] = &[
         evidence: &[
             ("<instance>", "the node it runs on"),
             ("eligible", "how many nodes passed the filter"),
+            (
+                "cordoned",
+                "cordoned nodes that could otherwise have run it, each with why (operator, \
+                 drain, upgrade, os_rollout or fault); four are named and the rest counted",
+            ),
         ],
     },
     DecisionRule {
@@ -137,10 +165,113 @@ pub const RULES: &[DecisionRule] = &[
             (
                 "reason",
                 "no_ready_node, no_label_match, no_container_runtime, no_capable_node, \
-                 host_port_taken or no_room",
+                 host_port_taken, no_room or every_node_cordoned",
             ),
             ("placed", "replicas that have a node"),
             ("wanted", "replicas the app wants"),
+            (
+                "unreachable",
+                "the nodes, comma-separated, the leader can't reach and keeps the missing \
+                 replicas on because nowhere else may take them; only when they're all it \
+                 lacks, which makes the app unknown there, not short",
+            ),
+            (
+                "cordoned",
+                "cordoned nodes that could otherwise have run it, each with why (operator, \
+                 drain, upgrade, os_rollout or fault); four are named and the rest counted",
+            ),
+        ],
+    },
+    DecisionRule {
+        id: "placement.drain_moved",
+        kind: DecisionKind::Placement,
+        meaning: "a drain moves a replica that can restart elsewhere off its node: its \
+                  replacement is placed on another node first (that placement's `leaving` \
+                  evidence), and the scheduler stops the old replica once the app can spare \
+                  it: it isn't serving, or the app keeps its replica count less its deploy's \
+                  `max_unavailable` serving without it",
+        evidence: &[
+            ("stopped", "the replicas stopped, each as instance on node"),
+            ("draining", "the draining nodes they left"),
+            ("wanted", "the replicas the app wants"),
+            (
+                "still_leaving",
+                "replicas a drain is still moving, which keep running for now",
+            ),
+        ],
+    },
+    DecisionRule {
+        id: "placement.drain_blocked",
+        kind: DecisionKind::Placement,
+        meaning: "the app keeps its data on a draining node, in a managed volume or a host \
+                  path, so the drain doesn't move its replica: it stays and blocks the drain \
+                  until `relish drain --force` stops it or `relish uncordon` ends the drain. \
+                  Under an OS rollout's drain it's an info line, not a warning: the replica \
+                  stays on the node through the reboot and the rollout doesn't wait for it",
+        evidence: &[
+            (
+                "<instance>",
+                "the node it stays on, and why it can't move; the first four replicas",
+            ),
+            ("more", "how many more of its replicas block the drain"),
+            ("blocker", "managed_volume or host_path"),
+            ("draining", "the draining node"),
+        ],
+    },
+    DecisionRule {
+        id: "placement.drain_forced",
+        kind: DecisionKind::Placement,
+        meaning: "a forced drain stopped a replica that couldn't move, where it was: its data \
+                  stays on the node, it isn't started anywhere else, and it starts on that \
+                  node again once the drain ends",
+        evidence: &[
+            ("stopped", "the replicas stopped, each as instance on node"),
+            ("blocker", "managed_volume or host_path"),
+            ("draining", "the draining node"),
+        ],
+    },
+    DecisionRule {
+        id: "placement.move_target",
+        kind: DecisionKind::Placement,
+        meaning: "a drain started with `--move-volumes` moves a replica with a managed volume \
+                  cold, and the leader chose where: among the nodes that are alive, not \
+                  draining or retired, that hold no replica of the app and that the scheduler \
+                  judges can run one more (labels, readiness, cordons and room, with every \
+                  placement and move already committed counted), the one holding the fewest \
+                  placements, then the first by name. The node the replica's last move was cancelled to sits this \
+                  request out, unless it's the only one left",
+        evidence: &[
+            (
+                "<instance>",
+                "the node chosen, the placements it holds, how many nodes could have taken \
+                 the replica (one sitting out isn't counted), and the runner-up",
+            ),
+            ("draining", "the draining node the replica leaves"),
+            ("move", "the move's id, for `relish move status`"),
+            (
+                "sat_out",
+                "the node that sat this request out, because the replica's last move was \
+                 cancelled to it",
+            ),
+        ],
+    },
+    DecisionRule {
+        id: "placement.move_no_target",
+        kind: DecisionKind::Placement,
+        meaning: "a drain started with `--move-volumes` should move a replica cold, and no \
+                  node can take it, so it stays and the drain waits; recorded once per wait. \
+                  A replica whose move the council would refuse (its app's budget is spent, \
+                  a rollout is in flight, a drain or rollout is relocating it) has a node to \
+                  go to and isn't recorded here: `relish drain status` says why it has no \
+                  move yet",
+        evidence: &[
+            (
+                "<instance>",
+                "why, in the leader's words: every other node is down, draining, retired or \
+                 already holds the app, or what the scheduler said of each node that was \
+                 left",
+            ),
+            ("draining", "the draining node the replica is on"),
         ],
     },
     DecisionRule {
@@ -184,9 +315,16 @@ pub const RULES: &[DecisionRule] = &[
             ),
             (
                 "consecutive_failures",
-                "the failed probes in a row when the startup grace ran out",
+                "the failed probes in a row when the startup window ran out",
             ),
-            ("probe", "the protocol, port and path probed"),
+            (
+                "probe",
+                "what was probed: the kind, then the port and path or the command",
+            ),
+            (
+                "probe_error",
+                "why the last probe couldn't run on the node, when it couldn't",
+            ),
             ("interval_seconds", "the time between probes"),
         ],
     },
@@ -194,7 +332,8 @@ pub const RULES: &[DecisionRule] = &[
         id: "restart.health_failed",
         kind: DecisionKind::Restart,
         meaning: "the instance failed its health check `threshold` times in a row, so the node \
-                  withdrew it from service and restarted it",
+                  withdrew it from service, and it stayed not ready for `restart_after`, so the \
+                  node restarted it",
         evidence: &[
             ("instance", "the instance restarted"),
             ("attempt", "which restart this is, counting from 1"),
@@ -214,8 +353,27 @@ pub const RULES: &[DecisionRule] = &[
                 "threshold",
                 "failed probes in a row that make it unhealthy (`threshold_unhealthy`)",
             ),
-            ("probe", "what was probed: protocol, port and path"),
+            (
+                "probe",
+                "what was probed: the kind, then the port and path or the command",
+            ),
+            (
+                "probe_error",
+                "why the last probe couldn't run on the node, when it couldn't",
+            ),
+            (
+                "probe_output",
+                "an exec check's exit and the start of what it printed: the app's text",
+            ),
             ("interval_seconds", "seconds between probes"),
+            (
+                "not_ready_seconds",
+                "seconds since it was withdrawn from service, without a return to ready",
+            ),
+            (
+                "restart_after_seconds",
+                "seconds not ready that restart it (`restart_after`)",
+            ),
         ],
     },
     DecisionRule {
@@ -232,13 +390,122 @@ pub const RULES: &[DecisionRule] = &[
     DecisionRule {
         id: "restart.never_healthy",
         kind: DecisionKind::Restart,
-        meaning: "the instance never passed its health check during its startup grace, so \
-                  the node stopped it and marked it failed instead of restarting it",
+        meaning: "the instance never passed its health check within its `startup_timeout`, \
+                  so the node stopped it and marked it failed instead of restarting it",
         evidence: &[
             ("instance", "the instance given up"),
             ("consecutive_failures", "the failed probes in a row"),
-            ("probe", "the protocol, port and path probed"),
+            (
+                "probe",
+                "what was probed: the kind, then the port and path or the command",
+            ),
+            (
+                "probe_error",
+                "why the last probe couldn't run on the node, when it couldn't",
+            ),
+            (
+                "probe_output",
+                "an exec check's exit and the start of what it printed: the app's text",
+            ),
             ("interval_seconds", "the time between probes"),
+            (
+                "startup_timeout_seconds",
+                "seconds it had to pass its first check (`startup_timeout`)",
+            ),
+        ],
+    },
+    DecisionRule {
+        id: "health.not_ready",
+        kind: DecisionKind::Health,
+        meaning: "a ready instance failed its health check `threshold` times in a row, so the \
+                  node withdrew it from service; it keeps running, and is restarted only if it \
+                  stays not ready for `restart_after`",
+        evidence: &[
+            ("instance", "the instance"),
+            ("consecutive_failures", "failed probes in a row"),
+            (
+                "threshold",
+                "failed probes in a row that withdraw it (`threshold_unhealthy`)",
+            ),
+            (
+                "probe",
+                "what was probed: the kind, then the port and path or the command",
+            ),
+            (
+                "probe_error",
+                "why the last probe couldn't run on the node, when it couldn't",
+            ),
+            (
+                "probe_output",
+                "an exec check's exit and the start of what it printed: the app's text",
+            ),
+            ("interval_seconds", "seconds between probes"),
+            (
+                "withdrawals_last_hour",
+                "times it was withdrawn in the last hour without a restart",
+            ),
+        ],
+    },
+    DecisionRule {
+        id: "health.ready",
+        kind: DecisionKind::Health,
+        meaning: "a not-ready instance passed its health check `threshold_healthy` times in a \
+                  row, so the node put it back in service without restarting it",
+        evidence: &[
+            ("instance", "the instance"),
+            ("consecutive_failures", "failed probes in a row"),
+            (
+                "threshold",
+                "failed probes in a row that withdraw it (`threshold_unhealthy`)",
+            ),
+            (
+                "probe",
+                "what was probed: the kind, then the port and path or the command",
+            ),
+            (
+                "probe_error",
+                "why the last probe couldn't run on the node, when it couldn't",
+            ),
+            (
+                "probe_output",
+                "an exec check's exit and the start of what it printed: the app's text",
+            ),
+            ("interval_seconds", "seconds between probes"),
+            (
+                "withdrawals_last_hour",
+                "times it was withdrawn in the last hour without a restart",
+            ),
+        ],
+    },
+    DecisionRule {
+        id: "health.flapping",
+        kind: DecisionKind::Health,
+        meaning: "an instance was withdrawn from service four times in an hour without a \
+                  restart, so the node stops recording each withdrawal this hour",
+        evidence: &[
+            ("instance", "the instance"),
+            ("consecutive_failures", "failed probes in a row"),
+            (
+                "threshold",
+                "failed probes in a row that withdraw it (`threshold_unhealthy`)",
+            ),
+            (
+                "probe",
+                "what was probed: the kind, then the port and path or the command",
+            ),
+            (
+                "probe_error",
+                "why the last probe couldn't run on the node, when it couldn't",
+            ),
+            (
+                "probe_output",
+                "an exec check's exit and the start of what it printed: the app's text",
+            ),
+            ("interval_seconds", "seconds between probes"),
+            (
+                "withdrawals_last_hour",
+                "times it was withdrawn in the last hour without a restart",
+            ),
         ],
     },
     DecisionRule {
@@ -250,6 +517,24 @@ pub const RULES: &[DecisionRule] = &[
             ("instance", "the instance the sidecar belongs to"),
             ("sidecar", "the sidecar"),
             ("attempt", "the sidecar's restarts so far"),
+        ],
+    },
+    DecisionRule {
+        id: "restart.sidecar_unhealthy",
+        kind: DecisionKind::Restart,
+        meaning: "a sidecar failed its own health check for `restart_after` while its instance \
+                  kept running, so the node killed it to restart it alone",
+        evidence: &[
+            ("instance", "the instance the sidecar belongs to"),
+            ("sidecar", "the sidecar"),
+            (
+                "probe",
+                "what was probed: the kind, then the port and path or the command",
+            ),
+            (
+                "restart_after_seconds",
+                "seconds it may fail its check before it's restarted (`restart_after`)",
+            ),
         ],
     },
     DecisionRule {
@@ -406,6 +691,7 @@ mod tests {
                 DecisionKind::Placement => "placement.",
                 DecisionKind::Restart => "restart.",
                 DecisionKind::Refusal => "deploy.refused.",
+                DecisionKind::Health => "health.",
             };
             assert!(rule.id.starts_with(prefix), "{}", rule.id);
             assert!(!rule.evidence.is_empty(), "{} has no evidence", rule.id);

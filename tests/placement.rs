@@ -24,6 +24,8 @@ mod cluster_support;
 use cluster_support::{MembershipSource, WiredNode, WiredNodeOptions, local, start_wired_node};
 #[path = "support/bun_process.rs"]
 mod bun_process;
+#[path = "support/process_scratch.rs"]
+mod process_scratch;
 use bun_process::{PortBlockReservation, reserve_port_block_lease};
 
 /// Ports per node: gossip, +1 Raft, +2 reporting, +3 API.
@@ -92,6 +94,7 @@ async fn partition(
     inject_node_fault_once_council_settles(
         node,
         &reliaburger::smoker::types::FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: reliaburger::smoker::types::FaultType::CouncilPartition {
@@ -194,6 +197,11 @@ struct NodeSetup {
     stale_node_grace: Option<Duration>,
     /// Run the process runtime, which runs no containers (#914).
     process_only: bool,
+    /// Most voters the council seats; `None` keeps Bun's default.
+    council_size_cap: Option<usize>,
+    /// Where the node keeps its data, when not this process's scratch
+    /// directory (a Btrfs filesystem, for #657's exit test on Btrfs).
+    data_root: Option<std::path::PathBuf>,
 }
 
 impl Default for NodeSetup {
@@ -204,8 +212,21 @@ impl Default for NodeSetup {
             stale_report_timeout_secs: 30,
             stale_node_grace: None,
             process_only: false,
+            council_size_cap: None,
+            data_root: None,
         }
     }
+}
+
+/// Where this test process keeps its wired nodes' data: one directory per
+/// node, named after it, removed when the process exits (#3039).
+///
+/// Nodes used to keep their data in `$TMPDIR/rb-placement-<name>-<port>`,
+/// which nothing removed. A restart test stops a node and starts it again
+/// on the same directory, so the directory has to outlive the node, and
+/// nextest's process per test makes the process's exit the test's end.
+fn data_root() -> &'static std::path::Path {
+    process_scratch::process_root()
 }
 
 async fn start_node_with(
@@ -222,14 +243,15 @@ async fn start_node_with(
         stale_report_timeout_secs,
         stale_node_grace,
         process_only,
+        council_size_cap,
+        data_root: node_data_root,
     } = setup;
     let wired = start_wired_node(WiredNodeOptions {
         name: name.to_string(),
         gossip_port,
         seeds,
         shutdown: shutdown.clone(),
-        data_dir_prefix: "rb-placement",
-        data_root: None,
+        data_root: node_data_root.unwrap_or_else(|| data_root().to_path_buf()),
         stale_report_timeout_secs,
         stale_node_grace,
         metrics_rollup: Some(Duration::from_millis(500)),
@@ -252,7 +274,7 @@ async fn start_node_with(
         task_arrays: None,
         task_arrays_on_agent_budget: None,
         process_only,
-        council_size_cap: None,
+        council_size_cap,
     })
     .await;
 
@@ -698,6 +720,137 @@ async fn a_scale_through_a_follower_converges_until_the_file_is_applied_again() 
     }
 }
 
+/// Every live `web` replica on `nodes`, as `node/instance` with its pid.
+async fn live_web_pids(nodes: &[&Node]) -> std::collections::BTreeMap<String, Option<u32>> {
+    let mut found = std::collections::BTreeMap::new();
+    for node in nodes {
+        let Ok(statuses) = node.client.status().await else {
+            continue;
+        };
+        found.extend(
+            statuses
+                .iter()
+                .filter(|s| {
+                    s.app_name == "web"
+                        && !matches!(s.state.as_str(), "stopped" | "stopping" | "failed")
+                })
+                .map(|s| (format!("{}/{}", node.name, s.id), s.pid)),
+        );
+    }
+    found
+}
+
+/// `relish scale` starts or stops only the difference: the replicas
+/// that were running keep their instance ids and their pids when the count
+/// goes up, and the ones that stay keep them when it comes down. The app's
+/// file names no namespace, which is what made a scale look like a new
+/// version: the leader ran a cluster rollout (#1776) and every node rolled
+/// the replicas it already ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_scale_leaves_the_running_replicas_alone() {
+    let shutdown = CancellationToken::new();
+
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("keep1", base, vec![], &shutdown).await;
+    let n2 = start_node("keep2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("keep3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let config = reliaburger::config::Config::parse(
+        r#"
+        [app.web]
+        script = "exec sleep 600"
+        replicas = 3
+    "#,
+    )
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let mut last_apply: Option<tokio::time::Instant> = None;
+    while tokio::time::Instant::now() < deadline && live_web_instances(&nodes).await < 3 {
+        if last_apply.is_none_or(|t| t.elapsed() >= Duration::from_secs(8)) {
+            let _ = tokio::time::timeout(Duration::from_secs(15), n1.client.apply(&config)).await;
+            last_apply = Some(tokio::time::Instant::now());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // What follows is a scale of a version that rolled out everywhere.
+    wait_for_released_web(&n1, 1).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let rollouts_before = web_rollouts(&n1).await.expect("web's rollout record");
+    assert_eq!(rollouts_before.active, None, "a rollout is still in flight");
+    let original = live_web_pids(&nodes).await;
+    assert_eq!(original.len(), 3, "app never came up: {original:?}");
+    assert!(
+        original.values().all(Option::is_some),
+        "a running replica has a pid: {original:?}"
+    );
+
+    // Long enough for a node-by-node roll to reach every node, were one
+    // to start: the leader's reconcile tick, then each node's replacement.
+    let settle = Duration::from_secs(20);
+    for (replicas, current) in [(5, 3), (2, 5)] {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            n1.client
+                .scale("web", "default", replicas, Some(current), false),
+        )
+        .await
+        .expect("scale did not hang")
+        .expect("scale succeeded");
+        let scaled_by = tokio::time::Instant::now() + Duration::from_secs(60);
+        while tokio::time::Instant::now() < scaled_by
+            && live_web_instances(&nodes).await != replicas as usize
+        {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        tokio::time::sleep(settle).await;
+        let now = live_web_pids(&nodes).await;
+        assert_eq!(
+            now.len(),
+            replicas as usize,
+            "the cluster didn't converge on {replicas}: {now:?}"
+        );
+        let kept: Vec<_> = original
+            .iter()
+            .filter(|(id, pid)| now.get(*id) == Some(*pid))
+            .collect();
+        // Going up keeps all three; coming down to two keeps two of them.
+        assert_eq!(
+            kept.len(),
+            original.len().min(replicas as usize),
+            "a scale to {replicas} restarted running replicas: before {original:?}, now {now:?}"
+        );
+        assert!(
+            now.keys().all(|id| !id.contains("-g")),
+            "a scale to {replicas} started a new generation: {now:?}"
+        );
+        // The leader starts no cluster rollout for it either (#1776): the
+        // record holds the one released version and the same history.
+        let rollouts = web_rollouts(&n1).await.expect("web's rollout record");
+        assert_eq!(
+            (&rollouts.active, &rollouts.history, rollouts.released.len()),
+            (&None, &rollouts_before.history, 1),
+            "a scale to {replicas} ran as a rollout"
+        );
+    }
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
 /// Every instance of `apps` on `nodes`, as `node/id:state`, or why a node
 /// didn't answer.
 async fn app_instances(nodes: &[&Node], apps: &[&str]) -> Result<Vec<String>, String> {
@@ -749,22 +902,25 @@ async fn deleted_apps_reapplied_at_once_converge_every_cycle() {
 
     // Host apps, so each needs a port of its own: two can't share one on a
     // node (#2601).
-    let config = reliaburger::config::Config::parse(
+    let backend_port = cluster_support::listening_port();
+    let frontend_port = cluster_support::listening_port();
+    let config = reliaburger::config::Config::parse(&format!(
         r#"
         [app.backend]
         script = "exec sleep 600"
         replicas = 2
-        port = 9899
+        port = {backend_port}
 
         [app.frontend]
         script = "exec sleep 600"
         replicas = 3
-        port = 9898
+        port = {frontend_port}
         [app.frontend.ingress]
         host = "fixture.reapply.test"
     "#,
-    )
+    ))
     .unwrap();
+    assert_listening_on_app_ports(&config);
     let apps = [("backend", 2), ("frontend", 3)];
     let names = ["backend", "frontend"];
     let converged = async |cycle: usize| {
@@ -778,7 +934,7 @@ async fn deleted_apps_reapplied_at_once_converge_every_cycle() {
                             .iter()
                             .filter(|i| i.contains(&format!("/default__{app}-")))
                             .collect();
-                        if mine.len() != replicas || mine.iter().any(|i| !i.ends_with(":running")) {
+                        if mine.len() != replicas || mine.iter().any(|i| !i.ends_with(":ready")) {
                             why = Some(format!("{instances:?}"));
                         }
                     }
@@ -1164,7 +1320,7 @@ async fn a_host_apps_port_holds_one_instance_per_node() {
     let serving = loop {
         let instances = every_instance_of(&nodes, "edge").await;
         if let [(node, id, state, Some(pid), _)] = instances.as_slice()
-            && state == "running"
+            && state == "ready"
             && status_line(app_port).await.as_deref() == Some("HTTP/1.1 200 OK")
         {
             assert_eq!(node, "h1");
@@ -1195,7 +1351,7 @@ async fn a_host_apps_port_holds_one_instance_per_node() {
             [(
                 "h1".to_string(),
                 serving.0.clone(),
-                "running".to_string(),
+                "ready".to_string(),
                 Some(serving.1),
                 0
             )],
@@ -1227,6 +1383,681 @@ async fn a_host_apps_port_holds_one_instance_per_node() {
 /// V02 soak on 9e6a6b6: `relish stop` then `apply` brought a volume app back
 /// on another node, with an empty volume. It must go back to the node that
 /// holds its data, even when the scheduler would now rather go elsewhere.
+/// #657: a cold move takes a replica with no volume from its node to
+/// another. It stops on the source before it starts on the target, keeps
+/// its ordinal (and so its instance name), and the move ends completed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_cold_move_carries_a_replica_to_another_node() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("m1", base, vec![], &shutdown).await;
+    let n2 = start_node("m2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("m3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let web = r#"
+        [app.web]
+        image = "app:v1"
+        command = ["sleep", "600"]
+    "#;
+    let source = apply_until_live(&n1, &nodes, web, "web").await;
+    assert_eq!(source.len(), 1, "{source:?}");
+    let target = ["m1", "m2", "m3"]
+        .into_iter()
+        .find(|name| *name != source[0])
+        .unwrap()
+        .to_string();
+
+    let command = reliaburger::moves::MoveCommand {
+        app: "web".into(),
+        namespace: "default".into(),
+        replica: None,
+        to: target.clone(),
+        mode: reliaburger::moves::MoveMode::Cold,
+    };
+    let record = n1
+        .client
+        .move_request(&command)
+        .await
+        .expect("move accepted");
+    assert_eq!(record.replica.ordinal, 0);
+
+    // Never on two nodes at once, and on the target in the end.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let mut done = false;
+    while tokio::time::Instant::now() < deadline {
+        let live = nodes_with_live(&nodes, "web").await;
+        assert!(live.len() <= 1, "web runs on {live:?} at once");
+        let listing = n1.client.moves().await.expect("move listing");
+        let phase = listing
+            .moves
+            .iter()
+            .find(|m| m.id == record.id)
+            .map(|m| m.phase);
+        if phase == Some(reliaburger::moves::MovePhase::Completed) && live == [target.clone()] {
+            done = true;
+            break;
+        }
+        assert_ne!(phase, Some(reliaburger::moves::MovePhase::Cancelled));
+        assert_ne!(phase, Some(reliaburger::moves::MovePhase::RecoveryRequired));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(done, "the move never completed on {target}");
+
+    let on_target = nodes.iter().find(|n| n.name == target).unwrap();
+    let statuses = on_target.client.status().await.unwrap();
+    assert!(
+        statuses.iter().any(|s| s.id == "default__web-0"),
+        "the replica keeps its ordinal: {:?}",
+        statuses.iter().map(|s| &s.id).collect::<Vec<_>>()
+    );
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
+/// Where `node` keeps `app`'s managed volume at `/data`.
+fn volume_on(node: &str, app: &str) -> std::path::PathBuf {
+    data_root()
+        .join(node)
+        .join("volumes/default")
+        .join(app)
+        .join("data")
+}
+
+/// Write `contents` to `path` and make it durable, as an app acknowledging
+/// a write would: the file and its directory are synced.
+fn acknowledged_write(path: &std::path::Path, contents: &[u8]) {
+    use std::io::Write;
+    let mut file = std::fs::File::create(path).unwrap();
+    file.write_all(contents).unwrap();
+    file.sync_all().unwrap();
+    std::fs::File::open(path.parent().unwrap())
+        .unwrap()
+        .sync_all()
+        .unwrap();
+}
+
+/// Move `app`'s replica to `target` through `via` and wait until the move
+/// completed with the replica live on `target` alone; it never runs on two
+/// nodes at once on the way.
+async fn move_until_completed(via: &Node, nodes: &[&Node], app: &str, target: &str) {
+    let command = reliaburger::moves::MoveCommand {
+        app: app.into(),
+        namespace: "default".into(),
+        replica: None,
+        to: target.to_string(),
+        mode: reliaburger::moves::MoveMode::Cold,
+    };
+    let record = via
+        .client
+        .move_request(&command)
+        .await
+        .expect("move accepted");
+    assert!(record.carries_volumes, "{record:?}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    while tokio::time::Instant::now() < deadline {
+        let live = nodes_with_live(nodes, app).await;
+        assert!(live.len() <= 1, "{app} runs on {live:?} at once");
+        let listing = via.client.moves().await.expect("move listing");
+        let moved = listing.moves.iter().find(|m| m.id == record.id);
+        let phase = moved.map(|m| m.phase);
+        if phase == Some(reliaburger::moves::MovePhase::Completed) && live == [target.to_string()] {
+            return;
+        }
+        assert!(
+            !matches!(
+                phase,
+                Some(
+                    reliaburger::moves::MovePhase::Cancelled
+                        | reliaburger::moves::MovePhase::RecoveryRequired
+                        | reliaburger::moves::MovePhase::Released
+                )
+            ),
+            "the move failed: {moved:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("the move of {app} to {target} never completed");
+}
+
+/// #657 step 4: a cold move of a volume app carries every acknowledged
+/// write to the target, through the real reconcilers, leader loop and the
+/// source's API: the target's volume holds the data, and the source keeps
+/// its old copy as a tombstone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_cold_move_carries_a_volume_and_its_data_to_another_node() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("d1", base, vec![], &shutdown).await;
+    let n2 = start_node("d2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("d3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let db = r#"
+        [app.db]
+        image = "db:v1"
+        command = ["sleep", "600"]
+        [[app.db.volumes]]
+        path = "/data"
+    "#;
+    let source = apply_until_live(&n1, &nodes, db, "db").await;
+    assert_eq!(source.len(), 1, "{source:?}");
+    let source = source[0].clone();
+    let volume = volume_on(&source, "db");
+    let provisioned = wait_until(Duration::from_secs(15), || volume.is_dir()).await;
+    assert!(provisioned, "{} was never provisioned", volume.display());
+    std::fs::create_dir_all(volume.join("journal")).unwrap();
+    acknowledged_write(&volume.join("journal/000001"), b"write 1\n");
+    acknowledged_write(&volume.join("journal/000002"), b"write 2\n");
+
+    let target = ["d1", "d2", "d3"]
+        .into_iter()
+        .find(|name| *name != source)
+        .unwrap();
+    move_until_completed(&n1, &nodes, "db", target).await;
+
+    let moved = volume_on(target, "db");
+    assert_eq!(
+        std::fs::read(moved.join("journal/000001")).unwrap(),
+        b"write 1\n"
+    );
+    assert_eq!(
+        std::fs::read(moved.join("journal/000002")).unwrap(),
+        b"write 2\n"
+    );
+    let tombstones: Vec<_> = std::fs::read_dir(volume.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("data.move-tombstone-") && !name.ends_with(".json"))
+        .collect();
+    assert_eq!(
+        tombstones.len(),
+        1,
+        "the source keeps its old copy: {tombstones:?}"
+    );
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
+/// #657's exit test: drain a node running a journaling volume app with
+/// `--move-volumes`, and every write the app acknowledged is on the node it
+/// moved to, whole. The app appends one journal entry at a time to its
+/// volume, syncs, and only then logs the entry as acknowledged in a file
+/// outside the volume; it keeps writing through the drain until the move
+/// stops it, and on the target it carries on from the entries it finds.
+/// The drain itself, as the API reports it, finishes.
+///
+/// #659: while the move runs, `relish wtf` has the drain as a note that
+/// counts the replica moving cold, never as blocked; afterwards the
+/// timeline holds the leader's choice of a target and the move's life, and
+/// the node is recorded drained only after the move completed.
+async fn drain_exit_test(size: Option<&str>, root: Option<std::path::PathBuf>) {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let setup = || NodeSetup {
+        data_root: root.clone(),
+        ..NodeSetup::default()
+    };
+    let n1 = start_node_with("j1", base, vec![], &shutdown, None, setup()).await;
+    let n2 = start_node_with("j2", base + 4, vec![local(base)], &shutdown, None, setup()).await;
+    let n3 = start_node_with("j3", base + 8, vec![local(base)], &shutdown, None, setup()).await;
+    let nodes = [&n1, &n2, &n3];
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let data_root = root.clone().unwrap_or_else(|| data_root().to_path_buf());
+    let volume_on = |node: &str| data_root.join(node).join("volumes/default/db/data");
+
+    let outside = tempfile::tempdir().unwrap();
+    let acks = outside.path().join("acknowledged");
+    let size_line = size.map_or(String::new(), |size| format!("size = \"{size}\"\n"));
+    let db = format!(
+        r#"
+        [app.db]
+        image = "db:v1"
+        command = ["/bin/sh", "-c", "v=$RELIABURGER_TEST_MOUNT_DATA; mkdir -p $v/journal; i=$(ls $v/journal | wc -l); while :; do i=$((i+1)); echo \"write $i\" > $v/journal/$i; sync; echo $i >> $ACKS; sleep 0.05; done"]
+        [app.db.env]
+        ACKS = "{}"
+        [[app.db.volumes]]
+        path = "/data"
+        {size_line}
+    "#,
+        acks.display()
+    );
+    let source = apply_until_live(&n1, &nodes, &db, "db").await[0].clone();
+    let acknowledged = || -> Vec<u64> {
+        std::fs::read_to_string(&acks)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect()
+    };
+    let writing = wait_until(Duration::from_secs(20), || acknowledged().len() >= 20).await;
+    assert!(writing, "the app never acknowledged 20 writes on {source}");
+
+    let leader = nodes
+        .iter()
+        .find(|n| *n.thinks_leader.borrow())
+        .map(|n| n.handle.council.clone().unwrap())
+        .unwrap();
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let response = leader
+        .write(reliaburger::council::RaftRequest::DrainStart {
+            node_id: source.clone(),
+            set_by: "alice".into(),
+            started_at_unix_secs: started,
+            timeout_secs: 600,
+            force: false,
+            move_volumes: true,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !matches!(
+            response,
+            reliaburger::council::CouncilResponse::Refused { .. }
+        ),
+        "{response:?}"
+    );
+
+    // The drain, as the API reports it, finishes, with the app on another
+    // node, moved by a move the drain asked for.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let mut drained = None;
+    let mut last = String::new();
+    let mut cold_notes: Vec<String> = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        let live = nodes_with_live(&nodes, "db").await;
+        assert!(live.len() <= 1, "db runs on {live:?} at once");
+        // One look at `wtf` while the replica moves is enough; after it,
+        // the loop keeps its pace for the two-copies check.
+        if cold_notes.is_empty()
+            && let Ok(inputs) = reliaburger::relish::wtf::collect(&n1.client, None).await
+        {
+            let report = reliaburger::relish::wtf::diagnose(&inputs);
+            assert!(
+                !report
+                    .warnings
+                    .iter()
+                    .any(|finding| finding.id == "drain-blocked"),
+                "a replica that moves cold doesn't block its drain: {:#?}",
+                report.warnings
+            );
+            cold_notes.extend(
+                report
+                    .ok
+                    .iter()
+                    .filter(|ok| ok.id == "cordons" && ok.description.contains("moving cold"))
+                    .map(|ok| ok.description.clone()),
+            );
+        }
+        // The drain as the leader answers it: its desired state and the
+        // drained node's fresh report, as the API's status route reads
+        // them. These nodes run no task executor, so no job chunks: the
+        // route itself would wait for a task sync that never comes.
+        let leading = nodes.iter().find(|n| *n.thinks_leader.borrow()).unwrap();
+        let desired = leading
+            .handle
+            .council
+            .as_ref()
+            .unwrap()
+            .desired_state()
+            .await;
+        let activity = reliaburger::cluster::drain::node_activity(
+            &leading._wired.aggregated_rx.borrow(),
+            &reliaburger::meat::NodeId::new(&source),
+            Some(Default::default()),
+            reliaburger::cluster::drain::NodePresence::Present,
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let status = reliaburger::cluster::drain::status(&desired, &source, now, activity);
+        last = format!("{live:?} {status:?}");
+        if let Some(status) = status
+            && status.phase == reliaburger::cluster::drain::DrainPhase::Drained
+            && live.len() == 1
+            && live[0] != source
+        {
+            drained = Some(live[0].clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let target = drained.unwrap_or_else(|| panic!("the drain never finished: {last}"));
+    let listing = n1.client.moves().await.unwrap();
+    let moved = listing
+        .moves
+        .iter()
+        .find(|m| m.source.0 == source && m.phase == reliaburger::moves::MovePhase::Completed)
+        .expect("the drain's move completed");
+    assert_eq!(moved.requested_by, format!("drain {source}"));
+    assert_eq!(
+        moved.cause,
+        reliaburger::moves::MoveCause::Drain {
+            node: source.clone()
+        }
+    );
+    assert_eq!(moved.target.0, target);
+
+    // The app carries on on the target; then every write it acknowledged,
+    // before the drain, during it and after, is there, whole.
+    let before = acknowledged().len();
+    let resumed = wait_until(Duration::from_secs(30), || {
+        acknowledged().len() >= before + 5
+    })
+    .await;
+    assert!(resumed, "the app never wrote again on {target}");
+    let journal = volume_on(&target).join("journal");
+    for entry in acknowledged() {
+        let contents = std::fs::read_to_string(journal.join(entry.to_string()))
+            .unwrap_or_else(|error| panic!("acknowledged write {entry} is missing: {error}"));
+        assert_eq!(
+            contents,
+            format!("write {entry}\n"),
+            "write {entry} is torn"
+        );
+    }
+
+    // #659: what `wtf` said while the replica moved.
+    let note = cold_notes
+        .first()
+        .expect("wtf never showed the drain with its replica moving cold");
+    assert!(
+        note.starts_with(&format!("node {source} is draining (started by alice at "))
+            && note.contains("1 replica moving cold"),
+        "{note}"
+    );
+    assert!(
+        note.contains(&format!("moving cold to {target} ("))
+            || note.contains("moving cold (no move yet: "),
+        "{note}"
+    );
+
+    // #659: the timeline. The leader's loop is a tick behind the council,
+    // so wait for it to record the node drained.
+    use reliaburger::bun::events::{ClusterEvent, EventKind};
+    let change = |event: &ClusterEvent| event.details.get("change").cloned().unwrap_or_default();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let recorded = loop {
+        let view = n1.client.events(1_000).await.expect("events");
+        let drained = view.events.iter().any(|event| {
+            event.kind == EventKind::Drain
+                && event.node.as_deref() == Some(source.as_str())
+                && change(event) == "drained"
+        });
+        if drained {
+            break view.events;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the timeline never recorded {source} drained: {:#?}",
+            view.events
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    let of_move: Vec<&ClusterEvent> = recorded
+        .iter()
+        .filter(|event| event.kind == EventKind::Move)
+        .collect();
+    let changes: Vec<String> = of_move.iter().map(|event| change(event)).collect();
+    assert_eq!(
+        changes,
+        ["requested", "activated", "completed"],
+        "{of_move:#?}"
+    );
+    for event in &of_move {
+        assert_eq!(event.app.as_deref(), Some("db"), "{event:?}");
+        assert_eq!(event.details["drain"], source, "the drain's move");
+        assert_eq!(event.details["source"], source);
+        assert_eq!(event.details["target"], target);
+        assert_eq!(event.details["workloads"], "db@default");
+    }
+    assert!(
+        of_move[0]
+            .message
+            .contains(&format!("requested by the drain of {source}: default__db-0 from {source} to {target}, cold, with its volume")),
+        "{}",
+        of_move[0].message
+    );
+    let id = &of_move[0].details["move"];
+    let chosen = recorded
+        .iter()
+        .find(|event| {
+            event.details.get("rule").map(String::as_str) == Some("placement.move_target")
+        })
+        .expect("the leader's choice of a target is in the timeline");
+    assert_eq!(chosen.details["draining"], source);
+    assert_eq!(&chosen.details["move"], id);
+    assert!(
+        chosen.details["default__db-0"].starts_with(&format!("{target}: ")),
+        "{chosen:?}"
+    );
+    let of_drain: Vec<&ClusterEvent> = recorded
+        .iter()
+        .filter(|event| event.kind == EventKind::Drain)
+        .collect();
+    assert_eq!(
+        of_drain[0].message,
+        format!("drain of {source} started: 1 replica to move cold"),
+    );
+    // Drained is said after the move completed, never before.
+    let position = |wanted: &str, kind: EventKind| {
+        recorded
+            .iter()
+            .position(|event| event.kind == kind && change(event) == wanted)
+            .unwrap()
+    };
+    assert!(
+        position("completed", EventKind::Move) < position("drained", EventKind::Drain),
+        "{recorded:#?}"
+    );
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+    // A sized volume is a loop image mounted under the nodes' data, and
+    // loop mounts outlive their app: unmount every copy (the live ones, the
+    // tombstone), or the scratch directory can't be removed. As root a
+    // workload's identity directory is a tmpfs mount too.
+    if size.is_some() {
+        for node in ["j1", "j2", "j3"] {
+            let volumes = data_root.join(node).join("volumes");
+            let mounted = std::fs::read_dir(volumes.join("default/db"))
+                .into_iter()
+                .chain(std::fs::read_dir(volumes.join(".identity")))
+                .flatten()
+                .flatten();
+            for entry in mounted {
+                if entry.path().is_dir() {
+                    let _ = std::process::Command::new("umount")
+                        .arg(entry.path())
+                        .status();
+                }
+            }
+        }
+    }
+}
+
+/// #657's exit test on plain directories.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn draining_with_move_volumes_carries_every_acknowledged_write() {
+    drain_exit_test(None, None).await;
+}
+
+/// #657's exit test on loop-ext4 volumes: sized, as root on Linux.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires Linux root for loop volumes; run with make test-linux"]
+async fn drain_exit_on_a_loop_volume_carries_every_acknowledged_write() {
+    assert!(nix::unistd::geteuid().is_root(), "needs root");
+    drain_exit_test(Some("64Mi"), None).await;
+}
+
+/// #657's exit test on Btrfs: the nodes keep their data on a Btrfs
+/// filesystem, so the sized volume is a subvolume under a quota.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+async fn btrfs_drain_exit_carries_every_acknowledged_write() {
+    assert!(nix::unistd::geteuid().is_root(), "needs root");
+    assert!(
+        std::env::var("RELIABURGER_BTRFS_TESTS").is_ok(),
+        "set RELIABURGER_BTRFS_TESTS=1 after provisioning Btrfs tools and root access"
+    );
+    let scratch = tempfile::tempdir().unwrap();
+    let image = scratch.path().join("btrfs.img");
+    let mount = scratch.path().join("mnt");
+    std::fs::create_dir_all(&mount).unwrap();
+    for (program, args) in [
+        ("truncate", vec!["-s", "2G", image.to_str().unwrap()]),
+        ("mkfs.btrfs", vec!["-q", image.to_str().unwrap()]),
+        (
+            "mount",
+            vec![
+                "-o",
+                "loop",
+                image.to_str().unwrap(),
+                mount.to_str().unwrap(),
+            ],
+        ),
+    ] {
+        let status = std::process::Command::new(program)
+            .args(&args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{program} {args:?} failed");
+    }
+    drain_exit_test(Some("64Mi"), Some(mount.clone())).await;
+    let _ = std::process::Command::new("umount")
+        .arg("-l")
+        .arg(&mount)
+        .status();
+}
+
+/// #657 step 4 (step 2 review, S2-5): a source outside the council (a
+/// plain worker, with no Raft seat) serves its volume from the move as the
+/// leader handed it out. With one voter, two of the three nodes are
+/// seatless, so of two moves in a row at least one leaves a seatless
+/// source, and the data survives both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_seatless_source_carries_a_volume_to_another_node() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let setup = || NodeSetup {
+        council_size_cap: Some(1),
+        ..NodeSetup::default()
+    };
+    let n1 = start_node_with("w1", base, vec![], &shutdown, None, setup()).await;
+    let n2 = start_node_with("w2", base + 4, vec![local(base)], &shutdown, None, setup()).await;
+    let n3 = start_node_with("w3", base + 8, vec![local(base)], &shutdown, None, setup()).await;
+    let nodes = [&n1, &n2, &n3];
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let leader = nodes
+        .iter()
+        .find(|n| *n.thinks_leader.borrow())
+        .map(|n| n.name.clone())
+        .unwrap();
+
+    let db = r#"
+        [app.db]
+        image = "db:v1"
+        command = ["sleep", "600"]
+        [[app.db.volumes]]
+        path = "/data"
+    "#;
+    let first = apply_until_live(&n1, &nodes, db, "db").await[0].clone();
+    let volume = volume_on(&first, "db");
+    let provisioned = wait_until(Duration::from_secs(15), || volume.is_dir()).await;
+    assert!(provisioned, "{} was never provisioned", volume.display());
+    acknowledged_write(&volume.join("ledger"), b"write 1\n");
+
+    // One voter: the other two nodes have no Raft seat.
+    let voters = n1
+        ._wired
+        .metrics_rx
+        .borrow()
+        .membership_config
+        .membership()
+        .voter_ids()
+        .count();
+    assert_eq!(voters, 1, "the council cap seats one voter");
+
+    // Two moves in a row through all three nodes: two distinct sources,
+    // and with one voter at least one of them is seatless.
+    let mut at = first;
+    let mut visited = vec![at.clone()];
+    for _ in 0..2 {
+        let next = ["w1", "w2", "w3"]
+            .into_iter()
+            .find(|name| !visited.iter().any(|seen| seen == name))
+            .unwrap();
+        move_until_completed(&n1, &nodes, "db", next).await;
+        assert_eq!(
+            std::fs::read(volume_on(next, "db").join("ledger")).unwrap(),
+            b"write 1\n",
+            "the data reached {next} from {at}"
+        );
+        at = next.to_string();
+        visited.push(at.clone());
+    }
+    let seatless_source = visited[..2].iter().find(|source| **source != leader);
+    assert!(seatless_source.is_some(), "{visited:?}, voter {leader}");
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
 async fn a_stopped_volume_app_starts_again_on_the_node_that_holds_its_volume() {
@@ -1297,9 +2128,9 @@ async fn a_stopped_volume_app_starts_again_on_the_node_that_holds_its_volume() {
 }
 
 /// The managed-volume directory of `app` on the wired node `name`.
-fn volume_root(name: &str, gossip_port: u16, app: &str) -> std::path::PathBuf {
-    std::env::temp_dir()
-        .join(format!("rb-placement-{name}-{gossip_port}"))
+fn volume_root(name: &str, app: &str) -> std::path::PathBuf {
+    data_root()
+        .join(name)
         .join("volumes")
         .join("default")
         .join(app)
@@ -1360,7 +2191,7 @@ async fn restarting_bun_on_a_volume_apps_node_never_moves_the_app() {
     assert_eq!(home.len(), 1, "db runs once: {home:?}");
     let home_index = ports.iter().position(|(n, _)| *n == home[0]).unwrap();
     let (home_name, home_port) = ports[home_index];
-    let volume = volume_root(home_name, home_port, "db").join("data");
+    let volume = volume_root(home_name, "db").join("data");
     // `apply_until_live` counts a pending instance, which is listed before
     // the off-loop provisioning has created its volume; on a loaded host
     // that can take more than a turn (#2024).
@@ -1435,10 +2266,10 @@ async fn restarting_bun_on_a_volume_apps_node_never_moves_the_app() {
         b"written before the restart",
         "db's data is still in its volume"
     );
-    for (index, (name, port)) in ports.iter().enumerate() {
+    for (index, (name, _)) in ports.iter().enumerate() {
         if index != home_index {
             assert!(
-                !volume_root(name, *port, "db").exists(),
+                !volume_root(name, "db").exists(),
                 "{name} provisioned a second, empty volume for db"
             );
         }
@@ -1479,7 +2310,7 @@ async fn web_pids(node: &Node) -> Vec<u32> {
         .await
         .unwrap_or_default()
         .into_iter()
-        .filter(|s| s.app_name == "web" && s.state == "running")
+        .filter(|s| s.app_name == "web" && s.is_ready())
         .filter_map(|s| s.pid)
         .collect()
 }
@@ -2349,6 +3180,189 @@ async fn an_app_pinned_to_a_partitioned_node_reads_as_unknown_not_unplaceable() 
     }
 }
 
+/// #2867: once the scheduler records the app pinned to a cut-off node as
+/// short, because it can't move it, the readers that read that record agree
+/// with the summary: `relish apps ledger`, `relish agent explain --placement
+/// ledger` and the timeline's scheduler event all say `ledger` is unknown on
+/// k3, with "can't move it elsewhere" as the detail, not that it's
+/// unschedulable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn every_reader_calls_an_app_pinned_to_a_partitioned_node_unknown() {
+    use reliaburger::mustard::state::NodeState;
+    use reliaburger::relish::agent::{timeline, why};
+
+    let auth = NodeFaultAuth::admin("pinned-readers-admin");
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let zone = |zone: &str| NodeSetup {
+        labels: std::collections::BTreeMap::from([("zone".to_string(), zone.to_string())]),
+        ..NodeSetup::default()
+    };
+    let n1 = start_node_with("r1", base, vec![], &shutdown, Some(auth.clone()), zone("a")).await;
+    let n2 = start_node_with(
+        "r2",
+        base + 4,
+        vec![local(base)],
+        &shutdown,
+        Some(auth.clone()),
+        zone("a"),
+    )
+    .await;
+    let n3 = start_node_with(
+        "r3",
+        base + 8,
+        vec![local(base)],
+        &shutdown,
+        Some(auth),
+        zone("b"),
+    )
+    .await;
+    let nodes = [&n1, &n2, &n3];
+    let converged = wait_until(Duration::from_secs(30), || {
+        nodes.iter().all(|observer| {
+            ["r1", "r2", "r3"]
+                .iter()
+                .all(|name| peer_state(observer, name) == Some(NodeState::Alive))
+        }) && council_membership_settled(&nodes, 3)
+    })
+    .await;
+    assert!(
+        converged,
+        "gossip and the three-voter council never converged"
+    );
+
+    let pinned = r#"
+        [app.ledger]
+        image = "app:v1"
+        command = ["sleep", "600"]
+
+        [app.ledger.placement]
+        required = ["zone=b"]
+    "#;
+    let home = apply_until_live(&n1, &nodes, pinned, "ledger").await;
+    assert_eq!(home, ["r3"], "ledger is pinned to r3");
+
+    partition(&n3, &["r1".to_string(), "r2".to_string()])
+        .await
+        .expect("partition injection should succeed");
+
+    // The partition lasts a minute. Inside it, the scheduler records ledger
+    // as short, keeps it on r3, and every reader must call it unknown there.
+    let scope = timeline::Scope {
+        window: timeline::Window {
+            since: 0,
+            until: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 3_600,
+        },
+        app: Some("ledger"),
+        namespace: Some("default"),
+        limit: usize::MAX,
+    };
+    let question = why::Question::placement("ledger", "default").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(50);
+    let mut last = String::new();
+    let (apps_text, placement, event) = loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the readers never agreed ledger is unknown on r3; last saw {last}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let Ok(desired) = n1.client.desired_apps().await else {
+            continue;
+        };
+        let Some(ledger) = desired.iter().find(|app| app.app == "ledger") else {
+            continue;
+        };
+        if ledger.unschedulable.is_none() {
+            last = format!("ledger not yet short: {ledger:?}");
+            continue;
+        }
+        let Ok(instances) = reliaburger::relish::apps_cmd::collect_instances(&n1.client).await
+        else {
+            continue;
+        };
+        if !instances.unreachable.contains_key("r3") {
+            last = format!("r3 not yet unreachable: {:?}", instances.unreachable);
+            continue;
+        }
+        let rows: Vec<_> = instances
+            .rows
+            .iter()
+            .filter(|row| row.instance.app_name == "ledger")
+            .cloned()
+            .collect();
+        let apps_text =
+            reliaburger::relish::apps_cmd::render_instances(&rows, &desired, &instances);
+        let inputs = timeline::collect(&n1.client, &scope).await;
+        let events = timeline::timeline(inputs, &scope).data.entries;
+        let event = events.into_iter().find(|entry| {
+            entry.rule.as_deref() == Some("placement.short")
+                && entry.details.get("unreachable").map(String::as_str) == Some("r3")
+        });
+        let Some(event) = event else {
+            last = format!("no unknown placement event yet; apps said {apps_text}");
+            continue;
+        };
+        let inputs = timeline::collect(&n1.client, &scope).await;
+        let answer = why::placement(
+            &question,
+            Ok(&desired[..]),
+            &instances.unreachable,
+            inputs,
+            None,
+        )
+        .expect("explain --placement answers");
+        let placement = answer.data.placement.expect("an app placement");
+        break (apps_text, placement, event);
+    };
+
+    // `relish apps ledger`.
+    assert!(
+        apps_text.contains("ledger (namespace default) is unknown: 1 replica on r3, state unknown"),
+        "{apps_text}"
+    );
+    assert!(
+        apps_text.contains("can't move it elsewhere: no ready node has its required labels"),
+        "{apps_text}"
+    );
+    assert!(!apps_text.contains("unschedulable"), "{apps_text}");
+
+    // `relish agent explain --placement ledger`.
+    assert_eq!(placement.unplaced_reason, None, "{placement:?}");
+    let unknown = placement.unknown.as_deref().unwrap_or_default();
+    assert!(
+        unknown.starts_with("1 replica on r3, state unknown since "),
+        "{placement:?}"
+    );
+    assert_eq!(
+        placement.cannot_move_reason.as_deref(),
+        Some("no_label_match")
+    );
+
+    // The timeline's scheduler event.
+    let message = event.message.lines().join(" ");
+    assert!(
+        message.contains("default/ledger is unknown: 1 replica on r3"),
+        "{message}"
+    );
+    assert!(
+        message.contains("can't move it elsewhere: no ready node has its required labels"),
+        "{message}"
+    );
+
+    shutdown.cancel();
+    for node in nodes {
+        if let Some(council) = &node.handle.council {
+            council.shutdown().await.ok();
+        }
+    }
+}
+
 /// W11 (L15): a chaos partition populates the real gossip + Raft
 /// transport blocklists, so the isolated node stops answering SWIM
 /// probes and its peers mark it Dead. Healing clears the blocklists and
@@ -2595,6 +3609,7 @@ async fn authenticated_node_kill_fails_and_restores_a_real_cluster_member() {
         .copied()
         .expect("follower exists");
     let request = FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::NodeKill {
@@ -2758,6 +3773,7 @@ async fn wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings() {
 
     // c3 dies: its cluster transports close and its containers go.
     let request = FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::NodeKill {
@@ -2805,7 +3821,7 @@ async fn wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings() {
             .is_some_and(|statuses| {
                 statuses
                     .iter()
-                    .any(|status| status.app_name == "api" && status.state == "running")
+                    .any(|status| status.app_name == "api" && status.is_ready())
             });
         if dead && restarted {
             break;
@@ -2880,14 +3896,19 @@ async fn wtf_names_a_dead_node_as_the_cause_of_its_pinned_apps_findings() {
     }
 }
 
-/// The `web` the spread cluster runs: a host app on port 8080, so placement
-/// puts exactly one replica on each node (#2611).
-const SPREAD_WEB: &str = r#"
+/// The `web` the spread cluster runs: a host app on `port`, so placement
+/// puts exactly one replica on each node (#2611). The port comes from
+/// [`cluster_support::listening_port`], one of the test's own (#3078).
+fn spread_web(port: u16) -> String {
+    format!(
+        r#"
     [app.web]
     script = "while true; do echo tick from $$; sleep 0.3; done"
-    port = 8080
+    port = {port}
     replicas = 3
-"#;
+"#
+    )
+}
 
 /// The same `web` with no port, for the tests that lose a node and expect
 /// its replica on a survivor: a host app with no port can run two replicas
@@ -2906,7 +3927,8 @@ async fn start_spread_web_cluster(
     first_port: u16,
     shutdown: &CancellationToken,
 ) -> [Node; 3] {
-    start_spread_cluster_running(prefix, first_port, shutdown, SPREAD_WEB).await
+    let port = cluster_support::listening_port();
+    start_spread_cluster_running(prefix, first_port, shutdown, &spread_web(port)).await
 }
 
 /// [`start_spread_web_cluster`], running `web` as `config` declares it.
@@ -2950,6 +3972,7 @@ async fn start_spread_cluster_running(
         assert!(ready, "no leader elected");
         tokio::time::sleep(Duration::from_secs(3)).await;
         let config = reliaburger::config::Config::parse(config).unwrap();
+        assert_listening_on_app_ports(&config);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let mut last_apply: Option<tokio::time::Instant> = None;
         loop {
@@ -3107,7 +4130,7 @@ async fn losing_the_leader_node_places_only_its_replica_on_the_survivors() {
             .await
             .unwrap()
             .into_iter()
-            .filter(|status| status.app_name == "web" && status.state == "running")
+            .filter(|status| status.app_name == "web" && status.is_ready())
             .filter_map(|status| status.pid)
             .collect();
         assert!(
@@ -3127,7 +4150,7 @@ async fn losing_the_leader_node_places_only_its_replica_on_the_survivors() {
     let mut leftovers = Vec::new();
     for node in &survivors {
         for status in node.client.status().await.unwrap() {
-            if status.app_name == "web" && status.state != "running" {
+            if status.app_name == "web" && !status.is_ready() {
                 leftovers.push(format!("{}/{} {}", node.name, status.id, status.state));
             }
         }
@@ -3199,6 +4222,7 @@ async fn a_killed_worker_has_its_replica_rescheduled_on_the_survivors() {
     let summary = inject_node_fault_once_council_settles(
         entry,
         &FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: FaultType::NodeKill {
@@ -3274,7 +4298,7 @@ async fn running_web_instances(nodes: &[&Node]) -> usize {
         if let Ok(statuses) = node.client.status().await {
             count += statuses
                 .iter()
-                .filter(|s| s.app_name == "web" && s.state == "running")
+                .filter(|s| s.app_name == "web" && s.is_ready())
                 .count();
         }
     }
@@ -3307,7 +4331,7 @@ async fn web_process(node: &Node) -> Option<(u32, u32)> {
         .await
         .ok()?
         .into_iter()
-        .find(|status| status.app_name == "web" && status.state == "running")
+        .find(|status| status.app_name == "web" && status.is_ready())
         .and_then(|status| Some((status.pid?, status.restart_count)))
 }
 
@@ -3340,6 +4364,7 @@ async fn a_kill_sent_to_one_node_kills_a_replica_on_another() {
     let (bystander_pid, _) = web_process(bystander).await.expect("bystander runs web");
 
     let kill = |count, node: Option<&str>| FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::Kill { count },
@@ -3433,6 +4458,7 @@ async fn a_network_fault_sent_to_one_node_is_installed_where_every_caller_runs()
     let summary = entry
         .client
         .inject_fault(&FaultRequest {
+            author: None,
             workload: Default::default(),
             task_index: None,
             fault_type: FaultType::DnsNxdomain,
@@ -4029,7 +5055,7 @@ async fn brioche_says_why_a_quota_blocked_app_isnt_placed_on_every_node() {
     for html in &pages {
         assert!(html.contains("Not placed, blocked:"), "{html}");
         assert!(html.contains("would exceed CPU quota"), "{html}");
-        assert!(html.contains("Instances: <strong>0/2</strong>"), "{html}");
+        assert!(html.contains("Ready: <strong>0/2</strong>"), "{html}");
     }
     for node in nodes {
         let placed = node
@@ -4060,17 +5086,19 @@ async fn ingress_reaches_nodes_without_local_replicas() {
     let n2 = start_node("ingress2", base + 4, vec![local(base)], &shutdown).await;
     let n3 = start_node("ingress3", base + 8, vec![local(base)], &shutdown).await;
     let nodes = [&n1, &n2, &n3];
-    let config = reliaburger::config::Config::parse(
+    let port = cluster_support::listening_port();
+    let config = reliaburger::config::Config::parse(&format!(
         r#"
         [app.web]
         script = "exec sleep 600"
         replicas = 1
-        port = 8080
+        port = {port}
         [app.web.ingress]
         host = "remote.local"
     "#,
-    )
+    ))
     .unwrap();
+    assert_listening_on_app_ports(&config);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut converged = false;
     let mut last_apply = tokio::time::Instant::now() - Duration::from_secs(8);
@@ -4243,6 +5271,7 @@ async fn concurrent_node_kills_and_leader_change_preserve_reserved_capacity() {
         .copied()
         .collect();
     let request = |target: &Node, duration| FaultRequest {
+        author: None,
         workload: Default::default(),
         task_index: None,
         fault_type: FaultType::NodeKill {
@@ -4299,6 +5328,11 @@ async fn concurrent_node_kills_and_leader_change_preserve_reserved_capacity() {
         .clear_fault(summary.id, Some(&target.name), true)
         .await
         .unwrap();
+    // The kill on the leader has to outlast the election, the new leader's
+    // inheritance and the refusal check below, since its expiry frees the
+    // capacity those check. At 12 s a busy host's election and checks
+    // could run past it (#2955); its expiry is still what ends the test.
+    const LEADER_KILL: Duration = Duration::from_secs(45);
     let (old_leader, sender) = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let leader = nodes[wait_for_fault_admission_views(&nodes).await];
@@ -4309,7 +5343,7 @@ async fn concurrent_node_kills_and_leader_change_preserve_reserved_capacity() {
                 .unwrap();
             match sender
                 .client
-                .inject_fault(&request(leader, Duration::from_secs(12)))
+                .inject_fault(&request(leader, LEADER_KILL))
                 .await
             {
                 Ok(_) => break (leader, sender),
@@ -4326,7 +5360,7 @@ async fn concurrent_node_kills_and_leader_change_preserve_reserved_capacity() {
     .await
     .expect("leader fault admission did not converge");
     let mut inherited = None;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while tokio::time::Instant::now() < deadline {
         for node in nodes.iter().filter(|node| node.name != old_leader.name) {
             if *node.thinks_leader.borrow() {
@@ -4364,7 +5398,7 @@ async fn concurrent_node_kills_and_leader_change_preserve_reserved_capacity() {
         "leader change must not free fault capacity"
     );
     assert!(sender.client.list_faults().await.unwrap().is_empty());
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    let deadline = tokio::time::Instant::now() + LEADER_KILL + Duration::from_secs(40);
     loop {
         let current = nodes
             .iter()
@@ -4447,7 +5481,8 @@ async fn cluster_audit_query_merges_every_node() {
         .await
     );
     // One audited action through each node: each records it in its own log
-    // (and the leader again, for the ones forwarded to it).
+    // (and the leader again, for the ones forwarded to it: these nodes talk
+    // plaintext, so no certificate proves a forward came from a node, #3143).
     for node in nodes {
         let manifest = format!("[namespace.from-{}]\nmax_apps = 1\n", node.name);
         let response = reqwest::Client::new()
@@ -4770,7 +5805,7 @@ async fn capacity_refusal_from_the_live_scheduler_forwards_without_committing_an
                 .filter(|row| {
                     row.instance.app_name == "capacity"
                         && row.instance.namespace == lease.namespace
-                        && row.instance.state == "running"
+                        && row.instance.is_ready()
                 })
                 .count()
                 == 1
@@ -4867,22 +5902,16 @@ async fn leased_storage_cleanup_waits_for_former_placements_and_failed_deletion(
         .apply_with_lease(&config, &lease.lease_id)
         .await
         .unwrap();
-    let roots: Vec<_> = [
-        ("storage1", base),
-        ("storage2", base + 4),
-        ("storage3", base + 8),
-    ]
-    .into_iter()
-    .map(|(name, port)| std::env::temp_dir().join(format!("rb-placement-{name}-{port}/volumes")))
-    .collect();
+    let roots: Vec<_> = ["storage1", "storage2", "storage3"]
+        .into_iter()
+        .map(|name| data_root().join(name).join("volumes"))
+        .collect();
     tokio::time::timeout(Duration::from_secs(25), async {
         loop {
             let rows = leader.client.cluster_status().await.unwrap();
             if rows
                 .iter()
-                .filter(|row| {
-                    row.instance.namespace == lease.namespace && row.instance.state == "running"
-                })
+                .filter(|row| row.instance.namespace == lease.namespace && row.instance.is_ready())
                 .count()
                 == 3
             {
@@ -4921,9 +5950,7 @@ async fn leased_storage_cleanup_waits_for_former_placements_and_failed_deletion(
             let rows = leader.client.cluster_status().await.unwrap();
             if rows
                 .iter()
-                .filter(|row| {
-                    row.instance.namespace == lease.namespace && row.instance.state == "running"
-                })
+                .filter(|row| row.instance.namespace == lease.namespace && row.instance.is_ready())
                 .count()
                 == 1
             {
@@ -5290,9 +6317,23 @@ async fn wait_for_released_web(node: &Node, count: usize) {
     }
 }
 
+/// Check that the test stands in for every app in `config` on its `port`,
+/// so each one's implicit TCP check passes (#634): the in-process nodes
+/// share this host, so their replicas couldn't each bind it. Every port
+/// comes from [`cluster_support::listening_port`], one of the test's own;
+/// a fixed port fails here (#3078).
+fn assert_listening_on_app_ports(config: &reliaburger::config::Config) {
+    for app in config.app.values() {
+        if let Some(port) = app.port {
+            cluster_support::assert_listening(port);
+        }
+    }
+}
+
 /// Apply `toml` through `node` until the council holds its `web` spec.
 async fn apply_web(node: &Node, toml: &str) {
     let config = reliaburger::config::Config::parse(toml).unwrap();
+    assert_listening_on_app_ports(&config);
     // A host `script` app's version is its script (#914).
     let web = config.app.get("web").unwrap();
     let wanted = (web.command.clone(), web.script.clone());
@@ -5323,7 +6364,7 @@ async fn web_rollout_view(nodes: &[&Node]) -> (Vec<usize>, Vec<String>) {
         running.push(
             statuses
                 .iter()
-                .filter(|s| s.app_name == "web" && s.state == "running")
+                .filter(|s| s.app_name == "web" && s.is_ready())
                 .count(),
         );
         generated.extend(
@@ -5345,7 +6386,9 @@ async fn web_rollout_view(nodes: &[&Node]) -> (Vec<usize>, Vec<String>) {
 async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy() {
     let shutdown = CancellationToken::new();
     let cluster_ports = lease_cluster_ports();
-    let cluster = start_spread_web_cluster("rs", cluster_ports.base, &shutdown).await;
+    let port = cluster_support::listening_port();
+    let cluster =
+        start_spread_cluster_running("rs", cluster_ports.base, &shutdown, &spread_web(port)).await;
     let nodes: Vec<&Node> = cluster.iter().collect();
     wait_for_released_web(nodes[0], 1).await;
 
@@ -5353,10 +6396,11 @@ async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy(
     // replica runs, so a node mid-rollout serves nothing for a while.
     apply_web(
         nodes[0],
-        r#"
+        &format!(
+            r#"
         [app.web]
         script = "while true; do echo tock from $$; sleep 0.3; done"
-        port = 8080
+        port = {port}
         replicas = 3
 
         [[app.web.init]]
@@ -5366,7 +6410,8 @@ async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy(
         max_surge = 0
         max_unavailable = 1
         drain_timeout = "0s"
-    "#,
+    "#
+        ),
     )
     .await;
 
@@ -5400,6 +6445,453 @@ async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy(
     shutdown.cancel();
 }
 
+/// `web` as a host app with `port`, so it runs one replica per node and
+/// rolls stop-first, at `version` (#1776). With `slow`, three seconds of
+/// init make each node's step of a rollout to it last a while; the other
+/// versions start at once, so the test fits its time limit on a busy host.
+///
+/// `port` comes from [`cluster_support::listening_port`], one of the
+/// test's own (#3078).
+fn slow_web(version: &str, slow: bool, port: u16) -> String {
+    let init = if slow {
+        "[[app.web.init]]\n        command = [\"/bin/sleep\", \"3\"]\n"
+    } else {
+        ""
+    };
+    format!(
+        r#"
+        [app.web]
+        script = "while true; do echo {version} from $$; sleep 0.3; done"
+        port = {port}
+        replicas = 3
+
+        {init}
+        [app.web.env]
+        VERSION = "{version}"
+
+        [app.web.deploy]
+        drain_timeout = "0s"
+    "#
+    )
+}
+
+/// What a #1776 cluster test saw of `web` while it rolled.
+#[derive(Debug, Default)]
+struct WebSeen {
+    /// The rollout generations (`-g{n}-`) each node has run.
+    generations: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+}
+
+/// Note the rollout generations each node runs now.
+async fn note_web_generations(nodes: &[&Node], seen: &mut WebSeen) {
+    let (_, generated) = web_rollout_view(nodes).await;
+    for id in generated {
+        let Some((node, instance)) = id.split_once('/') else {
+            continue;
+        };
+        let Some(generation) = instance
+            .split('-')
+            .find(|part| part.starts_with('g') && part[1..].parse::<u64>().is_ok())
+        else {
+            continue;
+        };
+        seen.generations
+            .entry(node.to_string())
+            .or_default()
+            .insert(generation.to_string());
+    }
+}
+
+/// Wait until `web`'s rollout of `version` has completed and been
+/// released, noting every node's generations meanwhile.
+async fn wait_for_web_rollout_of(
+    nodes: &[&Node],
+    version: &str,
+    seen: &mut WebSeen,
+) -> reliaburger::meat::deploy_types::AppRollouts {
+    // Inside the placement suite's 180 s limit, so a stuck rollout says
+    // what it was waiting for.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        note_web_generations(nodes, seen).await;
+        for node in nodes {
+            let Some(rollouts) = web_rollouts(node).await else {
+                continue;
+            };
+            // `web` rolls stop-first with one unavailable: never two steps
+            // at once, a superseded rollout's carried step included.
+            if let Some(active) = &rollouts.active {
+                assert!(
+                    active.in_flight().count() <= 1,
+                    "two nodes rolled web at once: {active:#?}"
+                );
+            }
+            let released = rollouts.last_released().and_then(web_version) == Some(version);
+            let completed = rollouts.history.last().is_some_and(|ended| {
+                ended.outcome == reliaburger::meat::deploy_types::RolloutOutcome::Completed
+            });
+            if released && completed && rollouts.active.is_none() {
+                return rollouts;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "web's rollout of {version} never completed: {:?}",
+            web_rollouts(nodes[0]).await
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// #1776: kill the leader in the middle of a rollout. The rollout's steps
+/// are in Raft, so the new leader carries on with the same rollout: it
+/// finishes, no surviving node rolls twice (one new generation each), and
+/// no node is granted a second step it didn't need.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_rollout_finishes_once_through_a_leader_kill() {
+    let root = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let ports = [("lk1", base), ("lk2", base + 4), ("lk3", base + 8)];
+    let web_port = cluster_support::listening_port();
+    let tokens: Vec<CancellationToken> = (0..3).map(|_| root.child_token()).collect();
+    let mut nodes: Vec<Option<Node>> = Vec::new();
+    for (index, (name, port)) in ports.iter().enumerate() {
+        let seeds = if index == 0 {
+            vec![]
+        } else {
+            vec![local(ports[0].1)]
+        };
+        nodes.push(Some(
+            start_labelled_node(name, *port, seeds, &tokens[index], &[]).await,
+        ));
+    }
+    {
+        let live: Vec<&Node> = nodes.iter().flatten().collect();
+        let ready = wait_until(Duration::from_secs(30), || {
+            live.iter().any(|n| *n.thinks_leader.borrow())
+        })
+        .await;
+        assert!(ready, "no leader elected");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let settled = wait_until(Duration::from_secs(60), || {
+            council_membership_settled(&live, 3)
+        })
+        .await;
+        assert!(settled, "the council never settled on three voters");
+        apply_web(live[0], &slow_web("v1", false, web_port)).await;
+        wait_for_released_web(live[0], 1).await;
+    }
+
+    let mut seen = WebSeen::default();
+    {
+        let live: Vec<&Node> = nodes.iter().flatten().collect();
+        apply_web(live[0], &slow_web("v2", true, web_port)).await;
+        // Mid-rollout: one step finished and the next in flight.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            note_web_generations(&live, &mut seen).await;
+            let active = web_rollouts(live[0]).await.and_then(|r| r.active);
+            let midway = active.as_ref().is_some_and(|active| {
+                active.steps.iter().any(|step| !step.in_flight())
+                    && active.in_flight().next().is_some()
+            });
+            if midway {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the v2 rollout never reached its second step: {active:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let leader_index = nodes
+        .iter()
+        .flatten()
+        .position(|n| *n.thinks_leader.borrow())
+        .expect("a leader");
+    let (leader_name, leader_port) = ports[leader_index];
+    let stopped = nodes[leader_index].take().unwrap();
+    tokens[leader_index].cancel();
+    if let Some(council) = &stopped.handle.council {
+        council.shutdown().await.ok();
+    }
+    drop(stopped);
+    {
+        let others: Vec<&Node> = nodes.iter().flatten().collect();
+        let elected = wait_until(Duration::from_secs(30), || {
+            others.iter().any(|n| *n.thinks_leader.borrow())
+        })
+        .await;
+        assert!(elected, "no new leader after {leader_name} stopped");
+    }
+    let seeds = if leader_index == 0 {
+        vec![]
+    } else {
+        vec![local(ports[0].1)]
+    };
+    nodes[leader_index] = Some(
+        restart_labelled_node(leader_name, leader_port, seeds, &root.child_token(), &[]).await,
+    );
+
+    let live: Vec<&Node> = nodes.iter().flatten().collect();
+    let rollouts = wait_for_web_rollout_of(&live, "v2", &mut seen).await;
+    // One rollout, never restarted: v1 was the app's first placement, so v2
+    // is rollout 1, and it is the only one that ended.
+    let ids: Vec<u64> = rollouts.history.iter().map(|ended| ended.id).collect();
+    assert_eq!(ids, [1], "the rollout restarted: {:#?}", rollouts.history);
+    // The council's summary counts every step it granted and every node it
+    // granted one (#3077). Each survivor took one (and rolled once, below).
+    // The killed node may take a second: its replica died with it, the
+    // leader may drop its placement while it's away, which ends its step,
+    // and when it's placed again it takes another. Or it may take none, if
+    // it came back with nothing and started v2 as a first placement. So at
+    // most one step more than nodes, never two.
+    let record = &rollouts.history[0];
+    assert!((2..=3).contains(&record.nodes), "{record:#?}");
+    assert!(
+        record.steps <= u64::from(record.nodes) + 1,
+        "a node took more than its steps: {record:#?}"
+    );
+    for (name, _) in ports.iter().filter(|(name, _)| *name != leader_name) {
+        let generations = seen.generations.get(*name).map_or(0, |set| set.len());
+        assert_eq!(
+            generations, 1,
+            "{name} rolled web {generations} times: {seen:?}"
+        );
+    }
+
+    root.cancel();
+    for node in nodes.iter().flatten() {
+        if let Some(council) = &node.handle.council {
+            council.shutdown().await.ok();
+        }
+    }
+}
+
+/// #1776: a newer spec applied mid-rollout supersedes it. The old rollout
+/// ends `Superseded`, the node mid-step finishes its step, and the app
+/// ends at the newer version on every node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_superseding_deploy_mid_rollout_ends_at_the_newer_version() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let web_port = cluster_support::listening_port();
+    let cluster = start_spread_cluster_running(
+        "sd",
+        cluster_ports.base,
+        &shutdown,
+        &slow_web("v1", false, web_port),
+    )
+    .await;
+    let nodes: Vec<&Node> = cluster.iter().collect();
+    wait_for_released_web(nodes[0], 1).await;
+
+    let mut seen = WebSeen::default();
+    apply_web(nodes[0], &slow_web("v2", true, web_port)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        note_web_generations(&nodes, &mut seen).await;
+        let active = web_rollouts(nodes[0]).await.and_then(|r| r.active);
+        if active.is_some_and(|active| active.in_flight().next().is_some()) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the v2 rollout never granted a step"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    apply_web(nodes[0], &slow_web("v3", false, web_port)).await;
+    let rollouts = wait_for_web_rollout_of(&nodes, "v3", &mut seen).await;
+
+    use reliaburger::meat::deploy_types::RolloutOutcome;
+    let outcomes: Vec<(u64, RolloutOutcome)> = rollouts
+        .history
+        .iter()
+        .map(|ended| (ended.id, ended.outcome))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            (1, RolloutOutcome::Superseded),
+            (2, RolloutOutcome::Completed)
+        ],
+        "{:#?}",
+        rollouts.history
+    );
+    let v3 = rollouts.last_released().cloned().expect("v3 released");
+    assert_eq!(web_version(&v3), Some("v3"));
+    // The v3 rollout took every node to v3, one step each: the node
+    // mid-step when v3 came was carried over and re-targeted, not granted
+    // again. Every step of a rollout is to its own version (#3077's
+    // summary counts them).
+    let fingerprint = reliaburger::meat::deploy_types::rollout_fingerprint(&v3);
+    let record = &rollouts.history[1];
+    assert_eq!(record.fingerprint, fingerprint);
+    assert_eq!((record.steps, record.nodes), (3, 3), "{record:#?}");
+    // `relish history` and `relish events` read the same rollouts: the
+    // history from the council through any node, the events from every
+    // node's ring, where the leader recorded them.
+    let view = nodes[1]
+        .client
+        .deploy_history("web", "default")
+        .await
+        .expect("history answers");
+    let ids: Vec<u64> = view.rollouts.iter().map(|rollout| rollout.id).collect();
+    assert_eq!(ids, [1, 2], "{:#?}", view.rollouts);
+    let events = nodes[1].client.events(1000).await.expect("events answer");
+    let said = |text: &str| {
+        events
+            .events
+            .iter()
+            .any(|event| event.message.contains(text))
+    };
+    assert!(
+        said("it supersedes rollout 1") && said("rollout 2 of default/web completed"),
+        "the rollout events are missing: {:#?}",
+        events.events
+    );
+    shutdown.cancel();
+}
+
+/// `web` at `version`, three replicas with no port, whose exec health check
+/// runs the shell `check` (#2951). `exit 1` never passes, so the replicas
+/// fail their six-second startup. A check that sleeps a while before it
+/// passes keeps each replacement starting for that long.
+fn exec_checked_web(version: &str, check: &str) -> String {
+    format!(
+        r#"
+        [app.web]
+        script = "while true; do echo {version} from $$; sleep 0.3; done"
+        replicas = 3
+
+        [app.web.env]
+        VERSION = "{version}"
+
+        [app.web.health]
+        protocol = "exec"
+        command = ["/bin/sh", "-c", "{check}"]
+        interval = 5
+        startup_timeout = 6
+
+        [app.web.deploy]
+        drain_timeout = "0s"
+    "#
+    )
+}
+
+/// Each `web` instance on `node`: its id, its state word and how often it
+/// has restarted.
+async fn web_states(node: &Node) -> Vec<(String, String, u32)> {
+    node.client
+        .status()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|status| status.app_name == "web")
+        .map(|status| (status.id, status.state, status.restart_count))
+        .collect()
+}
+
+/// #2951: a broken first version's replicas never become healthy. The
+/// version that fixes it replaces them in place on every node: each node
+/// stops its never-healthy replicas before it starts the new ones, so it
+/// never needs room for both, and nothing is rolled back or marked failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_fix_for_a_first_version_that_never_became_healthy_replaces_it_in_place() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("ip1", base, vec![], &shutdown).await;
+    let n2 = start_node("ip2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("ip3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+    let elected = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(elected, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    apply_web(&n1, &exec_checked_web("v1", "exit 1")).await;
+    // Every v1 replica started and failed its startup: it was given up, or
+    // restarted (a replica without its workload identity yet is restarted,
+    // not failed). None ever became healthy.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let mut states = Vec::new();
+        for node in nodes {
+            states.extend(web_states(node).await);
+        }
+        assert!(
+            states.iter().all(|(_, state, _)| state != "ready"),
+            "a v1 replica became ready: {states:?}"
+        );
+        let all_failed_once = states
+            .iter()
+            .all(|(_, state, restarts)| state == "failed" || *restarts > 0);
+        if states.len() == 3 && all_failed_once {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "v1's replicas never all failed their startup: {states:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    // Each v2 replica takes two seconds to pass its first check: long
+    // enough to see a rolled-over v1 replica beside it.
+    apply_web(&n1, &exec_checked_web("v2", "sleep 2; exit 0")).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let mut ready = 0;
+        for node in nodes {
+            let states = web_states(node).await;
+            // A replacement in place retires the old replicas first: a
+            // node never lists a v2 replica beside a v1 one. (The v1
+            // replicas may read `stopped` between restarts, so the state
+            // doesn't tell a retired one from one waiting to restart.)
+            let new = states.iter().any(|(id, _, _)| id.contains("-g"));
+            let old_left: Vec<_> = states
+                .iter()
+                .filter(|(id, _, _)| !id.contains("-g"))
+                .collect();
+            assert!(
+                !new || old_left.is_empty(),
+                "{} rolled over its never-healthy replicas: {states:?}",
+                node.name
+            );
+            ready += states
+                .iter()
+                .filter(|(id, state, _)| id.contains("-g") && state == "ready")
+                .count();
+        }
+        if ready == 3 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "v2 never ran three ready replicas"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Nothing was rolled back, so no version is marked failed.
+    let rollouts = web_rollouts(&n1).await.unwrap_or_default();
+    assert!(rollouts.failed.is_none(), "{rollouts:#?}");
+    shutdown.cancel();
+    for node in nodes {
+        if let Some(council) = &node.handle.council {
+            council.shutdown().await.ok();
+        }
+    }
+}
+
 /// #692 (D11-B): a version that fails its health check on the first node
 /// is marked `RolloutFailed`. No other node ever gets it, nothing retries
 /// it, every replica keeps serving the old version, and a different spec
@@ -5410,16 +6902,19 @@ async fn three_node_one_per_node_app_keeps_two_replicas_serving_during_redeploy(
 async fn bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying() {
     let shutdown = CancellationToken::new();
     let cluster_ports = lease_cluster_ports();
-    let cluster = start_spread_web_cluster("rf", cluster_ports.base, &shutdown).await;
+    let port = cluster_support::listening_port();
+    let cluster =
+        start_spread_cluster_running("rf", cluster_ports.base, &shutdown, &spread_web(port)).await;
     let nodes: Vec<&Node> = cluster.iter().collect();
     wait_for_released_web(nodes[0], 1).await;
 
     apply_web(
         nodes[0],
-        r#"
+        &format!(
+            r#"
         [app.web]
         script = "exec sleep 600"
-        port = 8080
+        port = {port}
         replicas = 3
 
         [app.web.health]
@@ -5427,7 +6922,8 @@ async fn bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying() {
 
         [app.web.deploy]
         health_timeout = "5s"
-    "#,
+    "#
+        ),
     )
     .await;
     let bad = desired_web(nodes[0]).await.unwrap();
@@ -5483,11 +6979,11 @@ async fn bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying() {
     assert_eq!(web.rollout_failed.as_ref(), Some(&failure));
 
     // Re-applying the same spec, as a GitOps re-sync would, keeps the mark.
-    let same = reliaburger::config::Config::parse(
+    let same = reliaburger::config::Config::parse(&format!(
         "[app.web]\nscript = \"exec sleep 600\"\n\
-         port = 8080\nreplicas = 3\n[app.web.health]\npath = \"/healthz\"\n\
+         port = {port}\nreplicas = 3\n[app.web.health]\npath = \"/healthz\"\n\
          [app.web.deploy]\nhealth_timeout = \"5s\"\n",
-    )
+    ))
     .unwrap();
     assert_eq!(
         same.app.get("web"),
@@ -5544,12 +7040,14 @@ async fn bad_version_in_cluster_becomes_rollout_failed_and_stops_retrying() {
     // A fixed spec clears it and rolls out everywhere.
     apply_web(
         nodes[0],
-        r#"
+        &format!(
+            r#"
         [app.web]
         script = "while true; do echo fixed from $$; sleep 0.3; done"
-        port = 8080
+        port = {port}
         replicas = 3
-    "#,
+    "#
+        ),
     )
     .await;
     assert!(
@@ -5812,7 +7310,7 @@ async fn running_instances(nodes: &[&Node], app: &str) -> Vec<String> {
             found.extend(
                 statuses
                     .iter()
-                    .filter(|s| s.app_name == app && s.state == "running")
+                    .filter(|s| s.app_name == app && s.is_ready())
                     .map(|s| format!("{}/{}", node.name, s.id)),
             );
         }
@@ -5850,7 +7348,7 @@ async fn apply_and_wait_once_routed(
         match reliaburger::relish::apply_wait::apply_and_wait(
             source,
             reliaburger::relish::OutputFormat::Json,
-            timeout,
+            Some(timeout),
             poll,
             client,
         )
@@ -6038,7 +7536,9 @@ async fn apply_wait_returns_only_once_every_node_routes_to_the_service() {
     // own port: two host apps can't share one on a node (#2601).
     for round in 0..3 {
         let queue = format!("queue{round}");
-        let port = 6379 + round;
+        // The queue listens on a port of its own, so its implicit TCP check
+        // passes (#634).
+        let port = cluster_support::listening_port();
         let (_file, source) = manifest(&format!(
             r#"
             [app.{queue}]

@@ -81,9 +81,9 @@ async fn slow_inventory_agent() -> SlowInventory {
 const SLOW_INVENTORY: std::time::Duration = std::time::Duration::from_millis(1500);
 
 fn replacement(strategy: &str) -> Config {
-    Config::parse(&format!(
+    Config::parse(&listening(&format!(
         "[app.web]\nimage = 'web:v2'\nport = 8080\n[app.web.deploy]\nstrategy = '{strategy}'\n"
-    ))
+    )))
     .unwrap()
 }
 

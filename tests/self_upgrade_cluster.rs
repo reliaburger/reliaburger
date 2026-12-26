@@ -88,11 +88,10 @@ const RAFT_PORT_OFFSET: u16 = 1000;
 fn free_gossip_and_raft_ports(held: &mut Vec<bun_process::PortBlockReservation>) -> (u16, u16) {
     loop {
         let gossip = bun_process::reserve_port_block_lease(1);
-        let Some(raft) = gossip
-            .base
-            .checked_add(RAFT_PORT_OFFSET)
-            .and_then(|port| bun_process::PortBlockReservation::try_reserve(port, 1))
-        else {
+        let Some(raft) = gossip.base.checked_add(RAFT_PORT_OFFSET).and_then(|port| {
+            bun_process::PortBlockReservation::try_reserve(port, 1)
+                .unwrap_or_else(|error| panic!("cannot lease port {port}: {error}"))
+        }) else {
             continue;
         };
         let ports = (gossip.base, raft.base);
@@ -140,15 +139,15 @@ impl ClusterHarness {
         let root = tempfile::tempdir().unwrap();
         // The registry deliberately caps each upload at 512 MiB. Debug symbols
         // can exceed that on CI, and a macOS debug build's local symbols alone
-        // took it to 540 MB in October 2026 (#783); remove both from this
-        // private fixture only, before copying, hashing or signing any
-        // candidate. Cargo's executable stays intact for backtraces in the
-        // other suites.
+        // took it to 540 MB in October 2026 (#783). By December the 0.4.0
+        // train's Linux build was 575 MB with both gone: about half of an
+        // unoptimised build is its symbol table. So strip every symbol from
+        // this private fixture only, before copying, hashing or signing any
+        // candidate; the fixture only has to run. Cargo's executable stays
+        // intact for backtraces in the other suites.
         let source = root.path().join("bun-fixture");
         std::fs::copy(env!("CARGO_BIN_EXE_bun"), &source).unwrap();
         let stripped = std::process::Command::new("strip")
-            .arg("-S")
-            .arg("-x")
             .arg(&source)
             .output()
             .expect("strip must be installed for cluster-upgrade acceptance");
@@ -1094,8 +1093,17 @@ async fn rolling_upgrade_walks_workers_council_then_leader() {
 /// Forward exactly ONE TCP connection from a fresh loopback port to
 /// `target`, then stop listening. Plays a quickstart host forward that the
 /// nodes can't use: any later connection is refused.
+///
+/// The port is leased, not from `bind(0)`: once the forward stops listening,
+/// an ephemeral port can be handed to another process at once, and a node
+/// fetching from the origin would reach that process instead of a refusal
+/// (#3030). A leased port stays out of everyone else's hands until this
+/// test process exits.
 async fn one_shot_forward(target: String) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = bun_process::reserve_port_block(1);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
         let Ok((mut inbound, _)) = listener.accept().await else {

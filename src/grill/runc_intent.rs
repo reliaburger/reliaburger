@@ -14,6 +14,7 @@ use nix::libc;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
+use super::process_control::sync_directory;
 use super::{InstanceId, OciSpec};
 use crate::durable::{Access, read_json, validate_directory, validate_file};
 use crate::file_lock::{FileLock, FileLockError};
@@ -127,9 +128,20 @@ pub struct RuntimeIntent {
     pub roles: RuntimeRoles,
     /// Discovery ownership survives runtime exit independently of its launcher.
     pub network_reference: Option<NetworkReferenceState>,
+    /// The signal the image's `STOPSIGNAL` asks for (#1309), recorded once
+    /// the image is pulled, when the app names no signal of its own. The
+    /// original spec can't carry it: it's published before the pull.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_stop_signal: Option<super::stop::StopSignal>,
 }
 
 impl RuntimeIntent {
+    /// The signal a graceful stop sends this generation: the app's own,
+    /// else its image's, else SIGTERM.
+    pub fn stop_signal(&self) -> super::stop::StopSignal {
+        super::stop::StopPolicy::signal_with_image(self.spec.stop.as_ref(), self.image_stop_signal)
+    }
+
     /// Prove that this execution belongs to an earlier Linux kernel.
     pub async fn from_previous_boot(&self) -> io::Result<bool> {
         let original = self.boot_id.clone();
@@ -440,6 +452,7 @@ impl IntentClaim {
                 configuration: self.journal.configuration.clone(),
                 phase: IntentPhase::Owned,
                 network_reference: None,
+                image_stop_signal: None,
                 roles: RuntimeRoles {
                     launcher: None,
                     rootless_network: None,
@@ -524,6 +537,41 @@ impl IntentClaim {
         .map_err(io::Error::other)?
     }
 
+    /// Record the stop signal the image asks for (#1309), once it's pulled,
+    /// so every later stop sends it, after a Bun restart too. Only a live
+    /// generation can take one; recording the same signal twice is a no-op.
+    pub async fn record_image_stop_signal(
+        mut self,
+        signal: super::stop::StopSignal,
+    ) -> io::Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            let record = self
+                .record
+                .as_mut()
+                .ok_or_else(|| io::Error::other("no runtime intent"))?;
+            if record.phase != IntentPhase::Owned {
+                return Err(io::Error::other(
+                    "a retired runtime intent takes no stop signal",
+                ));
+            }
+            if record.image_stop_signal == Some(signal) {
+                return Ok(self);
+            }
+            record.image_stop_signal = Some(signal);
+            persist(
+                &self
+                    .journal
+                    .directory
+                    .join("records")
+                    .join(&self.instance.0),
+                record,
+            )?;
+            Ok(self)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
     /// Save confirmed discovery withdrawal before the runtime may free its address.
     pub async fn release_network(mut self, reference: NetworkReference) -> io::Result<Self> {
         tokio::task::spawn_blocking(move || {
@@ -581,6 +629,7 @@ impl IntentClaim {
                         "runtime exit evidence changed after retirement",
                     ));
                 }
+                remove_abandoned_writes(&self.journal, &self.instance)?;
                 return Ok(self);
             }
             record.phase = IntentPhase::Retired { exit_code };
@@ -596,6 +645,7 @@ impl IntentClaim {
                     .join(&self.instance.0),
                 record,
             )?;
+            remove_abandoned_writes(&self.journal, &self.instance)?;
             Ok(self)
         })
         .await
@@ -629,22 +679,81 @@ impl IntentClaim {
                 ));
             }
             let records = self.journal.directory.join("records");
+            reap_forgotten(&records)?;
             // Unpublish first: inventory skips `.preparing-` names, so an
             // interrupted delete never leaves a partial published record.
-            let staging = records.join(format!(
-                ".preparing-forgotten-{}",
-                record.generation.as_str()
-            ));
+            let staging = records.join(format!("{FORGOTTEN_PREFIX}{}", record.generation.as_str()));
             std::fs::rename(records.join(&self.instance.0), &staging)?;
-            File::open(&records)?.sync_all()?;
-            std::fs::remove_dir_all(&staging)?;
-            File::open(&records)?.sync_all()?;
+            sync_directory(&records)?;
+            // The deletion isn't flushed (#2628). The rename above already
+            // took the generation out of the inventory durably, so a crash
+            // that undoes the deletion, in part or whole, brings back only
+            // an unpublished tree, which authorises nothing and which the
+            // next forget of any instance deletes (`reap_forgotten`). On
+            // btrfs, flushing a directory just after removing a
+            // subdirectory from it is a full commit: one per finished task.
+            remove_forgotten(&staging)?;
             self._lock.remove(&lock)?;
-            File::open(&locks)?.sync_all()
+            sync_directory(&locks)
         })
         .await
         .map_err(io::Error::other)?
     }
+}
+
+/// The name a forgotten generation takes while its tree is deleted.
+const FORGOTTEN_PREFIX: &str = ".preparing-forgotten-";
+
+/// Delete what earlier forgets unpublished but a crash kept on disk.
+///
+/// Forgets of different instances run at once and share `records`, so an
+/// entry can vanish under one of them while another deletes it. Only names
+/// with [`FORGOTTEN_PREFIX`] are touched: a publication's own staging
+/// directory has a random six-character name and may be in use.
+fn reap_forgotten(records: &Path) -> io::Result<()> {
+    if !existing_directory(records)? {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(records)? {
+        let entry = entry?;
+        let is_forgotten = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(FORGOTTEN_PREFIX));
+        if is_forgotten && existing_directory(&entry.path())? {
+            remove_forgotten(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Delete one forgotten generation's tree, even while another forget's
+/// [`reap_forgotten`] deletes the same tree. It left the inventory when it
+/// was renamed, so whichever deletion finishes it, it is gone.
+fn remove_forgotten(path: &Path) -> io::Result<()> {
+    loop {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            // The other deleter took part of the tree first. Each pass
+            // still removes what is left, so this ends once it is gone.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !std::fs::exists(path)? {
+                    return Ok(());
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Remove the temporaries of intent writes a crash cut short (#2363).
+///
+/// Call only from a claim that is retiring its generation: the claim's lock
+/// excludes every other writer of the record.
+fn remove_abandoned_writes(journal: &IntentJournal, instance: &InstanceId) -> io::Result<()> {
+    crate::sesame::identity::remove_abandoned_atomic_writes(
+        &journal.directory.join("records").join(&instance.0),
+    )
 }
 
 fn persist(directory: &Path, record: &RuntimeIntent) -> io::Result<()> {
@@ -709,6 +818,7 @@ fn unpublished_entry(name: &str, path: &Path) -> io::Result<bool> {
 
 #[cfg(test)]
 mod inventory_tests {
+    use super::super::process_control::flushes_under;
     use super::*;
 
     fn journal(root: &Path) -> IntentJournal {
@@ -799,6 +909,103 @@ mod inventory_tests {
         let later = claim.record().unwrap().generation.clone();
         assert!(journal.generation_ended(&instance, &owned).await.unwrap());
         assert!(!journal.generation_ended(&instance, &later).await.unwrap());
+    }
+
+    /// A crash between an intent write and its rename leaves a temporary
+    /// beside `intent.json`. An owned generation keeps it, since a write may
+    /// be under way; retirement, and a retirement replayed by recovery,
+    /// removes it (#2363).
+    #[tokio::test]
+    async fn retirement_removes_abandoned_intent_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = journal(root.path());
+        let instance = InstanceId("default__web-0".into());
+        let claim = journal.claim(&instance, None).await.unwrap();
+        let claim = claim.publish(&spec()).await.unwrap();
+        let directory = journal.directory.join("records").join(&instance.0);
+        let abandoned = directory.join(".reliaburger-crashed");
+        std::fs::write(&abandoned, b"{").unwrap();
+        let claim = claim.retain_network(1).await.unwrap();
+        assert!(abandoned.exists());
+
+        let reference = match &claim.record().unwrap().network_reference {
+            Some(NetworkReferenceState::Held(reference)) => reference.clone(),
+            other => panic!("{other:?}"),
+        };
+        let claim = claim.release_network(reference).await.unwrap();
+        let claim = claim.retire(Some(0)).await.unwrap();
+        assert!(!abandoned.exists());
+
+        std::fs::write(&abandoned, b"{").unwrap();
+        claim.retire(Some(0)).await.unwrap();
+        assert!(!abandoned.exists());
+        assert!(directory.join("intent.json").exists());
+    }
+
+    /// #2628: forgetting flushes the unpublishing rename once. Deleting
+    /// the renamed tree afterwards is not flushed: on btrfs, flushing a
+    /// directory just after removing a subdirectory from it is a full
+    /// filesystem commit, one per finished cron task.
+    #[tokio::test]
+    async fn forgetting_a_retired_generation_flushes_its_records_once() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = journal(root.path());
+        let instance = InstanceId("default__tick-0".into());
+        let generation = retired_record(&journal, &instance).await;
+        let records = journal.directory.join("records");
+        let claim = journal.claim(&instance, Some(generation)).await.unwrap();
+        let before = flushes_under(&records);
+        claim.forget().await.unwrap();
+        assert_eq!(flushes_under(&records) - before, 1);
+        assert!(journal.inventory().await.unwrap().is_empty());
+    }
+
+    /// The crash the missing flush allows: the deletion of a forgotten
+    /// generation never reaches the disk, so its unpublished tree is back
+    /// after a restart, partly or whole. It never authorises anything: the
+    /// inventory skips it, the identity starts afresh, and the next forget
+    /// of any instance deletes it.
+    #[tokio::test]
+    async fn a_forgotten_generation_a_crash_leaves_behind_is_skipped_and_then_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = journal(root.path());
+        let instance = InstanceId("default__tick-0".into());
+        let generation = retired_record(&journal, &instance).await;
+        let records = journal.directory.join("records");
+        let published = records.join(&instance.0);
+        let leftover = records.join(format!(".preparing-forgotten-{}", generation.as_str()));
+        let kept = root.path().join("kept");
+        std::fs::create_dir_all(published.join("generations").join(generation.as_str())).unwrap();
+        copy_tree(&published, &kept);
+        let claim = journal.claim(&instance, Some(generation)).await.unwrap();
+        claim.forget().await.unwrap();
+        // The rename was flushed; the deletion after it was not.
+        std::fs::rename(&kept, &leftover).unwrap();
+
+        assert!(journal.inventory().await.unwrap().is_empty());
+        let claim = journal.claim(&instance, None).await.unwrap();
+        let claim = claim.publish(&spec()).await.unwrap();
+        assert_eq!(journal.inventory().await.unwrap().len(), 1);
+        claim.retire(Some(0)).await.unwrap();
+        let other = InstanceId("default__tick-1".into());
+        let generation = retired_record(&journal, &other).await;
+        let claim = journal.claim(&other, Some(generation)).await.unwrap();
+        claim.forget().await.unwrap();
+        assert!(!leftover.exists());
+        assert_eq!(journal.inventory().await.unwrap().len(), 1);
+    }
+
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::DirBuilder::new().mode(0o700).create(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
     }
 
     #[tokio::test]
