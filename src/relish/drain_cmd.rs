@@ -558,7 +558,7 @@ fn next_step(status: &DrainStatus) -> String {
         // node (#3218), so it isn't offered for one.
         DrainPhase::TimedOut if status.blocked.is_empty() && !status.waiting.is_empty() => {
             format!(
-                "the timeout passed with work left; {node} stays cordoned. {}",
+                "the timeout passed with work left; {node} stays cordoned; {}",
                 waiting_way_on(node)
             )
         }
@@ -788,7 +788,7 @@ mod tests {
         assert_eq!(
             next_step(&status),
             format!(
-                "the timeout passed with work left; {node} stays cordoned. a waiting replica \
+                "the timeout passed with work left; {node} stays cordoned; a waiting replica \
                  keeps running on {node} and moves once another node can take it: give one \
                  what the reason names, or cancel the drain with `relish uncordon {node}`",
                 node = status.node

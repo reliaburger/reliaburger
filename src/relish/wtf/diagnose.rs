@@ -3771,7 +3771,7 @@ fn drain_waiting_finding(cordon: &CordonObservation, drain: &DrainStatus) -> Wtf
         ),
         details: drain_details(cordon, drain),
         suggestion: format!(
-            "the {} running on {node} and {} by itself once another node can take {}, so \
+            "the {} running on {node} and {} once another node can take {}, so \
              this drain can't finish until one can: `relish drain status {node}` shows it; \
              give another node what the reason names, or cancel the drain with `relish \
              uncordon {node}`",
@@ -3780,7 +3780,11 @@ fn drain_waiting_finding(cordon: &CordonObservation, drain: &DrainStatus) -> Wtf
             } else {
                 "replicas keep"
             },
-            if one { "moves" } else { "move" },
+            if one {
+                "moves by itself"
+            } else {
+                "move by themselves"
+            },
             if one { "it" } else { "them" },
         ),
         correlated_events: Vec::new(),
@@ -9633,6 +9637,38 @@ pub(super) mod tests {
     }
 
     /// A rollout never moves a volume app and doesn't wait for one: it
+    /// Several waiting replicas are worded as several.
+    #[test]
+    fn a_drain_with_two_waiting_replicas_words_them_in_the_plural() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.waiting = (0..2)
+            .map(|ordinal| crate::cluster::drain::WaitingWorkload {
+                app: AppId::new("web", "default"),
+                ordinal,
+                reason: crate::meat::types::UnplacedReason::NoRoom,
+                required: Vec::new(),
+            })
+            .collect();
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-waiting", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.title,
+            "node node-3 is draining, and no node can take a replacement for 2 replicas on it"
+        );
+        assert!(
+            finding.suggestion.starts_with(
+                "the replicas keep running on node-3 and move by themselves once another \
+                 node can take them, so"
+            ),
+            "{}",
+            finding.suggestion
+        );
+    }
+
     /// The review of #3236: `drain-waiting` is an operator's warning. Under
     /// an OS rollout's drain the rollout waits and then pauses by itself,
     /// so the replica is a note that names the rollout.
