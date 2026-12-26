@@ -1,0 +1,7 @@
+relish os: warning: checking the OS channel against next/lab-signing-key.pub.pem instead of the release keys; use it only for builds you made yourself
+Newest OS release: 2026.52.860
+
+NODE                 OS           NOTE
+wyse-1               2026.52.859  update available
+wyse-2               2026.52.859  update available
+wyse-3               2026.52.859  update available

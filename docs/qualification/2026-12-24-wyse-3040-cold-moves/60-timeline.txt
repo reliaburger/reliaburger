@@ -1,0 +1,116 @@
+2026-12-24 20:43:34 to 2026-12-24 21:43:34 (UTC)
+TIME (UTC)            SOURCE  KIND        RULE OR ACTION            NODE          APP                       MESSAGE
+2026-12-24 21:43:34   event   operation   app.exec_session_ended    wyse-2        mv-plain                  exec session in default__mv-plain-0 (default/mv-plain) ended: exited with code 0
+2026-12-24 21:43:32   event   operation   app.exec_session_started  wyse-2        mv-plain                  exec session started in default__mv-plain-0 (default/mv-plain) by bare-metal-admin
+2026-12-24 21:43:32   event   operation   app.exec_session_ended    wyse-2        mv-plain                  exec session in default__mv-plain-0 (default/mv-plain) ended: exited with code 0
+2026-12-24 21:43:31   event   operation   app.exec_session_started  wyse-2        mv-plain                  exec session started in default__mv-plain-0 (default/mv-plain) by bare-metal-admin
+2026-12-24 21:43:31   event   operation   app.exec_session_ended    wyse-1        mv-sized                  exec session in default__mv-sized-0 (default/mv-sized) ended: exited with code 0
+2026-12-24 21:43:30   event   operation   app.exec_session_started  wyse-1        mv-sized                  exec session started in default__mv-sized-0 (default/mv-sized) by bare-metal-admin
+2026-12-24 21:43:29   event   operation   app.exec_session_ended    wyse-1        mv-sized                  exec session in default__mv-sized-0 (default/mv-sized) ended: exited with code 0
+2026-12-24 21:43:29   event   operation   app.exec_session_started  wyse-1        mv-sized                  exec session started in default__mv-sized-0 (default/mv-sized) by bare-metal-admin
+2026-12-24 21:43:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 31 succeeded: 1 tasks
+2026-12-24 21:42:24   event   drain       -                         wyse-3        -                         wyse-3 is drained after 20s: it stays cordoned until relish uncordon wyse-3
+2026-12-24 21:42:24   event   stop        -                         wyse-3        mv-web                    stopped app mv-web
+2026-12-24 21:42:22   event   move        -                         wyse-3        mv-sized                  move m3 completed after 14s: default__mv-sized-0 runs healthy on wyse-1
+2026-12-24 21:42:18   event   deploy      -                         wyse-1        mv-sized                  deployed app mv-sized (1 instances)
+2026-12-24 21:42:16   event   placement   placement.drain_moved     wyse-3        mv-web                    moved default/mv-web off wyse-3, which is draining: stopped default__mv-web-0 there, which the app can spare
+2026-12-24 21:42:16   event   move        -                         wyse-3        mv-sized                  move m3 activated: default__mv-sized-0 is wyse-1's now, which starts it; wyse-3 stopped and fenced it, and the move can't be cancelled any more
+2026-12-24 21:42:10   event   stop        -                         wyse-3        mv-sized                  stopped app mv-sized
+2026-12-24 21:42:10   event   deploy      -                         wyse-2        mv-web                    deployed app mv-web (2 instances)
+2026-12-24 21:42:08   event   move        -                         wyse-3        mv-sized                  move m3 requested by the drain of wyse-3: default__mv-sized-0 from wyse-3 to wyse-1, cold, with its volume
+2026-12-24 21:42:06   event   placement   placement.scored          wyse-3        mv-web                    placed default/mv-web: default__mv-web-3 on wyse-2
+2026-12-24 21:42:06   event   placement   placement.move_target     wyse-3        mv-sized                  moving default/mv-sized cold off wyse-3, which is draining: default__mv-sized-0 goes to wyse-1, which holds the fewest placements of the 2 nodes that can take it (move m3)
+2026-12-24 21:42:06   event   drain       -                         wyse-3        -                         drain of wyse-3 started: 1 replica to move, 1 replica to move cold
+2026-12-24 21:42:06   event   cordon      -                         wyse-3        -                         wyse-3 cordoned by a drain (set by bare-metal-admin): it takes no new work
+2026-12-24 21:42:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 30 succeeded: 1 tasks
+2026-12-24 21:42:04   event   operation   node.drain_started        wyse-3        -                         node.drain_started wyse-3 by bare-metal-admin (timeout 10m, moving volumes), forwarded by wyse-2
+2026-12-24 21:42:03   event   operation   app.exec_session_ended    wyse-2        mv-plain                  exec session in default__mv-plain-0 (default/mv-plain) ended: exited with code 0
+2026-12-24 21:42:02   event   operation   app.exec_session_started  wyse-2        mv-plain                  exec session started in default__mv-plain-0 (default/mv-plain) by bare-metal-admin
+2026-12-24 21:42:02   event   operation   app.exec_session_ended    wyse-2        mv-plain                  exec session in default__mv-plain-0 (default/mv-plain) ended: exited with code 0
+2026-12-24 21:42:01   event   operation   app.exec_session_ended    wyse-3        mv-sized                  exec session in default__mv-sized-0 (default/mv-sized) ended: exited with code 0
+2026-12-24 21:42:01   event   operation   app.exec_session_started  wyse-2        mv-plain                  exec session started in default__mv-plain-0 (default/mv-plain) by bare-metal-admin
+2026-12-24 21:42:00   event   operation   app.exec_session_started  wyse-3        mv-sized                  exec session started in default__mv-sized-0 (default/mv-sized) by bare-metal-admin
+2026-12-24 21:41:59   event   operation   app.exec_session_ended    wyse-3        mv-sized                  exec session in default__mv-sized-0 (default/mv-sized) ended: exited with code 0
+2026-12-24 21:41:58   event   operation   app.exec_session_started  wyse-3        mv-sized                  exec session started in default__mv-sized-0 (default/mv-sized) by bare-metal-admin
+2026-12-24 21:41:58   event   cordon      -                         wyse-1        -                         wyse-1 uncordoned: an operator's cordon cleared (set by bare-metal-admin), the last it held
+2026-12-24 21:41:58   event   operation   node.uncordoned           wyse-3        -                         node.uncordoned wyse-1 by bare-metal-admin, forwarded by wyse-2
+2026-12-24 21:41:57   event   cordon      -                         wyse-1        -                         wyse-1 cordoned by an operator (set by bare-metal-admin): it takes no new work
+2026-12-24 21:41:57   event   operation   node.cordoned             wyse-3        -                         node.cordoned wyse-1 by bare-metal-admin, forwarded by wyse-2
+2026-12-24 21:41:57   event   operation   app.exec_session_ended    wyse-2        mv-plain                  exec session in default__mv-plain-0 (default/mv-plain) ended: exited with code 0
+2026-12-24 21:41:56   event   operation   app.exec_session_started  wyse-2        mv-plain                  exec session started in default__mv-plain-0 (default/mv-plain) by bare-metal-admin
+2026-12-24 21:41:56   event   operation   app.exec_session_ended    wyse-2        mv-plain                  exec session in default__mv-plain-0 (default/mv-plain) ended: exited with code 0
+2026-12-24 21:41:55   event   operation   app.exec_session_started  wyse-2        mv-plain                  exec session started in default__mv-plain-0 (default/mv-plain) by bare-metal-admin
+2026-12-24 21:41:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 29 succeeded: 1 tasks
+2026-12-24 21:40:54   event   move        -                         wyse-1        mv-plain                  move m2 completed after 17s: default__mv-plain-0 runs healthy on wyse-2
+2026-12-24 21:40:50   event   deploy      -                         wyse-2        mv-plain                  deployed app mv-plain (1 instances)
+2026-12-24 21:40:48   event   move        -                         wyse-1        mv-plain                  move m2 activated: default__mv-plain-0 is wyse-2's now, which starts it; wyse-1 stopped and fenced it, and the move can't be cancelled any more
+2026-12-24 21:40:41   event   stop        -                         wyse-1        mv-plain                  stopped app mv-plain
+2026-12-24 21:40:36   event   move        -                         wyse-1        mv-plain                  move m2 requested by bare-metal-admin: default__mv-plain-0 from wyse-1 to wyse-2, cold, with its volume
+2026-12-24 21:40:35   event   operation   move.requested            wyse-3        -                         move.requested by bare-metal-admin, forwarded by wyse-2
+2026-12-24 21:40:31   event   operation   app.exec_session_ended    wyse-1        mv-plain                  exec session in default__mv-plain-0 (default/mv-plain) ended: exited with code 0
+2026-12-24 21:40:30   event   operation   app.exec_session_started  wyse-1        mv-plain                  exec session started in default__mv-plain-0 (default/mv-plain) by bare-metal-admin
+2026-12-24 21:40:30   event   operation   app.exec_session_ended    wyse-1        mv-plain                  exec session in default__mv-plain-0 (default/mv-plain) ended: exited with code 0
+2026-12-24 21:40:29   event   operation   app.exec_session_started  wyse-1        mv-plain                  exec session started in default__mv-plain-0 (default/mv-plain) by bare-metal-admin
+2026-12-24 21:40:26   event   operation   app.exec_session_ended    wyse-3        mv-sized                  exec session in default__mv-sized-0 (default/mv-sized) ended: exited with code 0
+2026-12-24 21:40:26   event   operation   app.exec_session_started  wyse-3        mv-sized                  exec session started in default__mv-sized-0 (default/mv-sized) by bare-metal-admin
+2026-12-24 21:40:25   event   operation   app.exec_session_ended    wyse-3        mv-sized                  exec session in default__mv-sized-0 (default/mv-sized) ended: exited with code 0
+2026-12-24 21:40:24   event   operation   app.exec_session_started  wyse-3        mv-sized                  exec session started in default__mv-sized-0 (default/mv-sized) by bare-metal-admin
+2026-12-24 21:40:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 28 succeeded: 1 tasks
+2026-12-24 21:39:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 27 succeeded: 1 tasks
+2026-12-24 21:38:54   event   move        -                         wyse-2        mv-sized                  move m1 completed after 16s: default__mv-sized-0 runs healthy on wyse-3
+2026-12-24 21:38:50   event   deploy      -                         wyse-3        mv-sized                  deployed app mv-sized (1 instances)
+2026-12-24 21:38:48   event   move        -                         wyse-2        mv-sized                  move m1 activated: default__mv-sized-0 is wyse-3's now, which starts it; wyse-2 stopped and fenced it, and the move can't be cancelled any more
+2026-12-24 21:38:42   event   stop        -                         wyse-2        mv-sized                  stopped app mv-sized
+2026-12-24 21:38:38   event   move        -                         wyse-2        mv-sized                  move m1 requested by bare-metal-admin: default__mv-sized-0 from wyse-2 to wyse-3, cold, with its volume
+2026-12-24 21:38:36   event   operation   move.requested            wyse-3        -                         move.requested by bare-metal-admin, forwarded by wyse-2
+2026-12-24 21:38:36   event   operation   app.exec_session_ended    wyse-2        mv-sized                  exec session in default__mv-sized-0 (default/mv-sized) ended: exited with code 0
+2026-12-24 21:38:35   event   operation   app.exec_session_started  wyse-2        mv-sized                  exec session started in default__mv-sized-0 (default/mv-sized) by bare-metal-admin
+2026-12-24 21:38:35   event   operation   app.exec_session_ended    wyse-2        mv-sized                  exec session in default__mv-sized-0 (default/mv-sized) ended: exited with code 0
+2026-12-24 21:38:34   event   operation   app.exec_session_started  wyse-2        mv-sized                  exec session started in default__mv-sized-0 (default/mv-sized) by bare-metal-admin
+2026-12-24 21:38:06   event   job-completed  -                         wyse-3        tick                      job default/tick run 26 succeeded: 1 tasks
+2026-12-24 21:37:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 25 succeeded: 1 tasks
+2026-12-24 21:36:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 24 succeeded: 1 tasks
+2026-12-24 21:36:04   event   deploy      -                         wyse-2        mv-web                    deployed app mv-web (1 instances)
+2026-12-24 21:36:03   event   deploy      -                         wyse-1        mv-web                    deployed app mv-web (1 instances)
+2026-12-24 21:36:02   event   deploy      -                         wyse-3        mv-web                    deployed app mv-web (1 instances)
+2026-12-24 21:36:02   event   deploy      -                         wyse-2        mv-sized                  deployed app mv-sized (1 instances)
+2026-12-24 21:36:00   event   deploy      -                         wyse-1        mv-plain                  deployed app mv-plain (1 instances)
+2026-12-24 21:35:58   event   placement   placement.scored          wyse-3        mv-web                    placed default/mv-web: default__mv-web-0 on wyse-3, default__mv-web-1 on wyse-1, default__mv-web-2 on wyse-2
+2026-12-24 21:35:58   event   placement   placement.scored          wyse-3        mv-sized                  placed default/mv-sized: default__mv-sized-0 on wyse-2
+2026-12-24 21:35:58   event   placement   placement.scored          wyse-3        mv-plain                  placed default/mv-plain: default__mv-plain-0 on wyse-1
+2026-12-24 21:35:57   event   operation   app.applied               wyse-3        -                         app.applied in default by bare-metal-admin, forwarded by wyse-2
+2026-12-24 21:35:40   event   stop        -                         wyse-3        xt-web                    stopped app xt-web
+2026-12-24 21:35:39   event   stop        -                         wyse-2        xt-web                    stopped app xt-web
+2026-12-24 21:35:36   event   stop        -                         wyse-1        xt-ledger                 stopped app xt-ledger
+2026-12-24 21:35:34   event   operation   app.deleted               wyse-3        xt-ledger                 app.deleted xt-ledger in default by bare-metal-admin, forwarded by wyse-2
+2026-12-24 21:35:33   event   operation   app.deleted               wyse-3        xt-web                    app.deleted xt-web in default by bare-metal-admin, forwarded by wyse-2
+2026-12-24 21:35:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 23 succeeded: 1 tasks
+2026-12-24 21:34:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 22 succeeded: 1 tasks
+2026-12-24 21:33:42   event   operation   app.exec_session_ended    wyse-1        xt-ledger                 exec session in default__xt-ledger-0 (default/xt-ledger) ended: exited with code 0
+2026-12-24 21:33:41   event   operation   app.exec_session_started  wyse-1        xt-ledger                 exec session started in default__xt-ledger-0 (default/xt-ledger) by bare-metal-admin
+2026-12-24 21:33:40   event   operation   app.exec_session_ended    wyse-1        xt-ledger                 exec session in default__xt-ledger-0 (default/xt-ledger) ended: exited with code 0
+2026-12-24 21:33:39   event   operation   app.exec_session_ended    wyse-1        xt-ledger                 exec session in default__xt-ledger-0 (default/xt-ledger) ended: exited with code 0
+2026-12-24 21:33:39   event   operation   app.exec_session_started  wyse-1        xt-ledger                 exec session started in default__xt-ledger-0 (default/xt-ledger) by bare-metal-admin
+2026-12-24 21:33:38   event   operation   app.exec_session_started  wyse-1        xt-ledger                 exec session started in default__xt-ledger-0 (default/xt-ledger) by bare-metal-admin
+2026-12-24 21:33:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 21 succeeded: 1 tasks
+2026-12-24 21:32:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 20 succeeded: 1 tasks
+2026-12-24 21:31:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 19 succeeded: 1 tasks
+2026-12-24 21:30:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 18 succeeded: 1 tasks
+2026-12-24 21:29:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 17 succeeded: 1 tasks
+2026-12-24 21:28:28   event   drain       -                         wyse-1        -                         drain of wyse-1 for OS rollout os-2026.52.860-1798147086 ended with 1 replica blocked: what hadn't moved stays where it is; the rollout no longer holds the node (relish os status)
+2026-12-24 21:28:28   event   cordon      -                         wyse-1        -                         wyse-1 uncordoned: the OS rollout's cordon cleared (set by OS rollout os-2026.52.860-1798147086), the last it held
+2026-12-24 21:28:28   event   cordon      -                         wyse-1        -                         wyse-1 uncordoned: a drain's cordon cleared (set by OS rollout os-2026.52.860-1798147086), the last it held
+2026-12-24 21:28:26   event   deploy      -                         wyse-1        xt-ledger                 deployed app xt-ledger (1 instances)
+2026-12-24 21:28:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 16 succeeded: 1 tasks
+2026-12-24 21:27:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 15 succeeded: 1 tasks
+2026-12-24 21:26:06   event   job-completed  -                         wyse-3        tick                      job default/tick run 14 succeeded: 1 tasks
+2026-12-24 21:25:13   audit   operation   os.staged                 wyse-1        -                         os.staged by __system
+2026-12-24 21:24:58   event   deploy      -                         wyse-3        xt-web                    deployed app xt-web (3 instances)
+2026-12-24 21:21:33   audit   operation   os.staged                 wyse-3        -                         os.staged by __system
+2026-12-24 21:21:14   event   deploy      -                         wyse-2        xt-web                    deployed app xt-web (3 instances)
+2026-12-24 21:18:28   audit   operation   os.staged                 wyse-2        -                         os.staged by __system
+2026-12-24 21:18:06   audit   operation   os.rollout_started        wyse-1        -                         os.rollout_started by bare-metal-admin
+2026-12-24 21:17:43   audit   operation   app.exec_session_ended    wyse-1        xt-ledger                 exec session in default__xt-ledger-0 (default/xt-ledger) ended: exited with code 0
+2026-12-24 21:17:42   audit   operation   app.exec_session_started  wyse-1        xt-ledger                 exec session started in default__xt-ledger-0 (default/xt-ledger) by bare-metal-admin
+2026-12-24 21:12:27   audit   operation   app.applied               wyse-1        tick                      app.applied tick in default by bare-metal-admin
+2026-12-24 21:11:58   audit   operation   app.applied               wyse-1        -                         app.applied in default by bare-metal-admin

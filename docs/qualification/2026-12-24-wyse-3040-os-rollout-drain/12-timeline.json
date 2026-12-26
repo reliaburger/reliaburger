@@ -1,0 +1,664 @@
+{
+  "window": {
+    "since": 1798140847,
+    "until": 1798148047
+  },
+  "sources": [
+    {
+      "source": "event",
+      "state": "known",
+      "reason": "each node keeps only its newest 1024 events in memory, so a busy node may no longer hold the start of the window",
+      "entries": 21,
+      "oldest": 1798147274
+    },
+    {
+      "source": "audit",
+      "state": "known",
+      "entries": 14,
+      "oldest": 1798146718
+    }
+  ],
+  "entries": [
+    {
+      "timestamp": 1798148045,
+      "source": "event",
+      "kind": "job-completed",
+      "severity": "info",
+      "app": "tick",
+      "namespace": "default",
+      "node": "wyse-3",
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "job default/tick run 22 succeeded: 1 tasks"
+          ]
+        }
+      },
+      "reference": "event wyse-3#13"
+    },
+    {
+      "timestamp": 1798148022,
+      "source": "event",
+      "kind": "operation",
+      "severity": "info",
+      "action": "app.exec_session_ended",
+      "app": "xt-ledger",
+      "namespace": "default",
+      "node": "wyse-1",
+      "principal": "token:<hex>",
+      "details": {
+        "command": "[\"cat\",\"/data/starts\"]",
+        "duration_seconds": "0",
+        "exit_code": "0",
+        "instance": "default__xt-ledger-0",
+        "outcome": "exited with code 0",
+        "token_name": "bare-metal-admin",
+        "tty": "false"
+      },
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "exec session in default__xt-ledger-0 (default/xt-ledger) ended: exited with code 0"
+          ]
+        }
+      },
+      "reference": "event wyse-1#7"
+    },
+    {
+      "timestamp": 1798148021,
+      "source": "event",
+      "kind": "operation",
+      "severity": "info",
+      "action": "app.exec_session_started",
+      "app": "xt-ledger",
+      "namespace": "default",
+      "node": "wyse-1",
+      "principal": "token:<hex>",
+      "details": {
+        "command": "[\"cat\",\"/data/starts\"]",
+        "instance": "default__xt-ledger-0",
+        "token_name": "bare-metal-admin",
+        "tty": "false"
+      },
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "exec session started in default__xt-ledger-0 (default/xt-ledger) by bare-metal-admin"
+          ]
+        }
+      },
+      "reference": "event wyse-1#6"
+    },
+    {
+      "timestamp": 1798148020,
+      "source": "event",
+      "kind": "operation",
+      "severity": "info",
+      "action": "app.exec_session_ended",
+      "app": "xt-ledger",
+      "namespace": "default",
+      "node": "wyse-1",
+      "principal": "token:<hex>",
+      "details": {
+        "command": "[\"cat\",\"/data/ledger\"]",
+        "duration_seconds": "1",
+        "exit_code": "0",
+        "instance": "default__xt-ledger-0",
+        "outcome": "exited with code 0",
+        "token_name": "bare-metal-admin",
+        "tty": "false"
+      },
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "exec session in default__xt-ledger-0 (default/xt-ledger) ended: exited with code 0"
+          ]
+        }
+      },
+      "reference": "event wyse-1#5"
+    },
+    {
+      "timestamp": 1798148019,
+      "source": "event",
+      "kind": "operation",
+      "severity": "info",
+      "action": "app.exec_session_ended",
+      "app": "xt-ledger",
+      "namespace": "default",
+      "node": "wyse-1",
+      "principal": "token:<hex>",
+      "details": {
+        "command": "[\"sh\",\"-c\",\"ls -la /data; tail -2 /data/ledger\"]",
+        "duration_seconds": "1",
+        "exit_code": "0",
+        "instance": "default__xt-ledger-0",
+        "outcome": "exited with code 0",
+        "token_name": "bare-metal-admin",
+        "tty": "false"
+      },
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "exec session in default__xt-ledger-0 (default/xt-ledger) ended: exited with code 0"
+          ]
+        }
+      },
+      "reference": "event wyse-1#4"
+    },
+    {
+      "timestamp": 1798148019,
+      "source": "event",
+      "kind": "operation",
+      "severity": "info",
+      "action": "app.exec_session_started",
+      "app": "xt-ledger",
+      "namespace": "default",
+      "node": "wyse-1",
+      "principal": "token:<hex>",
+      "details": {
+        "command": "[\"cat\",\"/data/ledger\"]",
+        "instance": "default__xt-ledger-0",
+        "token_name": "bare-metal-admin",
+        "tty": "false"
+      },
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "exec session started in default__xt-ledger-0 (default/xt-ledger) by bare-metal-admin"
+          ]
+        }
+      },
+      "reference": "event wyse-1#3"
+    },
+    {
+      "timestamp": 1798148018,
+      "source": "event",
+      "kind": "operation",
+      "severity": "info",
+      "action": "app.exec_session_started",
+      "app": "xt-ledger",
+      "namespace": "default",
+      "node": "wyse-1",
+      "principal": "token:<hex>",
+      "details": {
+        "command": "[\"sh\",\"-c\",\"ls -la /data; tail -2 /data/ledger\"]",
+        "instance": "default__xt-ledger-0",
+        "token_name": "bare-metal-admin",
+        "tty": "false"
+      },
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "exec session started in default__xt-ledger-0 (default/xt-ledger) by bare-metal-admin"
+          ]
+        }
+      },
+      "reference": "event wyse-1#2"
+    },
+    {
+      "timestamp": 1798147985,
+      "source": "event",
+      "kind": "job-completed",
+      "severity": "info",
+      "app": "tick",
+      "namespace": "default",
+      "node": "wyse-3",
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "job default/tick run 21 succeeded: 1 tasks"
+          ]
+        }
+      },
+      "reference": "event wyse-3#12"
+    },
+    {
+      "timestamp": 1798147925,
+      "source": "event",
+      "kind": "job-completed",
+      "severity": "info",
+      "app": "tick",
+      "namespace": "default",
+      "node": "wyse-3",
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "job default/tick run 20 succeeded: 1 tasks"
+          ]
+        }
+      },
+      "reference": "event wyse-3#11"
+    },
+    {
+      "timestamp": 1798147865,
+      "source": "event",
+      "kind": "job-completed",
+      "severity": "info",
+      "app": "tick",
+      "namespace": "default",
+      "node": "wyse-3",
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "job default/tick run 19 succeeded: 1 tasks"
+          ]
+        }
+      },
+      "reference": "event wyse-3#10"
+    },
+    {
+      "timestamp": 1798147805,
+      "source": "event",
+      "kind": "job-completed",
+      "severity": "info",
+      "app": "tick",
+      "namespace": "default",
+      "node": "wyse-3",
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "job default/tick run 18 succeeded: 1 tasks"
+          ]
+        }
+      },
+      "reference": "event wyse-3#9"
+    },
+    {
+      "timestamp": 1798147745,
+      "source": "event",
+      "kind": "job-completed",
+      "severity": "info",
+      "app": "tick",
+      "namespace": "default",
+      "node": "wyse-3",
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "job default/tick run 17 succeeded: 1 tasks"
+          ]
+        }
+      },
+      "reference": "event wyse-3#8"
+    },
+    {
+      "timestamp": 1798147708,
+      "source": "event",
+      "kind": "drain",
+      "severity": "info",
+      "node": "wyse-1",
+      "details": {
+        "blocked": "default__xt-ledger-0 (managed_volume)",
+        "change": "ended",
+        "force": "false",
+        "owner": "os_rollout",
+        "phase": "draining",
+        "rollout_id": "os-2026.52.860-1798147086",
+        "set_by": "OS rollout os-2026.52.860-1798147086",
+        "timeout_secs": "1800",
+        "workloads": "xt-ledger@default"
+      },
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "drain of wyse-1 for OS rollout os-2026.52.860-1798147086 ended with 1 replica blocked: what hadn't moved stays where it is; the rollout no longer holds the node (relish os status)"
+          ]
+        }
+      },
+      "reference": "event wyse-3#7"
+    },
+    {
+      "timestamp": 1798147708,
+      "source": "event",
+      "kind": "cordon",
+      "severity": "info",
+      "node": "wyse-1",
+      "details": {
+        "change": "cleared",
+        "reason": "os_rollout",
+        "set_by": "OS rollout os-2026.52.860-1798147086",
+        "still_cordoned": "false"
+      },
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "wyse-1 uncordoned: the OS rollout's cordon cleared (set by OS rollout os-2026.52.860-1798147086), the last it held"
+          ]
+        }
+      },
+      "reference": "event wyse-3#6"
+    },
+    {
+      "timestamp": 1798147708,
+      "source": "event",
+      "kind": "cordon",
+      "severity": "info",
+      "node": "wyse-1",
+      "details": {
+        "change": "cleared",
+        "reason": "drain",
+        "set_by": "OS rollout os-2026.52.860-1798147086",
+        "still_cordoned": "false"
+      },
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "wyse-1 uncordoned: a drain's cordon cleared (set by OS rollout os-2026.52.860-1798147086), the last it held"
+          ]
+        }
+      },
+      "reference": "event wyse-3#5"
+    },
+    {
+      "timestamp": 1798147706,
+      "source": "event",
+      "kind": "deploy",
+      "severity": "info",
+      "app": "xt-ledger",
+      "namespace": "default",
+      "node": "wyse-1",
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "deployed app xt-ledger (1 instances)"
+          ]
+        }
+      },
+      "reference": "event wyse-1#1"
+    },
+    {
+      "timestamp": 1798147685,
+      "source": "event",
+      "kind": "job-completed",
+      "severity": "info",
+      "app": "tick",
+      "namespace": "default",
+      "node": "wyse-3",
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "job default/tick run 16 succeeded: 1 tasks"
+          ]
+        }
+      },
+      "reference": "event wyse-3#4"
+    },
+    {
+      "timestamp": 1798147625,
+      "source": "event",
+      "kind": "job-completed",
+      "severity": "info",
+      "app": "tick",
+      "namespace": "default",
+      "node": "wyse-3",
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "job default/tick run 15 succeeded: 1 tasks"
+          ]
+        }
+      },
+      "reference": "event wyse-3#3"
+    },
+    {
+      "timestamp": 1798147566,
+      "source": "event",
+      "kind": "job-completed",
+      "severity": "info",
+      "app": "tick",
+      "namespace": "default",
+      "node": "wyse-3",
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "job default/tick run 14 succeeded: 1 tasks"
+          ]
+        }
+      },
+      "reference": "event wyse-3#2"
+    },
+    {
+      "timestamp": 1798147513,
+      "source": "audit",
+      "kind": "operation",
+      "severity": "info",
+      "action": "os.staged",
+      "node": "wyse-1",
+      "principal": "__system",
+      "details": {
+        "token_name": "__system"
+      },
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "os.staged by __system"
+          ]
+        }
+      },
+      "reference": "audit wyse-1#6"
+    },
+    {
+      "timestamp": 1798147498,
+      "source": "event",
+      "kind": "deploy",
+      "severity": "info",
+      "app": "xt-web",
+      "namespace": "default",
+      "node": "wyse-3",
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "deployed app xt-web (3 instances)"
+          ]
+        }
+      },
+      "reference": "event wyse-3#1"
+    },
+    {
+      "timestamp": 1798147293,
+      "source": "audit",
+      "kind": "operation",
+      "severity": "info",
+      "action": "os.staged",
+      "node": "wyse-3",
+      "principal": "__system",
+      "details": {
+        "token_name": "__system"
+      },
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "os.staged by __system"
+          ]
+        }
+      },
+      "reference": "audit wyse-3#1"
+    },
+    {
+      "timestamp": 1798147274,
+      "source": "event",
+      "kind": "deploy",
+      "severity": "info",
+      "app": "xt-web",
+      "namespace": "default",
+      "node": "wyse-2",
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "deployed app xt-web (3 instances)"
+          ]
+        }
+      },
+      "reference": "event wyse-2#1"
+    },
+    {
+      "timestamp": 1798147108,
+      "source": "audit",
+      "kind": "operation",
+      "severity": "info",
+      "action": "os.staged",
+      "node": "wyse-2",
+      "principal": "__system",
+      "details": {
+        "token_name": "__system"
+      },
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "os.staged by __system"
+          ]
+        }
+      },
+      "reference": "audit wyse-2#1"
+    },
+    {
+      "timestamp": 1798147086,
+      "source": "audit",
+      "kind": "operation",
+      "severity": "info",
+      "action": "os.rollout_started",
+      "node": "wyse-1",
+      "principal": "token:<hex>",
+      "details": {
+        "token_name": "bare-metal-admin"
+      },
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "os.rollout_started by bare-metal-admin"
+          ]
+        }
+      },
+      "reference": "audit wyse-1#5"
+    },
+    {
+      "timestamp": 1798147063,
+      "source": "audit",
+      "kind": "operation",
+      "severity": "info",
+      "action": "app.exec_session_ended",
+      "app": "xt-ledger",
+      "namespace": "default",
+      "node": "wyse-1",
+      "principal": "token:<hex>",
+      "details": {
+        "command": "[\"sh\",\"-c\",\"ls -la /data; tail -2 /data/ledger\"]",
+        "duration_seconds": "0",
+        "exit_code": "0",
+        "instance": "default__xt-ledger-0",
+        "outcome": "exited with code 0",
+        "token_name": "bare-metal-admin",
+        "tty": "false"
+      },
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "exec session in default__xt-ledger-0 (default/xt-ledger) ended: exited with code 0"
+          ]
+        }
+      },
+      "reference": "audit wyse-1#4"
+    },
+    {
+      "timestamp": 1798147062,
+      "source": "audit",
+      "kind": "operation",
+      "severity": "info",
+      "action": "app.exec_session_started",
+      "app": "xt-ledger",
+      "namespace": "default",
+      "node": "wyse-1",
+      "principal": "token:<hex>",
+      "details": {
+        "command": "[\"sh\",\"-c\",\"ls -la /data; tail -2 /data/ledger\"]",
+        "instance": "default__xt-ledger-0",
+        "token_name": "bare-metal-admin",
+        "tty": "false"
+      },
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "exec session started in default__xt-ledger-0 (default/xt-ledger) by bare-metal-admin"
+          ]
+        }
+      },
+      "reference": "audit wyse-1#3"
+    },
+    {
+      "timestamp": 1798146747,
+      "source": "audit",
+      "kind": "operation",
+      "severity": "info",
+      "action": "app.applied",
+      "app": "tick",
+      "namespace": "default",
+      "node": "wyse-1",
+      "principal": "token:<hex>",
+      "details": {
+        "namespaces": "default",
+        "token_name": "bare-metal-admin",
+        "workloads": "tick@default"
+      },
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "app.applied tick in default by bare-metal-admin"
+          ]
+        }
+      },
+      "reference": "audit wyse-1#2"
+    },
+    {
+      "timestamp": 1798146718,
+      "source": "audit",
+      "kind": "operation",
+      "severity": "info",
+      "action": "app.applied",
+      "namespace": "default",
+      "node": "wyse-1",
+      "principal": "token:<hex>",
+      "details": {
+        "namespaces": "default",
+        "token_name": "bare-metal-admin",
+        "workloads": "xt-ledger@default,xt-web@default"
+      },
+      "message": {
+        "untrusted": {
+          "origin": "event_message",
+          "lines": [
+            "app.applied in default by bare-metal-admin"
+          ]
+        }
+      },
+      "reference": "audit wyse-1#1"
+    }
+  ],
+  "omitted": 0
+}

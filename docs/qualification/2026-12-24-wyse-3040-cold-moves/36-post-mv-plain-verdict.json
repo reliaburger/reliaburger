@@ -1,0 +1,2 @@
+{"ledger_lines": 314, "highest_written": 314, "acked_seen_in_log": 313, "highest_acked": 313, "acked_but_missing": [], "repeated": [], "missing_numbers": [], "in_order": true, "starts": 2, "start_nodes": ["wyse-1", "wyse-2"]}
+exit 0

@@ -1,0 +1,7 @@
+wyse-3: draining, 1 moving, 1 moving cold, 0 stopping, 0 blocked, 0 job runs holding work, 0 job chunks running, 0 stopped
+wyse-3: draining, 0 moving, 1 moving cold, 1 stopping, 0 blocked, 0 job runs holding work, 0 job chunks running, 0 stopped
+wyse-3: draining, 0 moving, 1 stopping, 0 blocked, 0 job runs holding work, 0 job chunks running, 0 stopped
+wyse-3: drained, 0 moving, 0 stopping, 0 blocked, 0 job runs holding work, 0 job chunks running, 0 stopped
+wyse-3: drained (started by bare-metal-admin)
+wyse-3 is drained and stays cordoned: do the maintenance, then `relish uncordon wyse-3`
+exit 0

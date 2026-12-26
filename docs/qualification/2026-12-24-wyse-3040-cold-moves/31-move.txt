@@ -1,0 +1,5 @@
+m2 default/mv-plain-0: wyse-1 -> wyse-2, in progress; the source still owns it
+  phase:        requested
+  epoch:        0
+  requested by: bare-metal-admin
+  unresolved:   waiting for wyse-2 to get ready

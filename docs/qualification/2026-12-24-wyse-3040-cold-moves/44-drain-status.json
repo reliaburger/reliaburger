@@ -1,0 +1,21 @@
+{
+  "node": "wyse-3",
+  "phase": "drained",
+  "set_by": "bare-metal-admin",
+  "owner": {
+    "kind": "operator"
+  },
+  "started_at_unix_secs": 1798148524,
+  "deadline_unix_secs": 1798149124,
+  "force": false,
+  "move_volumes": true,
+  "moving": [],
+  "moving_cold": [],
+  "blocked": [],
+  "stopped": [],
+  "stays": [],
+  "jobs": [],
+  "stopping": [],
+  "job_chunks_running": [],
+  "awaiting_report": false
+}

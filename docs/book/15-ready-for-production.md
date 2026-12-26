@@ -587,10 +587,34 @@ between: the inventory saw its container, the list didn't, and five leak
 findings came out of one healthy instance. The race only runs one way. An
 instance retired between the reads takes its resources with it, and one placed
 between them always trips the check. So `collect` reads the list again after the
-inventories, and `leak_findings` takes an owner from either list and the veth and
-cgroup allowance from the longer one. A container whose owner is in neither list
+inventories, and `leak_findings` takes an owner from either list and the cgroup
+allowance from the longer one. A container whose owner is in neither list
 still fails, which is the case a leak actually is. We didn't open a fault window
 over the burn instead: that would turn a real scale-down leak into `info`.
+
+The 0.4.1 rehearsals found a fourth, in the same function
+([#3210](https://github.com/reliaburger/reliaburger/issues/3210)). Containers,
+namespaces and leases were matched to instances by name, but veths were only
+counted: the baseline's veths, plus one for each instance the node had gained
+since. That sum assumes every instance owns one veth. The soak had just gained a
+host `script` app, which runs in the host's network and owns none. A power-off
+moved it off node 3, the node had one instance fewer, the allowance fell by
+one, and the node read "15 present, at most 14 expected" at every settle for the
+rest of the run. Every veth on it belonged to a live instance. Counting was a
+shortcut we didn't need: Bun names an instance's host-side veth after the
+instance (`host_veth_name`), and the soak already had the same hash in Python
+for job executors. So a veth is now a leak when its name belongs to no
+instance on the node, and the baseline excuses an instance's veth only while
+that instance is still there.
+
+A harness bug found halfway through a soak leaves a run that failed for no
+fault of the product. Before 1.0 such a run counts as passed, but only once
+its snapshots have gone through the fixed checker
+([the rule](../releasing.md#staging-a-candidate)). `sustained_check.py
+replay-leaks EVIDENCE` does that for the leak checks: it reads the baseline the
+run recorded and each kept snapshot, prints every leak failure the run
+recorded beside what the checker finds there now, and writes nothing into the
+evidence. It exits 1 while a recorded failure is still a failure.
 
 ### One feature, one set of files
 

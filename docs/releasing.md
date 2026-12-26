@@ -1121,10 +1121,13 @@ same losses, but it's the first that doesn't need your manifests: 0.3.6 has
 from the 0.3.6 cluster, start the 0.4.0 one, and import, as the manual's
 [Upgrades chapter](manual/12_operations.md#carrying-your-configuration-to-a-fresh-cluster)
 shows; the export's `manifest.toml` lists what it left out (tokens, history,
-volume data and the rest). 0.4.0's gate didn't run this crossing
-([closure](qualification/2026-12-17-v0.4.0-release-closure.md#not-run-in-this-gate)),
-so check every app comes up healthy before you throw the old cluster's data
-directories away.
+volume data and the rest). We ran this crossing for 0.4.0 on a laptop
+cluster: four apps, a cron job, namespaces, a quota, policies and two
+secrets came across, and every app was ready 48 s after the import
+([record](qualification/2026-12-18-v0.4.0-export-import-crossing.md)).
+Tokens and the one-shot job don't cross, and an SSH-built or appliance
+cluster wasn't tried, so still check every app comes up healthy before you
+throw the old cluster's data directories away.
 
 Four things to check before you start the fresh cluster:
 
@@ -1159,7 +1162,8 @@ format 80. The release makes one bump for all its changes: the protocol
 moves from 64 to 65 and the state format from 80 to 81. Among other things,
 council state now holds one cordon record per node
 ([#2106](https://github.com/reliaburger/reliaburger/issues/2106)), each
-drain ([#656](https://github.com/reliaburger/reliaburger/issues/656)) and
+drain ([#656](https://github.com/reliaburger/reliaburger/issues/656)), each
+move ([#657](https://github.com/reliaburger/reliaburger/issues/657)) and
 each app's rollouts under one cluster-wide budget
 ([#1776](https://github.com/reliaburger/reliaburger/issues/1776)), an agent
 token can carry a fault grant
@@ -1168,7 +1172,9 @@ fault summary nodes exchange names its type
 ([#2353](https://github.com/reliaburger/reliaburger/issues/2353)); the full
 list is in `src/compatibility.rs`. Nodes refuse 64/80 peers and data
 directories, and a 0.4.0 leader refuses `relish upgrade start v0.4.1`
-before it records a run.
+before it records a run. Don't try it node by node either: a 0.4.1 leader
+can't read a task sync answer from a node without 0.4.1's running-chunk
+counts, so every node has to change at once.
 
 The move is a fresh cluster, as [from 0.3.6](#upgrading-from-036): export
 from the 0.4.0 cluster with `relish cluster export DIR --seal-to KEY`, start
@@ -1176,11 +1182,13 @@ the 0.4.1 one, and `relish cluster import DIR --key FILE`. The export format
 hasn't changed (`format = 1`), and 0.4.1's import reads what 0.4.0's
 `relish` writes. What the export leaves out is the same list as before:
 tokens (so an agent token's fault grant too), deploy history, volume data,
-job runs and the rest, which `manifest.toml` names. Cordons and drains
-don't cross either. They belong to the old cluster's nodes, and the new
-cluster's nodes start uncordoned.
+job runs and the rest, which `manifest.toml` names. Cordons, drains and
+moves don't cross either. They belong to the old cluster's nodes, and the
+new cluster's nodes start uncordoned. A cluster on a `release-0-4-1` nightly
+(a soak, the lab, staging) needs a fresh cluster too: records from earlier
+nightlies don't decode.
 
-Four things to check before you start the fresh cluster:
+Things to check before you start the fresh cluster:
 
 - **Appliance clusters.** Reinstall the machines on the 0.4.1 OS image with
   `relish netboot` and `relish machines claim`. 0.4.0's `relish os upgrade`
@@ -1191,12 +1199,51 @@ Four things to check before you start the fresh cluster:
   terminal, and refuses to with no terminal, so a reinstall over old nodes
   needs someone to say yes
   ([#3023](https://github.com/reliaburger/reliaburger/issues/3023)).
+- **OS rollouts drain each node first, and can pause.** 0.4.0 cleared a
+  node's readiness and rebooted it five minutes later. 0.4.1 drains it
+  first, so every movable replica's replacement serves before the old one
+  stops, and reboots once nothing that moves is left; volume and host-path
+  apps ride the reboot as before. A drain unfinished after 30 minutes
+  pauses the rollout with the node still cordoned. `relish os resume` gives
+  it another 30 minutes, and `relish os resume --skip-drain NODE` reboots
+  that node without waiting. The rollout's drain is the rollout's: `relish
+  uncordon` ends your own drain on that node and leaves the rollout's in
+  place, `relish os abort` ends it, and `relish drain status` and `relish
+  wtf` say which of the two you're looking at
+  ([#661](https://github.com/reliaburger/reliaburger/issues/661)).
 - **A Bun upgrade no longer drains.** Its cordon keeps new work off the
   node and leaves running work alone, where 0.4.0 moved replicas away
   first. If you want the node empty before an upgrade, run `relish drain`
   first, and `relish uncordon` after
   ([#2106](https://github.com/reliaburger/reliaburger/issues/2106),
   [#656](https://github.com/reliaburger/reliaburger/issues/656)).
+- **`max_surge` and `max_unavailable` count across the whole app.** In
+  0.4.0 each node spent its own `[deploy]` budget, so a three-node app with
+  `max_unavailable = 1` could lose a replica on every node at once. Now the
+  leader holds one budget per app for the whole cluster, and a drain of
+  the app spends the same one. With the defaults (1 and 0) a
+  one-replica-per-node app still rolls one node at a time; a larger number
+  now rolls that many nodes at once, so check any app that sets one
+  ([#1776](https://github.com/reliaburger/reliaburger/issues/1776)).
+- **A drain moves volumes only when asked.** `relish drain` leaves an app
+  with a managed volume where it is and lists it as blocked. `relish drain
+  --move-volumes` moves it cold: the replica is stopped for the length of
+  its copy. OS rollouts never move volumes
+  ([#657](https://github.com/reliaburger/reliaburger/issues/657)).
+- **Moving a volume needs node certificates.** `relish move` carries a
+  volume (a plain directory, loop-ext4 or Btrfs) with its replica only over
+  node certificates: on a
+  cluster without them the council refuses the move, and a source answers
+  403 to a target with no peer certificate. On a development cluster,
+  `[security] allow_insecure_volume_transfer = true` on every node lets
+  volumes travel without TLS. It's off by default; never set it on a
+  network you don't trust. A move carries file contents, checked by
+  SHA-256, and modes without their setuid and setgid bits; it doesn't carry
+  extended attributes, ACLs or modification times. A copy slower than
+  64 KiB a second is cancelled before the target takes over, and the source
+  runs the replica again
+  ([#657](https://github.com/reliaburger/reliaburger/issues/657),
+  [#3138](https://github.com/reliaburger/reliaburger/issues/3138)).
 - **The perimeter fails closed.** If a node's firewall perimeter never
   loads, a launch that publishes a host port inside `port_range` waits
   30 seconds for it and then fails, where 0.4.0 ran it with a warning. The
@@ -1209,9 +1256,38 @@ Four things to check before you start the fresh cluster:
   can unmap Bun's locked code and stall an agent-loop turn
   ([#3012](https://github.com/reliaburger/reliaburger/issues/3012)).
 
-Scripts that read `relish history -o json` get an object,
-`{"history": [...], "rollouts": [...]}`, where 0.4.0 printed a list
-([#1776](https://github.com/reliaburger/reliaburger/issues/1776)).
+Scripts that read `relish history -o json` get an object where 0.4.0
+printed a list: `history` (every node's deploys, as before), `rollouts`
+(each app's last ten ended rollouts, one summary each: id, version, kind,
+budget, start, end, outcome, and how many steps on how many nodes),
+`in_flight` (the rollout in flight, with every step) and `waiting_on` (the
+nodes it waits on: one out of the cluster holding a step, or one a drain is
+emptying of the app). The last two are left out when empty.
+`GET /v1/deploys/history` carries the same as `rollouts`,
+`rollout_in_flight` and `rollout_waiting_on`, each left out when empty
+([#1776](https://github.com/reliaburger/reliaburger/issues/1776),
+[#3077](https://github.com/reliaburger/reliaburger/issues/3077),
+[#3082](https://github.com/reliaburger/reliaburger/issues/3082)).
+
+`relish drain status -o json` (and `GET /v1/nodes/{node}/drain`) is new.
+`owner` says whose drain it is (`{"kind": "operator"}` or `{"kind":
+"os_rollout", "rollout_id": "..."}`), and a rollout's drain carries
+`rollout_hold` while the rollout holds the node. `moving_cold` lists the
+replicas a move carries off the node, and a replica stays there until its
+move completes; `released` lists moves released after they activated,
+which don't hold the drain.
+Wait for its `phase` to read `drained`, not for its lists to empty:
+`job_chunks_running` lists each run whose chunks the node still runs
+(`batch_id`, `job`, `chunks`), and while the leader can't vouch for the
+node's report or its count, `awaiting_report` is `true` and that list is
+empty. Unknown is never zero
+([#3098](https://github.com/reliaburger/reliaburger/issues/3098)).
+
+Controllers that read `GET /v1/events` see four new kinds: `cordon`,
+`drain`, `move` and `orphaned-workload`. An event may carry a `recorder`,
+the node that recorded it, left out when empty
+([#659](https://github.com/reliaburger/reliaburger/issues/659),
+[#3102](https://github.com/reliaburger/reliaburger/issues/3102)).
 
 #### The crossing in the gate
 
@@ -1727,7 +1803,7 @@ and the [release asset digest fields](https://docs.github.com/en/rest/releases/r
 The website and installer are separate static assets under `docs/website`,
 published by `static.yml`. GitHub Pages cannot select a different response for
 curl and a browser at `/`; the shell endpoint is `/install.sh`. The bootstrap
-installs the version in its `RELIABURGER_VERSION` default (`v0.3.6` today), so
+installs the version in its `RELIABURGER_VERSION` default (`v0.4.1` today), so
 bump that default in the same change that announces a newer release. Both
 scripts need a mode, `--laptop` or `--install-only`; with none they explain the
 choices and exit 2. For a release from before 0.2.2 the bootstrap drops
@@ -2948,6 +3024,11 @@ the real `curl … | sh` install against it on every host we advertise.
    run's snapshots are re-checked by replaying the fixed
    `scripts/release/sustained_check.py`, nothing lost data or failed in the
    product, and the record names each failure classified this way and why.
+   For a `leak-*` failure the replay is `scripts/release/sustained_check.py
+   replay-leaks EVIDENCE`: it prints each recorded leak failure beside what
+   the checker finds in that snapshot now, writes nothing, and exits 1 while
+   one is still a failure
+   ([#3210](https://github.com/reliaburger/reliaburger/issues/3210)).
    The known artefacts are `leak-rss` after a self-upgrade exec reused the pid
    (fixed by #271: same pid, a sharp RSS drop at an upgrade walk just before
    the warm sample, fds bounded) and a log-order swap when an instance moved

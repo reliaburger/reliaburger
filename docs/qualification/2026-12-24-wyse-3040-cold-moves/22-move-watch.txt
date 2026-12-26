@@ -1,0 +1,38 @@
+21:38:46
+m1 default/mv-sized-0: wyse-2 -> wyse-3, in progress; the source still owns it
+  phase:        source-fenced
+  epoch:        0
+  requested by: bare-metal-admin
+  unresolved:   waiting for activation
+default        mv-sized             down       0/1     0        -                        -
+wyse-1: 0 runc instance(s) of mv-sized
+wyse-2: 0 runc instance(s) of mv-sized
+wyse-3: 0 runc instance(s) of mv-sized
+21:38:49
+m1 default/mv-sized-0: wyse-2 -> wyse-3, activated on the target; finishing
+  phase:        activation-authorised
+  epoch:        0
+  requested by: bare-metal-admin
+  unresolved:   waiting for wyse-3 to start the replica
+default        mv-sized             down       0/1     0        wyse-3                   1s
+wyse-1: 0 runc instance(s) of mv-sized
+wyse-2: 0 runc instance(s) of mv-sized
+wyse-3: 0 runc instance(s) of mv-sized
+21:38:53
+m1 default/mv-sized-0: wyse-2 -> wyse-3, moved
+  phase:        completed
+  epoch:        0
+  requested by: bare-metal-admin
+default        mv-sized             running    1/1     0        wyse-3                   5s
+wyse-1: 0 runc instance(s) of mv-sized
+wyse-2: 0 runc instance(s) of mv-sized
+wyse-3: 0 runc instance(s) of mv-sized
+21:39:05
+m1 default/mv-sized-0: wyse-2 -> wyse-3, moved
+  phase:        completed
+  epoch:        0
+  requested by: bare-metal-admin
+default        mv-sized             running    1/1     0        wyse-3                   16s
+wyse-1: 0 runc instance(s) of mv-sized
+wyse-2: 0 runc instance(s) of mv-sized
+wyse-3: 0 runc instance(s) of mv-sized

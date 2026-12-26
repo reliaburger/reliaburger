@@ -1,0 +1,51 @@
+
+ -------------------------------------------------------------------------------------------------------------------------------------------
+  Task                  |   Runtime ms  | Switches | Avg delay ms    | Max delay ms    | Max delay start           | Max delay end          |
+ -------------------------------------------------------------------------------------------------------------------------------------------
+  helper:(34)           |   2959.981 ms |   388965 | avg:   0.113 ms | max:   8.110 ms | max start:   212.700155 s | max end:   212.708265 s
+  busybox:(80054)       |   6244.890 ms |   107014 | avg:   0.143 ms | max:   7.158 ms | max start:   215.176839 s | max end:   215.183997 s
+  tokio-rt-worker:(96)  |   2548.551 ms |    99087 | avg:   0.046 ms | max:   2.140 ms | max start:   217.144460 s | max end:   217.146600 s
+  exe:(28)              |    127.957 ms |    14085 | avg:   0.023 ms | max:   1.498 ms | max start:   217.159601 s | max end:   217.161098 s
+  ksoftirqd/0:16        |     78.977 ms |     1208 | avg:   0.011 ms | max:   1.040 ms | max start:   213.149939 s | max end:   213.150980 s
+  lima-guestagent:(7)   |      7.220 ms |      239 | avg:   0.029 ms | max:   0.909 ms | max start:   214.309046 s | max end:   214.309955 s
+  kworker/0:2-eve:169   |     30.696 ms |    13302 | avg:   0.006 ms | max:   0.807 ms | max start:   213.144194 s | max end:   213.145001 s
+  rb-bun:(4)            |     14.719 ms |       14 | avg:   0.128 ms | max:   0.774 ms | max start:   213.138226 s | max end:   213.139000 s
+  kworker/2:1-eve:79    |     22.738 ms |     9568 | avg:   0.006 ms | max:   0.740 ms | max start:   217.196918 s | max end:   217.197658 s
+  ksoftirqd/2:30        |     54.699 ms |     1231 | avg:   0.010 ms | max:   0.729 ms | max start:   217.196937 s | max end:   217.197666 s
+  kworker/0:1H-kb:61    |      1.305 ms |      235 | avg:   0.006 ms | max:   0.715 ms | max start:   213.139153 s | max end:   213.139868 s
+  rcu_preempt:17        |      9.361 ms |     2890 | avg:   0.011 ms | max:   0.630 ms | max start:   216.159924 s | max end:   216.160554 s
+  loop-watchdog:1863    |      0.314 ms |       50 | avg:   0.037 ms | max:   0.542 ms | max start:   212.770880 s | max end:   212.771423 s
+  rb-relish:1894584     |      2.364 ms |       77 | avg:   0.021 ms | max:   0.531 ms | max start:   214.679588 s | max end:   214.680119 s
+  kworker/3:3-eve:358   |     26.088 ms |    10416 | avg:   0.006 ms | max:   0.531 ms | max start:   214.237902 s | max end:   214.238432 s
+  ksoftirqd/3:36        |     64.244 ms |     1218 | avg:   0.010 ms | max:   0.525 ms | max start:   214.237913 s | max end:   214.238437 s
+  ksoftirqd/1:24        |     74.049 ms |     1220 | avg:   0.010 ms | max:   0.407 ms | max start:   216.300921 s | max end:   216.301328 s
+  kworker/1:3-eve:586   |     30.283 ms |    12894 | avg:   0.005 ms | max:   0.387 ms | max start:   215.748923 s | max end:   215.749311 s
+  kworker/u8:2-wr:67    |      2.386 ms |      101 | avg:   0.019 ms | max:   0.382 ms | max start:   217.551308 s | max end:   217.551690 s
+  containerd:(4)        |      1.861 ms |      178 | avg:   0.018 ms | max:   0.331 ms | max start:   213.252335 s | max end:   213.252666 s
+  kworker/u8:4-ev:1461  |      8.848 ms |      130 | avg:   0.019 ms | max:   0.301 ms | max start:   213.140032 s | max end:   213.140332 s
+  jbd2/vda1-8:230       |      3.124 ms |      254 | avg:   0.012 ms | max:   0.287 ms | max start:   214.447303 s | max end:   214.447590 s
+  rootlesskit:(3)       |      0.195 ms |       12 | avg:   0.035 ms | max:   0.238 ms | max start:   212.618879 s | max end:   212.619117 s
+  perf:(2)              |     71.386 ms |       23 | avg:   0.019 ms | max:   0.107 ms | max start:   212.594882 s | max end:   212.594989 s
+  sleep:2274510         |      0.386 ms |        2 | avg:   0.046 ms | max:   0.088 ms | max start:   212.594874 s | max end:   212.594961 s
+  kcompactd0:46         |      0.049 ms |       10 | avg:   0.022 ms | max:   0.088 ms | max start:   216.387912 s | max end:   216.387999 s
+  systemd-journal:303   |      0.103 ms |        2 | avg:   0.035 ms | max:   0.067 ms | max start:   212.720885 s | max end:   212.720952 s
+  vmstat:1894583        |      0.389 ms |        5 | avg:   0.010 ms | max:   0.040 ms | max start:   217.484434 s | max end:   217.484474 s
+  gmain:(2)             |      0.192 ms |        4 | avg:   0.016 ms | max:   0.022 ms | max start:   213.001228 s | max end:   213.001250 s
+  in:imklog:751         |      0.019 ms |        2 | avg:   0.011 ms | max:   0.017 ms | max start:   212.720890 s | max end:   212.720907 s
+  migration/2:29        |     23.190 ms |     6247 | avg:   0.001 ms | max:   0.016 ms | max start:   214.146717 s | max end:   214.146734 s
+  systemd:1             |      0.105 ms |        1 | avg:   0.016 ms | max:   0.016 ms | max start:   216.862067 s | max end:   216.862083 s
+  migration/0:18        |     28.894 ms |     7643 | avg:   0.001 ms | max:   0.014 ms | max start:   215.997062 s | max end:   215.997076 s
+  systemd-resolve:489   |      0.079 ms |        1 | avg:   0.014 ms | max:   0.014 ms | max start:   216.862003 s | max end:   216.862017 s
+  migration/3:35        |     27.455 ms |     7299 | avg:   0.001 ms | max:   0.013 ms | max start:   216.389909 s | max end:   216.389921 s
+  migration/1:23        |     27.202 ms |     7374 | avg:   0.001 ms | max:   0.008 ms | max start:   217.467917 s | max end:   217.467926 s
+  multipathd:(2)        |      0.175 ms |       10 | avg:   0.005 ms | max:   0.007 ms | max start:   212.720063 s | max end:   212.720069 s
+  kworker/3:1H-kb:69    |      0.091 ms |       12 | avg:   0.002 ms | max:   0.006 ms | max start:   217.138915 s | max end:   217.138921 s
+  systemd-udevd:366     |      0.074 ms |        1 | avg:   0.005 ms | max:   0.005 ms | max start:   216.862004 s | max end:   216.862009 s
+  systemd-logind:695    |      0.079 ms |        1 | avg:   0.004 ms | max:   0.004 ms | max start:   216.862005 s | max end:   216.862009 s
+  kworker/2:1H-kb:115   |      0.125 ms |       16 | avg:   0.001 ms | max:   0.003 ms | max start:   215.141086 s | max end:   215.141089 s
+  kworker/1:1H-kb:112   |      0.131 ms |       14 | avg:   0.002 ms | max:   0.003 ms | max start:   214.139114 s | max end:   214.139117 s
+ -----------------------------------------------------------------------------------------------------------------
+  TOTAL:                |  12494.973 ms |   693055 |
+ ---------------------------------------------------
+  INFO: 0.000% context switch bugs (1 out of 612475)
+
