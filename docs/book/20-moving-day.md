@@ -1561,6 +1561,15 @@ lands. `relish wtf` raises `drain-waiting`, a warning, while the drain is
 within its timeout: nothing will finish this drain except a change somewhere
 else.
 
+That tick or two matters for the `started` line too. It's written when the
+observer first sees the drain, and by then the scheduler hasn't yet said
+which replicas no node can take, so a replica that's about to wait is still
+in `moving`. "2 replicas to move" would be a promise the drain can't keep, so
+the start says `2 replicas to move or wait`, and the `placement.drain_waiting`
+decision after it says which. If the pass has already sorted them, as when a
+drain starts again, it says `1 replica to move, 1 replica with no node to
+move to`.
+
 "The first time" is per replica, not per reason. If the scheduler's verdict
 changes while the replica waits (no room, then no label), that's the same
 wait and nothing more is said. A replica that starts moving and then waits

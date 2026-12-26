@@ -17,6 +17,6 @@ TIME (UTC)            SOURCE  KIND        RULE OR ACTION            NODE        
 2027-01-15 08:00:50   event   placement   placement.drain_moved     node-1        web                       moved default/web off node-2, which is draining: stopped default__web-0 there, which the app can spare
 2027-01-15 08:00:40   event   placement   placement.scored          node-1        web                       placed default/web: default__web-1 on node-1
 2027-01-15 08:00:30   event   placement   placement.drain_blocked   node-2        db                        default/db blocks the drain of node-2: default__db-0 keeps its data in a managed volume there, and stays until --force or uncordon
-2027-01-15 08:00:20   event   drain       -                         node-2        -                         drain of node-2 started: 1 replica to move, 1 replica blocked
+2027-01-15 08:00:20   event   drain       -                         node-2        -                         drain of node-2 started: 1 replica to move or wait, 1 replica blocked
 2027-01-15 08:00:10   event   cordon      -                         node-2        -                         node-2 cordoned by a drain (set by alice): it takes no new work
 2027-01-15 08:00:00   event   operation   node.drain_started        node-1        -                         node.drain_started node-2 by alice (timeout 10m)
