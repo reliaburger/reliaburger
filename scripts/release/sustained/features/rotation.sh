@@ -19,8 +19,9 @@
 # full), then at every heavy check outside a window until it lands. A
 # Workload CA's finalise is refused for the hour its old leaves may live, so
 # a final finalises it a cycle later (or at the first heavy check after the
-# hour); a fast tier ends first. The old JWT key verifies for 75 minutes, so
-# only a final sees it retired. Each heavy check reads every node's served
+# hour). A fast tier usually ends first; when it doesn't, the finalise can
+# land only while a read can still follow it (rotation_read_follows). The
+# old JWT key verifies for 75 minutes, so only a final sees it retired. Each heavy check reads every node's served
 # API certificate (once the Node CA has rotated), each soak-mtls instance's
 # certificate, ca.pem and tokens, every node's JWKS, and presents an API
 # token from before the JWT rotation to every node.
@@ -45,6 +46,21 @@ rotation_due() {
         *:node) echo 1 ;;
         *:workload) echo 2 ;;
     esac
+}
+
+# A read counts against a finalise only once the workloads have had a minute
+# to pick the new bundle up (soak_features/rotation.py's
+# SETTLE_AFTER_FINALISE), so a finalise needs this long before the soak's
+# last heavy check, which runs once its time ($end, plus a final's quiet
+# tail) is up.
+ROTATION_READ_AFTER=90
+
+# Whether a finalise now would still be followed by a read that counts. A
+# finalise a minute before a fast tier ended left the lane nothing to read
+# (#3228); one not tried stays owed only once its window has passed.
+rotation_read_follows() {
+    [ -n "${end:-}" ] || return 0
+    [ $(( $(date +%s) + ROTATION_READ_AFTER )) -le $(( end + ${quiet_tail:-0} )) ]
 }
 
 # How long a slot waits for a finalise to be accepted, in seconds.
@@ -158,6 +174,7 @@ rotation_finalise() {
             sleep $(( until - now ))
             continue
         fi
+        rotation_read_follows || return 0
         status=0
         output=$(rotation_on_leader ca rotate --role "$role" --finalize 2>&1) || status=$?
         now=$(date +%s)
