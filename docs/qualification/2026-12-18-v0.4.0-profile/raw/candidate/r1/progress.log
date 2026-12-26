@@ -1,0 +1,6 @@
+2026-12-18T18:31:37Z bun pid 1842
+2026-12-18T18:32:38Z raw jobs-vm-baseline perf=none exit 0
+2026-12-18T18:33:49Z host jobs-host-processes perf=none exit 0
+2026-12-18T18:35:01Z shared jobs-shared-containers perf=none exit 0
+2026-12-18T18:36:11Z idle idle perf=none
+2026-12-18T18:36:11Z DONE

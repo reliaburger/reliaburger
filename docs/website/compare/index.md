@@ -1,14 +1,14 @@
 <!-- Generated from docs/website/compare/index.html by `make agent-docs`: edit the page, not this file. -->
 
-A SOURCE-BASED COMPARISON · CHECKED AGAINST RELIABURGER 0.2.2
+A SOURCE-BASED COMPARISON · CHECKED AGAINST RELIABURGER 0.4.0
 
 # Deploy and diagnose with one toolchain.
 
 Reliaburger brings scheduling, ingress, image distribution, metrics, logs and fault testing into one platform. See how that changes everyday work alongside six familiar alternatives.
 
-Explore the [integrated components](https://github.com/reliaburger/reliaburger/blob/v0.2.2/README.md#whats-in-the-binary) and [diagnostic workflow](https://github.com/reliaburger/reliaburger/blob/v0.2.2/docs/manual/07_diagnostics.md).
+Explore the [integrated components](https://github.com/reliaburger/reliaburger/blob/v0.4.0/docs/README.md#whats-in-the-binary) and [diagnostic workflow](https://github.com/reliaburger/reliaburger/blob/v0.4.0/docs/manual/07_diagnostics.md).
 
-**Which Reliaburger?** These pages describe the [0.2.2 release](https://github.com/reliaburger/reliaburger/releases/tag/v0.2.2) and link its source at that tag. 0.2.1 (cluster safety) and 0.2.2 (UX polish) changed some answers after the first review, so we re-checked every Reliaburger claim on 21 October 2026. The public installer now installs a newer release; the [changelog](https://github.com/reliaburger/reliaburger/blob/main/CHANGELOG.md) says what changed since. Read the [method and version boundaries](https://reliaburger.com/compare/methodology#method) before treating this as a purchasing decision.
+**Which Reliaburger?** These pages describe the [0.4.0 release](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.0) and link its source at that tag; the public installer now fetches 0.4.1. We re-checked every Reliaburger claim against it on 18 December 2026: since the first review, Reliaburger has gained setup over SSH and its own appliance OS, interactive exec, port-forwarding, Compose import, a cluster export that crosses a format change, TCP and exec health checks, ACME certificates and a failover ingress address. The [changelog](https://github.com/reliaburger/reliaburger/blob/main/CHANGELOG.md) says what changed in each release. Read the [method and version boundaries](https://reliaburger.com/compare/methodology#method) before treating this as a purchasing decision.
 
 ## Compare the daily work
 

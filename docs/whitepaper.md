@@ -2,7 +2,7 @@
 
 **A whitepaper on the design, architecture, and vision for Reliaburger, a radically simplified container orchestration platform written in Rust.**
 
-**Version 0.3.6, December 2026**
+**Version 0.4.1, December 2026**
 
 ---
 
@@ -97,7 +97,7 @@ So we don't ask you to trust Reliaburger because many people run it. Few do yet.
 
 There's a large and growing market of teams who need more than Docker Compose (which doesn't do multi-node or rolling deploys) but far less than Kubernetes. These teams typically have 2-200 nodes, run web applications and APIs behind load balancers, and want their containers running reliably without dedicating a full-time platform engineering team to the task.
 
-Reliaburger is built for these teams. It's one node agent (`bun`) and one CLI (`relish`), and the agent includes everything you need to run containers: scheduling, networking, ingress with built-in TLS (from the cluster's own CA or your certificate; automatic ACME certificates are planned for 0.4.0, [#1667](https://github.com/reliaburger/reliaburger/issues/1667)), service discovery, a container image registry, log collection, metrics and dashboards, GitOps, and a web UI. No plugins. No ecosystem to assemble. No YAML to wrestle. Until 1.0.0, though, it's good enough for home labs and dev clusters, not production.
+Reliaburger is built for these teams. It's one node agent (`bun`) and one CLI (`relish`), and the agent includes everything you need to run containers: scheduling, networking, ingress with built-in TLS (from the cluster's own CA, your certificate or, from 0.4.0, an automatic ACME certificate, [#1667](https://github.com/reliaburger/reliaburger/issues/1667)), service discovery, a container image registry, log collection, metrics and dashboards, GitOps, and a web UI. No plugins. No ecosystem to assemble. No YAML to wrestle. Until 1.0.0, though, it's good enough for home labs and dev clusters, not production.
 
 The architecture is designed for 10,000 nodes to provide headroom, but the primary audience is teams with 2-200 nodes who benefit from a single, well-tested architecture rather than separate solutions for small and large clusters. Those are design targets, not measurements: every release is soaked on three nodes, and the [hollow-node record](qualification/2026-10-28-hollow-nodes.md) found limits at 500 and 1,000 nodes ([#1411](https://github.com/reliaburger/reliaburger/issues/1411), [#1412](https://github.com/reliaburger/reliaburger/issues/1412), [#1413](https://github.com/reliaburger/reliaburger/issues/1413)). 0.3.4 and 0.3.5 fixed those three: on v0.3.5, 1,000 simulated nodes joined in about 37 s and small applies took 15 ms at the median and 40 ms at p99 (hollow nodes on one Mac, 4 December 2026) ([record](qualification/2026-12-01-v0.3.5-hollow-nodes-1000.md)), but the leader's tail is still slow ([#2633](https://github.com/reliaburger/reliaburger/issues/2633)).
 
@@ -177,7 +177,7 @@ The unit of deployment is an **App**, not a Pod/Deployment/Service triple. At it
 
 ### 3.3 Convention Over Configuration
 
-Sensible defaults everywhere, with security-sensitive choices left explicit. An ingress route is plain HTTP unless it selects `tls = "cluster"` (the cluster's Ingress CA) or `tls = "explicit"` (an operator-supplied certificate and key). Automatic public certificate provisioning is planned for 0.4.0 ([#1667](https://github.com/reliaburger/reliaburger/issues/1667)): until then `auto` and `acme` are rejected rather than quietly weakening the route. Health checks use sane timeouts. Rolling deploys are the default strategy. Log collection is on by default. Reliaburger collects metrics automatically. Configuration is for overriding defaults, not for bootstrapping basic functionality.
+Sensible defaults everywhere, with security-sensitive choices left explicit. An ingress route is plain HTTP unless it selects `tls = "cluster"` (the cluster's Ingress CA) or `tls = "explicit"` (an operator-supplied certificate and key). Since 0.4.0, `tls = "acme"` gets a publicly trusted certificate from an ACME CA such as Let's Encrypt ([#1667](https://github.com/reliaburger/reliaburger/issues/1667)); `auto` is rejected rather than quietly weakening the route. Health checks use sane timeouts. Rolling deploys are the default strategy. Log collection is on by default. Reliaburger collects metrics automatically. Configuration is for overriding defaults, not for bootstrapping basic functionality.
 
 ### 3.4 Homogeneous Nodes
 

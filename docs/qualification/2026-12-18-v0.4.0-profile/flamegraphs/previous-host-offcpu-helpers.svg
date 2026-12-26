@@ -1,0 +1,440 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="524" viewBox="0 0 1400 524" font-family="monospace" font-size="11">
+<rect width="100%" height="100%" fill="#fbfbf6"/>
+<text x="700.0" y="20" text-anchor="middle" font-size="15">v0.3.3: host jobs, helpers off-CPU</text>
+<text x="10" y="40" font-size="11">total 141,043,220 us; frames under 0.2% hidden; hover for detail</text>
+<g><title>all (141,043,220 us, 100.00%)</title><rect x="10.0" y="498" width="1379.5" height="15" fill="rgb(254,101,73)" rx="1"/>
+<text x="12.0" y="510">all</text>
+</g>
+<g><title>helper (141,043,220 us, 100.00%)</title><rect x="10.0" y="482" width="1379.5" height="15" fill="rgb(219,139,43)" rx="1"/>
+<text x="12.0" y="494">helper</text>
+</g>
+<g><title>state=D (36,141,428 us, 25.62%)</title><rect x="10.0" y="466" width="353.1" height="15" fill="rgb(250,85,47)" rx="1"/>
+<text x="12.0" y="478">state=D</text>
+</g>
+<g><title>[helper] (36,141,428 us, 25.62%)</title><rect x="10.0" y="450" width="353.1" height="15" fill="rgb(249,155,49)" rx="1"/>
+<text x="12.0" y="462">[helper]</text>
+</g>
+<g><title>[helper] (36,141,428 us, 25.62%)</title><rect x="10.0" y="434" width="353.1" height="15" fill="rgb(249,155,49)" rx="1"/>
+<text x="12.0" y="446">[helper]</text>
+</g>
+<g><title>[helper] (36,141,428 us, 25.62%)</title><rect x="10.0" y="418" width="353.1" height="15" fill="rgb(249,155,49)" rx="1"/>
+<text x="12.0" y="430">[helper]</text>
+</g>
+<g><title>[helper] (36,141,428 us, 25.62%)</title><rect x="10.0" y="402" width="353.1" height="15" fill="rgb(249,155,49)" rx="1"/>
+<text x="12.0" y="414">[helper]</text>
+</g>
+<g><title>[helper] (36,141,338 us, 25.62%)</title><rect x="10.0" y="386" width="353.1" height="15" fill="rgb(249,155,49)" rx="1"/>
+<text x="12.0" y="398">[helper]</text>
+</g>
+<g><title>el0t_64_sync (36,141,338 us, 25.62%)</title><rect x="10.0" y="370" width="353.1" height="15" fill="rgb(235,98,63)" rx="1"/>
+<text x="12.0" y="382">el0t_64_sync</text>
+</g>
+<g><title>el0t_64_sync_handler (36,141,338 us, 25.62%)</title><rect x="10.0" y="354" width="353.1" height="15" fill="rgb(220,85,42)" rx="1"/>
+<text x="12.0" y="366">el0t_64_sync_handler</text>
+</g>
+<g><title>el0_svc (36,141,338 us, 25.62%)</title><rect x="10.0" y="338" width="353.1" height="15" fill="rgb(215,151,76)" rx="1"/>
+<text x="12.0" y="350">el0_svc</text>
+</g>
+<g><title>do_el0_svc (36,141,338 us, 25.62%)</title><rect x="10.0" y="322" width="353.1" height="15" fill="rgb(218,174,40)" rx="1"/>
+<text x="12.0" y="334">do_el0_svc</text>
+</g>
+<g><title>el0_svc_common.constprop.0 (36,141,338 us, 25.62%)</title><rect x="10.0" y="306" width="353.1" height="15" fill="rgb(230,117,62)" rx="1"/>
+<text x="12.0" y="318">el0_svc_common.constprop.0</text>
+</g>
+<g><title>invoke_syscall (36,141,338 us, 25.62%)</title><rect x="10.0" y="290" width="353.1" height="15" fill="rgb(247,138,71)" rx="1"/>
+<text x="12.0" y="302">invoke_syscall</text>
+</g>
+<g><title>__arm64_sys_clone3 (36,141,338 us, 25.62%)</title><rect x="10.0" y="274" width="353.1" height="15" fill="rgb(205,187,74)" rx="1"/>
+<text x="12.0" y="286">__arm64_sys_clone3</text>
+</g>
+<g><title>__do_sys_clone3 (36,141,338 us, 25.62%)</title><rect x="10.0" y="258" width="353.1" height="15" fill="rgb(232,151,69)" rx="1"/>
+<text x="12.0" y="270">__do_sys_clone3</text>
+</g>
+<g><title>kernel_clone (36,141,338 us, 25.62%)</title><rect x="10.0" y="242" width="353.1" height="15" fill="rgb(210,146,59)" rx="1"/>
+<text x="12.0" y="254">kernel_clone</text>
+</g>
+<g><title>wait_for_completion_state (35,953,605 us, 25.49%)</title><rect x="11.8" y="226" width="351.3" height="15" fill="rgb(242,159,67)" rx="1"/>
+<text x="13.8" y="238">wait_for_completion_state</text>
+</g>
+<g><title>schedule_timeout (35,953,605 us, 25.49%)</title><rect x="11.8" y="210" width="351.3" height="15" fill="rgb(224,186,49)" rx="1"/>
+<text x="13.8" y="222">schedule_timeout</text>
+</g>
+<g><title>schedule (35,953,605 us, 25.49%)</title><rect x="11.8" y="194" width="351.3" height="15" fill="rgb(208,127,57)" rx="1"/>
+<text x="13.8" y="206">schedule</text>
+</g>
+<g><title>__schedule (35,953,605 us, 25.49%)</title><rect x="11.8" y="178" width="351.3" height="15" fill="rgb(209,168,45)" rx="1"/>
+<text x="13.8" y="190">__schedule</text>
+</g>
+<g><title>__schedule (35,953,605 us, 25.49%)</title><rect x="11.8" y="162" width="351.3" height="15" fill="rgb(209,168,45)" rx="1"/>
+<text x="13.8" y="174">__schedule</text>
+</g>
+<g><title>state=R (13,318,307 us, 9.44%)</title><rect x="363.6" y="466" width="129.8" height="15" fill="rgb(233,184,66)" rx="1"/>
+<text x="365.6" y="478">state=R</text>
+</g>
+<g><title>[helper] (13,318,307 us, 9.44%)</title><rect x="363.6" y="450" width="129.8" height="15" fill="rgb(249,155,49)" rx="1"/>
+<text x="365.6" y="462">[helper]</text>
+</g>
+<g><title>[helper] (13,302,400 us, 9.43%)</title><rect x="363.6" y="434" width="129.7" height="15" fill="rgb(249,155,49)" rx="1"/>
+<text x="365.6" y="446">[helper]</text>
+</g>
+<g><title>[helper] (13,302,400 us, 9.43%)</title><rect x="363.6" y="418" width="129.7" height="15" fill="rgb(249,155,49)" rx="1"/>
+<text x="365.6" y="430">[helper]</text>
+</g>
+<g><title>[helper] (13,132,068 us, 9.31%)</title><rect x="363.6" y="402" width="128.0" height="15" fill="rgb(249,155,49)" rx="1"/>
+<text x="365.6" y="414">[helper]</text>
+</g>
+<g><title>[helper] (4,411,052 us, 3.13%)</title><rect x="363.6" y="386" width="42.7" height="15" fill="rgb(249,155,49)" rx="1"/>
+<text x="365.6" y="398">[hel..</text>
+</g>
+<g><title>[helper] (2,493,443 us, 1.77%)</title><rect x="363.6" y="370" width="23.9" height="15" fill="rgb(249,155,49)" rx="1"/>
+<text x="365.6" y="382">[..</text>
+</g>
+<g><title>[helper] (2,029,898 us, 1.44%)</title><rect x="363.6" y="354" width="19.4" height="15" fill="rgb(249,155,49)" rx="1"/>
+<text x="365.6" y="366">[..</text>
+</g>
+<g><title>[helper] (979,670 us, 0.69%)</title><rect x="363.6" y="338" width="9.1" height="15" fill="rgb(249,155,49)" rx="1"/>
+</g>
+<g><title>el0t_64_sync (742,696 us, 0.53%)</title><rect x="365.9" y="322" width="6.8" height="15" fill="rgb(235,98,63)" rx="1"/>
+</g>
+<g><title>el0t_64_sync_handler (742,696 us, 0.53%)</title><rect x="365.9" y="306" width="6.8" height="15" fill="rgb(220,85,42)" rx="1"/>
+</g>
+<g><title>el0_svc (742,696 us, 0.53%)</title><rect x="365.9" y="290" width="6.8" height="15" fill="rgb(215,151,76)" rx="1"/>
+</g>
+<g><title>do_notify_resume (686,246 us, 0.49%)</title><rect x="366.5" y="274" width="6.2" height="15" fill="rgb(231,197,74)" rx="1"/>
+</g>
+<g><title>schedule (686,246 us, 0.49%)</title><rect x="366.5" y="258" width="6.2" height="15" fill="rgb(208,127,57)" rx="1"/>
+</g>
+<g><title>__schedule (686,246 us, 0.49%)</title><rect x="366.5" y="242" width="6.2" height="15" fill="rgb(209,168,45)" rx="1"/>
+</g>
+<g><title>__schedule (686,246 us, 0.49%)</title><rect x="366.5" y="226" width="6.2" height="15" fill="rgb(209,168,45)" rx="1"/>
+</g>
+<g><title>el0t_64_sync (1,042,982 us, 0.74%)</title><rect x="373.3" y="338" width="9.7" height="15" fill="rgb(235,98,63)" rx="1"/>
+</g>
+<g><title>el0t_64_sync_handler (1,042,982 us, 0.74%)</title><rect x="373.3" y="322" width="9.7" height="15" fill="rgb(220,85,42)" rx="1"/>
+</g>
+<g><title>el0_svc (1,042,982 us, 0.74%)</title><rect x="373.3" y="306" width="9.7" height="15" fill="rgb(215,151,76)" rx="1"/>
+</g>
+<g><title>do_notify_resume (1,008,356 us, 0.71%)</title><rect x="373.6" y="290" width="9.4" height="15" fill="rgb(231,197,74)" rx="1"/>
+</g>
+<g><title>schedule (1,008,356 us, 0.71%)</title><rect x="373.6" y="274" width="9.4" height="15" fill="rgb(208,127,57)" rx="1"/>
+</g>
+<g><title>__schedule (1,008,356 us, 0.71%)</title><rect x="373.6" y="258" width="9.4" height="15" fill="rgb(209,168,45)" rx="1"/>
+</g>
+<g><title>__schedule (1,008,356 us, 0.71%)</title><rect x="373.6" y="242" width="9.4" height="15" fill="rgb(209,168,45)" rx="1"/>
+</g>
+<g><title>el0t_64_sync (453,199 us, 0.32%)</title><rect x="383.6" y="354" width="3.9" height="15" fill="rgb(235,98,63)" rx="1"/>
+</g>
+<g><title>el0t_64_sync_handler (453,199 us, 0.32%)</title><rect x="383.6" y="338" width="3.9" height="15" fill="rgb(220,85,42)" rx="1"/>
+</g>
+<g><title>el0_svc (453,199 us, 0.32%)</title><rect x="383.6" y="322" width="3.9" height="15" fill="rgb(215,151,76)" rx="1"/>
+</g>
+<g><title>do_notify_resume (411,745 us, 0.29%)</title><rect x="384.0" y="306" width="3.5" height="15" fill="rgb(231,197,74)" rx="1"/>
+</g>
+<g><title>schedule (411,745 us, 0.29%)</title><rect x="384.0" y="290" width="3.5" height="15" fill="rgb(208,127,57)" rx="1"/>
+</g>
+<g><title>__schedule (411,745 us, 0.29%)</title><rect x="384.0" y="274" width="3.5" height="15" fill="rgb(209,168,45)" rx="1"/>
+</g>
+<g><title>__schedule (411,745 us, 0.29%)</title><rect x="384.0" y="258" width="3.5" height="15" fill="rgb(209,168,45)" rx="1"/>
+</g>
+<g><title>el0t_64_sync (1,854,638 us, 1.31%)</title><rect x="388.3" y="370" width="17.6" height="15" fill="rgb(235,98,63)" rx="1"/>
+</g>
+<g><title>el0t_64_sync_handler (1,854,638 us, 1.31%)</title><rect x="388.3" y="354" width="17.6" height="15" fill="rgb(220,85,42)" rx="1"/>
+</g>
+<g><title>el0_svc (1,854,638 us, 1.31%)</title><rect x="388.3" y="338" width="17.6" height="15" fill="rgb(215,151,76)" rx="1"/>
+</g>
+<g><title>do_el0_svc (1,819,129 us, 1.29%)</title><rect x="388.3" y="322" width="17.3" height="15" fill="rgb(218,174,40)" rx="1"/>
+</g>
+<g><title>el0_svc_common.constprop.0 (1,819,129 us, 1.29%)</title><rect x="388.3" y="306" width="17.3" height="15" fill="rgb(230,117,62)" rx="1"/>
+</g>
+<g><title>invoke_syscall (1,819,129 us, 1.29%)</title><rect x="388.3" y="290" width="17.3" height="15" fill="rgb(247,138,71)" rx="1"/>
+</g>
+<g><title>__arm64_sys_clone3 (1,819,129 us, 1.29%)</title><rect x="388.3" y="274" width="17.3" height="15" fill="rgb(205,187,74)" rx="1"/>
+</g>
+<g><title>__do_sys_clone3 (1,819,129 us, 1.29%)</title><rect x="388.3" y="258" width="17.3" height="15" fill="rgb(232,151,69)" rx="1"/>
+</g>
+<g><title>kernel_clone (1,819,129 us, 1.29%)</title><rect x="388.3" y="242" width="17.3" height="15" fill="rgb(210,146,59)" rx="1"/>
+</g>
+<g><title>wait_for_completion_state (1,595,068 us, 1.13%)</title><rect x="390.5" y="226" width="15.1" height="15" fill="rgb(242,159,67)" rx="1"/>
+</g>
+<g><title>dynamic_might_resched (1,580,102 us, 1.12%)</title><rect x="390.5" y="210" width="15.0" height="15" fill="rgb(214,126,55)" rx="1"/>
+</g>
+<g><title>preempt_schedule_common (1,580,102 us, 1.12%)</title><rect x="390.5" y="194" width="15.0" height="15" fill="rgb(252,86,45)" rx="1"/>
+</g>
+<g><title>__schedule (1,580,102 us, 1.12%)</title><rect x="390.5" y="178" width="15.0" height="15" fill="rgb(209,168,45)" rx="1"/>
+</g>
+<g><title>__schedule (1,580,102 us, 1.12%)</title><rect x="390.5" y="162" width="15.0" height="15" fill="rgb(209,168,45)" rx="1"/>
+</g>
+<g><title>el0t_64_sync (8,688,050 us, 6.16%)</title><rect x="407.1" y="386" width="84.5" height="15" fill="rgb(235,98,63)" rx="1"/>
+<text x="409.1" y="398">el0t_64_sync</text>
+</g>
+<g><title>el0t_64_sync_handler (8,688,050 us, 6.16%)</title><rect x="407.1" y="370" width="84.5" height="15" fill="rgb(220,85,42)" rx="1"/>
+<text x="409.1" y="382">el0t_64_sy..</text>
+</g>
+<g><title>el0_svc (8,688,050 us, 6.16%)</title><rect x="407.1" y="354" width="84.5" height="15" fill="rgb(215,151,76)" rx="1"/>
+<text x="409.1" y="366">el0_svc</text>
+</g>
+<g><title>do_el0_svc (8,338,761 us, 5.91%)</title><rect x="407.1" y="338" width="81.1" height="15" fill="rgb(218,174,40)" rx="1"/>
+<text x="409.1" y="350">do_el0_svc</text>
+</g>
+<g><title>el0_svc_common.constprop.0 (8,338,761 us, 5.91%)</title><rect x="407.1" y="322" width="81.1" height="15" fill="rgb(230,117,62)" rx="1"/>
+<text x="409.1" y="334">el0_svc_co..</text>
+</g>
+<g><title>invoke_syscall (8,338,761 us, 5.91%)</title><rect x="407.1" y="306" width="81.1" height="15" fill="rgb(247,138,71)" rx="1"/>
+<text x="409.1" y="318">invoke_sys..</text>
+</g>
+<g><title>__arm64_sys_execve (8,321,017 us, 5.90%)</title><rect x="407.1" y="290" width="80.9" height="15" fill="rgb(222,144,54)" rx="1"/>
+<text x="409.1" y="302">__arm64_sy..</text>
+</g>
+<g><title>do_execveat_common.isra.0 (8,319,711 us, 5.90%)</title><rect x="407.1" y="274" width="80.9" height="15" fill="rgb(249,81,47)" rx="1"/>
+<text x="409.1" y="286">do_execvea..</text>
+</g>
+<g><title>bprm_execve (8,111,456 us, 5.75%)</title><rect x="407.7" y="258" width="78.9" height="15" fill="rgb(229,182,48)" rx="1"/>
+<text x="409.7" y="270">bprm_execve</text>
+</g>
+<g><title>bprm_execve.part.0 (8,106,347 us, 5.75%)</title><rect x="407.7" y="242" width="78.8" height="15" fill="rgb(222,131,43)" rx="1"/>
+<text x="409.7" y="254">bprm_execv..</text>
+</g>
+<g><title>exec_binprm (2,419,962 us, 1.72%)</title><rect x="407.7" y="226" width="23.2" height="15" fill="rgb(244,88,65)" rx="1"/>
+<text x="409.7" y="238">e..</text>
+</g>
+<g><title>search_binary_handler (2,419,962 us, 1.72%)</title><rect x="407.7" y="210" width="23.2" height="15" fill="rgb(252,124,47)" rx="1"/>
+<text x="409.7" y="222">s..</text>
+</g>
+<g><title>kernel_read (400,496 us, 0.28%)</title><rect x="407.7" y="194" width="3.4" height="15" fill="rgb(231,119,52)" rx="1"/>
+</g>
+<g><title>__kernel_read (400,496 us, 0.28%)</title><rect x="407.7" y="178" width="3.4" height="15" fill="rgb(238,162,60)" rx="1"/>
+</g>
+<g><title>ext4_file_read_iter (400,496 us, 0.28%)</title><rect x="407.7" y="162" width="3.4" height="15" fill="rgb(242,123,57)" rx="1"/>
+</g>
+<g><title>generic_file_read_iter (400,496 us, 0.28%)</title><rect x="407.7" y="146" width="3.4" height="15" fill="rgb(250,175,45)" rx="1"/>
+</g>
+<g><title>filemap_read (400,496 us, 0.28%)</title><rect x="407.7" y="130" width="3.4" height="15" fill="rgb(225,131,70)" rx="1"/>
+</g>
+<g><title>dynamic_cond_resched (400,496 us, 0.28%)</title><rect x="407.7" y="114" width="3.4" height="15" fill="rgb(242,95,43)" rx="1"/>
+</g>
+<g><title>preempt_schedule_common (400,496 us, 0.28%)</title><rect x="407.7" y="98" width="3.4" height="15" fill="rgb(252,86,45)" rx="1"/>
+</g>
+<g><title>__schedule (400,496 us, 0.28%)</title><rect x="407.7" y="82" width="3.4" height="15" fill="rgb(209,168,45)" rx="1"/>
+</g>
+<g><title>__schedule (400,496 us, 0.28%)</title><rect x="407.7" y="66" width="3.4" height="15" fill="rgb(209,168,45)" rx="1"/>
+</g>
+<g><title>load_elf_binary (2,019,466 us, 1.43%)</title><rect x="411.6" y="194" width="19.3" height="15" fill="rgb(252,131,68)" rx="1"/>
+</g>
+<g><title>begin_new_exec (1,980,621 us, 1.40%)</title><rect x="411.6" y="178" width="18.9" height="15" fill="rgb(236,90,73)" rx="1"/>
+</g>
+<g><title>exec_mmap (1,966,699 us, 1.39%)</title><rect x="411.6" y="162" width="18.7" height="15" fill="rgb(226,155,64)" rx="1"/>
+</g>
+<g><title>down_write_killable (1,957,326 us, 1.39%)</title><rect x="411.6" y="146" width="18.7" height="15" fill="rgb(248,142,68)" rx="1"/>
+</g>
+<g><title>dynamic_might_resched (1,957,326 us, 1.39%)</title><rect x="411.6" y="130" width="18.7" height="15" fill="rgb(214,126,55)" rx="1"/>
+</g>
+<g><title>preempt_schedule_common (1,957,326 us, 1.39%)</title><rect x="411.6" y="114" width="18.7" height="15" fill="rgb(252,86,45)" rx="1"/>
+</g>
+<g><title>__schedule (1,957,326 us, 1.39%)</title><rect x="411.6" y="98" width="18.7" height="15" fill="rgb(209,168,45)" rx="1"/>
+</g>
+<g><title>__schedule (1,957,326 us, 1.39%)</title><rect x="411.6" y="82" width="18.7" height="15" fill="rgb(209,168,45)" rx="1"/>
+</g>
+<g><title>sched_exec (5,686,385 us, 4.03%)</title><rect x="431.3" y="226" width="55.1" height="15" fill="rgb(232,132,63)" rx="1"/>
+<text x="433.3" y="238">sched_..</text>
+</g>
+<g><title>stop_one_cpu (5,686,385 us, 4.03%)</title><rect x="431.3" y="210" width="55.1" height="15" fill="rgb(214,168,45)" rx="1"/>
+<text x="433.3" y="222">stop_o..</text>
+</g>
+<g><title>dynamic_cond_resched (5,686,385 us, 4.03%)</title><rect x="431.3" y="194" width="55.1" height="15" fill="rgb(242,95,43)" rx="1"/>
+<text x="433.3" y="206">dynami..</text>
+</g>
+<g><title>preempt_schedule_common (5,686,385 us, 4.03%)</title><rect x="431.3" y="178" width="55.1" height="15" fill="rgb(252,86,45)" rx="1"/>
+<text x="433.3" y="190">preemp..</text>
+</g>
+<g><title>__schedule (5,686,385 us, 4.03%)</title><rect x="431.3" y="162" width="55.1" height="15" fill="rgb(209,168,45)" rx="1"/>
+<text x="433.3" y="174">__sche..</text>
+</g>
+<g><title>__schedule (5,686,385 us, 4.03%)</title><rect x="431.3" y="146" width="55.1" height="15" fill="rgb(209,168,45)" rx="1"/>
+<text x="433.3" y="158">__sche..</text>
+</g>
+<g><title>do_notify_resume (349,289 us, 0.25%)</title><rect x="488.7" y="338" width="2.9" height="15" fill="rgb(231,197,74)" rx="1"/>
+</g>
+<g><title>schedule (349,289 us, 0.25%)</title><rect x="488.7" y="322" width="2.9" height="15" fill="rgb(208,127,57)" rx="1"/>
+</g>
+<g><title>__schedule (349,289 us, 0.25%)</title><rect x="488.7" y="306" width="2.9" height="15" fill="rgb(209,168,45)" rx="1"/>
+</g>
+<g><title>__schedule (349,289 us, 0.25%)</title><rect x="488.7" y="290" width="2.9" height="15" fill="rgb(209,168,45)" rx="1"/>
+</g>
+<g><title>state=S (91,583,485 us, 64.93%)</title><rect x="493.9" y="466" width="895.6" height="15" fill="rgb(207,105,74)" rx="1"/>
+<text x="495.9" y="478">state=S</text>
+</g>
+<g><title>[helper] (91,583,485 us, 64.93%)</title><rect x="493.9" y="450" width="895.6" height="15" fill="rgb(249,155,49)" rx="1"/>
+<text x="495.9" y="462">[helper]</text>
+</g>
+<g><title>[helper] (91,583,485 us, 64.93%)</title><rect x="493.9" y="434" width="895.6" height="15" fill="rgb(249,155,49)" rx="1"/>
+<text x="495.9" y="446">[helper]</text>
+</g>
+<g><title>[helper] (91,583,485 us, 64.93%)</title><rect x="493.9" y="418" width="895.6" height="15" fill="rgb(249,155,49)" rx="1"/>
+<text x="495.9" y="430">[helper]</text>
+</g>
+<g><title>[helper] (91,583,485 us, 64.93%)</title><rect x="493.9" y="402" width="895.6" height="15" fill="rgb(249,155,49)" rx="1"/>
+<text x="495.9" y="414">[helper]</text>
+</g>
+<g><title>[helper] (91,583,485 us, 64.93%)</title><rect x="493.9" y="386" width="895.6" height="15" fill="rgb(249,155,49)" rx="1"/>
+<text x="495.9" y="398">[helper]</text>
+</g>
+<g><title>[helper] (91,583,485 us, 64.93%)</title><rect x="493.9" y="370" width="895.6" height="15" fill="rgb(249,155,49)" rx="1"/>
+<text x="495.9" y="382">[helper]</text>
+</g>
+<g><title>[helper] (75,519,359 us, 53.54%)</title><rect x="493.9" y="354" width="738.4" height="15" fill="rgb(249,155,49)" rx="1"/>
+<text x="495.9" y="366">[helper]</text>
+</g>
+<g><title>[helper] (10,377,558 us, 7.36%)</title><rect x="493.9" y="338" width="101.0" height="15" fill="rgb(249,155,49)" rx="1"/>
+<text x="495.9" y="350">[helper]</text>
+</g>
+<g><title>el0t_64_sync (10,377,558 us, 7.36%)</title><rect x="493.9" y="322" width="101.0" height="15" fill="rgb(235,98,63)" rx="1"/>
+<text x="495.9" y="334">el0t_64_sync</text>
+</g>
+<g><title>el0t_64_sync_handler (10,377,558 us, 7.36%)</title><rect x="493.9" y="306" width="101.0" height="15" fill="rgb(220,85,42)" rx="1"/>
+<text x="495.9" y="318">el0t_64_sync_..</text>
+</g>
+<g><title>el0_svc (10,377,558 us, 7.36%)</title><rect x="493.9" y="290" width="101.0" height="15" fill="rgb(215,151,76)" rx="1"/>
+<text x="495.9" y="302">el0_svc</text>
+</g>
+<g><title>do_el0_svc (10,377,558 us, 7.36%)</title><rect x="493.9" y="274" width="101.0" height="15" fill="rgb(218,174,40)" rx="1"/>
+<text x="495.9" y="286">do_el0_svc</text>
+</g>
+<g><title>el0_svc_common.constprop.0 (10,377,558 us, 7.36%)</title><rect x="493.9" y="258" width="101.0" height="15" fill="rgb(230,117,62)" rx="1"/>
+<text x="495.9" y="270">el0_svc_commo..</text>
+</g>
+<g><title>invoke_syscall (10,377,558 us, 7.36%)</title><rect x="493.9" y="242" width="101.0" height="15" fill="rgb(247,138,71)" rx="1"/>
+<text x="495.9" y="254">invoke_syscall</text>
+</g>
+<g><title>__arm64_sys_read (10,377,558 us, 7.36%)</title><rect x="493.9" y="226" width="101.0" height="15" fill="rgb(240,102,78)" rx="1"/>
+<text x="495.9" y="238">__arm64_sys_r..</text>
+</g>
+<g><title>ksys_read (10,377,558 us, 7.36%)</title><rect x="493.9" y="210" width="101.0" height="15" fill="rgb(249,157,57)" rx="1"/>
+<text x="495.9" y="222">ksys_read</text>
+</g>
+<g><title>vfs_read (10,377,558 us, 7.36%)</title><rect x="493.9" y="194" width="101.0" height="15" fill="rgb(240,90,55)" rx="1"/>
+<text x="495.9" y="206">vfs_read</text>
+</g>
+<g><title>sock_read_iter (10,377,558 us, 7.36%)</title><rect x="493.9" y="178" width="101.0" height="15" fill="rgb(254,104,74)" rx="1"/>
+<text x="495.9" y="190">sock_read_iter</text>
+</g>
+<g><title>sock_recvmsg (10,377,558 us, 7.36%)</title><rect x="493.9" y="162" width="101.0" height="15" fill="rgb(223,199,77)" rx="1"/>
+<text x="495.9" y="174">sock_recvmsg</text>
+</g>
+<g><title>unix_stream_recvmsg (10,377,558 us, 7.36%)</title><rect x="493.9" y="146" width="101.0" height="15" fill="rgb(238,117,49)" rx="1"/>
+<text x="495.9" y="158">unix_stream_r..</text>
+</g>
+<g><title>unix_stream_read_generic (10,377,558 us, 7.36%)</title><rect x="493.9" y="130" width="101.0" height="15" fill="rgb(225,108,41)" rx="1"/>
+<text x="495.9" y="142">unix_stream_r..</text>
+</g>
+<g><title>unix_stream_data_wait (10,377,558 us, 7.36%)</title><rect x="493.9" y="114" width="101.0" height="15" fill="rgb(236,93,53)" rx="1"/>
+<text x="495.9" y="126">unix_stream_d..</text>
+</g>
+<g><title>schedule_timeout (10,377,558 us, 7.36%)</title><rect x="493.9" y="98" width="101.0" height="15" fill="rgb(224,186,49)" rx="1"/>
+<text x="495.9" y="110">schedule_time..</text>
+</g>
+<g><title>schedule (10,377,558 us, 7.36%)</title><rect x="493.9" y="82" width="101.0" height="15" fill="rgb(208,127,57)" rx="1"/>
+<text x="495.9" y="94">schedule</text>
+</g>
+<g><title>__schedule (10,377,558 us, 7.36%)</title><rect x="493.9" y="66" width="101.0" height="15" fill="rgb(209,168,45)" rx="1"/>
+<text x="495.9" y="78">__schedule</text>
+</g>
+<g><title>__schedule (10,377,558 us, 7.36%)</title><rect x="493.9" y="50" width="101.0" height="15" fill="rgb(209,168,45)" rx="1"/>
+<text x="495.9" y="62">__schedule</text>
+</g>
+<g><title>el0t_64_sync (65,141,801 us, 46.19%)</title><rect x="595.5" y="338" width="636.9" height="15" fill="rgb(235,98,63)" rx="1"/>
+<text x="597.5" y="350">el0t_64_sync</text>
+</g>
+<g><title>el0t_64_sync_handler (65,141,801 us, 46.19%)</title><rect x="595.5" y="322" width="636.9" height="15" fill="rgb(220,85,42)" rx="1"/>
+<text x="597.5" y="334">el0t_64_sync_handler</text>
+</g>
+<g><title>el0_svc (65,141,801 us, 46.19%)</title><rect x="595.5" y="306" width="636.9" height="15" fill="rgb(215,151,76)" rx="1"/>
+<text x="597.5" y="318">el0_svc</text>
+</g>
+<g><title>do_el0_svc (65,141,801 us, 46.19%)</title><rect x="595.5" y="290" width="636.9" height="15" fill="rgb(218,174,40)" rx="1"/>
+<text x="597.5" y="302">do_el0_svc</text>
+</g>
+<g><title>el0_svc_common.constprop.0 (65,141,801 us, 46.19%)</title><rect x="595.5" y="274" width="636.9" height="15" fill="rgb(230,117,62)" rx="1"/>
+<text x="597.5" y="286">el0_svc_common.constprop.0</text>
+</g>
+<g><title>invoke_syscall (65,141,801 us, 46.19%)</title><rect x="595.5" y="258" width="636.9" height="15" fill="rgb(247,138,71)" rx="1"/>
+<text x="597.5" y="270">invoke_syscall</text>
+</g>
+<g><title>__arm64_sys_read (65,141,801 us, 46.19%)</title><rect x="595.5" y="242" width="636.9" height="15" fill="rgb(240,102,78)" rx="1"/>
+<text x="597.5" y="254">__arm64_sys_read</text>
+</g>
+<g><title>ksys_read (65,141,801 us, 46.19%)</title><rect x="595.5" y="226" width="636.9" height="15" fill="rgb(249,157,57)" rx="1"/>
+<text x="597.5" y="238">ksys_read</text>
+</g>
+<g><title>vfs_read (65,141,801 us, 46.19%)</title><rect x="595.5" y="210" width="636.9" height="15" fill="rgb(240,90,55)" rx="1"/>
+<text x="597.5" y="222">vfs_read</text>
+</g>
+<g><title>sock_read_iter (65,141,801 us, 46.19%)</title><rect x="595.5" y="194" width="636.9" height="15" fill="rgb(254,104,74)" rx="1"/>
+<text x="597.5" y="206">sock_read_iter</text>
+</g>
+<g><title>sock_recvmsg (65,141,801 us, 46.19%)</title><rect x="595.5" y="178" width="636.9" height="15" fill="rgb(223,199,77)" rx="1"/>
+<text x="597.5" y="190">sock_recvmsg</text>
+</g>
+<g><title>unix_stream_recvmsg (65,141,801 us, 46.19%)</title><rect x="595.5" y="162" width="636.9" height="15" fill="rgb(238,117,49)" rx="1"/>
+<text x="597.5" y="174">unix_stream_recvmsg</text>
+</g>
+<g><title>unix_stream_read_generic (65,141,801 us, 46.19%)</title><rect x="595.5" y="146" width="636.9" height="15" fill="rgb(225,108,41)" rx="1"/>
+<text x="597.5" y="158">unix_stream_read_generic</text>
+</g>
+<g><title>unix_stream_data_wait (65,141,801 us, 46.19%)</title><rect x="595.5" y="130" width="636.9" height="15" fill="rgb(236,93,53)" rx="1"/>
+<text x="597.5" y="142">unix_stream_data_wait</text>
+</g>
+<g><title>schedule_timeout (65,141,801 us, 46.19%)</title><rect x="595.5" y="114" width="636.9" height="15" fill="rgb(224,186,49)" rx="1"/>
+<text x="597.5" y="126">schedule_timeout</text>
+</g>
+<g><title>schedule (65,141,801 us, 46.19%)</title><rect x="595.5" y="98" width="636.9" height="15" fill="rgb(208,127,57)" rx="1"/>
+<text x="597.5" y="110">schedule</text>
+</g>
+<g><title>__schedule (65,141,801 us, 46.19%)</title><rect x="595.5" y="82" width="636.9" height="15" fill="rgb(209,168,45)" rx="1"/>
+<text x="597.5" y="94">__schedule</text>
+</g>
+<g><title>__schedule (65,141,801 us, 46.19%)</title><rect x="595.5" y="66" width="636.9" height="15" fill="rgb(209,168,45)" rx="1"/>
+<text x="597.5" y="78">__schedule</text>
+</g>
+<g><title>el0t_64_sync (16,064,126 us, 11.39%)</title><rect x="1232.8" y="354" width="156.7" height="15" fill="rgb(235,98,63)" rx="1"/>
+<text x="1234.8" y="366">el0t_64_sync</text>
+</g>
+<g><title>el0t_64_sync_handler (16,064,126 us, 11.39%)</title><rect x="1232.8" y="338" width="156.7" height="15" fill="rgb(220,85,42)" rx="1"/>
+<text x="1234.8" y="350">el0t_64_sync_handler</text>
+</g>
+<g><title>el0_svc (16,064,126 us, 11.39%)</title><rect x="1232.8" y="322" width="156.7" height="15" fill="rgb(215,151,76)" rx="1"/>
+<text x="1234.8" y="334">el0_svc</text>
+</g>
+<g><title>do_el0_svc (16,064,126 us, 11.39%)</title><rect x="1232.8" y="306" width="156.7" height="15" fill="rgb(218,174,40)" rx="1"/>
+<text x="1234.8" y="318">do_el0_svc</text>
+</g>
+<g><title>el0_svc_common.constprop.0 (16,064,126 us, 11.39%)</title><rect x="1232.8" y="290" width="156.7" height="15" fill="rgb(230,117,62)" rx="1"/>
+<text x="1234.8" y="302">el0_svc_common.constp..</text>
+</g>
+<g><title>invoke_syscall (16,064,126 us, 11.39%)</title><rect x="1232.8" y="274" width="156.7" height="15" fill="rgb(247,138,71)" rx="1"/>
+<text x="1234.8" y="286">invoke_syscall</text>
+</g>
+<g><title>__arm64_sys_ppoll (16,064,126 us, 11.39%)</title><rect x="1232.8" y="258" width="156.7" height="15" fill="rgb(207,142,76)" rx="1"/>
+<text x="1234.8" y="270">__arm64_sys_ppoll</text>
+</g>
+<g><title>do_sys_poll (16,064,126 us, 11.39%)</title><rect x="1232.8" y="242" width="156.7" height="15" fill="rgb(218,162,52)" rx="1"/>
+<text x="1234.8" y="254">do_sys_poll</text>
+</g>
+<g><title>do_poll.constprop.0 (16,064,126 us, 11.39%)</title><rect x="1232.8" y="226" width="156.7" height="15" fill="rgb(226,154,74)" rx="1"/>
+<text x="1234.8" y="238">do_poll.constprop.0</text>
+</g>
+<g><title>schedule_hrtimeout_range (16,064,126 us, 11.39%)</title><rect x="1232.8" y="210" width="156.7" height="15" fill="rgb(209,134,70)" rx="1"/>
+<text x="1234.8" y="222">schedule_hrtimeout_ra..</text>
+</g>
+<g><title>schedule_hrtimeout_range_clock (16,064,126 us, 11.39%)</title><rect x="1232.8" y="194" width="156.7" height="15" fill="rgb(238,118,42)" rx="1"/>
+<text x="1234.8" y="206">schedule_hrtimeout_ra..</text>
+</g>
+<g><title>schedule (16,064,126 us, 11.39%)</title><rect x="1232.8" y="178" width="156.7" height="15" fill="rgb(208,127,57)" rx="1"/>
+<text x="1234.8" y="190">schedule</text>
+</g>
+<g><title>__schedule (16,064,126 us, 11.39%)</title><rect x="1232.8" y="162" width="156.7" height="15" fill="rgb(209,168,45)" rx="1"/>
+<text x="1234.8" y="174">__schedule</text>
+</g>
+<g><title>__schedule (16,064,126 us, 11.39%)</title><rect x="1232.8" y="146" width="156.7" height="15" fill="rgb(209,168,45)" rx="1"/>
+<text x="1234.8" y="158">__schedule</text>
+</g>
+</svg>

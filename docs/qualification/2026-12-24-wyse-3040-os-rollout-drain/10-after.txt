@@ -1,0 +1,30 @@
+NODE                 ADDRESS                STATE            COUNCIL  LEADER  VERSION      CPU   MEM  DISK  ALLOCATED
+wyse-1               10.77.0.11:9443        alive            yes      -       v0.4.0        7%   33%    5%  cpu 1% mem 1%
+wyse-2               10.77.0.12:9443        alive            yes      -       v0.4.0       25%   37%    5%  cpu 4% mem 4%
+wyse-3               10.77.0.13:9443        alive            yes      yes     v0.4.0       15%   35%    5%  cpu 4% mem 4%
+Epoch:   0
+Leader:  wyse-3
+Quorum:  3/3 voters, quorum ok
+Size:    up to 5 voters
+Retired: 0 of 65536 node identities
+
+NODE    ROLE       EPOCH        TERM   APPLIED       LOG  MEMBER   REACHABLE
+wyse-1  follower   0               2       226       226  voter    yes
+wyse-2  follower   0               2       226       226  voter    yes
+wyse-3  leader     0               2       226       226  voter    yes
+No OS rollout in progress. The last one:
+
+OS rollout os-2026.52.860-1798147086 to 2026.52.860: complete
+
+NODE                 ROLE     FROM         PHASE
+wyse-2               council  2026.52.859  done
+wyse-3               council  2026.52.859  done
+wyse-1               council  2026.52.859  done
+NAMESPACE      APP                  STATE      READY   RESTARTS NODES                    AGE
+default        xt-ledger            running    1/1     0        wyse-1                   5m
+default        xt-web               running    6/6     0        wyse-2,wyse-3            12m
+batch 21: 1 / 1 succeeded, 0 failed, 0 not run, 0 retries; Succeeded | accepted successes recent 0.0/s over 2.0s | since admission 0.2/s | mode runc | 0 active commands, 0 other in-flight attempts | 0 queued, 0 held | terminal failures 0.0/s | final attempt p50 <=4096ms | final attempt p95 <=4096ms | final attempt p99 <=4096ms
+batch 20: 1 / 1 succeeded, 0 failed, 0 not run, 0 retries; Succeeded | accepted successes recent 0.0/s over 2.0s | since admission 0.2/s | mode runc | 0 active commands, 0 other in-flight attempts | 0 queued, 0 held | terminal failures 0.0/s | final attempt p50 <=4096ms | final attempt p95 <=4096ms | final attempt p99 <=4096ms
+batch 19: 1 / 1 succeeded, 0 failed, 0 not run, 0 retries; Succeeded | accepted successes recent 0.0/s over 2.0s | since admission 0.2/s | mode runc | 0 active commands, 0 other in-flight attempts | 0 queued, 0 held | terminal failures 0.0/s | final attempt p50 <=4096ms | final attempt p95 <=4096ms | final attempt p99 <=4096ms
+batch 18: 1 / 1 succeeded, 0 failed, 0 not run, 0 retries; Succeeded | accepted successes recent 0.0/s over 2.0s | since admission 0.2/s | mode runc | 0 active commands, 0 other in-flight attempts | 0 queued, 0 held | terminal failures 0.0/s | final attempt p50 <=4096ms | final attempt p95 <=4096ms | final attempt p99 <=4096ms
+batch 17: 1 / 1 succeeded, 0 failed, 0 not run, 0 retries; Succeeded | accepted successes recent 0.0/s over 2.0s | since admission 0.2/s | mode runc | 0 active commands, 0 other in-flight attempts | 0 queued, 0 held | terminal failures 0.0/s | final attempt p50 <=4096ms | final attempt p95 <=4096ms | final attempt p99 <=4096ms

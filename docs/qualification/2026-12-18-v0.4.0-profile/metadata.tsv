@@ -1,0 +1,37 @@
+mode	release
+date	2026-12-18
+command	scripts/release/qualify-profile.sh --candidate https://github.com/reliaburger/reliaburger/releases/download/v0.4.0 --qualified-digest 7ecc51b125b0ce56a2ddae800289b00c7560b4364278c43115eb7b8653fefd82 --previous v0.3.3
+started_at	2026-12-18T18:24:21Z
+candidate_version	v0.4.0
+candidate_commit	827c2b50e8ce167b2911cc2e9ac0e76cab30066e
+candidate_profiling	artefact profiling-build-827c2b50e8ce167b2911cc2e9ac0e76cab30066e-1 of build run 50315769304
+candidate_bun_sha256	48d454b84b24a2cd6fadcf84cef26a2b4b10887efecbd8d9b7e9bc4193d10361
+candidate_relish_sha256	6954d13efa3bbb61ebd74c56629b2e98ca1de8fee33d205de18edd5d1d052048
+previous_version	v0.3.3
+previous_commit	dd0337ada22cdeff1bad3b5b2fdbe8a957bd14dc
+previous_profiling	artefact profiling-build-dd0337ada22cdeff1bad3b5b2fdbe8a957bd14dc-1 of build run 46025099701
+previous_bun_sha256	23adb27bbf101b0c0068beb5918f346ce166b190fb6282f1ffe4709a76740087
+previous_relish_sha256	ad47433ba5ad6a8c09ff7de2e011461b9343c929abfcf04d1c39d91f4f93f5a5
+candidate_source	https://github.com/reliaburger/reliaburger/releases/download/v0.4.0
+previous_source	https://github.com/reliaburger/reliaburger/releases/download/v0.3.3
+qualified_digest	7ecc51b125b0ce56a2ddae800289b00c7560b4364278c43115eb7b8653fefd82
+scenarios	raw,host,shared,idle
+window	60
+rounds_planned	3
+rounds_run	3
+rounds_dropped	0
+estimate_seconds	4192
+host_model	Mac17,14
+host_cpu	Apple M5 Max, 18 cores
+host_memory	128 GiB
+host_os	macOS 27.2 (Darwin 27.2.0)
+lima_version	2.2.1
+vm_name	rb-profile-345dfe5e
+vm_shape	VZ, 4 vCPU, 8 GiB, 60 GiB disk, template:ubuntu-24.04, no mounts
+guest_os	Ubuntu 24.04.5 LTS aarch64
+guest_kernel	6.8.0-142-generic
+runc_version	runc version 1.5.2
+perf_version	perf version 6.8.12
+busybox_sha256	52151e7f322f926b64049cdaa1410dc3ea6485525e0624b05813791c219ae933
+finished_at	2026-12-18T19:13:20Z
+wall_seconds	2939

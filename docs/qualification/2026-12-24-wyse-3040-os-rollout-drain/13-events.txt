@@ -1,0 +1,22 @@
+TIME (UTC)            SEVERITY  KIND            NODE          TARGET                    MESSAGE
+2026-12-24 21:21:14   info      deploy          wyse-2        xt-web@default            deployed app xt-web (3 instances)
+2026-12-24 21:24:58   info      deploy          wyse-3        xt-web@default            deployed app xt-web (3 instances)
+2026-12-24 21:26:06   info      job-completed   wyse-3        tick@default              job default/tick run 14 succeeded: 1 tasks
+2026-12-24 21:27:05   info      job-completed   wyse-3        tick@default              job default/tick run 15 succeeded: 1 tasks
+2026-12-24 21:28:05   info      job-completed   wyse-3        tick@default              job default/tick run 16 succeeded: 1 tasks
+2026-12-24 21:28:26   info      deploy          wyse-1        xt-ledger@default         deployed app xt-ledger (1 instances)
+2026-12-24 21:28:28   info      cordon          wyse-1        -                         wyse-1 uncordoned: a drain's cordon cleared (set by OS rollout os-2026.52.860-1798147086), the last it held
+2026-12-24 21:28:28   info      cordon          wyse-1        -                         wyse-1 uncordoned: the OS rollout's cordon cleared (set by OS rollout os-2026.52.860-1798147086), the last it held
+2026-12-24 21:28:28   info      drain           wyse-1        xt-ledger@default         drain of wyse-1 for OS rollout os-2026.52.860-1798147086 ended with 1 replica blocked: what hadn't moved stays where it is; the rollout no longer holds the node (relish os status)
+2026-12-24 21:29:05   info      job-completed   wyse-3        tick@default              job default/tick run 17 succeeded: 1 tasks
+2026-12-24 21:30:05   info      job-completed   wyse-3        tick@default              job default/tick run 18 succeeded: 1 tasks
+2026-12-24 21:31:05   info      job-completed   wyse-3        tick@default              job default/tick run 19 succeeded: 1 tasks
+2026-12-24 21:32:05   info      job-completed   wyse-3        tick@default              job default/tick run 20 succeeded: 1 tasks
+2026-12-24 21:33:05   info      job-completed   wyse-3        tick@default              job default/tick run 21 succeeded: 1 tasks
+2026-12-24 21:33:38   info      operation       wyse-1        xt-ledger@default         exec session started in default__xt-ledger-0 (default/xt-ledger) by bare-metal-admin
+2026-12-24 21:33:39   info      operation       wyse-1        xt-ledger@default         exec session started in default__xt-ledger-0 (default/xt-ledger) by bare-metal-admin
+2026-12-24 21:33:39   info      operation       wyse-1        xt-ledger@default         exec session in default__xt-ledger-0 (default/xt-ledger) ended: exited with code 0
+2026-12-24 21:33:40   info      operation       wyse-1        xt-ledger@default         exec session in default__xt-ledger-0 (default/xt-ledger) ended: exited with code 0
+2026-12-24 21:33:41   info      operation       wyse-1        xt-ledger@default         exec session started in default__xt-ledger-0 (default/xt-ledger) by bare-metal-admin
+2026-12-24 21:33:42   info      operation       wyse-1        xt-ledger@default         exec session in default__xt-ledger-0 (default/xt-ledger) ended: exited with code 0
+2026-12-24 21:34:05   info      job-completed   wyse-3        tick@default              job default/tick run 22 succeeded: 1 tasks
