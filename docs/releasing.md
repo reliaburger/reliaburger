@@ -3390,7 +3390,9 @@ the real `curl … | sh` install against it on every host we advertise.
     `python3 scripts/ci/features_page.py check-closing N...` with the gate
     PR's `Fixes` numbers, and update every row that links an issue the gate
     closes on the train before the gate PR merges: `features.yml`'s
-    `closing` job refuses the gate PR otherwise. A row fix after the release
+    `closing` job refuses the gate PR otherwise. Run
+    `python3 scripts/ci/flakes_register.py check-closing N...` with the same
+    numbers for the flakes register's Open rows, which the same job checks. A row fix after the release
     goes to main directly, not to the next train
     ([#2492](https://github.com/reliaburger/reliaburger/issues/2492)).
 

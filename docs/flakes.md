@@ -16,7 +16,11 @@ must still be open. [`flakes_register.py`](../scripts/ci/flakes_register.py)
 checks both rules: nightly, and on any pull request that edits this file
 ([`flakes.yml`](../.github/workflows/flakes.yml)). When an issue closes while
 its flake is still open, the check fails until the row links a successor or
-says Fixed.
+says Fixed. A pull request into main that closes an issue an Open row links
+fails for the same reason before it merges
+(`flakes_register.py check-closing`, in
+[`features.yml`](../.github/workflows/features.yml)'s `closing` job): update
+the row on the branch.
 
 Rows up to 29 September 2026 come from the pre-0.1.0 checklist
 ([frozen copy](plans/archive/progress-to-0.1.0.md#known-flakes)).
