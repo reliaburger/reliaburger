@@ -2211,6 +2211,29 @@ rollout did before drains. `resume` refuses a node whose drain hasn't
 stalled, so it can't be used to skip a drain pre-emptively, and the audit
 record names the node.
 
+The flag is for one drain. At first nothing cleared it, and a review found
+what that cost (#3197): skip a node's drain, have its update fail, retry it
+with a plain `relish os resume`, and the node went Failed, Pending, Draining
+with `skip_drain` still set, so it rebooted again with whatever ran on it.
+The operator had asked to skip one drain, not every later one. Now `enter`,
+the one function that moves a node between phases, clears the flag whenever
+the new phase isn't `Draining`:
+
+```rust
+fn enter(node: &mut OsNodeRecord, phase: OsNodePhase, now: u64) {
+    if phase != OsNodePhase::Draining {
+        node.skip_drain = false;
+    }
+    node.phase = phase;
+    node.since = now;
+    node.retrying_since = None;
+}
+```
+
+`resume` sets the flag and then enters `Draining`, which keeps it; the
+directive that follows enters `Updating`, which drops it. Putting the rule
+in `enter` means no path out of `Draining` can forget it.
+
 None of this covers a volume app yet. It's blocked, the rollout doesn't wait
 for it, and it goes down with its node for the reboot, as before. That
 changes with cold moves (#657). Nor does it cover a replica whose host port

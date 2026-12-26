@@ -31,6 +31,7 @@ Not released yet: this is what the train carries.
 ### Fixed
 
 - A drain no longer lists a replica that no other node can take as moving until its deadline. `relish drain` and `relish drain status` list it as waiting with the scheduler's reason, the replica keeps running, and it moves once another node can take it; `relish uncordon NODE` cancels the drain. An OS rollout doesn't reboot a node while such a replica waits ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
+- `relish os resume --skip-drain NODE` skips the drain that stalled and no later one. A node whose update then failed, retried with a plain `relish os resume`, used to skip its next drain too and reboot with what still ran on it ([#3197](https://github.com/reliaburger/reliaburger/issues/3197)).
 
 ### Known issues
 
