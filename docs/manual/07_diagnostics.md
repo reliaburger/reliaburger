@@ -427,9 +427,17 @@ A drain becomes a warning when it needs you to decide something:
   as the API names it (`managed_volume`, `host_path`). An OS rollout's
   drain never raises it: the rollout doesn't wait for such a workload,
   which stays on the node through the reboot, and the row above says so.
+- `drain-waiting`: the drain would move a replica, but no other node can
+  take its replacement: a required label only this node has, no room
+  elsewhere, or every other node cordoned or down. The replica keeps
+  running where it is and moves by itself once a node can take it. The
+  details list each one with the scheduler's reason. `--force` doesn't stop
+  such a replica, so the ways on are to give another node what the reason
+  names, or `relish uncordon`. An OS rollout's drain never raises it.
 - `drain-timed-out`: the timeout passed with work left. Nothing was stopped
   and the node stays cordoned. The details list what's left: blocked
-  workloads, replicas still moving or stopping, and job runs holding work.
+  workloads, replicas still moving, waiting for a node or stopping, and job
+  runs holding work.
   For an OS rollout's drain it means the rollout has paused on the node,
   and the next step is the rollout's: `relish os status`, then `relish os
   resume` for a fresh timeout, `relish os resume --skip-drain NODE` to
@@ -575,6 +583,7 @@ means, the numbers that decide it and the line of code that does (see
 | `active-faults` | warning | Smoker faults are active; `strands` names the apps they act on |
 | `fault-on-app` | warning | A Smoker fault acts on this app or its calls: what, who, when and for how long |
 | `drain-blocked` | warning | A node is draining and workloads on it can't move (a managed volume or a host path); the drain can't finish by itself ([draining](12_operations.md#taking-a-node-out-of-service)). Never raised for an OS rollout's drain, which doesn't wait for them |
+| `drain-waiting` | warning | A node is draining and no other node can take a replacement for a replica it would move (a required label, no room, every other node cordoned or down); the replica stays and the drain can't finish until a node can, or `relish uncordon`. `--force` doesn't stop it. Never raised for an OS rollout's drain |
 | `drain-timed-out` | warning | A drain's timeout passed with work left; nothing was stopped and the node stays cordoned. For an OS rollout's drain, raised while the rollout is paused on the node, until `relish os resume` or `relish os abort` |
 | `drain-forced-stops` | warning | A forced drain holds replicas stopped until the node is uncordoned; `strands` names their apps |
 | `drain-move-unfinished` | warning | A move off a draining node is `recovery-required`; it holds the drain, whoever asked for it, until `relish move resolve` |
@@ -699,6 +708,7 @@ have no node.
 | `placement.quota_blocked` | The namespace quota has no room for the app |
 | `placement.drain_moved` | A drain moved a replica off its node: its replacement was placed elsewhere first (that `placement.scored` names it under `leaving`), and the old replica stopped once the app could spare it: it wasn't serving, or enough others were. `stopped` names the replica and the node. A replica dropped because the app was scaled in during the same scheduling pass is recorded here too, though nothing replaced it ([#3194](https://github.com/reliaburger/reliaburger/issues/3194)) |
 | `placement.drain_blocked` | The app keeps its data on a draining node, so its replica stays and blocks the drain until `relish drain --force` or `relish uncordon`. Under an OS rollout's drain it's an info line: the replica stays through the reboot and the rollout doesn't wait for it. `blocker` is `managed_volume` or `host_path`; the first four replicas are named and `more` counts the rest |
+| `placement.drain_waiting` | A drain would move the app's replica, but the scheduler finds no node that can take a replacement, so the replica keeps running where it is and holds the drain until a node can, or until `relish uncordon`. `reason` is the scheduler's (`no_label_match`, `no_room`, `every_node_cordoned` and the rest), `required` the app's required labels when they're the reason, and `waiting` names the replicas. Under an OS rollout's drain it's an info line |
 | `placement.drain_forced` | A forced drain stopped a replica that couldn't move. Its data stays on the node, nothing starts it elsewhere, and it starts there again once the drain ends |
 | `placement.move_target` | A drain started with `--move-volumes` moves a volume replica cold, and the leader chose where: of the nodes that can take it (alive, not draining, retired or cordoned, admitted by the scheduler's filter, holding no replica of the app), the one with the fewest placements. The node the replica's last move was cancelled to sits the request out, unless it's the only one left. The evidence has that count, how many nodes could take it, the runner-up, the move's id under `move` and the node that sat out under `sat_out` |
 | `placement.move_no_target` | A drain should move a volume replica cold and no node can take it, so it stays and the drain waits. The evidence gives the leader's reason; recorded once per wait. A replica that has a node to go to and waits for its app's budget, a rollout or another relocation isn't recorded here: `relish drain status` says why it has no move yet |

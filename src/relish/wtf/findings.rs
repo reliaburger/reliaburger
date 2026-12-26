@@ -273,6 +273,12 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "drain-waiting",
+        severities: WARNING,
+        meaning: "a node is draining (`relish drain`) and no other node can take a replacement for a replica the drain would move: a required label only that node has, no room elsewhere, or every other node cordoned or down. The replica keeps running where it is and moves by itself once a node can take it, so the drain can't finish until one can, or until `relish uncordon` gives it up; `relish drain --force` doesn't stop such a replica. It lists each waiting replica with the scheduler's reason. An OS rollout's drain never raises it",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "drain-timed-out",
         severities: WARNING,
         meaning: "a drain's timeout passed with work left on the node. The timeout stops nothing: the node stays cordoned, what can move carries on, and the finding lists what's left. For an OS rollout's drain it's raised while the rollout is paused on the node, which it stays until someone resumes or aborts it, even after the work it timed out on has gone: the next step is `relish os resume`, `relish os resume --skip-drain NODE` or `relish os abort`, never `relish uncordon`. A timeout that passes while the rollout is updating the node, or with only workloads that can't move left, raises nothing",

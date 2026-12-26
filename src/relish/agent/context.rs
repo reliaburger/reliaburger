@@ -1002,6 +1002,7 @@ pub(crate) fn finding_step(id: &str, resource: &str) -> Option<NextStep> {
     if matches!(
         id,
         "drain-blocked"
+            | "drain-waiting"
             | "drain-timed-out"
             | "drain-forced-stops"
             | "drain-move-unfinished"
@@ -1219,6 +1220,7 @@ fn rank(id: &str) -> Rank {
         "node-dead"
         | "unreachable-nodes"
         | "drain-blocked"
+        | "drain-waiting"
         | "drain-timed-out"
         | "drain-forced-stops"
         | "drain-move-unfinished"
@@ -2437,6 +2439,7 @@ mod tests {
         // #659: and so are the findings about the cold moves it waits on.
         for id in [
             "drain-blocked",
+            "drain-waiting",
             "drain-timed-out",
             "drain-forced-stops",
             "drain-move-unfinished",

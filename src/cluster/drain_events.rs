@@ -83,7 +83,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::drain::{
     BlockedWorkload, Blocker, ColdMoveWorkload, DrainOwner, DrainPhase, DrainStatus, DrainWorkload,
-    ForcedStop,
+    ForcedStop, WaitingWorkload,
 };
 use crate::bun::decisions::Decision;
 use crate::bun::events::{EventKind, EventSeverity};
@@ -290,6 +290,21 @@ impl DrainObserver {
                 ));
             }
             events.extend(blocked_events(status, &newly_blocked));
+            let newly_waiting: Vec<&WaitingWorkload> =
+                status
+                    .waiting
+                    .iter()
+                    // By replica, not by reason: a verdict that changes (no
+                    // room, then no label) is the same wait, said once.
+                    .filter(|waiting| {
+                        !before.is_some_and(|before| {
+                            before.status.waiting.iter().any(|was| {
+                                (&was.app, was.ordinal) == (&waiting.app, waiting.ordinal)
+                            })
+                        })
+                    })
+                    .collect();
+            events.extend(waiting_events(status, &newly_waiting));
             events.extend(forced_stop_events(node, &newly_stopped));
             let newly_stalled: Vec<&ColdMoveWorkload> = needing_someone(status)
                 .filter(|cold| cold.move_id.is_some_and(|id| next.said_stalled.insert(id)))
@@ -445,6 +460,7 @@ fn apps_of(status: &DrainStatus) -> BTreeSet<AppId> {
         .chain(&status.stopping)
         .map(|workload| &workload.app);
     workloads
+        .chain(status.waiting.iter().map(|waiting| &waiting.app))
         .chain(status.moving_cold.iter().map(|cold| &cold.app))
         .chain(status.released.iter().map(|released| &released.app))
         .chain(status.blocked.iter().map(|blocked| &blocked.app))
@@ -642,6 +658,9 @@ fn started_event(
             count(status.moving.len(), "replica", "replicas")
         ));
     }
+    if !status.waiting.is_empty() {
+        found.push(no_node_words(status.waiting.len()));
+    }
     if !status.moving_cold.is_empty() {
         found.push(format!(
             "{} to move cold",
@@ -687,6 +706,9 @@ fn started_event(
     );
     let mut details = life_details("started", status, apps);
     details.insert("moving".to_string(), status.moving.len().to_string());
+    if !status.waiting.is_empty() {
+        details.insert("waiting".to_string(), status.waiting.len().to_string());
+    }
     if !status.moving_cold.is_empty() {
         details.insert(
             "moving_cold".to_string(),
@@ -762,7 +784,7 @@ fn work_left(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> Le
         .filter(|cold| cold.move_id.is_none())
         .count();
     let cold_held = needing_someone(status).count();
-    let staying = status.moving.len() + blocked.len() + cold_waiting;
+    let staying = status.moving.len() + status.waiting.len() + blocked.len() + cold_waiting;
     let mut job_work = status.jobs.len();
     if !status.moving.is_empty() {
         left.push(format!(
@@ -770,6 +792,10 @@ fn work_left(status: &DrainStatus, details: &mut BTreeMap<String, String>) -> Le
             count(status.moving.len(), "replica", "replicas")
         ));
         details.insert("moving".to_string(), names(&status.moving));
+    }
+    if !status.waiting.is_empty() {
+        left.push(no_node_words(status.waiting.len()));
+        details.insert("waiting".to_string(), waiting_names(&status.waiting));
     }
     if !status.moving_cold.is_empty() {
         let named: Vec<String> = status.moving_cold.iter().map(cold_move_words).collect();
@@ -1142,6 +1168,82 @@ fn ended_event(status: &DrainStatus, apps: &BTreeSet<AppId>) -> DrainEvent {
     life_event(status, released_severity(status), message, details)
 }
 
+/// `2 replicas with no node to move to`: replicas whose replacement no
+/// node can take (#3218). Never counted as moving.
+fn no_node_words(waiting: usize) -> String {
+    format!(
+        "{} with no node to move to",
+        count(waiting, "replica", "replicas")
+    )
+}
+
+/// The instances that wait for a node, the first [`NAMES_LISTED`] of them.
+fn waiting_names<'a>(waiting: impl IntoIterator<Item = &'a WaitingWorkload>) -> String {
+    let named = waiting
+        .into_iter()
+        .map(|waiting| instance(&waiting.app, waiting.ordinal))
+        .collect();
+    capped(named).join(", ")
+}
+
+/// One decision per app whose replicas newly wait on `status`' drain for a
+/// replacement no node can take (#3218), with the scheduler's reason. The
+/// replicas keep running where they are, so the drain can't finish until a
+/// node can take one. An OS rollout's drain gets no operator's way on.
+///
+/// Said once per replica while it waits: a replica that starts moving and
+/// then waits again is a new wait and is said again, and so is another
+/// replica of the app that joins the list.
+fn waiting_events(status: &DrainStatus, waiting: &[&WaitingWorkload]) -> Vec<DrainEvent> {
+    let node = status.node.as_str();
+    let mut by_app: BTreeMap<&AppId, Vec<&WaitingWorkload>> = BTreeMap::new();
+    for workload in waiting {
+        by_app.entry(&workload.app).or_default().push(workload);
+    }
+    by_app
+        .into_iter()
+        .filter_map(|(app, replicas)| {
+            // One app, so one reason for every replica of it.
+            let first = *replicas.first()?;
+            let names: Vec<String> = replicas
+                .iter()
+                .map(|replica| instance(app, replica.ordinal))
+                .collect();
+            let reason = serde_json::to_value(first.reason).ok()?;
+            let mut decision = Decision::new("placement.drain_waiting")
+                .with("draining", node)
+                .with("reason", reason.as_str()?)
+                .with("waiting", waiting_names(replicas.iter().copied()));
+            if !first.required.is_empty() {
+                decision = decision.with("required", first.required.join(", "));
+            }
+            let one = names.len() == 1;
+            let stay = if one { "it stays" } else { "they stay" };
+            let way_on = match status.os_rollout_id() {
+                None => ", or until uncordon",
+                Some(_) => " (relish os status)",
+            };
+            Some(DrainEvent {
+                kind: EventKind::Placement,
+                node: node.to_string(),
+                app: Some(app.clone()),
+                severity: match status.os_rollout_id() {
+                    None => EventSeverity::Warning,
+                    Some(_) => EventSeverity::Info,
+                },
+                message: format!(
+                    "{app} holds the {}: no node can take a replacement for {} ({}), so \
+                     {stay} until a node can{way_on}",
+                    drain_of(status),
+                    list_words(&listed(&names)),
+                    first.why(),
+                ),
+                details: decision.into_details(),
+            })
+        })
+        .collect()
+}
+
 /// One decision per app whose replicas newly block `status`' drain. For an
 /// OS rollout's drain it isn't a warning and offers no way on: the rollout
 /// never moves a volume app and doesn't wait for one, so the replica stays
@@ -1264,6 +1366,7 @@ mod tests {
             force: false,
             move_volumes: false,
             moving: Vec::new(),
+            waiting: Vec::new(),
             moving_cold: Vec::new(),
             released: Vec::new(),
             blocked: Vec::new(),
@@ -2414,6 +2517,127 @@ mod tests {
         assert_eq!(started[0].details["rollout_hold"], "draining");
         assert_eq!(timed_out[0].details["rollout_hold"], "stalled");
         assert!(!ended[0].details.contains_key("rollout_hold"));
+    }
+
+    fn waiting(app: &str, ordinal: u32) -> crate::cluster::drain::WaitingWorkload {
+        crate::cluster::drain::WaitingWorkload {
+            app: AppId::new(app, "default"),
+            ordinal,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            required: vec!["x=yes".to_string()],
+        }
+    }
+
+    /// #3218: the scheduler's verdict comes a pass after the drain starts,
+    /// so the replicas read as moving first. Once no node can take their
+    /// replacement, one decision says so, with why, and it's said once.
+    #[test]
+    fn replicas_no_node_can_take_are_one_decision_said_once() {
+        let mut observer = leading();
+        let mut draining = status("n1");
+        draining.moving = vec![workload("web", 0), workload("web", 1)];
+        observer.observe(&one(draining.clone()), 1_001);
+        draining.moving.clear();
+        draining.waiting = vec![waiting("web", 0), waiting("web", 1)];
+        let events = observer.observe(&one(draining.clone()), 1_002);
+        assert_eq!(changes(&events), ["placement.drain_waiting"]);
+        let decision = &events[0];
+        assert_eq!(decision.severity, EventSeverity::Warning);
+        assert_eq!(decision.app, Some(AppId::new("web", "default")));
+        assert_eq!(
+            decision.message,
+            "default/web holds the drain of n1: no node can take a replacement for \
+             default__web-0 and default__web-1 (no ready node has its required labels \
+             (x=yes)), so they stay until a node can, or until uncordon"
+        );
+        assert_eq!(decision.details["draining"], "n1");
+        assert_eq!(decision.details["reason"], "no_label_match");
+        assert_eq!(decision.details["required"], "x=yes");
+        assert_eq!(
+            decision.details["waiting"],
+            "default__web-0, default__web-1"
+        );
+        assert!(observer.observe(&one(draining.clone()), 1_003).is_empty());
+
+        // What's left when it times out counts them as what they are.
+        draining.phase = DrainPhase::TimedOut;
+        let timed_out = observer.observe(&one(draining), 2_800);
+        assert!(
+            timed_out[0]
+                .message
+                .contains("2 replicas with no node to move to"),
+            "{}",
+            timed_out[0].message
+        );
+        assert!(
+            !timed_out[0].message.contains("--force"),
+            "{}",
+            timed_out[0].message
+        );
+        assert_eq!(
+            timed_out[0].details["waiting"],
+            "default__web-0, default__web-1"
+        );
+    }
+
+    /// #3218: an OS rollout's drain says the same, without an operator's
+    /// ways on.
+    #[test]
+    fn a_rollouts_drain_with_a_replica_no_node_can_take_offers_no_operator_advice() {
+        let mut observer = leading();
+        let mut draining = rollouts("n1");
+        draining.waiting = vec![waiting("web", 0)];
+        let events = observer.observe(&one(draining), 1_001);
+        assert_eq!(changes(&events), ["started", "placement.drain_waiting"]);
+        assert_eq!(
+            events[0].message,
+            "drain of n1 for OS rollout os-3 started: 1 replica with no node to move to"
+        );
+        assert_eq!(
+            events[1].message,
+            "default/web holds the drain of n1 for OS rollout os-3: no node can take a \
+             replacement for default__web-0 (no ready node has its required labels \
+             (x=yes)), so it stays until a node can (relish os status)"
+        );
+        assert_eq!(
+            events[1].severity,
+            EventSeverity::Info,
+            "the rollout decides"
+        );
+        assert_no_operator_advice(&events);
+    }
+
+    /// The review of #3236 (L3): the decision is said once per replica
+    /// while it waits. A verdict that changes is the same wait; a replica
+    /// that starts moving and then waits again is a new one.
+    #[test]
+    fn a_wait_is_said_again_only_after_the_replica_moved_in_between() {
+        let mut observer = leading();
+        let mut draining = status("n1");
+        draining.waiting = vec![waiting("web", 0)];
+        let first = observer.observe(&one(draining.clone()), 1_001);
+        assert_eq!(changes(&first), ["started", "placement.drain_waiting"]);
+
+        // The scheduler's verdict changes: still the same wait.
+        draining.waiting[0].reason = crate::meat::types::UnplacedReason::NoRoom;
+        draining.waiting[0].required.clear();
+        assert!(observer.observe(&one(draining.clone()), 1_002).is_empty());
+
+        // A node that can take it turns up, and the replica moves.
+        draining.moving = vec![workload("web", 0)];
+        draining.waiting.clear();
+        let moving = observer.observe(&one(draining.clone()), 1_003);
+        assert!(
+            !changes(&moving).contains(&"placement.drain_waiting"),
+            "{:?}",
+            changes(&moving)
+        );
+
+        // That node goes again before the move finishes: a new wait.
+        draining.moving.clear();
+        draining.waiting = vec![waiting("web", 0)];
+        let again = observer.observe(&one(draining), 1_004);
+        assert_eq!(changes(&again), ["placement.drain_waiting"]);
     }
 
     #[test]

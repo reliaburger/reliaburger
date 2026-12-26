@@ -219,6 +219,29 @@ pub const RULES: &[DecisionRule] = &[
         ],
     },
     DecisionRule {
+        id: "placement.drain_waiting",
+        kind: DecisionKind::Placement,
+        meaning: "a drain would move the app's replica, but the scheduler finds no node that \
+                  can take a replacement (a required label only the draining node has, no \
+                  room, every other node cordoned or down), so the replica keeps running \
+                  where it is and holds the drain until a node can take one or `relish \
+                  uncordon` ends the drain. `relish drain --force` doesn't stop it. Under an \
+                  OS rollout's drain it's an info line",
+        evidence: &[
+            ("waiting", "the replicas that wait, as instances"),
+            (
+                "reason",
+                "the scheduler's reason, as the app's shortfall names it (no_label_match, \
+                 no_room, every_node_cordoned and the rest)",
+            ),
+            (
+                "required",
+                "the app's required placement labels, when the reason is no_label_match",
+            ),
+            ("draining", "the draining node"),
+        ],
+    },
+    DecisionRule {
         id: "placement.drain_forced",
         kind: DecisionKind::Placement,
         meaning: "a forced drain stopped a replica that couldn't move, where it was: its data \

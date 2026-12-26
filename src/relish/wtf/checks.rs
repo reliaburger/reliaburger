@@ -134,6 +134,7 @@ pub const CHECKS: &[CheckKind] = &[
         id: "cordons",
         findings: &[
             "drain-blocked",
+            "drain-waiting",
             "drain-timed-out",
             "drain-forced-stops",
             "drain-move-unfinished",

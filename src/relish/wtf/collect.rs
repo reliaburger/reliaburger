@@ -3117,6 +3117,7 @@ mod tests {
             force: false,
             move_volumes: false,
             moving: Vec::new(),
+            waiting: Vec::new(),
             moving_cold: Vec::new(),
             released: Vec::new(),
             blocked: Vec::new(),

@@ -3655,6 +3655,8 @@ fn check_cordons(inputs: &WtfInputs, report: &mut WtfReport) {
                 findings.push(drain_timed_out_finding(cordon, drain));
             } else if !rollouts && !drain.force && !drain.blocked.is_empty() {
                 findings.push(drain_blocked_finding(cordon, drain));
+            } else if !rollouts && !drain.waiting.is_empty() {
+                findings.push(drain_waiting_finding(cordon, drain));
             }
             if !drain.stopped.is_empty() {
                 findings.push(drain_forced_stops_finding(cordon, drain));
@@ -3745,6 +3747,45 @@ fn drain_blocked_finding(cordon: &CordonObservation, drain: &DrainStatus) -> Wtf
              `relish drain status {node}` shows it; `relish drain {node} --force` stops what \
              can't move and leaves its data on the node, or `relish uncordon {node}` gives up \
              the drain"
+        ),
+        correlated_events: Vec::new(),
+        affected_resource: format!("node.{node}"),
+        cause: None,
+        strands: Vec::new(),
+    }
+}
+
+/// `drain-waiting`: a drain within its timeout that would move a replica
+/// no other node can take (#3218). The replica keeps running where it is
+/// and moves by itself once a node can take it; until then the drain
+/// can't finish, and `--force` leaves such a replica alone.
+fn drain_waiting_finding(cordon: &CordonObservation, drain: &DrainStatus) -> WtfFinding {
+    let node = &cordon.node_id;
+    let one = drain.waiting.len() == 1;
+    WtfFinding {
+        id: "drain-waiting".to_string(),
+        title: format!(
+            "node {node} is draining, and no node can take a replacement for {} {} on it",
+            drain.waiting.len(),
+            if one { "replica" } else { "replicas" },
+        ),
+        details: drain_details(cordon, drain),
+        suggestion: format!(
+            "the {} running on {node} and {} once another node can take {}, so \
+             this drain can't finish until one can: `relish drain status {node}` shows it; \
+             give another node what the reason names, or cancel the drain with `relish \
+             uncordon {node}`",
+            if one {
+                "replica keeps"
+            } else {
+                "replicas keep"
+            },
+            if one {
+                "moves by itself"
+            } else {
+                "move by themselves"
+            },
+            if one { "it" } else { "them" },
         ),
         correlated_events: Vec::new(),
         affected_resource: format!("node.{node}"),
@@ -4099,6 +4140,12 @@ fn drain_details(cordon: &CordonObservation, drain: &DrainStatus) -> Vec<String>
         details.push(format!(
             "moving: app {}/{} replica {}: its replacement starts elsewhere first",
             moving.app.name, moving.app.namespace, moving.ordinal
+        ));
+    }
+    for waiting in &drain.waiting {
+        details.push(format!(
+            "waiting: app {}/{} replica {}: {waiting}",
+            waiting.app.name, waiting.app.namespace, waiting.ordinal
         ));
     }
     details.extend(drain.moving_cold.iter().map(cold_move_line));
@@ -9057,6 +9104,7 @@ pub(super) mod tests {
             force: false,
             move_volumes: false,
             moving: Vec::new(),
+            waiting: Vec::new(),
             moving_cold: Vec::new(),
             released: Vec::new(),
             blocked: Vec::new(),
@@ -9389,6 +9437,48 @@ pub(super) mod tests {
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     }
 
+    /// #3218: a replica whose replacement no node can take holds its drain
+    /// until something else changes, so it's a warning with the reason,
+    /// and it's never called moving. `--force` leaves such a replica
+    /// alone, so the finding doesn't offer it.
+    #[test]
+    fn a_drain_with_a_replica_no_node_can_take_is_a_warning_with_the_reason() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.waiting = vec![crate::cluster::drain::WaitingWorkload {
+            app: AppId::new("web", "default"),
+            ordinal: 1,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            required: vec!["soak-bluegreen=yes".to_string()],
+        }];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-waiting", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.title,
+            "node node-3 is draining, and no node can take a replacement for 1 replica on it"
+        );
+        assert_eq!(
+            finding.details,
+            [
+                "started by alice at 2026-12-19T21:28:45Z, times out 2026-12-19T21:29:30Z",
+                "left: 1 replica waiting for a node that can take its replacement",
+                "waiting: app web/default replica 1: no node can take a replacement: no \
+                 ready node has its required labels (soak-bluegreen=yes)",
+            ]
+        );
+        assert_eq!(
+            finding.suggestion,
+            "the replica keeps running on node-3 and moves by itself once another node can \
+             take it, so this drain can't finish until one can: `relish drain status node-3` \
+             shows it; give another node what the reason names, or cancel the drain with \
+             `relish uncordon node-3`"
+        );
+        assert!(!finding.suggestion.contains("--force"));
+    }
+
     /// A drain never stops a workload that can't move, so one that has any
     /// needs a decision before its timeout says so.
     #[test]
@@ -9547,6 +9637,65 @@ pub(super) mod tests {
     }
 
     /// A rollout never moves a volume app and doesn't wait for one: it
+    /// Several waiting replicas are worded as several.
+    #[test]
+    fn a_drain_with_two_waiting_replicas_words_them_in_the_plural() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.waiting = (0..2)
+            .map(|ordinal| crate::cluster::drain::WaitingWorkload {
+                app: AppId::new("web", "default"),
+                ordinal,
+                reason: crate::meat::types::UnplacedReason::NoRoom,
+                required: Vec::new(),
+            })
+            .collect();
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-waiting", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.title,
+            "node node-3 is draining, and no node can take a replacement for 2 replicas on it"
+        );
+        assert!(
+            finding.suggestion.starts_with(
+                "the replicas keep running on node-3 and move by themselves once another \
+                 node can take them, so"
+            ),
+            "{}",
+            finding.suggestion
+        );
+    }
+
+    /// The review of #3236: `drain-waiting` is an operator's warning. Under
+    /// an OS rollout's drain the rollout waits and then pauses by itself,
+    /// so the replica is a note that names the rollout.
+    #[test]
+    fn a_rollouts_drain_with_a_waiting_replica_is_a_note_not_a_warning() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.waiting = vec![crate::cluster::drain::WaitingWorkload {
+            app: AppId::new("web", "default"),
+            ordinal: 1,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            required: vec!["soak-bluegreen=yes".to_string()],
+        }];
+        inputs.cluster.cordons = available(vec![rollout_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        assert!(finding_on(&report, "drain-waiting", "node.node-3").is_none());
+        let notes = cordon_notes(&report);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("1 replica waiting for a node that can take its replacement"),
+            "{notes:?}"
+        );
+        assert_no_operator_advice(&report, "node-3");
+    }
+
     /// rides the reboot. So a rollout's drain with blocked work is a note
     /// that names the rollout, while an operator's on another node is
     /// still theirs to decide about.

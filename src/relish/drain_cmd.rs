@@ -143,6 +143,8 @@ fn waiting_is_over(status: &DrainStatus) -> bool {
         .count();
     status.phase != DrainPhase::Draining
         || (status.moving.is_empty()
+            // A replica no node can take moves once one can (#3218).
+            && status.waiting.is_empty()
             && status.moving_cold.len() == stuck
             && status.jobs.is_empty()
             && status.stopping.is_empty()
@@ -219,6 +221,19 @@ pub(crate) fn work_left(status: &DrainStatus) -> String {
     if !status.moving.is_empty() {
         parts.push(count(status.moving.len(), "replica", "still moving"));
     }
+    if !status.waiting.is_empty() {
+        // Never "moving": no replacement is on its way (#3218).
+        let n = status.waiting.len();
+        parts.push(count(
+            n,
+            "replica",
+            if n == 1 {
+                "waiting for a node that can take its replacement"
+            } else {
+                "waiting for a node that can take their replacements"
+            },
+        ));
+    }
     if !status.moving_cold.is_empty() {
         // Not "volume replica": a drain waits on every activated move off
         // its node, and an operator's move may carry no volume (#657).
@@ -276,8 +291,14 @@ fn render_progress(status: &DrainStatus) -> String {
     } else {
         format!(", {} moving cold", status.moving_cold.len())
     };
+    // Named only when a replica waits, so other drains read as before.
+    let waiting = if status.waiting.is_empty() {
+        String::new()
+    } else {
+        format!(", {} waiting", status.waiting.len())
+    };
     format!(
-        "{}: {}, {} moving{cold}, {} stopping, {} blocked, {} job run{} holding work, \
+        "{}: {}, {} moving{waiting}{cold}, {} stopping, {} blocked, {} job run{} holding work, \
          {} job chunk{} running{runs}, {} stopped",
         status.node,
         status.phase,
@@ -362,6 +383,13 @@ pub fn render_status(status: &DrainStatus) -> String {
             text,
             "  moving   {}/{} replica {}: its replacement starts elsewhere first",
             workload.app.namespace, workload.app.name, workload.ordinal
+        );
+    }
+    for waiting in &status.waiting {
+        let _ = writeln!(
+            text,
+            "  waiting  {}/{} replica {}: {waiting}",
+            waiting.app.namespace, waiting.app.name, waiting.ordinal
         );
     }
     for cold in &status.moving_cold {
@@ -526,6 +554,14 @@ fn next_step(status: &DrainStatus) -> String {
         DrainPhase::Drained => format!(
             "{node} is drained and stays cordoned: do the maintenance, then `relish uncordon {node}`"
         ),
+        // `--force` stops what's blocked, never a replica that waits for a
+        // node (#3218), so it isn't offered for one.
+        DrainPhase::TimedOut if status.blocked.is_empty() && !status.waiting.is_empty() => {
+            format!(
+                "the timeout passed with work left; {node} stays cordoned; {}",
+                waiting_way_on(node)
+            )
+        }
         DrainPhase::TimedOut => format!(
             "the timeout passed with work left; {node} stays cordoned and nothing blocked was \
              stopped. `relish drain {node} --force` stops what can't move, or \
@@ -535,8 +571,19 @@ fn next_step(status: &DrainStatus) -> String {
             "only work that can't move is left: `relish drain {node} --force` stops it and \
              leaves its data, or `relish uncordon {node}` gives up"
         ),
+        DrainPhase::Draining if !status.waiting.is_empty() => waiting_way_on(node),
         DrainPhase::Draining => format!("follow it with `relish drain status {node}`"),
     }
+}
+
+/// What ends a drain that waits on a replica no other node can take
+/// (#3218): the replica moves by itself once a node can take it, and
+/// `--force` leaves it alone.
+fn waiting_way_on(node: &str) -> String {
+    format!(
+        "a waiting replica keeps running on {node} and moves once another node can take \
+         it: give one what the reason names, or cancel the drain with `relish uncordon {node}`"
+    )
 }
 
 #[cfg(test)]
@@ -561,6 +608,7 @@ mod tests {
                 app: AppId::new("web", "default"),
                 ordinal: 1,
             }],
+            waiting: Vec::new(),
             moving_cold: Vec::new(),
             released: Vec::new(),
             blocked: vec![BlockedWorkload {
@@ -692,6 +740,66 @@ mod tests {
     #[test]
     fn the_status_names_every_workload_and_the_next_step() {
         insta::assert_snapshot!(render_status(&draining()));
+    }
+
+    /// A drain whose one stateless replica no other node can take (#3218).
+    fn stranded() -> DrainStatus {
+        let mut status = draining();
+        status.moving.clear();
+        status.blocked.clear();
+        status.jobs.clear();
+        status.waiting = vec![crate::cluster::drain::WaitingWorkload {
+            app: AppId::new("web", "default"),
+            ordinal: 1,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            required: vec!["soak-bluegreen=yes".into()],
+        }];
+        status
+    }
+
+    /// #3218: a replica no other node can take is never called moving, and
+    /// nothing promises a replacement. The status says why it waits, and
+    /// the next step offers what ends such a drain: not `--force`, which
+    /// leaves it alone.
+    #[test]
+    fn a_replica_nothing_can_take_is_waiting_with_its_reason() {
+        let status = stranded();
+        let text = render_status(&status);
+        insta::assert_snapshot!(text);
+        assert!(!text.contains("starts elsewhere first"), "{text}");
+        assert!(!text.contains("--force"), "{text}");
+        assert_eq!(
+            work_left(&status),
+            "1 replica waiting for a node that can take its replacement"
+        );
+        assert!(render_progress(&status).contains("0 moving, 1 waiting,"));
+        assert!(
+            !waiting_is_over(&status),
+            "a node that gains the label lets it move, so the drain is still followed"
+        );
+    }
+
+    /// The review of #3236 (L4): past its timeout, a drain that only waits
+    /// on a replica still isn't offered `--force`, which leaves it alone.
+    #[test]
+    fn a_timed_out_drain_that_only_waits_is_not_offered_force() {
+        let mut status = stranded();
+        status.phase = DrainPhase::TimedOut;
+        assert_eq!(
+            next_step(&status),
+            format!(
+                "the timeout passed with work left; {node} stays cordoned; a waiting replica \
+                 keeps running on {node} and moves once another node can take it: give one \
+                 what the reason names, or cancel the drain with `relish uncordon {node}`",
+                node = status.node
+            )
+        );
+        let left = unfinished_reason(&status);
+        assert!(
+            left.contains("its timeout passed with 1 replica waiting"),
+            "{left}"
+        );
+        assert!(!left.contains("--force"), "{left}");
     }
 
     #[test]
