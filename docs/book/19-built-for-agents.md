@@ -10022,7 +10022,11 @@ and then spends its budget on linker errors. `.devcontainer/` removes the
 guessing: Ubuntu 24.04 like CI's runners, the Rust and nextest versions CI
 pins, the C compiler and static libc `build.rs` needs, clang, LLVM and
 libbpf for the eBPF build, and cargo-mutants. `copilot-setup-steps.yml` gives
-GitHub's Copilot agent the same. Both are honest about their limit: only the
+GitHub's Copilot agent the same. It also gives the build swap before it
+compiles: by 0.4.1 the crate had grown until one `rustc` building the
+library's tests ran the hosted runner out of memory, and the job died twice
+with "The runner has received a shutdown signal" and no compiler error to
+read (#3222). Chapter 15 tells the longer story of `scripts/ci/give-swap`. Both are honest about their limit: only the
 portable suite runs there, so "tests pass" from inside one means `make ci`,
 not the gated suites.
 

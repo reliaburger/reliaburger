@@ -365,8 +365,10 @@ pub async fn step<C: OsControl>(
 /// What a node's drain still waits for before the node may reboot, in
 /// words; empty once it may.
 ///
-/// Replicas still moving, replicas the node still reports stopping, job
-/// work it holds, job chunks it still runs (#3098), and a missing fresh
+/// Replicas still moving, replicas no other node can take (#3218: they
+/// wait until the drain's timeout, as they did when they read as moving,
+/// and then the rollout pauses), replicas the node still reports stopping,
+/// job work it holds, job chunks it still runs (#3098), and a missing fresh
 /// report all wait. What's blocked
 /// doesn't: it keeps its data on the node (a managed volume, a host path)
 /// and stays there through the reboot, as it did before drains (#2120).
@@ -385,6 +387,12 @@ fn left_on(
         .iter()
         .map(|w| format!("{} replica {} still moving", w.app, w.ordinal))
         .collect();
+    left.extend(drain.waiting.iter().map(|w| {
+        format!(
+            "{} replica {} waits for a node that can take its replacement",
+            w.app, w.ordinal
+        )
+    }));
     left.extend(
         drain
             .stopping
@@ -998,6 +1006,7 @@ mod tests {
             deadline_unix_secs: DRAIN_TIMEOUT.as_secs(),
             force: false,
             moving: Vec::new(),
+            waiting: Vec::new(),
             blocked: Vec::new(),
             stopped: Vec::new(),
             stays: Vec::new(),
@@ -1129,6 +1138,44 @@ mod tests {
             assert_eq!(rollout.nodes[0].phase, OsNodePhase::Draining, "{status:?}");
             assert!(fleet.directed.lock().unwrap().is_empty());
         }
+    }
+
+    /// #3218, the review of #3236 (H1): a replica no other node can take is
+    /// listed as waiting, no longer as moving, and it keeps the node from
+    /// rebooting just as it did when it read as moving. A rollout that
+    /// ignored it would reboot the node with the replica still on it.
+    #[tokio::test]
+    async fn a_node_whose_drain_only_waits_on_a_replica_is_not_rebooted() {
+        let mut waiting = drained("w1");
+        waiting
+            .waiting
+            .push(crate::cluster::drain::WaitingWorkload {
+                app: crate::meat::types::AppId::new("web", "default"),
+                ordinal: 1,
+                reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+                required: vec!["zone=a".to_string()],
+            });
+        assert_eq!(
+            left_on("w1", Some(&waiting), None),
+            ["default/web replica 1 waits for a node that can take its replacement"]
+        );
+        let fleet = Fleet::default();
+        let rollout = step(three_nodes(), &fleet, &context(0)).await;
+        let rollout = step(rollout, &fleet, &draining(10, waiting.clone())).await;
+        assert_eq!(rollout.nodes[0].phase, OsNodePhase::Draining);
+        assert!(fleet.directed.lock().unwrap().is_empty(), "not rebooted");
+        // Past the drain's timeout it stalls, and the rollout pauses.
+        let late = DRAIN_TIMEOUT.as_secs() + 60;
+        let rollout = step(rollout, &fleet, &draining(late, waiting)).await;
+        assert!(
+            matches!(rollout.nodes[0].phase, OsNodePhase::DrainStalled { .. }),
+            "{:?}",
+            rollout.nodes[0].phase
+        );
+        assert!(
+            fleet.directed.lock().unwrap().is_empty(),
+            "still not rebooted"
+        );
     }
 
     /// #3098 with #661: the rollout reads each drain with the leader's live

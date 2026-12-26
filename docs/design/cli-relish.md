@@ -1300,11 +1300,12 @@ Cordons and drains get a check of their own, `cordons` (#656). `wtf` reads
 the cordon record's marks from the leader's capacity view, as `relish nodes`
 does, and each draining node's `DrainStatus` from `GET
 /v1/nodes/{node}/drain`. A cordon, a drain moving work and a drained node are
-OK rows that say so (the check is one of `NOTE_CHECKS`). Three states that
+OK rows that say so (the check is one of `NOTE_CHECKS`). Four states that
 need a person's decision are warnings on the node: `drain-blocked` (workloads
-that can't move, each with its blocker as the API names it),
-`drain-timed-out` and `drain-forced-stops`. A drain an OS rollout owns
-(#661) raises neither `drain-blocked` nor operator advice: its row says what
+that can't move, each with its blocker as the API names it), `drain-waiting`
+(replicas whose replacement no other node can take, each with the
+scheduler's reason, #3218), `drain-timed-out` and `drain-forced-stops`. A drain an OS rollout owns
+(#661) raises neither `drain-blocked`, `drain-waiting` nor operator advice: its row says what
 the rollout does next and points at `relish os status`, and
 `drain-timed-out` is raised only when the rollout has paused on it. The same pass in `causes.rs`
 names `drain-forced-stops` as the `cause` (relation `forced_drain`) of the

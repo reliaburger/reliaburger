@@ -1324,7 +1324,9 @@ on different rules apply.
 
 Some of what a drain does is a decision about one app, and chapter 19 gave
 decisions a shape: an event whose `details` carry a `rule` from the catalogue
-in `src/bun/decisions.rs`, plus the evidence. A drain makes three.
+in `src/bun/decisions.rs`, plus the evidence. A drain makes three, and a
+fourth, `placement.drain_waiting`, that the section "The replica with
+nowhere to go" adds.
 
 `placement.drain_blocked` says an app keeps its data on the node, so its
 replica stays and the drain waits. `placement.drain_forced` says a forced
@@ -1532,6 +1534,117 @@ and the first caller decided wrong. `node_activity` now takes a
 `NodePresence`, the only way to make one is `NodePresence::of`, and that's
 where the rule lives. The match is exhaustive, too: add a fifth gossip state
 and this function stops compiling until someone says which side it's on.
+
+### The replica with nowhere to go
+
+The 0.4.1 rehearsal found a drain that sat for ten minutes saying something
+false (#3218). The soak pins one app with `placement.required =
+["soak-bluegreen=yes"]`, a label only node 3 has. Draining node 3 left both
+replicas where they were, which is what the scheduler should do: it never
+drops a replica it can't replace. But `relish drain status` said, for the
+whole ten minutes:
+
+```text
+  moving   default/soak-bluegreen replica 0: its replacement starts elsewhere first
+```
+
+No replacement was starting anywhere, and nothing said why. The status had
+one bucket for every replica of an app that can move, and one sentence for
+the bucket. It asked what kind of app this is. It never asked whether the
+move could happen.
+
+The scheduler already knew. When a pass can't place every replica an app
+wants, it writes the app's shortfall into the council's state: how many it
+placed, how many it wanted, and the first constraint that left no node
+(`Unschedulable`, with an `UnplacedReason`). `relish apps` reads that
+record. The drain's status now reads it too:
+
+```rust
+fn waiting_for_a_node(
+    desired: &DesiredState,
+    app: &AppId,
+    spec: &AppSpec,
+) -> Vec<WaitingWorkload> {
+    let Some(short) = desired.unschedulable.get(app) else {
+        return Vec::new();
+    };
+    let missing = short.wanted.saturating_sub(short.placed) as usize;
+    // ... the app's replicas on draining nodes that would move, by ordinal ...
+    leaving.into_iter().take(missing).map(/* a WaitingWorkload */).collect()
+}
+```
+
+`let Some(short) = ... else { return ... };` is Rust's `let`-`else`: bind the
+value when the pattern matches, and leave the function when it doesn't. An
+app with no shortfall has nothing waiting, so every replica of it is
+`moving`, as before.
+
+Which replicas wait takes one more fact. Of the replicas it can't replace,
+the pass stops the ones that aren't serving first, then the highest
+ordinals, and keeps the rest: the serving replicas with the lowest ordinals,
+as many as it's short of. The status takes the lowest ordinals, up to the
+shortfall. That's the same set whenever the leaving replicas are all
+serving, which is the usual case for an app that was healthy before the
+drain. The council's state doesn't say which replicas serve, so when one
+isn't, the status can name a different replica than the pass keeps. The
+count is always right. An app that wants two, with one replacement placed and one not,
+has one replica `waiting` and one `moving`.
+
+A waiting replica gets its own list in `DrainStatus`, `waiting`, next to
+`moving`. Each entry carries the scheduler's reason as the enum, not as a
+sentence, and the app's required labels when the reason is that no node has
+them. Readers print it through one `Display` implementation, so `relish
+drain status` and `relish wtf` can't word it differently:
+
+```text
+  waiting  default/web replica 1: no node can take a replacement: no ready node has its required labels (zone=a)
+```
+
+The leader's drain observer records a decision the first time a replica
+shows up in the list, `placement.drain_waiting`, with the reason, the
+labels and the instances. It comes a tick or two after `started`, because
+the scheduler's verdict is written by the pass after the drain's cordon
+lands. `relish wtf` raises `drain-waiting`, a warning, while the drain is
+within its timeout: nothing will finish this drain except a change somewhere
+else.
+
+"The first time" is per replica, not per reason. If the scheduler's verdict
+changes while the replica waits (no room, then no label), that's the same
+wait and nothing more is said. A replica that starts moving and then waits
+again is a new wait, and so is a second replica of the app joining the list.
+
+We first meant to compute the reason per node, with the filter a cold move's
+target goes through (`reserved_move_fit`), which would name each node and
+what it lacks. That needs the scheduler's view of every node's labels and
+capacity. The status is a pure function of the council's state, and three
+callers rely on that: the API, the timeline's observer and the OS rollout.
+The API can ask the scheduling loop a question, as a move does for its
+target, but each question costs the loop a tick, and `relish drain` asks for
+the status every two seconds. So the status says what the council already
+holds, the scheduler's first constraint, and stays a pure function. Naming
+each node is a follow-up (#3237), if the one reason turns out not to be
+enough.
+
+What we didn't change is what such a drain does. `relish drain` still
+follows it to its timeout, since a node that gains the label lets it move.
+`--force` still doesn't stop the replica: `forced_stops` lists blocked
+workloads only. Whether it should is a policy question, so the messages
+stop offering `--force` for a drain that only waits, and offer what does
+end it: give another node what the reason names, or uncordon.
+
+We nearly did change one thing by accident. The OS rollout decides when a
+node may reboot from its own list of what the drain still waits for,
+`left_on` in `src/os/rollout.rs`, and that list read `moving`, `stopping`
+and the job fields by name. A pinned replica used to sit in `moving`, so
+the rollout waited for it and paused at the drain's timeout. Moved to
+`waiting`, it was in none of the fields `left_on` read, and the rollout
+would have rebooted the node at once with the replica still on it. Every
+test passed, because no test put a waiting replica in front of the rollout.
+The review found it by reading each consumer of `DrainStatus` against the
+new field. A match on an enum would have failed to compile; a struct's new
+field is silently ignored by every reader that doesn't name it. `left_on`
+now lists a waiting replica, and a test holds a waiting-only drain in front
+of the rollout until it stalls.
 
 ### Blocked and stopped at once
 
@@ -1874,7 +1987,9 @@ question: does this need a person to decide something?
 - A drain with blocked workloads does, because the drain never stops them
   and so never finishes. That's `drain-blocked`. A drain past its timeout
   does too: `drain-timed-out`. And a forced drain holds replicas stopped
-  until someone uncordons the node: `drain-forced-stops`.
+  until someone uncordons the node: `drain-forced-stops`. A drain whose
+  replica no other node can take joined them in 0.4.2 (`drain-waiting`,
+  "The replica with nowhere to go" above).
 
 The match in `check_cordons` is short because `DrainStatus` already carries
 the answer in its fields:
