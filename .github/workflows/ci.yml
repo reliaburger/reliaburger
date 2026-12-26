@@ -810,8 +810,14 @@ jobs:
         # times on cow-root runners, while runners with swap paged 1 to
         # 2.5 GB out and passed (#2622). So on device-mapper give-swap adds
         # zram, swap kept compressed in memory, which never touches the disk.
+        # Since #3239 it is zram on every runner: twice a swap file on
+        # /dev/root stalled the all-targets build (every task waiting on
+        # memory 89.58% and 72.46% of ten seconds, 23 and 26 Dec 2026) with
+        # 10.5 to 11.7 GB still available and the disk 72 to 82% "full" on
+        # io pressure. The paging waited on a disk the links were writing
+        # to, and the watcher stopped the build; zram pages at memory speed.
         run: |
-          scripts/ci/give-swap 8388608 /
+          scripts/ci/give-swap 8388608 zram
           free -h
           swapon --show
           df -h /

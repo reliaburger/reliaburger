@@ -747,7 +747,7 @@ Both privileged Linux jobs guard their hosted runner the way the 26.04 job
 learned to (#1943). The runner's own processes run at `oom_score_adj` -1000
 (`scripts/ci/protect-runner`) and every heavy step goes back under
 `choom -n 0`; swap is topped up to 8 GiB, with a swap file, or with zram
-where `/` is on device-mapper (`scripts/ci/give-swap`, #2622; the portable Linux coverage run asks for zram on any disk, since its `/` is the tighter budget, and mounts `target/` as zstd-compressed btrfs in a sparse file, `scripts/ci/compress-target`, since its per-test profiles are mostly zeros); and `scripts/ci/watch-runner` samples disk, memory,
+where `/` is on device-mapper (`scripts/ci/give-swap`, #2622; the 26.04 job asks for zram on any disk, since paging to its swap file stalled behind the build's own writes, #3239; the portable Linux coverage run asks for zram on any disk, since its `/` is the tighter budget, and mounts `target/` as zstd-compressed btrfs in a sparse file, `scripts/ci/compress-target`, since its per-test profiles are mostly zeros); and `scripts/ci/watch-runner` samples disk, memory,
 swap and memory stall every 5 s, stopping the build or the tests at a disk or
 memory floor or a held stall. Every heavy step has its own limit inside the
 job's, so a hang fails one step and the reports still run. The watcher writes

@@ -1149,16 +1149,23 @@ class LinuxNextTests(unittest.TestCase):
         inner = int(re.search(r"timeout --kill-after=1m (\d+)m", command).group(1))
         self.assertLessEqual(inner + 1, self.minutes(step) - 1)
 
-    def test_the_compile_gets_swap_before_the_tests_run_but_never_on_a_snapshot(self):
+    def test_the_compile_gets_swap_in_zram_before_the_tests_run(self):
         # With the runner shielded, #1943 showed up as a global OOM: on
         # 15 Nov rustc reached 10.6 GB resident building the lib tests while
         # rust-lld linked, and the kernel killed it (run 43715574887). On
         # 20 Nov a swap file on a dm-snapshot / froze the host for 34
         # minutes (run 44648854969), so give-swap refuses device-mapper.
-        swap = self.step("scripts/ci/give-swap 8388608 /")
+        # On /dev/root a swap file on / stalled the all-targets build past
+        # the watcher's limit twice (#3239: 89.58% on 23 Dec, run
+        # 51336116980; 72.46% on 26 Dec, run 51957337812) with 10.5 to
+        # 11.7 GB still available: io "full" pressure was 72 to 82%, so the
+        # paging waited on a disk the links were writing to. zram pages at
+        # memory speed, on every runner.
+        swap = self.step("scripts/ci/give-swap 8388608 zram\n")
         self.assertLess(swap, self.step("make test-linux"))
         self.assertNotIn("if: always()", self.steps[swap])
         self.assertNotIn("fallocate", self.steps[swap])
+        self.assertNotIn("scripts/ci/give-swap 8388608 /", self.steps[swap])
         self.assertIn("swapon --show", self.steps[swap])
 
     def test_the_watcher_stops_a_build_or_test_run_that_pages_or_fills_the_disk(self):
