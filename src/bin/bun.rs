@@ -2170,12 +2170,26 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         );
     }
 
-    // Scheduled volume snapshots ([storage.snapshots], Phase 12 E3).
+    // Scheduled volume snapshots ([storage.snapshots], Phase 12 E3). Their
+    // archives are sealed with the master key, for this cluster (#2115).
     if config.storage.snapshots.interval_secs > 0 {
+        let seal = api_council
+            .as_ref()
+            .and_then(|council| council.wrapping_ikm().copied())
+            .zip(api_identity.as_ref())
+            .map(
+                |(master_key, identity)| reliaburger::grill::archive::ArchiveSeal {
+                    master_key,
+                    cluster: reliaburger::grill::archive::cluster_identity(
+                        &identity.snapshot().root_ca_der,
+                    ),
+                },
+            );
         tokio::spawn(reliaburger::bun::snapshot_worker::run_snapshot_loop(
             config.storage.volumes.clone(),
             config.storage.snapshots.clone(),
             node_name.clone(),
+            seal,
             shutdown.clone(),
         ));
     }

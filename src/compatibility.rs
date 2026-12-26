@@ -605,6 +605,11 @@ pub struct Compatibility {
 /// `relish` or leader can't read a 0.4.1 Bun's answer, which has no
 /// `waiting` (a follower relays the leader's bytes unread); this bump keeps
 /// the two out of one cluster.
+/// Sealed volume archives (#2115): archive manifest schema 2 and the
+/// sealed archive envelope live in the object store, not in the wire or
+/// state formats, and carry their own versions (`MANIFEST_SCHEMA` and
+/// `SEAL_VERSION` in `grill::archive`), which a restore checks by name.
+/// Archives are how data crosses releases, so they need no bump here.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

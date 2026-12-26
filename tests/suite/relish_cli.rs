@@ -2147,3 +2147,83 @@ fn exec_under_output_json_refuses_a_session_as_a_usage_error() {
         assert_eq!(output.status.code(), Some(2), "{flags:?}: {output:?}");
     }
 }
+
+/// #2115: `relish snapshot list --from` reads an object store directly,
+/// with no master key and no running cluster, and lists what every node
+/// uploaded for the app, newest first, in JSON.
+#[tokio::test]
+async fn snapshot_list_from_reads_archives_without_a_cluster_or_key() {
+    use reliaburger::grill::snapshot::{SNAPSHOT_META_SCHEMA, SnapshotManager, SnapshotMeta};
+    use std::time::{Duration, SystemTime};
+
+    let destination = tempfile::tempdir().unwrap();
+    let url = format!("file://{}", destination.path().display());
+    for (node, secs) in [("node-a", 1_000), ("node-b", 2_000)] {
+        let volumes = tempfile::tempdir().unwrap();
+        let meta = SnapshotMeta {
+            schema: SNAPSHOT_META_SCHEMA,
+            namespace: "default".to_string(),
+            app: "db".to_string(),
+            volume_path: "/data".to_string(),
+            name: secs.to_string(),
+            created_at: SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
+            size_bytes: 0,
+            exports: Vec::new(),
+        };
+        let snapshots = SnapshotManager::new(volumes.path());
+        let dir = snapshots.snapshot_path(&meta);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("state"), node).unwrap();
+        snapshots.write_meta(&dir, &meta).unwrap();
+        let uploader = reliaburger::bun::snapshot_worker::SnapshotUploader::from_url(
+            &url,
+            node,
+            Duration::from_secs(60),
+            reliaburger::grill::archive::ArchiveSeal {
+                master_key: [5; 32],
+                cluster: "sha256:suite".to_string(),
+            },
+        )
+        .unwrap();
+        let report = reliaburger::bun::snapshot_worker::snapshot_tick(
+            volumes.path(),
+            7,
+            Some(&uploader),
+            SystemTime::now(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(report.uploaded, 1, "{:?}", report.errors);
+    }
+
+    let output = run(&["snapshot", "list", "db", "--from", &url, "-o", "json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = rows.as_array().unwrap();
+    let nodes: Vec<&str> = rows
+        .iter()
+        .map(|row| row["node"].as_str().unwrap())
+        .collect();
+    assert_eq!(nodes, ["node-b", "node-a"]);
+    assert_eq!(rows[0]["cluster"], "sha256:suite");
+    assert_eq!(rows[0]["created_at"], "1970-01-01T00:33:20Z");
+    assert!(
+        rows[0]["manifest"]
+            .as_str()
+            .unwrap()
+            .contains("/manifests/")
+    );
+    assert!(rows[0].get("error").is_none());
+
+    let human = run(&["snapshot", "list", "db", "--from", &url]);
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("node-b") && text.contains("node-a"), "{text}");
+
+    let empty = run(&["snapshot", "list", "web", "--from", &url]);
+    assert!(empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stdout).contains("no archives for default/web"));
+}

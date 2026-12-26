@@ -5835,6 +5835,125 @@ pub async fn snapshot_list(
     Ok(())
 }
 
+/// One row of `relish snapshot list --from`: an archive in the object
+/// store, or a manifest there that can't be read, and why.
+#[derive(Debug, serde::Serialize)]
+struct ArchiveListing {
+    /// The manifest's object key: what a restore names.
+    manifest: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    volume_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cluster: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    written_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<ArchiveListingError>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct ArchiveListingError {
+    code: &'static str,
+    message: String,
+}
+
+/// List the archives an object store holds for `namespace/app`, from every
+/// node, newest first (#2115). Reads manifests only, so it needs no master
+/// key and no running cluster, as `relish council backups` doesn't.
+pub async fn snapshot_list_from(
+    app: &str,
+    namespace: &str,
+    from: &str,
+    output: OutputFormat,
+) -> Result<(), RelishError> {
+    let store = crate::grill::archive::ArchiveStore::from_url(from)
+        .map_err(|e| RelishError::Recovery(e.to_string()))?;
+    let listed = store
+        .list(namespace, app)
+        .await
+        .map_err(|e| RelishError::Recovery(e.to_string()))?;
+    let rows: Vec<ArchiveListing> = listed
+        .into_iter()
+        .map(|listed| match listed.manifest {
+            Ok(manifest) => ArchiveListing {
+                manifest: listed.manifest_key,
+                created_at: rfc3339(
+                    manifest
+                        .created_at
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs(),
+                ),
+                node: Some(manifest.node),
+                volume_path: Some(manifest.volume_path),
+                snapshot: Some(manifest.snapshot),
+                archive_bytes: Some(manifest.archive_bytes),
+                cluster: Some(manifest.cluster),
+                written_by: Some(manifest.written_by),
+                error: None,
+            },
+            Err(e) => ArchiveListing {
+                manifest: listed.manifest_key,
+                created_at: None,
+                node: None,
+                volume_path: None,
+                snapshot: None,
+                archive_bytes: None,
+                cluster: None,
+                written_by: None,
+                error: Some(ArchiveListingError {
+                    code: e.code(),
+                    message: e.to_string(),
+                }),
+            },
+        })
+        .collect();
+    match output {
+        OutputFormat::Human => {}
+        OutputFormat::Json => {
+            let json = serde_json::to_string_pretty(&rows).map_err(RelishError::SerialiseJson)?;
+            println!("{json}");
+            return Ok(());
+        }
+        OutputFormat::Yaml => {
+            let yaml = yaml_serde::to_string(&rows).map_err(RelishError::SerialiseYaml)?;
+            print!("{yaml}");
+            return Ok(());
+        }
+    }
+    if rows.is_empty() {
+        println!("no archives for {namespace}/{app} at {from}");
+        return Ok(());
+    }
+    println!(
+        "{:<20} {:<12} {:<12} {:<16} {:>12}  MANIFEST",
+        "TAKEN (UTC)", "NODE", "VOLUME", "SNAPSHOT", "SIZE"
+    );
+    for row in &rows {
+        match &row.error {
+            None => println!(
+                "{:<20} {:<12} {:<12} {:<16} {:>12}  {}",
+                row.created_at.as_deref().unwrap_or("-"),
+                row.node.as_deref().unwrap_or("-"),
+                row.volume_path.as_deref().unwrap_or("-"),
+                row.snapshot.as_deref().unwrap_or("-"),
+                row.archive_bytes.unwrap_or(0),
+                row.manifest,
+            ),
+            Some(error) => println!("unreadable: {}", error.message),
+        }
+    }
+    Ok(())
+}
+
 /// Restore a snapshot over its live volume (stop the app first).
 /// `volume` picks between volumes that share the snapshot name.
 pub async fn snapshot_restore(

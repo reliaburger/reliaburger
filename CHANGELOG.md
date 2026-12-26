@@ -18,15 +18,18 @@ Not released yet: this is what the train carries.
 ### Upgrading
 
 - 0.4.2 moves the wire protocol from 65 to 66 (66/81), so a 0.4.1 cluster can't roll onto it in place: nodes refuse 65 peers. Start a fresh cluster and carry your configuration over with `relish cluster export` and `relish cluster import`, as [upgrading from 0.4.1](docs/releasing.md#upgrading-from-041) describes. A cluster on a `release-0-4-2` nightly from before this change needs a fresh cluster too ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
+- Volume archives are sealed with the cluster master key: a node with `[storage.snapshots] upload_url` and no `[security] master_key_path` still snapshots, but uploads nothing and says so at start. Archives are named `sha256-<digest>.tar.gz.sealed`, and archives from 0.4.1 and earlier (manifest schema 1) are listed as unreadable; unpack those by hand with `tar -xzf` ([#2115](https://github.com/reliaburger/reliaburger/issues/2115)).
 
 ### Added
 
+- `relish snapshot list APP --from URL` lists the volume archives an object store holds for an app, from every node, newest first, reading only their manifests: no master key or running cluster needed ([#2115](https://github.com/reliaburger/reliaburger/issues/2115)).
+- Volume archive manifests are schema 2: the cluster that sealed the archive, the release that wrote it, the volume's backend, size and container user, and the file properties the archive keeps and drops. A reader refuses a manifest, an archive from another cluster, a missing, truncated or corrupted archive, and one sealed under another master key, each with its own reason ([#2115](https://github.com/reliaburger/reliaburger/issues/2115)).
 - `relish drain status -o json` and `GET /v1/nodes/{node}/drain` gain `waiting`: the replicas the drain would move that no other node can take, each with its `app`, `ordinal`, the scheduler's `reason` and, when labels are the reason, the app's `required` labels ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
 - `relish wtf` reports a drain with a waiting replica as the `drain-waiting` finding, and the timeline records it once per wait as the `placement.drain_waiting` decision ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
 
 ### Changed
 
-- Nothing yet.
+- Volume archives keep hardlinks as links and a volume root's owner and mode, and leave out sockets, FIFOs and device nodes instead of failing the export on a socket. Extended attributes and ACLs are still not kept; each manifest says so ([#2115](https://github.com/reliaburger/reliaburger/issues/2115)).
 
 ### Fixed
 
