@@ -1,0 +1,10 @@
+20261224T185348-settle-15: now leak-runc rb-7412693a9849-1: default__soak-identity-0 has no instance
+20261224T185348-settle-15: now leak-runc rb-7412693a9849-1: soak-callers__soak-net-allowed-0 has no instance
+20261224T185348-settle-15: now leak-netns rb-7412693a9849-1: rb-default__soak-identity-0 has no instance
+20261224T185348-settle-15: now leak-netns rb-7412693a9849-1: rb-soak-callers__soak-net-allowed-0 has no instance
+20261224T185348-settle-15: now leak-lease rb-7412693a9849-1: default__soak-identity-0 has no instance
+20261224T185348-settle-15: now leak-lease rb-7412693a9849-1: soak-callers__soak-net-allowed-0 has no instance
+20261224T185348-settle-15: now leak-veth rb-7412693a9849-1: veth-46aa315984 has no instance
+20261224T185348-settle-15: now leak-veth rb-7412693a9849-1: veth-da653ab6be has no instance
+20261224T192115-heavy-112: recorded leak-veth rb-7412693a9849-3: 15 present, at most 14 expected
+1 recorded leak failure(s) in 1 snapshot(s); the checker now finds 0 in those snapshots

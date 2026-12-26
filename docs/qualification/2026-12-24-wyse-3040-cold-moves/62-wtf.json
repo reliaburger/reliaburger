@@ -1,0 +1,109 @@
+{
+  "schema_version": 1,
+  "cluster_name": "wyse",
+  "collected_at": 1798148616,
+  "node_count": 3,
+  "critical": [],
+  "warnings": [
+    {
+      "id": "volume-orphaned",
+      "title": "volume /data of default/xt-ledger on node wyse-1 belongs to no app (32.0 KiB)",
+      "details": [
+        "default/xt-ledger was deleted",
+        "it holds 32768 bytes on wyse-1, which nothing frees until it's removed"
+      ],
+      "suggestion": "if nothing needs its data, remove it with `relish volumes delete xt-ledger /data -n default --node wyse-1`; that can't be undone, so copy or snapshot anything you want first",
+      "correlated_events": [],
+      "affected_resource": "node.wyse-1"
+    }
+  ],
+  "unknown": [],
+  "ok": [
+    {
+      "id": "alerts",
+      "description": "no relevant alerts are firing"
+    },
+    {
+      "id": "backups",
+      "description": "council backups aren't configured; see manual 12 (operations, \"Backing up the council\")"
+    },
+    {
+      "id": "builds",
+      "description": "all 3 nodes run bun v0.4.0 (c674a95), sha256 0feaaa572020"
+    },
+    {
+      "id": "certificates",
+      "description": "all observed certificates are currently valid with healthy automatic rotation"
+    },
+    {
+      "id": "cordons",
+      "description": "node wyse-3 is drained and stays cordoned (started by bare-metal-admin at 2026-12-24T21:42:04Z): do the maintenance, then `relish uncordon wyse-3`"
+    },
+    {
+      "id": "council",
+      "description": "council quorum healthy (3/3)"
+    },
+    {
+      "id": "cpu-throttling",
+      "description": "no application was throttled in 25% or more of its CPU periods for 15 m"
+    },
+    {
+      "id": "crashloops",
+      "description": "no instance restarted three times in 15 minutes (caveat: restart history is held in node-local, bounded, non-durable event rings)"
+    },
+    {
+      "id": "deploys",
+      "description": "no deploy has been active for more than 15 minutes (caveat: terminal deploy history is bounded and process-local; operation targets do not yet carry image versions)"
+    },
+    {
+      "id": "disks",
+      "description": "all observed storage domains are below 85% usage"
+    },
+    {
+      "id": "environment",
+      "description": "no RELIABURGER_* variable overrides the saved context"
+    },
+    {
+      "id": "faults",
+      "description": "no active Smoker faults"
+    },
+    {
+      "id": "namespace-isolation",
+      "description": "one namespace in use; nothing to keep apart"
+    },
+    {
+      "id": "nodes",
+      "description": "all 3 nodes alive and answering"
+    },
+    {
+      "id": "orphaned-workloads",
+      "description": "no node holds a host workload it couldn't stop after its owner died (caveat: refusals are held in node-local, bounded, non-durable event rings)"
+    },
+    {
+      "id": "os",
+      "description": "all 3 appliances run OS 2026.52.860"
+    },
+    {
+      "id": "registry",
+      "description": "Pickle is reachable and its known layers meet the redundancy target"
+    },
+    {
+      "id": "replicas",
+      "description": "every app runs its desired replicas"
+    },
+    {
+      "id": "services",
+      "description": "all deployed services have a healthy backend"
+    },
+    {
+      "id": "tokens",
+      "description": "no API token expires within 14 days, and no admin token is past 90 days"
+    }
+  ],
+  "summary": {
+    "critical_count": 0,
+    "warning_count": 1,
+    "unknown_count": 0,
+    "ok_count": 20
+  }
+}

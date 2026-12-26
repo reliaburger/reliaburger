@@ -8,7 +8,7 @@ Reliaburger brings deployment, a registry, ingress and incident diagnosis into o
 
 ## The verdict
 
-**Which Reliaburger.** Installation examples and capability comparisons both describe the [0.4.0 release](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.0), re-checked on 18 December 2026; it's the release the public installer installs, and the [changelog](https://github.com/reliaburger/reliaburger/blob/main/CHANGELOG.md) says what changed in each release. [Deployment contract](https://github.com/reliaburger/reliaburger/blob/v0.4.0/docs/manual/01_deploy-an-app.md#rolling-deploys) · [Compatibility policy](https://github.com/reliaburger/reliaburger/blob/v0.4.0/docs/releasing.md#compatibility-before-100).
+**Which Reliaburger.** Installation examples and capability comparisons both describe the [0.4.0 release](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.0), re-checked on 18 December 2026; the public installer now fetches 0.4.1, and the [changelog](https://github.com/reliaburger/reliaburger/blob/main/CHANGELOG.md) says what changed in each release. [Deployment contract](https://github.com/reliaburger/reliaburger/blob/v0.4.0/docs/manual/01_deploy-an-app.md#rolling-deploys) · [Compatibility policy](https://github.com/reliaburger/reliaburger/blob/v0.4.0/docs/releasing.md#compatibility-before-100).
 
 ### Where Reliaburger leads
 

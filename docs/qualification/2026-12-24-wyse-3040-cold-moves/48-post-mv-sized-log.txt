@@ -1,0 +1,788 @@
+[default__mv-sized-0@wyse-2] start wyse-2 2026-12-24T21:36:02Z have 0
+[default__mv-sized-0@wyse-2] /bin/sh: can't open /data/ledger: no such file
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 1
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 2
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 3
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 4
+[default__mv-sized-0@wyse-2] ack 5
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 6
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 7
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 8
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 9
+[default__mv-sized-0@wyse-2] ack 10
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 11
+[default__mv-sized-0@wyse-2] ack 12
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 13
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 14
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 15
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 16
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 17
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 18
+[default__mv-sized-0@wyse-2] ack 19
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 20
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 21
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 22
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 23
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 24
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 25
+[default__mv-sized-0@wyse-2] ack 26
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 27
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 28
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 29
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 30
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 31
+[default__mv-sized-0@wyse-2] ack 32
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 33
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 34
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 35
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 36
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 37
+[default__mv-sized-0@wyse-2] ack 38
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 39
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 40
+[default__mv-sized-0@wyse-2] ack 41
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 42
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 43
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 44
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 45
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 46
+[default__mv-sized-0@wyse-2] ack 47
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 48
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 49
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 50
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 51
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 52
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 53
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 54
+[default__mv-sized-0@wyse-2] ack 55
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 56
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 57
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 58
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 59
+[default__mv-sized-0@wyse-2] ack 60
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 61
+[default__mv-sized-0@wyse-2] ack 62
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 63
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 64
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 65
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 66
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 67
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 68
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 69
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 70
+[default__mv-sized-0@wyse-2] ack 71
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 72
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 73
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 74
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 75
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 76
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 77
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 78
+[default__mv-sized-0@wyse-2] ack 79
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 80
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 81
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 82
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 83
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 84
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 85
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 86
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 87
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 88
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 89
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 90
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 91
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 92
+[default__mv-sized-0@wyse-2] ack 93
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 94
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 95
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 96
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 97
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 98
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 99
+[default__mv-sized-0@wyse-2] ack 100
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 101
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 102
+[default__mv-sized-0@wyse-2] ack 103
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 104
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 105
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 106
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 107
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 108
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 109
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 110
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 111
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 112
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 113
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 114
+[default__mv-sized-0@wyse-2] ack 115
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 116
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 117
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 118
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 119
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 120
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 121
+[default__mv-sized-0@wyse-2] ack 122
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 123
+[default__mv-sized-0@wyse-2] ack 124
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 125
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 126
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 127
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 128
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 129
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 130
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 131
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 132
+[default__mv-sized-0@wyse-2] ack 133
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 134
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 135
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 136
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 137
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 138
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 139
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 140
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 141
+[default__mv-sized-0@wyse-2] ack 142
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 143
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 144
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] sync: ignoring all arguments
+[default__mv-sized-0@wyse-2] ack 145
+[default__mv-sized-0@wyse-2] pre_stop wyse-2 2026-12-24T21:38:41Z
+[default__mv-sized-0@wyse-2] signal wyse-2 2026-12-24T21:38:41Z at 145
+[default__mv-sized-0@wyse-3] start wyse-3 2026-12-24T21:38:50Z have 145
+[default__mv-sized-0@wyse-3] ack 146
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 147
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 148
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 149
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 150
+[default__mv-sized-0@wyse-3] ack 151
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 152
+[default__mv-sized-0@wyse-3] ack 153
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 154
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 155
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 156
+[default__mv-sized-0@wyse-3] ack 157
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 158
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 159
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 160
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 161
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 162
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 163
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 164
+[default__mv-sized-0@wyse-3] ack 165
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 166
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 167
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 168
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 169
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 170
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 171
+[default__mv-sized-0@wyse-3] ack 172
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 173
+[default__mv-sized-0@wyse-3] ack 174
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 175
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 176
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 177
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 178
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 179
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 180
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 181
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 182
+[default__mv-sized-0@wyse-3] ack 183
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 184
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 185
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 186
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 187
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 188
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 189
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 190
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 191
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 192
+[default__mv-sized-0@wyse-3] ack 193
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 194
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 195
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 196
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 197
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 198
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 199
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 200
+[default__mv-sized-0@wyse-3] ack 201
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 202
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 203
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 204
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 205
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 206
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 207
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 208
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 209
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 210
+[default__mv-sized-0@wyse-3] ack 211
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 212
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 213
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 214
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 215
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 216
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 217
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 218
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 219
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 220
+[default__mv-sized-0@wyse-3] ack 221
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 222
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 223
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 224
+[default__mv-sized-0@wyse-3] ack 225
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 226
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 227
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 228
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 229
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 230
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 231
+[default__mv-sized-0@wyse-3] ack 232
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 233
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 234
+[default__mv-sized-0@wyse-3] ack 235
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 236
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 237
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 238
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 239
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 240
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 241
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 242
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 243
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 244
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 245
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 246
+[default__mv-sized-0@wyse-3] ack 247
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 248
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 249
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 250
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 251
+[default__mv-sized-0@wyse-3] ack 252
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 253
+[default__mv-sized-0@wyse-3] ack 254
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 255
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 256
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 257
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 258
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 259
+[default__mv-sized-0@wyse-3] ack 260
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 261
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 262
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 263
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 264
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 265
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 266
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 267
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 268
+[default__mv-sized-0@wyse-3] ack 269
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 270
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 271
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 272
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 273
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 274
+[default__mv-sized-0@wyse-3] ack 275
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 276
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 277
+[default__mv-sized-0@wyse-3] ack 278
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 279
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 280
+[default__mv-sized-0@wyse-3] ack 281
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 282
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 283
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 284
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 285
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 286
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 287
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 288
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 289
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 290
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 291
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 292
+[default__mv-sized-0@wyse-3] ack 293
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 294
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 295
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 296
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 297
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 298
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 299
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 300
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 301
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 302
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 303
+[default__mv-sized-0@wyse-3] ack 304
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 305
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 306
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 307
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 308
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 309
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 310
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 311
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 312
+[default__mv-sized-0@wyse-3] ack 313
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 314
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 315
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 316
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 317
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 318
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 319
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 320
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 321
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 322
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 323
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 324
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 325
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] ack 326
+[default__mv-sized-0@wyse-3] sync: ignoring all arguments
+[default__mv-sized-0@wyse-3] pre_stop wyse-3 2026-12-24T21:42:09Z
+[default__mv-sized-0@wyse-3] signal wyse-3 2026-12-24T21:42:09Z at 326
+[default__mv-sized-0@wyse-1] start wyse-1 2026-12-24T21:42:18Z have 326
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 327
+[default__mv-sized-0@wyse-1] ack 328
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 329
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 330
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 331
+[default__mv-sized-0@wyse-1] ack 332
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 333
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 334
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 335
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 336
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 337
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 338
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 339
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 340
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 341
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 342
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 343
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 344
+[default__mv-sized-0@wyse-1] ack 345
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 346
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 347
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 348
+[default__mv-sized-0@wyse-1] ack 349
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 350
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 351
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 352
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 353
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 354
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 355
+[default__mv-sized-0@wyse-1] ack 356
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 357
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 358
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 359
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 360
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 361
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 362
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 363
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 364
+[default__mv-sized-0@wyse-1] ack 365
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 366
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 367
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 368
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 369
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 370
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 371
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 372
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 373
+[default__mv-sized-0@wyse-1] ack 374
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 375
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 376
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 377
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 378
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 379
+[default__mv-sized-0@wyse-1] ack 380
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 381
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 382
+[default__mv-sized-0@wyse-1] ack 383
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 384
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 385
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 386
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 387
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 388
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments
+[default__mv-sized-0@wyse-1] ack 389
+[default__mv-sized-0@wyse-1] ack 390
+[default__mv-sized-0@wyse-1] sync: ignoring all arguments

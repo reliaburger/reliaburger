@@ -1,0 +1,47 @@
+{
+  "node": "wyse-3",
+  "phase": "draining",
+  "set_by": "bare-metal-admin",
+  "owner": {
+    "kind": "operator"
+  },
+  "started_at_unix_secs": 1798148524,
+  "deadline_unix_secs": 1798149124,
+  "force": false,
+  "move_volumes": true,
+  "moving": [
+    {
+      "app": {
+        "name": "mv-web",
+        "namespace": "default"
+      },
+      "ordinal": 0
+    }
+  ],
+  "moving_cold": [
+    {
+      "app": {
+        "name": "mv-sized",
+        "namespace": "default"
+      },
+      "ordinal": 0,
+      "move_id": 3,
+      "phase": "source-fenced",
+      "target": "wyse-1",
+      "since_unix_ms": 1798148531126,
+      "requested_by": "drain wyse-3",
+      "cause": {
+        "kind": "drain",
+        "node": "wyse-3"
+      },
+      "waiting": null
+    }
+  ],
+  "blocked": [],
+  "stopped": [],
+  "stays": [],
+  "jobs": [],
+  "stopping": [],
+  "job_chunks_running": [],
+  "awaiting_report": false
+}

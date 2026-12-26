@@ -1,0 +1,4 @@
+NAMESPACE      APP                  STATE      READY   RESTARTS NODES                    AGE
+default        mv-plain             running    1/1     0        wyse-2                   1m
+default        mv-sized             running    1/1     0        wyse-3                   3m
+default        mv-web               running    3/3     0        wyse-1,wyse-2,wyse-3     6m

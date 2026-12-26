@@ -1,0 +1,14 @@
+== wyse-1
+ID 256 gen 1221 top level 5 path var/lib/reliaburger/volumes/default/xt-ledger/data
+ID 257 gen 1478 top level 5 path var/lib/reliaburger/volumes/default/mv-plain/data
+Qgroupid    Referenced    Exclusive  Max referenced  Max exclusive   Path 
+0/256         44.00KiB     44.00KiB       100.00MiB           none   var/lib/reliaburger/volumes/default/xt-ledger/data
+0/257         24.00KiB     24.00KiB            none           none   var/lib/reliaburger/volumes/default/mv-plain/data
+== wyse-2
+ID 256 gen 235 top level 5 path var/lib/reliaburger/volumes/default/mv-sized/data.move-tombstone-m1-e0
+Qgroupid    Referenced    Exclusive  Max referenced  Max exclusive   Path 
+0/256         16.00KiB     16.00KiB       100.00MiB           none   var/lib/reliaburger/volumes/default/mv-sized/data.move-tombstone-m1-e0
+== wyse-3
+ID 256 gen 182 top level 5 path var/lib/reliaburger/volumes/default/mv-sized/data
+Qgroupid    Referenced    Exclusive  Max referenced  Max exclusive   Path 
+0/256         24.00KiB     24.00KiB       100.00MiB           none   var/lib/reliaburger/volumes/default/mv-sized/data

@@ -1,0 +1,19 @@
+== wyse-1
+volumes dir: .
+ID 256 gen 1221 top level 5 path var/lib/reliaburger/volumes/default/xt-ledger/data
+ID 257 gen 1364 top level 5 path var/lib/reliaburger/volumes/default/mv-plain/data
+Qgroupid    Referenced    Exclusive  Max referenced  Max exclusive   Path 
+--------    ----------    ---------  --------------  -------------   ---- 
+0/5          565.51MiB    565.51MiB            none           none   <toplevel>
+0/256         44.00KiB     44.00KiB       100.00MiB           none   var/lib/reliaburger/volumes/default/xt-ledger/data
+0/257         16.00KiB     16.00KiB            none           none   var/lib/reliaburger/volumes/default/mv-plain/data
+== wyse-2
+volumes dir: /var/lib/reliaburger/volumes/.identity
+ID 256 gen 222 top level 5 path var/lib/reliaburger/volumes/default/mv-sized/data
+Qgroupid    Referenced    Exclusive  Max referenced  Max exclusive   Path 
+--------    ----------    ---------  --------------  -------------   ---- 
+0/5          564.52MiB    564.52MiB            none           none   <toplevel>
+0/256         16.00KiB     16.00KiB       100.00MiB           none   var/lib/reliaburger/volumes/default/mv-sized/data
+== wyse-3
+volumes dir: .
+ERROR: can't list qgroups: quotas not enabled
