@@ -1,0 +1,11 @@
+2026-12-24T21:18:05Z
+relish os: warning: checking the OS channel against next/lab-signing-key.pub.pem instead of the release keys; use it only for builds you made yourself
+OS rollout os-2026.52.860-1798147086 to 2026.52.860: running
+
+NODE                 ROLE     FROM         PHASE
+wyse-2               council  2026.52.859  waiting
+wyse-3               council  2026.52.859  waiting
+wyse-1               council  2026.52.859  waiting
+
+Follow it with `relish os status`.
+2026-12-24T21:28:34Z (first os-status.log entry reading complete; the watcher polls every 5 s)

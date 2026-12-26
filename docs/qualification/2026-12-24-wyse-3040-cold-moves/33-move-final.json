@@ -1,0 +1,26 @@
+{
+  "id": 2,
+  "replica": {
+    "app": {
+      "name": "mv-plain",
+      "namespace": "default"
+    },
+    "ordinal": 0
+  },
+  "source": "wyse-1",
+  "target": "wyse-2",
+  "mode": "cold",
+  "epoch": 0,
+  "spec_fingerprint": "<hex>",
+  "phase": "completed",
+  "carries_volumes": true,
+  "volumes": [
+    "/data"
+  ],
+  "requested_by": "bare-metal-admin",
+  "cause": {
+    "kind": "operator"
+  },
+  "requested_at_unix_ms": 1798148435280,
+  "changed_at_unix_ms": 1798148453059
+}
