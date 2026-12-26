@@ -401,9 +401,18 @@ outdated` in its job summary.
 
 The source minimum is Rust 1.97 (`Cargo.toml`); CI checks the locked dependency
 graph and runs both feature configurations on 1.97.0. Native release jobs pin
-Rust 1.98.0 and build with `--locked`. To change this policy, update the manifest,
-workflow pins and installation docs together, then rerun minimum-compiler,
-native-build and upgrade qualification. A compiler change produces a new
+Rust 1.98.0 and build with `--locked`. The power-cut and reboot lanes of the
+[release gate](#the-release-gate)'s step 5 build the candidate in their VM
+with that same compiler:
+[`guest-rust-toolchain.sh`](../scripts/release/guest-rust-toolchain.sh) names
+it, and [`power-cut-vm.yaml`](../scripts/release/power-cut-vm.yaml) installs
+it ([#3201](https://github.com/reliaburger/reliaburger/issues/3201)). To
+change this policy, update the manifest, workflow pins, those two files and
+the installation docs together, then rerun minimum-compiler, native-build and
+upgrade qualification. `GuestBuildToolchainTests` in
+`scripts/release/test_power_cut_reboot.py` fails while the guest's compiler
+differs from the one `build.yml`'s `build-binaries` job pins. A compiler
+change produces a new
 candidate and new checksums; never replace an existing release's binaries.
 The compiler pin does not promise identical bytes across different linkers or
 host operating systems.
@@ -2494,7 +2503,30 @@ the real `curl … | sh` install against it on every host we advertise.
    unless both checkers were armed for at least 60 minutes on every node,
    with one unbroken window of at least 30 (maintainer decision, 20 October
    2026, [#1062](https://github.com/reliaburger/reliaburger/issues/1062)).
-   Fast and custom runs record their exposure without gating on it. Each
+   Fast and custom runs record their exposure without gating on it. Before
+   the tail starts, the harness spreads the apps back out
+   ([#3223](https://github.com/reliaburger/reliaburger/issues/3223)).
+   Nothing moves a replica back when a node returns, so the faults can leave
+   most apps on one node: the 0.4.1 rehearsal's whole-cluster stop and start
+   left 33, 13 and 15 replicas on nodes 1 to 3, and node 1's 2 GiB VM held
+   the 85% memory alert for the whole tail. `soak_rebalance.py` plans moves
+   from the council's placements that bring every node down to
+   ceil(movable / 3) plus the replicas it holds that can't move: apps with a
+   managed volume, apps with a replica on every node (daemons among them)
+   and apps the scheduler is busy with. The harness runs them with `relish
+   move`, one at a time, each waited for, in a fault window, then settles
+   the cluster. A refused or failed move is logged as a
+   `quiet-rebalance:move` event and skipped, the whole step stops after 20
+   minutes, and the tail's checks judge whatever spread it reached. A move
+   that ends `recovery-required` is logged and left for a person to resolve
+   with `relish move resolve`; the harness never resolves or retries it. If
+   the cluster doesn't settle within 10 minutes of the moves, that's a
+   finding on probation, not a settle failure: a failure of class
+   `probation`, a `quiet-rebalance:settle` event and a clause in the record's
+   line, and the tail starts anyway (maintainer decision, 25 December 2026).
+   The record's leak-checker section says what moved, what was left for a
+   person and whether the cluster settled
+   (`quiet-rebalance/` in the evidence keeps each round's plan). Each
    heavy check also reports Bun's anonymous and file-backed RSS
    (`rss_anon_kb`, `rss_file_kb` in the record's resource trends), so heap
    growth isn't mistaken for mapped files
@@ -3070,7 +3102,12 @@ the real `curl … | sh` install against it on every host we advertise.
    [`power-cut-vm.yaml`](../scripts/release/power-cut-vm.yaml) (4 vCPUs,
    6 GiB of memory, 6 GiB of swap, and only that
    checkout mounted, read-only), and checks all of that from inside the guest
-   before any lane runs. Each lane builds its test binary in the guest and
+   before any lane runs. Each lane builds its test binary in the guest with
+   the compiler release builds pin (the [compiler baseline](#compiler-baseline),
+   which [`guest-rust-toolchain.sh`](../scripts/release/guest-rust-toolchain.sh)
+   selects and installs if the VM lacks it), never with rustup's `stable` of
+   the day, and prints `rustc --version` and `cargo --version` into its build
+   log ([#3201](https://github.com/reliaburger/reliaburger/issues/3201)). It
    links it with rustup's rust-lld
    ([`guest-rust-lld.sh`](../scripts/release/guest-rust-lld.sh)): GNU ld
    needs more memory to link `bun` than this guest has, swap included

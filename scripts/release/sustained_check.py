@@ -1894,9 +1894,10 @@ def record_exposure(state, node, changed, armed, now):
         entry["last"] = now
 
 
-def exposure_lines(state, gated):
+def exposure_lines(state, gated, rebalance=None):
     """The record's table of armed time per node and leak checker; a final
-    tier gates on it, other tiers record it."""
+    tier gates on it, other tiers record it. `rebalance` is the harness's
+    line for the moves it made before the quiet tail (#3223)."""
     short = set(exposure_shortfalls(state))
     lines = [f"## Leak-checker exposure ({'gated' if gated else 'recorded, not gated'})", "",
              "How long each leak checker could judge each node's Bun. `leak-rss` arms at its warm sample: "
@@ -1922,6 +1923,8 @@ def exposure_lines(state, gated):
             into = resources["rss_warm_at"] - resources["started"]
             lines.append(f"- {node}: the last Bun process's `leak-rss` warm sample was {resources['rss_warm_kb']:,} kB, "
                          f"{into // 3600}:{into % 3600 // 60:02d} h:mm in.")
+    if rebalance:
+        lines.append(f"- {rebalance}")
     return lines + [""]
 
 
@@ -2896,7 +2899,7 @@ def render(evidence, record):
         lines.append(f"- Last observed progress: {', '.join(f'{key} {value}' for key, value in sorted(progress.items()))}")
     lines.append("")
     lines += history_lines
-    lines += exposure_lines(state, final_tier)
+    lines += exposure_lines(state, final_tier, metadata.get("quiet_rebalance"))
     lines += ["## Resource trends", "", "| Node | Measure | First | Last | Max |", "|---|---|---|---|---|"]
     for node, trend in sorted(state.get("trends", {}).items()):
         for measure, entry in sorted(trend.items()):
