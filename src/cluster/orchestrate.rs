@@ -733,6 +733,30 @@ pub fn spawn_leader_scheduler(
                         let _ = request.response.send(fit);
                         continue 'tick;
                     }
+                    Some(super::capacity::SchedulerRequest::Resilience(request)) => {
+                        // Copied out of the watch in one statement: never
+                        // hold its borrow (CLAUDE.md, #1273).
+                        let voters = council_voters(&council.metrics().borrow());
+                        let stale = stale_for_assessment(&members, &pass_members, &cache);
+                        let desired = desired.clone();
+                        let pass_members = pass_members.clone();
+                        // One what-if pass per node and failure domain is
+                        // CPU work, so it runs off the runtime and this tick
+                        // goes on to the next.
+                        tokio::task::spawn_blocking(move || {
+                            let assessment =
+                                super::resilience::assess(&super::resilience::ClusterView {
+                                    cache: &cache,
+                                    desired: &desired,
+                                    members: &pass_members,
+                                    dns_required,
+                                    voters: &voters,
+                                    stale,
+                                });
+                            let _ = request.response.send(assessment);
+                        });
+                        continue 'tick;
+                    }
                     Some(super::capacity::SchedulerRequest::Admit(request)) => Some(*request),
                     None => None,
                 };
@@ -3296,6 +3320,44 @@ fn nodes_in_state(members: &[MembershipSnapshot], state: NodeState) -> HashSet<N
         .collect()
 }
 
+/// The council's voters by node name, from its Raft metrics.
+fn council_voters(
+    metrics: &openraft::RaftMetrics<u64, crate::council::types::CouncilNodeInfo>,
+) -> BTreeSet<String> {
+    let membership = metrics.membership_config.membership();
+    membership
+        .voter_ids()
+        .filter_map(|id| membership.get_node(&id).map(|info| info.name.clone()))
+        .collect()
+}
+
+/// The members a resilience assessment (#631) has no fresh evidence from,
+/// each with why: not alive in gossip, alive with no fresh capacity report,
+/// or not yet heard from. Any one makes the assessment unknown.
+fn stale_for_assessment(
+    members: &[MembershipSnapshot],
+    pass: &PassMembers,
+    cache: &ClusterStateCache,
+) -> Vec<String> {
+    let mut stale: Vec<String> = members
+        .iter()
+        .filter_map(|member| {
+            let node = &member.node_id;
+            if member.state != NodeState::Alive {
+                Some(format!("{node} is {}", member.state))
+            } else if cache.get_node(node).is_none() || pass.lapsed.contains(node) {
+                Some(format!("{node} has no fresh report"))
+            } else if pass.unheard.contains(node) {
+                Some(format!("{node} hasn't said it's ready yet"))
+            } else {
+                None
+            }
+        })
+        .collect();
+    stale.sort();
+    stale
+}
+
 /// Live nodes whose state report is fresh but whose readiness or capability
 /// report this leader hasn't received yet, or whose readiness says they are
 /// still starting (see [`still_starting`]). The three reports travel
@@ -4943,6 +5005,7 @@ fn node_share_spec(assignment: &NodeAssignment) -> AppSpec {
     spec.ordinals = Some(assignment.ordinals.clone());
     spec.owner = None;
     spec.provenance = None;
+    spec.clear_resilience_goals();
     spec
 }
 
@@ -6178,6 +6241,22 @@ mod tests {
             ordinals: vec![0],
             spec: spec_from_toml(toml),
         }
+    }
+
+    /// #631: a node's share of an app leaves its resilience goals out, so
+    /// declaring a goal changes no node's fingerprint and redeploys nothing.
+    #[test]
+    fn a_nodes_share_leaves_the_resilience_goals_out() {
+        let plain = assigned("web", "default", "[app.web]\nimage = \"app:v1\"");
+        let goal = assigned(
+            "web",
+            "default",
+            "[app.web]\nimage = \"app:v1\"\n[app.web.placement]\nsurvive_node_loss = true\nspread_across = \"zone\"",
+        );
+        assert_eq!(
+            serde_json::to_string(&node_share_spec(&plain)).unwrap(),
+            serde_json::to_string(&node_share_spec(&goal)).unwrap()
+        );
     }
 
     fn deployed_app(config: &Config) -> String {
@@ -8862,6 +8941,38 @@ image = "web:v1"
                 }],
             },
         }
+    }
+
+    /// #631: the assessment is unknown while any member's evidence is
+    /// missing or stale, and the reason names each one: a suspect node, an
+    /// alive one with no fresh report, and one not heard from yet.
+    #[test]
+    fn an_assessment_names_every_member_it_has_no_fresh_evidence_from() {
+        let mut suspect = member("n3", 9003);
+        suspect.state = NodeState::Suspect;
+        let members = vec![
+            member("n1", 9001),
+            member("n2", 9002),
+            suspect,
+            member("n4", 9004),
+        ];
+        let mut cache = ClusterStateCache::new();
+        for name in ["n1", "n4"] {
+            cache.set_node(sched_node(name, 1000, BTreeMap::new()));
+        }
+        let pass = PassMembers {
+            unheard: HashSet::from([NodeId::new("n4")]),
+            ..PassMembers::default()
+        };
+        assert_eq!(
+            stale_for_assessment(&members, &pass, &cache),
+            [
+                "n2 has no fresh report",
+                "n3 is suspect",
+                "n4 hasn't said it's ready yet"
+            ]
+        );
+        assert!(stale_for_assessment(&members[..1], &pass, &cache).is_empty());
     }
 
     #[test]

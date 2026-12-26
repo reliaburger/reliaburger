@@ -309,6 +309,9 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(Post, "/v1/addresses/{name}/delete", Admin, Cluster(ADMIN)),
     route(Post, "/v1/addresses/renew", System),
     route(Post, "/v1/addresses/release", System),
+    // The resilience assessment (#631): a read, but it names every app and
+    // node, so the handler refuses a namespace-scoped token.
+    route(Get, "/v1/resilience", AnyToken),
     // Cold moves (#657): anyone may see them; asking for or cancelling one
     // moves a workload between nodes, an operator's call. Reports are a
     // node's own, under its service identity.

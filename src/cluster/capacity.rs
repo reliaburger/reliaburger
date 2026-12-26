@@ -100,6 +100,13 @@ pub enum MoveFitError {
     },
 }
 
+/// What losing a node would do to every app (#631), asked of the leader's
+/// scheduler, which alone holds the capacity and placement it's judged
+/// from.
+pub(crate) struct ResilienceRequest {
+    pub response: oneshot::Sender<crate::cluster::resilience::Assessment>,
+}
+
 /// What the API asks the leader's scheduling loop.
 pub(crate) enum SchedulerRequest {
     /// Admit one new app.
@@ -108,6 +115,8 @@ pub(crate) enum SchedulerRequest {
     Forecast(ForecastRequest),
     /// Check a move's target fits the replica.
     MoveFit(MoveFitRequest),
+    /// Assess what losing a node would do (#631).
+    Resilience(ResilienceRequest),
 }
 
 /// Build a bounded API-to-scheduler channel.
@@ -227,6 +236,41 @@ impl CapacityAdmission {
     }
 }
 
+impl CapacityAdmission {
+    /// Ask the live scheduling loop what losing a node would do to every
+    /// app (#631), within ten seconds. A forecast from what the nodes last
+    /// reported: nothing is reserved or committed. Like a forecast, it
+    /// answers "busy" at once when the channel is full, so repeated
+    /// questions can't crowd out admission.
+    pub async fn resilience(
+        &self,
+    ) -> Result<crate::cluster::resilience::Assessment, CapacityAdmissionError> {
+        let (response, receiver) = oneshot::channel();
+        self.sender
+            .try_send(SchedulerRequest::Resilience(ResilienceRequest { response }))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => CapacityAdmissionError::Unavailable(
+                    "the scheduler is busy; ask again in a moment".into(),
+                ),
+                mpsc::error::TrySendError::Closed(_) => {
+                    CapacityAdmissionError::Unavailable("scheduler stopped".into())
+                }
+            })?;
+        tokio::time::timeout(Duration::from_secs(10), receiver)
+            .await
+            .map_err(|_| {
+                CapacityAdmissionError::Unavailable("the scheduler didn't answer in 10s".into())
+            })?
+            .map_err(|_| {
+                CapacityAdmissionError::Unavailable(
+                    "the leader is still learning what runs where, or no node has reported its \
+                     capacity"
+                        .into(),
+                )
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,6 +359,42 @@ mod tests {
             admission.move_fit(&app, &target).await,
             Err(MoveFitError::Unavailable(_))
         ));
+        server.await.unwrap();
+    }
+
+    /// #631: an assessment the scheduler never answered is unavailable,
+    /// never an empty "nothing at risk", and one it answers comes back.
+    #[tokio::test]
+    async fn an_assessment_the_scheduler_never_answered_is_unavailable() {
+        let (admission, receiver) = admission_channel();
+        drop(receiver);
+        assert!(matches!(
+            admission.resilience().await,
+            Err(CapacityAdmissionError::Unavailable(_))
+        ));
+        let (admission, mut receiver) = admission_channel();
+        let server = tokio::spawn(async move {
+            drop(receiver.recv().await.unwrap());
+        });
+        assert!(matches!(
+            admission.resilience().await,
+            Err(CapacityAdmissionError::Unavailable(_))
+        ));
+        server.await.unwrap();
+
+        let (admission, mut receiver) = admission_channel();
+        let server = tokio::spawn(async move {
+            if let Some(SchedulerRequest::Resilience(request)) = receiver.recv().await {
+                let _ = request
+                    .response
+                    .send(crate::cluster::resilience::Assessment {
+                        unknown: Some("answered".into()),
+                        ..Default::default()
+                    });
+            }
+        });
+        let answered = admission.resilience().await.unwrap();
+        assert_eq!(answered.unknown.as_deref(), Some("answered"));
         server.await.unwrap();
     }
 }

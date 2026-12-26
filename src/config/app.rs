@@ -529,8 +529,8 @@ pub struct IngressSpec {
     pub max_request_body: Option<String>,
 }
 
-/// Placement constraints for scheduling.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Placement constraints for scheduling, and the app's resilience goals.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacementSpec {
     /// Hard constraints — app only schedules on nodes matching all labels.
@@ -544,6 +544,42 @@ pub struct PlacementSpec {
     /// (`"pack"`), among nodes running as few of the app's replicas (#2859).
     #[serde(default, skip_serializing_if = "PlacementStrategy::is_spread")]
     pub strategy: PlacementStrategy,
+    /// A resilience goal (#631): when any one node dies, the app keeps
+    /// serving and the surviving nodes can take replacements for what ran
+    /// there. `relish inspect` and `relish wtf` say whether it holds today.
+    /// It's a goal the assessment checks, never a constraint the scheduler
+    /// places by.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub survive_node_loss: bool,
+    /// A resilience goal (#631): the app's replicas span at least two values
+    /// of this node label key, such as `zone`, and it keeps serving and is
+    /// restored when every node with any one value dies. A node without the
+    /// label makes the goal unknown, never a zone of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spread_across: Option<String>,
+}
+
+impl PlacementSpec {
+    /// Whether the app declares a resilience goal.
+    pub fn has_resilience_goal(&self) -> bool {
+        self.survive_node_loss || self.spread_across.is_some()
+    }
+}
+
+impl AppSpec {
+    /// Take out the resilience goals (#631), and a `[placement]` table they
+    /// leave empty. A goal is checked by the assessment, never run with, so
+    /// a rollout's version and a node's share of the app leave it out:
+    /// declaring one restarts nothing.
+    pub fn clear_resilience_goals(&mut self) {
+        if let Some(placement) = &mut self.placement {
+            placement.survive_node_loss = false;
+            placement.spread_across = None;
+        }
+        if self.placement.as_ref() == Some(&PlacementSpec::default()) {
+            self.placement = None;
+        }
+    }
 }
 
 /// Deploy strategy configuration.
@@ -1237,6 +1273,26 @@ mod tests {
         let spread = parse_app("image = \"a:1\"\n[placement]\nstrategy = \"spread\"\n");
         let json = serde_json::to_string(&spread.placement).unwrap();
         assert!(!json.contains("strategy"), "{json}");
+    }
+
+    /// #631: the two resilience goals are one line each under
+    /// `[placement]`, and a spec that declares neither encodes as before.
+    #[test]
+    fn placement_takes_the_two_resilience_goals() {
+        let app = parse_app(
+            "image = \"a:1\"\n[placement]\nsurvive_node_loss = true\nspread_across = \"zone\"\n",
+        );
+        let placement = app.placement.unwrap();
+        assert!(placement.survive_node_loss);
+        assert_eq!(placement.spread_across.as_deref(), Some("zone"));
+        assert!(placement.has_resilience_goal());
+
+        let plain = parse_app("image = \"a:1\"\n[placement]\nrequired = [\"zone=a\"]\n");
+        let placement = plain.placement.unwrap();
+        assert!(!placement.has_resilience_goal());
+        let json = serde_json::to_string(&placement).unwrap();
+        assert!(!json.contains("survive_node_loss"), "{json}");
+        assert!(!json.contains("spread_across"), "{json}");
     }
 
     #[test]

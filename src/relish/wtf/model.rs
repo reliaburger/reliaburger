@@ -632,6 +632,18 @@ pub struct ClusterEvidence {
     /// The cordoned nodes, with every reason and who set it, and each
     /// draining node's drain (#656).
     pub cordons: Evidence<Vec<CordonObservation>>,
+    /// What losing a node would do to every app, from the leader's
+    /// scheduler (#631). An assessment the leader couldn't make is
+    /// unavailable, with its reason.
+    #[serde(default = "resilience_not_collected")]
+    pub resilience: Evidence<crate::cluster::resilience::Assessment>,
+}
+
+/// Evidence saved before the resilience assessment existed has none.
+fn resilience_not_collected() -> Evidence<crate::cluster::resilience::Assessment> {
+    Evidence::Unsupported {
+        reason: "this evidence was collected without a resilience assessment".to_string(),
+    }
 }
 
 /// One cordoned node (#656): every reason the cordon record holds it for,

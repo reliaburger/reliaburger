@@ -416,6 +416,22 @@ impl ClusterStateCache {
         }
     }
 
+    /// Forget a node and everything it reported, as if it had never sent a
+    /// fresh report: a what-if pass imagines it gone this way (#631).
+    pub fn remove_node(&mut self, node_id: &NodeId) {
+        self.nodes.remove(node_id);
+        self.accounted_instances
+            .retain(|(node, _, _), _| node != node_id);
+        self.capacity_refusals
+            .retain(|(node, _), _| node != node_id);
+        self.job_reservations.remove(node_id);
+        self.reported_ports.remove(node_id);
+        self.nominal_topup.remove(node_id);
+        self.nominal_counted.retain(|(node, _, _)| node != node_id);
+        self.serving.retain(|(node, _, _)| node != node_id);
+        self.preferred_targets.remove(node_id);
+    }
+
     /// Get a node's state.
     pub fn get_node(&self, node_id: &NodeId) -> Option<&SchedulerNodeState> {
         self.nodes.get(node_id)

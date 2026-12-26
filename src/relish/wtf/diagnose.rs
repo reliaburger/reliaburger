@@ -89,6 +89,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
     check_alerts(inputs, &mut report);
     check_cpu_throttling(inputs, &mut report);
     check_faults(inputs, &mut report);
+    check_resilience(inputs, &mut report);
     super::causes::relate_to_dead_nodes(inputs, &mut report);
     super::causes::relate_to_faults(inputs, &mut report);
     super::causes::relate_to_forced_drains(inputs, &mut report);
@@ -3616,6 +3617,107 @@ fn check_job_waits(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
+/// The `resilience` check (#631): what losing a node would do to every
+/// app, from the leader's assessment. A goal an app declares and doesn't
+/// meet is a warning, one detail per loss it doesn't come through; one the
+/// evidence can't judge is unknown. Apps without a goal only count towards
+/// the OK row, which says which of them would stop serving: a team that
+/// runs one replica may mean to. With no app there's no row, and `--app`
+/// narrows it to that app.
+fn check_resilience(inputs: &WtfInputs, report: &mut WtfReport) {
+    use crate::cluster::resilience::Verdict;
+    let scope = inputs.app.as_deref();
+    let evidence = &inputs.cluster.resilience;
+    if let Some(reason) = evidence.unknown_reason() {
+        report.unknown.push(WtfUnknown {
+            source: "resilience".to_string(),
+            reason: reason.to_string(),
+            affected_resource: scope
+                .map_or_else(|| "cluster".to_string(), |app| format!("app.{app}")),
+        });
+        return;
+    }
+    let Some(assessment) = evidence.value() else {
+        return;
+    };
+    let apps: Vec<_> = assessment
+        .apps
+        .iter()
+        .filter(|app| app_matches(scope, &app.app.name))
+        .collect();
+    if apps.is_empty() {
+        return;
+    }
+    let mut unmet = 0;
+    for app in &apps {
+        let resource = app_resource(&app.app.name, &app.app.namespace);
+        for goal in &app.goals {
+            match &goal.verdict {
+                Verdict::Met => {}
+                Verdict::NotMet { reasons } => {
+                    unmet += 1;
+                    report.warnings.push(WtfFinding {
+                        id: "resilience-goal-unmet".to_string(),
+                        title: format!("app {} doesn't meet its goal {}", app.app, goal.goal),
+                        details: reasons.clone(),
+                        suggestion: format!(
+                            "`relish inspect {}` shows what losing each node does; more replicas, \
+                             nodes with room (and, for a spread goal, nodes with the label) or \
+                             three council voters close the gap",
+                            app.app.name
+                        ),
+                        correlated_events: Vec::new(),
+                        affected_resource: resource.clone(),
+                        cause: None,
+                        strands: Vec::new(),
+                    });
+                }
+                Verdict::Unknown { reason } => report.unknown.push(WtfUnknown {
+                    source: "resilience".to_string(),
+                    reason: format!("app {}: goal {}: {reason}", app.app, goal.goal),
+                    affected_resource: resource.clone(),
+                }),
+            }
+        }
+    }
+    if unmet > 0 {
+        return;
+    }
+    let stopping: Vec<String> = apps
+        .iter()
+        .filter(|app| !app.keeps_serving_after_any_node())
+        .map(|app| app.app.to_string())
+        .collect();
+    let serving = apps.len() - stopping.len();
+    let mut description = format!(
+        "{serving} of {} {} keep{} serving whichever node dies",
+        apps.len(),
+        if apps.len() == 1 { "app" } else { "apps" },
+        if serving == 1 && apps.len() == 1 {
+            "s"
+        } else {
+            ""
+        },
+    );
+    if !stopping.is_empty() {
+        description.push_str(&format!(
+            "; {} would stop until a replacement starts (`relish inspect APP` says why)",
+            stopping.join(", ")
+        ));
+    }
+    let critical = assessment.council.critical_voters();
+    if scope.is_none() && !critical.is_empty() && assessment.council.voters.len() > 1 {
+        description.push_str(&format!(
+            "; the council loses its majority if {} dies",
+            critical.join(" or ")
+        ));
+    }
+    report.ok.push(WtfOk {
+        id: "resilience".to_string(),
+        description,
+    });
+}
+
 /// The `cordons` check (#656): every cordoned node, with each reason the
 /// cordon record holds it for and who set it, and where a drain stands.
 ///
@@ -4552,6 +4654,7 @@ pub(super) mod tests {
                 }]),
                 job_waits: available(Vec::new()),
                 cordons: available(Vec::new()),
+                resilience: available(Default::default()),
             },
             applications: ApplicationEvidence {
                 restarts: available(Vec::new()),
@@ -4623,6 +4726,7 @@ pub(super) mod tests {
                 backups: gone(),
                 job_waits: gone(),
                 cordons: gone(),
+                resilience: gone(),
             },
             applications: ApplicationEvidence {
                 restarts: gone(),
@@ -8288,6 +8392,166 @@ pub(super) mod tests {
         let healthy = diagnose(&healthy_inputs());
         assert!(finding_on(&healthy, "jobs-waiting-on-nodes", "job.nightly/ops").is_none());
         assert!(!healthy.ok.iter().any(|ok| ok.id == "jobs"));
+    }
+
+    /// An assessment where `web` runs one replica on node-1 and declares
+    /// `survive_node_loss`, `api` runs two, and `db` declares a zone goal on
+    /// nodes without the label.
+    fn resilience_assessment() -> crate::cluster::resilience::Assessment {
+        use crate::cluster::resilience::{
+            AppAssessment, Assessment, CouncilMargin, DataOutcome, Goal, GoalAssessment, Loss,
+            LossOutcome, Replacement, Serving, Verdict,
+        };
+        let outcome = |node: &str, serving| LossOutcome {
+            loss: Loss::Node { node: node.into() },
+            serving,
+            replacement: Replacement::Restored {
+                onto: vec!["node-3".into()],
+            },
+            data: DataOutcome::NotAtRisk,
+            council_keeps_quorum: Some(true),
+        };
+        let app = |name: &str, nodes: &[&str], goals, losses| AppAssessment {
+            app: crate::meat::types::AppId::new(name, "default"),
+            placed: u32::try_from(nodes.len()).unwrap(),
+            nodes: nodes.iter().map(|node| node.to_string()).collect(),
+            daemon: false,
+            volume: false,
+            goals,
+            losses,
+        };
+        let web_loss = outcome("node-1", Serving::Stops);
+        Assessment {
+            unknown: None,
+            council: CouncilMargin {
+                voters: vec!["node-1".into(), "node-2".into(), "node-3".into()],
+                answering: vec!["node-1".into(), "node-2".into(), "node-3".into()],
+                majority: 2,
+            },
+            apps: vec![
+                app(
+                    "web",
+                    &["node-1"],
+                    vec![GoalAssessment {
+                        goal: Goal::SurviveNodeLoss,
+                        verdict: Verdict::NotMet {
+                            reasons: vec![web_loss.describe()],
+                        },
+                    }],
+                    vec![web_loss],
+                ),
+                app(
+                    "api",
+                    &["node-1", "node-2"],
+                    Vec::new(),
+                    vec![
+                        outcome("node-1", Serving::Keeps { replicas: 1 }),
+                        outcome("node-2", Serving::Keeps { replicas: 1 }),
+                    ],
+                ),
+                app(
+                    "db",
+                    &["node-2"],
+                    vec![GoalAssessment {
+                        goal: Goal::SpreadAcross {
+                            label: "zone".into(),
+                        },
+                        verdict: Verdict::Unknown {
+                            reason: "node-2 has no `zone` label".into(),
+                        },
+                    }],
+                    vec![outcome("node-2", Serving::Stops)],
+                ),
+            ],
+        }
+    }
+
+    /// #631: a declared goal the cluster can't meet is a warning naming the
+    /// loss it doesn't come through; one the evidence can't judge is
+    /// unknown; an app without a goal raises nothing.
+    #[test]
+    fn an_unmet_resilience_goal_is_a_warning_and_an_unjudged_one_unknown() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.resilience = available(resilience_assessment());
+        let report = diagnose(&inputs);
+        let finding = finding_on(&report, "resilience-goal-unmet", "app.web/default")
+            .expect("an unmet goal is a warning");
+        assert_eq!(
+            finding.title,
+            "app default/web doesn't meet its goal survive_node_loss"
+        );
+        assert_eq!(
+            finding.details,
+            [
+                "if node-1 dies: it stops serving: every replica is there, and node-3 takes the replacement"
+            ]
+        );
+        assert!(finding.suggestion.contains("relish inspect web"));
+        assert!(finding_on(&report, "resilience-goal-unmet", "app.api/default").is_none());
+        let unknown = report
+            .unknown
+            .iter()
+            .find(|unknown| unknown.source == "resilience")
+            .expect("an unjudged goal is unknown");
+        assert_eq!(unknown.affected_resource, "app.db/default");
+        assert!(unknown.reason.contains("no `zone` label"), "{unknown:?}");
+        assert!(!report.ok.iter().any(|ok| ok.id == "resilience"));
+
+        // `--app api` leaves the others out, and api has nothing unmet.
+        inputs.app = Some("api".into());
+        let report = diagnose(&inputs);
+        assert!(finding_on(&report, "resilience-goal-unmet", "app.web/default").is_none());
+        let ok = report.ok.iter().find(|ok| ok.id == "resilience").unwrap();
+        assert_eq!(
+            ok.description,
+            "1 of 1 app keeps serving whichever node dies"
+        );
+    }
+
+    /// #631: with every goal met, the OK row names the apps that would stop
+    /// serving, and with no app there's no row.
+    #[test]
+    fn the_resilience_row_names_the_apps_one_node_would_stop() {
+        let mut assessment = resilience_assessment();
+        for app in &mut assessment.apps {
+            app.goals.clear();
+        }
+        let mut inputs = healthy_inputs();
+        inputs.cluster.resilience = available(assessment);
+        let report = diagnose(&inputs);
+        let ok = report.ok.iter().find(|ok| ok.id == "resilience").unwrap();
+        assert_eq!(
+            ok.description,
+            "1 of 3 apps keep serving whichever node dies; default/web, default/db would stop \
+             until a replacement starts (`relish inspect APP` says why)"
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .all(|w| w.id != "resilience-goal-unmet")
+        );
+
+        let healthy = diagnose(&healthy_inputs());
+        assert!(!healthy.ok.iter().any(|ok| ok.id == "resilience"));
+    }
+
+    /// #631: an assessment the leader couldn't make is an UNKNOWN row with
+    /// its reason, never a quiet pass.
+    #[test]
+    fn an_assessment_the_leader_couldnt_make_is_unknown() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.resilience = Evidence::Unavailable {
+            reason: "the leader has no fresh evidence from every node (node-3 is dead)".into(),
+        };
+        let report = diagnose(&inputs);
+        let unknown = report
+            .unknown
+            .iter()
+            .find(|unknown| unknown.source == "resilience")
+            .unwrap();
+        assert!(unknown.reason.contains("node-3 is dead"));
+        assert_eq!(unknown.affected_resource, "cluster");
     }
 
     /// #326: an app its namespace quota keeps unplaced is its own finding,

@@ -605,6 +605,12 @@ pub struct Compatibility {
 /// `relish` or leader can't read a 0.4.1 Bun's answer, which has no
 /// `waiting` (a follower relays the leader's bytes unread); this bump keeps
 /// the two out of one cluster.
+/// Resilience goals (#631): `PlacementSpec` gains `survive_node_loss` and
+/// `spread_across`, in every applied config the council stores (state).
+/// Nodes never see them, since a node's share of an app leaves them out.
+/// A 0.4.1 binary can't read state that holds one, so this needs the
+/// release's state bump (81 -> 82), which #3206 makes. `GET
+/// /v1/resilience` is new; an older leader answers it 404.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
