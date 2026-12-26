@@ -795,6 +795,19 @@ leader logs it and records a `placement` event once when it starts and once
 when it clears. Add a node, free some room, or relax the constraint, and the
 next scheduling pass places the rest.
 
+A drain can make an app short without taking anything down. Its replicas keep
+running on the draining node until their replacements start somewhere else,
+and when no other node can take them, `relish apps` says it's the
+replacements that wait, not the app:
+
+```text
+pin-web (namespace default) waits on a drain: its replacements can't be placed (0 of 2): no ready node has its required labels (pin=yes)
+```
+
+`relish drain status` lists the same replicas as `waiting`
+([Operations](12_operations.md)). If no replica of the app is running, it's
+`unschedulable`, as above.
+
 An `exec` or `script` app only goes to nodes that would run it: the node's
 `[process_workloads] allowed_binaries` must name the `exec` path (`/bin/sh` for
 a script), and `mount_isolation` must be off. A node whose allowlist stops

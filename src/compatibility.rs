@@ -605,6 +605,10 @@ pub struct Compatibility {
 /// `relish` or leader can't read a 0.4.1 Bun's answer, which has no
 /// `waiting` (a follower relays the leader's bytes unread); this bump keeps
 /// the two out of one cluster.
+/// An app's replicas a drain can't replace (#3238): `DesiredAppEvidence`
+/// gains `drain_waiting`, defaulted and left out when empty, in `GET
+/// /v1/diagnostics/apps`. It denies unknown fields, so a 0.4.1 `relish` can't
+/// read a 0.4.2 answer for an app that has some; the bump above covers it.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

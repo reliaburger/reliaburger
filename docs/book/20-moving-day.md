@@ -1561,6 +1561,16 @@ lands. `relish wtf` raises `drain-waiting`, a warning, while the drain is
 within its timeout: nothing will finish this drain except a change somewhere
 else.
 
+`relish apps` reads the same shortfall from `desired.unschedulable`, and at
+first printed it the way it prints any short app: `pin-web (namespace
+default) is unschedulable: placed 0 of 2 replicas`, while both replicas ran
+and served on the draining node (#3238). The words were true of the
+replacements and read as an outage. So the desired-apps evidence carries the
+drain's waiting replicas, computed by the same `waiting_for_a_node`, and when
+they make up the whole shortfall and at least as many replicas run, the line
+says `waits on a drain: its replacements can't be placed (0 of 2)`, with the
+labels. An app with nothing running is still unschedulable: then it is down.
+
 "The first time" is per replica, not per reason. If the scheduler's verdict
 changes while the replica waits (no room, then no label), that's the same
 wait and nothing more is said. A replica that starts moving and then waits

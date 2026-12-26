@@ -31,6 +31,7 @@ Not released yet: this is what the train carries.
 ### Fixed
 
 - A drain no longer lists a replica that no other node can take as moving until its deadline. `relish drain` and `relish drain status` list it as waiting with the scheduler's reason, the replica keeps running, and it moves once another node can take it; `relish uncordon NODE` cancels the drain. An OS rollout doesn't reboot a node while such a replica waits ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
+- `relish apps` no longer calls an app unschedulable while its replicas run on a draining node and only their replacements can't be placed. It says `waits on a drain: its replacements can't be placed (0 of 2)` with the scheduler's reason and the app's required labels; an app with no replica running is still unschedulable ([#3238](https://github.com/reliaburger/reliaburger/issues/3238)).
 
 ### Known issues
 
