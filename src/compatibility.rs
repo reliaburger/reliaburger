@@ -597,14 +597,21 @@ pub struct Compatibility {
 /// `relish` a status row with the state; the 0.4.1 bump already keeps that
 /// node out of the cluster.
 ///
-/// 0.4.2 (66/81): the protocol bump is made by the release's first wire
-/// change. Each later 0.4.2 change adds its line below this one.
+/// 0.4.2 (66/82): the protocol bump is made by the release's first wire
+/// change and the state bump by its first state change. Each later 0.4.2
+/// change adds its line below this one.
 /// A replica no node can take a replacement for (#3218): `DrainStatus`
 /// gains a required `waiting` (`WaitingWorkload`), in the relayed `GET
 /// /v1/nodes/{node}/drain` and `relish drain status -o json`. A 0.4.2
 /// `relish` or leader can't read a 0.4.1 Bun's answer, which has no
 /// `waiting` (a follower relays the leader's bytes unread); this bump keeps
 /// the two out of one cluster.
+/// A drain started again keeps its cordon mark (#3206): no field changes,
+/// but the state machine stores another value. After `DrainStart` on a
+/// node the same setter is already draining, the node's drain mark keeps
+/// its first `set_at_unix_ms`, where 0.4.1 stored the new start. Two
+/// replicas applying one log would store different marks, so this makes
+/// the release's state bump (81 -> 82).
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
@@ -612,7 +619,7 @@ pub struct Compatibility {
 /// a regex.
 pub const CURRENT: Compatibility = Compatibility {
     protocol: 66,
-    state: 81,
+    state: 82,
 };
 
 /// Name of the durable format stamp at the root of a node's data directory.
