@@ -1657,6 +1657,14 @@ job asserts. Five of the gigabytes it used were that swap file. So the coverage 
 `give-swap` for zram by name (`give-swap 8388608 zram`) on every runner without a separate
 `/mnt`, and spends memory it was going to page anyway instead of disk it might run out of.
 
+A third followed on the 0.4.1 and 0.4.2 trains (#3239). Twice the 26.04 job's watcher stopped
+its build for a memory stall, 89.58% and then 72.46% of ten seconds held past half a minute,
+while the build linked its test binaries. Its own log said this wasn't a peak: available memory
+never fell under 10.5 GB. But swap on the runner's swap file grew to 3 GB in under a minute,
+and the disk was 72 to 82% "full" on io pressure. Paging had queued behind the links' own
+writes, so every task waited. That job now asks for zram on every runner too, so a page out
+never waits on the disk, and the watcher's limit stays where it was.
+
 Two days later the floor fired again, twice in a row: 9.5 and then 10.0 GiB free, against
 26 GiB on `main`. The resource log made it plain where the space went. Free disk sat flat
 through the build and fell by about 100 GB in the thirteen minutes the tests ran, which is
