@@ -1544,6 +1544,21 @@ rust-lld, and when `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS` is
 already set. The same test file runs the snippet with a fake `uname` and
 `rustc` to check each of those cases.
 
+Before that, the lanes source
+[`guest-rust-toolchain.sh`](../scripts/release/guest-rust-toolchain.sh). The
+VM used to install rustup's `stable`, so the gate built the candidate with
+that day's newest compiler (1.100.1 on 24 December 2026), not the 1.98.0
+release builds pin ([#3201](https://github.com/reliaburger/reliaburger/issues/3201)).
+The snippet exports `RUSTUP_TOOLCHAIN` with the pinned version, installs that
+toolchain when `rustup run` can't find it, and prints `rustc --version` and
+`cargo --version` into the lane's build log. It leaves a `RUSTUP_TOOLCHAIN`
+that's already set alone. It runs first because the linker snippet finds
+rust-lld under the active toolchain's sysroot. `GuestBuildToolchainTests` in
+the same test file runs it with a fake `rustup`, `rustc` and `cargo`, checks
+that every lane sources it before the linker snippet and the build, and fails
+unless it and `power-cut-vm.yaml` name the compiler that `build.yml`'s
+`build-binaries` job pins.
+
 ### What a forced-off VM loses
 
 A hypervisor cut isn't the harshest power cut, and the

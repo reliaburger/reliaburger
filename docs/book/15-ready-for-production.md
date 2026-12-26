@@ -13521,6 +13521,43 @@ that. The snapshot uploader still needs its own fixture: it needs Btrfs
 volumes. Its export receipts are written atomically and durably now, and an
 upload is only receipted once the destination has confirmed the archive.
 
+One more assumption in that template went unexamined for longer than the
+swap did. It installed Rust with `--default-toolchain stable`. That reads
+like a version, but it's a moving name: rustup resolves `stable` to whatever
+the newest release is on the day the VM is created. Release builds don't work
+that way. `build.yml` pins Rust 1.98.0, so every binary we ship comes out of
+that compiler. On 24 December 2026 a fresh power-cut VM got rustc 1.100.1,
+two releases ahead, and the gate's most expensive step tested code the
+release compiler never produced
+([#3201](https://github.com/reliaburger/reliaburger/issues/3201)).
+
+Does that matter? Most days, no. The lanes test what Bun leaves on disk, and
+a compiler two releases newer almost certainly leaves the same bytes there.
+But a gate exists for the days when "almost certainly" is wrong. A newer
+compiler can hide a bug the pinned one has, or bring one of its own, and
+either way the record would describe a build nobody ships. It also made the
+runs impossible to compare: two runs of the same commit a month apart could
+use different compilers, and nothing in their logs said so.
+
+The lanes now source a second snippet, `scripts/release/guest-rust-toolchain.sh`,
+before the linker one. It exports `RUSTUP_TOOLCHAIN=1.98.0`. The `rustc` and
+`cargo` on your `PATH` aren't the compiler and the build tool themselves:
+they're rustup's proxies, small programs that pick a toolchain and run its
+binary, and that variable tells them which, the way `GOTOOLCHAIN` does for Go
+or `PYENV_VERSION` does for pyenv. If the VM doesn't have that toolchain yet,
+the snippet installs it. Then it prints `rustc --version` and
+`cargo --version` into the lane's log. The order matters: the linker snippet
+asks `rustc --print sysroot` where the toolchain lives and takes `rust-lld`
+from there, so it has to ask the pinned compiler, not the default one. The VM
+template installs the same version, so a fresh VM downloads one compiler, not
+two.
+
+That leaves the version written in three places: the workflow, the snippet
+and the template. Three copies drift, so a test reads all three and fails
+unless the snippet and the template name the compiler the release build job
+pins. Bump the baseline in `build.yml` alone and `make test-ci-scripts` tells
+you what you forgot.
+
 ### What does pulling the plug on a VM actually pull?
 
 Every one of those records says "a VM forced off isn't a real power loss",

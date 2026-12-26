@@ -10,7 +10,10 @@ themselves only run on a real VM (docs/releasing.md, step 5).
 The lanes build their test binaries in the guest. `GuestBuildLinkerTests`
 checks that each of them sources `guest-rust-lld.sh` before its build, and
 runs that snippet with a fake `uname` and `rustc` to check when it picks
-rustup's rust-lld (#3198).
+rustup's rust-lld (#3198). `GuestBuildToolchainTests` checks that each of
+them first sources `guest-rust-toolchain.sh`, that the compiler it pins is the
+one release builds pin, and, with a fake `rustup`, `rustc` and `cargo`, when
+it installs that compiler and what it prints (#3201).
 """
 import json
 import os
@@ -27,6 +30,8 @@ DRIVER = HERE / "qualify-power-cut-reboot.sh"
 TEMPLATE = HERE / "power-cut-vm.yaml"
 SIX_GIB = 6 * 1024 ** 3
 LINKER_SNIPPET = HERE / "guest-rust-lld.sh"
+TOOLCHAIN_SNIPPET = HERE / "guest-rust-toolchain.sh"
+BUILD_WORKFLOW = HERE.parents[1] / ".github" / "workflows" / "build.yml"
 LANES = ["qualify-storage-power-cut.sh", "qualify-oci-reboot.sh", "qualify-discovery-reboot.sh"]
 LINKER_VARIABLE = "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
 
@@ -474,6 +479,153 @@ class GuestBuildLinkerTests(unittest.TestCase):
     def test_no_rustc_keeps_the_default_linker(self):
         self.script(self.bin / "rustc", "exit 1")
         self.assertEqual(self.source()[0], "unset")
+
+
+def pinned_toolchain():
+    """The compiler version `guest-rust-toolchain.sh` names, the one place that does."""
+    versions = re.findall(r"(?m)^\s*local pinned=(\S+)$", TOOLCHAIN_SNIPPET.read_text())
+    if len(versions) != 1:
+        raise AssertionError(f"expected one `local pinned=` line in {TOOLCHAIN_SNIPPET.name}, found {versions}")
+    return versions[0]
+
+
+class GuestBuildToolchainTests(unittest.TestCase):
+    """The guest builds with the compiler release builds pin, and says so (#3201).
+
+    The VM used to install rustup's `stable`, so the gate built the candidate
+    with whatever was newest that day, never the release's compiler.
+    """
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(os.path.realpath(temp.name))
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.installed = self.root / "installed"
+        self.installed.mkdir()
+        self.log = self.root / "rustup.log"
+        self.log.touch()
+        self.pinned = pinned_toolchain()
+        # A fake rustup: it logs every call, knows a toolchain by a file named
+        # after it, and installs one by making that file.
+        self.script(self.bin / "rustup", textwrap.dedent(f"""\
+            echo "$*" >> "{self.log}"
+            case "$1" in
+                run) [ -e "{self.installed}/$2" ] ;;
+                toolchain) [ "${{FAKE_INSTALL_FAILS:-}}" != yes ] && touch "{self.installed}/$3" ;;
+                *) exit 2 ;;
+            esac"""))
+        # Fake proxies: like rustup's, they answer for the toolchain
+        # RUSTUP_TOOLCHAIN names, or for the default one, a newer stable.
+        for name in ("rustc", "cargo"):
+            self.script(self.bin / name, textwrap.dedent(f"""\
+                toolchain=${{RUSTUP_TOOLCHAIN:-1.100.1}}
+                [ -e "{self.installed}/$toolchain" ] || {{ echo "toolchain '$toolchain' is not installed" >&2; exit 1; }}
+                case "$1 ${{2:-}}" in
+                    "--print sysroot") echo "{self.root}/toolchains/$toolchain" ;;
+                    *) echo "{name} $toolchain (fake)" ;;
+                esac"""))
+        (self.installed / "1.100.1").touch()
+
+    def script(self, path, body):
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o755)
+
+    def install(self, version):
+        (self.installed / version).touch()
+
+    def source(self, *snippets, check=True, **environment):
+        """Source the snippets the way the lanes do; return (toolchain, output) or the failed run."""
+        env = {key: value for key, value in os.environ.items()
+               if key not in ("RUSTUP_TOOLCHAIN", LINKER_VARIABLE, "RUSTFLAGS")}
+        env.update(environment, PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}")
+        # `env` is a child process: it sees the variable only if it was exported.
+        command = ('set -euo pipefail; for snippet in "$@"; do source "$snippet"; done; '
+                   'echo "toolchain=$(env | sed -n s/^RUSTUP_TOOLCHAIN=//p)"; '
+                   f'echo "flags=${{{LINKER_VARIABLE}-unset}}"')
+        result = subprocess.run(["bash", "-c", command, "guest", *map(str, snippets or [TOOLCHAIN_SNIPPET])],
+                                capture_output=True, text=True, env=env, timeout=60)
+        if not check:
+            return result
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertTrue(lines[-2].startswith("toolchain="), result.stdout)
+        self.flags = lines[-1].removeprefix("flags=")
+        return lines[-2].removeprefix("toolchain="), "\n".join(lines[:-2])
+
+    def rustup_calls(self):
+        return self.log.read_text().splitlines()
+
+    def test_the_guest_pins_the_compiler_release_builds_pin(self):
+        workflow = BUILD_WORKFLOW.read_text()
+        release_build = re.search(r"(?ms)^  build-binaries:\n(.*?)(?=^  [a-z][a-z-]*:\n|\Z)", workflow).group(1)
+        self.assertEqual(re.findall(r"(?m)^\s+toolchain: (\S+)$", release_build), [self.pinned],
+                         "guest-rust-toolchain.sh must name the compiler build.yml's build-binaries job pins")
+
+    def test_a_fresh_vm_installs_the_pinned_compiler_as_its_default(self):
+        template = TEMPLATE.read_text()
+        self.assertEqual(re.findall(r"--default-toolchain (\S+)", template), [self.pinned])
+        self.assertNotRegex(template, r"\bstable\b")
+
+    def test_every_lane_pins_the_compiler_before_the_linker_and_the_build(self):
+        for name in LANES:
+            with self.subTest(name):
+                guest = (HERE / name).read_text().split("<<'GUEST'", 1)[1]
+                enter = guest.index('cd "$1"\n')
+                toolchain = guest.index("source scripts/release/guest-rust-toolchain.sh\n")
+                linker = guest.index("source scripts/release/guest-rust-lld.sh\n")
+                build = guest.index("cargo test ")
+                self.assertLess(enter, toolchain)
+                self.assertLess(toolchain, linker, "the linker lives under the pinned toolchain's sysroot")
+                self.assertLess(linker, build)
+                # Nothing runs a compiler before the pin, and no lane names a version itself.
+                self.assertNotRegex(guest[:toolchain], r"\b(cargo|rustc|rustup) ")
+                self.assertNotIn(self.pinned, (HERE / name).read_text())
+
+    def test_an_installed_pinned_compiler_is_used_without_an_install(self):
+        self.install(self.pinned)
+        toolchain, output = self.source()
+        self.assertEqual(toolchain, self.pinned)
+        self.assertEqual(self.rustup_calls(), [f"run {self.pinned} rustc --version"])
+        self.assertNotIn("installing", output)
+
+    def test_a_missing_pinned_compiler_is_installed(self):
+        toolchain, output = self.source()
+        self.assertEqual(toolchain, self.pinned)
+        self.assertEqual(self.rustup_calls(), [f"run {self.pinned} rustc --version",
+                                               f"toolchain install {self.pinned} --profile minimal"])
+        self.assertIn(f"compiler: installing Rust {self.pinned}", output)
+
+    def test_the_lanes_log_names_the_compiler_and_cargo(self):
+        self.install(self.pinned)
+        _, output = self.source()
+        self.assertIn(f"compiler: rustc {self.pinned} (fake), cargo {self.pinned} (fake)", output.splitlines())
+
+    def test_a_toolchain_already_in_the_environment_wins(self):
+        toolchain, output = self.source(RUSTUP_TOOLCHAIN="1.100.1")
+        self.assertEqual(toolchain, "1.100.1")
+        self.assertEqual(self.rustup_calls(), [])
+        self.assertIn("RUSTUP_TOOLCHAIN is already set to '1.100.1'; left alone", output)
+        # The log still says what the build gets.
+        self.assertIn("compiler: rustc 1.100.1 (fake), cargo 1.100.1 (fake)", output.splitlines())
+
+    def test_a_failed_install_stops_the_lane(self):
+        result = self.source(check=False, FAKE_INSTALL_FAILS="yes")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("toolchain=", result.stdout)
+
+    def test_the_linker_comes_from_the_pinned_toolchain_not_the_default_one(self):
+        self.install(self.pinned)
+        self.script(self.bin / "uname", 'case "$1" in -m) echo aarch64;; *) echo Linux;; esac')
+        for version in (self.pinned, "1.100.1"):
+            gcc_ld = self.root / "toolchains" / version / "lib/rustlib/aarch64-unknown-linux-gnu/bin/gcc-ld"
+            gcc_ld.mkdir(parents=True)
+            self.script(gcc_ld / "ld.lld", f'echo "LLD of {version}"')
+        _, output = self.source(TOOLCHAIN_SNIPPET, LINKER_SNIPPET)
+        pinned_gcc_ld = self.root / "toolchains" / self.pinned / "lib/rustlib/aarch64-unknown-linux-gnu/bin/gcc-ld"
+        self.assertEqual(self.flags, f"-Clink-arg=-B{pinned_gcc_ld} -Clink-arg=-fuse-ld=lld")
+        self.assertIn(f"LLD of {self.pinned}", output)
 
 
 if __name__ == "__main__":

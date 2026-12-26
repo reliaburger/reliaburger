@@ -401,9 +401,18 @@ outdated` in its job summary.
 
 The source minimum is Rust 1.97 (`Cargo.toml`); CI checks the locked dependency
 graph and runs both feature configurations on 1.97.0. Native release jobs pin
-Rust 1.98.0 and build with `--locked`. To change this policy, update the manifest,
-workflow pins and installation docs together, then rerun minimum-compiler,
-native-build and upgrade qualification. A compiler change produces a new
+Rust 1.98.0 and build with `--locked`. The power-cut and reboot lanes of the
+[release gate](#the-release-gate)'s step 5 build the candidate in their VM
+with that same compiler:
+[`guest-rust-toolchain.sh`](../scripts/release/guest-rust-toolchain.sh) names
+it, and [`power-cut-vm.yaml`](../scripts/release/power-cut-vm.yaml) installs
+it ([#3201](https://github.com/reliaburger/reliaburger/issues/3201)). To
+change this policy, update the manifest, workflow pins, those two files and
+the installation docs together, then rerun minimum-compiler, native-build and
+upgrade qualification. `GuestBuildToolchainTests` in
+`scripts/release/test_power_cut_reboot.py` fails while the guest's compiler
+differs from the one `build.yml`'s `build-binaries` job pins. A compiler
+change produces a new
 candidate and new checksums; never replace an existing release's binaries.
 The compiler pin does not promise identical bytes across different linkers or
 host operating systems.
@@ -3052,7 +3061,12 @@ the real `curl … | sh` install against it on every host we advertise.
    [`power-cut-vm.yaml`](../scripts/release/power-cut-vm.yaml) (4 vCPUs,
    6 GiB of memory, 6 GiB of swap, and only that
    checkout mounted, read-only), and checks all of that from inside the guest
-   before any lane runs. Each lane builds its test binary in the guest and
+   before any lane runs. Each lane builds its test binary in the guest with
+   the compiler release builds pin (the [compiler baseline](#compiler-baseline),
+   which [`guest-rust-toolchain.sh`](../scripts/release/guest-rust-toolchain.sh)
+   selects and installs if the VM lacks it), never with rustup's `stable` of
+   the day, and prints `rustc --version` and `cargo --version` into its build
+   log ([#3201](https://github.com/reliaburger/reliaburger/issues/3201)). It
    links it with rustup's rust-lld
    ([`guest-rust-lld.sh`](../scripts/release/guest-rust-lld.sh)): GNU ld
    needs more memory to link `bun` than this guest has, swap included

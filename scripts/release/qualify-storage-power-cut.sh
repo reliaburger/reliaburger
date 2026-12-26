@@ -60,6 +60,8 @@ limactl shell "$vm" bash -s -- "$repository" "$build" > "$evidence/build.log" 2>
 set -euo pipefail
 source "$HOME/.cargo/env"
 cd "$1"
+# Build with the compiler release builds pin, and say which in this log (#3201).
+source scripts/release/guest-rust-toolchain.sh
 # GNU ld runs out of memory linking bun in this guest; link with rust-lld (#3198).
 source scripts/release/guest-rust-lld.sh
 build=$2
