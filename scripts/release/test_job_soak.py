@@ -149,6 +149,51 @@ def rows(start, end, grant=1, attempts=1):
     return [dict(index=i, grant_attempt=grant, attempts=attempts, succeeded=True) for i in range(start, end)]
 
 
+class Verifier(unittest.TestCase):
+    """The effect verifier runs for the whole soak under a 64 MiB cgroup (#3224)."""
+    def test_effect_requests_leave_no_database_connection_or_memory_behind(self):
+        # sqlite3's `with connection:` commits but never closes, and a
+        # connection sits in a reference cycle with its statement cache, so
+        # only the cyclic collector freed it. The collector can't see the
+        # memory SQLite holds, so connections piled up until the cgroup's
+        # OOM killer ran. With the collector off, any connection left open
+        # shows up here.
+        import gc, http.client, sqlite3, tracemalloc, unittest.mock, uuid, warnings
+        servers = []
+        class Capture(jobs.LedgerServer):
+            def serve_forever(self, *args, **kwargs):
+                servers.append(self); super().serve_forever(*args, **kwargs)
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(jobs, "LedgerServer", Capture):
+            thread = threading.Thread(target=jobs.serve, args=(str(Path(folder)/"effects.sqlite"), "token", "127.0.0.1", 0), daemon=True)
+            thread.start()
+            while not servers: thread.join(0.01)
+            server = servers[0]
+            boot = str(uuid.uuid4())
+            def post(index):
+                connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+                try:
+                    connection.request("POST", "/effect/run-a/%d" % (index % 512), headers={
+                        "Authorization": "Bearer token", "Content-Length": "0", "X-Soak-Boot": boot, "X-Soak-Ticks": "5"})
+                    response = connection.getresponse(); response.read()
+                    self.assertEqual(response.status, 200)
+                finally: connection.close()
+            def open_connections():
+                return sum(isinstance(item, sqlite3.Connection) for item in gc.get_objects())
+            try:
+                for index in range(20): post(index)
+                gc.collect(); gc.disable(); tracemalloc.start()
+                before, connections = tracemalloc.get_traced_memory()[0], open_connections()
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", ResourceWarning)
+                    for index in range(300): post(index)
+                grown = tracemalloc.get_traced_memory()[0] - before
+                self.assertEqual(open_connections() - connections, 0, "effect requests left sqlite connections open")
+                self.assertLess(grown, 512 * 1024, "300 effect requests grew the verifier by %d bytes" % grown)
+            finally:
+                tracemalloc.stop(); gc.enable()
+                server.shutdown(); server.server_close(); thread.join(5)
+
+
 class ChunkHistory(unittest.TestCase):
     """#1415: every task-array chunk completes exactly once, from one grant."""
     def test_the_sample_always_holds_the_first_and_last_chunk_and_is_seeded(self):
