@@ -26,7 +26,7 @@ Not released yet: this is what the train carries.
 
 ### Changed
 
-- Nothing yet.
+- The timeline's drain start counts the replicas it found as `N replicas to move or wait`: it's written before the scheduler has said which of them no other node can take, and the `placement.drain_waiting` decision after it names those ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
 
 ### Fixed
 
