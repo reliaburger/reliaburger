@@ -31,6 +31,7 @@ Not released yet: this is what the train carries.
 ### Fixed
 
 - A drain no longer lists a replica that no other node can take as moving until its deadline. `relish drain` and `relish drain status` list it as waiting with the scheduler's reason, the replica keeps running, and it moves once another node can take it; `relish uncordon NODE` cancels the drain. An OS rollout doesn't reboot a node while such a replica waits ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
+- `relish wtf` names the move when an app runs short because a cold move is carrying its replica: `app mv-sized/default runs 0 of 1 replicas: move m2 is copying its volume to node-3 (`relish move status m2`)`, so a planned move doesn't read as an outage ([#3214](https://github.com/reliaburger/reliaburger/issues/3214)).
 
 ### Known issues
 
