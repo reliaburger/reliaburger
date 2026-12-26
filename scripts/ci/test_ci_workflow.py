@@ -597,6 +597,21 @@ class TrainAndQueueTests(unittest.TestCase):
         self.assertLess(swap, text.index("cargo mutants --list"))
         self.assertIn("swapon --show", text[swap:text.index("- name: Choose what to mutate")])
 
+    def test_the_copilot_setup_job_gets_swap_before_it_builds(self):
+        # `cargo test --no-run` compiles the library's tests in one rustc.
+        # On the 0.4.1 train that outgrew the hosted runner's memory: the
+        # runner shut down mid-compile ("The runner has received a
+        # shutdown signal", exit 143) twice on the gate pull request, 24
+        # and 25 December 2026 (#3222), as the profiling build had
+        # (#3192). The job is the sandbox GitHub's Copilot agent starts
+        # from, so a job that can't build leaves the agent a cold tree.
+        text = (WORKFLOWS / "copilot-setup-steps.yml").read_text()
+        swap = text.index("scripts/ci/give-swap 8388608 /")
+        build = text.index("cargo test --locked --no-run")
+        self.assertLess(text.index("uses: actions/checkout"), swap)
+        self.assertLess(swap, build)
+        self.assertIn("swapon --show", text[swap:build])
+
     def test_a_merge_group_is_judged_against_the_commit_it_sits_on(self):
         self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}",
                       self.jobs["changes"])

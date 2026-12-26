@@ -581,7 +581,7 @@ fn next_step(status: &DrainStatus) -> String {
         ),
         DrainPhase::TimedOut if status.blocked.is_empty() && !status.waiting.is_empty() => {
             format!(
-                "the timeout passed with work left; {node} stays cordoned. {}",
+                "the timeout passed with work left; {node} stays cordoned; {}",
                 waiting_way_on(status)
             )
         }
@@ -906,7 +906,7 @@ mod tests {
         let late = next_step(&status);
         assert!(
             late.starts_with(
-                "the timeout passed with work left; node-2 stays cordoned. a waiting replica"
+                "the timeout passed with work left; node-2 stays cordoned; a waiting replica"
             ),
             "{late}"
         );
@@ -994,6 +994,32 @@ mod tests {
             "{}",
             render_status(&status)
         );
+    }
+
+    /// The review of #3236 (L4), as #3227 changed it: past its timeout, a
+    /// drain that only waits on a replica says what `--force` would stop,
+    /// never that it stops what can't move and leaves data.
+    #[test]
+    fn a_timed_out_drain_that_only_waits_says_what_force_would_stop() {
+        let mut status = stranded();
+        status.phase = DrainPhase::TimedOut;
+        assert_eq!(
+            next_step(&status),
+            format!(
+                "the timeout passed with work left; {node} stays cordoned; a waiting replica \
+                 keeps running on {node} and moves once another node can take it. Give one \
+                 what the reason names; or `relish drain {node} --force` stops the 1 waiting \
+                 replica, and default/web runs 1 replica short until uncordon; or cancel the \
+                 drain with `relish uncordon {node}`",
+                node = status.node
+            )
+        );
+        let left = unfinished_reason(&status);
+        assert!(
+            left.contains("its timeout passed with 1 replica waiting"),
+            "{left}"
+        );
+        assert!(!left.contains("leaves their data"), "{left}");
     }
 
     #[test]

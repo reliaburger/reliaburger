@@ -8,7 +8,11 @@
 # or an OS rollout does, outside the other fault windows: `relish drain NODE
 # --no-wait`, then `relish drain status NODE` every two seconds until nothing
 # that moves is left (drained, or only blocked work: the soak's volume apps
-# are pinned to their nodes and block by name). While it waits it reads every
+# are pinned to their nodes and block by name; or only replicas waiting for
+# a node with labels no other node has, #3218: the soak pins an app that
+# way, and no node can ever take it). A replica that waits for any other
+# reason (no room, every other node cordoned) is work left: the soak's
+# cluster always has somewhere for it. While it waits it reads every
 # app's ready instances, so a drain that takes an app below the count it had
 # before shows as a dip. Then it uncordons the node and checks the drain has
 # gone. Each drain appends one line to $evidence/drain/drains.txt:
@@ -17,8 +21,8 @@
 #
 # with done the seconds from the drain's start until nothing moving was left,
 # uncordoned the seconds `relish uncordon` took to end it (`-` when it never
-# did), left what the last status still listed (blocked and staying work,
-# which may stay), and dips each app whose ready instances fell below the
+# did), left what the last status still listed (blocked, staying and waiting
+# work, which may stay), and dips each app whose ready instances fell below the
 # count before the drain, with its lowest count.
 
 # How long a drain may take before the slot gives up on it.
@@ -74,29 +78,35 @@ print(",".join(dips) or "none")' "$1" "$2"
 }
 
 # What a `relish -o json drain status` answer (stdin) still waits for, in a
-# word: `moving` while anything moves, stops or is held, or there's no fresh
-# report; `done` when nothing that moves is left; `unknown` for no answer.
-# Prints the word, then what's left in a short summary.
+# word: `moving` while anything moves, stops or is held, a replica waits for
+# a node for a reason other than its labels, or there's no fresh report;
+# `done` when nothing that moves is left; `unknown` for no answer. Prints the
+# word, what's left in a short summary, and the reasons replicas wait for
+# that the soak's cluster shouldn't give (`-` for none).
 drain_state() {
     python3 -c '
 import json, sys
 try:
     status = json.load(sys.stdin)
 except ValueError:
-    print("unknown -")
+    print("unknown - -")
     raise SystemExit
 if not isinstance(status, dict) or "phase" not in status:
-    print("unknown -")
+    print("unknown - -")
     raise SystemExit
-waiting = any(status.get(key) for key in ("moving", "stopping", "jobs")) or status.get("awaiting_report")
-left = ",".join(f"{key}:{len(status.get(key) or [])}" for key in ("moving", "stopping", "jobs", "blocked", "stays")
+# A replica pinned by a required label waits for good, by the soak design.
+stuck = sorted({str(entry.get("reason")) for entry in status.get("waiting") or []
+                if entry.get("reason") != "no_label_match"})
+waiting = any(status.get(key) for key in ("moving", "stopping", "jobs")) or status.get("awaiting_report") or stuck
+left = ",".join(f"{key}:{len(status.get(key) or [])}"
+                for key in ("moving", "waiting", "stopping", "jobs", "blocked", "stays")
                 if status.get(key)) or "nothing"
-print("moving" if waiting else "done", left)'
+print("moving" if waiting else "done", left, ",".join(stuck) or "-")'
 }
 
 # One drain, on the node this cycle picks.
 feature_drain_cycle() {
-    local index=$1 node started now status_word left=- done_after=- uncordoned=- verdict=ok detail=
+    local index=$1 node started now status_word left=- stuck=- done_after=- uncordoned=- verdict=ok detail=
     local directory before low dips deadline
     node=$(( index % 3 + 1 ))
     [ "${down[node]:-0}" = 0 ] || { event --phase feature:drain:drain --verdict skip --detail "cycle $index: ${vm[node]} is down"; return 0; }
@@ -114,7 +124,7 @@ feature_drain_cycle() {
     deadline=$(( started + drain_wait_budget ))
     while [ "$verdict" = ok ] && [ "$(date +%s)" -lt "$deadline" ]; do
         drain_ready_counts | drain_fold_low "$low"
-        read -r status_word left <<< "$(rel --output json drain status "${vm[node]}" 2> /dev/null | drain_state)"
+        read -r status_word left stuck <<< "$(rel --output json drain status "${vm[node]}" 2> /dev/null | drain_state)"
         if [ "$status_word" = done ]; then
             done_after=$(( $(date +%s) - started ))
             break
@@ -123,7 +133,11 @@ feature_drain_cycle() {
     done
     if [ "$verdict" = ok ] && [ "$done_after" = - ]; then
         verdict=fail
-        detail="work still moving after $drain_wait_budget s ($left)"
+        if [ "${stuck:--}" = - ]; then
+            detail="work still moving after $drain_wait_budget s ($left)"
+        else
+            detail="a replica still waits for a node that can take it after $drain_wait_budget s ($left: $stuck)"
+        fi
     fi
     now=$(date +%s)
     if rel uncordon "${vm[node]}" > "$directory/uncordon.log" 2>&1 \

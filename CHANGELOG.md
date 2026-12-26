@@ -11,6 +11,31 @@ This file is the short version. The longer records are:
 - [docs/releasing.md](docs/releasing.md#compatibility-before-100), for the full upgrade steps between each pair of releases;
 - the [GitHub release pages](https://github.com/reliaburger/reliaburger/releases), for the binaries and every merged pull request.
 
+## [Unreleased] - 0.4.2
+
+Not released yet: this is what the train carries.
+
+### Upgrading
+
+- 0.4.2 moves the wire protocol from 65 to 66 (66/81), so a 0.4.1 cluster can't roll onto it in place: nodes refuse 65 peers. Start a fresh cluster and carry your configuration over with `relish cluster export` and `relish cluster import`, as [upgrading from 0.4.1](docs/releasing.md#upgrading-from-041) describes. A cluster on a `release-0-4-2` nightly from before this change needs a fresh cluster too ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
+
+### Added
+
+- `relish drain status -o json` and `GET /v1/nodes/{node}/drain` gain `waiting`: the replicas the drain would move that no other node can take, each with its `app`, `ordinal`, the scheduler's `reason` and, when labels are the reason, the app's `required` labels ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
+- `relish wtf` reports a drain with a waiting replica as the `drain-waiting` finding, and the timeline records it once per wait as the `placement.drain_waiting` decision ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
+
+### Changed
+
+- Nothing yet.
+
+### Fixed
+
+- A drain no longer lists a replica that no other node can take as moving until its deadline. `relish drain` and `relish drain status` list it as waiting with the scheduler's reason, the replica keeps running, and it moves once another node can take it; `relish uncordon NODE` cancels the drain. An OS rollout doesn't reboot a node while such a replica waits ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
+
+### Known issues
+
+- Nothing yet.
+
 ## [0.4.1] - 2026-12-25
 
 Planned maintenance: cordon, drain and uncordon a node, move an app and its volume to another node, OS rollouts that drain before they reboot, and one availability budget per app that rollouts, drains and moves all spend. [Release page](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.1), [release log](docs/release-log.md#041-planned-maintenance).
