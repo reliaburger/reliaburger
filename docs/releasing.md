@@ -2490,8 +2490,15 @@ the real `curl … | sh` install against it on every host we advertise.
    move`, one at a time, each waited for, in a fault window, then settles
    the cluster. A refused or failed move is logged as a
    `quiet-rebalance:move` event and skipped, the whole step stops after 20
-   minutes, and the tail's checks judge whatever spread it reached. The
-   record's leak-checker section says what moved
+   minutes, and the tail's checks judge whatever spread it reached. A move
+   that ends `recovery-required` is logged and left for a person to resolve
+   with `relish move resolve`; the harness never resolves or retries it. If
+   the cluster doesn't settle within 10 minutes of the moves, that's a
+   finding on probation, not a settle failure: a failure of class
+   `probation`, a `quiet-rebalance:settle` event and a clause in the record's
+   line, and the tail starts anyway (maintainer decision, 25 December 2026).
+   The record's leak-checker section says what moved, what was left for a
+   person and whether the cluster settled
    (`quiet-rebalance/` in the evidence keeps each round's plan). Each
    heavy check also reports Bun's anonymous and file-backed RSS
    (`rss_anon_kb`, `rss_file_kb` in the record's resource trends), so heap

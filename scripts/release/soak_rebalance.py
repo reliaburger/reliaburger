@@ -146,18 +146,28 @@ def per_node(loads):
 
 
 def summary(state):
-    """The record's line for a rebalance: what moved and how the load changed."""
+    """The record's line for a rebalance: what moved and how the load changed,
+    the moves that ended `recovery-required` (left for a person), and whether
+    the cluster settled after them (a settle that timed out is on probation)."""
     before, after = state.get("before") or {}, state.get("after") or {}
     planned, moved, failed = state.get("planned", 0), state.get("moved", 0), state.get("failed") or []
+    recovery = state.get("recovery") or []
     if not before:
         return "Before the quiet tail the harness couldn't read the placements, so it moved nothing."
-    if planned == 0 and not failed:
-        return (f"Before the quiet tail the replicas were already spread ({per_node(before)}); "
-                "the harness moved none.")
-    line = (f"Before the quiet tail the harness moved {moved} of {planned} planned replicas in "
-            f"{state.get('seconds', 0)} s (replicas per node {per_node(before)} → {per_node(after)})")
+    if planned == 0 and not failed and not recovery:
+        line = (f"Before the quiet tail the replicas were already spread ({per_node(before)}); "
+                "the harness moved none")
+    else:
+        line = (f"Before the quiet tail the harness moved {moved} of {planned} planned replicas in "
+                f"{state.get('seconds', 0)} s (replicas per node {per_node(before)} → {per_node(after)})")
     if failed:
         line += f"; {len(failed)} failed: " + "; ".join(failed)
+    if recovery:
+        line += (f"; {len(recovery)} left recovery-required for a person to resolve (`relish move resolve`): "
+                 + ", ".join(recovery))
+    if state.get("settled") is False:
+        line += (f"; the cluster didn't settle within {state.get('settle_deadline', 0)} s after the moves: "
+                 "recorded on probation, and the quiet tail started anyway")
     return line + "."
 
 

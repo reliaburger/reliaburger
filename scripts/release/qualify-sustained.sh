@@ -2177,9 +2177,15 @@ slo_rollout() {
 # them one at a time, each waited for, and the plan is made again after each
 # round without the replicas whose move failed. A failed move is logged and
 # skipped, and the whole step stops at its deadline: the tail's checks then
-# judge whatever spread it reached. The record's leak-checker section carries
-# its line.
+# judge whatever spread it reached. A move that ends `recovery-required` is
+# logged and left for a person (`relish move resolve`): the harness never
+# resolves or retries it. If the cluster doesn't settle after the moves, that
+# is recorded on probation (a failure of class `probation`, an event and the
+# record's line), not as a settle failure that fails the run, and the tail
+# starts anyway (maintainer decision, 25 December 2026). The record's
+# leak-checker section carries its line.
 rebalance_budget=1200
+rebalance_settle=600
 rebalance_move_budget=300
 # rebalance_plan LABEL [--skip FILE]: read the members, the council's apps
 # and every instance into quiet-rebalance/, and plan the moves into
@@ -2195,8 +2201,8 @@ rebalance_plan() {
         > "$directory/moves-$label.txt" 2>> "$evidence/harness-errors.log"
 }
 rebalance_before_quiet() {
-    local started deadline round line target ordinal source to id phase answer moved=0 planned=0 now
-    local directory=$evidence/quiet-rebalance skip=$evidence/quiet-rebalance/skip.txt failed=()
+    local started deadline round line target ordinal source to id phase answer moved=0 planned=0 now settled=true
+    local directory=$evidence/quiet-rebalance skip=$evidence/quiet-rebalance/skip.txt failed=() recovery=()
     started=$(date +%s)
     deadline=$(( started + rebalance_budget ))
     mkdir -p "$directory"
@@ -2237,6 +2243,12 @@ rebalance_before_quiet() {
             if [ "$phase" = completed ]; then
                 moved=$(( moved + 1 ))
                 event --phase quiet-rebalance:move --target "$target-$ordinal" --verdict ok --duration $(( $(date +%s) - now )) --detail "m$id $source -> $to"
+            elif [ "$phase" = recovery-required ]; then
+                # Left for a person: the harness doesn't resolve, cancel or
+                # retry it, and goes on with the other moves.
+                printf '%s %s\n' "$target" "$ordinal" >> "$skip"
+                recovery+=("$target-$ordinal (m$id)")
+                event --phase quiet-rebalance:move --target "$target-$ordinal" --verdict fail --duration $(( $(date +%s) - now )) --detail "m$id $source -> $to ended recovery-required: left for a person (relish move resolve m$id)"
             else
                 printf '%s %s\n' "$target" "$ordinal" >> "$skip"
                 failed+=("$target-$ordinal: move m${id:-?} ended $phase")
@@ -2247,24 +2259,33 @@ rebalance_before_quiet() {
             fi
         done 3< "$directory/moves-$round.txt"
     done
-    settle quiet-rebalance 600 || true
+    # On probation: settle_timed_out records a timeout as a failure of class
+    # `probation`, which fails nothing.
+    if ! settle quiet-rebalance "$rebalance_settle" probation; then
+        settled=false
+        event --phase quiet-rebalance:settle --verdict probation --detail "the cluster didn't settle within $rebalance_settle s after the moves: recorded on probation, and the quiet tail starts anyway"
+    fi
     # The spread the tail starts on, from the cluster after the settle.
     rebalance_plan after || true
+    printf '%s\n' ${recovery[@]+"${recovery[@]}"} > "$directory/recovery-required.txt"
     if python3 - "$directory/state.json" "$directory/plan-first.json" "$directory/plan-after.json" \
+        "$directory/recovery-required.txt" "$settled" "$rebalance_settle" \
         "$planned" "$moved" "$(( $(date +%s) - started ))" ${failed[@]+"${failed[@]}"} <<'PY'
 import json, sys
 from pathlib import Path
-out, first, after, planned, moved, seconds, *failed = sys.argv[1:]
+out, first, after, recovery, settled, settle_deadline, planned, moved, seconds, *failed = sys.argv[1:]
 read = lambda path: json.loads(Path(path).read_text()) if Path(path).exists() else {}
 first, after = read(first), read(after)
+recovery = [line for line in Path(recovery).read_text().splitlines() if line]
 json.dump(dict(before=first.get("before", {}), after=after.get("before") or first.get("after", {}),
-               planned=int(planned), moved=int(moved), seconds=int(seconds), failed=failed), open(out, "w"), indent=1)
+               planned=int(planned), moved=int(moved), seconds=int(seconds), failed=failed, recovery=recovery,
+               settled=settled == "true", settle_deadline=int(settle_deadline)), open(out, "w"), indent=1)
 PY
     then :; else event --phase harness-error --target quiet-rebalance --detail 'could not write the rebalance summary'; fi
     line=$(python3 "$rebalance_tool" summary "$directory/state.json" 2>> "$evidence/harness-errors.log") \
         || line="The quiet tail's rebalance left no summary; see quiet-rebalance/ in the evidence."
     meta quiet_rebalance "$line"
-    event --phase quiet-rebalance --verdict "$([ "${#failed[@]}" -eq 0 ] && echo ok || echo fail)" \
+    event --phase quiet-rebalance --verdict "$([ "${#failed[@]}" -eq 0 ] && [ "${#recovery[@]}" -eq 0 ] && echo ok || echo fail)" \
         --duration $(( $(date +%s) - started )) --detail "$line"
     say "$line"
 }

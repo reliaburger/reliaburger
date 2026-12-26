@@ -174,6 +174,17 @@ class Summary(unittest.TestCase):
         self.assertEqual(line, "Before the quiet tail the harness moved 12 of 13 planned replicas in 410 s "
                                "(replicas per node 33/13/15 → 20/21/20); 1 failed: default/x-0: refused.")
 
+    def test_an_unsettled_cluster_and_a_recovery_required_move_are_said_apart_from_failures(self):
+        line = soak_rebalance.summary(dict(before={"rb-a-1": 6, "rb-a-2": 0, "rb-a-3": 0},
+                                           after={"rb-a-1": 3, "rb-a-2": 2, "rb-a-3": 1},
+                                           planned=4, moved=3, failed=[], recovery=["default/db-0 (m4)"],
+                                           settled=False, settle_deadline=600, seconds=700))
+        self.assertEqual(line, "Before the quiet tail the harness moved 3 of 4 planned replicas in 700 s "
+                               "(replicas per node 6/0/0 → 3/2/1); 1 left recovery-required for a person to "
+                               "resolve (`relish move resolve`): default/db-0 (m4); the cluster didn't settle "
+                               "within 600 s after the moves: recorded on probation, and the quiet tail "
+                               "started anyway.")
+
     def test_a_balanced_cluster_says_nothing_moved(self):
         line = soak_rebalance.summary(dict(before={"rb-a-1": 20, "rb-a-2": 21, "rb-a-3": 20},
                                            after={"rb-a-1": 20, "rb-a-2": 21, "rb-a-3": 20},
@@ -268,17 +279,22 @@ elif args == ["apps", "--instances"]:
     print(json.dumps([dict(node=r["node"], namespace=r["namespace"], app_name=r["app"], state="ready",
                            id=f"{r['namespace']}__{r['app']}-{r['ordinal']}") for r in replicas]))
 elif args[:2] == ["move", "status"]:
-    print(json.dumps(dict(id=int(args[2]), phase="completed")))
+    # A move of an app whose name has `stuck` needs a person (recovery-required).
+    stuck = state.get("stuck", {})
+    print(json.dumps(dict(id=int(args[2]), phase="recovery-required" if args[2] in stuck else "completed")))
 elif args[0] == "move":
     namespace, name = args[1].split("/")
     ordinal, target = int(args[args.index("--replica") + 1]), args[args.index("--to") + 1]
     if "pinned" in name:
         print("error: app doesn't fit the target", file=sys.stderr)
         sys.exit(1)
-    for replica in replicas:
-        if (replica["namespace"], replica["app"], replica["ordinal"]) == (namespace, name, ordinal):
-            replica["node"] = target
     state["moves"] = state.get("moves", 0) + 1
+    if "stuck" in name:
+        state.setdefault("stuck", {})[str(state["moves"])] = name
+    else:
+        for replica in replicas:
+            if (replica["namespace"], replica["app"], replica["ordinal"]) == (namespace, name, ordinal):
+                replica["node"] = target
     state.setdefault("log", []).append(" ".join(args))
     save()
     print(json.dumps(dict(id=state["moves"], phase="requested")))
@@ -297,36 +313,59 @@ class Harness(unittest.TestCase):
         text = self.script[self.script.index(f"{name}() {{"):]
         return text[:text.index("\n}\n") + 3]
 
-    def run_rebalance(self, replicas):
+    def run_rebalance(self, replicas, settles=True):
+        """Run rebalance_before_quiet against a fake cluster, with power.sh's
+        real `settle` and the harness's real `settle_timed_out`. A clock in a
+        file stands in for `date +%s`; when the cluster never settles, each
+        settle probe moves it on 100 s, so the 600 s deadline passes at once.
+        Returns the cluster, the calls the function made, and the record's
+        line."""
+        power = (Path(__file__).parent / "sustained" / "power.sh").read_text()
+        settle = power[power.index("settle() {"):]
+        settle = settle[:settle.index("\n}\n") + 3]
         with tempfile.TemporaryDirectory() as scratch:
             scratch = Path(scratch)
             (scratch / "cluster.json").write_text(json.dumps(dict(nodes=NODES, replicas=replicas)))
             (scratch / "fake.py").write_text(FAKE_CLUSTER)
+            (scratch / "clock").write_text("1000000\n")
             fake = f'python3 {scratch / "fake.py"} {scratch / "cluster.json"}'
+            probe = ("return 0" if settles else
+                     'echo $(( $(cat "$evidence/clock") + 100 )) > "$evidence/clock"; return 1')
             program = "\n".join([
                 "set -euo pipefail",
                 f"evidence={scratch}",
                 f"rebalance_tool={Path(__file__).parent / 'soak_rebalance.py'}",
-                "rebalance_budget=120 rebalance_move_budget=10",
+                "rebalance_budget=120 rebalance_move_budget=10 rebalance_settle=600",
                 f'rel() {{ {fake} "$@"; }}',
                 f"api_get() {{ {fake} diagnostics; }}",
                 f"instances_json() {{ {fake} apps --instances; }}",
                 "api_node() { echo 1; }",
+                'date() { cat "$evidence/clock"; }',
                 "open_window() { :; }",
-                'settle() { echo "settle $*" >> "$evidence/calls"; }',
+                'close_window() { echo "close_window $*" >> "$evidence/calls"; }',
+                f"settle_probe() {{ {probe}; }}",
+                "settle_between() { :; }",
+                'settle_succeeded() { echo "settle_succeeded $*" >> "$evidence/calls"; }',
+                'record_failure() { echo "record_failure $1 $2 disposition=${6:-open}" >> "$evidence/calls"; }',
                 'event() { echo "event $*" >> "$evidence/calls"; }',
                 'meta() { echo "$2" > "$evidence/meta-$1"; }',
                 "say() { :; }",
                 "sleep() { :; }",
+                settle.replace("settle() {", "real_settle() {", 1),
+                'settle() { echo "settle $*" >> "$evidence/calls"; real_settle "$@"; }',
+                self.function("settle_timed_out"),
                 self.function("rebalance_plan"),
                 self.function("rebalance_before_quiet"),
                 "rebalance_before_quiet",
+                'echo "after the rebalance" >> "$evidence/calls"',
             ])
             result = subprocess.run(["bash", "-c", program], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     text=True, timeout=120)
             self.assertEqual(result.returncode, 0, result.stderr)
             cluster = json.loads((scratch / "cluster.json").read_text())
-            return (cluster, (scratch / "calls").read_text(), (scratch / "meta-quiet_rebalance").read_text().strip())
+            calls = (scratch / "calls").read_text()
+            self.assertTrue(calls.endswith("after the rebalance\n"), calls)
+            return (cluster, calls, (scratch / "meta-quiet_rebalance").read_text().strip())
 
     def test_the_quiet_tail_entry_moves_a_skewed_cluster_within_the_bound(self):
         replicas = [dict(namespace="default", app=f"daemon-{index}", ordinal=ordinal, node=node)
@@ -344,7 +383,9 @@ class Harness(unittest.TestCase):
         self.assertEqual(next(r for r in cluster["replicas"] if r["app"] == "data")["node"], "rb-a-1")
         self.assertEqual(next(r for r in cluster["replicas"] if r["app"] == "a-pinned")["node"], "rb-a-1")
         self.assertFalse([move for move in cluster["log"] if "daemon" in move])
-        self.assertIn("settle quiet-rebalance 600", calls)
+        self.assertIn("settle quiet-rebalance 600 probation", calls)
+        self.assertIn("settle_succeeded quiet-rebalance", calls)
+        self.assertNotIn("record_failure", calls)
         self.assertIn("--phase quiet-rebalance:move --target default/a-pinned-0 --verdict fail", calls)
         self.assertIn("--phase quiet-rebalance:move --target default/app-", calls)
         self.assertRegex(line, r"^Before the quiet tail the harness moved \d+ of \d+ planned replicas in \d+ s "
@@ -357,6 +398,48 @@ class Harness(unittest.TestCase):
         self.assertEqual(line, "Before the quiet tail the replicas were already spread (2/2/2); the harness moved none.")
         self.assertIn("--phase quiet-rebalance --verdict ok", calls)
 
+    def test_a_cluster_that_doesnt_settle_after_the_moves_is_a_probation_finding_and_the_tail_starts(self):
+        # Maintainer decision, 25 December 2026: the settle after the moves
+        # is on probation, so it's recorded (an event, a failure of class
+        # `probation`, the record's line) and the run isn't failed.
+        replicas = [dict(namespace="default", app=f"app-{index}", ordinal=0, node="rb-a-1") for index in range(6)]
+        cluster, calls, line = self.run_rebalance(replicas, settles=False)
+        self.assertTrue(cluster["moves"])
+        self.assertIn("settle quiet-rebalance 600 probation", calls)
+        self.assertNotIn("settle_succeeded", calls)
+        failures = [call for call in calls.splitlines() if call.startswith("record_failure")]
+        self.assertEqual(failures, ["record_failure settle quiet-rebalance did not settle within 600 s "
+                                    "disposition=probation"])
+        self.assertIn("event --phase quiet-rebalance:settle --verdict probation", calls)
+        self.assertIn("didn't settle within 600 s after the moves: recorded on probation, "
+                      "and the quiet tail started anyway", line)
+        self.assertTrue(line.startswith("Before the quiet tail the harness moved "), line)
+
+    def test_a_spread_cluster_that_doesnt_settle_still_says_so(self):
+        replicas = [dict(namespace="default", app=f"app-{index}", ordinal=0, node=NODES[index % 3]) for index in range(6)]
+        _, calls, line = self.run_rebalance(replicas, settles=False)
+        self.assertIn("disposition=probation", calls)
+        self.assertEqual(line, "Before the quiet tail the replicas were already spread (2/2/2); the harness moved "
+                               "none; the cluster didn't settle within 600 s after the moves: recorded on "
+                               "probation, and the quiet tail started anyway.")
+
+    def test_a_recovery_required_move_is_logged_and_left_for_a_person(self):
+        replicas = [dict(namespace="default", app="a-stuck-db", ordinal=0, node="rb-a-1")]
+        replicas += [dict(namespace="default", app=f"app-{index}", ordinal=0, node="rb-a-1") for index in range(5)]
+        cluster, calls, line = self.run_rebalance(replicas)
+        # Asked once, never retried, cancelled or resolved by the harness.
+        self.assertEqual([move for move in cluster["log"] if "a-stuck-db" in move],
+                         ["move default/a-stuck-db --replica 0 --to rb-a-2"])
+        self.assertFalse([move for move in cluster["log"] if "resolve" in move or "cancel" in move])
+        self.assertRegex(calls, r"event --phase quiet-rebalance:move --target default/a-stuck-db-0 --verdict fail "
+                                r"--duration \d+ --detail m1 rb-a-1 -> rb-a-2 ended recovery-required: "
+                                r"left for a person \(relish move resolve m1\)")
+        self.assertIn("--phase quiet-rebalance:move --target default/app-", calls)
+        self.assertIn("1 left recovery-required for a person to resolve "
+                      "(`relish move resolve`): default/a-stuck-db-0 (m1)", line)
+        self.assertNotIn("failed", line)
+        self.assertNotIn("record_failure", calls)
+
     def test_the_rebalance_runs_before_the_quiet_tail_starts(self):
         tail = self.script[self.script.index('if [ "$quiet_tail" -gt 0 ]; then\n    # The tail starts'):]
         self.assertLess(tail.index("rebalance_before_quiet"), tail.index("quiet_started=$(date +%s)"))
@@ -365,7 +448,8 @@ class Harness(unittest.TestCase):
         function = self.script[self.script.index("rebalance_before_quiet() {"):]
         function = function[:function.index("\n}\n")]
         self.assertIn("deadline", function)
-        self.assertIn("settle quiet-rebalance", function)
+        self.assertIn('settle quiet-rebalance "$rebalance_settle" probation', function)
+        self.assertIn("\nrebalance_settle=600\n", self.script)
         self.assertIn("open_window quiet-rebalance", function)
         self.assertIn("move status", function)
         self.assertIn("meta quiet_rebalance", function)

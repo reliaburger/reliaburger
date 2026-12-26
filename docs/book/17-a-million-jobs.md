@@ -5692,6 +5692,19 @@ whose label only one node has. It stops after 20 minutes whatever happens.
 If the moves fail, the tail's checks judge the cluster as they did before,
 which is the honest outcome: an alert that fires then is a finding.
 
+Two things can go wrong after a move is asked for, and the harness handles
+neither by itself. A move can end `recovery-required`: the replica was handed
+to its target and something broke after that, so only an admin's `relish move
+resolve` should decide what happens to it. The harness logs the move, leaves
+it alone and goes on with the others, and the record's line names it as left
+for a person. And the cluster may not settle within ten minutes of the moves.
+That's a new check, so it starts on probation, as the soak's other new checks
+did: the harness records it the way it records any finding on probation (a
+failure of class `probation`, which `sustained_check.py` lists and doesn't
+fail the run on), says so in the record's line, and starts the tail anyway.
+A cluster that's still settling when the tail starts is what the tail's own
+checks are there to judge.
+
 That leaves the product question open. A cluster that never rebalances
 after a node returns meets this on small nodes too, outside any soak.
 Whether Reliaburger should rebalance by itself, under a budget, is a design
