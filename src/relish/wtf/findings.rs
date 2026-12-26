@@ -275,7 +275,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "drain-waiting",
         severities: WARNING,
-        meaning: "a node is draining (`relish drain`) and no other node can take a replacement for a replica the drain would move: a required label only that node has, no room elsewhere, or every other node cordoned or down. The replica keeps running where it is and moves by itself once a node can take it, so the drain can't finish until one can, or until `relish uncordon` gives it up; `relish drain --force` doesn't stop such a replica. It lists each waiting replica with the scheduler's reason. An OS rollout's drain never raises it",
+        meaning: "a node is draining (`relish drain`) and no other node can take a replacement for a replica the drain would move: a required label only that node has, no room elsewhere, or every other node cordoned or down. The replica keeps running where it is and moves by itself once a node can take it, so the drain can't finish until one can, until `relish drain --force` stops it (its app then runs short until the node is uncordoned), or until `relish uncordon` gives the drain up. `--force` stops what waits when it runs, so on a drain already forced the finding says to run it again. It lists each waiting replica with the scheduler's reason. An OS rollout's drain never raises it",
         thresholds: &[],
     },
     FindingKind {
@@ -287,7 +287,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "drain-forced-stops",
         severities: WARNING,
-        meaning: "a forced drain (`relish drain --force`) stopped replicas that couldn't move and holds them stopped, their data still on the node, until `relish uncordon`. It names their apps in `strands`, and the apps' own `no-backends` and `under-replicated` findings name it as their `cause`",
+        meaning: "a forced drain (`relish drain --force`) stopped replicas that couldn't move and holds them stopped until `relish uncordon`: ones whose data is still on the node, and ones no other node could take, whose apps run short meanwhile. It names their apps in `strands`, and the apps' own `no-backends` and `under-replicated` findings name it as their `cause`",
         thresholds: &[],
     },
     FindingKind {

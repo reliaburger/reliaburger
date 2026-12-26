@@ -1310,7 +1310,10 @@ impl StateMachineInner {
                         // place, not yet activated, is cancelled in the
                         // same entry (#657): the replica's data stays here.
                         self.cancel_unactivated_move(&stop, node_id, *started_at_unix_secs);
-                        if !forced_stops.contains(&stop) {
+                        let recorded = forced_stops
+                            .iter()
+                            .any(|old| old.app == stop.app && old.ordinal == stop.ordinal);
+                        if !recorded {
                             forced_stops.push(stop);
                         }
                     }
@@ -11458,6 +11461,63 @@ mod tests {
             inner.apply_request(&uncordon("n2", CordonReason::Drain))
         ));
         assert!(inner.state.drains.contains_key("n2"));
+    }
+
+    /// #3227: the scheduler records that an app is short a pass or two
+    /// after the drain starts, so a first forced drain finds no replica
+    /// waiting and stops none. Run again once the replica waits, it stops
+    /// it and keeps the stops already recorded; run a third time before
+    /// the scheduler's next pass, it adds nothing.
+    #[test]
+    fn a_forced_drain_run_again_stops_the_replica_found_waiting() {
+        use crate::cluster::drain::Blocker;
+        let mut inner = StateMachineInner::default();
+        let db = volume_app_on(&mut inner, "n1");
+        let web = crate::meat::types::AppId::new("web", "default");
+        inner
+            .state
+            .apps
+            .insert(web.clone(), toml::from_str(r#"image = "web:1""#).unwrap());
+        inner.state.scheduling.insert(
+            web.clone(),
+            vec![crate::meat::types::Placement {
+                node_id: crate::meat::types::NodeId::new("n1"),
+                resources: Default::default(),
+                ordinal: 0,
+            }],
+        );
+
+        inner.apply_request(&drain_start("n1", "bob", 600, true));
+        let stops = inner.state.drains["n1"].forced_stops.clone();
+        assert_eq!(stops.len(), 1, "only the volume app: {stops:?}");
+        assert_eq!(
+            (&stops[0].app, stops[0].blocker),
+            (&db, Blocker::ManagedVolume)
+        );
+
+        // The scheduler's pass finds no node for web's replacement.
+        inner.state.unschedulable.insert(
+            web.clone(),
+            crate::meat::types::Unschedulable {
+                placed: 0,
+                wanted: 1,
+                reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            },
+        );
+        for _ in 0..2 {
+            inner.apply_request(&drain_start("n1", "bob", 600, true));
+            let stops = inner.state.drains["n1"].forced_stops.clone();
+            assert_eq!(stops.len(), 2, "{stops:?}");
+            assert_eq!(
+                (&stops[0].app, stops[0].blocker),
+                (&db, Blocker::ManagedVolume)
+            );
+            assert_eq!((&stops[1].app, stops[1].blocker), (&web, Blocker::NoNode));
+            assert_eq!(
+                stops[1].reason,
+                Some(crate::meat::types::UnplacedReason::NoLabelMatch)
+            );
+        }
     }
 
     #[test]

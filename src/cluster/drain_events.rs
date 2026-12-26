@@ -536,14 +536,17 @@ fn blocker_word(blocker: Blocker) -> &'static str {
     match blocker {
         Blocker::ManagedVolume => "managed_volume",
         Blocker::HostPath => "host_path",
+        Blocker::NoNode => "no_node",
     }
 }
 
-/// Where a blocked replica's data is.
-fn data_home(blocker: Blocker) -> &'static str {
+/// Where a blocked replica's data is, or `None` for one that keeps none
+/// on the node: it's blocked only because no other node can take it.
+fn data_home(blocker: Blocker) -> Option<&'static str> {
     match blocker {
-        Blocker::ManagedVolume => "a managed volume",
-        Blocker::HostPath => "a host path",
+        Blocker::ManagedVolume => Some("a managed volume"),
+        Blocker::HostPath => Some("a host path"),
+        Blocker::NoNode => None,
     }
 }
 
@@ -1028,14 +1031,35 @@ fn released_severity(status: &DrainStatus) -> EventSeverity {
 fn drained_event(status: &DrainStatus, now_unix_secs: u64, apps: &BTreeSet<AppId>) -> DrainEvent {
     let took = now_unix_secs.saturating_sub(status.started_at_unix_secs);
     let stopped = status.stopped.len();
-    let forced = if stopped == 0 {
-        String::new()
-    } else {
-        format!(
-            "{} stopped by --force with {} data left in place; ",
-            count(stopped, "replica", "replicas"),
-            if stopped == 1 { "its" } else { "their" }
-        )
+    // Those no other node could take leave no data behind (#3227).
+    let short = status
+        .stopped
+        .iter()
+        .filter(|stop| stop.runs_short())
+        .count();
+    let with_data = stopped - short;
+    let data_left = format!(
+        "with {} data left in place",
+        if with_data == 1 { "its" } else { "their" }
+    );
+    let no_node = format!(
+        "with no node to take {}",
+        if short == 1 { "it" } else { "them" }
+    );
+    let forced = match (with_data, short) {
+        (0, 0) => String::new(),
+        (_, 0) => format!(
+            "{} stopped by --force {data_left}; ",
+            count(with_data, "replica", "replicas")
+        ),
+        (0, _) => format!(
+            "{} stopped by --force {no_node}; ",
+            count(short, "replica", "replicas")
+        ),
+        _ => format!(
+            "{} stopped by --force {data_left} and {short} {no_node}; ",
+            count(with_data, "replica", "replicas")
+        ),
     };
     let mut details = life_details("drained", status, apps);
     let released = released_words(status, &mut details);
@@ -1149,10 +1173,14 @@ fn ended_event(status: &DrainStatus, apps: &BTreeSet<AppId>) -> DrainEvent {
     let stopped = status.stopped.len();
     if stopped > 0 {
         details.insert("forced_stops".to_string(), stopped.to_string());
+        // "There" is where a stopped replica's data is. One that no other
+        // node could take starts wherever the scheduler finds it a node.
+        let all_have_data = !status.stopped.iter().any(|stop| stop.runs_short());
         message.push_str(&format!(
-            "; the {} it stopped by --force {} there again",
+            "; the {} it stopped by --force {}{} again",
             count(stopped, "replica", "replicas"),
-            if stopped == 1 { "starts" } else { "start" }
+            if stopped == 1 { "starts" } else { "start" },
+            if all_have_data { " there" } else { "" }
         ));
     }
     // Last, as it's what outlives the drain: uncordoned or not, the node
@@ -1208,8 +1236,11 @@ fn waiting_events(status: &DrainStatus, waiting: &[&WaitingWorkload]) -> Vec<Dra
             }
             let one = names.len() == 1;
             let stay = if one { "it stays" } else { "they stay" };
+            // `--force` stops what waits when it runs (#3227), so on a
+            // drain already forced it has to be run again.
             let way_on = match status.os_rollout_id() {
-                None => ", or until uncordon",
+                None if status.force => ", or until --force is run again or uncordon",
+                None => ", or until --force or uncordon",
                 Some(_) => " (relish os status)",
             };
             Some(DrainEvent {
@@ -1264,7 +1295,9 @@ fn blocked_events(status: &DrainStatus, blocked: &[&BlockedWorkload]) -> Vec<Dra
             }
             let named = list_words(&listed(&names));
             let keeps = if one { "keeps its" } else { "keep their" };
-            let home = data_home(blocker);
+            // A replica with no data here isn't blocked: it waits
+            // ([`waiting_events`]).
+            let home = data_home(blocker)?;
             let (severity, message) = match status.os_rollout_id() {
                 None => (
                     EventSeverity::Warning,
@@ -1297,7 +1330,8 @@ fn blocked_events(status: &DrainStatus, blocked: &[&BlockedWorkload]) -> Vec<Dra
 }
 
 /// One decision per app whose replicas a forced drain of `node` newly
-/// stops. A stop, never a move: the data stays where it is.
+/// stops. A stop, never a move: the data stays where it is, or for a
+/// replica no other node could take (#3227), the app runs short.
 fn forced_stop_events(node: &str, stops: &[&ForcedStop]) -> Vec<DrainEvent> {
     let mut by_app: BTreeMap<&AppId, Vec<&ForcedStop>> = BTreeMap::new();
     for stop in stops {
@@ -1316,23 +1350,44 @@ fn forced_stop_events(node: &str, stops: &[&ForcedStop]) -> Vec<DrainEvent> {
                 .iter()
                 .map(|name| format!("{name} on {node}"))
                 .collect();
-            let decision = Decision::new("placement.drain_forced")
+            let mut decision = Decision::new("placement.drain_forced")
                 .with("blocker", blocker_word(blocker))
                 .with("draining", node)
                 .with("stopped", stopped.join(", "));
+            let named = list_words(&listed(&names));
+            let message = match data_home(blocker) {
+                Some(home) => format!(
+                    "forced drain of {node} stops {named}, not moved: {} data stays in \
+                     {home} there, and {} there again after uncordon",
+                    if one { "its" } else { "their" },
+                    if one { "it starts" } else { "they start" },
+                ),
+                // One app, so one reason for every replica of it.
+                None => {
+                    let reason = replicas.first()?.reason;
+                    if let Some(word) = reason
+                        .and_then(|reason| serde_json::to_value(reason).ok())
+                        .as_ref()
+                        .and_then(|word| word.as_str())
+                    {
+                        decision = decision.with("reason", word);
+                    }
+                    let why = reason
+                        .map(|reason| format!(" ({reason})"))
+                        .unwrap_or_default();
+                    format!(
+                        "forced drain of {node} stops {named}, which no other node can \
+                         take{why}: {app} runs {} short until uncordon",
+                        count(names.len(), "replica", "replicas"),
+                    )
+                }
+            };
             Some(DrainEvent {
                 kind: EventKind::Placement,
                 node: node.to_string(),
                 app: Some(app.clone()),
                 severity: EventSeverity::Warning,
-                message: format!(
-                    "forced drain of {node} stops {}, not moved: {} data stays in {} there, \
-                     and {} there again after uncordon",
-                    list_words(&listed(&names)),
-                    if one { "its" } else { "their" },
-                    data_home(blocker),
-                    if one { "it starts" } else { "they start" },
-                ),
+                message,
                 details: decision.into_details(),
             })
         })
@@ -1679,6 +1734,7 @@ mod tests {
             app: AppId::new("db", "default"),
             ordinal: 0,
             blocker: Blocker::ManagedVolume,
+            reason: None,
         }];
         let events = observer.observe(&one(forced.clone()), 2_901);
         assert_eq!(changes(&events), ["started", "placement.drain_forced"]);
@@ -1733,6 +1789,7 @@ mod tests {
             app: AppId::new("db", "default"),
             ordinal: 0,
             blocker: Blocker::ManagedVolume,
+            reason: None,
         }];
         observer.observe(&one(forced.clone()), 1_001);
         forced.phase = DrainPhase::TimedOut;
@@ -1798,6 +1855,7 @@ mod tests {
             app: AppId::new("db", "default"),
             ordinal: 0,
             blocker: Blocker::ManagedVolume,
+            reason: None,
         }];
         observer.observe(&one(drained), 1_060);
         let events = observer.observe(&BTreeMap::new(), 1_070);
@@ -2537,7 +2595,7 @@ mod tests {
             decision.message,
             "default/web holds the drain of n1: no node can take a replacement for \
              default__web-0 and default__web-1 (no ready node has its required labels \
-             (x=yes)), so they stay until a node can, or until uncordon"
+             (x=yes)), so they stay until a node can, or until --force or uncordon"
         );
         assert_eq!(decision.details["draining"], "n1");
         assert_eq!(decision.details["reason"], "no_label_match");
@@ -2566,6 +2624,135 @@ mod tests {
         assert_eq!(
             timed_out[0].details["waiting"],
             "default__web-0, default__web-1"
+        );
+    }
+
+    /// #3227: forcing the drain once the replicas wait stops them. The
+    /// decision says they were stopped for want of a node, with the
+    /// scheduler's reason, and that their app now runs short; the drain's
+    /// own lines never say their data was left anywhere.
+    #[test]
+    fn forcing_a_drain_stops_the_replicas_no_node_can_take_and_says_the_app_runs_short() {
+        let mut observer = leading();
+        let mut draining = status("n1");
+        draining.waiting = vec![waiting("web", 0), waiting("web", 1)];
+        observer.observe(&one(draining.clone()), 1_001);
+
+        let mut forced = draining.clone();
+        forced.set_by = "bob".to_string();
+        forced.started_at_unix_secs = 1_100;
+        forced.deadline_unix_secs = 1_100 + 600;
+        forced.force = true;
+        forced.waiting.clear();
+        forced.stopping = vec![workload("web", 0), workload("web", 1)];
+        forced.stopped = [0, 1]
+            .into_iter()
+            .map(|ordinal| ForcedStop {
+                app: AppId::new("web", "default"),
+                ordinal,
+                blocker: Blocker::NoNode,
+                reason: Some(crate::meat::types::UnplacedReason::NoLabelMatch),
+            })
+            .collect();
+        let events = observer.observe(&one(forced.clone()), 1_101);
+        assert_eq!(changes(&events), ["started", "placement.drain_forced"]);
+        assert_eq!(
+            events[0].message,
+            "drain of n1 started again, forced: 2 replicas to stop where they are"
+        );
+        let stop = &events[1];
+        assert_eq!(stop.severity, EventSeverity::Warning);
+        assert_eq!(stop.app, Some(AppId::new("web", "default")));
+        assert_eq!(
+            stop.message,
+            "forced drain of n1 stops default__web-0 and default__web-1, which no other \
+             node can take (no ready node has its required labels): default/web runs 2 \
+             replicas short until uncordon"
+        );
+        assert_eq!(
+            stop.details,
+            BTreeMap::from([
+                ("rule".to_string(), "placement.drain_forced".to_string()),
+                ("blocker".to_string(), "no_node".to_string()),
+                ("reason".to_string(), "no_label_match".to_string()),
+                ("draining".to_string(), "n1".to_string()),
+                (
+                    "stopped".to_string(),
+                    "default__web-0 on n1, default__web-1 on n1".to_string()
+                ),
+            ])
+        );
+
+        forced.stopping.clear();
+        forced.phase = DrainPhase::Drained;
+        // One replica of a volume app was stopped too.
+        forced.stopped.push(ForcedStop {
+            app: AppId::new("db", "default"),
+            ordinal: 0,
+            blocker: Blocker::ManagedVolume,
+            reason: None,
+        });
+        let events = observer.observe(&one(forced.clone()), 1_160);
+        let drained = events
+            .iter()
+            .find(|event| event.details.get("change").map(String::as_str) == Some("drained"));
+        assert_eq!(
+            drained.unwrap().message,
+            "n1 is drained after 1m: 1 replica stopped by --force with its data left in \
+             place and 2 with no node to take them; it stays cordoned until relish uncordon n1"
+        );
+        let ended = observer.observe(&BTreeMap::new(), 1_170);
+        assert_eq!(
+            ended[0].message,
+            "drain of n1 ended: the node was drained; the 3 replicas it stopped by --force \
+             start again"
+        );
+    }
+
+    /// #3227: with only replicas no node could take stopped, the drained
+    /// line says so and nothing about data.
+    #[test]
+    fn a_drained_node_says_what_force_stopped_for_want_of_a_node() {
+        let mut observer = leading();
+        let mut drained = status("n1");
+        drained.force = true;
+        drained.phase = DrainPhase::Drained;
+        drained.stopped = vec![ForcedStop {
+            app: AppId::new("web", "default"),
+            ordinal: 0,
+            blocker: Blocker::NoNode,
+            reason: Some(crate::meat::types::UnplacedReason::NoRoom),
+        }];
+        let events = observer.observe(&one(drained), 1_060);
+        let said = events
+            .iter()
+            .find(|event| event.details.get("change").map(String::as_str) == Some("drained"));
+        assert_eq!(
+            said.unwrap().message,
+            "n1 is drained after 1m: 1 replica stopped by --force with no node to take it; \
+             it stays cordoned until relish uncordon n1"
+        );
+    }
+
+    /// #3227: `--force` stops what waits when it runs. A replica that
+    /// comes to wait on a drain already forced isn't stopped, and its
+    /// decision says what would stop it.
+    #[test]
+    fn a_replica_that_waits_on_a_forced_drain_says_to_force_again() {
+        let mut observer = leading();
+        let mut forced = status("n1");
+        forced.force = true;
+        forced.moving = vec![workload("web", 0)];
+        observer.observe(&one(forced.clone()), 1_001);
+        forced.moving.clear();
+        forced.waiting = vec![waiting("web", 0)];
+        let events = observer.observe(&one(forced), 1_002);
+        assert_eq!(changes(&events), ["placement.drain_waiting"]);
+        assert_eq!(
+            events[0].message,
+            "default/web holds the drain of n1: no node can take a replacement for \
+             default__web-0 (no ready node has its required labels (x=yes)), so it stays \
+             until a node can, or until --force is run again or uncordon"
         );
     }
 

@@ -463,6 +463,12 @@
   },
   {
     "source": "tests/cluster_failover.rs",
+    "function": "a_forced_drain_stops_the_replica_no_other_node_can_take_and_moves_the_rest",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_forced_drain_stops_the_replica_no_other_node_can_take_and_moves_the_rest"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
     "function": "a_drain_and_a_rolling_deploy_spend_one_availability_budget",
     "binary": "reliaburger::cluster_failover",
     "test": "a_drain_and_a_rolling_deploy_spend_one_availability_budget"

@@ -2341,10 +2341,13 @@ pub fn plan_pass(
             Replicas::Fixed(_) if crate::cluster::drain::surges(spec) => {
                 // A drained node that has died or lapsed loses its replicas
                 // the way any such node does: they're replaced, not waited for.
+                // One a forced drain stopped, because no other node could
+                // take it, isn't leaving for anywhere: it stops now (#3227).
                 previous
                     .iter()
                     .filter(|p| drained.contains(&p.node_id) && !collided.contains(&p.ordinal))
                     .filter(|p| !liveness.lost(&p.node_id))
+                    .filter(|p| !liveness.forced.contains(&(app_id.clone(), p.ordinal)))
                     .cloned()
                     .collect()
             }
@@ -2515,7 +2518,16 @@ pub fn plan_pass(
             .iter()
             .map(|p| p.node_id.clone())
             .collect();
-        let (placements, added_ordinals) = number_placements(previous, kept, decision.placements);
+        // A replica a forced drain holds stopped keeps its ordinal while
+        // the drain lasts (#3227).
+        let stopped_ordinals: HashSet<u32> = liveness
+            .forced
+            .iter()
+            .filter(|(app, _)| app == app_id)
+            .map(|(_, ordinal)| *ordinal)
+            .collect();
+        let (placements, added_ordinals) =
+            number_placements(previous, kept, decision.placements, &stopped_ordinals);
         // A short app plans the same placements tick after tick; committing
         // them again would only grow the Raft log.
         if !same_placements(previous, &placements) {
@@ -2760,14 +2772,24 @@ fn same_placements(
 /// whole. Any other takes the lowest free ordinal: the one a lost replica
 /// gave up, or the next one up on a scale-up.
 ///
+/// `reserved` ordinals are never free: they belong to replicas a forced
+/// drain holds stopped (#3227). The pass never keeps a placement under such
+/// an ordinal, so a new replica given one would be dropped and placed again
+/// every tick, under the stopped replica's name.
+///
 /// Also returns the ordinal each of `added` got, in `added`'s order, so the
 /// scheduler's reasons can be matched to the instances they name.
 fn number_placements(
     previous: &[crate::meat::types::Placement],
     kept: Vec<crate::meat::types::Placement>,
     added: Vec<crate::meat::types::Placement>,
+    reserved: &HashSet<u32>,
 ) -> (Vec<crate::meat::types::Placement>, Vec<u32>) {
-    let mut taken: HashSet<u32> = kept.iter().map(|p| p.ordinal).collect();
+    let mut taken: HashSet<u32> = kept
+        .iter()
+        .map(|p| p.ordinal)
+        .chain(reserved.iter().copied())
+        .collect();
     let mut placements = kept;
     let mut ordinals = vec![0u32; added.len()];
     let mut unnumbered = Vec::new();
@@ -14132,6 +14154,153 @@ image = "web:v1"
             .clear("n1", crate::cluster::cordon::CordonReason::Drain);
         let decisions = plan_with_cordons(&mut three_nodes(), &desired, &["n1", "n2", "n3"]);
         assert_eq!(placed_pairs(&decisions, &db), vec![("n1".to_string(), 0)]);
+    }
+
+    /// #3227: a forced drain stops a replica no other node can take, and
+    /// the app runs one short on purpose until the node is uncordoned. The
+    /// scheduler's verdict comes a pass after the drain starts, so the
+    /// first `--force` finds nothing waiting and stops nothing; run again,
+    /// it stops exactly the stranded replica. A replica that has somewhere
+    /// to go still moves, replacement first.
+    #[test]
+    fn a_forced_drain_stops_the_replica_no_node_can_take_and_moves_the_rest() {
+        let web = AppId::new("web", "default");
+        let api = AppId::new("api", "default");
+        let mut desired = DesiredState::default();
+        // Two nodes of 4000m: web's 3000m replicas fill one each, so n2
+        // has no room for a second; api's fits anywhere.
+        let big = app_spec(3000, 2);
+        desired
+            .scheduling
+            .insert(web.clone(), placed_as(&big, &[("n1", 0), ("n2", 1)]));
+        desired.apps.insert(web.clone(), big);
+        desired.apps.insert(api.clone(), app_spec(100, 1));
+        desired.scheduling.insert(api.clone(), placed_on(&["n1"]));
+        let alive = || HashSet::from(["n1", "n2"].map(NodeId::new));
+        let fresh = |desired: &DesiredState, serving: &[(&str, &AppId, u32)]| {
+            let mut cache = ClusterStateCache::new();
+            for name in ["n1", "n2"] {
+                cache.set_node(sched_node(name, 4000, BTreeMap::new()));
+            }
+            for (node, app, ordinal) in serving {
+                cache.record_serving_instance(&NodeId::new(*node), app, *ordinal);
+            }
+            crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
+            cache
+        };
+        // Commit a pass as the leader does: its placements, and the apps
+        // it found short.
+        let commit = |desired: &mut DesiredState, plan: PassPlan| {
+            for decision in plan.decisions {
+                desired
+                    .scheduling
+                    .insert(decision.app_id, decision.placements);
+            }
+            desired.unschedulable = plan.unschedulable.into_iter().collect();
+        };
+        let everything = [("n1", &web, 0), ("n2", &web, 1), ("n1", &api, 0)];
+
+        // The first forced drain: nothing is known to wait yet.
+        drain_node(&mut desired, "n1", true);
+        assert!(desired.drains["n1"].forced_stops.is_empty());
+        let plan = provenance_of(&mut fresh(&desired, &everything), &desired, alive());
+        assert_eq!(
+            plan.unschedulable[&web].reason,
+            crate::meat::types::UnplacedReason::NoRoom
+        );
+        assert!(placed_pairs(&plan.decisions, &web).is_empty(), "it stays");
+        assert_eq!(
+            placed_pairs(&plan.decisions, &api),
+            vec![("n1".to_string(), 0), ("n2".to_string(), 1)],
+            "api surges"
+        );
+        commit(&mut desired, plan);
+        let drain = crate::cluster::drain::status(&desired, "n1", 10, None).unwrap();
+        assert_eq!(drain.waiting.len(), 1, "{drain:?}");
+
+        // Forced again: exactly web's replica on n1 is stopped.
+        drain_node(&mut desired, "n1", true);
+        let stops = desired.drains["n1"].forced_stops.clone();
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        assert_eq!((&stops[0].app, stops[0].ordinal), (&web, 0));
+        assert_eq!(stops[0].blocker, crate::cluster::drain::Blocker::NoNode);
+        let plan = provenance_of(&mut fresh(&desired, &everything), &desired, alive());
+        assert_eq!(
+            placed_pairs(&plan.decisions, &web),
+            vec![("n2".to_string(), 1)],
+            "stopped at once, and started nowhere else"
+        );
+        assert!(
+            placed_pairs(&plan.decisions, &api).is_empty(),
+            "api's replacement doesn't serve yet, so its replica isn't stopped: {:?}",
+            plan.decisions
+        );
+        assert!(!plan.unschedulable.contains_key(&web), "short on purpose");
+        commit(&mut desired, plan);
+
+        // api moves as any drained replica does, once its replacement serves.
+        let moved = [("n2", &web, 1), ("n1", &api, 0), ("n2", &api, 1)];
+        let cache = fresh(&desired, &moved);
+        assert_eq!(grant_drain_steps(&mut desired, &cache), 1);
+        let plan = provenance_of(&mut fresh(&desired, &moved), &desired, alive());
+        assert_eq!(
+            placed_pairs(&plan.decisions, &api),
+            vec![("n2".to_string(), 1)]
+        );
+        commit(&mut desired, plan);
+        let settled = [("n2", &web, 1), ("n2", &api, 1)];
+        let plan = provenance_of(&mut fresh(&desired, &settled), &desired, alive());
+        assert!(plan.decisions.is_empty(), "{:?}", plan.decisions);
+        assert!(plan.unschedulable.is_empty(), "{:?}", plan.unschedulable);
+
+        // Uncordon: web gets its second replica back.
+        desired.drains.clear();
+        desired
+            .cordons
+            .clear("n1", crate::cluster::cordon::CordonReason::Drain);
+        let plan = provenance_of(&mut fresh(&desired, &settled), &desired, alive());
+        let back = placed_pairs(&plan.decisions, &web);
+        assert_eq!(back.len(), 2, "{back:?}");
+        assert!(back.iter().any(|(node, _)| node == "n1"), "{back:?}");
+    }
+
+    /// #3227: while a forced drain holds a replica stopped, its ordinal is
+    /// spoken for. A replica the app adds meanwhile (a scale-up, or a
+    /// replacement for one lost elsewhere) takes another one. Reusing it
+    /// would put a second replica under the stopped one's name, and the
+    /// pass, which never keeps a force-stopped ordinal, would drop and
+    /// place that replica again every tick.
+    #[test]
+    fn a_force_stopped_replicas_ordinal_is_not_reused_while_its_drain_lasts() {
+        let web = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        // Four wanted, one of them stopped on n1: three run.
+        let spec = app_spec(100, 4);
+        desired
+            .scheduling
+            .insert(web.clone(), placed_as(&spec, &[("n2", 1), ("n3", 2)]));
+        desired.apps.insert(web.clone(), spec);
+        drain_node(&mut desired, "n1", true);
+        desired.drains.get_mut("n1").unwrap().forced_stops.push(
+            crate::cluster::drain::ForcedStop {
+                app: web.clone(),
+                ordinal: 0,
+                blocker: crate::cluster::drain::Blocker::NoNode,
+                reason: Some(crate::meat::types::UnplacedReason::NoRoom),
+            },
+        );
+
+        let decisions = plan_with_cordons(&mut three_nodes(), &desired, &["n1", "n2", "n3"]);
+        let ordinals: Vec<u32> = placed_pairs(&decisions, &web)
+            .into_iter()
+            .map(|(_, ordinal)| ordinal)
+            .collect();
+        assert_eq!(ordinals, [1, 2, 3], "not web-0, which is stopped on n1");
+        desired
+            .scheduling
+            .insert(web.clone(), decisions[0].placements.clone());
+        let decisions = plan_with_cordons(&mut three_nodes(), &desired, &["n1", "n2", "n3"]);
+        assert!(decisions.is_empty(), "settled: {decisions:?}");
     }
 
     /// The review of #3090 (H1): a leader that has no fresh report from the

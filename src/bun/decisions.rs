@@ -224,9 +224,11 @@ pub const RULES: &[DecisionRule] = &[
         meaning: "a drain would move the app's replica, but the scheduler finds no node that \
                   can take a replacement (a required label only the draining node has, no \
                   room, every other node cordoned or down), so the replica keeps running \
-                  where it is and holds the drain until a node can take one or `relish \
-                  uncordon` ends the drain. `relish drain --force` doesn't stop it. Under an \
-                  OS rollout's drain it's an info line",
+                  where it is and holds the drain until a node can take one, `relish \
+                  drain --force` stops it (the app then runs short) or `relish uncordon` \
+                  ends the drain. `--force` stops what waits when it runs, so on a drain \
+                  already forced it has to be run again. Under an OS rollout's drain it's \
+                  an info line",
         evidence: &[
             ("waiting", "the replicas that wait, as instances"),
             (
@@ -246,10 +248,18 @@ pub const RULES: &[DecisionRule] = &[
         kind: DecisionKind::Placement,
         meaning: "a forced drain stopped a replica that couldn't move, where it was: its data \
                   stays on the node, it isn't started anywhere else, and it starts on that \
-                  node again once the drain ends",
+                  node again once the drain ends. Or it stopped a replica that was waiting \
+                  because no other node could take it (blocker `no_node`): that one keeps \
+                  no data there, and its app runs that many replicas short until the drain \
+                  ends",
         evidence: &[
             ("stopped", "the replicas stopped, each as instance on node"),
-            ("blocker", "managed_volume or host_path"),
+            ("blocker", "managed_volume, host_path or no_node"),
+            (
+                "reason",
+                "for no_node, the scheduler's reason no other node could take the replica \
+                 (no_label_match, no_room, every_node_cordoned and the rest)",
+            ),
             ("draining", "the draining node"),
         ],
     },

@@ -603,6 +603,11 @@ pub struct Compatibility {
 /// gains a required `waiting` (`WaitingWorkload`), in the relayed `GET
 /// /v1/nodes/{node}/drain` and `relish drain status -o json`. A 0.4.1 node
 /// can't read it, and this bump keeps that node out of the cluster.
+/// A forced drain stops a replica no other node can take (#3227):
+/// `ForcedStop` gains a required `reason` and `Blocker` the `no_node`
+/// variant, in council state (`DrainRecord::forced_stops`) and in
+/// `DrainStatus::stopped`. It rides 0.4.2's state bump, which #3206 makes
+/// (81 -> 82), and the protocol bump above; it changes no number itself.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

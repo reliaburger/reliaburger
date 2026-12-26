@@ -1185,8 +1185,10 @@ with who set it, from the council's one cordon record); both filter with
 empties it for maintenance: each replica's replacement starts on another node
 before the old one stops, so no app drops below its replica count less its
 `max_unavailable` (counted in one ledger with the app's rolling deploys), while
-an app whose data lives on the node blocks the drain by name (`--force` stops it and leaves its data). `relish drain status NODE`
-says what's moving, blocked or stopped, and `relish uncordon NODE` puts the
+an app whose data lives on the node blocks the drain by name (`--force` stops it and leaves its data). A replica no
+other node can take is listed as waiting, with the scheduler's reason; `--force` stops it too, and its app runs short
+until the node is uncordoned. `relish drain status NODE`
+says what's moving, waiting, blocked or stopped, and `relish uncordon NODE` puts the
 node back. A timed-out drain leaves the node cordoned and stops nothing.
 `relish wtf` names every cordon and who set it, warns about a drain that's
 blocked or timed out, and says so on an app a forced drain stopped.

@@ -455,8 +455,9 @@ pub enum RaftRequest {
     /// Start draining a node, or change a drain already running (#656):
     /// the council records the drain and, in the same entry, cordons the
     /// node for [`crate::cluster::cordon::CordonReason::Drain`], which moves
-    /// its work. With `force`, the replicas that can't move are recorded as
-    /// stopped, and stay stopped until the drain ends, which
+    /// its work. With `force`, the replicas that can't move, and those
+    /// that wait because no other node can take them (#3227), are recorded
+    /// as stopped, and stay stopped until the drain ends, which
     /// [`RaftRequest::Uncordon`] does. Refused for a retired node.
     DrainStart {
         node_id: String,
