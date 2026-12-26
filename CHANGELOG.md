@@ -17,7 +17,7 @@ Not released yet: this is what the train carries.
 
 ### Upgrading
 
-- 0.4.2 moves the wire protocol from 65 to 66 (66/81), so a 0.4.1 cluster can't roll onto it in place: nodes refuse 65 peers. Start a fresh cluster and carry your configuration over with `relish cluster export` and `relish cluster import`, as [upgrading from 0.4.1](docs/releasing.md#upgrading-from-041) describes. A cluster on a `release-0-4-2` nightly from before this change needs a fresh cluster too ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
+- 0.4.2 moves the wire protocol from 65 to 66 and the state format from 81 to 82 (66/82), so a 0.4.1 cluster can't roll onto it in place: nodes refuse 65/81 peers and data directories. Start a fresh cluster and carry your configuration over with `relish cluster export` and `relish cluster import`, as [upgrading from 0.4.1](docs/releasing.md#upgrading-from-041) describes. A cluster on a `release-0-4-2` nightly from before this change needs a fresh cluster too ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
 
 ### Added
 
@@ -31,6 +31,7 @@ Not released yet: this is what the train carries.
 ### Fixed
 
 - A drain no longer lists a replica that no other node can take as moving until its deadline. `relish drain` and `relish drain status` list it as waiting with the scheduler's reason, the replica keeps running, and it moves once another node can take it; `relish uncordon NODE` cancels the drain. An OS rollout doesn't reboot a node while such a replica waits ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
+- `relish drain NODE --force` on a node you're already draining, or any second `relish drain` of it, no longer adds a second "cordoned by a drain" line to the timeline. The node's cordon keeps the time the drain first set it, in `relish nodes` and `relish wtf` ([#3206](https://github.com/reliaburger/reliaburger/issues/3206)).
 
 ### Known issues
 
