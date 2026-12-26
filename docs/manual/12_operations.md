@@ -747,14 +747,13 @@ node back. Read it from the bottom:
 
 ```text
 TIME (UTC)            SOURCE  KIND        RULE OR ACTION            NODE          APP                       MESSAGE
-2027-01-15 08:02:30   event   placement   placement.volume_home     node-1        db                        placed default/db: default__db-0 on node-2
-2027-01-15 08:02:20   event   drain       -                         node-2        -                         drain of node-2 ended: the node was drained; the 1 replica it stopped by --force starts there again
-2027-01-15 08:02:10   event   cordon      -                         node-2        -                         node-2 uncordoned: a drain's cordon cleared (set by alice), the last it held
-2027-01-15 08:02:00   event   operation   node.uncordoned           node-1        -                         node.uncordoned node-2 by alice
-2027-01-15 08:01:50   event   drain       -                         node-2        -                         node-2 is drained after 10m20s: 1 replica stopped by --force with its data left in place; it stays cordoned until relish uncordon node-2
-2027-01-15 08:01:40   event   placement   placement.drain_forced    node-2        db                        forced drain of node-2 stops default__db-0, not moved: its data stays in a managed volume there, and it starts there again after uncordon
-2027-01-15 08:01:30   event   drain       -                         node-2        -                         drain of node-2 started again, forced: 1 replica to stop where it is
-2027-01-15 08:01:20   event   cordon      -                         node-2        -                         node-2 cordoned by a drain (set by alice): it takes no new work
+2027-01-15 08:02:20   event   placement   placement.volume_home     node-1        db                        placed default/db: default__db-0 on node-2
+2027-01-15 08:02:10   event   drain       -                         node-2        -                         drain of node-2 ended: the node was drained; the 1 replica it stopped by --force starts there again
+2027-01-15 08:02:00   event   cordon      -                         node-2        -                         node-2 uncordoned: a drain's cordon cleared (set by alice), the last it held
+2027-01-15 08:01:50   event   operation   node.uncordoned           node-1        -                         node.uncordoned node-2 by alice
+2027-01-15 08:01:40   event   drain       -                         node-2        -                         node-2 is drained after 10m20s: 1 replica stopped by --force with its data left in place; it stays cordoned until relish uncordon node-2
+2027-01-15 08:01:30   event   placement   placement.drain_forced    node-2        db                        forced drain of node-2 stops default__db-0, not moved: its data stays in a managed volume there, and it starts there again after uncordon
+2027-01-15 08:01:20   event   drain       -                         node-2        -                         drain of node-2 started again, forced: 1 replica to stop where it is
 2027-01-15 08:01:10   event   operation   node.drain_started        node-1        -                         node.drain_started node-2 by alice (timeout 1h, forced)
 2027-01-15 08:01:00   event   drain       -                         node-2        -                         drain of node-2 timed out after 10m with 1 replica blocked: the node stays cordoned, the moves carry on and nothing blocked was stopped
 2027-01-15 08:00:50   event   placement   placement.drain_moved     node-1        web                       moved default/web off node-2, which is draining: stopped default__web-0 there, which the app can spare
@@ -774,8 +773,9 @@ lines are the scheduler's decisions about one app, each with a rule that
 `relish agent explain --placement db` reads back with its evidence
 ([the rules](07_diagnostics.md#decisions-and-their-rules)). The `cordon` lines
 mark each reason a node is cordoned for as it's set and cleared, with the
-name of the token that set it. The second "cordoned by a drain" line belongs
-to the forced drain: starting a drain again sets its cordon again.
+name of the token that set it. There's one "cordoned by a drain" line though
+alice started the drain twice: starting a drain again leaves its cordon as it
+was, and `relish nodes` still shows when the node was first cordoned.
 
 `relish timeline --app web` shows the same drain from one app's side: its own
 decisions, and the drain's lines for as long as the drain touched it. A forced

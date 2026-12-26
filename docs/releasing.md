@@ -1326,8 +1326,9 @@ with its workload files beside it, and link it from this section.
 ### Upgrading from 0.4.1
 
 0.4.2 can't roll onto a 0.4.1 cluster. Its first wire change moves the
-protocol from 65 to 66, so a 0.4.2 node refuses a 0.4.1 peer: start a fresh
-cluster, and carry your configuration over as
+protocol from 65 to 66 and its first state change moves the state format
+from 81 to 82, so a 0.4.2 node refuses a 0.4.1 peer and a 0.4.1 data
+directory: start a fresh cluster, and carry your configuration over as
 [above](#carrying-your-configuration-to-a-fresh-cluster). Each later 0.4.2
 change that needs the bump is listed under the 0.4.2 note in
 `src/compatibility.rs`.

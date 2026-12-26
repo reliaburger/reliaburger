@@ -138,7 +138,9 @@ pub struct CordonMark {
     /// mark, never from the applying replica's clock, so every replica
     /// stores the same value: the operator's write carries it, the upgrade
     /// and the OS rollout use the time their run moved the node into the
-    /// phase that holds it, and the fault the time its grant started.
+    /// phase that holds it, the fault the time its grant started, and a
+    /// drain its start. A drain started again by whoever started it keeps
+    /// the mark, so this stays the start of the first (#3206).
     pub set_at_unix_ms: u64,
 }
 
