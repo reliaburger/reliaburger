@@ -941,6 +941,16 @@ impl StateMachineInner {
     /// Make the cordon record's drain marks match the drain records: each
     /// draining node cordoned for `Drain`, set by whoever started its
     /// drain, and no other node (#656).
+    ///
+    /// A node that already holds the mark from the same setter keeps it,
+    /// time included, as [`Cordons::sync_reason`] does for the other
+    /// subsystems: `relish drain --force` on a draining node replaces the
+    /// record and its start, but the node never stopped being cordoned, so
+    /// the mark says when the drain first cordoned it and the timeline has
+    /// one cordon line per drain (#3206). A drain that changes owner clears
+    /// its mark first ([`Self::end_drain_cordon`]).
+    ///
+    /// [`Cordons::sync_reason`]: crate::cluster::cordon::Cordons::sync_reason
     fn sync_drain_cordons(&mut self) {
         use crate::cluster::cordon::CordonReason;
         let released: Vec<String> = self
@@ -954,14 +964,32 @@ impl StateMachineInner {
             self.state.cordons.clear(&node, CordonReason::Drain);
         }
         for (node, record) in &self.state.drains {
-            self.state.cordons.set(
-                node,
-                CordonReason::Drain,
-                &record.set_by,
-                record.started_at_unix_secs.saturating_mul(1000),
-            );
+            let held = self
+                .state
+                .cordons
+                .of_node(node)
+                .iter()
+                .any(|mark| mark.reason == CordonReason::Drain && mark.set_by == record.set_by);
+            if !held {
+                self.state.cordons.set(
+                    node,
+                    CordonReason::Drain,
+                    &record.set_by,
+                    record.started_at_unix_secs.saturating_mul(1000),
+                );
+            }
         }
         self.drop_ended_drain_steps();
+    }
+
+    /// Clear `node`'s drain mark because its drain ended, or is about to
+    /// pass to another owner: the drain that follows in the same entry is
+    /// a new cordon with its own time, even when an operator's token is
+    /// named like the OS rollout whose drain it replaces (#661, #3206).
+    fn end_drain_cordon(&mut self, node: &str) {
+        self.state
+            .cordons
+            .clear(node, crate::cluster::cordon::CordonReason::Drain);
     }
 
     /// Drop the replica steps of drains that have ended (#3098), so a step
@@ -1277,6 +1305,7 @@ impl StateMachineInner {
                     && !rollouts
                     && self.state.drains.remove(node_id).is_some()
                 {
+                    self.end_drain_cordon(node_id);
                     self.sync_os_rollout_drains();
                 }
             }
@@ -1314,6 +1343,16 @@ impl StateMachineInner {
                             forced_stops.push(stop);
                         }
                     }
+                }
+                // The same operator starting their drain again keeps its
+                // cordon mark (#3206); taking over a rollout's drain doesn't.
+                if self
+                    .state
+                    .drains
+                    .get(node_id)
+                    .is_some_and(|record| record.owned_by_os_rollout())
+                {
+                    self.end_drain_cordon(node_id);
                 }
                 self.state.drains.insert(
                     node_id.clone(),
@@ -11183,6 +11222,213 @@ mod tests {
             rollout_id: "os-1".into(),
         });
         assert_eq!(inner.state.drains["n1"].owner, DrainOwner::Operator);
+    }
+
+    // ---- one cordon line per drain (#3206) ----
+
+    fn drain_at(node: &str, set_by: &str, started_at_unix_secs: u64, force: bool) -> RaftRequest {
+        RaftRequest::DrainStart {
+            node_id: node.into(),
+            set_by: set_by.into(),
+            started_at_unix_secs,
+            timeout_secs: 600,
+            force,
+            move_volumes: false,
+        }
+    }
+
+    /// The node's drain mark: who set it, and when in Unix milliseconds.
+    fn drain_mark(inner: &StateMachineInner, node: &str) -> Option<(String, u64)> {
+        inner
+            .state
+            .cordons
+            .of_node(node)
+            .into_iter()
+            .find(|mark| mark.reason == CordonReason::Drain)
+            .map(|mark| (mark.set_by, mark.set_at_unix_ms))
+    }
+
+    /// What a leader that looked before `request` records for the cordon
+    /// record after it: `(node, set_by, set)` per change.
+    fn cordon_lines_of(
+        inner: &mut StateMachineInner,
+        request: &RaftRequest,
+    ) -> Vec<(String, String, bool)> {
+        let mut seen = Some(inner.state.cordons.clone());
+        assert_eq!(inner.apply_request(request), None);
+        crate::cluster::orchestrate::cordon_changes_since(&mut seen, &inner.state.cordons)
+            .into_iter()
+            .filter(|change| change.reason == CordonReason::Drain)
+            .map(|change| (change.node, change.set_by, change.set))
+            .collect()
+    }
+
+    /// #3206: a drain that timed out and is started again in a later
+    /// second, by the same operator, is the same cordon. Its mark keeps the
+    /// time the node was first cordoned, so the timeline has no second
+    /// "cordoned by a drain" line; the drain record takes the new start.
+    #[test]
+    fn a_drain_started_again_keeps_its_cordon_mark() {
+        let mut inner = StateMachineInner::default();
+        let first = cordon_lines_of(&mut inner, &drain_at("n1", "alice", 1_000, false));
+        assert_eq!(first, [("n1".to_string(), "alice".to_string(), true)]);
+        assert_eq!(drain_mark(&inner, "n1"), Some(("alice".into(), 1_000_000)));
+
+        let again = cordon_lines_of(&mut inner, &drain_at("n1", "alice", 1_700, true));
+        assert_eq!(again, [], "the node never stopped being cordoned");
+        assert_eq!(drain_mark(&inner, "n1"), Some(("alice".into(), 1_000_000)));
+        let record = &inner.state.drains["n1"];
+        assert_eq!(record.started_at_unix_secs, 1_700);
+        assert!(record.force);
+    }
+
+    /// A drain that ended with `relish uncordon` took its mark with it. The
+    /// next drain of the node is a new cordon, with its own time and its
+    /// own line, whether or not the leader looked in between.
+    #[test]
+    fn a_new_drain_after_uncordon_is_a_new_cordon() {
+        let mut inner = StateMachineInner::default();
+        let before = inner.state.cordons.clone();
+        let line = |set: bool| [("n1".to_string(), "alice".to_string(), set)];
+        let first = cordon_lines_of(&mut inner, &drain_at("n1", "alice", 1_000, false));
+        assert_eq!(first, line(true));
+        let during = inner.state.cordons.clone();
+
+        let ended = cordon_lines_of(&mut inner, &uncordon("n1", CordonReason::Operator));
+        assert_eq!(ended, line(false));
+        assert_eq!(drain_mark(&inner, "n1"), None);
+
+        let second = cordon_lines_of(&mut inner, &drain_at("n1", "alice", 1_700, false));
+        assert_eq!(second, line(true));
+        assert_eq!(drain_mark(&inner, "n1"), Some(("alice".into(), 1_700_000)));
+
+        // A leader that last looked during the first drain, and next looks
+        // during the second, still sees a cordon set: the mark's time moved.
+        let mut seen = Some(during);
+        let changes =
+            crate::cluster::orchestrate::cordon_changes_since(&mut seen, &inner.state.cordons);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert!(changes[0].set);
+        // And one that last looked before either sees one cordon.
+        let mut seen = Some(before);
+        let changes =
+            crate::cluster::orchestrate::cordon_changes_since(&mut seen, &inner.state.cordons);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+    }
+
+    /// Another operator starting the drain again takes it over: the mark
+    /// names them from then, so the timeline says who holds the node now.
+    #[test]
+    fn a_drain_started_again_by_someone_else_is_their_cordon() {
+        let mut inner = StateMachineInner::default();
+        inner.apply_request(&drain_at("n1", "alice", 1_000, false));
+        let again = cordon_lines_of(&mut inner, &drain_at("n1", "bob", 1_700, true));
+        assert_eq!(again, [("n1".to_string(), "bob".to_string(), true)]);
+        assert_eq!(drain_mark(&inner, "n1"), Some(("bob".into(), 1_700_000)));
+    }
+
+    /// A node holds one drain mark, and it follows the node's one drain
+    /// record. An operator's drain on a node an OS rollout drains replaces
+    /// the rollout's record, so the mark becomes the operator's: a cordon
+    /// line in their name. Their uncordon ends it and puts the rollout's
+    /// drain back in the same entry: a cordon line in the rollout's name,
+    /// and no "cleared" line, as the node held a drain mark throughout.
+    #[test]
+    fn an_operators_drain_on_a_rollouts_node_is_another_cordon_and_so_is_the_rollouts_return() {
+        use crate::os::rollout::OsNodePhase;
+        let mut inner = StateMachineInner::default();
+        let mut rollout = os_rollout("os-1");
+        rollout.nodes[0].phase = OsNodePhase::Draining;
+        rollout.nodes[0].since = 700;
+        let rollouts = ("n1".to_string(), "OS rollout os-1".to_string(), true);
+        let started = cordon_lines_of(
+            &mut inner,
+            &RaftRequest::OsRolloutStart {
+                rollout: Box::new(rollout),
+                replaces: None,
+            },
+        );
+        assert_eq!(started, std::slice::from_ref(&rollouts));
+        assert_eq!(
+            drain_mark(&inner, "n1"),
+            Some(("OS rollout os-1".into(), 700_000))
+        );
+
+        let operators = cordon_lines_of(&mut inner, &drain_at("n1", "alice", 1_000, false));
+        assert_eq!(operators, [("n1".to_string(), "alice".to_string(), true)]);
+        assert_eq!(drain_mark(&inner, "n1"), Some(("alice".into(), 1_000_000)));
+
+        let back = cordon_lines_of(&mut inner, &uncordon("n1", CordonReason::Operator));
+        assert_eq!(back, [rollouts]);
+        assert_eq!(
+            drain_mark(&inner, "n1"),
+            Some(("OS rollout os-1".into(), 700_000))
+        );
+    }
+
+    /// The reverse: an OS rollout reaching a node an operator already
+    /// drains leaves their drain and its mark alone, so no drain cordon
+    /// line. (The rollout's own `os_rollout` mark is another reason.)
+    #[test]
+    fn an_os_rollout_on_an_operators_draining_node_sets_no_drain_cordon() {
+        use crate::os::rollout::OsNodePhase;
+        let mut inner = StateMachineInner::default();
+        inner.apply_request(&drain_at("n1", "alice", 1_000, false));
+        let mut rollout = os_rollout("os-1");
+        rollout.nodes[0].phase = OsNodePhase::Draining;
+        rollout.nodes[0].since = 1_700;
+        let started = cordon_lines_of(
+            &mut inner,
+            &RaftRequest::OsRolloutStart {
+                rollout: Box::new(rollout),
+                replaces: None,
+            },
+        );
+        assert_eq!(started, []);
+        assert_eq!(drain_mark(&inner, "n1"), Some(("alice".into(), 1_000_000)));
+        assert!(inner.state.cordons.holds("n1", CordonReason::OsRollout));
+    }
+
+    /// Whose a drain is decides whether it's the same drain, not the name
+    /// on it (#661): an operator whose token is named like the rollout
+    /// takes the rollout's drain over, and that's a new cordon with its own
+    /// time, as is the rollout's drain coming back.
+    #[test]
+    fn a_drain_changing_owner_is_a_new_cordon_even_under_the_same_name() {
+        use crate::os::rollout::OsNodePhase;
+        let mut inner = StateMachineInner::default();
+        let mut rollout = os_rollout("os-1");
+        rollout.nodes[0].phase = OsNodePhase::Draining;
+        rollout.nodes[0].since = 700;
+        inner.apply_request(&RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout),
+            replaces: None,
+        });
+        let name = "OS rollout os-1";
+        let taken = cordon_lines_of(&mut inner, &drain_at("n1", name, 1_000, false));
+        assert_eq!(taken, [("n1".to_string(), name.to_string(), true)]);
+        assert_eq!(drain_mark(&inner, "n1"), Some((name.into(), 1_000_000)));
+
+        let back = cordon_lines_of(&mut inner, &uncordon("n1", CordonReason::Operator));
+        assert_eq!(back, [("n1".to_string(), name.to_string(), true)]);
+        assert_eq!(drain_mark(&inner, "n1"), Some((name.into(), 700_000)));
+    }
+
+    /// A new leader has no memory of the cordon record. Its first look
+    /// only seeds what it has seen, so taking over in the middle of a drain
+    /// logs no cordon, and nor does the drain being started again after.
+    #[test]
+    fn a_new_leader_mid_drain_logs_no_cordon_for_it() {
+        let mut inner = StateMachineInner::default();
+        inner.apply_request(&drain_at("n1", "alice", 1_000, false));
+        let mut seen = None;
+        let seeded =
+            crate::cluster::orchestrate::cordon_changes_since(&mut seen, &inner.state.cordons);
+        assert!(seeded.is_empty(), "{seeded:?}");
+        inner.apply_request(&drain_at("n1", "alice", 1_700, true));
+        let again =
+            crate::cluster::orchestrate::cordon_changes_since(&mut seen, &inner.state.cordons);
+        assert!(again.is_empty(), "{again:?}");
     }
 
     /// `relish uncordon` (`Uncordon` of the operator's reason, #3098) ends a
