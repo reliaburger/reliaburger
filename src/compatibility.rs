@@ -596,17 +596,20 @@ pub struct Compatibility {
 /// instance rows. An older node refuses a spec with the field, and an older
 /// `relish` a status row with the state; the 0.4.1 bump already keeps that
 /// node out of the cluster.
+///
+/// 0.4.2 (66/81): the protocol bump is made by the release's first wire
+/// change. Each later 0.4.2 change adds its line below this one.
 /// A replica no node can take a replacement for (#3218): `DrainStatus`
 /// gains a required `waiting` (`WaitingWorkload`), in the relayed `GET
-/// /v1/nodes/{node}/drain` and `relish drain status -o json`. An older node
-/// can't read it; the 0.4.1 bump covers that too.
+/// /v1/nodes/{node}/drain` and `relish drain status -o json`. A 0.4.1 node
+/// can't read it, and this bump keeps that node out of the cluster.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with
 /// a regex.
 pub const CURRENT: Compatibility = Compatibility {
-    protocol: 65,
+    protocol: 66,
     state: 81,
 };
 
