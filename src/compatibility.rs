@@ -605,6 +605,10 @@ pub struct Compatibility {
 /// `relish` or leader can't read a 0.4.1 Bun's answer, which has no
 /// `waiting` (a follower relays the leader's bytes unread); this bump keeps
 /// the two out of one cluster.
+/// A cordoned node with no fresh report (#3215): `ClusterCapacity` gains
+/// `not_reporting_cordons`, defaulted and left out when empty, in `GET
+/// /v1/cluster/capacity`. An older `relish` ignores it and shows such a
+/// node uncordoned, as before; the bump above keeps old nodes out anyway.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
