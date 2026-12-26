@@ -738,7 +738,8 @@ promises more, each with its issue.
   80 to 81, so a 0.4.0 cluster starts afresh
   ([upgrading from 0.4.0](releasing.md#upgrading-from-040)).
 - [ ] **0.4.2: "When a node dies"**
-  ([milestone](https://github.com/reliaburger/reliaburger/milestone/22)). A volume app survives losing its node: a standby copy of the
+  ([milestone](https://github.com/reliaburger/reliaburger/milestone/22),
+  [plan](plans/2026-12-11-plan-0.4.2.md)). A volume app survives losing its node: a standby copy of the
   volume on a second node and failover with a stated data-loss window
   ([#2114](https://github.com/reliaburger/reliaburger/issues/2114)), restore from the object store onto any node ([#2115](https://github.com/reliaburger/reliaburger/issues/2115)),
   recovery rehearsals ([#632](https://github.com/reliaburger/reliaburger/issues/632)) and resilience intent ([#631](https://github.com/reliaburger/reliaburger/issues/631)).
