@@ -853,6 +853,60 @@ echo 'key=k-new retiring=k-old retire_after=99999999999' > "$evidence/rotation/j
         self.assertEqual(len([call for call in log if "--finalize" in call]), 1, log)
         self.assertEqual(files["workload.until"], str(NOW + 3005))
 
+    FINALISE_NOW = """case "$*" in *"--finalize"*) echo 'finalised' ;; esac"""
+
+    def test_a_finalise_too_close_to_the_end_for_a_read_after_it_is_left_undone(self):
+        # The 0.4.1 jobs fast tier finalised the Workload CA a minute before
+        # it ended, so no read came after the finalise and the row failed
+        # (#3228). The last heavy check runs once the soak time is up, so a
+        # finalise is only tried while that check would still follow it.
+        setup = f"""feature_rotation_applied; echo 1 > "$evidence/rotation/workload.rotated"
+end=$(( {NOW} + ROTATION_READ_AFTER - 1 )); quiet_tail=0"""
+        status, log, notes, files = self.run_hooks(
+            "feature_rotation_collect snap heavy && rotation_finalise workload 600", answers=self.FINALISE_NOW,
+            setup=setup)
+        self.assertEqual(status, "0")
+        self.assertFalse(any("--finalize" in call for call in log), log)
+        self.assertNotIn("workload.finalised", files)
+
+    def test_a_finalise_with_time_for_a_read_after_it_goes_ahead(self):
+        setup = f"""feature_rotation_applied; echo 1 > "$evidence/rotation/workload.rotated"
+end=$(( {NOW} + ROTATION_READ_AFTER )); quiet_tail=0"""
+        status, log, notes, files = self.run_hooks("feature_rotation_collect snap heavy",
+                                                   answers=self.FINALISE_NOW, setup=setup)
+        self.assertEqual(status, "0")
+        self.assertEqual(files["workload.finalised"], str(NOW))
+
+    def test_a_finals_quiet_tail_counts_as_time_left_for_the_read(self):
+        setup = f"""feature_rotation_applied; echo 1 > "$evidence/rotation/workload.rotated"
+end=$(( {NOW} - 600 )); quiet_tail=8100"""
+        status, _, _, files = self.run_hooks("feature_rotation_collect snap heavy", answers=self.FINALISE_NOW,
+                                             setup=setup, schedule="full")
+        self.assertEqual(status, "0")
+        self.assertEqual(files["workload.finalised"], str(NOW))
+
+    def test_the_latest_finalise_allowed_is_followed_by_a_read_that_counts(self):
+        # The checker counts a read only once the workloads have had time to
+        # pick the finalised bundle up; the read that follows the latest
+        # finalise the harness allows, at the soak's end, must be later.
+        result = bash(f'. "{FEATURE_SH}"; echo "$ROTATION_READ_AFTER"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        read_after = int(result.stdout)
+        self.assertGreater(read_after, rotation.SETTLE_AFTER_FINALISE)
+        with soak() as s:
+            s.check(NOW)
+            s.note(f"ROTATE at={NOW} role=workload result=begun old={OLD_WORKLOAD_CA}")
+            # The fast tier's last heavy check, at its end, is the read.
+            end = NOW + 3700
+            finalised = end - read_after
+            s.note(f"FINALISE at={finalised} role=workload result=ok")
+            s.check(finalised)
+            s.note(f"WORKLOADCERT at={end} node=node-1 app=soak-mtls-a serial=9 notbefore={end - 400} "
+                   f"issuer={NEW_WORKLOAD_CA} bundle={NEW_WORKLOAD_CA},{ROOT}")
+            s.check(end)
+            finalise = [row for check, row in s.gates(metadata={"tier": "fast"}).items() if "finalised once" in check]
+            self.assertEqual([row["verdict"] for row in finalise], ["PASS"], finalise)
+
     def test_a_heavy_check_inside_a_fault_window_reads_but_never_finalises(self):
         setup = """feature_rotation_applied; echo 1 > "$evidence/rotation/node.rotated" """
         status, log, notes, _ = self.run_hooks("feature_rotation_collect snap heavy", window="power-off",
