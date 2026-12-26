@@ -290,13 +290,20 @@ impl DrainObserver {
                 ));
             }
             events.extend(blocked_events(status, &newly_blocked));
-            let newly_waiting: Vec<&WaitingWorkload> = status
-                .waiting
-                .iter()
-                .filter(|waiting| {
-                    !before.is_some_and(|before| before.status.waiting.contains(waiting))
-                })
-                .collect();
+            let newly_waiting: Vec<&WaitingWorkload> =
+                status
+                    .waiting
+                    .iter()
+                    // By replica, not by reason: a verdict that changes (no
+                    // room, then no label) is the same wait, said once.
+                    .filter(|waiting| {
+                        !before.is_some_and(|before| {
+                            before.status.waiting.iter().any(|was| {
+                                (&was.app, was.ordinal) == (&waiting.app, waiting.ordinal)
+                            })
+                        })
+                    })
+                    .collect();
             events.extend(waiting_events(status, &newly_waiting));
             events.extend(forced_stop_events(node, &newly_stopped));
             let newly_stalled: Vec<&ColdMoveWorkload> = needing_someone(status)
@@ -1183,6 +1190,10 @@ fn waiting_names<'a>(waiting: impl IntoIterator<Item = &'a WaitingWorkload>) -> 
 /// replacement no node can take (#3218), with the scheduler's reason. The
 /// replicas keep running where they are, so the drain can't finish until a
 /// node can take one. An OS rollout's drain gets no operator's way on.
+///
+/// Said once per replica while it waits: a replica that starts moving and
+/// then waits again is a new wait and is said again, and so is another
+/// replica of the app that joins the list.
 fn waiting_events(status: &DrainStatus, waiting: &[&WaitingWorkload]) -> Vec<DrainEvent> {
     let node = status.node.as_str();
     let mut by_app: BTreeMap<&AppId, Vec<&WaitingWorkload>> = BTreeMap::new();
@@ -2588,7 +2599,45 @@ mod tests {
              replacement for default__web-0 (no ready node has its required labels \
              (x=yes)), so it stays until a node can (relish os status)"
         );
+        assert_eq!(
+            events[1].severity,
+            EventSeverity::Info,
+            "the rollout decides"
+        );
         assert_no_operator_advice(&events);
+    }
+
+    /// The review of #3236 (L3): the decision is said once per replica
+    /// while it waits. A verdict that changes is the same wait; a replica
+    /// that starts moving and then waits again is a new one.
+    #[test]
+    fn a_wait_is_said_again_only_after_the_replica_moved_in_between() {
+        let mut observer = leading();
+        let mut draining = status("n1");
+        draining.waiting = vec![waiting("web", 0)];
+        let first = observer.observe(&one(draining.clone()), 1_001);
+        assert_eq!(changes(&first), ["started", "placement.drain_waiting"]);
+
+        // The scheduler's verdict changes: still the same wait.
+        draining.waiting[0].reason = crate::meat::types::UnplacedReason::NoRoom;
+        draining.waiting[0].required.clear();
+        assert!(observer.observe(&one(draining.clone()), 1_002).is_empty());
+
+        // A node that can take it turns up, and the replica moves.
+        draining.moving = vec![workload("web", 0)];
+        draining.waiting.clear();
+        let moving = observer.observe(&one(draining.clone()), 1_003);
+        assert!(
+            !changes(&moving).contains(&"placement.drain_waiting"),
+            "{:?}",
+            changes(&moving)
+        );
+
+        // That node goes again before the move finishes: a new wait.
+        draining.moving.clear();
+        draining.waiting = vec![waiting("web", 0)];
+        let again = observer.observe(&one(draining), 1_004);
+        assert_eq!(changes(&again), ["placement.drain_waiting"]);
     }
 
     #[test]

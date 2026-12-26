@@ -206,12 +206,6 @@ fn unfinished_reason(status: &DrainStatus) -> String {
             "its timeout passed with {what}; it stays cordoned (relish drain status {})",
             status.node
         ),
-        _ if status.blocked.is_empty() && !status.waiting.is_empty() => {
-            format!(
-                "{what}; cancel the drain with `relish uncordon {}`",
-                status.node
-            )
-        }
         _ => format!(
             "{what}; `relish drain {} --force` stops them and leaves their data, \
              `relish uncordon {}` gives up",
@@ -783,6 +777,29 @@ mod tests {
             !waiting_is_over(&status),
             "a node that gains the label lets it move, so the drain is still followed"
         );
+    }
+
+    /// The review of #3236 (L4): past its timeout, a drain that only waits
+    /// on a replica still isn't offered `--force`, which leaves it alone.
+    #[test]
+    fn a_timed_out_drain_that_only_waits_is_not_offered_force() {
+        let mut status = stranded();
+        status.phase = DrainPhase::TimedOut;
+        assert_eq!(
+            next_step(&status),
+            format!(
+                "the timeout passed with work left; {node} stays cordoned. a waiting replica \
+                 keeps running on {node} and moves once another node can take it: give one \
+                 what the reason names, or cancel the drain with `relish uncordon {node}`",
+                node = status.node
+            )
+        );
+        let left = unfinished_reason(&status);
+        assert!(
+            left.contains("its timeout passed with 1 replica waiting"),
+            "{left}"
+        );
+        assert!(!left.contains("--force"), "{left}");
     }
 
     #[test]

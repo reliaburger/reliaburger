@@ -1314,6 +1314,24 @@ is on the candidate's side, and the record should show it:
 Name the record `docs/qualification/DATE-vX.Y.Z-export-import-crossing.md`,
 with its workload files beside it, and link it from this section.
 
+### Upgrading from 0.4.1
+
+0.4.2 can't roll onto a 0.4.1 cluster. Its first wire change moves the
+protocol from 65 to 66, so a 0.4.2 node refuses a 0.4.1 peer: start a fresh
+cluster, and carry your configuration over as
+[above](#carrying-your-configuration-to-a-fresh-cluster). Each later 0.4.2
+change that needs the bump is listed under the 0.4.2 note in
+`src/compatibility.rs`.
+
+`relish drain status -o json` (and `GET /v1/nodes/{node}/drain`) gains
+`waiting`: the replicas the drain would move that no other node can take,
+each with its `app`, `ordinal`, the scheduler's `reason` (`no_label_match`,
+`no_room`, `every_node_cordoned` and the rest) and, when the labels are the
+reason, the app's `required` labels. Such a replica used to be listed in
+`moving`. It keeps running, and the drain's `phase` stays `draining` while
+the list has anything in it
+([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
+
 ## Signing identity
 
 Configure `RELIABURGER_RELEASE_KEY` as a secret of the `release` GitHub

@@ -9633,6 +9633,33 @@ pub(super) mod tests {
     }
 
     /// A rollout never moves a volume app and doesn't wait for one: it
+    /// The review of #3236: `drain-waiting` is an operator's warning. Under
+    /// an OS rollout's drain the rollout waits and then pauses by itself,
+    /// so the replica is a note that names the rollout.
+    #[test]
+    fn a_rollouts_drain_with_a_waiting_replica_is_a_note_not_a_warning() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.waiting = vec![crate::cluster::drain::WaitingWorkload {
+            app: AppId::new("web", "default"),
+            ordinal: 1,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            required: vec!["soak-bluegreen=yes".to_string()],
+        }];
+        inputs.cluster.cordons = available(vec![rollout_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        assert!(finding_on(&report, "drain-waiting", "node.node-3").is_none());
+        let notes = cordon_notes(&report);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("1 replica waiting for a node that can take its replacement"),
+            "{notes:?}"
+        );
+        assert_no_operator_advice(&report, "node-3");
+    }
+
     /// rides the reboot. So a rollout's drain with blocked work is a note
     /// that names the rollout, while an operator's on another node is
     /// still theirs to decide about.

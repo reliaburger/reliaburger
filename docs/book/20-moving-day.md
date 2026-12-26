@@ -1532,10 +1532,15 @@ value when the pattern matches, and leave the function when it doesn't. An
 app with no shortfall has nothing waiting, so every replica of it is
 `moving`, as before.
 
-Which replicas wait takes one more fact. The pass keeps the replicas it
-can't replace in ordinal order, lowest first, up to the number it's short
-of. So the status takes the same replicas: the lowest ordinals, up to the
-shortfall. An app that wants two, with one replacement placed and one not,
+Which replicas wait takes one more fact. Of the replicas it can't replace,
+the pass stops the ones that aren't serving first, then the highest
+ordinals, and keeps the rest: the serving replicas with the lowest ordinals,
+as many as it's short of. The status takes the lowest ordinals, up to the
+shortfall. That's the same set whenever the leaving replicas are all
+serving, which is the usual case for an app that was healthy before the
+drain. The council's state doesn't say which replicas serve, so when one
+isn't, the status can name a different replica than the pass keeps. The
+count is always right. An app that wants two, with one replacement placed and one not,
 has one replica `waiting` and one `moving`.
 
 A waiting replica gets its own list in `DrainStatus`, `waiting`, next to
@@ -1556,6 +1561,11 @@ lands. `relish wtf` raises `drain-waiting`, a warning, while the drain is
 within its timeout: nothing will finish this drain except a change somewhere
 else.
 
+"The first time" is per replica, not per reason. If the scheduler's verdict
+changes while the replica waits (no room, then no label), that's the same
+wait and nothing more is said. A replica that starts moving and then waits
+again is a new wait, and so is a second replica of the app joining the list.
+
 We first meant to compute the reason per node, with the filter a cold move's
 target goes through (`reserved_move_fit`), which would name each node and
 what it lacks. That needs the scheduler's view of every node's labels and
@@ -1565,7 +1575,7 @@ The API can ask the scheduling loop a question, as a move does for its
 target, but each question costs the loop a tick, and `relish drain` asks for
 the status every two seconds. So the status says what the council already
 holds, the scheduler's first constraint, and stays a pure function. Naming
-each node is #3218's follow-up, if the one reason turns out not to be
+each node is a follow-up (#3237), if the one reason turns out not to be
 enough.
 
 What we didn't change is what such a drain does. `relish drain` still
@@ -1574,6 +1584,20 @@ follows it to its timeout, since a node that gains the label lets it move.
 workloads only. Whether it should is a policy question, so the messages
 stop offering `--force` for a drain that only waits, and offer what does
 end it: give another node what the reason names, or uncordon.
+
+We nearly did change one thing by accident. The OS rollout decides when a
+node may reboot from its own list of what the drain still waits for,
+`left_on` in `src/os/rollout.rs`, and that list read `moving`, `stopping`
+and the job fields by name. A pinned replica used to sit in `moving`, so
+the rollout waited for it and paused at the drain's timeout. Moved to
+`waiting`, it was in none of the fields `left_on` read, and the rollout
+would have rebooted the node at once with the replica still on it. Every
+test passed, because no test put a waiting replica in front of the rollout.
+The review found it by reading each consumer of `DrainStatus` against the
+new field. A match on an enum would have failed to compile; a struct's new
+field is silently ignored by every reader that doesn't name it. `left_on`
+now lists a waiting replica, and a test holds a waiting-only drain in front
+of the rollout until it stalls.
 
 ### Blocked and stopped at once
 
@@ -1917,7 +1941,7 @@ question: does this need a person to decide something?
   and so never finishes. That's `drain-blocked`. A drain past its timeout
   does too: `drain-timed-out`. And a forced drain holds replicas stopped
   until someone uncordons the node: `drain-forced-stops`. A drain whose
-  replica no other node can take joined them in 0.4.1 (`drain-waiting`,
+  replica no other node can take joined them in 0.4.2 (`drain-waiting`,
   "The replica with nowhere to go" above).
 
 The match in `check_cordons` is short because `DrainStatus` already carries

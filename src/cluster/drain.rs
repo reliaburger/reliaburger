@@ -845,6 +845,12 @@ impl fmt::Display for WaitingWorkload {
 /// many. So of the app's replicas that drains would move, the lowest
 /// ordinals up to the shortfall are the ones that wait; any others have a
 /// replacement on its way.
+///
+/// The pass keeps the serving replicas with the lowest ordinals
+/// ([`release_order`] stops the ones that serve nothing first, then the
+/// highest ordinals). Council state doesn't say which replicas serve, so
+/// this takes the lowest ordinals: the same replicas whenever every leaving
+/// one serves, and always the same number.
 fn waiting_for_a_node(
     desired: &crate::council::types::DesiredState,
     app: &AppId,
@@ -2728,6 +2734,60 @@ mod tests {
         let drain = status(&desired, "n1", 120, Some(NodeActivity::default())).unwrap();
         assert!(drain.waiting.is_empty());
         assert_eq!(drain.moving.len(), 2);
+    }
+
+    /// #3218, the review of #3236: an app with a replica on each of two
+    /// draining nodes, short by one. Both statuses read the same shortfall,
+    /// so exactly one replica waits across the two, the lowest ordinal.
+    #[test]
+    fn an_app_on_two_draining_nodes_waits_once_across_them() {
+        let mut desired = pinned_to_n1(1);
+        let app = AppId::new("web", "default");
+        desired
+            .scheduling
+            .insert(app, vec![placed("n1", 0), placed("n2", 1)]);
+        draining(&mut desired, "n2", false);
+        let lists = |node: &str| {
+            let drain = status(&desired, node, 120, Some(NodeActivity::default())).unwrap();
+            let ordinals = |list: Vec<u32>| list;
+            (
+                ordinals(drain.waiting.iter().map(|w| w.ordinal).collect()),
+                ordinals(drain.moving.iter().map(|m| m.ordinal).collect()),
+            )
+        };
+        assert_eq!(lists("n1"), (vec![0], vec![]));
+        assert_eq!(lists("n2"), (vec![], vec![1]));
+    }
+
+    /// #3218, the review of #3236: only a replica the drain would move can
+    /// wait. A volume app is blocked and a daemon's copy stays, short or
+    /// not.
+    #[test]
+    fn a_volume_app_and_a_daemon_copy_never_wait() {
+        let mut desired = crate::council::types::DesiredState::default();
+        for (name, app_spec) in [
+            ("db", with_volume("db:1", None)),
+            ("ship", spec("image = \"ship:1\"\nreplicas = \"*\"\n")),
+        ] {
+            let app = AppId::new(name, "default");
+            desired.apps.insert(app.clone(), app_spec);
+            desired
+                .scheduling
+                .insert(app.clone(), vec![placed("n1", 0)]);
+            desired.unschedulable.insert(
+                app,
+                crate::meat::types::Unschedulable {
+                    placed: 0,
+                    wanted: 1,
+                    reason: crate::meat::types::UnplacedReason::NoRoom,
+                },
+            );
+        }
+        draining(&mut desired, "n1", false);
+        let drain = status(&desired, "n1", 120, Some(NodeActivity::default())).unwrap();
+        assert!(drain.waiting.is_empty(), "{:?}", drain.waiting);
+        assert_eq!(drain.blocked.len(), 1);
+        assert_eq!(drain.stays.len(), 1);
     }
 
     #[test]
