@@ -1,0 +1,6 @@
+xt-web ready count: lowest 6 of 6 (budget: never below 6 with max_unavailable 0); unreadable polls: 0
+xt-web seconds below 6: 0
+xt-ledger seconds not ready: 105
+probe-10.77.0.11.log: 1050 requests; 000 x202 200 x848; longest non-200 stretch 144.8 s
+probe-10.77.0.12.log: 1008 requests; 404 x1 000 x79 200 x928; longest non-200 stretch 100.1 s
+probe-10.77.0.13.log: 1024 requests; 000 x170 200 x854; longest non-200 stretch 142.0 s

@@ -1,0 +1,280 @@
+start wyse-2 2026-12-24T21:36:02Z have 0
+/bin/sh: can't open /data/ledger: no such file
+sync: ignoring all arguments
+ack 1
+sync: ignoring all arguments
+ack 2
+sync: ignoring all arguments
+ack 3
+sync: ignoring all arguments
+ack 4
+ack 5
+sync: ignoring all arguments
+ack 6
+sync: ignoring all arguments
+ack 7
+sync: ignoring all arguments
+ack 8
+sync: ignoring all arguments
+sync: ignoring all arguments
+ack 9
+ack 10
+sync: ignoring all arguments
+sync: ignoring all arguments
+ack 11
+ack 12
+sync: ignoring all arguments
+ack 13
+sync: ignoring all arguments
+ack 14
+sync: ignoring all arguments
+ack 15
+sync: ignoring all arguments
+ack 16
+sync: ignoring all arguments
+sync: ignoring all arguments
+ack 17
+sync: ignoring all arguments
+ack 18
+ack 19
+sync: ignoring all arguments
+ack 20
+sync: ignoring all arguments
+ack 21
+sync: ignoring all arguments
+ack 22
+sync: ignoring all arguments
+ack 23
+sync: ignoring all arguments
+sync: ignoring all arguments
+ack 24
+sync: ignoring all arguments
+ack 25
+ack 26
+sync: ignoring all arguments
+ack 27
+sync: ignoring all arguments
+ack 28
+sync: ignoring all arguments
+ack 29
+sync: ignoring all arguments
+ack 30
+sync: ignoring all arguments
+sync: ignoring all arguments
+ack 31
+ack 32
+sync: ignoring all arguments
+ack 33
+sync: ignoring all arguments
+ack 34
+sync: ignoring all arguments
+ack 35
+sync: ignoring all arguments
+ack 36
+sync: ignoring all arguments
+sync: ignoring all arguments
+ack 37
+ack 38
+sync: ignoring all arguments
+sync: ignoring all arguments
+ack 39
+sync: ignoring all arguments
+ack 40
+ack 41
+sync: ignoring all arguments
+ack 42
+sync: ignoring all arguments
+ack 43
+sync: ignoring all arguments
+ack 44
+sync: ignoring all arguments
+ack 45
+sync: ignoring all arguments
+sync: ignoring all arguments
+ack 46
+ack 47
+sync: ignoring all arguments
+ack 48
+sync: ignoring all arguments
+ack 49
+sync: ignoring all arguments
+ack 50
+sync: ignoring all arguments
+ack 51
+sync: ignoring all arguments
+ack 52
+sync: ignoring all arguments
+sync: ignoring all arguments
+ack 53
+sync: ignoring all arguments
+ack 54
+ack 55
+sync: ignoring all arguments
+ack 56
+sync: ignoring all arguments
+ack 57
+sync: ignoring all arguments
+ack 58
+sync: ignoring all arguments
+sync: ignoring all arguments
+ack 59
+ack 60
+sync: ignoring all arguments
+sync: ignoring all arguments
+ack 61
+ack 62
+sync: ignoring all arguments
+ack 63
+sync: ignoring all arguments
+ack 64
+sync: ignoring all arguments
+ack 65
+sync: ignoring all arguments
+ack 66
+sync: ignoring all arguments
+ack 67
+sync: ignoring all arguments
+sync: ignoring all arguments
+ack 68
+sync: ignoring all arguments
+ack 69
+sync: ignoring all arguments
+ack 70
+ack 71
+sync: ignoring all arguments
+ack 72
+sync: ignoring all arguments
+ack 73
+sync: ignoring all arguments
+ack 74
+sync: ignoring all arguments
+ack 75
+sync: ignoring all arguments
+ack 76
+sync: ignoring all arguments
+sync: ignoring all arguments
+ack 77
+sync: ignoring all arguments
+ack 78
+ack 79
+sync: ignoring all arguments
+ack 80
+sync: ignoring all arguments
+ack 81
+sync: ignoring all arguments
+ack 82
+sync: ignoring all arguments
+ack 83
+sync: ignoring all arguments
+ack 84
+sync: ignoring all arguments
+ack 85
+sync: ignoring all arguments
+ack 86
+sync: ignoring all arguments
+ack 87
+sync: ignoring all arguments
+ack 88
+sync: ignoring all arguments
+ack 89
+sync: ignoring all arguments
+ack 90
+sync: ignoring all arguments
+ack 91
+sync: ignoring all arguments
+sync: ignoring all arguments
+ack 92
+ack 93
+sync: ignoring all arguments
+ack 94
+sync: ignoring all arguments
+ack 95
+sync: ignoring all arguments
+ack 96
+sync: ignoring all arguments
+ack 97
+sync: ignoring all arguments
+sync: ignoring all arguments
+ack 98
+sync: ignoring all arguments
+ack 99
+ack 100
+sync: ignoring all arguments
+ack 101
+sync: ignoring all arguments
+sync: ignoring all arguments
+ack 102
+ack 103
+sync: ignoring all arguments
+ack 104
+sync: ignoring all arguments
+ack 105
+sync: ignoring all arguments
+ack 106
+sync: ignoring all arguments
+ack 107
+sync: ignoring all arguments
+ack 108
+sync: ignoring all arguments
+ack 109
+sync: ignoring all arguments
+ack 110
+sync: ignoring all arguments
+ack 111
+sync: ignoring all arguments
+ack 112
+sync: ignoring all arguments
+sync: ignoring all arguments
+ack 113
+sync: ignoring all arguments
+ack 114
+ack 115
+sync: ignoring all arguments
+ack 116
+sync: ignoring all arguments
+ack 117
+sync: ignoring all arguments
+ack 118
+sync: ignoring all arguments
+ack 119
+sync: ignoring all arguments
+ack 120
+sync: ignoring all arguments
+sync: ignoring all arguments
+ack 121
+ack 122
+sync: ignoring all arguments
+sync: ignoring all arguments
+ack 123
+ack 124
+sync: ignoring all arguments
+ack 125
+sync: ignoring all arguments
+ack 126
+sync: ignoring all arguments
+ack 127
+sync: ignoring all arguments
+ack 128
+sync: ignoring all arguments
+sync: ignoring all arguments
+ack 129
+sync: ignoring all arguments
+ack 130
+sync: ignoring all arguments
+ack 131
+sync: ignoring all arguments
+ack 132
+ack 133
+sync: ignoring all arguments
+ack 134
+sync: ignoring all arguments
+ack 135
+sync: ignoring all arguments
+ack 136
+sync: ignoring all arguments
+ack 137
+sync: ignoring all arguments
+ack 138
+sync: ignoring all arguments
+ack 139
+sync: ignoring all arguments

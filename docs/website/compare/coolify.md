@@ -8,7 +8,7 @@ Deploy and diagnose a cluster through one command line. Reliaburger brings sched
 
 Basis: [Coolify deployment workflow](https://coolify.io/docs/applications/deployments/overview) and [Reliaburger architecture](https://github.com/reliaburger/reliaburger/blob/v0.4.0/docs/README.md#whats-in-the-binary).
 
-**Which Reliaburger.** The feature analysis below describes Reliaburger [0.4.0](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.0), re-checked on 18 December 2026; it's the release the public installer installs, and the [changelog](https://github.com/reliaburger/reliaburger/blob/main/CHANGELOG.md) says what changed in each release. Coolify is pinned to [4.4.6](https://github.com/coollabsio/coolify/releases/tag/v4.4.6), with current official documentation for workflows.
+**Which Reliaburger.** The feature analysis below describes Reliaburger [0.4.0](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.0), re-checked on 18 December 2026; the public installer now fetches 0.4.1, and the [changelog](https://github.com/reliaburger/reliaburger/blob/main/CHANGELOG.md) says what changed in each release. Coolify is pinned to [4.4.6](https://github.com/coollabsio/coolify/releases/tag/v4.4.6), with current official documentation for workflows.
 
 ## Where each wins
 

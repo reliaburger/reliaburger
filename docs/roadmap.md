@@ -703,7 +703,8 @@ promises more, each with its issue.
   lab; #2109 stays open for the Wyse exit test. 0.4.0 moves the protocol
   from 63 to 64 and the state format from 79 to 80, so a 0.3.6 cluster
   starts afresh ([upgrading from 0.3.6](releasing.md#upgrading-from-036)).
-- [ ] **0.4.1: "Planned maintenance"**
+- [x] **0.4.1: "Planned maintenance".** [Released](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.1)
+  on 25 December 2026
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/7),
   [plan](plans/2026-12-06-plan-0.4.1.md),
   [review](plans/2026-11-19-review-0.4.x.md),
@@ -723,7 +724,19 @@ promises more, each with its issue.
   Exit test: a rolling OS update of three appliance nodes under load, where a
   volume app keeps every acknowledged write and moves once, replicated apps
   never drop below their budget, and no instance dies without its stop hook.
-  In progress, next after 0.4.0.
+  On three Wyse 3040s an OS rollout drained each node before its reboot with
+  a six-replica app never below six, and three cold moves of volume apps
+  lost no acknowledged write. An OS rollout doesn't move volumes, so "moves
+  once" didn't apply, and #661 stays open for 0.4.2. The gate passed on its second
+  rehearsal and the candidate's own fast tiers, with the jobs final's one
+  `memory_high`, a soak placing too much on one node, accepted as a harness
+  artefact ([#3223](https://github.com/reliaburger/reliaburger/issues/3223);
+  [closure](qualification/2026-12-25-v0.4.1-release-closure.md)). It ships
+  with a drain that waits on a replica with nowhere to go as a known issue
+  ([#3218](https://github.com/reliaburger/reliaburger/issues/3218), fixed in
+  0.4.2). 0.4.1 moves the protocol from 64 to 65 and the state format from
+  80 to 81, so a 0.4.0 cluster starts afresh
+  ([upgrading from 0.4.0](releasing.md#upgrading-from-040)).
 - [ ] **0.4.2: "When a node dies"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/22)). A volume app survives losing its node: a standby copy of the
   volume on a second node and failover with a stated data-loss window
@@ -735,7 +748,7 @@ promises more, each with its issue.
   standby reuses 0.4.1's volume transfer: it's a cold move's pre-sync that
   never cuts over. On 7 December 2026 the maintainer swapped 0.4.2 and
   0.4.3, so a dead node's volume app comes before plugging into a team's
-  tools.
+  tools. In progress, next after 0.4.1.
 - [ ] **0.4.3: "Plug into what you have"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/18),
   [research](plans/2026-10-18-research-ai-sre.md)). What 0.2.7 and 0.2.8 left
@@ -862,8 +875,10 @@ what's shipped and what's scheduled.
   compaction can split the page-cache folios Bun locked its code into and
   drop their mappings, so a runtime worker can still fault on code and
   hold one agent-loop turn past its 1 s budget under heavy write load
-  ([#3012](https://github.com/reliaburger/reliaburger/issues/3012),
-  planned for 0.4.1).
+  ([#3012](https://github.com/reliaburger/reliaburger/issues/3012)).
+  0.4.1 stops the compaction from splitting Bun's code on the appliance and
+  the quickstart guest, and no 0.4.1 soak stalled on an instruction fetch;
+  #3012 stays open for 0.4.2 until more soaks show the stall is gone.
 
 - **Acceptance gates 0.1.0 didn't close.** V01, the live catalogue on three
   independent runc nodes

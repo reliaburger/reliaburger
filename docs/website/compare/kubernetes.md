@@ -8,7 +8,7 @@ Reliaburger brings deployment, service discovery, metrics, logs and fault inject
 
 Basis: [Integrated platform](https://github.com/reliaburger/reliaburger/blob/v0.4.0/README.md) · [App diagnostics](https://github.com/reliaburger/reliaburger/blob/v0.4.0/docs/manual/07_diagnostics.md) · [Kubernetes extension model](https://kubernetes.io/docs/concepts/extend-kubernetes/operator/). The recommendation is our judgement.
 
-**Versions matter.** Reliaburger statements below describe the [0.4.0 release](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.0), re-checked on 18 December 2026, the release the public installer installs; the [changelog](https://github.com/reliaburger/reliaburger/blob/main/CHANGELOG.md) says what changed in each release. Kubernetes reference: [v1.37.1](https://github.com/kubernetes/kubernetes/releases/tag/v1.37.1). This is a source and documentation review, not a deployment benchmark. [Method and limits](https://reliaburger.com/compare/methodology#method).
+**Versions matter.** Reliaburger statements below describe the [0.4.0 release](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.0), re-checked on 18 December 2026 (the public installer now fetches 0.4.1); the [changelog](https://github.com/reliaburger/reliaburger/blob/main/CHANGELOG.md) says what changed in each release. Kubernetes reference: [v1.37.1](https://github.com/kubernetes/kubernetes/releases/tag/v1.37.1). This is a source and documentation review, not a deployment benchmark. [Method and limits](https://reliaburger.com/compare/methodology#method).
 
 ## Where each fits
 

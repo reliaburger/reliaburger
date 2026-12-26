@@ -1,0 +1,29 @@
+== wyse-1 IMAGE_VERSION="2026.52.860"
+ -2 <hex> Thu 2026-12-24 20:56:34 UTC Thu 2026-12-24 21:07:05 UTC
+ -1 <hex> Thu 2026-12-24 21:07:59 UTC Thu 2026-12-24 21:26:02 UTC
+  0 <hex> Thu 2026-12-24 21:26:46 UTC Thu 2026-12-24 21:33:42 UTC
+-- last lines of the boot before
+2026-12-24T21:26:02+00:00 wyse-1 systemd-shutdown[1]: Syncing filesystems and block devices.
+2026-12-24T21:26:02+00:00 wyse-1 systemd-shutdown[1]: Sending SIGTERM to remaining processes...
+2026-12-24T21:26:02+00:00 wyse-1 systemd-journald[278]: Received SIGTERM from PID 1 (systemd-shutdow).
+2026-12-24T21:26:02+00:00 wyse-1 systemd-udevd[320]: Failed to remove file descriptor "config-serialization" from the store, ignoring: Connection refused
+2026-12-24T21:26:02+00:00 wyse-1 systemd-journald[278]: Journal stopped
+-- link check, this boot
+Starting reliaburger-link-check.service - Check the wired network link came up...
+reliaburger-link-check: no wired network interface; nothing to check
+Started reliaburger-link-check.service - Check the wired network link came up.
+reliaburger-link-check.service: Deactivated successfully.
+-- bun on the boot before: drain, stop and hook lines
+2026-12-24T21:18:15+00:00 wyse-1 start[827]: scheduler: rollout of default/xt-web: replica 4 may leave wyse-2 (Drain, unavailable 0)
+2026-12-24T21:18:17+00:00 wyse-1 start[827]: scheduler: rollout of default/xt-web: released the step of replica 4; replica 0 may leave wyse-2 (Drain, unavailable 0)
+2026-12-24T21:21:17+00:00 wyse-1 start[827]: scheduler: rollout of default/xt-web: replica 6 may leave wyse-3 (Drain, unavailable 0), replica 3 may leave wyse-3 (Drain, unavailable 0)
+2026-12-24T21:21:21+00:00 wyse-1 start[827]: scheduler: rollout of default/xt-web: replica 1 may leave wyse-3 (Drain, unavailable 0)
+2026-12-24T21:24:59+00:00 wyse-1 start[827]: scheduler: rollout of default/xt-web: replica 7 may leave wyse-1 (Drain, unavailable 0), replica 5 may leave wyse-1 (Drain, unavailable 0)
+2026-12-24T21:25:03+00:00 wyse-1 start[827]: scheduler: rollout of default/xt-web: replica 2 may leave wyse-1 (Drain, unavailable 0)
+2026-12-24T21:25:09+00:00 wyse-1 start[827]: bun: default__xt-web-2: pre_stop could not run: container default__xt-web-2 state unavailable: runtime exec admission is sealed; stopping anyway
+2026-12-24T21:25:11+00:00 wyse-1 start[827]: bun: default__xt-web-2: pre_stop could not run: container default__xt-web-2 state unavailable: runtime exec admission is sealed; stopping anyway
+2026-12-24T21:25:12+00:00 wyse-1 start[827]: bun: agent loop turn took 503 ms in stop_wait: journal write 14 ms, egress owners write 35 ms, runtime inventory 2 ms, kernel lock wait 0 ms
+2026-12-24T21:25:57+00:00 wyse-1 start[827]: bun: os update: 2026.52.860 staged; rebooting into it
+2026-12-24T21:25:57+00:00 wyse-1 systemd[1]: Stopping reliaburger.service - Reliaburger node...
+2026-12-24T21:26:00+00:00 wyse-1 start[827]: bun: every workload stopped; perimeter firewall removed
+2026-12-24T21:26:00+00:00 wyse-1 systemd[1]: Stopped reliaburger.service - Reliaburger node.

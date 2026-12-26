@@ -1,0 +1,2 @@
+delete requested for xt-web; check `relish apps xt-web` for remaining instances
+delete requested for xt-ledger; check `relish apps xt-ledger` for remaining instances

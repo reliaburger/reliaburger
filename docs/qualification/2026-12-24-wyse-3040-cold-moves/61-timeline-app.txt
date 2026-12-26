@@ -1,0 +1,37 @@
+2026-12-24 20:43:34 to 2026-12-24 21:43:34 (UTC)
+TIME (UTC)            SOURCE  KIND        RULE OR ACTION            NODE          APP                       MESSAGE
+2026-12-24 21:43:31   event   operation   app.exec_session_ended    wyse-1        mv-sized                  exec session in default__mv-sized-0 (default/mv-sized) ended: exited with code 0
+2026-12-24 21:43:30   event   operation   app.exec_session_started  wyse-1        mv-sized                  exec session started in default__mv-sized-0 (default/mv-sized) by bare-metal-admin
+2026-12-24 21:43:29   event   operation   app.exec_session_ended    wyse-1        mv-sized                  exec session in default__mv-sized-0 (default/mv-sized) ended: exited with code 0
+2026-12-24 21:43:29   event   operation   app.exec_session_started  wyse-1        mv-sized                  exec session started in default__mv-sized-0 (default/mv-sized) by bare-metal-admin
+2026-12-24 21:42:24   event   drain       -                         wyse-3        -                         wyse-3 is drained after 20s: it stays cordoned until relish uncordon wyse-3
+2026-12-24 21:42:22   event   move        -                         wyse-3        mv-sized                  move m3 completed after 14s: default__mv-sized-0 runs healthy on wyse-1
+2026-12-24 21:42:18   deploy  deploy      -                         wyse-1        mv-sized                  deploy 1798148538 of public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028 completed
+2026-12-24 21:42:18   event   deploy      -                         wyse-1        mv-sized                  deployed app mv-sized (1 instances)
+2026-12-24 21:42:16   event   move        -                         wyse-3        mv-sized                  move m3 activated: default__mv-sized-0 is wyse-1's now, which starts it; wyse-3 stopped and fenced it, and the move can't be cancelled any more
+2026-12-24 21:42:10   event   stop        -                         wyse-3        mv-sized                  stopped app mv-sized
+2026-12-24 21:42:08   event   move        -                         wyse-3        mv-sized                  move m3 requested by the drain of wyse-3: default__mv-sized-0 from wyse-3 to wyse-1, cold, with its volume
+2026-12-24 21:42:06   event   placement   placement.move_target     wyse-3        mv-sized                  moving default/mv-sized cold off wyse-3, which is draining: default__mv-sized-0 goes to wyse-1, which holds the fewest placements of the 2 nodes that can take it (move m3)
+2026-12-24 21:42:06   event   drain       -                         wyse-3        -                         drain of wyse-3 started: 1 replica to move, 1 replica to move cold
+2026-12-24 21:42:01   event   operation   app.exec_session_ended    wyse-3        mv-sized                  exec session in default__mv-sized-0 (default/mv-sized) ended: exited with code 0
+2026-12-24 21:42:00   event   operation   app.exec_session_started  wyse-3        mv-sized                  exec session started in default__mv-sized-0 (default/mv-sized) by bare-metal-admin
+2026-12-24 21:41:59   event   operation   app.exec_session_ended    wyse-3        mv-sized                  exec session in default__mv-sized-0 (default/mv-sized) ended: exited with code 0
+2026-12-24 21:41:58   event   operation   app.exec_session_started  wyse-3        mv-sized                  exec session started in default__mv-sized-0 (default/mv-sized) by bare-metal-admin
+2026-12-24 21:40:26   event   operation   app.exec_session_ended    wyse-3        mv-sized                  exec session in default__mv-sized-0 (default/mv-sized) ended: exited with code 0
+2026-12-24 21:40:26   event   operation   app.exec_session_started  wyse-3        mv-sized                  exec session started in default__mv-sized-0 (default/mv-sized) by bare-metal-admin
+2026-12-24 21:40:25   event   operation   app.exec_session_ended    wyse-3        mv-sized                  exec session in default__mv-sized-0 (default/mv-sized) ended: exited with code 0
+2026-12-24 21:40:24   event   operation   app.exec_session_started  wyse-3        mv-sized                  exec session started in default__mv-sized-0 (default/mv-sized) by bare-metal-admin
+2026-12-24 21:38:54   event   move        -                         wyse-2        mv-sized                  move m1 completed after 16s: default__mv-sized-0 runs healthy on wyse-3
+2026-12-24 21:38:50   deploy  deploy      -                         wyse-3        mv-sized                  deploy 1798148330 of public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028 completed
+2026-12-24 21:38:50   event   deploy      -                         wyse-3        mv-sized                  deployed app mv-sized (1 instances)
+2026-12-24 21:38:48   event   move        -                         wyse-2        mv-sized                  move m1 activated: default__mv-sized-0 is wyse-3's now, which starts it; wyse-2 stopped and fenced it, and the move can't be cancelled any more
+2026-12-24 21:38:42   event   stop        -                         wyse-2        mv-sized                  stopped app mv-sized
+2026-12-24 21:38:38   event   move        -                         wyse-2        mv-sized                  move m1 requested by bare-metal-admin: default__mv-sized-0 from wyse-2 to wyse-3, cold, with its volume
+2026-12-24 21:38:36   event   operation   app.exec_session_ended    wyse-2        mv-sized                  exec session in default__mv-sized-0 (default/mv-sized) ended: exited with code 0
+2026-12-24 21:38:35   event   operation   app.exec_session_started  wyse-2        mv-sized                  exec session started in default__mv-sized-0 (default/mv-sized) by bare-metal-admin
+2026-12-24 21:38:35   event   operation   app.exec_session_ended    wyse-2        mv-sized                  exec session in default__mv-sized-0 (default/mv-sized) ended: exited with code 0
+2026-12-24 21:38:34   event   operation   app.exec_session_started  wyse-2        mv-sized                  exec session started in default__mv-sized-0 (default/mv-sized) by bare-metal-admin
+2026-12-24 21:36:02   deploy  deploy      -                         wyse-2        mv-sized                  deploy 1798148162 of public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028 completed
+2026-12-24 21:36:02   event   deploy      -                         wyse-2        mv-sized                  deployed app mv-sized (1 instances)
+2026-12-24 21:35:58   event   placement   placement.scored          wyse-3        mv-sized                  placed default/mv-sized: default__mv-sized-0 on wyse-2
+2026-12-24 21:35:57   event   operation   app.applied               wyse-3        -                         app.applied in default by bare-metal-admin, forwarded by wyse-2

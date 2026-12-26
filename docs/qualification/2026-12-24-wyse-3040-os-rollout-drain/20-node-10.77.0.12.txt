@@ -1,0 +1,23 @@
+== wyse-2 IMAGE_VERSION="2026.52.860"
+ -2 <hex> Thu 2026-12-24 20:55:49 UTC Thu 2026-12-24 21:08:41 UTC
+ -1 <hex> Thu 2026-12-24 21:09:16 UTC Thu 2026-12-24 21:19:17 UTC
+  0 <hex> Thu 2026-12-24 21:19:52 UTC Thu 2026-12-24 21:33:43 UTC
+-- last lines of the boot before
+2026-12-24T21:19:17+00:00 wyse-2 systemd-shutdown[1]: Syncing filesystems and block devices.
+2026-12-24T21:19:17+00:00 wyse-2 systemd-shutdown[1]: Sending SIGTERM to remaining processes...
+2026-12-24T21:19:17+00:00 wyse-2 systemd-udevd[323]: Failed to remove file descriptor "config-serialization" from the store, ignoring: Connection refused
+2026-12-24T21:19:17+00:00 wyse-2 systemd-journald[279]: Received SIGTERM from PID 1 (systemd-shutdow).
+2026-12-24T21:19:17+00:00 wyse-2 systemd-journald[279]: Journal stopped
+-- link check, this boot
+Starting reliaburger-link-check.service - Check the wired network link came up...
+reliaburger-link-check: no wired network interface; nothing to check
+Started reliaburger-link-check.service - Check the wired network link came up.
+reliaburger-link-check.service: Deactivated successfully.
+-- bun on the boot before: drain, stop and hook lines
+2026-12-24T21:18:23+00:00 wyse-2 start[757]: bun: default__xt-web-0: pre_stop could not run: container default__xt-web-0 state unavailable: runtime exec admission is sealed; stopping anyway
+2026-12-24T21:18:25+00:00 wyse-2 start[757]: bun: default__xt-web-0: pre_stop could not run: container default__xt-web-0 state unavailable: runtime exec admission is sealed; stopping anyway
+2026-12-24T21:18:27+00:00 wyse-2 start[757]: bun: agent loop turn took 501 ms in stop_wait: journal write 25 ms, egress owners write 44 ms, runtime inventory 3 ms, kernel lock wait 0 ms
+2026-12-24T21:19:14+00:00 wyse-2 start[757]: bun: os update: 2026.52.860 staged; rebooting into it
+2026-12-24T21:19:14+00:00 wyse-2 systemd[1]: Stopping reliaburger.service - Reliaburger node...
+2026-12-24T21:19:14+00:00 wyse-2 start[757]: bun: every workload stopped; perimeter firewall removed
+2026-12-24T21:19:15+00:00 wyse-2 systemd[1]: Stopped reliaburger.service - Reliaburger node.
