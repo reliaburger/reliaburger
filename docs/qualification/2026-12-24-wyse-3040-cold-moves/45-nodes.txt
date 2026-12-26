@@ -1,0 +1,10 @@
+NODE                 ADDRESS                STATE            COUNCIL  LEADER  VERSION      CPU   MEM  DISK  ALLOCATED
+wyse-3               10.77.0.13:9443        alive,cordoned   yes      yes     v0.4.0       18%   35%    5%  cpu 0% mem 0%
+wyse-1               10.77.0.11:9443        alive            yes      -       v0.4.0       14%   34%    5%  cpu 3% mem 2%
+wyse-2               10.77.0.12:9443        alive            yes      -       v0.4.0       15%   37%    5%  cpu 4% mem 4%
+
+wyse-3 is cordoned by a drain (set by bare-metal-admin at 2026-12-24T21:42:04Z): it takes no new work (relish drain status)
+NAMESPACE      APP                  STATE      READY   RESTARTS NODES                    AGE
+default        mv-plain             running    1/1     0        wyse-2                   1m
+default        mv-sized             running    1/1     0        wyse-1                   11s
+default        mv-web               running    3/3     0        wyse-1,wyse-2            6m

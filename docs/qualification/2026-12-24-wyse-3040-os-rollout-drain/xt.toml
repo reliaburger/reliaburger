@@ -1,0 +1,52 @@
+# #661 Wyse exit test workloads (draft of 20 Dec 2026: rehearse on a quickstart
+# or QEMU cluster before the hardware run; see plans/661-wyse-steps.md).
+#
+# xt-web: six replicas behind the ingress. Each says in its own log when its
+# pre_stop hook ran and when the stop signal arrived, so "no instance dies
+# without its stop hook" can be read from `relish logs`.
+[app.xt-web]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", '''echo "start $(hostname) $(date -u +%FT%TZ)"; trap 'echo "signal $(hostname) $(date -u +%FT%TZ)"; kill $p; exit 0' TERM; httpd -f -p 8080 -h /www & p=$!; wait $p''']
+port = 8080
+replicas = 6
+cpu = "50m-200m"
+memory = "16Mi-48Mi"
+stop_grace = "10s"
+pre_stop = ["/bin/sh", "-c", 'echo "pre_stop $(hostname) $(date -u +%FT%TZ)" > /proc/1/fd/1']
+pre_stop_timeout = "5s"
+
+[app.xt-web.health]
+path = "/"
+interval = 1
+timeout = 1
+threshold_healthy = 1
+
+[app.xt-web.env]
+PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+[[app.xt-web.config_file]]
+path = "/www/index.html"
+content = "xt-web\n"
+
+[app.xt-web.ingress]
+host = "xt-web.localhost"
+
+# xt-ledger: one replica on a managed volume. It appends a numbered line,
+# syncs the file, and only then prints "ack N": an acknowledged write. After
+# the rollout every acked N must be in /data/ledger exactly once, in order.
+[app.xt-ledger]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", '''n=$(wc -l < /data/ledger 2>/dev/null || echo 0); echo "start $(hostname) $(date -u +%FT%TZ) have $n"; echo "$(hostname) $(date -u +%FT%TZ) have $n" >> /data/starts; trap 'echo "signal $(hostname) $(date -u +%FT%TZ) at $n"; exit 0' TERM; while :; do n=$((n+1)); echo "$n $(date -u +%FT%TZ)" >> /data/ledger && sync /data/ledger && echo "ack $n"; sleep 1; done''']
+replicas = 1
+cpu = "50m-200m"
+memory = "16Mi-48Mi"
+stop_grace = "10s"
+pre_stop = ["/bin/sh", "-c", 'echo "pre_stop $(hostname) $(date -u +%FT%TZ)" > /proc/1/fd/1']
+pre_stop_timeout = "5s"
+
+[app.xt-ledger.env]
+PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+[[app.xt-ledger.volumes]]
+path = "/data"
+size = "100Mi"

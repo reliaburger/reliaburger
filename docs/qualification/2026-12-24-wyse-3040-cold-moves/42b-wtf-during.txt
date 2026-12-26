@@ -1,0 +1,27 @@
+Reliaburger diagnosis: wyse (3 nodes)
+collected at unix 1798148531
+
+CHECK                STATUS    SUMMARY
+volumes              warning   volume /data of default/xt-ledger on node wyse-1 belongs to no app (32.0 KiB)
+replicas             warning   app mv-sized/default runs 0 of 1 replicas
+nodes                ok
+builds               ok
+os                   ok
+council              ok
+faults               ok
+cordons              ok        node wyse-3 is draining (started by bare-metal-admin at 2026-12-24T21:42:04Z, times out 2026-12-24T21:52:04Z): 1 replica still moving, 1 replica moving cold to wyse-1 (source-fenced); `relish drain status wyse-3` follows it
+disks                ok
+certificates         ok
+registry             ok
+tokens               ok
+environment          ok
+namespace-isolation  ok
+backups              ok
+crashloops           ok
+orphaned-workloads   ok
+services             ok
+deploys              ok
+alerts               ok
+cpu-throttling       ok
+
+Summary: 0 critical, 2 warning, 0 unknown, 19 OK

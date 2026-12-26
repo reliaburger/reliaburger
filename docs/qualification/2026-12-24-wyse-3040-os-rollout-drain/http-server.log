@@ -1,0 +1,27 @@
+Serving HTTP on 10.77.0.1 port 8000 (http://10.77.0.1:8000/) ...
+10.77.0.1 - - [24/Dec/2026 21:18:05] "GET /releases/download/os-channel/os-channel.json HTTP/1.1" 200 -
+10.77.0.1 - - [24/Dec/2026 21:18:05] "GET /releases/download/os-channel/os-channel.json HTTP/1.1" 200 -
+10.77.0.1 - - [24/Dec/2026 21:18:05] "GET /releases/download/os-channel/os-channel.json.sig HTTP/1.1" 200 -
+10.77.0.1 - - [24/Dec/2026 21:18:05] "GET /releases/download/os-channel/os-channel.json HTTP/1.1" 200 -
+10.77.0.1 - - [24/Dec/2026 21:18:05] "GET /releases/download/os-channel/os-channel.json.sig HTTP/1.1" 200 -
+10.77.0.1 - - [24/Dec/2026 21:18:05] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.SHA256SUMS HTTP/1.1" 200 -
+10.77.0.1 - - [24/Dec/2026 21:18:05] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.SHA256SUMS.sig HTTP/1.1" 200 -
+10.77.0.1 - - [24/Dec/2026 21:18:05] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.compatibility.json HTTP/1.1" 200 -
+10.77.0.12 - - [24/Dec/2026 21:18:28] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.SHA256SUMS HTTP/1.1" 200 -
+10.77.0.12 - - [24/Dec/2026 21:18:28] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.SHA256SUMS.sig HTTP/1.1" 200 -
+10.77.0.12 - - [24/Dec/2026 21:18:28] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.compatibility.json HTTP/1.1" 200 -
+10.77.0.12 - - [24/Dec/2026 21:18:28] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.usr-verity.<hex>.raw.zst HTTP/1.1" 200 -
+10.77.0.12 - - [24/Dec/2026 21:18:29] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.usr.<hex>.raw.zst HTTP/1.1" 200 -
+10.77.0.12 - - [24/Dec/2026 21:18:43] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.efi HTTP/1.1" 200 -
+10.77.0.13 - - [24/Dec/2026 21:21:33] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.SHA256SUMS HTTP/1.1" 200 -
+10.77.0.13 - - [24/Dec/2026 21:21:33] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.SHA256SUMS.sig HTTP/1.1" 200 -
+10.77.0.13 - - [24/Dec/2026 21:21:33] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.compatibility.json HTTP/1.1" 200 -
+10.77.0.13 - - [24/Dec/2026 21:21:33] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.usr-verity.<hex>.raw.zst HTTP/1.1" 200 -
+10.77.0.13 - - [24/Dec/2026 21:21:34] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.usr.<hex>.raw.zst HTTP/1.1" 200 -
+10.77.0.13 - - [24/Dec/2026 21:21:46] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.efi HTTP/1.1" 200 -
+10.77.0.11 - - [24/Dec/2026 21:25:13] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.SHA256SUMS HTTP/1.1" 200 -
+10.77.0.11 - - [24/Dec/2026 21:25:13] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.SHA256SUMS.sig HTTP/1.1" 200 -
+10.77.0.11 - - [24/Dec/2026 21:25:13] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.compatibility.json HTTP/1.1" 200 -
+10.77.0.11 - - [24/Dec/2026 21:25:13] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.usr-verity.<hex>.raw.zst HTTP/1.1" 200 -
+10.77.0.11 - - [24/Dec/2026 21:25:14] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.usr.<hex>.raw.zst HTTP/1.1" 200 -
+10.77.0.11 - - [24/Dec/2026 21:25:28] "GET /releases/download/os-2026.52.860-x86_64/reliaburger-os_2026.52.860.efi HTTP/1.1" 200 -

@@ -1,0 +1,110 @@
+21:40:31
+ID    REPLICA                        FROM -> TO            PHASE
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+default        mv-plain             running    1/1     0        wyse-1                   4m
+wyse-1: 0 runc instance(s) of mv-plain
+wyse-2: 0 runc instance(s) of mv-plain
+wyse-3: 0 runc instance(s) of mv-plain
+21:40:33
+ID    REPLICA                        FROM -> TO            PHASE
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+default        mv-plain             running    1/1     0        wyse-1                   4m
+wyse-1: 0 runc instance(s) of mv-plain
+wyse-2: 0 runc instance(s) of mv-plain
+wyse-3: 0 runc instance(s) of mv-plain
+21:40:35
+ID    REPLICA                        FROM -> TO            PHASE
+m2    default/mv-plain-0             wyse-1 -> wyse-2      requested
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+default        mv-plain             running    1/1     0        wyse-1                   4m
+wyse-1: 0 runc instance(s) of mv-plain
+wyse-2: 0 runc instance(s) of mv-plain
+wyse-3: 0 runc instance(s) of mv-plain
+21:40:38
+ID    REPLICA                        FROM -> TO            PHASE
+m2    default/mv-plain-0             wyse-1 -> wyse-2      prepared
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+default        mv-plain             running    1/1     0        wyse-1                   4m
+wyse-1: 0 runc instance(s) of mv-plain
+wyse-2: 0 runc instance(s) of mv-plain
+wyse-3: 0 runc instance(s) of mv-plain
+21:40:40
+ID    REPLICA                        FROM -> TO            PHASE
+m2    default/mv-plain-0             wyse-1 -> wyse-2      prepared
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+default        mv-plain             down       0/1     0        wyse-1                   4m
+wyse-1: 0 runc instance(s) of mv-plain
+wyse-2: 0 runc instance(s) of mv-plain
+wyse-3: 0 runc instance(s) of mv-plain
+21:40:43
+ID    REPLICA                        FROM -> TO            PHASE
+m2    default/mv-plain-0             wyse-1 -> wyse-2      source-fenced
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+default        mv-plain             down       0/1     0        -                        -
+wyse-1: 0 runc instance(s) of mv-plain
+wyse-2: 0 runc instance(s) of mv-plain
+wyse-3: 0 runc instance(s) of mv-plain
+21:40:45
+ID    REPLICA                        FROM -> TO            PHASE
+m2    default/mv-plain-0             wyse-1 -> wyse-2      source-fenced
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+default        mv-plain             down       0/1     0        -                        -
+wyse-1: 0 runc instance(s) of mv-plain
+wyse-2: 0 runc instance(s) of mv-plain
+wyse-3: 0 runc instance(s) of mv-plain
+21:40:48
+ID    REPLICA                        FROM -> TO            PHASE
+m2    default/mv-plain-0             wyse-1 -> wyse-2      activation-authorised
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+default        mv-plain             down       0/1     0        wyse-2                   0s
+wyse-1: 0 runc instance(s) of mv-plain
+wyse-2: 0 runc instance(s) of mv-plain
+wyse-3: 0 runc instance(s) of mv-plain
+21:40:50
+ID    REPLICA                        FROM -> TO            PHASE
+m2    default/mv-plain-0             wyse-1 -> wyse-2      activation-authorised
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+default        mv-plain             running    1/1     0        wyse-2                   2s
+wyse-1: 0 runc instance(s) of mv-plain
+wyse-2: 0 runc instance(s) of mv-plain
+wyse-3: 0 runc instance(s) of mv-plain
+21:40:52
+ID    REPLICA                        FROM -> TO            PHASE
+m2    default/mv-plain-0             wyse-1 -> wyse-2      source-independent
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+default        mv-plain             running    1/1     0        wyse-2                   4s
+wyse-1: 0 runc instance(s) of mv-plain
+wyse-2: 0 runc instance(s) of mv-plain
+wyse-3: 0 runc instance(s) of mv-plain
+21:40:55
+ID    REPLICA                        FROM -> TO            PHASE
+m2    default/mv-plain-0             wyse-1 -> wyse-2      completed
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+default        mv-plain             running    1/1     0        wyse-2                   7s
+wyse-1: 0 runc instance(s) of mv-plain
+wyse-2: 0 runc instance(s) of mv-plain
+wyse-3: 0 runc instance(s) of mv-plain
+21:40:57
+ID    REPLICA                        FROM -> TO            PHASE
+m2    default/mv-plain-0             wyse-1 -> wyse-2      completed
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+default        mv-plain             running    1/1     0        wyse-2                   9s
+wyse-1: 0 runc instance(s) of mv-plain
+wyse-2: 0 runc instance(s) of mv-plain
+wyse-3: 0 runc instance(s) of mv-plain
+21:41:00
+ID    REPLICA                        FROM -> TO            PHASE
+m2    default/mv-plain-0             wyse-1 -> wyse-2      completed
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+default        mv-plain             running    1/1     0        wyse-2                   11s
+wyse-1: 0 runc instance(s) of mv-plain
+wyse-2: 0 runc instance(s) of mv-plain
+wyse-3: 0 runc instance(s) of mv-plain
+21:41:02
+ID    REPLICA                        FROM -> TO            PHASE
+m2    default/mv-plain-0             wyse-1 -> wyse-2      completed
+m1    default/mv-sized-0             wyse-2 -> wyse-3      completed
+default        mv-plain             running    1/1     0        wyse-2                   14s
+wyse-1: 0 runc instance(s) of mv-plain
+wyse-2: 0 runc instance(s) of mv-plain
+wyse-3: 0 runc instance(s) of mv-plain

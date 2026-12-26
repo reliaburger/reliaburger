@@ -3381,6 +3381,41 @@ And a cancelled staging that was a Btrfs subvolume left its qgroup behind
 when its directory was removed, so it now goes with `btrfs subvolume
 delete` and `btrfs qgroup destroy`.
 
+### On the tour
+
+The five-minute tour got a step for this ("Move a database"), and building it
+was the first time a cold move ran in runc on real VMs rather than in the
+wired harness. The app is a till: the burger's own Go binary with one more
+mode, `burger till`, which rings up a sale a second and appends it to a
+journal on its volume as `NUMBER NODE UNIX_SECONDS`, syncing before it counts
+the sale. Writing the node into every line is what makes the move visible.
+After the drain, `curl` answers:
+
+```text
+till on rb-ba66a4aed9bf-1 #7f1c: 26 sales in its journal
+  sales 1-19 rung up on rb-ba66a4aed9bf-3
+  sales 20-26 rung up on rb-ba66a4aed9bf-1
+```
+
+Sales 1 to 19 were written on node 3 and are now read on node 1, with no
+number missing. The till refuses a journal with a gap, so a lost line would
+stop it rather than show up as a quieter number. It cuts off a torn last
+line, though: that sale was never synced, so it was never counted.
+
+Two things on the page came from the dry run rather than from the design. A
+laptop cluster's nodes are called `rb-<hash>-N`, and `relish local` is the
+only command that takes `node-3` for one, so the page can't say `relish drain
+node-2`. The till serves its node's name at `/node`, and the page reads it
+into a shell variable, `NODE=$(curl -s http://till.localhost:18080/node)`,
+as the agent step reads its token. And the phases are quick: the tour runs
+`relish drain status` each time the drain changes, and saw `requested`,
+`prepared`, `activation-authorised` and `source-independent` on one run,
+with `source-fenced` as well on another, before `drained`, about fifteen
+seconds in all for a few kilobytes. The tour ends the step with `relish
+delete till`, so the next step's lost node has nothing on it that waits for
+its disk. Delete keeps the volume, as it always does, and `relish wtf`
+names it as a volume no app claims.
+
 ### Loose ends from the review
 
 The review left four smaller holes open, and they went into one issue

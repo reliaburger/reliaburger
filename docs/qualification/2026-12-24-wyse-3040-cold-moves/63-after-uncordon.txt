@@ -1,0 +1,12 @@
+NODE                 ADDRESS                STATE            COUNCIL  LEADER  VERSION      CPU   MEM  DISK  ALLOCATED
+wyse-1               10.77.0.11:9443        alive            yes      -       v0.4.0       13%   35%    5%  cpu 3% mem 2%
+wyse-2               10.77.0.12:9443        alive            yes      -       v0.4.0       22%   38%    5%  cpu 4% mem 4%
+wyse-3               10.77.0.13:9443        alive            yes      yes     v0.4.0       10%   34%    5%  cpu 0% mem 0%
+NAMESPACE      APP                  STATE      READY   RESTARTS NODES                    AGE
+default        mv-plain             running    1/1     0        wyse-2                   2m
+default        mv-sized             running    1/1     0        wyse-1                   1m
+default        mv-web               running    3/3     0        wyse-1,wyse-2            7m
+alerts               ok
+cpu-throttling       ok
+
+Summary: 0 critical, 1 warning, 0 unknown, 19 OK

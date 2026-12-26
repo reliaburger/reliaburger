@@ -1,0 +1,36 @@
+{
+  "volumes": [
+    {
+      "node": "wyse-1",
+      "namespace": "default",
+      "app": "mv-plain",
+      "path": "/data",
+      "backend": "btrfs_subvolume",
+      "disk_bytes": 8192,
+      "state": "in_use",
+      "reason": "volume /data of default/mv-plain is in use: default/mv-plain is placed on wyse-1, which mounts it; delete the app first (`relish delete mv-plain -n default`) if you mean to remove its data"
+    },
+    {
+      "node": "wyse-1",
+      "namespace": "default",
+      "app": "xt-ledger",
+      "path": "/data",
+      "backend": "btrfs_subvolume",
+      "size_limit_bytes": 104857600,
+      "disk_bytes": 32768,
+      "state": "orphaned",
+      "reason": "default/xt-ledger was deleted"
+    },
+    {
+      "node": "wyse-2",
+      "namespace": "default",
+      "app": "mv-sized",
+      "path": "/data",
+      "backend": "btrfs_subvolume",
+      "size_limit_bytes": 104857600,
+      "disk_bytes": 8192,
+      "state": "in_use",
+      "reason": "volume /data of default/mv-sized is in use: default/mv-sized is placed on wyse-2, which mounts it; delete the app first (`relish delete mv-sized -n default`) if you mean to remove its data"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+NODE    NAMESPACE  APP        VOLUME                      DISK      STATE
+wyse-1  default    mv-plain   /data                       12.0 KiB  in use
+wyse-1  default    xt-ledger  /data                       32.0 KiB  orphaned
+wyse-2  default    mv-sized   /data.move-tombstone-m1-e0  8.0 KiB   tombstone
+wyse-3  default    mv-sized   /data                       8.0 KiB   in use
+
+default/xt-ledger /data on wyse-1: default/xt-ledger was deleted
+default/mv-sized /data.move-tombstone-m1-e0 on wyse-2: the old copy of /data that move m1 set aside on this node; the node removes it a day after the move completed, and keeps it until you remove it if the move didn't complete, since it may be the only good copy (`relish move status m1`)
+remove one with `relish volumes delete APP VOLUME -n NAMESPACE --node NODE`; the data is gone for good

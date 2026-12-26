@@ -1,0 +1,205 @@
+# 0.4.1 freeze: the issues the train resolves
+#
+# Collected on 24 December 2026 at the freeze from the train's merged PRs
+# ("Fully resolved by this PR" and "Part of" lines), the closing keywords in
+# every commit on `git log origin/main..origin/release-0-4-1` (frozen at
+# cf637d0c1, #3208: 63 first-parent merges, 659 commits), and
+# `gh issue list --milestone 0.4.1 --state open`, then checked against each
+# issue open in the 0.4.1 milestone (docs/releasing.md, "Every issue closes
+# itself"). Written down on 25 December. The candidate is the train's tip
+# after #3219, 81f8fc59a, which changes only the features page.
+# [GATE: recheck against the milestone and the train before the gate PR
+# merges, and paste the "Fixes" block into its body if it changed.] Lines
+# that start with "#" are notes, not part of the block.
+#
+# The rule: fully resolved by at least one merged PR and not reopened as
+# partial by a later one, or closed on the maintainer's word with its record
+# (#657, #2121, #3098, #3102). The train's commits mostly say "Part of #N",
+# so the gate PR's body is what closes these. Every issue in the block was
+# open in the 0.4.1 milestone on 24 December. #3198, #3202 and #3210 are the
+# rehearsals' own finds, fixed by #3199, #3207 and #3208 (from #3211).
+#
+# Maintainer's decisions applied: 22 December (Fixes #3098 and #3102, #3039
+# stays open), 23 December (#2121 on its verified items, #2955 reopened after
+# the merge) and 24 December (Fixes #657 once the Wyse cold-move run passed,
+# Fixes #2121, Fixes #2690).
+
+# --- Fixes: the train resolves these; each is open in the 0.4.1 milestone ---
+
+Fixes #656
+Fixes #657
+Fixes #925
+Fixes #1315
+Fixes #1776
+Fixes #2106
+Fixes #2121
+Fixes #2209
+Fixes #2279
+Fixes #2353
+Fixes #2537
+Fixes #2628
+Fixes #2656
+Fixes #2690
+Fixes #2846
+Fixes #2951
+Fixes #2971
+Fixes #2975
+Fixes #2980
+Fixes #2986
+Fixes #3004
+Fixes #3019
+Fixes #3021
+Fixes #3022
+Fixes #3023
+Fixes #3024
+Fixes #3026
+Fixes #3028
+Fixes #3029
+Fixes #3030
+Fixes #3032
+Fixes #3033
+Fixes #3042
+Fixes #3046
+Fixes #3053
+Fixes #3055
+Fixes #3062
+Fixes #3065
+Fixes #3069
+Fixes #3070
+Fixes #3073
+Fixes #3074
+Fixes #3076
+Fixes #3077
+Fixes #3078
+Fixes #3079
+Fixes #3080
+Fixes #3081
+Fixes #3082
+Fixes #3086
+Fixes #3087
+Fixes #3089
+Fixes #3098
+Fixes #3099
+Fixes #3101
+Fixes #3102
+Fixes #3110
+Fixes #3114
+Fixes #3117
+Fixes #3118
+Fixes #3119
+Fixes #3126
+Fixes #3128
+Fixes #3135
+Fixes #3137
+Fixes #3138
+Fixes #3139
+Fixes #3141
+Fixes #3143
+Fixes #3145
+Fixes #3150
+Fixes #3151
+Fixes #3159
+Fixes #3162
+Fixes #3165
+Fixes #3166
+Fixes #3168
+Fixes #3170
+Fixes #3177
+Fixes #3190
+Fixes #3198
+Fixes #3200
+Fixes #3202
+Fixes #3204
+Fixes #3210
+
+# --- Part of: the train works on these, and they stay open on purpose ---
+#
+# #659   Drain that keeps state: the move and drain events, `relish agent
+#        explain`'s rules (#3131 in #3169), #3196 and the Wyse cold-move
+#        record are on the train. Left: the `[app.x.move]` policy
+#        (TODO(#659) in src/cluster/drain.rs), Mayo's single-app query
+#        across a move, the `move-recovery` chaos profile with the source-off
+#        case, and "move" and "drain" as V02 and jobs fault kinds. Move to
+#        0.4.2.
+# #661   An OS rollout drains before every reboot: #3106 and #3196, and the
+#        Wyse drain run (2026-12-24-wyse-3040-os-rollout-drain.md, eight of
+#        nine criteria held, one didn't apply). The rollout doesn't move
+#        volume apps cold: it names them blocked and reboots with them on the
+#        node (the app was down 148 s). Unconfirmed: the appliance QEMU tests
+#        of the rollout waiting on its drain and pausing on
+#        recovery-required, and `relish test --profile move` on the
+#        quickstart. [MAINTAINER: descope "moves volume apps cold" on #661
+#        and close it, or split it to 0.4.2.]
+# #2583  The appliance's journal and the warm-reboot link (#3056): the Wyse
+#        run is still to come.
+# #2621  Per-command durable bookkeeping (#3036, #3058, #3136): each owner's
+#        exec and record flushes are left.
+# #2845  The agent game day (#3037, #3048, #3105): it hasn't run live on the
+#        lab.
+# #2955  The wall-clock sweep (#3036): the test-apple entries are left. It
+#        closes by mistake when the gate PR merges, because commit 14197cdb8
+#        says "Only partly resolved:" before its number; reopen it straight
+#        after (maintainer, 23 December).
+# #2967  The lab signing key (#3045): waits for the maintainer's lab signing
+#        secret.
+# #3012  The agent-loop stall on an instruction fetch (#3037): the gate's
+#        soaks decide. Rehearsal 2 recorded no stall in the V02 or jobs fast
+#        tiers and three in the jobs final (773, 774 and 844 ms, none on an
+#        instruction fetch: the loop's thread had no major faults and was
+#        running, in a socket read or closing a file, under I/O pressure of
+#        22-35%). [GATE: the candidate's own fast tiers.]
+# #3017  Orphaned test processes (#3036, #3066): origin unknown.
+# #3025  An unknown cron outcome (#3036, #3066): never reproduced.
+# #3039  Tests leak temporary directories (#3047, #3104 and others): stays
+#        open (maintainer, 22 December).
+# #3051  A slow Python reverse lookup (#3057): the host still answers slowly.
+# #3192  The profiling build's OOM blocks staging (#3193, swap as a
+#        stopgap): whether the profiling build should block staging at all.
+#
+# Outside the milestone: #3186 (#2690's successor, 0.4.2) is "Part of" in
+# #3187.
+#
+# --- In the milestone with no PR on the train: move at release ---
+#
+# #2109  The failover ingress address's Wyse exit test: 0.4.2 (lab).
+# #2979  ACME renewal against Let's Encrypt staging and on the Wyses: 0.4.2
+#        (lab).
+# #3171  CI's root-storage step grew from about 13 to over 20 minutes: 0.4.2.
+# #3175  Cold moves: a retried import counts from zero. Known issue, 0.4.2.
+# #3176  Cold moves: progress counts bytes only. Known issue, 0.4.2.
+# #3178  `relish move status` shows nothing while the source hashes. Known
+#        issue, 0.4.2.
+# #3179  After a long hash, imported bytes lag. #3174 says "This answers
+#        #3179" (`MoveChange::Alive`, with tests). [MAINTAINER: add
+#        "Fixes #3179" to the gate PR, or move it to 0.4.2.]
+# #3181  No cluster test of the 202 manifest loop over mutual TLS: 0.4.2
+#        (test gap).
+#
+# --- The gate's own finds, open in the 0.4.1 milestone ---
+#
+# #3218  A drain waits forever, and says the replacement "starts elsewhere
+#        first", when no other node can take a replica: the drain feature's
+#        probation failures in every rehearsal-2 soak. Fix on
+#        0-4-1/3218-stranded-replica. [GATE: Fixes or move.]
+# #3223  Soak placement skew after a whole-cluster restart overfills one
+#        2 GiB node in the quiet tail (memory_high): the jobs final's one
+#        failure. Harness fix on 0-4-1/3223-soak-rebalance.
+#        [MAINTAINER: accept the final as a harness artefact, or re-run it.]
+#
+# Filed for 0.4.2 from the gate: #3212, #3213 and #3214 (the Wyse runs'
+# findings), #3220 and #3221 (the controller and WebSocket probation
+# lanes), #3224 (the job verifier's OOM).
+#
+# --- Left out on purpose ---
+#
+# #2885  #3036 lists it as fully resolved, but it's closed, in 0.4.0.
+# #3050  A pull request: the "fix #3050" in three commit bodies does nothing.
+# #2569  Commit 04f8abc1f (from main, the 0.4.1 plan) says the maintainer
+#        closed it; it's already closed (0.4.0's parked work). Harmless.
+# #3209, #3211, #3120, #3131 and #3152 are pull requests folded into #3208
+# or #3169, not issues.
+#
+# Open pull requests into release-0-4-1 at the freeze, both drafts: #3185
+# (the tour's `relish drain --move-volumes`, which goes with the 0.4.1
+# post-release PR, not the train) and #3152 (superseded by #3208). Recheck
+# with `gh pr list --base release-0-4-1` before merging the gate PR.

@@ -1,8 +1,13 @@
-# What relish v0.3.6 accepts, read from its -h pages by
+# What relish v0.4.1 accepts, read from its -h pages by
 # scripts/release/released_cli.py. Regenerate it when docs/website/install.sh's
 # default version changes; tests/suite/website.rs checks the two match.
-version	v0.3.6
+version	v0.4.1
+argument	relish addresses move	<NAME>
+argument	relish addresses remove	<NAME>
 argument	relish agent explain	[ID]
+argument	relish agent fault clear	[ID]
+argument	relish agent fault inject	<APP>
+argument	relish agent fault inject	<KIND>
 argument	relish agent lease release	<KIND>
 argument	relish agent lease release	<NAME>
 argument	relish agent lease renew	<KIND>
@@ -52,6 +57,7 @@ argument	relish cluster create	<MACHINES>...
 argument	relish cluster export	<DIRECTORY>
 argument	relish cluster import	<DIRECTORY>
 argument	relish compile	<PATH>
+argument	relish cordon	<NODE>
 argument	relish decommission-node	<NODE_ID>
 argument	relish delete	<APP>
 argument	relish deploy	<PATH>
@@ -66,6 +72,8 @@ argument	relish dev stop	[NAME]
 argument	relish dev test	[FILTER]
 argument	relish diff	<PATH_A>
 argument	relish diff	[PATH_B]
+argument	relish drain	[NODE]
+argument	relish drain status	<NODE>
 argument	relish exec	<APP>
 argument	relish exec	<COMMAND>...
 argument	relish fault bandwidth	<LIMIT>
@@ -123,6 +131,10 @@ argument	relish machines claim	<DIRECTORY>
 argument	relish machines claim	<MACHINES>...
 argument	relish manual	[CHAPTER]
 argument	relish metrics	<APP>
+argument	relish move	[TARGET]
+argument	relish move cancel	<ID>
+argument	relish move resolve	<ID>
+argument	relish move status	[ID]
 argument	relish netboot	<DIR>
 argument	relish os upgrade	[VERSION]
 argument	relish path	<SOURCE>
@@ -152,15 +164,26 @@ argument	relish source	[QUERY]
 argument	relish stop	<APP>
 argument	relish token revoke	<NAME>
 argument	relish token rotate	<NAME>
+argument	relish uncordon	<NODE>
 argument	relish undo	<ID>
 argument	relish upgrade plan	<VERSION>
 argument	relish upgrade rollback	[VERSION]
 argument	relish upgrade start	[VERSION]
+argument	relish volumes delete	<APP>
+argument	relish volumes delete	<VOLUME>
 command	relish
+command	relish acme
+command	relish addresses
+command	relish addresses move
+command	relish addresses remove
 command	relish agent
 command	relish agent context
 command	relish agent diagnose
 command	relish agent explain
+command	relish agent fault
+command	relish agent fault clear
+command	relish agent fault inject
+command	relish agent fault list
 command	relish agent guide
 command	relish agent lease
 command	relish agent lease release
@@ -219,6 +242,7 @@ command	relish cluster create
 command	relish cluster export
 command	relish cluster import
 command	relish compile
+command	relish cordon
 command	relish council
 command	relish council backups
 command	relish council re-enrol
@@ -242,6 +266,8 @@ command	relish dev status
 command	relish dev stop
 command	relish dev test
 command	relish diff
+command	relish drain
+command	relish drain status
 command	relish events
 command	relish exec
 command	relish export
@@ -309,6 +335,10 @@ command	relish manual
 command	relish manual examples
 command	relish mcp
 command	relish metrics
+command	relish move
+command	relish move cancel
+command	relish move resolve
+command	relish move status
 command	relish netboot
 command	relish nodes
 command	relish os
@@ -364,6 +394,7 @@ command	relish token revoke
 command	relish token rotate
 command	relish top
 command	relish tui
+command	relish uncordon
 command	relish undo
 command	relish uninstall
 command	relish upgrade
@@ -375,11 +406,15 @@ command	relish upgrade rollback
 command	relish upgrade start
 command	relish upgrade status
 command	relish verify
+command	relish volumes
+command	relish volumes delete
 command	relish wtf
 option	relish	--ca-cert	<CA_CERT>	
 option	relish	--endpoint	<ENDPOINT>	
 option	relish	--token	<TOKEN>	
 option	relish	-o,--output	<OUTPUT>	human,json,yaml
+option	relish acme	--set	<FILE>	
+option	relish addresses move	--to	<TO>	
 option	relish agent	--max-bytes	<MAX_BYTES>	
 option	relish agent context	--events	<EVENTS>	
 option	relish agent context	--max-bytes	<MAX_BYTES>	
@@ -391,6 +426,20 @@ option	relish agent explain	--placement	<INSTANCE|APP>
 option	relish agent explain	--refusal	<APP>	
 option	relish agent explain	--restart	<INSTANCE>	
 option	relish agent explain	--rules		
+option	relish agent fault	--max-bytes	<MAX_BYTES>	
+option	relish agent fault clear	--max-bytes	<MAX_BYTES>	
+option	relish agent fault clear	--namespace	<NAMESPACE>	
+option	relish agent fault inject	--count	<COUNT>	
+option	relish agent fault inject	--duration	<DURATION>	
+option	relish agent fault inject	--from	<FROM>	
+option	relish agent fault inject	--instance	<INSTANCE>	
+option	relish agent fault inject	--max-bytes	<MAX_BYTES>	
+option	relish agent fault inject	--namespace	<NAMESPACE>	
+option	relish agent fault inject	--reason	<REASON>	
+option	relish agent fault inject	--value	<VALUE>	
+option	relish agent fault list	--max-bytes	<MAX_BYTES>	
+option	relish agent fault list	--namespace	<NAMESPACE>	
+option	relish agent fault list	--node	<NODE>	
 option	relish agent guide	--max-bytes	<MAX_BYTES>	
 option	relish agent guide	--section	<SECTION>	
 option	relish agent lease	--max-bytes	<MAX_BYTES>	
@@ -449,7 +498,7 @@ option	relish agent propose	Bun API base URL. Overrides `RELIABURGER_ENDPOINT`,t
 option	relish agent propose	For `clear-fault`,the node that holds the fault,when two nodes hold a fault with the same	id	
 option	relish agent propose	For `set-env`,a key to remove; repeat it for	more	
 option	relish agent propose	How long it may wait for approval: 5m to 24h; 1h when left	out	
-option	relish agent propose	Largest answer to print,in bytes (at least 1024; by default 24576,81920 for `guide` and 40960 for `schema`). A bigger answer is trimmed,marked `truncated`,and says how to get the	rest	
+option	relish agent propose	Largest answer to print,in bytes (at least 1024; by default 24576,49152 for `schema`). A bigger answer is trimmed,marked `truncated`,and says how to get the	rest	
 option	relish agent propose	Output format: human,json,or yaml. Every command takes json and yaml except the interactive ones,which refuse them [default: human] [possible values: human,json,yaml]		human,json,yaml
 option	relish agent propose	Path to the cluster CA certificate (PEM). When set,the CLI reaches the agent API over HTTPS. Overrides	`RELIABURGER_CA_CERT`	
 option	relish agent propose	Print help (see more with	'--help')	
@@ -695,6 +744,10 @@ option	relish dev sign-binary	--external-key	<EXTERNAL_KEY>
 option	relish dev sign-binary	--key	<KEY>	
 option	relish dev sign-binary	--out	<OUT>	
 option	relish dev test	--recreate		
+option	relish drain	--force		
+option	relish drain	--move-volumes		
+option	relish drain	--no-wait		
+option	relish drain	--timeout	<TIMEOUT>	
 option	relish events	--app	<APP>	
 option	relish events	--limit	<LIMIT>	
 option	relish events	--severity	<SEVERITY>	
@@ -922,15 +975,20 @@ option	relish machines logs	--interface	<INTERFACE>
 option	relish manual	--port	<PORT>	
 option	relish manual	--web		
 option	relish manual examples	--dir	<DIR>	
+option	relish mcp	--chaos		
 option	relish mcp	--list		
 option	relish mcp	--max-bytes	<BYTES>	
 option	relish mcp	--namespace	<NAMESPACE>	
 option	relish mcp	--no-logs		
 option	relish mcp	--propose		
 option	relish mcp	--toolsets	<TOOLSET>	
+option	relish metrics	--by-load		
 option	relish metrics	--name	<NAME>	
 option	relish metrics	--namespace	<NAMESPACE>	
+option	relish metrics	--quantile	<Q>	
 option	relish metrics	--since	<SINCE>	
+option	relish move	--replica	<REPLICA>	
+option	relish move	--to	<TO>	
 option	relish netboot	--address	<ADDRESS>	
 option	relish netboot	--for	<DURATION>	
 option	relish netboot	--http-port	<HTTP_PORT>	
@@ -940,6 +998,7 @@ option	relish netboot	--key	<PEM>
 option	relish netboot	--mac	<MAC>	
 option	relish netboot	--mode-dhcp-proxy		
 option	relish netboot	--reinstall		
+option	relish netboot	--reinstall-again		
 option	relish netboot	--stream-logs[=<WHICH>]		all,units
 option	relish netboot	--wipe	<MAC>	
 option	relish nodes	--unhealthy		
@@ -948,6 +1007,7 @@ option	relish os boot-logs	--off
 option	relish os boot-logs	--to	<ADDRESS[:PORT]>	
 option	relish os list	--channel	<CHANNEL>	
 option	relish os list	--key	<PEM>	
+option	relish os resume	--skip-drain	<NODE>	
 option	relish os settings	--set	<FILE>	
 option	relish os upgrade	--allow-downgrade		
 option	relish os upgrade	--channel	<CHANNEL>	
@@ -1014,6 +1074,7 @@ option	relish set env	--break-lease
 option	relish set env	--force		
 option	relish set env	--namespace	<NAMESPACE>	
 option	relish set env	--unset	<KEY>	
+option	relish setup	--accept-new-host-keys		
 option	relish setup	--advertise	<ADDRESSES>	
 option	relish setup	--api-port	<API_PORT>	
 option	relish setup	--binary-dir	<BINARY_DIR>	
@@ -1049,6 +1110,7 @@ option	relish setup	Release metadata URL [default:	https://github.com/reliaburge
 option	relish setup	Remove the cluster from the --ssh machines instead,and this machine's state for it. Asks first,unless	--yes	
 option	relish setup	The address peers should use for each machine,comma separated,in the same	order	
 option	relish setup	The cluster's name: `laptop` for a laptop cluster,`servers` for one built over	SSH	
+option	relish setup	Trust a --ssh machine's SSH host key the first time this computer meets it,and record it in your known_hosts (OpenSSH's StrictHostKeyChecking=accept-new). Only a machine with no recorded key: a key that changed since it was recorded is still refused,and so is a known machine's key of another type. The report lists each fingerprint: compare them with the machines'	consoles	
 option	relish setup	Use explicitly supplied Linux binaries for development before a release	exists	
 option	relish setup	What each node is sized for: `standard` (2 GiB),or `lite` for 1 GiB VMs or machines,with coarser metrics [default: standard] [possible values: standard,lite]		standard,lite
 option	relish sign	--key	<KEY>	
@@ -1080,6 +1142,7 @@ option	relish timeline	--since	<SINCE>
 option	relish timeline	--until	<UNTIL>	
 option	relish token create	--agent		
 option	relish token create	--apps	<APPS>	
+option	relish token create	--faults		
 option	relish token create	--inherit-permissions		
 option	relish token create	--name	<NAME>	
 option	relish token create	--namespaces	<NAMESPACES>	
@@ -1106,6 +1169,11 @@ option	relish verify	--artefacts	<DIR>
 option	relish verify	--cli-metadata	<FILE>	
 option	relish verify	--metadata	<FILE>	
 option	relish verify	--release-url	<URL>	
+option	relish volumes	--orphaned		
+option	relish volumes	-n,--namespace	<NAMESPACE>	
+option	relish volumes delete	--node	<NODE>	
+option	relish volumes delete	--yes		
+option	relish volumes delete	-n,--namespace	<NAMESPACE>	
 option	relish wtf	--app	<APP>	
 option	relish wtf	--explain		
 option	relish wtf	--interval	<INTERVAL>	

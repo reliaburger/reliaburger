@@ -10,6 +10,112 @@ in the [changelog](../CHANGELOG.md). A new
 paragraph goes at the top when a release is promoted
 ([release gate, step 9](releasing.md#staging-a-candidate)).
 
+## 0.4.1: planned maintenance
+
+Promoted on 25 December 2026 as tag `v0.4.1` at `758f1b96`
+([promote run](https://github.com/reliaburger/reliaburger/actions/runs/51859987137)),
+seven days after 0.4.0. Cordon, drain and uncordon, cold moves that carry
+an app's volume to another node (`relish move`, `relish drain
+--move-volumes`), OS rollouts that drain each node before its reboot, and
+one availability budget per app that every rollout, drain and move spends.
+It moves the protocol from 64 to 65 and the state format from 80 to 81, so
+`release_tier.py` asked for the full gate. Two rehearsals on staged
+nightlies of the train ran it on the Mac Studio from 24 to 25 December
+([closure record](qualification/2026-12-25-v0.4.1-release-closure.md)).
+The first found a product bug, Bun unable to restart on a node running a
+host process app ([#3202](https://github.com/reliaburger/reliaburger/issues/3202)),
+and a power-cut VM that ran out of memory linking
+([#3198](https://github.com/reliaburger/reliaburger/issues/3198)). The
+second, on `c674a95b1`, whose `src/` is the release's, passed the power-cut
+and reboot lanes, 25 of 25 in every lane
+([record](qualification/2026-12-24-power-cut-reboot.md)), both staged
+installs, and the V02 and jobs fast tiers clean, the V02 tier after a
+re-run with a leak checker that had counted veths a host app doesn't have
+([#3210](https://github.com/reliaburger/reliaburger/issues/3210)). The
+8-hour jobs final ran 12 h 23 min at 7,404.4 accepted jobs a second, with
+job-start p99 32 ms over 179 million starts and Bun's worst steady-state
+RSS 356.18 MiB against 384 MiB, and failed once, four minutes from the end:
+a `memory_high` alert on a node the soak had overpacked after its
+whole-cluster restart
+([record](qualification/2026-12-25-v0.4.1-jobs-final.md),
+[#3223](https://github.com/reliaburger/reliaburger/issues/3223)). The
+maintainer accepted it on 25 December as a harness artefact. On the freeze
+tip's own tree, the V02 fast tier
+([record](qualification/2026-12-25-v0.4.1-sustained-v02-fast.md)) and the
+jobs fast tier, at 6,960.9 accepted jobs a second
+([record](qualification/2026-12-25-v0.4.1-jobs-fast.md)), passed clean
+again. The tag is the merge of the gate PR
+([#3217](https://github.com/reliaburger/reliaburger/pull/3217)) into
+`main`, and the release build's two staged installs passed, 46 of 46
+checks, in 204 s and 155 s
+([first](qualification/2026-12-25-v0.4.1-release-staged-install-apple-silicon.md),
+[second](qualification/2026-12-25-v0.4.1-release-staged-install-apple-silicon-2.md)).
+On three Wyse 3040s, on the train's appliance, an OS rollout drained each
+node before its reboot with a six-replica app never below six, and three
+cold moves lost no acknowledged write
+([rollout](qualification/2026-12-24-wyse-3040-os-rollout-drain.md),
+[moves](qualification/2026-12-24-wyse-3040-cold-moves.md)). The soak's
+drain check, on probation, failed one drain in three in every soak: a
+drain waits until its deadline on a replica no other node can take. 0.4.1
+ships with that as a known issue
+([#3218](https://github.com/reliaburger/reliaburger/issues/3218)), fixed
+in 0.4.2. Because of the format bump, a 0.4.0 cluster can't roll onto
+0.4.1: it starts afresh, carrying its configuration with `relish cluster
+export` and `import`; no 0.4.0-to-0.4.1 crossing ran in the gate.
+
+## 0.4.0: the front door
+
+Promoted on 18 December 2026 as tag `v0.4.0` at `827c2b50`
+([promote run](https://github.com/reliaburger/reliaburger/actions/runs/50341653397)),
+six days after 0.3.6. ACME certificates for the ingress, an ingress
+address that fails over between nodes without a load balancer, and TCP and
+exec health checks that tell starting, readiness and restart apart. It
+moves the protocol from 63 to 64 and the state format from 79 to 80 and
+changes the agent loop, so `release_tier.py` asked for the full gate.
+Three candidates ran it on the Mac Studio from 16 to 18 December
+([closure record](qualification/2026-12-17-v0.4.0-release-closure.md)).
+The first two each failed the V02 fast tier on a product bug: `relish
+exec` answered 404 for an instance withdrawn from traffic
+([#3001](https://github.com/reliaburger/reliaburger/issues/3001)), and a
+rolling replacement got its workload identity only after its health check
+([#3005](https://github.com/reliaburger/reliaburger/issues/3005)). The
+third, `a03f68eb`, passed the power-cut and reboot lanes, 25 of 25 in
+every lane ([record](qualification/2026-12-17-power-cut-reboot.md)), both
+staged installs, in 441 s and 497 s, most of it downloading
+([first](qualification/2026-12-17-v0.4.0-staged-install-apple-silicon.md),
+[second](qualification/2026-12-17-v0.4.0-staged-install-apple-silicon-2.md)),
+and the jobs fast tier, clean at 7,808.0 accepted jobs a second
+([record](qualification/2026-12-17-v0.4.0-jobs-fast.md)). The 8-hour jobs
+final ran its whole schedule, 11 h 49 min, with no failure
+([record](qualification/2026-12-17-v0.4.0-jobs-final.md)): 8,326.2
+accepted jobs a second against the 1,390 target, job-start p99 32 ms over
+198 million starts, a median 1,048,576-task array in 137 s, Bun's worst
+steady-state RSS 309.50 MiB against 384 MiB, 42 feature checks and all
+five latency SLOs passed. The V02 fast tier had one agent-loop turn over
+the 1 s budget, a 778 ms stall on an instruction fetch although Bun had
+locked its code: the kernel's memory compaction splits locked page-cache
+folios ([record](qualification/2026-12-17-v0.4.0-sustained-v02-fast.md),
+[#3012](https://github.com/reliaburger/reliaburger/issues/3012)). The
+maintainer accepted it on 17 December, with the fix in 0.4.1. Each staged
+install failed two probation checks, both harness-side. A 0.3.6 cluster
+was exported, destroyed and imported into the candidate, and every app was
+ready 48 s after the import
+([record](qualification/2026-12-18-v0.4.0-export-import-crossing.md)). On
+the Wyse lab, the failover address moved in 2.8 to 3.2 s and failed over
+after a crash in 8.2 to 9.4 s. The tag is the merge of the gate PR
+([#2931](https://github.com/reliaburger/reliaburger/pull/2931)) into
+`main`. The release build's two staged installs passed, in 383 s and
+399 s, with one VM restarted when its console went silent, and the same
+two probation failures
+([first](qualification/2026-12-18-v0.4.0-release-staged-install-apple-silicon.md),
+[second](qualification/2026-12-18-v0.4.0-release-staged-install-apple-silicon-2.md)).
+Because of the format bump, a 0.3.6 cluster can't roll onto 0.4.0: it
+starts afresh, carrying its configuration with `relish cluster export` and
+`import` ([upgrading from 0.3.6](releasing.md#upgrading-from-036)), and
+appliances reinstall from the 0.4.0 OS image. The appliance OS build with
+0.4.0's Bun, which publishes it, started a minute after the release
+([run](https://github.com/reliaburger/reliaburger/actions/runs/50342527955)).
+
 ## 0.3.6: reliability and the everyday tools
 
 Promoted on 12 December 2026 as tag `v0.3.6` at `66882e5e`

@@ -1,0 +1,61 @@
+total 39920
+ 99.65% incl   0.00% self  cpu_startup_entry
+ 99.65% incl   0.00% self  swapper
+ 99.64% incl   0.00% self  do_idle
+ 99.56% incl  99.09% self  cpuidle_idle_call
+ 74.73% incl   0.00% self  secondary_start_kernel
+ 74.73% incl   0.00% self  __secondary_switched
+ 24.92% incl   0.00% self  __primary_switched
+ 24.92% incl   0.00% self  rest_init
+ 24.92% incl   0.00% self  start_kernel
+ 24.92% incl   0.00% self  arch_call_rest_init
+  0.46% incl   0.46% self  default_idle_call
+  0.29% incl   0.02% self  [libc.so.6]
+  0.26% incl   0.00% self  <std::sys::thread::unix::Thread>::new::thread_start
+  0.22% incl   0.00% self  <std::thread::lifecycle::spawn_unchecked<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure}, ()>::{closure} as core::ops::function::FnOnce<()>>:
+  0.22% incl   0.00% self  std::sys::backtrace::__rust_begin_short_backtrace<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure}, ()>
+  0.17% incl   0.00% self  el0t_64_sync
+  0.17% incl   0.00% self  el0t_64_sync_handler
+  0.17% incl   0.02% self  el0_svc
+  0.15% incl   0.00% self  do_el0_svc
+  0.15% incl   0.00% self  el0_svc_common.constprop.0
+  0.15% incl   0.00% self  invoke_syscall
+  0.15% incl   0.00% self  tokio::runtime::scheduler::multi_thread::worker::run
+  0.15% incl   0.00% self  tokio-rt-worker
+  0.15% incl   0.00% self  tokio::runtime::task::raw::poll<tokio::runtime::blocking::task::BlockingTask<tokio::runtime::scheduler::multi_thread::worker::maybe_move_runtime::{closure}::{cl
+  0.13% incl   0.00% self  <tokio::runtime::scheduler::multi_thread::worker::Context>::run_task
+  0.09% incl   0.00% self  ____do_softirq
+  0.09% incl   0.00% self  call_on_irq_stack
+  0.09% incl   0.00% self  do_softirq_own_stack
+  0.09% incl   0.00% self  __do_softirq
+  0.08% incl   0.00% self  el1h_64_irq
+  0.08% incl   0.00% self  irq_exit_rcu
+  0.08% incl   0.00% self  el1h_64_irq_handler
+  0.08% incl   0.00% self  el1_interrupt
+  0.08% incl   0.00% self  __irq_exit_rcu
+  0.08% incl   0.06% self  handle_softirqs
+  0.08% incl   0.00% self  tokio-blocking
+  0.05% incl   0.00% self  __sock_sendmsg
+  0.04% incl   0.00% self  [lima-guestagent]
+  0.04% incl   0.00% self  lima-guestagent
+  0.04% incl   0.00% self  tokio::runtime::task::raw::poll<tokio::runtime::blocking::task::BlockingTask<<reliaburger::grill::process_control::ProcessControl>::run<reliaburger::grill::proc
+  0.04% incl   0.00% self  syscall
+  0.04% incl   0.00% self  <hyper_util::server::conn::auto::UpgradeableConnection<hyper_util::rt::tokio::TokioIo<reliaburger::sesame::connection::StallGuardedIo<reliaburger::sesame::conne
+  0.04% incl   0.00% self  reliaburger::sesame::connection::serve_http_connection_with_drain<reliaburger::sesame::connection::LifetimeLimitedIo<tokio_rustls::server::TlsStream<tokio::net:
+  0.04% incl   0.00% self  tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<reliaburger::sesame::connection::serve_router_over_tls_with_clock<<std::time::SystemTime>::now>
+  0.04% incl   0.00% self  <core::pin::Pin<alloc::boxed::Box<reliaburger::sesame::connection::serve_router_over_tls_with_clock<<std::time::SystemTime>::now>::{closure}::{closure}>> as cor
+  0.04% incl   0.00% self  <std::thread::lifecycle::spawn_unchecked<<rayon_core::registry::DefaultSpawn as rayon_core::registry::ThreadSpawn>::spawn::{closure}, ()>::{closure} as core::op
+  0.04% incl   0.00% self  rb-bun
+  0.04% incl   0.00% self  <rayon_core::registry::ThreadBuilder>::run
+  0.04% incl   0.00% self  <rayon_core::registry::WorkerThread>::wait_until_cold
+  0.04% incl   0.00% self  std::sys::backtrace::__rust_begin_short_backtrace<<rayon_core::registry::DefaultSpawn as rayon_core::registry::ThreadSpawn>::spawn::{closure}, ()>
+  0.04% incl   0.00% self  <reliaburger::grill::process_control::ProcessControl>::inspect_status
+  0.04% incl   0.00% self  <hyper_util::service::glue::TowerToHyperServiceFuture<axum::routing::Router, http::request::Request<hyper::body::incoming::Incoming>> as core::future::future::F
+  0.04% incl   0.00% self  <hyper::proto::h1::dispatch::Dispatcher<hyper::proto::h1::dispatch::Server<hyper_util::service::glue::TowerToHyperService<axum::routing::Router>, hyper::body::i
+  0.04% incl   0.00% self  <hyper::proto::h1::dispatch::Server<hyper_util::service::glue::TowerToHyperService<axum::routing::Router>, hyper::body::incoming::Incoming> as hyper::proto::h1:
+  0.03% incl   0.00% self  __libc_start_main
+  0.03% incl   0.00% self  sock_diag_rcv_msg
+  0.03% incl   0.00% self  ____sys_sendmsg
+  0.03% incl   0.00% self  netlink_dump
+  0.03% incl   0.00% self  netlink_unicast
+  0.03% incl   0.00% self  __inet_diag_dump

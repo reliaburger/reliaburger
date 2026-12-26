@@ -1,0 +1,23 @@
+# Crossing workloads, part 1: namespaces, permission, policies.
+[namespace.shop]
+cpu = "4"
+memory = "8Gi"
+max_apps = 10
+max_replicas = 30
+secret_key = true
+
+[namespace.batch]
+
+[permission.ci-deploy]
+actions = ["deploy", "logs"]
+apps = ["api"]
+namespaces = ["shop"]
+
+[policy.shop-needs-memory]
+match = "app.namespace == 'shop'"
+deny = "!has(app.memory)"
+message = "apps in shop need a memory limit"
+
+[policy.no-latest]
+deny = "app.image.endsWith(':latest')"
+action = "warn"
