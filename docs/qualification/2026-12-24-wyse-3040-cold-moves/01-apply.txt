@@ -1,0 +1,28 @@
+  app mv-plain: committed to the cluster
+  app mv-sized: committed to the cluster
+  app mv-web: committed to the cluster
+applied 3 app(s); waiting up to 5m30s for them to run
+[   0s] mv-plain: 0/1 running; not placed yet
+[   0s] mv-sized: 0/1 running; not placed yet
+[   0s] mv-web: 0/3 running; not placed yet
+[   1s] mv-plain: 0/1 running; placed on wyse-1
+[   1s] mv-sized: 0/1 running; placed on wyse-2
+[   1s] mv-web: 0/3 running; placed on wyse-1, wyse-2, wyse-3
+[   2s] mv-plain: 0/1 running; 1 pulling public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028 on wyse-1
+[   3s] mv-plain: 1/1 running; finishing the rollout
+[   3s] mv-sized: 0/1 running; 1 pulling public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028 on wyse-2
+[   3s] mv-web: 0/3 running; 1 pulling public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028 on wyse-3
+[   4s] mv-sized: 0/1 running; 1 starting on wyse-2
+[   4s] mv-web: 0/3 running; 2 pulling public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028 on wyse-1, wyse-3
+[   5s] mv-sized: 1/1 running; finishing the rollout
+[   5s] mv-web: 0/3 running; 1 pulling public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028 on wyse-2; 2 starting (0s of 5m) on wyse-1, wyse-3
+[   7s] mv-web: 1/3 running; 2 starting (0s of 5m) on wyse-1, wyse-2; not routed yet from wyse-1, wyse-2, wyse-3
+[   8s] mv-plain: ready, 1/1 running on wyse-1
+[   8s] mv-web: 3/3 running; finishing the rollout; not routed yet from wyse-1, wyse-2, wyse-3
+[   9s] mv-sized: ready, 1/1 running on wyse-2
+[  13s] mv-web: ready, 3/3 running on wyse-1, wyse-2, wyse-3
+3 app(s) ready in 13s
+NAMESPACE      APP                  STATE      READY   RESTARTS NODES                    AGE
+default        mv-plain             running    1/1     0        wyse-1                   12s
+default        mv-sized             running    1/1     0        wyse-2                   10s
+default        mv-web               running    3/3     0        wyse-1,wyse-2,wyse-3     10s

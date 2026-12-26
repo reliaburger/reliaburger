@@ -11,11 +11,9 @@ This file is the short version. The longer records are:
 - [docs/releasing.md](docs/releasing.md#compatibility-before-100), for the full upgrade steps between each pair of releases;
 - the [GitHub release pages](https://github.com/reliaburger/reliaburger/releases), for the binaries and every merged pull request.
 
-## [Unreleased] - 0.4.1
+## [0.4.1] - 2026-12-25
 
-Planned maintenance: cordon, drain and uncordon a node, move an app and its volume to another node, OS rollouts that drain before they reboot, and one availability budget per app that rollouts, drains and moves all spend.
-
-Not released yet: this is what the train carries.
+Planned maintenance: cordon, drain and uncordon a node, move an app and its volume to another node, OS rollouts that drain before they reboot, and one availability budget per app that rollouts, drains and moves all spend. [Release page](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.1), [release log](docs/release-log.md#041-planned-maintenance).
 
 ### Upgrading
 
@@ -74,6 +72,8 @@ Not released yet: this is what the train carries.
 
 ### Known issues
 
+- A drain waits until its deadline on a replica no other node can take (it needs labels only its node has, the others have no room, or they're cordoned), and `relish drain status` lists it as moving; `relish uncordon` or a placement change ends it. Fixed in 0.4.2 ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
+- An OS rollout's own events are mostly missing from the timeline, lost to its reboots ([#3212](https://github.com/reliaburger/reliaburger/issues/3212)); a returning node's ingress can answer 404 before it has its routes ([#3213](https://github.com/reliaburger/reliaburger/issues/3213)); `relish wtf` warns about a moving app's stop without naming the move ([#3214](https://github.com/reliaburger/reliaburger/issues/3214)); `relish nodes` can show a node the OS rollout still holds as uncordoned for a few seconds ([#3215](https://github.com/reliaburger/reliaburger/issues/3215)).
 - A cold move copies the whole volume while the replica is stopped: there's no pre-copy, so a large volume means a long outage for that replica ([#3149](https://github.com/reliaburger/reliaburger/issues/3149), [#3142](https://github.com/reliaburger/reliaburger/issues/3142)).
 - Cold-move progress: a retried import can be cancelled as stalled ([#3175](https://github.com/reliaburger/reliaburger/issues/3175)), a volume of many empty or tiny files can read as stalled ([#3176](https://github.com/reliaburger/reliaburger/issues/3176)), and `relish move status` shows no progress while the source hashes ([#3178](https://github.com/reliaburger/reliaburger/issues/3178), [#3179](https://github.com/reliaburger/reliaburger/issues/3179)).
 - `relish os resume --skip-drain NODE` outlives the drain it was for, so a node whose update fails and is retried skips its next drain too ([#3197](https://github.com/reliaburger/reliaburger/issues/3197)).
@@ -1054,6 +1054,7 @@ The first release: signed binaries, and a managed three-node laptop cluster from
 - Multi-platform images don't run from Pickle.
 - Rootless runc is standalone only.
 
+[0.4.1]: https://github.com/reliaburger/reliaburger/releases/tag/v0.4.1
 [0.4.0]: https://github.com/reliaburger/reliaburger/releases/tag/v0.4.0
 [0.3.6]: https://github.com/reliaburger/reliaburger/releases/tag/v0.3.6
 [0.2.8]: https://github.com/reliaburger/reliaburger/releases/tag/v0.2.8

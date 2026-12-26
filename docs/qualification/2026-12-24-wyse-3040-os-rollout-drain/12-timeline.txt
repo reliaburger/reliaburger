@@ -1,0 +1,31 @@
+2026-12-24 19:34:07 to 2026-12-24 21:34:07 (UTC)
+TIME (UTC)            SOURCE  KIND        RULE OR ACTION            NODE          APP                       MESSAGE
+2026-12-24 21:34:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 22 succeeded: 1 tasks
+2026-12-24 21:33:42   event   operation   app.exec_session_ended    wyse-1        xt-ledger                 exec session in default__xt-ledger-0 (default/xt-ledger) ended: exited with code 0
+2026-12-24 21:33:41   event   operation   app.exec_session_started  wyse-1        xt-ledger                 exec session started in default__xt-ledger-0 (default/xt-ledger) by bare-metal-admin
+2026-12-24 21:33:40   event   operation   app.exec_session_ended    wyse-1        xt-ledger                 exec session in default__xt-ledger-0 (default/xt-ledger) ended: exited with code 0
+2026-12-24 21:33:39   event   operation   app.exec_session_ended    wyse-1        xt-ledger                 exec session in default__xt-ledger-0 (default/xt-ledger) ended: exited with code 0
+2026-12-24 21:33:39   event   operation   app.exec_session_started  wyse-1        xt-ledger                 exec session started in default__xt-ledger-0 (default/xt-ledger) by bare-metal-admin
+2026-12-24 21:33:38   event   operation   app.exec_session_started  wyse-1        xt-ledger                 exec session started in default__xt-ledger-0 (default/xt-ledger) by bare-metal-admin
+2026-12-24 21:33:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 21 succeeded: 1 tasks
+2026-12-24 21:32:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 20 succeeded: 1 tasks
+2026-12-24 21:31:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 19 succeeded: 1 tasks
+2026-12-24 21:30:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 18 succeeded: 1 tasks
+2026-12-24 21:29:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 17 succeeded: 1 tasks
+2026-12-24 21:28:28   event   drain       -                         wyse-1        -                         drain of wyse-1 for OS rollout os-2026.52.860-1798147086 ended with 1 replica blocked: what hadn't moved stays where it is; the rollout no longer holds the node (relish os status)
+2026-12-24 21:28:28   event   cordon      -                         wyse-1        -                         wyse-1 uncordoned: the OS rollout's cordon cleared (set by OS rollout os-2026.52.860-1798147086), the last it held
+2026-12-24 21:28:28   event   cordon      -                         wyse-1        -                         wyse-1 uncordoned: a drain's cordon cleared (set by OS rollout os-2026.52.860-1798147086), the last it held
+2026-12-24 21:28:26   event   deploy      -                         wyse-1        xt-ledger                 deployed app xt-ledger (1 instances)
+2026-12-24 21:28:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 16 succeeded: 1 tasks
+2026-12-24 21:27:05   event   job-completed  -                         wyse-3        tick                      job default/tick run 15 succeeded: 1 tasks
+2026-12-24 21:26:06   event   job-completed  -                         wyse-3        tick                      job default/tick run 14 succeeded: 1 tasks
+2026-12-24 21:25:13   audit   operation   os.staged                 wyse-1        -                         os.staged by __system
+2026-12-24 21:24:58   event   deploy      -                         wyse-3        xt-web                    deployed app xt-web (3 instances)
+2026-12-24 21:21:33   audit   operation   os.staged                 wyse-3        -                         os.staged by __system
+2026-12-24 21:21:14   event   deploy      -                         wyse-2        xt-web                    deployed app xt-web (3 instances)
+2026-12-24 21:18:28   audit   operation   os.staged                 wyse-2        -                         os.staged by __system
+2026-12-24 21:18:06   audit   operation   os.rollout_started        wyse-1        -                         os.rollout_started by bare-metal-admin
+2026-12-24 21:17:43   audit   operation   app.exec_session_ended    wyse-1        xt-ledger                 exec session in default__xt-ledger-0 (default/xt-ledger) ended: exited with code 0
+2026-12-24 21:17:42   audit   operation   app.exec_session_started  wyse-1        xt-ledger                 exec session started in default__xt-ledger-0 (default/xt-ledger) by bare-metal-admin
+2026-12-24 21:12:27   audit   operation   app.applied               wyse-1        tick                      app.applied tick in default by bare-metal-admin
+2026-12-24 21:11:58   audit   operation   app.applied               wyse-1        -                         app.applied in default by bare-metal-admin

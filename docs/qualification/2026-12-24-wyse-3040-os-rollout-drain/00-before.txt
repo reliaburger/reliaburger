@@ -1,0 +1,22 @@
+relish 0.4.0 (c674a95)
+NODE                 ADDRESS                STATE            COUNCIL  LEADER  VERSION      CPU   MEM  DISK  ALLOCATED
+wyse-1               10.77.0.11:9443        alive            yes      yes     v0.4.0        8%   31%    1%  cpu 0% mem 0%
+wyse-2               10.77.0.12:9443        alive            yes      -       v0.4.0        3%   30%    1%  cpu 0% mem 0%
+wyse-3               10.77.0.13:9443        alive            yes      -       v0.4.0        3%   28%    1%  cpu 0% mem 0%
+Epoch:   0
+Leader:  wyse-1
+Quorum:  3/3 voters, quorum ok
+Size:    up to 5 voters
+Retired: 0 of 65536 node identities
+
+NODE    ROLE       EPOCH        TERM   APPLIED       LOG  MEMBER   REACHABLE
+wyse-1  leader     0               1        16        16  voter    yes
+wyse-2  follower   0               1        16        16  voter    yes
+wyse-3  follower   0               1        16        16  voter    yes
+No OS rollout in progress, and none has run.
+cpu-throttling       ok
+
+Summary: 0 critical, 0 warning, 0 unknown, 19 OK
+wyse-1 IMAGE_VERSION="2026.52.859" bun=bun 0.4.0 (c674a95) boots=3
+wyse-2 IMAGE_VERSION="2026.52.859" bun=bun 0.4.0 (c674a95) boots=3
+wyse-3 IMAGE_VERSION="2026.52.859" bun=bun 0.4.0 (c674a95) boots=3
