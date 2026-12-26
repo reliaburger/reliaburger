@@ -11,6 +11,30 @@ This file is the short version. The longer records are:
 - [docs/releasing.md](docs/releasing.md#compatibility-before-100), for the full upgrade steps between each pair of releases;
 - the [GitHub release pages](https://github.com/reliaburger/reliaburger/releases), for the binaries and every merged pull request.
 
+## [Unreleased] - 0.4.2
+
+Not released yet: this is what the train carries.
+
+### Upgrading
+
+- Nothing yet.
+
+### Added
+
+- Nothing yet.
+
+### Changed
+
+- Nothing yet.
+
+### Fixed
+
+- Nothing yet.
+
+### Known issues
+
+- Nothing yet.
+
 ## [0.4.1] - 2026-12-25
 
 Planned maintenance: cordon, drain and uncordon a node, move an app and its volume to another node, OS rollouts that drain before they reboot, and one availability budget per app that rollouts, drains and moves all spend. [Release page](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.1), [release log](docs/release-log.md#041-planned-maintenance).
