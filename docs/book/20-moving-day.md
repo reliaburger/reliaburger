@@ -376,6 +376,46 @@ and the state machine's `sync_drain_cordons` makes the record's drain marks
 match `drains` in the same entry that changes it. A direct `Cordon` with
 reason `drain` is refused, naming `relish drain status`.
 
+The mark's time is the record's start, with one exception we learnt from the
+timeline (#3206). `relish drain --force` on a draining node replaces the
+record, start included. Our first `sync_drain_cordons` copied the new start
+into the mark, and the leader, which records a cordon line whenever a mark
+changes, wrote "node-2 cordoned by a drain" a second time for a node that had
+never stopped being cordoned. We could have taught the leader's comparison
+to ignore a drain mark that only moved in time. But then the mark itself
+would still say the node was cordoned ten minutes later than it was, and
+`relish nodes` prints that time. So the fix is in the state machine, and
+it's the rule `sync_reason` already had: a node that holds the mark from the
+same setter keeps it, time included.
+
+```rust
+for (node, record) in &self.state.drains {
+    let held = self
+        .state
+        .cordons
+        .of_node(node)
+        .iter()
+        .any(|mark| mark.reason == CordonReason::Drain && mark.set_by == record.set_by);
+    if !held {
+        self.state.cordons.set(
+            node,
+            CordonReason::Drain,
+            &record.set_by,
+            record.started_at_unix_secs.saturating_mul(1000),
+        );
+    }
+}
+```
+
+`.iter().any(...)` runs its closure over the marks and stops at the first
+one it's true for. "The same setter" is a name, and a name isn't an owner:
+later in this chapter an OS rollout drains nodes too, and its drain and an
+operator's can carry the same `set_by`. So the two places where a drain
+changes hands, `DrainStart` over a rollout's record and the `Uncordon` that
+ends an operator's drain, clear the mark before the sync, and the drain that
+follows gets a new one. If bob starts alice's drain again, the mark becomes
+bob's, with bob's time, and the timeline says so. That one is a change.
+
 `DrainStart` also computes `forced_stops` when it's forced: every replica on
 the node whose app can't move. Doing it in the state machine, from the state
 the entry applies to, means every replica records the same list. A leader
@@ -1381,14 +1421,21 @@ plus a coin that almost always landed on 0.
 The fix is one clock. A tick now counts from the start the handler stamped on
 the drain's record, so `tick(620)` is 620 seconds into that drain, whatever
 the real clock says by then. Looking for the same weakness elsewhere, we
-found one more. The forced request starts the drain again, and a drain
-started again in a later second sets its cordon again, which is one more
-line in the timeline. Both requests ran in the same real second on almost
-every run, so the snapshot showed a timeline that two requests ten minutes
-apart could never produce. Now the test waits for the real clock's next
-second before it forces the drain, and the snapshot has the line. A second
-test waits for one more second after the forced request, which the old
-ticks turned into "10m21s" every time, and checks the same snapshot.
+found one more. The forced request starts the drain again, and at the time
+a drain started again in a later second set its cordon again, which was one
+more line in the timeline. Both requests ran in the same real second on
+almost every run, so the snapshot showed a timeline that two requests ten
+minutes apart could never produce. Now the test waits for the real clock's
+next second before it forces the drain. A second test waits for one more
+second after the forced request, which the old ticks turned into "10m21s"
+every time, and checks the same snapshot.
+
+Making the test honest paid off straight away. With the two requests in
+different seconds, the snapshot had a second "cordoned by a drain" line, and
+reading it we asked the obvious question: cordoned again, when it never
+stopped? That's the bug `sync_drain_cordons` no longer has (#3206). The
+test keeps its wait, counts the cordon lines, and the snapshot is a line
+shorter.
 
 The lesson is older than this project: a test that mixes a real clock with
 a made-up one has two clocks, and sooner or later they disagree. Truncation
@@ -2454,7 +2501,8 @@ drained node's status as fast as the API answers for three seconds and
 fails on anything but `drained`, and a snapshot pins what `relish drain status` prints
 for three runs. The state
 machine's tests write `DrainStart` and `Uncordon` and check the mark moves
-with them (one `Uncordon` clears the operator's mark and the drain together,
+with them (a drain started again keeps its mark and one started after an
+uncordon gets a new one, one `Uncordon` clears the operator's mark and the drain together,
 ends a drain that had no operator mark, and leaves an upgrade's mark and
 another node's drain alone), the refusals, the forced stops and the snapshot. The API tests
 check an admin can cordon, drain and uncordon and a deployer can't; the
