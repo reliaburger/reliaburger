@@ -942,7 +942,10 @@ confined to it, checks its SHA-256, flushes it to disk, and only then writes
 a receipt: from that moment the copy counts, and the leader records it. A
 copy cut short, by a dropped connection or a power cut on either node,
 leaves the previous one as it was; the next try, after 30 seconds, gets the
-same snapshot again if it's recent, rather than a new one.
+same snapshot again if it's recent, rather than a new one. The flush is of
+the standby's whole volumes filesystem (`syncfs`), so each volume copied also
+writes out whatever other apps on that node have waiting, once per volume
+per copy.
 
 The volumes of an app are snapshotted one after the other, not at one
 instant. For an app with one managed volume that doesn't matter: the copy is
@@ -970,3 +973,38 @@ the app's node, proven the same way; a cluster without node certificates
 needs `[security] allow_insecure_volume_transfer = true` on every node, as a
 move does. Each volume sent is recorded in the audit log as
 `standby.volume_sent`.
+
+#### Watching a standby
+
+`relish inspect APP` shows where the copy is and how old:
+
+```text
+  Standby:   standby on node-2, copy 2m 10s old (max_loss 5m)
+```
+
+The line says `seeding its first copy` before the first copy lands, `older
+than its window` once the copy is older than `max_loss`, `no standby: ...`
+with the reason when no node can hold one, and `the app wouldn't fit there
+today` when the standby node lacks the room to run the app if it took over.
+`relish apps` and `relish status` add the same line as a note under their
+tables for every app whose copy is past its window or which has no standby,
+and `relish wtf` reports them as `standby-stale` and `standby-lost`
+warnings.
+
+The app's node writes the copy's age into its own metrics every collection
+tick: `reliaburger_standby_copy_age_seconds` and
+`reliaburger_standby_copy_age_ratio` (the age over `max_loss`), each with
+`app="namespace/name"`. It's the app's node, not the standby, because the
+alert matters most when the standby is the node that's cut off. The built-in
+`standby_stale` alert fires when the ratio stays above 1 for a minute (see
+`observability`).
+
+`relish wtf` also warns, as `volume-unprotected`, about every app that runs
+one replica with a managed volume, has no `[standby]`, and whose node's
+snapshot schedule uploads no archives (`[storage.snapshots] interval_secs`
+with an `upload_url`): if that node dies, the volume goes with it.
+
+A node that is no longer in any app's standby, as the app's node or as the
+standby, deletes that app's copies 10 minutes after it last saw it in one,
+so a reassignment the leader undoes doesn't cost a full copy.
+

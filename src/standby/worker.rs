@@ -66,7 +66,10 @@ impl std::fmt::Display for ReceiveFailure {
 }
 
 /// Whether `btrfs receive`'s error says the parent subvolume of an
-/// incremental stream isn't here.
+/// incremental stream isn't here. A second line of defence: the worker
+/// checks the parent is on disk before it asks for an increment, and runs
+/// `btrfs receive` with `LC_ALL=C`, so the text is btrfs-progs' own; a
+/// Btrfs test pins it to the installed btrfs-progs.
 pub fn says_parent_missing(error: &str) -> bool {
     let error = error.to_ascii_lowercase();
     error.contains("cannot find parent subvolume") || error.contains("could not find parent")
@@ -570,14 +573,22 @@ pub(crate) async fn copy_cut(
         return Err(format!("{} answered with cut {:?}", order.home, taken.name));
     }
     // The parent both sides hold: the cut the leader recorded, if this node
-    // still holds it whole.
+    // still holds it whole, every volume of it on disk. Checked here, not
+    // left to `btrfs receive` to report, so a missing local parent never
+    // hangs on the wording of its error.
     let parent = match &order.last_cut {
         Some(last) => {
             let held = HeldCuts::new(&volumes_dir);
             let (namespace, app, name) = (namespace.clone(), app.clone(), last.name.clone());
+            let volumes = order.volumes.clone();
             tokio::task::spawn_blocking(move || {
-                held.whole(&namespace, &app)
-                    .map(|whole| whole.iter().any(|receipt| receipt.name == name))
+                held.whole(&namespace, &app).map(|whole| {
+                    whole.iter().any(|receipt| receipt.name == name)
+                        && volumes.iter().all(|volume| {
+                            held.path(&namespace, &app, volume, &name)
+                                .is_ok_and(|path| path.is_dir())
+                        })
+                })
             })
             .await
             .map_err(|error| error.to_string())?

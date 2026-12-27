@@ -897,6 +897,8 @@ pub fn receive_args(dir: &Path) -> Vec<String> {
 fn receive_into(dir: &Path, stream: impl Read) -> Result<super::frame::Checked, CopyError> {
     let mut child = Command::new("btrfs")
         .args(receive_args(dir))
+        // btrfs-progs' own words: the worker reads them for a missing parent.
+        .env("LC_ALL", "C")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1248,6 +1250,103 @@ pub(crate) mod tests {
                 parent: parent.map(str::to_string),
             }],
         }
+    }
+
+    /// A restore in place on the home (`relish snapshot restore`) swaps the
+    /// live subvolume for a copy of an older snapshot, and doesn't move the
+    /// replica's ownership epoch, so the standby isn't re-seeded. The next
+    /// incremental send still goes against the cut both sides hold, and
+    /// what the standby receives is the restored volume.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+    fn btrfs_standby_an_increment_after_a_restore_in_place_is_the_restored_volume() {
+        let home_fs = BtrfsMount::new();
+        let standby_fs = BtrfsMount::new();
+        let live = crate::grill::volume::VolumeManager::new(&home_fs.mount)
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        let home = HomeCuts::new(&home_fs.mount);
+        let held = HeldCuts::new(&standby_fs.mount);
+        let volumes = vec!["/data".to_string()];
+        let snapshots = crate::grill::snapshot::SnapshotManager::new(&home_fs.mount);
+        let copy = |name: &str, parent: Option<&str>| {
+            home.take("default", "db", &volumes, name).unwrap();
+            let framed = send_framed(
+                &home
+                    .send_args("default", "db", "/data", name, parent)
+                    .unwrap(),
+            );
+            let checked = held
+                .receive("default", "db", "/data", name, &framed[..])
+                .unwrap();
+            held.write_receipt("default", "db", &receipt(name, parent, checked))
+                .unwrap();
+            held.path("default", "db", "/data", name).unwrap()
+        };
+
+        std::fs::write(live.join("state"), b"before").unwrap();
+        std::fs::write(live.join("kept"), b"same").unwrap();
+        let good = snapshots
+            .create(
+                "default",
+                "db",
+                "/data",
+                Some("good"),
+                std::time::SystemTime::now(),
+            )
+            .unwrap();
+        copy("g1-1", None);
+        std::fs::write(live.join("state"), b"bad write").unwrap();
+        std::fs::write(live.join("extra"), b"from after").unwrap();
+        let second = copy("g1-2", Some("g1-1"));
+        assert_eq!(std::fs::read(second.join("state")).unwrap(), b"bad write");
+
+        snapshots
+            .restore("default", "db", &good.name, None)
+            .unwrap();
+        let third = copy("g1-3", Some("g1-2"));
+        assert_eq!(std::fs::read(third.join("state")).unwrap(), b"before");
+        assert_eq!(std::fs::read(third.join("kept")).unwrap(), b"same");
+        assert!(!third.join("extra").exists());
+    }
+
+    /// Review of #3268: what this btrfs-progs says when an increment's parent
+    /// isn't on the standby is what the worker takes for a missing parent,
+    /// so a change in its wording fails here, not as a copy that retries
+    /// for ever without re-seeding.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+    fn btrfs_receive_s_missing_parent_error_is_recognised() {
+        let home_fs = BtrfsMount::new();
+        let standby_fs = BtrfsMount::new();
+        let live = crate::grill::volume::VolumeManager::new(&home_fs.mount)
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        let home = HomeCuts::new(&home_fs.mount);
+        let held = HeldCuts::new(&standby_fs.mount);
+        let volumes = vec!["/data".to_string()];
+        std::fs::write(live.join("wal"), b"v1").unwrap();
+        home.take("default", "db", &volumes, "g1-1").unwrap();
+        std::fs::write(live.join("wal"), b"v2").unwrap();
+        home.take("default", "db", &volumes, "g1-2").unwrap();
+        // The standby never received g1-1.
+        let increment = send_framed(
+            &home
+                .send_args("default", "db", "/data", "g1-2", Some("g1-1"))
+                .unwrap(),
+        );
+
+        let error = held
+            .receive("default", "db", "/data", "g1-2", &increment[..])
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            crate::standby::worker::says_parent_missing(&error),
+            "btrfs-progs said: {error}"
+        );
     }
 
     /// #2114 done-when, on real Btrfs between two filesystems: a full seed,

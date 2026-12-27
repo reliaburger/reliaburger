@@ -565,3 +565,96 @@ parent (the home's `404` says so in a header, or `btrfs receive` says it
 can't find it), never on any error: a full send of a large volume is too
 expensive a way to retry a dropped connection.
 
+The `syncfs` has a cost worth saying out loud. It flushes the standby's whole
+volumes filesystem, not just the cut, so every volume copied also writes out
+whatever the other apps on that node have waiting, once per volume per copy.
+A file-at-a-time `fsync` over every file in the received tree would flush
+less, but it would walk the tree, and a database volume can hold a lot of
+files. We'll measure what it costs on the Wyse lab before deciding it needs
+changing.
+
+Two of the review's points came back in a second read. Matching `btrfs
+receive`'s error text for "cannot find parent subvolume" is matching English
+a later btrfs-progs could reword, and if it did, a standby that had lost its
+own parent would retry the increment for ever instead of asking for a full
+copy. So the worker now checks, before it asks for an increment, that every
+volume of the parent cut is on its disk; a missing one means it asks for a
+full copy straight away. The text match stays as the second line of defence,
+with `btrfs receive` run under `LC_ALL=C`, and a Btrfs test that sends an
+increment to a standby without its parent pins the match to whatever the
+installed btrfs-progs says.
+
+## Seeing the copy
+
+A copy nobody can see the age of is a copy nobody trusts. Four places show
+it, and they all start from the same piece of evidence the leader builds for
+each app with a standby, `StandbyEvidence` in `src/standby/evidence.rs`:
+which node holds the copy, its state (`Seeding`, `Current`, `Stale` or
+`Lost`), the window, the copy's age, and whether the app would fit on the
+standby today. One `describe` method turns it into the line every view
+prints, so `relish inspect`, `relish apps` and `relish wtf` can't drift
+apart in what they call a stale copy:
+
+```text
+  Standby:   standby on node-2, copy 2m 10s old (max_loss 5m)
+```
+
+The alert is the fourth place, and it's the one that has to work when
+things are going wrong. Which node should raise it? Not the standby: when
+the standby is the node that's cut off, it can't tell anyone. The app's home
+keeps hearing the leader, and the copy it last heard of keeps getting older,
+so the home writes the age into its own metrics. `src/standby/gauge.rs`
+keeps the latest readings in a `LazyLock<Mutex<BTreeMap<...>>>`, the same
+pattern Chapter 1 used for the workload groups: the worker records the
+samples once a pass, and Mayo's collector copies them out on its tick. The
+lock is a `std::sync::Mutex` because neither side holds it across an
+`.await`: it guards a swap and a clone. Mayo's new built-in rule,
+`standby_stale`, reads `reliaburger_standby_copy_age_ratio`, the age over the
+app's `max_loss`, and fires when it stays above 1 for a minute. The
+`reliaburger_standby_` prefix is reserved, so an app's own metrics can't
+take the name and fake or hide the alert.
+
+`relish wtf` gains a finding that isn't about standbys at all, but about
+apps without one. The whitepaper has promised since 0.1.0 that a volume app
+isn't lost with its node, and until now nothing said when that promise
+didn't hold. `volume-unprotected` names every app that runs one replica with
+a managed volume, has no `[standby]`, and lives on a node whose snapshot
+schedule uploads no archives. It's judged only from evidence: each node now
+says in its diagnostics whether it uploads archives, and a node that didn't
+answer isn't taken to be one that doesn't.
+
+Last, the copies a node no longer needs. When the leader hands a standby to
+another node, the old one still holds every cut it received, and nothing
+pruned them: the prune only looks at apps in its orders. Now the worker also
+lists every app it holds cuts of, and deletes the ones no order has named for
+ten minutes. The wait is there for a leader that briefly hands out a short
+list, or a reassignment it undoes, either of which would otherwise cost a
+full copy. `orphans_due` is a pure function over the apps found, the orders
+and a map of when each was first found orphaned, with the time passed in, so
+its test can walk the clock forward without sleeping. It uses `Instant`,
+the monotonic clock, for the same reason the copy schedule now does: a wall
+clock that jumps shouldn't decide when data is deleted.
+
+### What the tests check
+
+- `a_stale_or_lost_standby_is_a_warning_and_a_current_one_is_ok` and
+  `an_unprotected_volume_app_is_a_warning_unless_its_node_archives` drive
+  `relish wtf`'s diagnosis from fixed evidence.
+- `a_standby_app_says_where_its_copy_is_and_how_old` pins `relish inspect`'s
+  line, and `a_stale_or_lost_standby_is_a_note_and_a_current_one_is_not`
+  the note under `relish apps`.
+- `standby_stale_fires_past_the_window_and_clears_after_a_new_copy` runs
+  the alert rule against a ratio that crosses 1 and comes back.
+- `the_leader_refuses_a_standby_by_what_the_nodes_report` applies a standby
+  app through a real leader's API, once with no Btrfs node and once with one.
+- `an_app_in_no_order_is_pruned_only_after_the_grace` and
+  `forgetting_an_app_takes_every_cut_and_receipt_and_leaves_the_others`
+  cover the orphan prune.
+- Two new Btrfs tests: `btrfs_receive_s_missing_parent_error_is_recognised`
+  pins the error text, and
+  `btrfs_standby_an_increment_after_a_restore_in_place_is_the_restored_volume`
+  restores a volume in place on the home with `relish snapshot restore`'s
+  code, which doesn't move the ownership epoch and so doesn't re-seed the
+  standby, and checks the next increment brings the standby the restored
+  volume.
+

@@ -207,7 +207,12 @@ fn record_cluster_unknowns(evidence: &ClusterEvidence, report: &mut WtfReport) {
         report,
     );
     record_unknown("move_fence", &evidence.move_fence, "cluster", report);
-    record_unknown("archiving_nodes", &evidence.archiving_nodes, "cluster", report);
+    record_unknown(
+        "archiving_nodes",
+        &evidence.archiving_nodes,
+        "cluster",
+        report,
+    );
     record_unknown("certificates", &evidence.certificates, "cluster", report);
     record_unknown("registry", &evidence.registry, "cluster", report);
     record_unknown("tokens", &evidence.tokens, "cluster", report);
