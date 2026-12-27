@@ -36,6 +36,7 @@ Not released yet: this is what the train carries.
 - `relish wtf` names the move when an app runs short because a cold move is carrying its replica: `app mv-sized/default runs 0 of 1 replicas: move m2 is copying its volume to node-3 (`relish move status m2`)`, so a planned move doesn't read as an outage ([#3214](https://github.com/reliaburger/reliaburger/issues/3214)).
 - `relish nodes`, `relish status` and `relish wtf` show a node as cordoned while it has no fresh state report, as when an OS rollout's node is back from its reboot but hasn't reported yet. `GET /v1/cluster/capacity` gains `not_reporting_cordons` with those nodes' marks. The scheduler kept work off such a node all along; only the label was missing ([#3215](https://github.com/reliaburger/reliaburger/issues/3215)).
 - A stop of an instance that has already stopped no longer runs its `pre_stop` command again. A retried retirement, and the node's shutdown before an OS rollout's reboot, logged `pre_stop could not run: ... runtime exec admission is sealed` for the drain's last replica ([#3216](https://github.com/reliaburger/reliaburger/issues/3216)).
+- `relish apps` no longer calls an app unschedulable while its replicas run on a draining node and only their replacements can't be placed. It says `waits on a drain: its replacements can't be placed (0 of 2)` with the scheduler's reason and the app's required labels; an app with no replica running is still unschedulable ([#3238](https://github.com/reliaburger/reliaburger/issues/3238)).
 
 ### Known issues
 
