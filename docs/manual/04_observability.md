@@ -486,15 +486,17 @@ exporter, list fixed URLs as `[[metrics.scrape_targets]]` with a `job` and a
 
 ### Alerts
 
-Each node evaluates seven built-in rules against its own metrics every 30
+Each node evaluates eight built-in rules against its own metrics every 30
 seconds (`[alerts] evaluation_interval_secs`; `[metrics] alerts_enabled = false`
 turns them off): `cpu_throttle`, CPU above 90% for 5 minutes, and `oom_risk`,
 memory above 95% for 2 minutes (critical); `memory_high`, memory above 85% for
 10 minutes, and `disk_high`, disk above 80% for 5 minutes (warning); and
-three about standby copies, each held for a minute (warning; see
+four about standby copies, each held for a minute (warning; see
 `images-and-volumes`): `standby_stale`, an app's copy older than its
 `max_loss`; `standby_seeding_slow`, a first copy still on its way an hour
-past `max_loss`; and `standby_lost`, no node able to hold one. Memory
+past `max_loss`; `standby_lost`, no node able to hold one; and
+`standby_new_volume`, an app started afresh on a new volume while its
+standby keeps the old one's last copy. Memory
 counts what the kernel can't hand out: page cache it can drop counts as free.
 An idle node raises nothing: low CPU is spare capacity, not a fault.
 

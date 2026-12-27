@@ -172,6 +172,32 @@ pub fn evidence(
         });
     };
     let state = record.state(now_unix_ms, max_loss.as_millis());
+    let new_volume = placed
+        .filter(|(node, epoch)| record.new_volume_elsewhere(node, *epoch))
+        .map(|(node, _)| NewVolume {
+            old_home: record.home.0.clone(),
+            now_on: node.0.clone(),
+        });
+    if new_volume.is_some()
+        && let Some((holder, cut)) = record.usable_cut()
+    {
+        // The copy that matters is the old volume's last whole one,
+        // wherever the record's current generation stands.
+        return Some(StandbyEvidence {
+            node: Some(holder.0.clone()),
+            state: if now_unix_ms.saturating_sub(cut.taken_at_unix_ms) <= max_loss.as_millis() {
+                StandbyState::Current
+            } else {
+                StandbyState::Stale
+            },
+            max_loss_secs,
+            copy_age_secs: Some(now_unix_ms.saturating_sub(cut.taken_at_unix_ms) / 1000),
+            reason: record.reason.clone(),
+            fits: record.fits,
+            seeding_for_secs: None,
+            new_volume,
+        });
+    }
     Some(StandbyEvidence {
         node: record.node.as_ref().map(|node| node.0.clone()),
         state,
@@ -181,12 +207,7 @@ pub fn evidence(
         fits: record.fits,
         seeding_for_secs: (state == StandbyState::Seeding)
             .then(|| now_unix_ms.saturating_sub(record.assigned_at_unix_ms) / 1000),
-        new_volume: placed
-            .filter(|(node, epoch)| record.new_volume_elsewhere(node, *epoch))
-            .map(|(node, _)| NewVolume {
-                old_home: record.home.0.clone(),
-                now_on: node.0.clone(),
-            }),
+        new_volume,
     })
 }
 
@@ -269,6 +290,7 @@ mod tests {
                         taken_at_unix_ms: 1_000,
                         epoch: 0,
                         bytes: 5,
+                        volume_ids: Default::default(),
                     },
                     at_unix_ms: 2_000,
                 },
@@ -333,6 +355,7 @@ mod tests {
                         taken_at_unix_ms: 1_000,
                         epoch: 0,
                         bytes: 5,
+                        volume_ids: Default::default(),
                     },
                     at_unix_ms: 2_000,
                 },
@@ -360,6 +383,28 @@ mod tests {
                 .new_volume,
             None
         );
+
+        // Review of #3288, B: a new standby d seeding when the app started
+        // afresh still names b's copy, the one that holds the data.
+        standbys
+            .apply(
+                &StandbyChange::Assign {
+                    app: db(),
+                    home: NodeId::new("a"),
+                    ordinal: 0,
+                    epoch: 0,
+                    node: NodeId::new("d"),
+                    fits: true,
+                    base: None,
+                    reason: None,
+                    at_unix_ms: 3_000,
+                },
+                &on_a(),
+            )
+            .unwrap();
+        let reseeding = evidence(&standbys, &db(), &spec(), Some((&c, 0)), 61_000).unwrap();
+        assert_eq!(reseeding.node.as_deref(), Some("b"));
+        assert_eq!(reseeding.copy_age_secs, Some(60));
     }
 
     #[test]

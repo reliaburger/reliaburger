@@ -664,6 +664,14 @@ pub struct Compatibility {
 /// `POST /v1/volumes/failover`. On the new home's disk a failover's receipt
 /// beside the volume names `standby-cut:<cut>` where a move's names a
 /// manifest digest. All under this release's 66/82 bumps.
+/// The volume's identity (#2114, review of #3288):
+/// `StandbyRecord::last_whole_cut` and `StandbyCut::volume_ids`, both
+/// required, in council state and its Raft entries (state); `volume_ids` in
+/// the cut a home answers and in `POST /v1/standby/report` (protocol), and
+/// each `ReceivedVolume::identity` in a standby's receipts and the
+/// `*.taken.json` marks (node state). A managed volume's record gains
+/// `identity`, defaulted: a record written before it is given one the
+/// first time a cut asks.
 /// A cordoned node with no fresh report (#3215): `ClusterCapacity` gains
 /// `not_reporting_cordons`, defaulted and left out when empty, in `GET
 /// /v1/cluster/capacity`. An older `relish` ignores it and shows such a

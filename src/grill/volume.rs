@@ -408,6 +408,25 @@ impl VolumeManager {
         apps
     }
 
+    /// The volume's identity, from its provisioning record: a random id it
+    /// was given when created, which a volume made again at the same path
+    /// doesn't share (#2114, review of #3288). A record from before ids is
+    /// given one now.
+    pub fn identity_of(&self, host_path: &Path) -> Result<String, VolumeError> {
+        let mut sidecar =
+            read_sidecar(host_path)?.ok_or_else(|| VolumeError::UnreadableRecord {
+                path: Self::sidecar_path(host_path).display().to_string(),
+                reason: "the volume has no provisioning record".to_string(),
+            })?;
+        if let Some(identity) = &sidecar.identity {
+            return Ok(identity.clone());
+        }
+        let identity = new_volume_identity();
+        sidecar.identity = Some(identity.clone());
+        write_sidecar(host_path, &sidecar)?;
+        Ok(identity)
+    }
+
     /// The recorded backend of a provisioned volume, if any.
     ///
     /// An unreadable record reads as `None` here: callers only use it to
@@ -443,6 +462,7 @@ impl VolumeManager {
                 quota_bytes,
                 size_bytes,
                 retiring: false,
+                identity: Some(new_volume_identity()),
             },
         )
     }
@@ -750,6 +770,18 @@ struct VolumeSidecar {
     /// again completes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     retiring: bool,
+    /// A random id given the volume when it's created (#2114, review of
+    /// #3288): a volume made again at the same path, on a replaced disk or
+    /// a wiped volumes directory, gets another, so a standby can tell it
+    /// from the one it copied. A restore in place keeps it. A record
+    /// written before ids is given one the first time it's asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<String>,
+}
+
+/// A new volume identity: 128 random bits, in hex.
+fn new_volume_identity() -> String {
+    format!("{:032x}", rand::random::<u128>())
 }
 
 /// The size `host_path` was created with. A sidecar written before sizes
@@ -980,8 +1012,27 @@ pub(crate) fn record_moved_volume(
             quota_bytes: size_bytes.filter(|_| backend == VolumeBackend::BtrfsSubvolume),
             size_bytes,
             retiring: false,
+            identity: Some(new_volume_identity()),
         },
     )
+}
+
+/// Give the volume at `host_path` the identity `identity`: a failover's
+/// new home takes over the volume its standby copied, so its cuts go on
+/// naming the same volume (#2114, review of #3288). The switch that made it
+/// live recorded it with a fresh identity of its own. Blocking.
+pub(crate) fn adopt_identity(host_path: &Path, identity: &str) -> Result<(), VolumeError> {
+    let Some(mut sidecar) = read_sidecar(host_path)? else {
+        return Err(VolumeError::UnreadableRecord {
+            path: VolumeManager::sidecar_path(host_path).display().to_string(),
+            reason: "the volume has no provisioning record".to_string(),
+        });
+    };
+    if sidecar.identity.as_deref() == Some(identity) {
+        return Ok(());
+    }
+    sidecar.identity = Some(identity.to_string());
+    write_sidecar(host_path, &sidecar)
 }
 
 /// Rename each `<volume>.move-staged-<id>` beside `host_path` to
@@ -1545,6 +1596,37 @@ pub fn parse_volume_size(s: &str) -> Result<u64, VolumeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of #3288: a volume keeps its identity for its life, and one
+    /// made again at the same path (a wiped volumes directory) has another;
+    /// a record from before ids is given one, which then stays.
+    #[test]
+    fn a_volume_made_again_at_the_same_path_has_another_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let live = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        let first = manager.identity_of(&live).unwrap();
+        assert_eq!(first.len(), 32);
+        assert_eq!(manager.identity_of(&live).unwrap(), first);
+        manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        assert_eq!(manager.identity_of(&live).unwrap(), first);
+
+        std::fs::remove_dir_all(dir.path().join("default")).unwrap();
+        let again = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        assert_ne!(manager.identity_of(&again).unwrap(), first);
+
+        let mut sidecar = read_sidecar(&again).unwrap().unwrap();
+        sidecar.identity = None;
+        write_sidecar(&again, &sidecar).unwrap();
+        let given = manager.identity_of(&again).unwrap();
+        assert_eq!(manager.identity_of(&again).unwrap(), given);
+    }
 
     /// #657 step 2 review, S2-2: a moved copy staged beside a volume and not
     /// switched in yet is never provisioned over with an empty volume.

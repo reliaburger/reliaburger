@@ -108,6 +108,8 @@ pub struct CutTaken {
     pub taken_at_unix_ms: u64,
     /// The replica's ownership epoch the home holds.
     pub epoch: u64,
+    /// Each volume's identity on the home, by mount path.
+    pub volume_ids: std::collections::BTreeMap<String, String>,
 }
 
 /// What a standby reports to the leader: it holds `cut` whole.
@@ -151,6 +153,11 @@ pub fn cut_of(receipt: &HeldReceipt) -> StandbyCut {
         recorded_at_unix_ms: 0,
         epoch: receipt.epoch,
         bytes: receipt.bytes(),
+        volume_ids: receipt
+            .volumes
+            .iter()
+            .map(|volume| (volume.volume.clone(), volume.identity.clone()))
+            .collect(),
     }
 }
 
@@ -655,6 +662,14 @@ pub(crate) async fn copy_cut(
     };
     let mut volumes = Vec::new();
     for volume in &order.volumes {
+        // The council compares it with the copy's last whole cut: without
+        // it, a volume recreated in place couldn't be told apart.
+        let Some(identity) = taken.volume_ids.get(volume).cloned() else {
+            return Err(format!(
+                "{} answered cut {} without {volume}'s identity",
+                order.home, taken.name
+            ));
+        };
         let received = receive_volume(
             &client,
             &authed,
@@ -696,6 +711,7 @@ pub(crate) async fn copy_cut(
             sha256: hex::encode(checked.digest),
             bytes: checked.bytes,
             parent: sent_against,
+            identity,
         });
     }
     let receipt = HeldReceipt {
@@ -878,6 +894,7 @@ mod tests {
                 taken_at_unix_ms: taken,
                 epoch: 0,
                 bytes: 1,
+                volume_ids: Default::default(),
             }),
             base: None,
         }
@@ -1080,6 +1097,7 @@ mod tests {
             recorded_at_unix_ms: 7,
             epoch: 0,
             bytes: 1,
+            volume_ids: Default::default(),
         });
         let settled = StandbyStanding::default();
         assert!(keeps(

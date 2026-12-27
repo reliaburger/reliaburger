@@ -579,6 +579,7 @@ mod tests {
                 recorded_at_unix_ms: 1_500,
                 epoch: 0,
                 bytes: 1,
+                volume_ids: Default::default(),
             },
             generation: 3,
             automatic: true,

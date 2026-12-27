@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::types::{StandbyCut, StandbyPhase, StandbyRecord};
+use super::types::{StandbyPhase, StandbyRecord, WholeCut};
 use crate::council::types::DesiredState;
 use crate::meat::NodeId;
 use crate::meat::types::AppId;
@@ -175,20 +175,23 @@ fn placed_on(state: &DesiredState, replica: &Replica) -> Option<NodeId> {
         .map(|placement| placement.node_id.clone())
 }
 
-/// The cut a failover of `record`'s app may start from, and its node: the
-/// newest cut recorded for the assignment, which must copy the replica as
-/// it's placed now (`home` at `epoch`) and have been taken at that epoch.
+/// The cut a failover of `record`'s app may start from, with its node and
+/// the generation it was received for: the newest whole cut recorded of
+/// the volume ([`StandbyRecord::last_whole_cut`], kept while a replacement
+/// standby seeds), which must copy the replica as it's placed now (`home`
+/// at `epoch`), have been taken at that epoch, and be on another node.
 pub fn usable_for<'a>(
     record: &'a StandbyRecord,
     home: &NodeId,
     epoch: u64,
-) -> Option<(&'a NodeId, &'a StandbyCut)> {
+) -> Option<&'a WholeCut> {
     if &record.home != home || record.epoch != epoch {
         return None;
     }
     record
-        .usable_cut()
-        .filter(|(node, cut)| *node != home && cut.epoch == epoch)
+        .last_whole_cut
+        .as_ref()
+        .filter(|whole| &whole.node != home && whole.cut.epoch == epoch)
 }
 
 fn no_usable_cut(
@@ -204,7 +207,9 @@ fn no_usable_cut(
             record.home, record.epoch
         ),
         Some(record) => match record.phase {
-            StandbyPhase::Seeding => ": its standby is still seeding".to_string(),
+            StandbyPhase::Seeding => {
+                ": its standby is still seeding, and no node holds a whole copy yet".to_string()
+            }
             StandbyPhase::Lost => format!(
                 ": it has no standby ({})",
                 record.reason.as_deref().unwrap_or("lost")
@@ -263,8 +268,7 @@ pub fn admit(state: &DesiredState, change: &FailoverChange) -> Result<bool, Fail
         });
     }
     let record = state.standbys.get(&change.app);
-    let Some((node, cut)) =
-        record.and_then(|record| usable_for(record, &change.from, change.epoch))
+    let Some(whole) = record.and_then(|record| usable_for(record, &change.from, change.epoch))
     else {
         return Err(no_usable_cut(
             &change.app,
@@ -273,13 +277,15 @@ pub fn admit(state: &DesiredState, change: &FailoverChange) -> Result<bool, Fail
             change.epoch,
         ));
     };
-    let generation = record.map_or(0, |record| record.generation);
-    if node != &change.to || cut.name != change.cut || generation != change.generation {
+    if whole.node != change.to
+        || whole.cut.name != change.cut
+        || whole.generation != change.generation
+    {
         return Err(FailoverRefusal::OtherCut {
             app: change.app.to_string(),
-            held: cut.name.clone(),
-            generation,
-            node: node.to_string(),
+            held: whole.cut.name.clone(),
+            generation: whole.generation,
+            node: whole.node.to_string(),
             named: format!(
                 "cut {} of generation {} on {}",
                 change.cut, change.generation, change.to
@@ -320,7 +326,8 @@ pub fn apply(
     let cut = state
         .standbys
         .get(&change.app)
-        .and_then(|record| record.last_cut.clone())
+        .and_then(|record| record.last_whole_cut.as_ref())
+        .map(|whole| whole.cut.clone())
         .ok_or_else(|| no_usable_cut(&change.app, None, &change.from, change.epoch))?;
     let managed: Vec<&crate::config::VolumeSpec> = spec
         .volumes
@@ -449,7 +456,7 @@ pub fn candidates(state: &DesiredState, automatic_only: bool) -> Vec<FailoverCha
             continue;
         };
         let epoch = state.moves.epoch(&replica);
-        let Some((node, cut)) = usable_for(record, &home, epoch) else {
+        let Some(whole) = usable_for(record, &home, epoch) else {
             continue;
         };
         if state.moves.holds(&replica) {
@@ -462,9 +469,9 @@ pub fn candidates(state: &DesiredState, automatic_only: bool) -> Vec<FailoverCha
                 ordinal: record.ordinal,
                 from: home,
                 epoch,
-                to: node.clone(),
-                generation: record.generation,
-                cut: cut.name.clone(),
+                to: whole.node.clone(),
+                generation: whole.generation,
+                cut: whole.cut.name.clone(),
                 automatic: true,
                 requested_by: "leader".to_string(),
                 home_dead_for_ms: None,
@@ -524,15 +531,15 @@ pub fn manual(
         });
     };
     let usable = record.and_then(|record| usable_for(record, &from, epoch));
-    let (node, cut) = usable.ok_or_else(|| no_usable_cut(app, record, &from, epoch))?;
+    let whole = usable.ok_or_else(|| no_usable_cut(app, record, &from, epoch))?;
     let change = FailoverChange {
         app: app.clone(),
         ordinal,
         from,
         epoch,
-        to: to.cloned().unwrap_or_else(|| node.clone()),
-        generation: record.map_or(0, |record| record.generation),
-        cut: cut.name.clone(),
+        to: to.cloned().unwrap_or_else(|| whole.node.clone()),
+        generation: whole.generation,
+        cut: whole.cut.name.clone(),
         automatic: false,
         requested_by: String::new(),
         home_dead_for_ms: None,

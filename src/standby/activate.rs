@@ -21,7 +21,8 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use super::copy::HeldCuts;
+use super::copy::{HeldCuts, HeldReceipt};
+use super::types::StandbyCut;
 use crate::moves::MoveId;
 use crate::moves::volume::{MovePaths, Receipt, read_receipt};
 
@@ -31,46 +32,122 @@ pub fn receipt_source(cut: &str) -> String {
     format!("standby-cut:{cut}")
 }
 
-/// Make cut `cut` of the app's `volumes`, held here as its standby, the
-/// live volumes of failover `id` at `epoch`. `sizes` gives each volume's
-/// size limit, which the live copy takes. Runs again after a crash at any
-/// point and finishes the job; a volume already switched is left alone.
-/// Blocking.
+/// Make the standby's cut a failover named, `cut`, held here, the live
+/// volumes of failover `id` at `epoch`. `volumes` gives each volume's size
+/// limit, which the live copy takes. Returns the name of the cut it made
+/// live.
+///
+/// The cut named is the newest whole one the council recorded, but this
+/// node may no longer hold it: a standby keeps the newest cut it received,
+/// which can be newer than the one recorded. Then the newest whole cut
+/// here that's no older than the one named, of the same volumes (their
+/// identities match), will do: it loses less. Runs again after a crash at
+/// any point and finishes the job with the cut it started with; a volume
+/// already switched is left alone. Blocking.
 pub fn activate(
     volumes_dir: &Path,
     namespace: &str,
     app: &str,
     volumes: &[(String, Option<u64>)],
-    cut: &str,
+    cut: &StandbyCut,
     id: MoveId,
     epoch: u64,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let held = HeldCuts::new(volumes_dir);
-    for (volume, size_bytes) in volumes {
-        let live =
+    let lives = volumes
+        .iter()
+        .map(|(volume, _)| {
             crate::grill::volume::managed_host_path(volumes_dir, namespace, app, Path::new(volume))
-                .map_err(|error| error.to_string())?;
-        let paths = MovePaths::of(&live, id);
-        let receipt = read_receipt(&paths.receipt)
+                .map_err(|error| error.to_string())
+        })
+        .collect::<Result<Vec<PathBuf>, String>>()?;
+    // A cut an earlier run started with is the one to finish with.
+    let mut started = None;
+    for live in &lives {
+        if let Some(receipt) = read_receipt(&MovePaths::of(live, id).receipt)
             .map_err(|error| error.to_string())?
-            .filter(|receipt| receipt.move_id == id);
-        if receipt.is_none() {
+            .filter(|receipt| receipt.move_id == id)
+            && let Some(name) = receipt.manifest_digest.strip_prefix("standby-cut:")
+        {
+            started = Some(name.to_string());
+            break;
+        }
+    }
+    let whole = held
+        .whole(namespace, app)
+        .map_err(|error| error.to_string())?;
+    let receipt = match &started {
+        Some(name) => whole.into_iter().find(|receipt| &receipt.name == name),
+        None => choose(&whole, cut),
+    };
+    // The cut may be gone once every volume was made live from it: the
+    // switch below finishes from the staged copies alone.
+    let Some(name) = receipt
+        .as_ref()
+        .map(|receipt| receipt.name.clone())
+        .or(started)
+    else {
+        return Err(format!(
+            "no whole cut of {namespace}/{app} as new as {} is on this node",
+            cut.name
+        ));
+    };
+    for ((volume, size_bytes), live) in volumes.iter().zip(&lives) {
+        let paths = MovePaths::of(live, id);
+        let done = read_receipt(&paths.receipt)
+            .map_err(|error| error.to_string())?
+            .is_some_and(|receipt| receipt.move_id == id);
+        if !done {
             let source = held
-                .path(namespace, app, volume, cut)
+                .path(namespace, app, volume, &name)
                 .map_err(|error| error.to_string())?;
             if !source.is_dir() {
                 return Err(format!(
-                    "the standby's cut {cut} of {volume} isn't on this node"
+                    "the standby's cut {name} of {volume} isn't on this node"
                 ));
             }
             stage(&source, &paths.staged, *size_bytes, volumes_dir)?;
-            write_receipt(&paths, id, epoch, cut, *size_bytes)?;
+            write_receipt(&paths, id, epoch, &name, *size_bytes)?;
         }
-        if !crate::cluster::move_guard::switch_volume(&live, id)? {
-            return Err(format!("{volume}'s copy from cut {cut} isn't in place"));
+        if !crate::cluster::move_guard::switch_volume(live, id)? {
+            return Err(format!("{volume}'s copy from cut {name} isn't in place"));
+        }
+        // The new home's volume is the one the standby copied: its cuts go
+        // on naming it.
+        if let Some(identity) = receipt.as_ref().and_then(|receipt| {
+            receipt
+                .volumes
+                .iter()
+                .find(|held| &held.volume == volume)
+                .map(|held| held.identity.clone())
+        }) {
+            crate::grill::volume::adopt_identity(live, &identity)
+                .map_err(|error| error.to_string())?;
         }
     }
-    Ok(())
+    Ok(name)
+}
+
+/// The whole cut to activate for `named`: itself, if it's here; otherwise
+/// the newest here that's no older and copies the same volumes.
+fn choose(whole: &[HeldReceipt], named: &StandbyCut) -> Option<HeldReceipt> {
+    if let Some(receipt) = whole.iter().find(|receipt| receipt.name == named.name) {
+        return Some(receipt.clone());
+    }
+    let floor = super::copy::parse_cut_name(&named.name)?;
+    whole
+        .iter()
+        .filter(|receipt| super::copy::parse_cut_name(&receipt.name).is_some_and(|at| at >= floor))
+        .filter(|receipt| {
+            receipt.volumes.iter().all(|volume| {
+                named
+                    .volume_ids
+                    .get(&volume.volume)
+                    .is_none_or(|identity| identity == &volume.identity)
+            })
+        })
+        .max_by_key(|receipt| super::copy::parse_cut_name(&receipt.name))
+        .cloned()
 }
 
 /// Put a writable copy of the cut at `staged`, replacing whatever an
@@ -165,14 +242,57 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::standby::copy::{RECEIPT_SCHEMA, ReceivedVolume};
 
     const CUT: &str = "g4-2";
 
-    fn held_cut(root: &Path, contents: &[u8]) {
-        let held = HeldCuts::new(root);
-        let cut = held.path("default", "db", "/data", CUT).unwrap();
+    /// The cut the council recorded: `name`, of the volume `/data` whose
+    /// identity is `vol-a`.
+    fn named(name: &str) -> StandbyCut {
+        let (_, sequence) = crate::standby::copy::parse_cut_name(name).unwrap();
+        StandbyCut {
+            name: name.to_string(),
+            sequence,
+            taken_at_unix_ms: 1_000,
+            recorded_at_unix_ms: 1_000,
+            epoch: 3,
+            bytes: 1,
+            volume_ids: [("/data".to_string(), "vol-a".to_string())].into(),
+        }
+    }
+
+    /// A whole cut `name` here, as the standby received it.
+    fn held(root: &Path, name: &str, identity: &str, contents: &[u8]) {
+        let cuts = HeldCuts::new(root);
+        let cut = cuts.path("default", "db", "/data", name).unwrap();
         std::fs::create_dir_all(&cut).unwrap();
         std::fs::write(cut.join("table"), contents).unwrap();
+        let (generation, sequence) = crate::standby::copy::parse_cut_name(name).unwrap();
+        cuts.write_receipt(
+            "default",
+            "db",
+            &HeldReceipt {
+                schema: RECEIPT_SCHEMA,
+                name: name.to_string(),
+                generation,
+                sequence,
+                taken_at_unix_ms: sequence * 1000,
+                epoch: 3,
+                home: "home".into(),
+                volumes: vec![ReceivedVolume {
+                    volume: "/data".into(),
+                    sha256: String::new(),
+                    bytes: 1,
+                    parent: None,
+                    identity: identity.to_string(),
+                }],
+            },
+        )
+        .unwrap();
+    }
+
+    fn held_cut(root: &Path, contents: &[u8]) {
+        held(root, CUT, "vol-a", contents);
     }
 
     fn live(root: &Path) -> PathBuf {
@@ -183,13 +303,18 @@ mod tests {
         vec![("/data".to_string(), None)]
     }
 
+    fn run(root: &Path) -> Result<String, String> {
+        activate(root, "default", "db", &data(), &named(CUT), MoveId(9), 3)
+    }
+
     /// #2114: the new home starts the app on the standby's cut, and the
-    /// cut itself stays as it was, for the old home's incremental send.
+    /// cut itself stays as it was, for the old home's incremental send. The
+    /// live volume keeps the identity of the volume the standby copied.
     #[test]
     fn the_cut_becomes_the_live_volume_and_stays_as_the_base() {
         let root = tempfile::tempdir().unwrap();
         held_cut(root.path(), b"rows up to the cut");
-        activate(root.path(), "default", "db", &data(), CUT, MoveId(9), 3).unwrap();
+        assert_eq!(run(root.path()).unwrap(), CUT);
         let live = live(root.path());
         assert_eq!(
             std::fs::read(live.join("table")).unwrap(),
@@ -203,13 +328,40 @@ mod tests {
             std::fs::read(cut.join("table")).unwrap(),
             b"rows up to the cut"
         );
-        // Recorded as provisioned: the next deploy takes it as it is.
-        let mut sidecar = live.clone().into_os_string();
-        sidecar.push(".volume.json");
-        assert!(Path::new(&sidecar).exists());
+        // Recorded as provisioned, as the same volume: the next deploy
+        // takes it as it is, and the next cut names the volume the council
+        // knows.
+        assert_eq!(
+            crate::grill::volume::VolumeManager::new(root.path())
+                .identity_of(&live)
+                .unwrap(),
+            "vol-a"
+        );
         // Again, as the next pass runs it: nothing changes.
-        activate(root.path(), "default", "db", &data(), CUT, MoveId(9), 3).unwrap();
+        assert_eq!(run(root.path()).unwrap(), CUT);
         assert_eq!(std::fs::read(live.join("table")).unwrap(), b"new writes");
+    }
+
+    /// The cut the council recorded was pruned here, a newer one of the
+    /// same volume kept: that one is activated, and it's the one reported.
+    /// One of another volume, or an older one, never is.
+    #[test]
+    fn a_pruned_cut_gives_way_to_a_newer_one_of_the_same_volume() {
+        let root = tempfile::tempdir().unwrap();
+        held(root.path(), "g4-1", "vol-a", b"older");
+        held(root.path(), "g5-1", "vol-a", b"newer, same volume");
+        assert_eq!(run(root.path()).unwrap(), "g5-1");
+        assert_eq!(
+            std::fs::read(live(root.path()).join("table")).unwrap(),
+            b"newer, same volume"
+        );
+
+        let other = tempfile::tempdir().unwrap();
+        held(other.path(), "g4-1", "vol-a", b"older");
+        held(other.path(), "g5-1", "vol-b", b"another volume");
+        let error = run(other.path()).unwrap_err();
+        assert!(error.contains("as new as g4-2"), "{error}");
+        assert!(!live(other.path()).exists());
     }
 
     /// An older copy at the live path (this node ran the app once) moves
@@ -221,7 +373,7 @@ mod tests {
         let live = live(root.path());
         std::fs::create_dir_all(&live).unwrap();
         std::fs::write(live.join("table"), b"long ago").unwrap();
-        activate(root.path(), "default", "db", &data(), CUT, MoveId(9), 3).unwrap();
+        run(root.path()).unwrap();
         assert_eq!(std::fs::read(live.join("table")).unwrap(), b"cut");
         let displaced = MovePaths::of(&live, MoveId(9)).displaced;
         assert_eq!(std::fs::read(displaced.join("table")).unwrap(), b"long ago");
@@ -236,14 +388,15 @@ mod tests {
         let paths = MovePaths::of(&live(root.path()), MoveId(9));
         std::fs::create_dir_all(&paths.staged).unwrap();
         std::fs::write(paths.staged.join("table"), b"half").unwrap();
-        activate(root.path(), "default", "db", &data(), CUT, MoveId(9), 3).unwrap();
+        run(root.path()).unwrap();
         assert_eq!(
             std::fs::read(live(root.path()).join("table")).unwrap(),
             b"cut"
         );
     }
 
-    /// A crash after the receipt, before the switch: the switch finishes.
+    /// A crash after the receipt, before the switch: the switch finishes,
+    /// with the cut it started from, even once that cut is gone.
     #[test]
     fn a_receipt_without_its_switch_is_finished() {
         let root = tempfile::tempdir().unwrap();
@@ -254,9 +407,8 @@ mod tests {
             .unwrap();
         stage(&cut, &paths.staged, None, root.path()).unwrap();
         write_receipt(&paths, MoveId(9), 3, CUT, None).unwrap();
-        // The cut itself is gone (pruned): the staged copy is enough.
         std::fs::remove_dir_all(&cut).unwrap();
-        activate(root.path(), "default", "db", &data(), CUT, MoveId(9), 3).unwrap();
+        assert_eq!(run(root.path()).unwrap(), CUT);
         assert_eq!(
             std::fs::read(live(root.path()).join("table")).unwrap(),
             b"cut"
@@ -268,8 +420,8 @@ mod tests {
     #[test]
     fn without_the_cut_nothing_is_made() {
         let root = tempfile::tempdir().unwrap();
-        let error = activate(root.path(), "default", "db", &data(), CUT, MoveId(9), 3).unwrap_err();
-        assert!(error.contains("isn't on this node"), "{error}");
+        let error = run(root.path()).unwrap_err();
+        assert!(error.contains("no whole cut"), "{error}");
         assert!(!live(root.path()).exists());
     }
 
@@ -298,25 +450,28 @@ mod tests {
             );
             crate::standby::frame::frame_all(&output.stdout[..]).unwrap()
         };
-        let receipt =
-            |name: &str, parent: Option<&str>, checked: crate::standby::frame::Checked| {
-                let (generation, sequence) = crate::standby::copy::parse_cut_name(name).unwrap();
-                HeldReceipt {
-                    schema: RECEIPT_SCHEMA,
-                    name: name.to_string(),
-                    generation,
-                    sequence,
-                    taken_at_unix_ms: sequence * 1000,
-                    epoch: 0,
-                    home: "home".into(),
-                    volumes: vec![ReceivedVolume {
-                        volume: "/data".into(),
-                        sha256: hex::encode(checked.digest),
-                        bytes: checked.bytes,
-                        parent: parent.map(str::to_string),
-                    }],
-                }
-            };
+        let receipt = |name: &str,
+                       parent: Option<&str>,
+                       checked: crate::standby::frame::Checked,
+                       identity: &str| {
+            let (generation, sequence) = crate::standby::copy::parse_cut_name(name).unwrap();
+            HeldReceipt {
+                schema: RECEIPT_SCHEMA,
+                name: name.to_string(),
+                generation,
+                sequence,
+                taken_at_unix_ms: sequence * 1000,
+                epoch: 0,
+                home: "home".into(),
+                volumes: vec![ReceivedVolume {
+                    volume: "/data".into(),
+                    sha256: hex::encode(checked.digest),
+                    bytes: checked.bytes,
+                    parent: parent.map(str::to_string),
+                    identity: identity.to_string(),
+                }],
+            }
+        };
         let old_home = BtrfsMount::new();
         let new_home = BtrfsMount::new();
         let volumes = vec!["/data".to_string()];
@@ -326,6 +481,9 @@ mod tests {
         let big = vec![3u8; 4 << 20];
         std::fs::write(live.join("table"), &big).unwrap();
         std::fs::write(live.join("wal"), b"v1").unwrap();
+        let identity = crate::grill::volume::VolumeManager::new(&old_home.mount)
+            .identity_of(&live)
+            .unwrap();
         let old_cuts = HomeCuts::new(&old_home.mount);
         let held_on_new = HeldCuts::new(&new_home.mount);
         old_cuts.take("default", "db", &volumes, "g1-1").unwrap();
@@ -338,7 +496,7 @@ mod tests {
             .receive("default", "db", "/data", "g1-1", &seed[..])
             .unwrap();
         held_on_new
-            .write_receipt("default", "db", &receipt("g1-1", None, checked))
+            .write_receipt("default", "db", &receipt("g1-1", None, checked, &identity))
             .unwrap();
         std::fs::write(live.join("wal"), b"v2").unwrap();
         old_cuts.take("default", "db", &volumes, "g1-2").unwrap();
@@ -351,19 +509,32 @@ mod tests {
             .receive("default", "db", "/data", "g1-2", &increment[..])
             .unwrap();
         held_on_new
-            .write_receipt("default", "db", &receipt("g1-2", Some("g1-1"), checked))
+            .write_receipt(
+                "default",
+                "db",
+                &receipt("g1-2", Some("g1-1"), checked, &identity),
+            )
             .unwrap();
         // Writes the old home took after its last cut: the failover loses them.
         std::fs::write(live.join("wal"), b"v3, lost").unwrap();
 
-        // The failover: g1-2 becomes node-2's live volume.
+        // The failover: g1-2 becomes node-2's live volume, the same volume.
+        let recorded = StandbyCut {
+            name: "g1-2".into(),
+            sequence: 2,
+            taken_at_unix_ms: 2_000,
+            recorded_at_unix_ms: 2_000,
+            epoch: 0,
+            bytes: 1,
+            volume_ids: [("/data".to_string(), identity.clone())].into(),
+        };
         let sized = vec![("/data".to_string(), None)];
         activate(
             &new_home.mount,
             "default",
             "db",
             &sized,
-            "g1-2",
+            &recorded,
             MoveId(7),
             1,
         )
@@ -371,6 +542,12 @@ mod tests {
         let new_live = live_of(&new_home.mount);
         assert_eq!(std::fs::read(new_live.join("wal")).unwrap(), b"v2");
         assert_eq!(std::fs::read(new_live.join("table")).unwrap(), big);
+        assert_eq!(
+            crate::grill::volume::VolumeManager::new(&new_home.mount)
+                .identity_of(&new_live)
+                .unwrap(),
+            identity
+        );
         std::fs::write(new_live.join("wal"), b"v4 on the new home").unwrap();
         let cut = held_on_new.path("default", "db", "/data", "g1-2").unwrap();
         assert_eq!(std::fs::read(cut.join("wal")).unwrap(), b"v2");
@@ -380,7 +557,7 @@ mod tests {
             "default",
             "db",
             &sized,
-            "g1-2",
+            &recorded,
             MoveId(7),
             1,
         )
@@ -410,7 +587,11 @@ mod tests {
             .receive("default", "db", "/data", "g2-1", &back[..])
             .unwrap();
         held_on_old
-            .write_receipt("default", "db", &receipt("g2-1", Some("g1-2"), checked))
+            .write_receipt(
+                "default",
+                "db",
+                &receipt("g2-1", Some("g1-2"), checked, &identity),
+            )
             .unwrap();
         let copy = held_on_old.path("default", "db", "/data", "g2-1").unwrap();
         assert_eq!(

@@ -2371,6 +2371,21 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
         };
         let window = crate::standby::evidence::short_duration(standby.max_loss_secs);
         if let Some(moved) = &standby.new_volume {
+            let mut details = vec![standby.describe()];
+            // The copy is all that's left of the old volume: say so when
+            // the node holding it is down too.
+            let holder = standby.node.as_deref().unwrap_or("the standby node");
+            if let Some(down) = inputs.cluster.nodes.value().and_then(|nodes| {
+                nodes
+                    .iter()
+                    .find(|node| node.node_id == holder && node.membership_state != "Alive")
+            }) {
+                details.push(format!(
+                    "{holder}, which holds that copy, is {}: until it's back, nothing holds \
+                     the old volume's data",
+                    down.membership_state
+                ));
+            }
             report.warnings.push(warn(
                 "standby-new-volume",
                 format!(
@@ -2378,7 +2393,7 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
                      the one it had on {}",
                     app.app, app.namespace, moved.now_on, moved.old_home
                 ),
-                vec![standby.describe()],
+                details,
                 format!(
                     "the app was started afresh after {} was written off; the copy on {} is \
                      kept until you drop `[standby]` from the app (which deletes it) and \
@@ -7875,6 +7890,34 @@ pub(super) mod tests {
                 .warnings
                 .iter()
                 .all(|finding| finding.id != "standby-stale")
+        );
+        assert_eq!(finding.details.len(), 1, "{:?}", finding.details);
+
+        // Review of #3288: the node holding the copy is down as well.
+        let mut inputs = db_with(|db| {
+            let mut kept = standby(StandbyState::Current, Some(10));
+            kept.new_volume = Some(crate::standby::evidence::NewVolume {
+                old_home: "node-1".into(),
+                now_on: "node-3".into(),
+            });
+            db.standby = Some(kept);
+        });
+        inputs.cluster.nodes = available(vec![NodeObservation {
+            unreachable_since_unix_ms: None,
+            node_id: "node-2".to_string(),
+            membership_state: "Dead".to_string(),
+            agent_reachable: false,
+        }]);
+        let report = diagnose(&inputs);
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-new-volume")
+            .unwrap();
+        assert!(
+            finding.details[1].starts_with("node-2, which holds that copy, is Dead"),
+            "{:?}",
+            finding.details
         );
     }
 

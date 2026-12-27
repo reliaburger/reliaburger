@@ -55,7 +55,7 @@ pub struct MoveOrder {
     /// comes back, keeps its own copy aside for an operator, and fences the
     /// replica even after the failover has ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failover_cut: Option<String>,
+    pub failover_cut: Option<crate::standby::StandbyCut>,
 }
 
 /// The moves one node takes part in.

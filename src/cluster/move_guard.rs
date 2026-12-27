@@ -999,7 +999,7 @@ async fn activate_failover(
     };
     let volumes_dir = volumes_dir.to_path_buf();
     let order = order.clone();
-    tokio::task::spawn_blocking(move || {
+    let activated = tokio::task::spawn_blocking(move || {
         crate::standby::activate::activate(
             &volumes_dir,
             &order.replica.app.namespace,
@@ -1009,9 +1009,19 @@ async fn activate_failover(
             order.id,
             order.epoch + 1,
         )
+        .map(|name| (name, cut.name, order))
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())??;
+    let (name, named, order) = activated;
+    if name != named {
+        crate::diag!(
+            "moves: {} failed over onto cut {name}, newer than the {named} the council \
+             recorded: it loses less than its record says",
+            order.replica
+        );
+    }
+    Ok(())
 }
 
 /// Make move `id`'s imported copy of the volume at `live` the live one and

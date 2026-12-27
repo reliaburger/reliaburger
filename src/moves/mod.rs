@@ -82,7 +82,7 @@ pub fn node_view(
             volumes: volumes(),
             peer: Some(peer.clone()),
             sized: record.sized_volumes,
-            failover_cut: record.failover.as_ref().map(|facts| facts.cut.name.clone()),
+            failover_cut: record.failover.as_ref().map(|facts| facts.cut.clone()),
         };
         let live = !record.phase.is_finished();
         // A source also hears of a move that has just ended, so it labels

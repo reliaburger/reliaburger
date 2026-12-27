@@ -36,7 +36,7 @@
 //! was taken for and its place in it, so they sort in the order they were
 //! taken, whatever either clock says.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -174,6 +174,8 @@ pub struct TakenCut {
     pub name: String,
     /// When the home took it, on its clock.
     pub taken_at_unix_ms: u64,
+    /// Each volume's identity when it was taken, by mount path.
+    pub volume_ids: BTreeMap<String, String>,
 }
 
 /// Sort cut names in the order they were taken; names that aren't cuts'
@@ -393,8 +395,9 @@ impl HomeCuts {
         app: &str,
         volumes: &[String],
         name: &str,
-    ) -> Result<(), CopyError> {
+    ) -> Result<BTreeMap<String, String>, CopyError> {
         let manager = crate::grill::volume::VolumeManager::new(&self.volumes_dir);
+        let mut volume_ids = BTreeMap::new();
         for volume in volumes {
             let live = crate::grill::volume::managed_host_path(
                 &self.volumes_dir,
@@ -410,6 +413,10 @@ impl HomeCuts {
             {
                 return Err(CopyError::NotBtrfs(volume.clone()));
             }
+            let identity = manager
+                .identity_of(&live)
+                .map_err(|error| CopyError::Invalid(error.to_string()))?;
+            volume_ids.insert(volume.clone(), identity);
             let dest = self.path(namespace, app, volume, name)?;
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -419,7 +426,7 @@ impl HomeCuts {
             ))
             .map_err(CopyError::Btrfs)?;
         }
-        Ok(())
+        Ok(volume_ids)
     }
 
     fn taken_path(&self, namespace: &str, app: &str, name: &str) -> Result<PathBuf, CopyError> {
@@ -434,18 +441,21 @@ impl HomeCuts {
             .join(format!("{name}.taken.json")))
     }
 
-    /// Record that cut `name` is taken whole, at `taken_at_unix_ms`.
+    /// Record that cut `name` is taken whole, at `taken_at_unix_ms`, of the
+    /// volumes `volume_ids` names.
     pub fn mark_taken(
         &self,
         namespace: &str,
         app: &str,
         name: &str,
         taken_at_unix_ms: u64,
+        volume_ids: &BTreeMap<String, String>,
     ) -> Result<(), CopyError> {
         let path = self.taken_path(namespace, app, name)?;
         let json = serde_json::to_vec(&TakenCut {
             name: name.to_string(),
             taken_at_unix_ms,
+            volume_ids: volume_ids.clone(),
         })
         .map_err(io::Error::other)?;
         crate::sesame::identity::atomic_write(&path, &json)?;
@@ -643,6 +653,9 @@ pub struct ReceivedVolume {
     pub bytes: u64,
     /// The cut it was sent against, if it was incremental.
     pub parent: Option<String>,
+    /// The volume's identity on the home when it was cut
+    /// ([`crate::grill::volume::VolumeManager::identity_of`]).
+    pub identity: String,
 }
 
 impl HeldReceipt {
@@ -1044,12 +1057,14 @@ pub(crate) mod tests {
             cuts.reusable("default", "db", &volumes, 1, Some(1), 0),
             None
         );
-        cuts.mark_taken("default", "db", "g1-2", 5_000).unwrap();
+        cuts.mark_taken("default", "db", "g1-2", 5_000, &BTreeMap::new())
+            .unwrap();
         assert_eq!(
             cuts.reusable("default", "db", &volumes, 1, Some(1), 4_000),
             Some(TakenCut {
                 name: "g1-2".into(),
-                taken_at_unix_ms: 5_000
+                taken_at_unix_ms: 5_000,
+                volume_ids: BTreeMap::new(),
             })
         );
         // Recorded already, too old, or another generation: not reused.
@@ -1181,6 +1196,7 @@ pub(crate) mod tests {
                 sha256: "00".into(),
                 bytes: 10,
                 parent: None,
+                identity: "v1".into(),
             }],
         };
         assert!(matches!(
@@ -1278,6 +1294,7 @@ pub(crate) mod tests {
                 sha256: hex::encode(checked.digest),
                 bytes: checked.bytes,
                 parent: parent.map(str::to_string),
+                identity: "v1".into(),
             }],
         }
     }

@@ -6,7 +6,7 @@ use crate::moves::writer_lease::{
     FailoverTimings, LEASE, MARGIN, WriterRefusal, grant_decision, placement_view,
 };
 use crate::moves::{MoveMode, MovePhase};
-use crate::standby::{StandbyAdmission, StandbyChange};
+use crate::standby::{StandbyAdmission, StandbyChange, StandbyCut};
 
 fn db() -> AppId {
     AppId::new("db", "default")
@@ -76,6 +76,7 @@ fn current() -> DesiredState {
                         recorded_at_unix_ms: 0,
                         epoch: 0,
                         bytes: 10,
+                        volume_ids: Default::default(),
                     },
                     at_unix_ms: taken + 500,
                 },
@@ -218,8 +219,10 @@ fn the_same_failover_twice_changes_nothing() {
 fn a_failover_without_a_usable_cut_is_refused() {
     let seeding = {
         let mut state = current();
-        state.standbys.records.get_mut(&db()).unwrap().phase = StandbyPhase::Seeding;
-        state.standbys.records.get_mut(&db()).unwrap().last_cut = None;
+        let record = state.standbys.records.get_mut(&db()).unwrap();
+        record.phase = StandbyPhase::Seeding;
+        record.last_cut = None;
+        record.last_whole_cut = None;
         state
     };
     let lost = {
@@ -227,6 +230,7 @@ fn a_failover_without_a_usable_cut_is_refused() {
         let record = state.standbys.records.get_mut(&db()).unwrap();
         record.phase = StandbyPhase::Lost;
         record.node = None;
+        record.last_whole_cut = None;
         record.reason = Some("no other node has Btrfs".into());
         state
     };
@@ -408,7 +412,9 @@ fn candidates_are_the_apps_with_a_usable_cut_and_leave_manual_ones_to_operators(
     assert!(candidates(&manual, true).is_empty());
     assert_eq!(candidates(&manual, false).len(), 1);
     let mut seeding = current();
-    seeding.standbys.records.get_mut(&db()).unwrap().phase = StandbyPhase::Seeding;
+    let record = seeding.standbys.records.get_mut(&db()).unwrap();
+    record.phase = StandbyPhase::Seeding;
+    record.last_whole_cut = None;
     assert!(candidates(&seeding, false).is_empty());
 }
 
@@ -482,7 +488,9 @@ fn an_operators_failover_goes_to_the_standby_holding_the_cut() {
     let error = manual(&state, &db(), Some(&node("c"))).unwrap_err();
     assert!(error.to_string().contains("holds cut g1-2"), "{error}");
     let mut seeding = current();
-    seeding.standbys.records.get_mut(&db()).unwrap().phase = StandbyPhase::Seeding;
+    let record = seeding.standbys.records.get_mut(&db()).unwrap();
+    record.phase = StandbyPhase::Seeding;
+    record.last_whole_cut = None;
     assert!(matches!(
         manual(&seeding, &db(), None),
         Err(FailoverRefusal::NoUsableCut { .. })
@@ -491,4 +499,27 @@ fn an_operators_failover_goes_to_the_standby_holding_the_cut() {
         manual(&state, &AppId::new("web", "default"), None),
         Err(FailoverRefusal::NoStandby(_))
     ));
+}
+
+/// Review of #3288: while a replacement standby seeds, the last whole cut
+/// is still on the node that received it, and a failover may start from it
+/// there; once handed over, the new home holds the newest whole cut of its
+/// own volume, and can't fail over onto itself.
+#[test]
+fn a_failover_starts_from_the_last_whole_cut_while_a_new_standby_seeds() {
+    let mut state = current();
+    {
+        let record = state.standbys.records.get_mut(&db()).unwrap();
+        record.node = Some(node("c"));
+        record.phase = StandbyPhase::Seeding;
+        record.generation = 2;
+        record.last_cut = None;
+    }
+    let found = candidates(&state, true);
+    assert_eq!(found.len(), 1);
+    assert_eq!((&found[0].to, found[0].generation), (&node("b"), 1));
+    apply(&mut state, &change()).unwrap();
+    let after = state.standbys.get(&db()).unwrap();
+    assert_eq!(after.last_whole_cut.as_ref().unwrap().cut.name, "g1-2");
+    assert!(usable_for(after, &node("b"), 1).is_none());
 }

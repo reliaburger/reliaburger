@@ -263,6 +263,21 @@ pub fn next(app: AppView<'_>, cluster: &ClusterView, now_unix_ms: u64) -> Option
     // An app that isn't placed (stopped, or waiting for room) keeps its
     // standby as it is: the copy is worth more than ever.
     let (home, ordinal, epoch) = app.home?;
+    if app
+        .record
+        .is_some_and(|record| record.new_volume_elsewhere(home, epoch))
+    {
+        // The replica was started afresh on another node, with a new
+        // volume (its home was written off), maybe on the standby itself:
+        // a node holds the last whole copy of the old one, which nothing
+        // else does. Re-seeding from the new volume, assigning another
+        // standby or losing it would all end with that copy pruned, so the
+        // record stays as it is until the operator drops `[standby]` or a
+        // failover (at a new epoch) uses it. `relish inspect` and `wtf`
+        // say so. Checked first: every other rule below assumes the
+        // replica's volume is the one the record copies.
+        return None;
+    }
     let fits = |node: &NodeId| {
         cluster
             .candidates
@@ -361,15 +376,6 @@ pub fn next(app: AppView<'_>, cluster: &ClusterView, now_unix_ms: u64) -> Option
             ));
         }
         return replace(Some(format!("the app now runs on {node}, its standby")));
-    }
-    if record.new_volume_elsewhere(home, epoch) {
-        // The replica was started afresh on another node, with a new
-        // volume (its home was written off): the standby holds the last
-        // copy of the old one, which nothing else does. Re-seeding from the
-        // new volume would prune it within an interval, so the record stays
-        // as it is until the operator says otherwise (drops `[standby]`)
-        // or a failover uses it. `relish inspect` and `wtf` say so.
-        return None;
     }
     if let Some(why) = cannot_keep(node, spec, cluster) {
         return replace(Some(why));
@@ -891,6 +897,7 @@ mod tests {
                         recorded_at_unix_ms: 0,
                         epoch,
                         bytes: 1,
+                        volume_ids: Default::default(),
                     },
                     at_unix_ms: 1,
                 },
@@ -921,6 +928,56 @@ mod tests {
         assert_eq!(standbys.get(&db()), Some(&before));
     }
 
+    /// Review of #3288, A: started afresh on the standby node itself, at
+    /// the same epoch, the copy there is still the only one: no "landed on
+    /// its standby" re-seed elsewhere. A failover arrives at a new epoch.
+    #[test]
+    fn a_replica_started_afresh_on_its_standby_keeps_the_copy() {
+        let spec = spec("");
+        let mut standbys = Standbys::default();
+        settle(&spec, "a", &three(), &mut standbys, 1).unwrap();
+        record_cut(&mut standbys, "a", 0);
+        let before = standbys.get(&db()).unwrap().clone();
+        let mut view = three();
+        view.retired.insert(node("a"));
+        assert_eq!(settle(&spec, "b", &view, &mut standbys, 2), None);
+        assert_eq!(standbys.get(&db()), Some(&before));
+    }
+
+    /// Review of #3288, B: a fresh start while a new standby seeds, or
+    /// while none can hold one, keeps the old whole copy too.
+    #[test]
+    fn a_replica_started_afresh_while_reseeding_or_lost_keeps_the_copy() {
+        let spec = spec("");
+        // Re-seeding: b held the copy, the leader moved the standby to c.
+        let mut standbys = Standbys::default();
+        settle(&spec, "a", &three(), &mut standbys, 1).unwrap();
+        record_cut(&mut standbys, "a", 0);
+        let mut b_down = three();
+        b_down.down.insert(node("b"));
+        settle(&spec, "a", &b_down, &mut standbys, 2).unwrap();
+        assert_eq!(standby_of(&standbys), Some(node("c")));
+        let reseeding = standbys.get(&db()).unwrap().clone();
+        assert_eq!(settle(&spec, "c", &b_down, &mut standbys, 3), None);
+        assert_eq!(standbys.get(&db()), Some(&reseeding));
+        assert_eq!(settle(&spec, "d", &b_down, &mut standbys, 3), None);
+
+        // Lost: no other node could take it.
+        let mut standbys = Standbys::default();
+        let pair = cluster([candidate("a"), candidate("b")]);
+        settle(&spec, "a", &pair, &mut standbys, 1).unwrap();
+        record_cut(&mut standbys, "a", 0);
+        let mut alone = pair.clone();
+        alone.down.insert(node("b"));
+        settle(&spec, "a", &alone, &mut standbys, 2).unwrap();
+        assert_eq!(standbys.get(&db()).unwrap().phase, StandbyPhase::Lost);
+        let lost = standbys.get(&db()).unwrap().clone();
+        let mut fresh = cluster([candidate("c")]);
+        fresh.down.insert(node("b"));
+        assert_eq!(settle(&spec, "c", &fresh, &mut standbys, 3), None);
+        assert_eq!(standbys.get(&db()), Some(&lost));
+    }
+
     #[test]
     fn a_replica_that_lands_on_its_standby_makes_its_old_home_the_standby() {
         let spec = spec("");
@@ -943,6 +1000,7 @@ mod tests {
                         recorded_at_unix_ms: 0,
                         epoch: 0,
                         bytes: 1,
+                        volume_ids: Default::default(),
                     },
                     at_unix_ms: 1,
                 },
@@ -989,6 +1047,7 @@ mod tests {
                         recorded_at_unix_ms: 0,
                         epoch: 0,
                         bytes: 1,
+                        volume_ids: Default::default(),
                     },
                     at_unix_ms: 6,
                 },

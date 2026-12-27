@@ -437,17 +437,18 @@ fn status_for(
     }
 }
 
-/// The 7 built-in alert rules, at `thresholds` (`[alerts.thresholds]` in
+/// The 8 built-in alert rules, at `thresholds` (`[alerts.thresholds]` in
 /// node.toml, #2757). Each pressure rule's description quotes its
 /// threshold.
 ///
 /// The first four are node-level and fire on pressure, never on idleness:
-/// an idle node is spare capacity, not a fault (#2171). The last three
+/// an idle node is spare capacity, not a fault (#2171). The last four
 /// (#2114) read what a home node writes of its apps' standbys
 /// ([`crate::standby::gauge`]), each for a minute: `standby_stale`, a copy
 /// older than its app's `max_loss`; `standby_seeding_slow`, a first copy
-/// still on its way past `max_loss` plus an hour; and `standby_lost`, no
-/// node able to hold one.
+/// still on its way past `max_loss` plus an hour; `standby_lost`, no node
+/// able to hold one; and `standby_new_volume`, an app started afresh on a
+/// new volume while its standby keeps the old one's last copy.
 pub fn builtin_rules(thresholds: &AlertThresholds) -> Vec<AlertRule> {
     let rule = |name: &str,
                 metric_name: &str,
@@ -513,6 +514,12 @@ pub fn builtin_rules(thresholds: &AlertThresholds) -> Vec<AlertRule> {
             crate::standby::gauge::LOST_METRIC,
             0.0,
             "No node can hold an app's standby copy, for 1 minute",
+        ),
+        standby_rule(
+            "standby_new_volume",
+            crate::standby::gauge::NEW_VOLUME_METRIC,
+            0.0,
+            "An app runs on a new volume while its standby keeps the old one's last copy",
         ),
     ]
 }
@@ -896,7 +903,7 @@ mod tests {
     #[test]
     fn default_rules_count() {
         let rules = builtin_rules(&AlertThresholds::default());
-        assert_eq!(rules.len(), 7);
+        assert_eq!(rules.len(), 8);
     }
 
     /// The built-in rules at their default thresholds: memory warns at 85%
@@ -946,6 +953,12 @@ mod tests {
                     0.0,
                     "No node can hold an app's standby copy, for 1 minute".into()
                 ),
+                (
+                    "standby_new_volume".into(),
+                    0.0,
+                    "An app runs on a new volume while its standby keeps the old one's last copy"
+                        .into()
+                ),
             ]
         );
     }
@@ -982,6 +995,11 @@ mod tests {
                 (
                     0.0,
                     "No node can hold an app's standby copy, for 1 minute".into()
+                ),
+                (
+                    0.0,
+                    "An app runs on a new volume while its standby keeps the old one's last copy"
+                        .into()
                 ),
             ]
         );
@@ -1085,6 +1103,12 @@ mod tests {
                 "standby_seeding_slow",
             ),
             (crate::standby::gauge::LOST_METRIC, 0.0, 1.0, "standby_lost"),
+            (
+                crate::standby::gauge::NEW_VOLUME_METRIC,
+                0.0,
+                1.0,
+                "standby_new_volume",
+            ),
         ] {
             evaluator.evaluate(&series(name, quiet));
             assert!(evaluator.firing_alerts().is_empty(), "{rule}");
@@ -1143,7 +1167,7 @@ mod tests {
     fn all_statuses_includes_every_rule() {
         let eval = AlertEvaluator::with_thresholds(&AlertThresholds::default());
         let statuses = eval.all_statuses();
-        assert_eq!(statuses.len(), 7);
+        assert_eq!(statuses.len(), 8);
         assert!(statuses.iter().all(|s| s.state == AlertPhase::Inactive));
     }
 
