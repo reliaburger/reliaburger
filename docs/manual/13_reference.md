@@ -354,7 +354,7 @@ is a field the node can't honour; nothing is silently dropped.
 | `firewall` | `allow_from`: apps (or `namespace/app`) allowed to connect |
 | `egress` | `allow`: outside destinations the app may reach. `allow_franchise` is refused |
 | `metrics` | `port` (default: the app's) and `path` (default `/metrics`) to scrape |
-| `standby` | A `[app.NAME.standby]` table with `max_loss`, `"1m"` to `"24h"`: a second node keeps a copy of the app's managed volumes no older than that (see `images-and-volumes`). Needs one replica, a managed volume, no host path, and nodes with Btrfs volumes; declaring or removing it restarts the app once, changing `max_loss` doesn't. `failover = "manual"` leaves failing over to `relish volumes failover`; the default, `"auto"`, lets the leader fail it over once its node has been dead two minutes |
+| `standby` | A `[app.NAME.standby]` table with `max_loss`, `"1m"` to `"24h"`: a second node keeps a copy of the app's managed volumes no older than that (see `images-and-volumes`). Needs one replica, a managed volume, no host path, and nodes with Btrfs volumes; declaring or removing it restarts the app once, changing `max_loss` doesn't. `failover = "manual"` leaves failing over to an operator (see `operations`); the default, `"auto"`, lets the leader fail it over once its node has been dead two minutes |
 | `restarted_at` | When an approved `restart` proposal last asked for every instance to be replaced, in Unix milliseconds (see `security`). The cluster sets it; an apply without it keeps the stored stamp, so applying the same file again restarts nothing. Setting it by hand restarts the app; a policy `default` can't set it |
 | `provenance` | `template` and `use`: the template and `[use.*]` that made the app. Template expansion writes it, and `relish compile` keeps it in its output; changing it alone restarts nothing, and a policy `default` can't set it. A label, not a credential: anyone who can apply can set it, so a policy shouldn't exempt on it |
 
@@ -871,7 +871,7 @@ See [images and volumes](11_images-and-volumes.md).
 - `relish build <PATH>`: Build an OCI image and push to Pickle
 - `relish volumes`: List the managed volumes on every node and whether an app still claims each, or remove one that no app does
   - `relish volumes delete <APP> <VOLUME>`: Remove one managed volume, and its data, for good, after asking. Refused while an app is placed with it or waits to start on it; a stopped app's volume may go, and the app then starts on an empty one
-  - `relish volumes failover <APP>`: Start a standby-protected app on its standby's newest cut now, without waiting for the leader's two minutes. Only for a home you know is powered off: this doesn't wait for its writer lease to run out, so a home that's only paused or cut off would write beside it
+  - `relish volumes failover <APP>`: Start a standby-protected app on its standby's newest cut now, without waiting for the leader's two minutes. Only for a home you know is powered off: this doesn't wait for its writer lease to run out, so a home that's only paused or cut off would write beside it *(0.4.2, not in 0.4.1)*
 - `relish snapshot`: Manage volume snapshots (Btrfs-backed volumes only)
   - `relish snapshot create <APP>`: Snapshot an app's managed volumes
   - `relish snapshot list <APP>`: List an app's snapshots, newest first
