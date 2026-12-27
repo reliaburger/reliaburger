@@ -1580,6 +1580,7 @@ mod tests {
                 backups: available(Vec::new()),
                 job_waits: available(Vec::new()),
                 cordons: available(Vec::new()),
+                moves: available(Vec::new()),
             },
             applications: ApplicationEvidence {
                 restarts: available(vec![
