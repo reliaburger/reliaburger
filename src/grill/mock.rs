@@ -49,6 +49,9 @@ pub struct MockGrill {
     /// What `shares_network_namespaces` answers: true unless a test models
     /// a runtime that can't run sidecars (#1120).
     shares_network: Arc<AtomicBool>,
+    /// What `enforces_writer_lease` answers: true unless a test models a
+    /// runtime that can't run an app with a standby (#3284).
+    enforces_writer_lease: Arc<AtomicBool>,
     runtime_kind: Arc<Mutex<crate::grill::records::RuntimeKind>>,
     pid: Arc<Mutex<Option<u32>>>,
     /// The processes `workload_pids` names, when they differ from `pid`.
@@ -182,6 +185,7 @@ impl Default for MockGrill {
             honours_cgroup_path: Arc::default(),
             applies_runtime_knobs: Arc::default(),
             shares_network: Arc::new(AtomicBool::new(true)),
+            enforces_writer_lease: Arc::new(AtomicBool::new(true)),
             runtime_kind: Arc::new(Mutex::new(crate::grill::records::RuntimeKind::Process)),
             pid: Arc::default(),
             workload_pids: Arc::default(),
@@ -567,6 +571,12 @@ impl MockGrill {
     /// or rootless runc would with `false`.
     pub fn set_shares_network(&self, value: bool) {
         self.shares_network.store(value, Ordering::SeqCst);
+    }
+
+    /// Make `enforces_writer_lease()` report `value`, as rootless runc
+    /// would with `false` (#3284).
+    pub fn set_enforces_writer_lease(&self, value: bool) {
+        self.enforces_writer_lease.store(value, Ordering::SeqCst);
     }
 
     /// Make `runtime_kind()` report `kind`, so tests can model a runc/Apple
@@ -1196,6 +1206,10 @@ impl super::Grill for MockGrill {
 
     fn shares_network_namespaces(&self) -> bool {
         self.shares_network.load(Ordering::SeqCst)
+    }
+
+    fn enforces_writer_lease(&self) -> bool {
+        self.enforces_writer_lease.load(Ordering::SeqCst)
     }
 
     async fn holds_network_for_sidecars(&self, instance: &InstanceId) -> bool {

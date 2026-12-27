@@ -44,6 +44,17 @@ pub struct NodeCapabilities {
     /// Linux, so its managed volumes are subvolumes it can snapshot, send
     /// and receive: what a standby copy needs at both ends (#2114).
     pub volume_snapshots: bool,
+    /// The node can run a standby-protected app (#3284): its workload owner
+    /// enforces the app's writer lease, and the app dies with the owner, so
+    /// neither a dead Bun nor a dead owner leaves it writing past its lease.
+    /// Rootful runc can (a guardian kills the container's cgroup, #3269),
+    /// and so can owned host processes on rootful cgroup v2 Linux, whose
+    /// cgroup the guardian empties the same way; rootless runc, which has no
+    /// cgroup to kill, Apple Container and host processes with no cgroup of
+    /// their own can't. The scheduler keeps an app with a standby off a node
+    /// that can't.
+    #[serde(default)]
+    pub writer_lease: bool,
 }
 
 #[cfg(test)]
