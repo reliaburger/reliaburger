@@ -913,6 +913,17 @@ command prints the move as the council recorded it, and `relish move status`
 follows it through its phases, leading with the outcome: where it goes from
 and to, the phase, and what it's waiting for.
 
+While a move carries a replica, the app runs one replica short, and `relish
+wtf` says so. Its `under-replicated` warning names the move and what it's
+doing, so it doesn't read as an outage:
+
+```text
+WARNING [under-replicated] app mv-sized/default runs 0 of 1 replicas: move m2 is copying its volume to node-3 (`relish move status m2`) (app.mv-sized/default)
+```
+
+It names the move only when moves in flight cover the whole shortfall. A
+second replica that's down for its own reasons keeps the plain warning.
+
 A move never lets two copies run at once. The source writes a fence to its
 own disk before it stops the replica, and tells the leader only once its
 runtime no longer lists any instance of it, stopping ones included. The target

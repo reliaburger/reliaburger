@@ -622,6 +622,10 @@ pub struct Compatibility {
 /// `not_reporting_cordons`, defaulted and left out when empty, in `GET
 /// /v1/cluster/capacity`. An older `relish` ignores it and shows such a
 /// node uncordoned, as before; the bump above keeps old nodes out anyway.
+/// An app's replicas a drain can't replace (#3238): `DesiredAppEvidence`
+/// gains `drain_waiting`, defaulted and left out when empty, in `GET
+/// /v1/diagnostics/apps`. It denies unknown fields, so a 0.4.1 `relish` can't
+/// read a 0.4.2 answer for an app that has some; the bump above covers it.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

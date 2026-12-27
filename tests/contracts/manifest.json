@@ -6930,6 +6930,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-placement-a_joining_node_answers_503_not_404_until_its_routes_arrive",
+          "binary": "reliaburger::placement",
+          "test": "a_joining_node_answers_503_not_404_until_its_routes_arrive",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-placement-concurrent_node_kills_and_leader_change_preserve_reserved_capacity",
           "binary": "reliaburger::placement",
           "test": "concurrent_node_kills_and_leader_change_preserve_reserved_capacity",

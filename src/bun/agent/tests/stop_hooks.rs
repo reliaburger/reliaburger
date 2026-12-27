@@ -359,6 +359,30 @@ async fn an_operator_stop_runs_the_pre_stop_command_before_the_signal() {
     );
 }
 
+/// #3216: a second stop of an instance that's already stopped doesn't run
+/// its pre-stop command again. The orchestrator retries a retirement whose
+/// first finish failed (the producer release still waits for the other
+/// nodes), and each retry stopped the app again from the top: the exec in a
+/// container already stopped and sealed logged `pre_stop could not run`.
+/// The stop itself still goes to the runtime, which treats it as done.
+#[tokio::test]
+async fn a_second_stop_of_a_stopped_instance_runs_no_pre_stop() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    expect_complete(&drain_deploy(&mut agent, hooked_web("myapp:v1")).await);
+    let id = InstanceId("default__web-0".into());
+    agent.stop_app("web", "default").await.unwrap();
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::Stopped
+    );
+    let from = grill.calls().len();
+
+    agent.stop_app("web", "default").await.unwrap();
+
+    let operations = operations_on(&grill, &id, from);
+    assert!(!operations.contains(&"exec".to_string()), "{operations:?}");
+}
+
 #[tokio::test]
 async fn an_app_without_pre_stop_is_signalled_without_an_exec() {
     let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
@@ -590,6 +614,26 @@ async fn a_node_shutdown_runs_pre_stop_and_gives_the_app_its_own_grace() {
         took >= Duration::from_secs(2) && took < Duration::from_millis(2500),
         "the app's stop_grace of 2s must be the wait: {took:?}"
     );
+}
+
+/// #3216: the node's shutdown before an OS rollout's reboot stops every
+/// instance it still lists, the last one the drain already stopped among
+/// them. It skips one the runtime reports stopped, but a runc instance
+/// whose retirement sealed its intent can't answer, as here. That one runs
+/// no pre-stop command again.
+#[tokio::test]
+async fn a_node_shutdown_runs_no_pre_stop_in_an_instance_already_stopped() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    expect_complete(&drain_deploy(&mut agent, hooked_web("myapp:v1")).await);
+    let id = InstanceId("default__web-0".into());
+    agent.stop_app("web", "default").await.unwrap();
+    grill.set_state_unavailable_times(&id, 1);
+    let from = grill.calls().len();
+
+    agent.shutdown_all().await;
+
+    let operations = operations_on(&grill, &id, from);
+    assert!(!operations.contains(&"exec".to_string()), "{operations:?}");
 }
 
 #[tokio::test]
