@@ -105,14 +105,14 @@ fetches anything, here and in `relish os list` and `relish os upgrade`.
 ### A CI lab build
 
 To try a change to the image before it's released, take a CI lab build
-instead. The appliance workflow builds both architectures on every change,
-each run signed with the lab key: one key for every lab build, never trusted
+instead. The appliance workflow builds both architectures for each new state
+of a release train and for each pull request into `main`, each run signed with the lab key: one key for every lab build, never trusted
 by a published image. (A run the lab key's secret doesn't reach, such as a
 fork's pull request, signs with a throwaway key of its own, and its job
 summary says so.) For a lab day, start a run
 by hand (Actions → Appliance image → Run workflow, with `publish` left off),
-so its artefacts last a week rather than a day. A pull request's run keeps
-them for a day, so download it the same day:
+so its artefacts last a week rather than a day. A train's or a pull
+request's run keeps them for a day, so download it the same day:
 
 ```sh
 gh run list --workflow appliance.yml --status success

@@ -684,7 +684,7 @@ jobs. What else runs depends on where the change is going:
 | Merge-queue group | Everything but portable macOS; only CI policy and the gate when the group changes nothing but documentation | set by acceptance and the privileged Linux jobs instead of portable macOS, plus any wait for runners |
 | Push to a train | Nothing but CI policy and the gate when the merge queue's run on that commit passed every job at its first attempt; portable Linux too when the train's `Cargo.lock`, `Cargo.toml` or `.cargo/config.toml` differs from `main`'s, to save its cache; everything otherwise | a few minutes; about 25 with portable Linux |
 | Push to `main`, nightly, manual, `build.yml`'s candidate build | Everything | about 45 minutes, plus any wait for macOS runners |
-| [`appliance.yml`](../.github/workflows/appliance.yml), a ready pull request into `main` or a train that changes `image/`, anything in `src/`, `ebpf/`, `build.rs`, `scripts/demo/netboot.sh`, `scripts/release/os_release.py`, `scripts/test-images/mirror.py`, the burger's `Dockerfile`, `Cargo.toml`, `Cargo.lock` or the workflow, since the image carries the PR's own bun, built from all of `src/`, `ebpf/` and `build.rs` ([#2484](https://github.com/reliaburger/reliaburger/issues/2484)); and the weekly publish on `main`, Mondays 04:00 UTC | Builds both appliance images with the PR's bun and relish, runs `image/tests`' unit tests (which `make test-ci-scripts` also runs), then the QEMU tests: boot, netboot install, `relish netboot` install, seeded and claimed pairs, the failover trio (a failover address moved, power-cut and kept, [#2109](https://github.com/reliaburger/reliaburger/issues/2109)), OS update and fallback. Not in the merge queue. A train's gate PR into `main` that touches those paths waits for it: `ci.yml`'s `appliance` job ([`appliance_gate.py`](../scripts/ci/appliance_gate.py)) fails unless the run on the PR's head passed, and the final gate needs that job | 60 to 90 minutes |
+| [`appliance.yml`](../.github/workflows/appliance.yml), a ready pull request into `main` (in practice a train's gate PR), or a push to a `release-*` train (one run per train at a time: a newer push cancels the older run), that changes `image/`, anything in `src/`, `ebpf/`, `build.rs`, `scripts/demo/netboot.sh`, `scripts/release/os_release.py`, `scripts/test-images/mirror.py`, the burger's `Dockerfile`, `Cargo.toml`, `Cargo.lock` or the workflow, since the image carries the PR's own bun, built from all of `src/`, `ebpf/` and `build.rs` ([#2484](https://github.com/reliaburger/reliaburger/issues/2484)); and the weekly publish on `main`, Mondays 04:00 UTC | Builds both appliance images with the commit's own bun and relish, runs `image/tests`' unit tests (which `make test-ci-scripts` also runs), then the QEMU tests: boot, netboot install, `relish netboot` install, seeded and claimed pairs, the failover trio (a failover address moved, power-cut and kept, [#2109](https://github.com/reliaburger/reliaburger/issues/2109)), OS update and fallback. Not in the merge queue, and not on pull requests into a train: each run holds a runner for 60 to 90 minutes, and one per train PR starved the merge queue for hours (27 December 2026), so the train's push builds it instead and catches a break within one merge. A train's gate PR into `main` that touches those paths waits for it: `ci.yml`'s `appliance` job ([`appliance_gate.py`](../scripts/ci/appliance_gate.py)) fails unless the run on the PR's head passed, and the final gate needs that job | 60 to 90 minutes |
 | [`macos-nightly.yml`](../.github/workflows/macos-nightly.yml), nightly and by hand | Portable macOS alone (`make lint-macos`, `make test-macos`, relish's doctests) on the newest `release-*` train with work `main` doesn't have, else `main` | about an hour, plus any wait for a macOS runner |
 
 **macOS only where it adds something**
@@ -738,6 +738,9 @@ policy and lint (when it changes code) and nothing else, whatever its labels;
 `appliance.yml` builds no image for it and `build.yml` builds nothing.
 `ready_for_review` starts a run with the full set for its base, and
 `converted_to_draft` starts a cheap run that cancels the one still going.
+(`appliance.yml` builds for ready pull requests into `main` only; a train's
+PRs get no image whatever their state, and the push after the merge builds
+it.)
 `select-jobs.sh` treats a `0-3-4/` branch the same way: 0.3.4's batch
 branches reach the train through integration PRs, so a PR of their own is a
 mistake and pays for nothing heavy (`appliance.yml` and `build.yml` still
@@ -929,10 +932,15 @@ price is portable Linux on every book or design-doc PR.
 
 What's left is mostly the queue's own settings, which only the maintainer can
 change: building eight groups at once (`max_entries_to_build` in the "release
-trains merge queue" ruleset) meant up to 144 jobs; it builds three since 24
+trains merge queue" ruleset) meant up to 144 jobs; it built three from 24
 November 2026, after a group's jobs waited a median 633 job-minutes for runners
 against 276 running
-([merge queue experiments](qualification/2026-11-24-merge-queue-experiments.md)).
+([merge queue experiments](qualification/2026-11-24-merge-queue-experiments.md)),
+and builds five, grouped by `HEADGREEN`, since 28 December 2026
+(`open_train.py` sets both). The same day the appliance image left the
+train's pull requests: its 60-to-90-minute runs, one per train PR, had held
+runners the queue was waiting for, for hours on 27 December. A train now
+builds it once per pushed state, a newer push cancelling the older run.
 Portable macOS (52 to 57 minutes with a warm cache, 35 to 47 once its lib tests
 built alone, and over 2 hours when its runners ran short) set every group's
 length until it left the queue the same day ([above](#which-jobs-a-pull-request-runs)),

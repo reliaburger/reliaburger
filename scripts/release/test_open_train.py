@@ -4,10 +4,12 @@ import io
 import json
 import unittest
 
-from open_train import GhError, RULESET, main, missing_queue_rules, ruleset_with_train, schedule_only
+from open_train import (GhError, QUEUE_SETTINGS, RULESET, main, missing_queue_rules, ruleset_with_train,
+                        schedule_only)
 
 # The ruleset as `gh api repos/reliaburger/reliaburger/rulesets/25015244`
-# returned it on 24 November 2026, trimmed to the fields that matter.
+# returned it on 24 November 2026, trimmed to the fields that matter, with the
+# merge queue's parameters as they've been since 28 December 2026.
 RULESET_GET = {
     "id": RULESET,
     "name": "release trains merge queue",
@@ -19,7 +21,10 @@ RULESET_GET = {
         "refs/heads/release-1-3-2", "refs/heads/release-1-3-3"]}},
     "rules": [
         {"type": "deletion"},
-        {"type": "merge_queue", "parameters": {"merge_method": "MERGE", "max_entries_to_build": 8}},
+        {"type": "merge_queue", "parameters": {
+            "check_response_timeout_minutes": 360, "grouping_strategy": "HEADGREEN",
+            "max_entries_to_build": 5, "max_entries_to_merge": 8, "merge_method": "MERGE",
+            "min_entries_to_merge": 1, "min_entries_to_merge_wait_minutes": 5}},
         {"type": "required_status_checks", "parameters": {"required_status_checks": [
             {"context": "ignored-test evidence", "integration_id": 15368}]}},
     ],
@@ -59,6 +64,28 @@ class RulesetTests(unittest.TestCase):
 
     def test_a_train_already_named_needs_no_edit(self):
         self.assertIsNone(ruleset_with_train(RULESET_GET, "release-1-3-3"))
+
+    def test_the_queue_builds_five_entries_and_lands_on_a_green_head(self):
+        # 28 December 2026, after the queue starved for runners on the 27th:
+        # ALLGREEN rebuilt every entry behind a failed one.
+        self.assertEqual(QUEUE_SETTINGS, {"grouping_strategy": "HEADGREEN", "max_entries_to_build": 5})
+
+    def test_older_queue_settings_are_brought_up_to_date(self):
+        old = json.loads(json.dumps(RULESET_GET))
+        queue = next(rule for rule in old["rules"] if rule["type"] == "merge_queue")
+        queue["parameters"].update({"grouping_strategy": "ALLGREEN", "max_entries_to_build": 8})
+        for train in ("release-1-3-3", "release-1-3-4"):
+            with self.subTest(train=train):
+                body = ruleset_with_train(old, train)
+                self.assertIsNotNone(body)
+                self.assertEqual(body["rules"], RULESET_GET["rules"])
+        # The fetched copy stays as it was.
+        self.assertEqual(queue["parameters"]["max_entries_to_build"], 8)
+
+    def test_a_ruleset_without_a_merge_queue_is_left_to_the_branch_rules_check(self):
+        bare = json.loads(json.dumps(RULESET_GET))
+        bare["rules"] = [rule for rule in bare["rules"] if rule["type"] != "merge_queue"]
+        self.assertIsNone(ruleset_with_train(bare, "release-1-3-3"))
 
     def test_branch_rules_without_the_queue_are_reported(self):
         self.assertEqual(missing_queue_rules([]), ["merge_queue", "required_status_checks"])

@@ -25,8 +25,8 @@
 # Needs Linux x86_64 with /dev/kvm, password-less sudo, qemu-system-x86, OVMF
 # (/usr/share/OVMF), dnsmasq, zstd, curl, `relish` on root's PATH as well as
 # ours (/usr/local/bin), and asciinema 3 for --record.
-# .github/workflows/appliance.yml runs it on a pull request labelled
-# record-netboot-demo and uploads the recording.
+# .github/workflows/appliance.yml runs it on a pull request into main
+# labelled record-netboot-demo and uploads the recording.
 
 # wait_for and trap call functions by name.
 # shellcheck disable=SC2329
