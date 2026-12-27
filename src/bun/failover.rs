@@ -106,9 +106,7 @@ pub async fn commit(
 ) -> Result<FailoverOutcome, String> {
     let replica = change.replica();
     let term = council.current_term();
-    let recovered = council
-        .read_desired(|state| state.recovered_council.clone())
-        .await;
+    let recovered = council.read_desired(|state| state.recovered_council).await;
     {
         let now = Instant::now();
         let mut contacts = council.writer_contacts().lock().await;

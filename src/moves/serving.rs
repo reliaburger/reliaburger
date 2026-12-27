@@ -294,10 +294,11 @@ pub fn record_switches_owed<'a>(
 /// there yet: the switch-in, or a failover's activation, hasn't finished
 /// (review of #3292, M2). Whatever is at such an app's live path isn't the
 /// app's volume, so the node takes no standby cut of it.
-static NOT_LIVE: LazyLock<Mutex<BTreeMap<String, BTreeSet<(String, String)>>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+type NotLiveApps = BTreeMap<String, BTreeSet<(String, String)>>;
 
-fn not_live_apps() -> std::sync::MutexGuard<'static, BTreeMap<String, BTreeSet<(String, String)>>> {
+static NOT_LIVE: LazyLock<Mutex<NotLiveApps>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn not_live_apps() -> std::sync::MutexGuard<'static, NotLiveApps> {
     // Short synchronous critical sections only, as for `SERVED`.
     NOT_LIVE
         .lock()

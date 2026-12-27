@@ -44,6 +44,9 @@ pub fn receipt_source(cut: &str) -> String {
 /// identities match), will do: it loses less. Runs again after a crash at
 /// any point and finishes the job with the cut it started with; a volume
 /// already switched is left alone. Blocking.
+// Each argument is a separate fact of the failover's order; a struct would
+// only rename them.
+#[allow(clippy::too_many_arguments)]
 pub fn activate(
     volumes_dir: &Path,
     namespace: &str,
