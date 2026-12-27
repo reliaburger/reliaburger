@@ -571,7 +571,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
 
     /// How `id` is stopped: its launch spec's stop policy (#1121), with
     /// `default_grace` where the policy names no grace, then its sidecars
-    /// (#1120).
+    /// (#1120). No pre-stop command for an instance already stopped.
     pub(super) fn instance_stop(
         &self,
         id: &InstanceId,
@@ -582,8 +582,23 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .get_instance(id)
             .and_then(|instance| instance.oci_spec.as_ref())
             .and_then(|spec| spec.stop.as_ref());
-        InstanceStop::for_policy(policy, default_grace)
-            .with_sidecars(self.sidecars.stops_of(id, default_grace))
+        let mut stop = InstanceStop::for_policy(policy, default_grace)
+            .with_sidecars(self.sidecars.stops_of(id, default_grace));
+        // #3216: an instance already `Stopped` had its exit confirmed by an
+        // earlier stop, so there's nothing left to run its pre-stop command
+        // in. A retried retirement (its first finish failed, as a producer
+        // release still waiting for the other nodes does) and the node's
+        // shutdown before an OS rollout's reboot both stop it again, and the
+        // exec failed with `runtime exec admission is sealed`. The stop still
+        // goes to the runtime, which finishes any cleanup and confirms it.
+        let stopped = self
+            .supervisor
+            .get_instance(id)
+            .is_some_and(|instance| instance.state == ContainerState::Stopped);
+        if stopped && stop.pre_stop.take().is_some() {
+            crate::diag!("bun: {id}: already stopped, so its pre_stop doesn't run again");
+        }
+        stop
     }
 
     /// Record a stop whose exits are confirmed and release what it owned.
