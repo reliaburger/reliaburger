@@ -186,11 +186,15 @@ feature_rehearsal_plan() {
 }
 
 # At every settle and heavy check: the rehearsals so far, and the cluster's
-# own list of them.
+# own list of them; at heavy checks, the store's archives of soak-vault
+# (node 1's go there, not to the soak's directory).
 feature_rehearsal_collect() {
-    local directory=$1
+    local directory=$1 kind=$2
     [ ! -f "$evidence/rehearsal/runs.jsonl" ] || cp "$evidence/rehearsal/runs.jsonl" "$directory/rehearsal-runs.jsonl"
     api_get "$(api_node)" /v1/rehearsals > "$directory/rehearsal-list.json" 2> /dev/null || rm -f "$directory/rehearsal-list.json"
+    [ "$kind" = heavy ] || return 0
+    rehearsal_store_env rel --output json snapshot list soak-vault --from "$REHEARSAL_STORE" \
+        > "$directory/rehearsal-store.json" 2> /dev/null || rm -f "$directory/rehearsal-store.json"
 }
 
 feature_rehearsal_teardown() { feature_delete rehearsal soak-vault; }

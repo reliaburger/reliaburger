@@ -108,6 +108,23 @@ class Listed(unittest.TestCase):
         self.assertEqual(len(rehearsal.judge_list({}, {"rehearsals": [marked]}, NOW)), 1)
 
 
+class Store(unittest.TestCase):
+    def test_an_empty_store_fails_once_an_hour_after_the_first_listing(self):
+        state = {}
+        self.assertEqual(rehearsal.judge_store(state, [], NOW), [])
+        self.assertEqual(rehearsal.judge_store(state, [], NOW + 3600), [])
+        found = rehearsal.judge_store(state, [{"manifest": "m", "error": {"code": "manifest_unreadable"}}], NOW + 3601)
+        self.assertEqual([item["check"] for item in found], ["rehearsal-store"])
+        self.assertEqual(rehearsal.judge_store(state, [], NOW + 7200), [])
+        self.assertEqual(rehearsal.gates(dict(state, runs_ok=1), {"schedule": "compressed"}, 0)[0]["verdict"], "FAIL")
+
+    def test_a_readable_archive_passes_and_no_listing_is_no_finding(self):
+        state = {}
+        self.assertEqual(rehearsal.judge_store(state, [{"manifest": "m"}], NOW + 9000), [])
+        self.assertEqual(state["store_archives"], 1)
+        self.assertEqual(rehearsal.judge_store({}, None, NOW), [])
+
+
 class Gates(unittest.TestCase):
     def test_the_lane_is_on_probation_and_owes_a_rehearsal_every_fourth_cycle(self):
         self.assertTrue(rehearsal.PROBATION)

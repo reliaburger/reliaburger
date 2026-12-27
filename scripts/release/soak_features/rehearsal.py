@@ -19,7 +19,10 @@ JSON line in rehearsal-runs.jsonl:
 
 and every settle and heavy check brings rehearsal-list.json (`GET
 /v1/rehearsals`), where a rehearsal still running after its lease ran out
-is abandoned: cleanup never confirmed.
+is abandoned: cleanup never confirmed. Heavy checks also bring
+rehearsal-store.json (`relish snapshot list soak-vault --from STORE`): node
+1's archives go to the bucket, where the core's archive checks don't look,
+so this lane fails a store with no readable archive an hour on.
 
 The schedule is the harness's, not a cron job: the manual's cron example
 needs a relish image and a deployer token in a job, and it runs the same
@@ -40,6 +43,11 @@ WTF_RESOURCES = ("app.soak-vault/default",)
 # upload old when a rehearsal starts. Twice the interval and five minutes is
 # the bound.
 SNAPSHOT_INTERVAL = {"compressed": 120, "full": 900}
+# Node 1 uploads soak-vault's archives to the bucket, not to the soak's
+# directory, so the core's archive checks don't see them: this lane lists
+# the store at every heavy check, and an hour of listings with no readable
+# archive fails, as the core's `snapshot-none` does for a directory.
+STORE_EMPTY_AFTER = 3600
 # A rehearsal record still running this long after its lease ran out is
 # abandoned (src/rehearsal: readers mark it so after 30 s).
 ABANDONED_AFTER = 30
@@ -150,9 +158,29 @@ def judge_list(state, document, now):
     return found
 
 
+def judge_store(state, listing, now):
+    """`relish snapshot list soak-vault --from STORE -o json` at a heavy
+    check: the readable archives in it, and a failure, once, when there has
+    been none for STORE_EMPTY_AFTER since the first listing."""
+    if not isinstance(listing, list):
+        return []
+    readable = [entry for entry in listing if isinstance(entry, dict) and not entry.get("error")]
+    state.setdefault("store_first", now)
+    state["store_archives"] = max(state.get("store_archives", 0), len(readable))
+    if readable or now - state["store_first"] <= STORE_EMPTY_AFTER or state.get("store_reported"):
+        return []
+    state["store_reported"] = True
+    bump(state, "store_empty")
+    return [sustained_check.finding(
+        "rehearsal-store", "fail",
+        f"no readable archive of soak-vault in the store {now - state['store_first']} s after the first listing "
+        f"({len(listing)} unreadable)", "node 1")]
+
+
 def findings(state, snapshot, now, fault_window):
     return (judge_runs(state, sustained_check.read(snapshot, "rehearsal-runs.jsonl"))
-            + judge_list(state, sustained_check.read_json(snapshot, "rehearsal-list.json") or {}, now))
+            + judge_list(state, sustained_check.read_json(snapshot, "rehearsal-list.json") or {}, now)
+            + judge_store(state, sustained_check.read_json(snapshot, "rehearsal-store.json"), now))
 
 
 def wtf_findings(state, entries, now, fault_window):
@@ -181,8 +209,11 @@ def gates(state, metadata, elapsed):
     return [dict(
         feature="Recovery rehearsals",
         check=f"each rehearsal from the newest sealed archive passes, confirms its cleanup, starts from a "
-              f"recovery point under {bound} s old and leaves production alone; none abandoned",
+              f"recovery point under {bound} s old and leaves production alone; none abandoned; node 1's store "
+              f"never an hour without an archive",
         observed=f"{get('runs_ok', 0)} passed, {get('runs_failed', 0)} failed, {get('abandoned', 0)} abandoned; "
-                 f"oldest point {get('point_max', '-')} s, longest {get('took_max_ms', '-')} ms",
-        required=f"≥ {owed}, 0 failed, 0 abandoned",
-        verdict="PASS" if get("runs_ok", 0) >= owed and not get("runs_failed") and not get("abandoned") else "FAIL")]
+                 f"oldest point {get('point_max', '-')} s, longest {get('took_max_ms', '-')} ms; "
+                 f"up to {get('store_archives', '-')} archives in the store",
+        required=f"≥ {owed}, 0 failed, 0 abandoned, store not empty",
+        verdict="PASS" if get("runs_ok", 0) >= owed and not get("runs_failed") and not get("abandoned")
+        and not get("store_empty") else "FAIL")]
