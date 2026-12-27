@@ -3565,6 +3565,35 @@ delete till`, so the next step's lost node has nothing on it that waits for
 its disk. Delete keeps the volume, as it always does, and `relish wtf`
 names it as a volume no app claims.
 
+### What `wtf` said about a move
+
+The 0.4.1 Wyse lab ran a cold move of a sized volume and asked `relish wtf`
+halfway through. It warned `app mv-sized runs 0 of 1 replicas`. True: a cold
+move stops the replica before it copies the volume. But nothing in the
+finding said so, and an operator who hadn't started the move would read an
+outage (#3214).
+
+`wtf` didn't know about moves at all. It now reads `GET /v1/moves` beside
+everything else it collects, the same list `relish move status` prints, and
+the `under-replicated` check asks whether moves in flight explain the
+shortfall. "In flight" means the source has been told to stop the replica
+(`source_told_to_stop`) and the move hasn't ended (`is_finished`): a move
+still `requested` leaves the replica running, so it explains nothing. When
+they cover the whole of it, the title names the first one and what it's
+doing, and the next step points at the move:
+
+```text
+app mv-sized/default runs 0 of 1 replicas: move m2 is copying its volume to wyse-2 (`relish move status m2`)
+```
+
+Covering the whole shortfall is the same rule the forced-drain cause learned
+from review: a move doesn't excuse a second replica that's crash-looping. We
+kept it a warning rather than an OK row. The app really is short, and a
+move that stops making progress is cancelled or held for recovery by the
+leader within its deadline, after which the plain warning is the right one. The moves are
+context, not a check of their own, so a credential that can't read them
+leaves the finding as it was and adds no UNKNOWN row.
+
 ### Loose ends from the review
 
 The review left four smaller holes open, and they went into one issue
