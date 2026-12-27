@@ -711,7 +711,7 @@ pub(super) async fn events_handler(
         // its token is revoked or expires (#2399).
         return crate::sesame::auth::end_with_credential(
             Sse::new(stream)
-                .keep_alive(axum::response::sse::KeepAlive::default())
+                .keep_alive(axum::response::sse::KeepAlive::new().interval(EVENT_KEEP_ALIVE))
                 .into_response(),
             watch.map(|extension| extension.0),
             crate::sesame::auth::credential_ended_warning(),
@@ -877,7 +877,7 @@ async fn relay_peer_events(
             let events = events.clone();
             let name = node.clone();
             let feed = tokio::spawn(async move {
-                let _ = relay_one_peer_feed(request, &name, &events).await;
+                let _ = relay_one_peer_feed(request, &name, &events, EVENT_FEED_IDLE).await;
             });
             feeds.insert(node, feed.abort_handle());
         }
@@ -891,12 +891,29 @@ async fn relay_peer_events(
     }
 }
 
+/// How often a followed event stream carries a keep-alive comment when it has
+/// no event to send. The manual promises it to controllers, so a client can
+/// tell a quiet stream from a dead one (#3220).
+const EVENT_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long a member's event feed may stay silent, keep-alives included,
+/// before it counts as dead: three keep-alives missed.
+const EVENT_FEED_IDLE: std::time::Duration =
+    std::time::Duration::from_secs(3 * EVENT_KEEP_ALIVE.as_secs());
+
 /// Read one member's SSE feed of new events into `events`, each with
 /// `node` as its recorder, and as its node when the member named none.
+///
+/// The feed ends with an error once nothing, not even a keep-alive, has
+/// arrived for `idle`. A member that died without closing the connection
+/// (a power cut, a frozen VM) never ends it otherwise: TCP only notices a
+/// dead peer when it sends, and a reader never does. [`relay_peer_events`]
+/// opens a finished feed again on its next pass (#3220).
 async fn relay_one_peer_feed(
     request: reqwest::RequestBuilder,
     node: &str,
     events: &mpsc::Sender<crate::bun::events::ClusterEvent>,
+    idle: std::time::Duration,
 ) -> Result<(), String> {
     let response = tokio::time::timeout(std::time::Duration::from_secs(5), request.send())
         .await
@@ -910,7 +927,16 @@ async fn relay_one_peer_feed(
     }
     let mut decoder = crate::ketchup::sse::SseDecoder::default();
     let mut body = response.bytes_stream();
-    while let Some(chunk) = body.next().await {
+    loop {
+        let Ok(next) = tokio::time::timeout(idle, body.next()).await else {
+            return Err(format!(
+                "node {node}: event feed silent for {}s",
+                idle.as_secs_f64()
+            ));
+        };
+        let Some(chunk) = next else {
+            return Ok(());
+        };
         let chunk = chunk.map_err(|error| format!("node {node}: event feed broke: {error}"))?;
         for frame in decoder.push(&chunk) {
             let Ok(mut event) =
@@ -925,7 +951,6 @@ async fn relay_one_peer_feed(
             }
         }
     }
-    Ok(())
 }
 
 /// Upgrade an authenticated request to the live event stream.
@@ -1070,5 +1095,102 @@ pub(super) async fn status_app_handler(
             }
         }
         Err(response) => response,
+    }
+}
+
+#[cfg(test)]
+mod event_feed_tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::sync::mpsc;
+
+    use super::relay_one_peer_feed;
+
+    /// A peer that answers a feed's request with its headers and then never
+    /// sends another byte, as a node that died without closing its
+    /// connections does (#3220). Returns its address.
+    async fn silent_peer() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                      transfer-encoding: chunked\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            // Hold the connection open, silent, for longer than any test.
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            drop(socket);
+        });
+        address
+    }
+
+    /// #3220: a member's feed only reopens once it ends, and a member that
+    /// died without closing the connection never ended it, so the stream
+    /// went deaf to that member for good. A feed silent past its bound ends,
+    /// keep-alives included, so the next refresh opens it again.
+    #[tokio::test]
+    async fn a_peer_feed_that_falls_silent_ends_so_it_can_be_reopened() {
+        let address = silent_peer().await;
+        let request = crate::http_client::builder()
+            .build()
+            .unwrap()
+            .get(format!("http://{address}/v1/events"));
+        let (events, _receiver) = mpsc::channel(4);
+        let ended = tokio::time::timeout(
+            Duration::from_secs(10),
+            relay_one_peer_feed(request, "peer", &events, Duration::from_millis(300)),
+        )
+        .await
+        .expect("a silent feed must end once it's been silent past its bound");
+        let error = ended.expect_err("a silent feed ends with an error naming it");
+        assert!(
+            error.contains("node peer") && error.contains("silent"),
+            "{error}"
+        );
+    }
+
+    /// A feed that carries only keep-alive comments is alive: each one
+    /// resets the bound, and none is an event.
+    #[tokio::test]
+    async fn keep_alive_comments_keep_a_peer_feed_open() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n")
+                .await
+                .unwrap();
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if socket.write_all(b":\n\n").await.is_err() {
+                    return;
+                }
+            }
+        });
+        let request = crate::http_client::builder()
+            .build()
+            .unwrap()
+            .get(format!("http://{address}/v1/events"));
+        let (events, mut receiver) = mpsc::channel(4);
+        let ended = tokio::time::timeout(
+            Duration::from_secs(10),
+            relay_one_peer_feed(request, "peer", &events, Duration::from_millis(300)),
+        )
+        .await
+        .expect("the feed ends when the peer closes it");
+        // Ten comments 100 ms apart outlast the 300 ms bound only if each
+        // one resets it; the peer then closes the feed, which is no error.
+        assert_eq!(ended, Ok(()));
+        assert!(receiver.try_recv().is_err(), "a comment isn't an event");
     }
 }
