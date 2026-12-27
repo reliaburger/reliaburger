@@ -969,6 +969,13 @@ After activation:
   would be without a move (a volume app waits for the node that holds its
   data, as it always does).
 
+The thirty seconds count from when gossip first called the node dead, as the
+node running the leader saw it, not from when the move started: a move
+that names a node already dead for that long (one you start after the node
+died, or one already under way when it did) is cancelled or released at
+once. A node the leader's Bun has never seen alive, such as one lost before
+a council recovery, counts as dead from the moment that Bun started.
+
 A replica with a managed volume carries it: once the source has stopped,
 the target copies the volume from the source over the cluster's node
 certificates, checks every file against the source's digest, and only then
