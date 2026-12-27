@@ -646,16 +646,16 @@ pub trait Grill: Send + Sync {
         std::future::ready(Ok(None))
     }
 
-    /// Extend a running instance's writer lease (#2114) to `expires_ns` on
-    /// the boot clock. Returns the expiry its workload owner now holds,
+    /// Extend a running instance's writer lease (#2114) to `lease`'s expiry
+    /// on the boot clock, for the epoch the instance runs at. Returns the expiry its workload owner now holds,
     /// which never moves earlier. A runtime whose owner can't enforce a
     /// lease refuses.
     fn renew_writer_lease(
         &self,
         instance: &InstanceId,
-        expires_ns: u64,
+        lease: crate::moves::writer_lease::WriterLease,
     ) -> impl std::future::Future<Output = Result<u64, GrillError>> + Send {
-        let _ = expires_ns;
+        let _ = lease;
         std::future::ready(Err(GrillError::WriterLease {
             instance: instance.clone(),
             reason: "this runtime can't enforce a writer lease".into(),
@@ -1112,16 +1112,16 @@ impl Grill for AnyGrill {
     async fn renew_writer_lease(
         &self,
         instance: &InstanceId,
-        expires_ns: u64,
+        lease: crate::moves::writer_lease::WriterLease,
     ) -> Result<u64, GrillError> {
         match self {
-            AnyGrill::Process(g) => g.renew_writer_lease(instance, expires_ns).await,
+            AnyGrill::Process(g) => g.renew_writer_lease(instance, lease).await,
             #[cfg(target_os = "linux")]
-            AnyGrill::Runc(g) => g.renew_writer_lease(instance, expires_ns).await,
+            AnyGrill::Runc(g) => g.renew_writer_lease(instance, lease).await,
             #[cfg(target_os = "linux")]
-            AnyGrill::Mixed(g) => g.renew_writer_lease(instance, expires_ns).await,
+            AnyGrill::Mixed(g) => g.renew_writer_lease(instance, lease).await,
             #[cfg(target_os = "macos")]
-            AnyGrill::Apple(g) => g.renew_writer_lease(instance, expires_ns).await,
+            AnyGrill::Apple(g) => g.renew_writer_lease(instance, lease).await,
         }
     }
 

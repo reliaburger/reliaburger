@@ -4653,10 +4653,13 @@ fn spawn_placement_reconciler_with_io_timeout(
             // the writer lease's renewals (#2114). Only a leader's answer
             // places them: a fresh Bun renews and starts nothing protected
             // from its checkpoint alone.
-            crate::moves::writer_lease::book().place(&writer_lease_placements(
-                &assignments,
-                crate::moves::writer_lease::standby_protected,
-            ));
+            crate::moves::writer_lease::book().place(
+                &writer_lease_placements(
+                    &assignments,
+                    crate::moves::writer_lease::standby_protected,
+                ),
+                crate::onion::lease::boot_clock_ns(),
+            );
 
             // Placements already gone from this node retire before anything
             // deploys: that costs no availability, and a deploy may take
@@ -6298,7 +6301,7 @@ mod tests {
             app: crate::meat::types::AppId::new("db", "default"),
             ordinal: 0,
         };
-        book.place(&std::collections::BTreeMap::from([(replica.clone(), 0)]));
+        book.place(&std::collections::BTreeMap::from([(replica.clone(), 0)]), 0);
         assert!(awaits_writer_lease(&book, &db, |_| true, 0).is_some());
         book.grant(&replica, 0, 0);
         assert_eq!(awaits_writer_lease(&book, &db, |_| true, 0), None);

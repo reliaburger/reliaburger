@@ -20,7 +20,7 @@ use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 
 use crate::file_lock::{FileLock, FileLockError};
-use crate::moves::writer_lease::{OwnerLease, OwnerVerdict};
+use crate::moves::writer_lease::{OwnerLease, OwnerVerdict, WriterLease};
 use crate::onion::lease::boot_clock_ns;
 
 pub(crate) mod exec;
@@ -337,7 +337,7 @@ fn owner_executable() -> io::Result<PathBuf> {
 pub fn launch_detached_owner(
     directory: &Path,
     generation: &str,
-    writer_lease_ns: Option<u64>,
+    writer_lease: Option<WriterLease>,
 ) -> io::Result<()> {
     let mut owner = Command::new(owner_executable()?);
     owner
@@ -347,8 +347,8 @@ pub fn launch_detached_owner(
         .arg(generation);
     // The lease travels on the command line, never in the record: it is
     // measured on this boot's clock and must die with the boot (#2114).
-    if let Some(expires_ns) = writer_lease_ns {
-        owner.arg("--writer-lease-ns").arg(expires_ns.to_string());
+    if let Some(lease) = writer_lease {
+        owner.args(lease_arguments(lease));
     }
     let _child = owner
         .process_group(0)
@@ -367,13 +367,13 @@ pub fn launch_detached_owner(
 /// before launching.
 ///
 /// A workload whose spec runs under a writer lease (#2114) starts only with
-/// `writer_lease_ns`, the lease's expiry on this boot's clock, and only if
-/// that leaves time to run; the owner then stops it before the lease runs
+/// `writer_lease`, the lease's epoch and its expiry on this boot's clock,
+/// and only if that leaves time to run; the owner then stops it before the lease runs
 /// out unless Bun extends it.
 pub fn run_owner_generation(
     directory: &Path,
     generation: &str,
-    writer_lease_ns: Option<u64>,
+    writer_lease: Option<WriterLease>,
 ) -> io::Result<()> {
     let lock = lock_owner(directory)?;
     let mut record = load(directory)?;
@@ -389,8 +389,19 @@ pub fn run_owner_generation(
         directory,
         &mut record,
         lock,
-        writer_lease_ns.map(OwnerLease::new),
+        writer_lease.map(OwnerLease::new),
     )
+}
+
+/// The owner's command-line arguments for a workload under `lease`: never
+/// its record, which is on disk, and a lease must die with the boot.
+pub(crate) fn lease_arguments(lease: WriterLease) -> [String; 4] {
+    [
+        "--writer-lease-epoch".into(),
+        lease.epoch.to_string(),
+        "--writer-lease-ns".into(),
+        lease.expires_ns.to_string(),
+    ]
 }
 
 /// Take the owner lock, which a live owner holds for its whole life.
@@ -506,6 +517,9 @@ fn run_locked_owner(
         }
     } else {
         gate.process_group(0);
+    }
+    if lease.is_some() {
+        die_with_owner(&mut gate);
     }
     let child = gate.spawn()?;
     // The command holds the gate's end of the channel and its stdio now.
@@ -648,6 +662,43 @@ fn run_locked_owner(
         wait_for_any(&sources, wait)?;
     }
 }
+
+/// Have the kernel SIGKILL a workload under a writer lease when its owner
+/// dies (#2114): an owner the OOM killer took can no longer stop it before
+/// the lease runs out, and nothing else would. Linux's parent-death signal
+/// survives the gate's `exec`. A container's launcher is `runc run`, so
+/// there it kills runc, not the container, which outlives it.
+#[cfg(target_os = "linux")]
+fn die_with_owner(gate: &mut Command) {
+    let owner = nix::unistd::getpid();
+    // SAFETY: the closure runs in the forked child before `exec` and calls
+    // only `prctl` and `getppid`, which are async-signal-safe and allocate
+    // nothing; `last_os_error` only reads errno.
+    unsafe {
+        gate.pre_exec(move || {
+            if nix::libc::prctl(
+                nix::libc::PR_SET_PDEATHSIG,
+                nix::libc::SIGKILL as nix::libc::c_ulong,
+                0,
+                0,
+                0,
+            ) == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // The owner died before the signal was armed: run nothing.
+            if nix::libc::getppid() != owner.as_raw() {
+                return Err(io::Error::other("the workload owner has gone"));
+            }
+            Ok(())
+        });
+    }
+}
+
+/// macOS has no parent-death signal; the lease there rests on the owner
+/// alone.
+#[cfg(not(target_os = "linux"))]
+fn die_with_owner(_gate: &mut Command) {}
 
 /// Why a workload can't start under the lease it was handed, if it can't.
 fn lease_refusal(required: bool, lease: Option<OwnerLease>, now_ns: u64) -> Option<String> {
@@ -1286,6 +1337,9 @@ struct Request {
     /// For `lease`: the new expiry on this boot's clock (#2114).
     #[serde(default)]
     expires_ns: Option<u64>,
+    /// For `lease`: the epoch the grant is for (#2114).
+    #[serde(default)]
+    epoch: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1491,9 +1545,13 @@ fn answer_lease(lease: &mut Option<OwnerLease>, request: &Request) -> serde_json
             held.revoke();
             serde_json::json!({"expires_ns": 0})
         }
-        _ => match request.expires_ns {
-            Some(expires_ns) => serde_json::json!({"expires_ns": held.extend(expires_ns)}),
-            None => serde_json::json!({"error": "a lease request names its expiry"}),
+        _ => match (request.epoch, request.expires_ns) {
+            (Some(epoch), Some(expires_ns)) => match held.extend(WriterLease { epoch, expires_ns })
+            {
+                Ok(expires_ns) => serde_json::json!({"expires_ns": expires_ns}),
+                Err(error) => serde_json::json!({"error": error.to_string()}),
+            },
+            _ => serde_json::json!({"error": "a lease request names its epoch and expiry"}),
         },
     }
 }

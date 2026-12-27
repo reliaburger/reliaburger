@@ -176,14 +176,14 @@ impl ClaimedCommandExecutor {
     }
 
     /// [`start_role`](Self::start_role), for a launcher whose workload runs
-    /// under a writer lease that runs out at `writer_lease_ns` (#2114).
+    /// under `writer_lease` (#2114).
     pub async fn start_role_leased(
         &self,
         role: RuntimeRole,
         program: &Path,
         arguments: &[String],
         environment: &BTreeMap<String, String>,
-        writer_lease_ns: Option<u64>,
+        writer_lease: Option<crate::moves::writer_lease::WriterLease>,
     ) -> io::Result<()> {
         if self.cleanup {
             return Err(io::Error::other(
@@ -205,7 +205,7 @@ impl ClaimedCommandExecutor {
             let current = guard.take().ok_or_else(unavailable)?;
             *guard = Some(
                 current
-                    .start_role_leased(role, &program, &arguments, &environment, writer_lease_ns)
+                    .start_role_leased(role, &program, &arguments, &environment, writer_lease)
                     .await?,
             );
             Ok(())
@@ -215,19 +215,19 @@ impl ClaimedCommandExecutor {
     }
 
     /// Observe the exact durable role binding without signalling recovered PIDs.
-    /// Extend the writer lease of `role`'s running command to `expires_ns`,
-    /// or end it now when `expires_ns` is `None` (#2114). Returns the expiry
+    /// Extend the writer lease of `role`'s running command to `lease`, or
+    /// end it now when `lease` is `None` (#2114). Returns the expiry
     /// its owner holds.
     pub async fn role_writer_lease(
         &self,
         role: RuntimeRole,
-        expires_ns: Option<u64>,
+        lease: Option<crate::moves::writer_lease::WriterLease>,
     ) -> io::Result<u64> {
         let guard = self.commands.lock().await;
         guard
             .as_ref()
             .ok_or_else(unavailable)?
-            .role_writer_lease(role, expires_ns)
+            .role_writer_lease(role, lease)
             .await
     }
 

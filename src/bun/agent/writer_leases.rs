@@ -31,10 +31,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 let push = push.clone();
                 tokio::spawn(async move {
                     let result = match push {
-                        LeasePush::Extend { expires_ns, .. } => grill
-                            .renew_writer_lease(&instance, expires_ns)
-                            .await
-                            .map(|_| ()),
+                        LeasePush::Extend { lease, .. } => {
+                            grill.renew_writer_lease(&instance, lease).await.map(|_| ())
+                        }
                         LeasePush::Revoke { .. } => {
                             crate::diag!(
                                 "writer lease: the leader no longer grants {instance}; its owner \

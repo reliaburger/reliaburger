@@ -164,29 +164,50 @@ pub enum OwnerVerdict {
 }
 
 /// The workload owner's half of the lease: an expiry on this boot's clock
-/// that only ever moves later, until it's revoked.
+/// for the one ownership epoch the workload was started at, which only ever
+/// moves later, until it's revoked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OwnerLease {
+    epoch: u64,
     expires_ns: u64,
     revoked: bool,
 }
 
+/// A grant for another epoch than the one the owner's workload runs at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("this workload runs at epoch {held}, and the lease is for epoch {offered}")]
+pub struct WrongEpoch {
+    /// The epoch the workload was started at.
+    pub held: u64,
+    /// The epoch the extension named.
+    pub offered: u64,
+}
+
 impl OwnerLease {
-    /// A lease that runs out at `expires_ns` on the boot clock.
-    pub fn new(expires_ns: u64) -> Self {
+    /// The lease a workload starts under.
+    pub fn new(lease: WriterLease) -> Self {
         Self {
-            expires_ns,
+            epoch: lease.epoch,
+            expires_ns: lease.expires_ns,
             revoked: false,
         }
     }
 
-    /// Extend the lease to `expires_ns`, never shortening it, and never
-    /// after a revocation. Returns the expiry now held.
-    pub fn extend(&mut self, expires_ns: u64) -> u64 {
-        if !self.revoked {
-            self.expires_ns = self.expires_ns.max(expires_ns);
+    /// Extend the lease to `lease.expires_ns`, never shortening it, never
+    /// after a revocation, and only for the epoch the workload runs at: a
+    /// grant at another epoch is for another instance of the replica.
+    /// Returns the expiry now held.
+    pub fn extend(&mut self, lease: WriterLease) -> Result<u64, WrongEpoch> {
+        if lease.epoch != self.epoch {
+            return Err(WrongEpoch {
+                held: self.epoch,
+                offered: lease.epoch,
+            });
         }
-        self.expires_ns
+        if !self.revoked {
+            self.expires_ns = self.expires_ns.max(lease.expires_ns);
+        }
+        Ok(self.expires_ns)
     }
 
     /// End the lease now, for good: the leader said this node no longer
@@ -290,27 +311,42 @@ pub enum WriterRefusal {
     /// The leader is committing a failover of the app.
     #[error("the app is failing over")]
     FailingOver,
+    /// A failover has handed the replica to another node at a newer epoch:
+    /// the node that asked is the old home.
+    #[error("the replica failed over at epoch {current}; this node asked at {asked}")]
+    FailedOver {
+        /// The epoch the node asked at.
+        asked: u64,
+        /// The epoch the failover handed the replica on at.
+        current: u64,
+    },
 }
 
 impl WriterRefusal {
-    /// Whether the refusal means the node must stop the replica now: the
-    /// council has it elsewhere, at another epoch, or is failing it over.
-    /// An app that no longer has a standby needs no lease, so that refusal
-    /// stops nothing.
+    /// Whether the refusal means the node must kill the replica now: only
+    /// a failover, committing or committed, does. Then the standby is
+    /// about to write, or already writes, and every second the old home
+    /// runs is a second of writes the failover loses. Any other refusal
+    /// (the replica scaled in, rescheduled or moved by a planned move)
+    /// leaves the reconciler to stop it with its full grace, and the lease
+    /// nobody renews bounds how long that can take.
     pub fn revokes(&self) -> bool {
-        !matches!(self, WriterRefusal::NotProtected)
+        matches!(
+            self,
+            WriterRefusal::FailingOver | WriterRefusal::FailedOver { .. }
+        )
     }
 }
 
 /// What a node's workload owners must be told after a renewal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeasePush {
-    /// Extend the running replica's lease to `expires_ns`.
+    /// Extend the running replica's lease, at its epoch.
     Extend {
         /// The replica.
         replica: Replica,
-        /// The new expiry on the boot clock.
-        expires_ns: u64,
+        /// The epoch and the new expiry on the boot clock.
+        lease: WriterLease,
     },
     /// End the running replica's lease now: its owner kills it.
     Revoke {
@@ -328,6 +364,10 @@ pub struct PlacementView {
     pub epoch: u64,
     /// Its app has a standby.
     pub protected: bool,
+    /// The epoch the latest failover handed the replica to its home at,
+    /// if a failover has. Part (b) of group 4 records it; until then it's
+    /// always `None`.
+    pub failed_over_at: Option<u64>,
 }
 
 /// Whether the leader, having just proved it leads, may grant `node` a
@@ -340,6 +380,16 @@ pub fn grant_decision(
 ) -> Result<(), WriterRefusal> {
     if !view.protected {
         return Err(WriterRefusal::NotProtected);
+    }
+    // Before the placement check: the old home of a failover isn't placed
+    // any more either, and its refusal is the one that must kill at once.
+    if let Some(current) = view.failed_over_at
+        && asked_epoch < current
+    {
+        return Err(WriterRefusal::FailedOver {
+            asked: asked_epoch,
+            current,
+        });
     }
     if view.home.as_ref() != Some(node) {
         return Err(WriterRefusal::NotPlacedHere);
@@ -384,6 +434,37 @@ pub fn answer_renewal(
     answer
 }
 
+/// The leader's whole answer to a renewal, under the contacts lock.
+///
+/// `read` reads where the council places each replica asked for, and runs
+/// while this holds `contacts`: a failover holds the same lock from
+/// [`WriterContacts::try_begin_failover`] to
+/// [`WriterContacts::finish_failover`], so the placement read here is
+/// either from before the failover began, and the grant it leads to resets
+/// the silence the failover waits for, or from after it was applied. A read
+/// before the lock could see the old placement, wait while a failover
+/// commits, and then grant the old home a minute past its failover.
+pub async fn renew_locked<F, Fut>(
+    contacts: &tokio::sync::Mutex<WriterContacts>,
+    term: u64,
+    node: &NodeId,
+    asked: &[ReplicaGrant],
+    read: F,
+) -> WriterRenewAnswer
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Vec<PlacementView>>,
+{
+    let mut contacts = contacts.lock().await;
+    contacts.observe_term(term, Instant::now());
+    let views = read().await;
+    let paired: Vec<(ReplicaGrant, PlacementView)> = asked.iter().cloned().zip(views).collect();
+    // After the read: a grant is recorded no earlier than the placement it
+    // rests on was known, which can only make the failover wait longer.
+    let now = Instant::now();
+    answer_renewal(&paired, node, &mut contacts, now)
+}
+
 /// Where the council places `replica`, and whether its app has a standby,
 /// in committed state.
 pub fn placement_view(
@@ -403,6 +484,9 @@ pub fn placement_view(
             .apps
             .get(&replica.app)
             .is_some_and(standby_protected),
+        // TODO(#2114): the failover's epoch, from its move record, once
+        // part (b) writes failovers.
+        failed_over_at: None,
     }
 }
 
@@ -416,6 +500,28 @@ pub fn placement_view(
 pub fn standby_protected(spec: &AppSpec) -> bool {
     let _ = spec;
     false
+}
+
+/// Why an app with a standby can't run as declared, if it can't: its
+/// writer lease fences only the main container (#2114), and every init
+/// container and sidecar mounts the same volumes, so each would be a
+/// writer nothing stops. Refused at apply time until each can run under the
+/// lease too.
+pub fn unfenced_containers(spec: &AppSpec) -> Option<String> {
+    let mut unfenced = Vec::new();
+    if !spec.init.is_empty() {
+        unfenced.push(format!("{} init container(s)", spec.init.len()));
+    }
+    if !spec.sidecar.is_empty() {
+        unfenced.push(format!("{} sidecar(s)", spec.sidecar.len()));
+    }
+    (!unfenced.is_empty()).then(|| {
+        format!(
+            "an app with a standby can't have {}: they mount its volumes, and its writer lease \
+             stops only the app's own container",
+            unfenced.join(" or ")
+        )
+    })
 }
 
 /// The leader's memory of the writer leases it granted, this term, and of
@@ -470,14 +576,29 @@ impl WriterContacts {
             .map_or(Duration::ZERO, |last| now.saturating_duration_since(last))
     }
 
-    /// Refuse renewals of `replica` until its failover has an outcome.
-    /// Part (b) of group 4 calls this before it writes the failover.
-    pub fn begin_failover(&mut self, replica: &Replica) {
+    /// Start committing a failover of `replica`, if it has been silent for
+    /// at least `bound` at `now`, and refuse its renewals from here until
+    /// [`finish_failover`](Self::finish_failover). Returns whether the
+    /// failover may go ahead.
+    ///
+    /// The check and the refusal happen in one call, under the lock the
+    /// renewal handler holds for its whole answer ([`renew_locked`]), so a
+    /// grant can't land between the leader deciding the home is silent and
+    /// the leader starting to refuse it. Part (b) of group 4 must hold this
+    /// order: `try_begin_failover`, then write the failover and wait until
+    /// this node has applied it, then `finish_failover`. A renewal that
+    /// takes the lock after that reads the placement after the failover.
+    pub fn try_begin_failover(&mut self, replica: &Replica, now: Instant, bound: Duration) -> bool {
+        if self.committing.contains(replica) || self.silence(replica, now) < bound {
+            return false;
+        }
         self.committing.insert(replica.clone());
+        true
     }
 
-    /// The failover of `replica` committed or was refused at `now`. Its
-    /// silence counts from now: the new home has been granted nothing yet.
+    /// The failover of `replica` committed, and this node has applied it,
+    /// or it was refused, at `now`. Its silence counts from now: the new
+    /// home has been granted nothing yet.
     pub fn finish_failover(&mut self, replica: &Replica, now: Instant) {
         self.committing.remove(replica);
         self.granted.record(replica.clone(), now);
@@ -530,21 +651,26 @@ pub enum StartRefusal {
     },
 }
 
-/// One protected replica placed on this node, and its lease.
+/// One protected replica this node renews, and its lease.
 #[derive(Debug, Clone, Copy)]
 struct BookEntry {
     epoch: u64,
     lease: Option<WriterLease>,
+    /// The council places it here. `false` for a replica the placement
+    /// poll has just taken away while its lease still runs: Bun asks for it
+    /// once more, so that a failover's refusal still reaches its owner.
+    placed: bool,
 }
 
 /// Bun's copy of its writer leases, in memory, for this Bun process.
 ///
 /// The placement reconciler says which protected replicas the council
-/// places here ([`LeaseBook::place`]), the renewal loop applies grants
-/// ([`LeaseBook::grant`]), and every start of a protected replica asks for
-/// a lease to start under ([`LeaseBook::start_lease`]). A fresh Bun knows
-/// nothing, so it starts nothing protected until the council has placed
-/// the replica and granted it: never from a checkpoint alone.
+/// places here ([`LeaseBook::place`]), the renewal loop applies the
+/// leader's answers ([`LeaseBook::apply`]), and every start of a protected
+/// replica asks for a lease to start under ([`LeaseBook::start_lease`]). A
+/// fresh Bun knows nothing, so it starts nothing protected until the
+/// council has placed the replica and granted it: never from a checkpoint
+/// alone.
 #[derive(Debug, Default)]
 pub struct LeaseBook {
     entries: Mutex<BTreeMap<Replica, BookEntry>>,
@@ -553,31 +679,46 @@ pub struct LeaseBook {
 impl LeaseBook {
     fn entries(&self) -> std::sync::MutexGuard<'_, BTreeMap<Replica, BookEntry>> {
         // A panic while holding this lock leaves the map whole: every
-        // change is one insert or remove.
+        // change is one insert, update or remove.
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The protected replicas the council places here now, at their
-    /// epochs. A replica no longer placed here is forgotten, and one placed
-    /// at a newer epoch starts again with no lease.
-    pub fn place(&self, placed: &BTreeMap<Replica, u64>) {
+    /// epochs, as of boot-clock time `now_ns`.
+    ///
+    /// A replica placed at a newer epoch starts again with no lease; an
+    /// older epoch than the one held is a stale answer and changes nothing.
+    /// A replica no longer placed here, whose lease still runs, stays in
+    /// the next renewal, unplaced: the placement poll can beat the renewal
+    /// to the news of a failover, and the failover's refusal is what kills
+    /// the old home at once (#3251). It goes once an answer names it, or
+    /// once its lease has run out.
+    pub fn place(&self, placed: &BTreeMap<Replica, u64>, now_ns: u64) {
         let mut entries = self.entries();
-        entries.retain(|replica, _| placed.contains_key(replica));
+        entries.retain(|replica, entry| {
+            if placed.contains_key(replica) {
+                return true;
+            }
+            entry.placed = false;
+            entry.lease.is_some_and(|lease| now_ns < lease.expires_ns)
+        });
         for (replica, epoch) in placed {
-            let entry = entries.entry(replica.clone()).or_insert(BookEntry {
+            let fresh = BookEntry {
                 epoch: *epoch,
                 lease: None,
-            });
-            if entry.epoch != *epoch {
-                *entry = BookEntry {
-                    epoch: *epoch,
-                    lease: None,
-                };
+                placed: true,
+            };
+            let entry = entries.entry(replica.clone()).or_insert(fresh);
+            if *epoch > entry.epoch {
+                *entry = fresh;
+            } else if *epoch == entry.epoch {
+                entry.placed = true;
             }
         }
     }
 
-    /// The replicas to renew, at the epochs they're placed at.
+    /// The replicas to renew, at the epochs they were placed at: every one
+    /// placed here, and every one just taken away whose lease still runs.
     pub fn renewals(&self) -> Vec<ReplicaGrant> {
         self.entries()
             .iter()
@@ -588,30 +729,34 @@ impl LeaseBook {
             .collect()
     }
 
-    /// Whether every protected replica here holds a lease valid at `now_ns`.
+    /// Whether every protected replica placed here holds a lease valid at
+    /// `now_ns`.
     pub fn all_leased(&self, now_ns: u64) -> bool {
-        self.entries().values().all(|entry| {
-            entry
-                .lease
-                .is_some_and(|lease| lease.allows(entry.epoch, now_ns, STOP_BUDGET))
-        })
+        self.entries()
+            .values()
+            .filter(|entry| entry.placed)
+            .all(|entry| {
+                entry
+                    .lease
+                    .is_some_and(|lease| lease.allows(entry.epoch, now_ns, STOP_BUDGET))
+            })
     }
 
-    /// Apply a grant for a renewal sent at `sent_ns`. Returns the lease's
-    /// expiry if the grant is for the epoch the replica is placed at here.
-    pub fn grant(&self, replica: &Replica, epoch: u64, sent_ns: u64) -> Option<u64> {
+    /// Apply a grant for a renewal sent at `sent_ns`. Returns the lease if
+    /// the grant is for a replica placed here, at its epoch.
+    pub fn grant(&self, replica: &Replica, epoch: u64, sent_ns: u64) -> Option<WriterLease> {
         let mut entries = self.entries();
         let entry = entries.get_mut(replica)?;
-        if entry.epoch != epoch {
+        if !entry.placed || entry.epoch != epoch {
             return None;
         }
         let lease = WriterLease::grant(entry.lease, epoch, sent_ns, LEASE);
         entry.lease = Some(lease);
-        Some(lease.expires_ns)
+        Some(lease)
     }
 
-    /// Drop `replica`'s lease: the leader said this node doesn't hold it.
-    /// It stays placed, so a later grant at its epoch can lease it again.
+    /// Drop `replica`'s lease: the leader said it's failing over. It stays
+    /// placed if it was, so a later grant at its epoch can lease it again.
     pub fn revoke(&self, replica: &Replica) {
         if let Some(entry) = self.entries().get_mut(replica) {
             entry.lease = None;
@@ -619,45 +764,61 @@ impl LeaseBook {
     }
 
     /// Apply the leader's answer to a renewal Bun sent at `sent_ns`, and
-    /// return what the workload owners must be told. A refusal that says
-    /// the council has moved the replica on revokes its lease at once: a
-    /// home that wakes from a frozen VM with time left on its own clock
-    /// stops at its next renewal, not when that time runs out (#3251).
+    /// return what the workload owners must be told.
+    ///
+    /// A refusal that says the replica is failing over, or has, revokes its
+    /// lease at once, placed here or just taken away: a home that wakes
+    /// from a frozen VM with time left on its own clock stops at its next
+    /// renewal, not when that time runs out (#3251). Any other refusal
+    /// leaves the running replica to the reconciler's graceful stop, which
+    /// the lease nobody renews still bounds.
     pub fn apply(&self, answer: &WriterRenewAnswer, sent_ns: u64) -> Vec<LeasePush> {
         let mut pushes = Vec::new();
         for granted in &answer.granted {
-            if let Some(expires_ns) = self.grant(&granted.replica, granted.epoch, sent_ns) {
+            if let Some(lease) = self.grant(&granted.replica, granted.epoch, sent_ns) {
                 pushes.push(LeasePush::Extend {
                     replica: granted.replica.clone(),
-                    expires_ns,
+                    lease,
                 });
             }
         }
         for refused in &answer.refused {
-            if refused.refusal.revokes() && self.is_placed(&refused.replica) {
+            if refused.refusal.revokes() && self.entries().contains_key(&refused.replica) {
                 self.revoke(&refused.replica);
                 pushes.push(LeasePush::Revoke {
                     replica: refused.replica.clone(),
                 });
             }
         }
+        // A replica taken away has had its last word.
+        let answered: BTreeSet<&Replica> = answer
+            .granted
+            .iter()
+            .map(|granted| &granted.replica)
+            .chain(answer.refused.iter().map(|refused| &refused.replica))
+            .collect();
+        self.entries()
+            .retain(|replica, entry| entry.placed || !answered.contains(replica));
         pushes
     }
 
     /// Whether `replica` is protected and placed here.
     pub fn is_placed(&self, replica: &Replica) -> bool {
-        self.entries().contains_key(replica)
+        self.entries()
+            .get(replica)
+            .is_some_and(|entry| entry.placed)
     }
 
-    /// The expiry to start `replica` under at `now_ns`, if its lease allows
-    /// a start at the epoch it's placed at.
-    pub fn start_lease(&self, replica: &Replica, now_ns: u64) -> Result<u64, StartRefusal> {
+    /// The lease to start `replica` under at `now_ns`, if one allows a
+    /// start at the epoch it's placed at.
+    pub fn start_lease(&self, replica: &Replica, now_ns: u64) -> Result<WriterLease, StartRefusal> {
         let entries = self.entries();
         let entry = entries
             .get(replica)
+            .filter(|entry| entry.placed)
             .ok_or_else(|| StartRefusal::NotPlaced(replica.clone()))?;
         match entry.lease {
-            Some(lease) if lease.allows(entry.epoch, now_ns, STOP_BUDGET) => Ok(lease.expires_ns),
+            Some(lease) if lease.allows(entry.epoch, now_ns, STOP_BUDGET) => Ok(lease),
             Some(lease) => Err(StartRefusal::NoLease {
                 replica: replica.clone(),
                 detail: if lease.epoch != entry.epoch {
@@ -769,9 +930,13 @@ mod tests {
         assert!(!lease.allows(3, 10 * SECOND, STOP_BUDGET));
     }
 
+    fn at(epoch: u64, expires_ns: u64) -> WriterLease {
+        WriterLease { epoch, expires_ns }
+    }
+
     #[test]
     fn the_owner_stops_ten_seconds_early_and_kills_five_seconds_early() {
-        let mut lease = OwnerLease::new(100 * SECOND);
+        let mut lease = OwnerLease::new(at(2, 100 * SECOND));
         assert_eq!(
             lease.verdict(10 * SECOND),
             OwnerVerdict::Run {
@@ -794,8 +959,8 @@ mod tests {
         // Found already past: killed at once, no grace.
         assert_eq!(lease.verdict(500 * SECOND), OwnerVerdict::Kill);
         // An extension never shortens it.
-        assert_eq!(lease.extend(50 * SECOND), 100 * SECOND);
-        assert_eq!(lease.extend(130 * SECOND), 130 * SECOND);
+        assert_eq!(lease.extend(at(2, 50 * SECOND)), Ok(100 * SECOND));
+        assert_eq!(lease.extend(at(2, 130 * SECOND)), Ok(130 * SECOND));
         assert!(matches!(
             lease.verdict(95 * SECOND),
             OwnerVerdict::Run { .. }
@@ -803,13 +968,35 @@ mod tests {
         // A revoked lease kills at once, and no late grant revives it.
         lease.revoke();
         assert_eq!(lease.verdict(95 * SECOND), OwnerVerdict::Kill);
-        assert_eq!(lease.extend(1_000 * SECOND), 0);
+        assert_eq!(lease.extend(at(2, 1_000 * SECOND)), Ok(0));
         assert_eq!(lease.verdict(95 * SECOND), OwnerVerdict::Kill);
     }
 
     #[test]
+    fn the_owner_takes_extensions_only_for_its_own_epoch() {
+        let mut lease = OwnerLease::new(at(2, 100 * SECOND));
+        // A grant for the replica at another epoch is for another
+        // instance of it, before a move or after a failover.
+        assert_eq!(
+            lease.extend(at(3, 500 * SECOND)),
+            Err(WrongEpoch {
+                held: 2,
+                offered: 3
+            })
+        );
+        assert_eq!(
+            lease.extend(at(1, 500 * SECOND)),
+            Err(WrongEpoch {
+                held: 2,
+                offered: 1
+            })
+        );
+        assert_eq!(lease.expires_ns(), 100 * SECOND);
+    }
+
+    #[test]
     fn a_lease_that_starts_near_zero_never_underflows() {
-        let lease = OwnerLease::new(3 * SECOND);
+        let lease = OwnerLease::new(at(0, 3 * SECOND));
         assert_eq!(lease.verdict(0), OwnerVerdict::Kill);
     }
 
@@ -854,6 +1041,7 @@ mod tests {
             home: Some(node("n1")),
             epoch: 4,
             protected: true,
+            failed_over_at: None,
         };
         assert_eq!(grant_decision(&placed, &node("n1"), 4), Ok(()));
         assert_eq!(
@@ -879,11 +1067,44 @@ mod tests {
             home: None,
             epoch: 4,
             protected: true,
+            failed_over_at: None,
         };
         assert_eq!(
             grant_decision(&unplaced, &node("n1"), 4),
             Err(WriterRefusal::NotPlacedHere)
         );
+    }
+
+    #[test]
+    fn the_old_home_of_a_failover_is_told_so_and_only_that_revokes() {
+        // n2 took the replica over at epoch 5; n1, the old home, renews
+        // at the epoch it had.
+        let failed_over = PlacementView {
+            home: Some(node("n2")),
+            epoch: 5,
+            protected: true,
+            failed_over_at: Some(5),
+        };
+        let refusal = grant_decision(&failed_over, &node("n1"), 4).unwrap_err();
+        assert_eq!(
+            refusal,
+            WriterRefusal::FailedOver {
+                asked: 4,
+                current: 5
+            }
+        );
+        assert!(refusal.revokes());
+        // The new home is granted as usual.
+        assert_eq!(grant_decision(&failed_over, &node("n2"), 5), Ok(()));
+        // A replica scaled in or moved away by a planned move is stopped
+        // by the reconciler, with its grace: those refusals don't revoke.
+        let moved = PlacementView {
+            failed_over_at: None,
+            ..failed_over
+        };
+        let refusal = grant_decision(&moved, &node("n1"), 4).unwrap_err();
+        assert_eq!(refusal, WriterRefusal::NotPlacedHere);
+        assert!(!refusal.revokes());
     }
 
     #[test]
@@ -912,15 +1133,21 @@ mod tests {
         let start = Instant::now();
         let mut contacts = WriterContacts::new();
         contacts.observe_term(1, start);
-        contacts.begin_failover(&replica(0));
+        // Not silent long enough: no failover starts.
+        assert!(!contacts.try_begin_failover(&replica(0), start, SILENCE_BEFORE_FAILOVER));
+        assert!(!contacts.failing_over(&replica(0)));
+        let silent = start + SILENCE_BEFORE_FAILOVER;
+        assert!(contacts.try_begin_failover(&replica(0), silent, SILENCE_BEFORE_FAILOVER));
         assert!(contacts.failing_over(&replica(0)));
+        // One failover at a time.
+        assert!(!contacts.try_begin_failover(&replica(0), silent, SILENCE_BEFORE_FAILOVER));
         assert!(!contacts.record(&replica(0), start));
         // Another replica isn't held up.
         assert!(contacts.record(&replica(1), start));
         // A new term doesn't end a failover in flight.
         contacts.observe_term(2, start);
         assert!(contacts.failing_over(&replica(0)));
-        let done = start + Duration::from_secs(5);
+        let done = silent + Duration::from_secs(5);
         contacts.finish_failover(&replica(0), done);
         assert!(!contacts.failing_over(&replica(0)));
         // The new home's silence counts from the failover.
@@ -940,12 +1167,13 @@ mod tests {
             home: Some(node("n1")),
             epoch,
             protected: true,
+            failed_over_at: None,
         };
         let asked = |ordinal, epoch| ReplicaGrant {
             replica: replica(ordinal),
             epoch,
         };
-        contacts.begin_failover(&replica(2));
+        assert!(contacts.try_begin_failover(&replica(2), start, Duration::ZERO));
         let now = start + Duration::from_secs(30);
         let answer = answer_renewal(
             &[
@@ -977,6 +1205,119 @@ mod tests {
         assert_eq!(contacts.silence(&replica(1), now), Duration::from_secs(30));
     }
 
+    /// A failover as part (b) must run it: the silence check and the
+    /// refusal start together, and the commit is applied before the lock
+    /// goes. `hold` keeps the lock that long first, so a renewal can queue.
+    async fn fail_over(
+        contacts: &tokio::sync::Mutex<WriterContacts>,
+        placement: &std::sync::Mutex<PlacementView>,
+        bound: Duration,
+        hold: Duration,
+    ) -> bool {
+        let mut contacts = contacts.lock().await;
+        if !contacts.try_begin_failover(&replica(0), Instant::now(), bound) {
+            return false;
+        }
+        tokio::time::sleep(hold).await;
+        *placement.lock().unwrap() = PlacementView {
+            home: Some(node("n2")),
+            epoch: 2,
+            protected: true,
+            failed_over_at: Some(2),
+        };
+        contacts.finish_failover(&replica(0), Instant::now());
+        true
+    }
+
+    fn placed_on_n1() -> std::sync::Arc<std::sync::Mutex<PlacementView>> {
+        std::sync::Arc::new(std::sync::Mutex::new(PlacementView {
+            home: Some(node("n1")),
+            epoch: 1,
+            protected: true,
+            failed_over_at: None,
+        }))
+    }
+
+    fn asked_at_1() -> Vec<ReplicaGrant> {
+        vec![ReplicaGrant {
+            replica: replica(0),
+            epoch: 1,
+        }]
+    }
+
+    /// Review of #3263: a renewal that read the placement, then waited
+    /// while a failover committed, granted the old home from what it had
+    /// read. Now the read happens under the lock a failover holds, so the
+    /// two never interleave. Here the renewal reads first: the failover
+    /// waits for it, and then finds the home just renewed.
+    #[tokio::test]
+    async fn a_failover_waits_out_a_renewal_that_is_reading() {
+        let contacts = std::sync::Arc::new(tokio::sync::Mutex::new(WriterContacts::new()));
+        contacts.lock().await.observe_term(1, Instant::now());
+        let placement = placed_on_n1();
+        let bound = Duration::from_millis(50);
+        tokio::time::sleep(bound * 2).await;
+        let failover = std::cell::RefCell::new(None);
+        let (for_failover, placement_for_failover) = (contacts.clone(), placement.clone());
+        let answer = renew_locked(&contacts, 1, &node("n1"), &asked_at_1(), || async {
+            // The failover starts while this read is in flight.
+            let task = tokio::spawn(async move {
+                fail_over(
+                    &for_failover,
+                    &placement_for_failover,
+                    bound,
+                    Duration::ZERO,
+                )
+                .await
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!task.is_finished(), "a failover ran during the read");
+            *failover.borrow_mut() = Some(task);
+            vec![placement.lock().unwrap().clone()]
+        })
+        .await;
+        assert_eq!(answer.granted, asked_at_1());
+        let failed_over = failover.into_inner().unwrap().await.unwrap();
+        assert!(
+            !failed_over,
+            "the home renewed just now, so it isn't silent"
+        );
+    }
+
+    /// The other order: the failover holds the lock first, and the renewal
+    /// that queues behind it reads the placement after the failover, and is
+    /// told to stop.
+    #[tokio::test]
+    async fn a_renewal_queued_behind_a_failover_reads_what_it_committed() {
+        let contacts = std::sync::Arc::new(tokio::sync::Mutex::new(WriterContacts::new()));
+        contacts.lock().await.observe_term(1, Instant::now());
+        let placement = placed_on_n1();
+        let bound = Duration::from_millis(50);
+        tokio::time::sleep(bound * 2).await;
+        let failover = {
+            let (contacts, placement) = (contacts.clone(), placement.clone());
+            tokio::spawn(async move {
+                fail_over(&contacts, &placement, bound, Duration::from_millis(50)).await
+            })
+        };
+        // Let the failover take the lock first; it holds it for 50 ms.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(contacts.try_lock().is_err(), "the failover holds the lock");
+        let answer = renew_locked(&contacts, 1, &node("n1"), &asked_at_1(), || async {
+            vec![placement.lock().unwrap().clone()]
+        })
+        .await;
+        assert!(failover.await.unwrap());
+        assert!(answer.granted.is_empty());
+        assert_eq!(
+            answer.refused[0].refusal,
+            WriterRefusal::FailedOver {
+                asked: 1,
+                current: 2
+            }
+        );
+    }
+
     #[test]
     fn a_fresh_book_starts_nothing() {
         let book = LeaseBook::default();
@@ -985,7 +1326,7 @@ mod tests {
             Err(StartRefusal::NotPlaced(replica(0)))
         );
         // Placed, but not granted: it waits for the leader.
-        book.place(&BTreeMap::from([(replica(0), 2)]));
+        book.place(&BTreeMap::from([(replica(0), 2)]), 0);
         assert!(matches!(
             book.start_lease(&replica(0), 0),
             Err(StartRefusal::NoLease { .. })
@@ -996,13 +1337,16 @@ mod tests {
     #[test]
     fn a_book_grants_only_the_placed_epoch_and_forgets_on_a_new_one() {
         let book = LeaseBook::default();
-        book.place(&BTreeMap::from([(replica(0), 2)]));
+        book.place(&BTreeMap::from([(replica(0), 2)]), 0);
         assert_eq!(book.grant(&replica(0), 1, 100 * SECOND), None);
         assert_eq!(book.grant(&replica(1), 2, 100 * SECOND), None);
-        assert_eq!(book.grant(&replica(0), 2, 100 * SECOND), Some(160 * SECOND));
+        assert_eq!(
+            book.grant(&replica(0), 2, 100 * SECOND),
+            Some(at(2, 160 * SECOND))
+        );
         assert_eq!(
             book.start_lease(&replica(0), 120 * SECOND),
-            Ok(160 * SECOND)
+            Ok(at(2, 160 * SECOND))
         );
         assert!(book.all_leased(120 * SECOND));
         // Too close to expiry to start.
@@ -1014,23 +1358,33 @@ mod tests {
                 epoch: 2
             }]
         );
+        // A stale answer at an older epoch changes nothing.
+        book.place(&BTreeMap::from([(replica(0), 1)]), 120 * SECOND);
+        assert_eq!(
+            book.start_lease(&replica(0), 120 * SECOND),
+            Ok(at(2, 160 * SECOND))
+        );
         // Failed over and back: a new epoch needs a new grant.
-        book.place(&BTreeMap::from([(replica(0), 4)]));
+        book.place(&BTreeMap::from([(replica(0), 4)]), 120 * SECOND);
         assert!(book.start_lease(&replica(0), 120 * SECOND).is_err());
-        // No longer placed here: forgotten.
-        book.place(&BTreeMap::new());
+        // No longer placed here, with no lease: forgotten.
+        book.place(&BTreeMap::new(), 120 * SECOND);
         assert!(!book.is_placed(&replica(0)));
         assert!(book.renewals().is_empty());
     }
 
     #[test]
-    fn an_answer_extends_grants_and_revokes_what_the_council_moved_on() {
+    fn an_answer_extends_grants_and_revokes_only_a_failover() {
         let book = LeaseBook::default();
-        book.place(&BTreeMap::from([
-            (replica(0), 2),
-            (replica(1), 2),
-            (replica(2), 2),
-        ]));
+        book.place(
+            &BTreeMap::from([
+                (replica(0), 2),
+                (replica(1), 2),
+                (replica(2), 2),
+                (replica(3), 2),
+            ]),
+            0,
+        );
         let refused = |ordinal, refusal| WriterRefused {
             replica: replica(ordinal),
             refusal,
@@ -1043,24 +1397,33 @@ mod tests {
             refused: vec![
                 refused(
                     1,
+                    WriterRefusal::FailedOver {
+                        asked: 2,
+                        current: 3,
+                    },
+                ),
+                // Scaled in: the reconciler stops it, with its grace.
+                refused(2, WriterRefusal::NotPlacedHere),
+                refused(
+                    3,
                     WriterRefusal::EpochMoved {
                         asked: 2,
                         current: 3,
                     },
                 ),
-                refused(2, WriterRefusal::NotProtected),
-                // Not placed here: nothing to tell an owner.
+                // Not this node's: nothing to tell an owner.
                 refused(7, WriterRefusal::FailingOver),
             ],
         };
         book.grant(&replica(1), 2, 0);
+        book.grant(&replica(2), 2, 0);
         let pushes = book.apply(&answer, 100 * SECOND);
         assert_eq!(
             pushes,
             vec![
                 LeasePush::Extend {
                     replica: replica(0),
-                    expires_ns: 160 * SECOND
+                    lease: at(2, 160 * SECOND)
                 },
                 LeasePush::Revoke {
                     replica: replica(1)
@@ -1069,19 +1432,97 @@ mod tests {
         );
         assert!(book.start_lease(&replica(1), 1).is_err());
         assert!(book.is_placed(&replica(1)));
+        assert!(book.start_lease(&replica(2), 1).is_ok());
+    }
+
+    /// #3251 with the placement poll first: the poll takes the replica
+    /// away before the renewal hears of the failover. The book still asks
+    /// for it once, and the failover's refusal still revokes it.
+    #[test]
+    fn a_replica_taken_away_is_asked_for_once_more_and_a_failover_still_revokes_it() {
+        let book = LeaseBook::default();
+        book.place(&BTreeMap::from([(replica(0), 2)]), 0);
+        book.grant(&replica(0), 2, 0);
+        book.place(&BTreeMap::new(), 10 * SECOND);
+        assert!(!book.is_placed(&replica(0)));
+        assert!(book.start_lease(&replica(0), 10 * SECOND).is_err());
+        assert!(
+            book.all_leased(10 * SECOND),
+            "nothing placed is left unleased"
+        );
+        assert_eq!(
+            book.renewals(),
+            vec![ReplicaGrant {
+                replica: replica(0),
+                epoch: 2
+            }]
+        );
+        // A grant for it now extends nothing: it's no longer placed here.
+        let granted = WriterRenewAnswer {
+            granted: book.renewals(),
+            refused: Vec::new(),
+        };
+        let failed_over = WriterRenewAnswer {
+            granted: Vec::new(),
+            refused: vec![WriterRefused {
+                replica: replica(0),
+                refusal: WriterRefusal::FailedOver {
+                    asked: 2,
+                    current: 3,
+                },
+            }],
+        };
+        let pushes = book.apply(&failed_over, 10 * SECOND);
+        assert_eq!(
+            pushes,
+            vec![LeasePush::Revoke {
+                replica: replica(0)
+            }]
+        );
+        // Its last word heard, it's gone.
+        assert!(book.renewals().is_empty());
+        assert!(book.apply(&granted, 10 * SECOND).is_empty());
+
+        // Taken away with its lease already over: forgotten at once.
+        book.place(&BTreeMap::from([(replica(1), 2)]), 0);
+        book.grant(&replica(1), 2, 0);
+        book.place(&BTreeMap::new(), 60 * SECOND);
+        assert!(book.renewals().is_empty());
     }
 
     #[test]
-    fn only_a_refusal_that_moves_the_replica_on_revokes() {
+    fn only_a_failover_revokes() {
         assert!(!WriterRefusal::NotProtected.revokes());
-        assert!(WriterRefusal::NotPlacedHere.revokes());
-        assert!(WriterRefusal::FailingOver.revokes());
+        assert!(!WriterRefusal::NotPlacedHere.revokes());
         assert!(
-            WriterRefusal::EpochMoved {
+            !WriterRefusal::EpochMoved {
                 asked: 1,
                 current: 2
             }
             .revokes()
+        );
+        assert!(WriterRefusal::FailingOver.revokes());
+        assert!(
+            WriterRefusal::FailedOver {
+                asked: 1,
+                current: 2
+            }
+            .revokes()
+        );
+    }
+
+    #[test]
+    fn an_app_with_a_standby_may_have_no_unfenced_containers() {
+        let plain: AppSpec = toml::from_str("image = 'postgres:17'\n").unwrap();
+        assert_eq!(unfenced_containers(&plain), None);
+        let crowded: AppSpec = toml::from_str(
+            "image = 'postgres:17'\n[[init]]\ncommand = ['true']\n[[sidecar]]\nname = 'proxy'\n",
+        )
+        .unwrap();
+        let reason = unfenced_containers(&crowded).unwrap();
+        assert!(
+            reason.contains("1 init container(s) or 1 sidecar(s)"),
+            "{reason}"
         );
     }
 

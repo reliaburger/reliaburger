@@ -457,13 +457,13 @@ impl<C: Grill + Clone + 'static, H: Grill + Clone + 'static> Grill for MixedGril
     async fn renew_writer_lease(
         &self,
         id: &InstanceId,
-        expires_ns: u64,
+        lease: crate::moves::writer_lease::WriterLease,
     ) -> Result<u64, GrillError> {
         self.operation(id, move |this, id| async move {
             if this.selected(&id).await?.runtime == RuntimeKind::Process {
-                this.host.renew_writer_lease(&id, expires_ns).await
+                this.host.renew_writer_lease(&id, lease).await
             } else {
-                this.container.renew_writer_lease(&id, expires_ns).await
+                this.container.renew_writer_lease(&id, lease).await
             }
         })
         .await

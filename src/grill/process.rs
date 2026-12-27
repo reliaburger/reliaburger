@@ -1060,7 +1060,7 @@ impl super::Grill for ProcessGrill {
     async fn renew_writer_lease(
         &self,
         instance: &InstanceId,
-        expires_ns: u64,
+        lease: crate::moves::writer_lease::WriterLease,
     ) -> Result<u64, GrillError> {
         let failure = |reason: String| GrillError::WriterLease {
             instance: instance.clone(),
@@ -1071,7 +1071,7 @@ impl super::Grill for ProcessGrill {
             .as_ref()
             .ok_or_else(|| failure("this runtime has no workload owner".into()))?;
         control
-            .renew_writer_lease(instance, expires_ns)
+            .renew_writer_lease(instance, lease)
             .await
             .map_err(|error| failure(error.to_string()))
     }

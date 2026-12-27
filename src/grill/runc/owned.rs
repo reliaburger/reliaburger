@@ -483,7 +483,7 @@ impl RuncGrill {
                 let sources = intent.spec.host_path_sources.clone();
                 // A workload under a writer lease (#2114) starts only with
                 // a lease from this Bun's book, which its owner enforces.
-                let writer_lease_ns = if intent.spec.writer_lease {
+                let writer_lease = if intent.spec.writer_lease {
                     Some(crate::grill::process_control::book_lease(&id)?)
                 } else {
                     None
@@ -504,7 +504,7 @@ impl RuncGrill {
                             &runtime.runc_program,
                             &args,
                             &BTreeMap::new(),
-                            writer_lease_ns,
+                            writer_lease,
                         )
                         .await?;
                     if runtime.rootless {
@@ -836,15 +836,15 @@ impl RuncGrill {
     }
 
     /// Extend the writer lease (#2114) of the launcher that owns a running
-    /// container, or end it now when `expires_ns` is `None`.
+    /// container, or end it now when `lease` is `None`.
     pub(super) async fn owned_writer_lease(
         &self,
         instance: &InstanceId,
-        expires_ns: Option<u64>,
+        lease: Option<crate::moves::writer_lease::WriterLease>,
     ) -> Result<u64, GrillError> {
         self.owned_operation(instance, move |_runtime, _id, context| async move {
             context
-                .role_writer_lease(RuntimeRole::Launcher, expires_ns)
+                .role_writer_lease(RuntimeRole::Launcher, lease)
                 .await
         })
         .await

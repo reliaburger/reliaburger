@@ -105,8 +105,11 @@ enum Command {
         detach: bool,
         /// Run the workload under a writer lease that runs out at this
         /// boot-clock time, in nanoseconds (#2114). Never on disk.
-        #[arg(long)]
+        #[arg(long, requires = "writer_lease_epoch")]
         writer_lease_ns: Option<u64>,
+        /// The ownership epoch the writer lease is for (#2114).
+        #[arg(long, requires = "writer_lease_ns")]
+        writer_lease_epoch: Option<u64>,
     },
     /// Internal workload activation gate; never executes before durable ownership.
     #[command(name = "__process-exec-gate", hide = true)]
@@ -960,19 +963,29 @@ fn main() -> anyhow::Result<()> {
             generation,
             detach,
             writer_lease_ns,
+            writer_lease_epoch,
         }) => {
+            let writer_lease =
+                writer_lease_epoch
+                    .zip(*writer_lease_ns)
+                    .map(
+                        |(epoch, expires_ns)| reliaburger::moves::writer_lease::WriterLease {
+                            epoch,
+                            expires_ns,
+                        },
+                    );
             if *detach {
                 return reliaburger::grill::process_owner::launch_detached_owner(
                     directory,
                     generation,
-                    *writer_lease_ns,
+                    writer_lease,
                 )
                 .map_err(Into::into);
             }
             return reliaburger::grill::process_owner::run_owner_generation(
                 directory,
                 generation,
-                *writer_lease_ns,
+                writer_lease,
             )
             .map_err(Into::into);
         }

@@ -18,6 +18,7 @@ use super::process_owner::{self, OwnerPhase, OwnerRecord, ProcessLaunch, remove_
 use super::{InstanceId, OrphanOutcome, OrphanStop};
 use crate::durable::validate_directory;
 use crate::file_lock::{FileLock, FileLockError};
+use crate::moves::writer_lease::WriterLease;
 
 /// How long Bun waits on an owner's exec socket for the answer.
 ///
@@ -646,15 +647,15 @@ impl ProcessControl {
         self.start_leased(id, None).await
     }
 
-    /// Start a prepared generation, under a writer lease that runs out at
-    /// `writer_lease_ns` on the boot clock when it's `Some` (#2114). A
+    /// Start a prepared generation, under `writer_lease` when it's `Some`
+    /// (#2114): its epoch, and its expiry on the boot clock. A
     /// generation whose own spec runs under a writer lease takes its lease
     /// from this Bun's lease book when none is given, and doesn't start
     /// without one.
     pub(crate) async fn start_leased(
         &self,
         id: &InstanceId,
-        writer_lease_ns: Option<u64>,
+        writer_lease: Option<WriterLease>,
     ) -> io::Result<OwnerRecord> {
         // Cancellation can leave a blocking mutation queued behind another
         // operation. Bind its authority before queueing that mutation, so it
@@ -684,8 +685,8 @@ impl ProcessControl {
             if !matches!(record.phase, OwnerPhase::Prepared) {
                 return Err(io::Error::other("process generation is not prepared"));
             }
-            let writer_lease_ns = match writer_lease_ns {
-                Some(expires_ns) => Some(expires_ns),
+            let writer_lease = match writer_lease {
+                Some(lease) => Some(lease),
                 None if record.launch.spec.writer_lease => Some(book_lease(&id)?),
                 None => None,
             };
@@ -701,8 +702,8 @@ impl ProcessControl {
                 .arg(&directory)
                 .arg("--generation")
                 .arg(&record.nonce);
-            if let Some(expires_ns) = writer_lease_ns {
-                owner.arg("--writer-lease-ns").arg(expires_ns.to_string());
+            if let Some(lease) = writer_lease {
+                owner.args(process_owner::lease_arguments(lease));
             }
             let mut child = owner
                 .process_group(0)
@@ -765,18 +766,24 @@ impl ProcessControl {
         .await
     }
 
-    /// Extend the writer lease of a running generation to `expires_ns` on
-    /// the boot clock (#2114). Returns the expiry its owner now holds.
+    /// Extend the writer lease of a running generation to `lease` (#2114).
+    /// Its owner refuses a lease for another epoch than the one it started
+    /// under. Returns the expiry its owner now holds.
     pub(crate) async fn renew_writer_lease(
         &self,
         id: &InstanceId,
-        expires_ns: u64,
+        lease: WriterLease,
     ) -> io::Result<u64> {
         let record = self.record(id).await?;
         let response = tokio::task::spawn_blocking(move || {
             request_json(
                 &record,
-                serde_json::json!({"nonce": record.nonce, "action": "lease", "expires_ns": expires_ns}),
+                serde_json::json!({
+                    "nonce": record.nonce,
+                    "action": "lease",
+                    "epoch": lease.epoch,
+                    "expires_ns": lease.expires_ns,
+                }),
             )
         })
         .await
@@ -1749,7 +1756,7 @@ fn request(record: &OwnerRecord, action: &str) -> io::Result<serde_json::Value> 
 
 /// The lease this Bun's book holds for the replica `id` names, to start it
 /// under (#2114).
-pub(crate) fn book_lease(id: &InstanceId) -> io::Result<u64> {
+pub(crate) fn book_lease(id: &InstanceId) -> io::Result<WriterLease> {
     let identity = super::InstanceIdentity::parse(&id.0).ok_or_else(|| {
         io::Error::other("a workload under a writer lease needs a replica's instance id")
     })?;

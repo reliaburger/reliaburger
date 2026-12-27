@@ -2396,10 +2396,19 @@ fn grant_lease(app: &str, seconds: u64) -> u64 {
         app: reliaburger::meat::types::AppId::new(app, "default"),
         ordinal: 0,
     };
-    book().place(&[(replica.clone(), 0)].into_iter().collect());
     let now = reliaburger::onion::lease::boot_clock_ns();
+    book().place(&[(replica.clone(), 0)].into_iter().collect(), now);
     let sent = (now + seconds * 1_000_000_000).saturating_sub(LEASE.as_nanos() as u64);
-    book().grant(&replica, 0, sent).unwrap()
+    book().grant(&replica, 0, sent).unwrap().expires_ns
+}
+
+/// The lease at epoch 0, the epoch every replica [`grant_lease`] grants
+/// starts at, running out at `expires_ns`.
+fn at_epoch_0(expires_ns: u64) -> reliaburger::moves::writer_lease::WriterLease {
+    reliaburger::moves::writer_lease::WriterLease {
+        epoch: 0,
+        expires_ns,
+    }
 }
 
 /// Wait for `id` to stop, reading it through a fresh runtime as a
@@ -2492,12 +2501,29 @@ async fn a_renewed_lease_keeps_the_workload_and_a_revoked_one_kills_it() {
     let expires = grant_lease("renewed", 13);
     grill.start(&id).await.unwrap();
     let held = grill
-        .renew_writer_lease(&id, expires + 60_000_000_000)
+        .renew_writer_lease(&id, at_epoch_0(expires + 60_000_000_000))
         .await
         .unwrap();
     assert_eq!(held, expires + 60_000_000_000);
     // An older expiry never shortens it.
-    assert_eq!(grill.renew_writer_lease(&id, expires).await.unwrap(), held);
+    assert_eq!(
+        grill
+            .renew_writer_lease(&id, at_epoch_0(expires))
+            .await
+            .unwrap(),
+        held
+    );
+    // A grant at another epoch is for another instance of the replica.
+    let other_epoch = reliaburger::moves::writer_lease::WriterLease {
+        epoch: 1,
+        expires_ns: u64::MAX,
+    };
+    let refused = grill
+        .renew_writer_lease(&id, other_epoch)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("runs at epoch 0"), "{refused}");
     // Past where the first lease would have stopped it.
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert!(matches!(
@@ -2511,7 +2537,7 @@ async fn a_renewed_lease_keeps_the_workload_and_a_revoked_one_kills_it() {
     // No grant revives a revoked lease: its owner holds 0, or has gone.
     assert!(
         grill
-            .renew_writer_lease(&id, u64::MAX)
+            .renew_writer_lease(&id, at_epoch_0(u64::MAX))
             .await
             .is_ok_and(|held| held == 0)
             || matches!(grill.state(&id).await, Ok(ContainerState::Stopped))
@@ -2527,7 +2553,10 @@ async fn a_workload_started_without_a_lease_refuses_one() {
     let grill = runtime(directory.path());
     grill.create(&id, &spec("sleep 60")).await.unwrap();
     grill.start(&id).await.unwrap();
-    let error = grill.renew_writer_lease(&id, u64::MAX).await.unwrap_err();
+    let error = grill
+        .renew_writer_lease(&id, at_epoch_0(u64::MAX))
+        .await
+        .unwrap_err();
     assert!(
         error
             .to_string()
@@ -2538,4 +2567,89 @@ async fn a_workload_started_without_a_lease_refuses_one() {
     // Its owner retires before the directory goes, or it writes into a
     // removed one.
     stopped(&grill, &id).await;
+}
+
+/// Review of #3263: a runtime command whose record says it runs under a
+/// writer lease (a runc launcher for a protected app) never starts without
+/// one, whoever starts it; with one, its owner enforces it.
+#[tokio::test]
+async fn a_command_marked_for_a_writer_lease_never_starts_without_one() {
+    use reliaburger::grill::command::OwnedCommands;
+    first_launch_bun();
+    let directory = tempfile::tempdir().unwrap();
+    let commands = OwnedCommands::new(
+        directory.path().to_path_buf(),
+        env!("CARGO_BIN_EXE_bun").into(),
+    );
+    let environment = std::collections::BTreeMap::new();
+    let arguments = ["-c".to_string(), "sleep 60".to_string()];
+    let unleased = commands
+        .prepare_leased(Path::new("/bin/sh"), &arguments, &environment, true)
+        .await
+        .unwrap();
+    let error = commands.start(&unleased).await.unwrap_err().to_string();
+    assert!(error.contains("writer lease"), "{error}");
+    assert!(matches!(
+        commands.state(&unleased).await.unwrap(),
+        reliaburger::grill::command::CommandState::Prepared
+    ));
+
+    let leased = commands
+        .prepare_leased(Path::new("/bin/sh"), &arguments, &environment, true)
+        .await
+        .unwrap();
+    let lease = at_epoch_0(reliaburger::onion::lease::boot_clock_ns() + 60_000_000_000);
+    commands.start_leased(&leased, Some(lease)).await.unwrap();
+    commands.revoke_writer_lease(&leased).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(
+            commands.state(&leased).await,
+            Ok(reliaburger::grill::command::CommandState::Retired { .. })
+        ) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a revoked command kept running");
+    assert!(commands.cancel_unstarted(&unleased).await.unwrap());
+}
+
+/// Review of #3263: if the owner itself dies (the OOM killer, say), the
+/// kernel kills a workload under a writer lease with it, since nothing
+/// else would stop it before its lease runs out. Linux only: macOS has no
+/// parent-death signal.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_leased_workload_dies_with_its_owner() {
+    let directory = tempfile::tempdir().unwrap();
+    let (id, spec) = leased("orphan", "while :; do sleep 0.1; done");
+    let grill = runtime(directory.path());
+    grill.create(&id, &spec).await.unwrap();
+    grant_lease("orphan", 60);
+    grill.start(&id).await.unwrap();
+    let pid = grill.pid(&id).await.unwrap().unwrap();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    // The parent PID is the second field after the command in parentheses.
+    let owner: i32 = stat
+        .rsplit_once(") ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(owner),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the workload outlived its owner");
+    let _ = grill.kill(&id).await;
 }

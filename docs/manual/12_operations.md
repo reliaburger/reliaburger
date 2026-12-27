@@ -1077,6 +1077,16 @@ What you'll notice:
 - An app with a standby needs a runtime whose workload owner can enforce the
   lease: `runc`, or `process` with its durable owner. Apple Container has
   none, and refuses such an app.
+- Declaring a standby on a running app restarts each of its replicas once,
+  so that the replica runs under a lease from its start.
+- The lease fences the app's own container only, so `relish apply` refuses
+  init containers and sidecars on an app with a standby: they mount the
+  same volumes.
+- A replica the leader takes away in the ordinary way (scaled in, moved by
+  `relish move` or a drain) stops with its full grace. Only a failover
+  kills the old home at once.
+- Leaders changing faster than every 80 seconds delay a failover, since
+  each new leader counts the home's silence from its own takeover.
 
 **Don't pause a VM that runs an app with a standby.** A hypervisor that
 pauses a whole VM stops its clocks too: on QEMU with KVM or HVF, a guest
@@ -1085,7 +1095,9 @@ paused for 90 seconds comes back believing no time has passed
 failed over meanwhile, the old home goes on writing until its next renewal
 is refused, which revokes the lease and kills the app at once: about 10
 seconds, or up to a minute if it can't reach the leader. Those writes stay
-on the old home's copy, not the standby. On arm64 QEMU with KVM,
+on the old home's copy, not the standby. `relish volumes failover --yes`
+skips the lease wait on your word that the old home is off: off has to mean
+not paused as well. On arm64 QEMU with KVM,
 `-cpu host,kvm-no-adjvtime=on` keeps the guest's clocks counting through a
 pause, which closes the gap. Suspending the whole host (a laptop's sleep)
 is fine: the lease's clock, `CLOCK_BOOTTIME`, counts through a suspend.

@@ -729,29 +729,27 @@ pub(super) async fn writer_lease_renew_handler(
             "writer leases are granted by a leader that can prove it leads",
         );
     }
-    let asked = council
-        .read_desired(|desired| {
-            request
-                .replicas
-                .iter()
-                .map(|grant| {
-                    (
-                        grant.clone(),
-                        crate::moves::writer_lease::placement_view(desired, &grant.replica),
-                    )
-                })
-                .collect::<Vec<_>>()
-        })
-        .await;
-    let node = crate::meat::NodeId(request.node_id);
-    let answer = {
-        let mut contacts = council.writer_contacts().lock().await;
-        // After the proof: a grant is recorded no earlier than the leader
-        // knew it led.
-        let now = std::time::Instant::now();
-        contacts.observe_term(council.current_term(), now);
-        crate::moves::writer_lease::answer_renewal(&asked, &node, &mut contacts, now)
-    };
+    let node = crate::meat::NodeId(request.node_id.clone());
+    // The placement is read under the contacts lock, after the proof, so
+    // a failover can't commit between the read and the grant (#2114).
+    let answer = crate::moves::writer_lease::renew_locked(
+        council.writer_contacts(),
+        council.current_term(),
+        &node,
+        &request.replicas,
+        || {
+            council.read_desired(|desired| {
+                request
+                    .replicas
+                    .iter()
+                    .map(|grant| {
+                        crate::moves::writer_lease::placement_view(desired, &grant.replica)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        },
+    )
+    .await;
     Json(answer).into_response()
 }
 

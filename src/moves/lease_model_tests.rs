@@ -267,6 +267,8 @@ fn grants(view: Placement, from: usize, epoch: u64) -> bool {
         home: Some(node_id(view.home)),
         epoch: view.epoch,
         protected: true,
+        // Every epoch move in the model is a failover.
+        failed_over_at: (view.epoch > 0).then_some(view.epoch),
     };
     product::grant_decision(&placed, &node_id(from), epoch).is_ok()
 }
@@ -1038,7 +1040,10 @@ impl Simulation {
                 // commits, and the new home's silence counted from it. The
                 // model commits in one step, so both happen at once.
                 let now = self.instant(leader_now);
-                leader.contacts.begin_failover(&replica());
+                let bound = Duration::from_micros(self.params.lease_us + self.params.margin_us);
+                if !leader.contacts.try_begin_failover(&replica(), now, bound) {
+                    return Err("the product refused a failover the model decided".into());
+                }
                 self.check_old_lease_expired()?;
                 leader.contacts.finish_failover(&replica(), now);
                 self.placement = Placement {

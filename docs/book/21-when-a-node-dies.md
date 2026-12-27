@@ -267,7 +267,28 @@ already uses. Two new requests join `status`, `exec` and `terminate`:
 ends it at once, for good. The owner refuses both for a workload that started
 without a lease. That one is deliberate: a lease that could begin after the
 start would let the leader count a home as fenced at a time when its owner
-was still running it unfenced.
+was still running it unfenced. It's also why declaring a standby on a
+running app rolls each of its replicas once: the replica that was running
+had no lease, and the one that replaces it starts under one.
+
+An extension names its epoch as well as its expiry, and the owner takes only
+its own. A replica's ownership epoch moves when a move or a failover hands it
+to a node, so two instances of one replica on one node (one being replaced,
+one replacing it) never take each other's lease. The owner learns its epoch
+the same way it learns its expiry, from its command line:
+`--writer-lease-epoch` beside `--writer-lease-ns`.
+
+What if the owner itself dies? It's small and it raises its workload's OOM
+score above its own, but the kernel can still kill it, and then nothing would
+stop the workload before its lease ran out. So on Linux the owner arms a
+*parent-death signal* for a leased workload, `prctl(PR_SET_PDEATHSIG,
+SIGKILL)`, in the forked gate just before `exec`: when the owner dies, the
+kernel kills the workload. It runs in the narrow window between `fork` and
+`exec`, so Rust makes us say `unsafe`: only async-signal-safe calls are
+allowed there, and the compiler can't check which calls those are. For a
+container the owner's child is `runc run`, not the container, so there the
+signal kills runc and the container outlives it. That's a gap the lease still
+rests on, next to the stop that must finish.
 
 ### Bun: a book, and a gate
 
@@ -319,9 +340,21 @@ match link.renew(request).await {
 
 Swap those two lines and you have the spike's mutant m3, a lease that runs
 from the answer's arrival. Each grant becomes an extension for the owners of
-that replica's running instances, and each refusal that says the council
-has moved on (another node, another epoch, a failover committing) becomes a
-revocation.
+that replica's running instances. Only one kind of refusal becomes a
+revocation, which kills at once: "this replica is failing over, or has". A
+replica scaled in, rescheduled or moved by a planned move is refused too,
+but the reconciler stops it with its full grace, as it always has, and the
+lease nobody renews any more puts a bound on how long that takes. Killing a
+database mid-write because the renewal happened to beat the placement poll by
+a second would be a strange thing for a fence to do.
+
+The race can go the other way too. Suppose the placement poll hears of the
+failover first and takes the replica out of the book. The renewal loop would
+stop asking for it, never hear "failed over", and the thawed home would stop
+with its full grace, on a clock that didn't count the pause. So a replica
+taken away while its lease still runs stays in the book, unplaced, for one
+more renewal: nothing can start under it, but the leader's answer still
+reaches its owner.
 
 ### The leader: memory per term, shared with the failover address
 
@@ -362,10 +395,43 @@ give you.
 
 The rule it enforces is the one from Chapter 3: a new term forgets every
 contact and counts silence from the takeover, so a new leader can fail over
-later than a leader with full memory would, never sooner. On top,
-`WriterContacts` keeps the failovers it's committing, and refuses renewals of
-those replicas until the outcome is known. Nothing calls `begin_failover`
-yet. The failover itself is group 4's next PR.
+later than a leader with full memory would, never sooner. The flip side is
+that leaders changing faster than every 80 seconds delay a failover, since
+each one starts counting again. That's safe, and it goes next to the
+downtime bound `relish inspect` shows.
+
+On top, `WriterContacts` keeps the failovers it's committing, and refuses
+renewals of those replicas until the outcome is known. A refusal of that
+kind revokes the home's lease, so a failover that then fails to commit has
+still stopped the app. We accept that: it's the safe side, and a home whose
+renewals the leader couldn't answer for 80 seconds was in trouble anyway.
+
+Review caught an ordering bug here before anything used it. The first
+version of the handler read the placement, then took the contacts lock and
+granted. A failover that committed between the two would leave the handler
+granting the old home, from a placement that was no longer true, a lease a
+minute past the failover. Now the placement is read *under* the lock, by
+`renew_locked`, and a failover holds the same lock from its start to its
+end:
+
+```rust
+let mut contacts = contacts.lock().await;
+contacts.observe_term(term, Instant::now());
+let views = read().await;
+```
+
+`read` is a closure that returns a future, so `renew_locked` takes it as two
+type parameters, `F: FnOnce() -> Fut` and `Fut: Future<Output = ...>`.
+Holding a Tokio mutex across that `.await` is allowed (the standard
+library's must never be, because its guard blocks a whole thread), and
+here it's the point.
+The failover's side is `try_begin_failover`, which checks the silence and
+starts refusing in one call, under the lock. Part (b) must then write the
+failover, wait until this node has applied it, and only then call
+`finish_failover`. Two tests interleave the two both ways: a failover that
+arrives while a renewal is reading waits, then finds the home just renewed;
+a renewal that queues behind a failover reads the placement it committed and
+is told "failed over".
 
 ### The model runs the product
 
@@ -428,9 +494,8 @@ with its lease frozen at what was left.
 
 The guard is the leader's next answer. The frozen home's renewal loop fires
 within ten seconds of the thaw, by its own frozen clock, and the leader,
-which failed the app over long ago, refuses it: the council places the replica
-elsewhere, at a newer epoch. A refusal like that revokes the lease, and the
-owner kills the app at once. So a thawed home writes for at most a renewal
+which failed the app over long ago, refuses it with "failed over". That
+refusal revokes the lease, and the owner kills the app at once. So a thawed home writes for at most a renewal
 interval plus a round trip, when it can reach the leader, and for at most
 the rest of its lease, up to a minute, when it can't. Those writes land on its
 diverged copy, which the old home keeps aside.
@@ -442,7 +507,7 @@ manual; on the hardware lane there's no hypervisor to pause anything.
 
 ### What the lease can't promise
 
-Two honest limits.
+Two honest limits, and one rule.
 
 A council without quorum for about 40 seconds stops every standby-protected
 app. The home can't tell "I'm cut off" from "nobody can answer me", and
@@ -455,4 +520,11 @@ renewal is refused. The model shows both sides of that:
 `a_vm_whose_clock_stops_while_frozen_breaks_the_lease`, and with a clock that
 counts, an overlap of just the kill itself. Those writes land on the old
 home's copy, which we keep aside rather than delete, but they're writes a
-client was told had succeeded.
+client was told had succeeded. The same goes for `relish volumes failover
+--yes`, which skips the lease wait on an operator's word that the node is
+off: "off" has to mean "not paused" as well.
+
+And the lease fences one container: the app's own. An init container or a
+sidecar mounts the same volumes, and nothing leases it, so `relish apply`
+refuses either on an app with a standby. The app's main container is its
+only writer.

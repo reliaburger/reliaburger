@@ -6230,6 +6230,17 @@
           "sources": [
             "src/grill/runc.rs"
           ]
+        },
+        {
+          "id": "issue-2114-reliaburger-grill-runc-tests-runc_container_that_ignores_its_stop_is_killed_before_its_lease_runs_out",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_container_that_ignores_its_stop_is_killed_before_its_lease_runs_out",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
         }
       ]
     },

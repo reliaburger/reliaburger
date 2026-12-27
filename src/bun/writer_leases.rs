@@ -139,7 +139,7 @@ mod tests {
                         .into_iter()
                         .map(|grant| WriterRefused {
                             replica: grant.replica,
-                            refusal: WriterRefusal::NotPlacedHere,
+                            refusal: WriterRefusal::FailingOver,
                         })
                         .collect(),
                 }
@@ -166,7 +166,7 @@ mod tests {
     async fn a_grant_runs_from_before_the_send() {
         let link = Granting::default();
         let book = LeaseBook::default();
-        book.place(&BTreeMap::from([(replica(), 3)]));
+        book.place(&BTreeMap::from([(replica(), 3)]), 0);
         let before = boot_clock_ns();
         let pushes = renew_once(&link, &book, "n1").await;
         let after = boot_clock_ns();
@@ -177,11 +177,12 @@ mod tests {
                 epoch: 3
             }]
         );
-        let [LeasePush::Extend { expires_ns, .. }] = pushes.as_slice() else {
+        let [LeasePush::Extend { lease: granted, .. }] = pushes.as_slice() else {
             panic!("expected one extension, got {pushes:?}");
         };
         let lease = u64::try_from(LEASE.as_nanos()).unwrap();
-        assert!(*expires_ns >= before + lease && *expires_ns <= after + lease);
+        assert_eq!(granted.epoch, 3);
+        assert!(granted.expires_ns >= before + lease && granted.expires_ns <= after + lease);
         assert_eq!(next_renewal(&book), RENEW_EVERY);
     }
 
@@ -192,15 +193,15 @@ mod tests {
             ..Granting::default()
         };
         let book = LeaseBook::default();
-        book.place(&BTreeMap::from([(replica(), 0)]));
+        book.place(&BTreeMap::from([(replica(), 0)]), 0);
         assert!(renew_once(&link, &book, "n1").await.is_empty());
         assert_eq!(next_renewal(&book), RETRY_EVERY);
     }
 
     #[tokio::test]
-    async fn a_refusal_revokes_the_running_replica() {
+    async fn a_failover_refusal_revokes_the_running_replica() {
         let book = LeaseBook::default();
-        book.place(&BTreeMap::from([(replica(), 0)]));
+        book.place(&BTreeMap::from([(replica(), 0)]), 0);
         renew_once(&Granting::default(), &book, "n1").await;
         let refusing = Granting {
             refuse: true,
