@@ -43,6 +43,7 @@ use std::io::{self, Read, Write};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::hmac;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::sesame::crypto;
 
@@ -65,6 +66,11 @@ const MAX_CLUSTER_BYTES: usize = 256;
 const CIPHER_INFO: &str = "reliaburger-volume-archive-cipher-v1";
 const NONCE_INFO: &str = "reliaburger-volume-archive-nonce-v1";
 const CHECK_INFO: &str = "reliaburger-volume-archive-key-check-v1";
+const MANIFEST_INFO: &str = "reliaburger-volume-archive-manifest-v1";
+/// What the key check's HMAC is over. The header publishes the HMAC, never
+/// a raw HKDF output: a raw one is exactly the key a blob forged with this
+/// salt and info would unwrap with.
+const CHECK_MESSAGE: &[u8] = b"reliaburger-volume-archive-key-check";
 
 /// Why a sealed archive can't be opened.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -75,6 +81,8 @@ pub enum SealError {
     UnsupportedVersion { found: u8 },
     #[error("sealed by cluster {found}, not this cluster ({expected})")]
     OtherCluster { found: String, expected: String },
+    #[error("sealed for another snapshot than the one its manifest names")]
+    OtherSnapshot,
     #[error("sealed under another master key")]
     WrongKey,
     #[error("truncated: the archive ends before its last chunk")]
@@ -92,21 +100,64 @@ struct ArchiveKeys {
     check: [u8; 32],
 }
 
+/// One HKDF output, wiped from memory when dropped.
+fn derive_key(
+    master_key: &[u8; 32],
+    salt: &[u8; 32],
+    info: &str,
+) -> Result<Zeroizing<[u8; 32]>, SealError> {
+    crypto::hkdf_derive_key(master_key, salt, info)
+        .map(Zeroizing::new)
+        .map_err(|e| SealError::Crypto(e.to_string()))
+}
+
 impl ArchiveKeys {
     fn derive(master_key: &[u8; 32], salt: &[u8; 32]) -> Result<Self, SealError> {
-        let crypto_error = |e: crypto::CryptoError| SealError::Crypto(e.to_string());
-        let cipher =
-            crypto::hkdf_derive_key(master_key, salt, CIPHER_INFO).map_err(crypto_error)?;
-        let nonce = crypto::hkdf_derive_key(master_key, salt, NONCE_INFO).map_err(crypto_error)?;
-        let check = crypto::hkdf_derive_key(master_key, salt, CHECK_INFO).map_err(crypto_error)?;
-        let cipher = UnboundKey::new(&AES_256_GCM, &cipher)
+        let cipher = derive_key(master_key, salt, CIPHER_INFO)?;
+        let nonce = derive_key(master_key, salt, NONCE_INFO)?;
+        let check_key = derive_key(master_key, salt, CHECK_INFO)?;
+        let mut check = [0u8; 32];
+        check.copy_from_slice(
+            hmac::sign(
+                &hmac::Key::new(hmac::HMAC_SHA256, &*check_key),
+                CHECK_MESSAGE,
+            )
+            .as_ref(),
+        );
+        let cipher = UnboundKey::new(&AES_256_GCM, &*cipher)
             .map_err(|_| SealError::Crypto("cipher key".to_string()))?;
         Ok(Self {
             cipher: LessSafeKey::new(cipher),
-            nonce: hmac::Key::new(hmac::HMAC_SHA256, &nonce),
+            nonce: hmac::Key::new(hmac::HMAC_SHA256, &*nonce),
             check,
         })
     }
+}
+
+/// The tag that authenticates an archive's manifest: an HMAC of its
+/// canonical bytes under a key derived from the master key and the
+/// archive's salt. Listing reads manifests without a key; a restore checks
+/// this before it trusts a field.
+pub fn manifest_tag(
+    master_key: &[u8; 32],
+    salt: &[u8; 32],
+    canonical: &[u8],
+) -> Result<[u8; 32], SealError> {
+    let key = derive_key(master_key, salt, MANIFEST_INFO)?;
+    let mut tag = [0u8; 32];
+    tag.copy_from_slice(hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &*key), canonical).as_ref());
+    Ok(tag)
+}
+
+/// Whether `tag` is [`manifest_tag`]'s answer, compared in constant time.
+pub fn manifest_tag_matches(
+    master_key: &[u8; 32],
+    salt: &[u8; 32],
+    canonical: &[u8],
+    tag: &[u8],
+) -> Result<bool, SealError> {
+    let key = derive_key(master_key, salt, MANIFEST_INFO)?;
+    Ok(hmac::verify(&hmac::Key::new(hmac::HMAC_SHA256, &*key), canonical, tag).is_ok())
 }
 
 /// The associated data of chunk `index`: the header it belongs to, where
@@ -188,7 +239,7 @@ impl<W: Write> SealWriter<W> {
         // The synthetic nonce: an HMAC of where the chunk is and what it
         // holds, under a key nothing else uses.
         let mut context = hmac::Context::with_key(&self.keys.nonce);
-        context.update(&aad[32..]);
+        context.update(&aad);
         context.update(&self.buffer);
         let tag = context.sign();
         let mut nonce = [0u8; NONCE_BYTES];
@@ -264,12 +315,15 @@ pub struct OpenReader<R: Read> {
 
 impl<R: Read> OpenReader<R> {
     /// Read and check the header: an archive of this format, sealed by
-    /// `cluster` (when given), under `master_key`, in that order.
+    /// `cluster` (when given), for the snapshot `salt` names (when given;
+    /// see [`super::archive_salt`]), under `master_key`, in that order.
     pub fn new(
         mut inner: R,
         master_key: &[u8; 32],
         cluster: Option<&str>,
+        salt: Option<&[u8; 32]>,
     ) -> Result<Self, OpenError> {
+        let expected_salt = salt;
         let mut fixed = [0u8; 8 + 1 + 32 + 32 + 2];
         // The magic first, so a short file of something else isn't called
         // a truncated archive.
@@ -301,8 +355,11 @@ impl<R: Read> OpenReader<R> {
             }
             .into());
         }
+        if expected_salt.is_some_and(|expected| *expected != salt) {
+            return Err(SealError::OtherSnapshot.into());
+        }
         let keys = ArchiveKeys::derive(master_key, &salt)?;
-        if keys.check != check {
+        if !ring_constant_time_eq(&keys.check, &check) {
             return Err(SealError::WrongKey.into());
         }
         let mut header = fixed.to_vec();
@@ -408,6 +465,14 @@ impl<R: Read> OpenReader<R> {
     }
 }
 
+/// Equality that takes the same time wherever the inputs differ.
+fn ring_constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter()
+        .zip(b)
+        .fold(0u8, |difference, (x, y)| difference | (x ^ y))
+        == 0
+}
+
 /// Why opening the next chunk failed.
 enum ReadFailure {
     Io(io::Error),
@@ -468,7 +533,11 @@ mod tests {
     const CLUSTER: &str = "sha256:aaaa";
 
     fn seal(plaintext: &[u8]) -> Vec<u8> {
-        let mut writer = SealWriter::new(Vec::new(), &KEY, SALT, CLUSTER).unwrap();
+        seal_with(plaintext, SALT)
+    }
+
+    fn seal_with(plaintext: &[u8], salt: [u8; 32]) -> Vec<u8> {
+        let mut writer = SealWriter::new(Vec::new(), &KEY, salt, CLUSTER).unwrap();
         // Odd-sized writes, so chunk boundaries fall mid-write.
         for piece in plaintext.chunks(10_007) {
             writer.write_all(piece).unwrap();
@@ -477,7 +546,7 @@ mod tests {
     }
 
     fn open(sealed: &[u8], key: &[u8; 32], cluster: Option<&str>) -> Result<Vec<u8>, SealError> {
-        let mut reader = match OpenReader::new(sealed, key, cluster) {
+        let mut reader = match OpenReader::new(sealed, key, cluster, None) {
             Ok(reader) => reader,
             Err(OpenError::Archive(e)) => return Err(e),
             Err(OpenError::Io(e)) => panic!("io: {e}"),
@@ -642,6 +711,102 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         assert!(writer.write(b"more").is_err());
         assert!(writer.finish().is_err());
+    }
+
+    fn frame(sealed: &[u8], index: usize) -> &[u8] {
+        let start = header_length() + index * FRAME_BYTES;
+        &sealed[start..(start + FRAME_BYTES).min(sealed.len())]
+    }
+
+    #[test]
+    fn a_chunk_spliced_from_another_archive_fails() {
+        let a = seal(&pattern(3 * CHUNK_BYTES));
+        let b = seal_with(&pattern(3 * CHUNK_BYTES), [2; 32]);
+        let mut spliced = a[..header_length() + FRAME_BYTES].to_vec();
+        spliced.extend_from_slice(frame(&b, 1));
+        spliced.extend_from_slice(frame(&a, 2));
+        assert_eq!(
+            open(&spliced, &KEY, Some(CLUSTER)),
+            Err(SealError::Corrupted { chunk: 1 })
+        );
+    }
+
+    #[test]
+    fn a_header_on_another_archive_chunks_fails() {
+        let a = seal(&pattern(2 * CHUNK_BYTES));
+        let b = seal_with(&pattern(2 * CHUNK_BYTES), [2; 32]);
+        let mut mixed = a[..header_length()].to_vec();
+        mixed.extend_from_slice(&b[header_length()..]);
+        assert_eq!(
+            open(&mixed, &KEY, Some(CLUSTER)),
+            Err(SealError::Corrupted { chunk: 0 })
+        );
+    }
+
+    #[test]
+    fn a_duplicated_chunk_fails() {
+        let a = seal(&pattern(3 * CHUNK_BYTES));
+        let mut doubled = a[..header_length() + FRAME_BYTES].to_vec();
+        doubled.extend_from_slice(frame(&a, 0));
+        doubled.extend_from_slice(&a[header_length() + FRAME_BYTES..]);
+        assert_eq!(
+            open(&doubled, &KEY, Some(CLUSTER)),
+            Err(SealError::Corrupted { chunk: 1 })
+        );
+    }
+
+    #[test]
+    fn trailing_bytes_after_the_last_chunk_fail() {
+        let mut sealed = seal(&pattern(CHUNK_BYTES + 100));
+        sealed.extend_from_slice(b"appended");
+        assert!(matches!(
+            open(&sealed, &KEY, Some(CLUSTER)),
+            Err(SealError::Corrupted { .. })
+        ));
+    }
+
+    #[test]
+    fn a_dropped_short_final_chunk_is_truncated() {
+        let sealed = seal(&pattern(2 * CHUNK_BYTES + 100));
+        let without_last = &sealed[..header_length() + 2 * FRAME_BYTES];
+        assert_eq!(
+            open(without_last, &KEY, Some(CLUSTER)),
+            Err(SealError::Truncated)
+        );
+    }
+
+    #[test]
+    fn an_archive_for_another_snapshot_is_named_before_the_key_is_tried() {
+        let sealed = seal(&pattern(100));
+        let refused =
+            match OpenReader::new(sealed.as_slice(), &OTHER_KEY, Some(CLUSTER), Some(&[9; 32])) {
+                Err(OpenError::Archive(e)) => e,
+                _ => panic!("expected a refusal"),
+            };
+        assert_eq!(refused, SealError::OtherSnapshot);
+        assert!(OpenReader::new(sealed.as_slice(), &KEY, Some(CLUSTER), Some(&SALT)).is_ok());
+    }
+
+    /// The header publishes an HMAC of a derived key, never the key: a raw
+    /// HKDF output here is what a wrapped blob forged with this salt and
+    /// info would unwrap with.
+    #[test]
+    fn the_key_check_is_not_a_derived_key() {
+        let sealed = seal(&pattern(10));
+        let check = &sealed[8 + 1 + 32..8 + 1 + 32 + 32];
+        for info in [CIPHER_INFO, NONCE_INFO, CHECK_INFO, MANIFEST_INFO] {
+            let derived = crypto::hkdf_derive_key(&KEY, &SALT, info).unwrap();
+            assert_ne!(check, derived.as_slice(), "{info}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_tag_checks_its_bytes_salt_and_key() {
+        let tag = manifest_tag(&KEY, &SALT, b"manifest").unwrap();
+        assert!(manifest_tag_matches(&KEY, &SALT, b"manifest", &tag).unwrap());
+        assert!(!manifest_tag_matches(&KEY, &SALT, b"manifesT", &tag).unwrap());
+        assert!(!manifest_tag_matches(&KEY, &[2; 32], b"manifest", &tag).unwrap());
+        assert!(!manifest_tag_matches(&OTHER_KEY, &SALT, b"manifest", &tag).unwrap());
     }
 
     #[test]

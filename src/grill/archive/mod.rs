@@ -36,11 +36,32 @@ pub use manifest::{ArchiveManifest, ManifestProblem, read_manifest};
 
 /// What an archive is sealed with and for: the cluster master key, and the
 /// cluster's identity.
-#[derive(Clone)]
+///
+/// Deliberately not `Clone`: share one behind an `Arc`, so there's one copy
+/// of the key, wiped from memory when the last holder drops it.
 pub struct ArchiveSeal {
-    pub master_key: [u8; 32],
+    master_key: zeroize::Zeroizing<[u8; 32]>,
     /// The cluster's root CA fingerprint ([`cluster_identity`]).
-    pub cluster: String,
+    cluster: String,
+}
+
+impl ArchiveSeal {
+    /// Seal with `master_key`, for the cluster `cluster` names.
+    pub fn new(master_key: [u8; 32], cluster: String) -> Self {
+        Self {
+            master_key: zeroize::Zeroizing::new(master_key),
+            cluster,
+        }
+    }
+
+    /// The cluster's identity.
+    pub fn cluster(&self) -> &str {
+        &self.cluster
+    }
+
+    pub(crate) fn master_key(&self) -> &[u8; 32] {
+        &self.master_key
+    }
 }
 
 impl std::fmt::Debug for ArchiveSeal {
@@ -57,9 +78,62 @@ impl std::fmt::Debug for ArchiveSeal {
 /// rotated, and comes back with a council recovered from a backup, so
 /// archives stay restorable across all of those, and no other cluster
 /// shares it.
-pub fn cluster_identity(root_ca_der: &[u8]) -> String {
-    format!("sha256:{}", hex::encode(Sha256::digest(root_ca_der)))
+///
+/// `None` for an empty certificate, which would give every such cluster the
+/// same identity.
+pub fn cluster_identity(root_ca_der: &[u8]) -> Option<String> {
+    (!root_ca_der.is_empty())
+        .then(|| format!("sha256:{}", hex::encode(Sha256::digest(root_ca_der))))
 }
+
+/// The salt `manifest`'s archive must have been sealed under, from the
+/// snapshot it names.
+pub fn manifest_salt(manifest: &ArchiveManifest) -> [u8; 32] {
+    archive_salt(
+        &manifest.cluster,
+        &manifest.node,
+        &manifest.namespace,
+        &manifest.app,
+        &manifest.volume_path,
+        &manifest.snapshot,
+        manifest.created_at,
+    )
+}
+
+/// Fill in `manifest.authentication`: an HMAC of the rest of it, under a
+/// key derived from the master key and the archive's salt.
+pub fn authenticate_manifest(
+    manifest: &mut ArchiveManifest,
+    seal: &ArchiveSeal,
+) -> Result<(), seal::SealError> {
+    let tag = seal::manifest_tag(
+        seal.master_key(),
+        &manifest_salt(manifest),
+        &manifest::canonical_bytes(manifest),
+    )?;
+    manifest.authentication = hex::encode(tag);
+    Ok(())
+}
+
+/// Whether `manifest`'s authentication holds under `seal`'s key.
+fn manifest_authentic(manifest: &ArchiveManifest, seal: &ArchiveSeal) -> bool {
+    let Ok(tag) = hex::decode(&manifest.authentication) else {
+        return false;
+    };
+    seal::manifest_tag_matches(
+        seal.master_key(),
+        &manifest_salt(manifest),
+        &manifest::canonical_bytes(manifest),
+        &tag,
+    )
+    .unwrap_or(false)
+}
+
+/// The most bytes a manifest may have. One is about 1 KiB.
+pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+
+/// The most manifests one listing reads.
+pub const MAX_LISTED_MANIFESTS: usize = 10_000;
 
 /// The salt one archive is sealed under, from what identifies its
 /// snapshot. Unique per snapshot, and the same on every retry of its
@@ -101,7 +175,7 @@ pub fn write_archive<W: Write>(
     seal: &ArchiveSeal,
     salt: [u8; 32],
 ) -> std::io::Result<(W, tree::TreeStats)> {
-    let sealer = seal::SealWriter::new(out, &seal.master_key, salt, &seal.cluster)?;
+    let sealer = seal::SealWriter::new(out, seal.master_key(), salt, &seal.cluster)?;
     let encoder = flate2::write::GzEncoder::new(sealer, flate2::Compression::default());
     let mut builder = tar::Builder::new(encoder);
     let stats = tree::append_tree(&mut builder, root)?;
@@ -114,17 +188,21 @@ pub fn write_archive<W: Write>(
 ///
 /// Reads to the end of the seal even after the tar stream stops, so an
 /// archive missing its last chunk never counts as restored.
+/// `salt` is the one the archive's manifest names ([`manifest_salt`]); an
+/// archive sealed for another snapshot is refused before anything opens.
 pub fn read_archive<R: Read>(
     input: R,
     seal: &ArchiveSeal,
+    salt: &[u8; 32],
     destination: &Path,
 ) -> Result<(), ReadProblem> {
-    let mut opener = seal::OpenReader::new(input, &seal.master_key, Some(&seal.cluster)).map_err(
-        |e| match e {
-            seal::OpenError::Archive(e) => ReadProblem::Seal(e),
-            seal::OpenError::Io(e) => ReadProblem::Io(format!("read: {e}")),
-        },
-    )?;
+    let mut opener =
+        seal::OpenReader::new(input, seal.master_key(), Some(&seal.cluster), Some(salt)).map_err(
+            |e| match e {
+                seal::OpenError::Archive(e) => ReadProblem::Seal(e),
+                seal::OpenError::Io(e) => ReadProblem::Io(format!("read: {e}")),
+            },
+        )?;
     let mut decoder = flate2::read::GzDecoder::new(&mut opener);
     let unpacked = tree::unpack_tree(&mut decoder, destination)
         .and_then(|()| std::io::copy(&mut decoder, &mut std::io::sink()).map(drop));
@@ -169,6 +247,11 @@ pub enum ArchiveError {
         problem: ManifestProblem,
     },
     #[error(
+        "manifest {manifest} doesn't match its archive: {reason}; someone with write access \
+         to the bucket may have changed it"
+    )]
+    ManifestMismatch { manifest: String, reason: String },
+    #[error(
         "archive {archive} was sealed by cluster {archive_cluster}, not this one \
          ({this_cluster}); restore it on the cluster that wrote it"
     )]
@@ -209,6 +292,7 @@ impl ArchiveError {
             Self::Destination { .. } => "invalid_destination",
             Self::ManifestMissing { .. } => "manifest_missing",
             Self::Manifest { .. } => "manifest_unreadable",
+            Self::ManifestMismatch { .. } => "manifest_mismatch",
             Self::OtherCluster { .. } => "other_cluster",
             Self::ArchiveMissing { .. } => "archive_missing",
             Self::Truncated { .. } => "truncated",
@@ -221,9 +305,13 @@ impl ArchiveError {
         }
     }
 
-    fn from_read(archive: &str, problem: ReadProblem) -> Self {
+    fn from_read(manifest: &str, archive: &str, problem: ReadProblem) -> Self {
         let archive = archive.to_string();
         match problem {
+            ReadProblem::Seal(seal::SealError::OtherSnapshot) => Self::ManifestMismatch {
+                manifest: manifest.to_string(),
+                reason: format!("{archive} was sealed for another snapshot"),
+            },
             ReadProblem::Seal(seal::SealError::WrongKey) => Self::WrongKey { archive },
             ReadProblem::Seal(seal::SealError::OtherCluster { found, expected }) => {
                 Self::OtherCluster {
@@ -303,9 +391,10 @@ impl ArchiveStore {
     }
 
     /// Every manifest for `namespace/app`, whichever node and volume wrote
-    /// it, newest first. Reads manifests only, so it needs no master key.
-    /// A manifest that can't be read is listed with its reason rather than
-    /// failing the listing.
+    /// it, newest first. Reads manifests only, so it needs no master key,
+    /// and so nothing it returns is authenticated: a restore checks the
+    /// manifest it uses against the master key. A manifest that can't be
+    /// read is listed with its reason rather than failing the listing.
     pub async fn list(
         &self,
         namespace: &str,
@@ -324,9 +413,16 @@ impl ArchiveStore {
                 && parts
                     .pop()
                     .is_some_and(|name| name.as_ref().ends_with(".json"));
-            if is_manifest {
-                keys.push(key);
+            if !is_manifest {
+                continue;
             }
+            if keys.len() == MAX_LISTED_MANIFESTS {
+                return Err(ArchiveError::Store(format!(
+                    "{app_prefix} holds more than {MAX_LISTED_MANIFESTS} manifests; prune it, \
+                     or lower [storage.snapshots] retain"
+                )));
+            }
+            keys.push(key);
         }
         let mut listed = Vec::with_capacity(keys.len());
         for key in keys {
@@ -344,15 +440,18 @@ impl ArchiveStore {
         Ok(listed)
     }
 
+    /// Read the manifest at `key`: at most [`MAX_MANIFEST_BYTES`], parsed,
+    /// and filed where its own fields say it belongs.
     async fn read_manifest(
         &self,
         key: &object_store::path::Path,
     ) -> Result<ArchiveManifest, ArchiveError> {
-        let bytes = match self.store.get(key).await {
-            Ok(got) => got
-                .bytes()
-                .await
-                .map_err(|e| ArchiveError::Store(e.to_string()))?,
+        let unreadable = |reason: String| ArchiveError::Manifest {
+            manifest: key.to_string(),
+            problem: ManifestProblem::Unreadable(reason),
+        };
+        let got = match self.store.get(key).await {
+            Ok(got) => got,
             Err(object_store::Error::NotFound { .. }) => {
                 return Err(ArchiveError::ManifestMissing {
                     manifest: key.to_string(),
@@ -360,27 +459,111 @@ impl ArchiveStore {
             }
             Err(e) => return Err(ArchiveError::Store(e.to_string())),
         };
-        read_manifest(&bytes).map_err(|problem| ArchiveError::Manifest {
+        if got.meta.size > MAX_MANIFEST_BYTES {
+            return Err(unreadable(format!(
+                "it is {} bytes, more than a manifest's {MAX_MANIFEST_BYTES}",
+                got.meta.size
+            )));
+        }
+        let bytes = got
+            .bytes()
+            .await
+            .map_err(|e| ArchiveError::Store(e.to_string()))?;
+        if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(unreadable(format!(
+                "it is more than a manifest's {MAX_MANIFEST_BYTES} bytes"
+            )));
+        }
+        let manifest = read_manifest(&bytes).map_err(|problem| ArchiveError::Manifest {
             manifest: key.to_string(),
             problem,
-        })
+        })?;
+        self.check_placement(key, &manifest)
+            .map_err(|reason| ArchiveError::ManifestMismatch {
+                manifest: key.to_string(),
+                reason,
+            })?;
+        Ok(manifest)
+    }
+
+    /// A manifest sits at `<prefix>/<namespace>/<app>/<node>/<volume>/
+    /// manifests/<name>`, and its archive at `.../archives/<digest name>`
+    /// beside it. One that names another app, node or volume than its own
+    /// place, or points at an archive elsewhere, is refused.
+    fn check_placement(
+        &self,
+        key: &object_store::path::Path,
+        manifest: &ArchiveManifest,
+    ) -> Result<(), String> {
+        let relative: Vec<String> = key
+            .prefix_match(&self.prefix)
+            .ok_or_else(|| format!("it isn't under {}", self.prefix))?
+            .map(|part| part.as_ref().to_string())
+            .collect();
+        let slug = crate::grill::snapshot::volume_slug(&manifest.volume_path);
+        let expected = [
+            manifest.namespace.as_str(),
+            manifest.app.as_str(),
+            manifest.node.as_str(),
+            slug.as_str(),
+            "manifests",
+        ];
+        if relative.len() != 6 || relative[..5] != expected {
+            return Err(format!(
+                "it names {}/{} on {} ({}), not the place it's stored",
+                manifest.namespace, manifest.app, manifest.node, manifest.volume_path
+            ));
+        }
+        let archive = self
+            .prefix
+            .clone()
+            .join(manifest.namespace.as_str())
+            .join(manifest.app.as_str())
+            .join(manifest.node.as_str())
+            .join(slug.as_str())
+            .join("archives")
+            .join(archive_file_name(&manifest.sha256));
+        if manifest.archive != archive.as_ref() {
+            return Err(format!(
+                "its archive {} isn't the one beside it ({archive})",
+                manifest.archive
+            ));
+        }
+        Ok(())
     }
 
     /// Restore the archive `manifest_key` names into `destination`, which
     /// must not exist yet; its parent holds the download while it's
-    /// checked. On any failure nothing is left at `destination`.
+    /// checked, and the destination is made `0700` until the archive's own
+    /// root mode lands. On any failure nothing is left at `destination`.
+    /// A restore killed part-way can leave a partial `destination`:
+    /// staging and renaming it into place is the caller's (group 2's) job.
     ///
-    /// The checks run cheapest first, and each failure has its own reason:
-    /// the manifest (missing, unreadable, another schema), the cluster that
-    /// sealed it, the archive's presence, its length (truncated), its
-    /// digest (corrupted), the master key, and then every chunk as it
-    /// unpacks.
+    /// The checks run cheapest first, and each failure has its own
+    /// [`ArchiveError::code`]: the destination (`destination_exists`), the
+    /// manifest (`manifest_missing`, `manifest_unreadable`, and
+    /// `manifest_mismatch` for one filed somewhere its fields don't name),
+    /// the cluster it names (`other_cluster`), the archive's presence
+    /// (`archive_missing`), its length (`truncated`) and digest
+    /// (`corrupted`), then the sealed header: the cluster again, the
+    /// snapshot the manifest names (`manifest_mismatch`) and the master key
+    /// (`wrong_key`); then the manifest's own authentication
+    /// (`manifest_mismatch`), and every chunk as it unpacks (`corrupted`).
     pub async fn restore_into(
         &self,
         manifest_key: &str,
-        seal: &ArchiveSeal,
+        seal: &Arc<ArchiveSeal>,
         destination: &Path,
     ) -> Result<ArchiveManifest, ArchiveError> {
+        let exists = destination.to_path_buf();
+        let taken = tokio::task::spawn_blocking(move || std::fs::symlink_metadata(&exists).is_ok())
+            .await
+            .map_err(|e| ArchiveError::Io(format!("restore task: {e}")))?;
+        if taken {
+            return Err(ArchiveError::DestinationExists {
+                path: destination.to_path_buf(),
+            });
+        }
         let key = object_store::path::Path::from(manifest_key);
         let manifest = self.read_manifest(&key).await?;
         if manifest.cluster != seal.cluster {
@@ -396,14 +579,15 @@ impl ArchiveStore {
             .to_path_buf();
 
         let download = self.download(&manifest, &parent).await?;
-        let archive = manifest.archive.clone();
-        let seal = seal.clone();
+        let checked = manifest.clone();
+        let seal = Arc::clone(seal);
         let destination = destination.to_path_buf();
+        let manifest_key = manifest_key.to_string();
         tokio::task::spawn_blocking(move || {
             // Closed and unlinked here, off the runtime, before the
             // restore returns.
             let download = download.into_inner();
-            let result = unpack_download(&download, &archive, &seal, &destination);
+            let result = unpack_download(&download, &manifest_key, &checked, &seal, &destination);
             drop(download);
             // Remove what this restore unpacked, never a directory that
             // was there before it.
@@ -516,14 +700,35 @@ impl ArchiveStore {
     }
 }
 
-/// Open a downloaded archive and unpack it into `destination`. Blocking.
+/// Check a downloaded archive's header and its manifest's authentication,
+/// then unpack it into `destination`. Blocking.
 fn unpack_download(
     download: &tempfile::NamedTempFile,
-    archive: &str,
+    manifest_key: &str,
+    manifest: &ArchiveManifest,
     seal: &ArchiveSeal,
     destination: &Path,
 ) -> Result<(), ArchiveError> {
-    match std::fs::create_dir(destination) {
+    use std::os::unix::fs::DirBuilderExt;
+    let salt = manifest_salt(manifest);
+    let from_read = |problem| ArchiveError::from_read(manifest_key, &manifest.archive, problem);
+    // The header first: another snapshot's archive and the wrong key each
+    // get their own reason before the manifest's tag is judged.
+    let file = std::fs::File::open(download.path())
+        .map_err(|e| ArchiveError::Io(format!("download spool: {e}")))?;
+    seal::OpenReader::new(file, seal.master_key(), Some(&seal.cluster), Some(&salt)).map_err(
+        |e| match e {
+            seal::OpenError::Archive(e) => from_read(ReadProblem::Seal(e)),
+            seal::OpenError::Io(e) => ArchiveError::Io(format!("read: {e}")),
+        },
+    )?;
+    if !manifest_authentic(manifest, seal) {
+        return Err(ArchiveError::ManifestMismatch {
+            manifest: manifest_key.to_string(),
+            reason: "its authentication doesn't hold under this cluster's master key".to_string(),
+        });
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(destination) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(ArchiveError::DestinationExists {
@@ -534,6 +739,5 @@ fn unpack_download(
     }
     let file = std::fs::File::open(download.path())
         .map_err(|e| ArchiveError::Io(format!("download spool: {e}")))?;
-    read_archive(std::io::BufReader::new(file), seal, destination)
-        .map_err(|problem| ArchiveError::from_read(archive, problem))
+    read_archive(std::io::BufReader::new(file), seal, &salt, destination).map_err(from_read)
 }

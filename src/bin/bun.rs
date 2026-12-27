@@ -2176,15 +2176,14 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         let seal = api_council
             .as_ref()
             .and_then(|council| council.wrapping_ikm().copied())
-            .zip(api_identity.as_ref())
-            .map(
-                |(master_key, identity)| reliaburger::grill::archive::ArchiveSeal {
-                    master_key,
-                    cluster: reliaburger::grill::archive::cluster_identity(
-                        &identity.snapshot().root_ca_der,
-                    ),
-                },
-            );
+            .zip(api_identity.as_ref().and_then(|identity| {
+                reliaburger::grill::archive::cluster_identity(&identity.snapshot().root_ca_der)
+            }))
+            .map(|(master_key, cluster)| {
+                std::sync::Arc::new(reliaburger::grill::archive::ArchiveSeal::new(
+                    master_key, cluster,
+                ))
+            });
         tokio::spawn(reliaburger::bun::snapshot_worker::run_snapshot_loop(
             config.storage.volumes.clone(),
             config.storage.snapshots.clone(),

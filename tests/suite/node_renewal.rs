@@ -1470,7 +1470,12 @@ fn secure_bun_renews_a_due_node_leaf_and_reuses_it_after_restart() {
         bootstrap::load_bootstrap_state(node.security.bootstrap_path.as_ref().unwrap()).unwrap();
     let issuer = state.active_ca(CaRole::Node).unwrap();
     let ca_key = rustls::pki_types::PrivateKeyDer::try_from(
-        crypto::unwrap_key(&master, issuer.private_key_wrapped.as_ref().unwrap()).unwrap(),
+        crypto::unwrap_key(
+            &master,
+            issuer.private_key_wrapped.as_ref().unwrap(),
+            "reliaburger-node-ca-wrap-v1",
+        )
+        .unwrap(),
     )
     .unwrap();
     let ca_key =
