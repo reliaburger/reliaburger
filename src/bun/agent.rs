@@ -123,6 +123,7 @@ mod status;
 mod status_snapshot;
 mod trace;
 mod volumes;
+mod writer_leases;
 
 use app_stop::{PendingStops, StopPurpose};
 pub use commands::{

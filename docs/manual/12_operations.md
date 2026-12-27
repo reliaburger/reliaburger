@@ -1062,6 +1062,57 @@ without) is dropped automatically. Restoring a council from a backup taken
 before a move puts the replica back on its source, and for about one poll
 interval plus the old target's stop time, both run it.
 
+## The writer lease
+
+An app with a standby (#2114, arriving through 0.4.2) runs on its home node
+only while that node holds a **writer lease** for it. Bun renews the lease
+with the leader every 10 seconds, and each answer lets the app run for 60
+seconds from when Bun sent the renewal. The workload's owner process, which
+keeps a container running through a Bun crash, enforces it: 10 seconds
+before the lease runs out it sends the app its stop signal, and 5 seconds
+before, it kills whatever is left. The leader moves the app to its standby
+only after 80 seconds without renewing it, so the old home has always
+stopped first. That's how a failover avoids two copies of a database taking
+writes, with no smart plug or IPMI.
+
+What you'll notice:
+
+- A new protected app, or one on a node whose Bun has just restarted, waits
+  for its first lease before it starts. Bun's journal says
+  `orchestrator: default/db waits for its writer lease: ...` until the
+  leader answers, normally within a second.
+- If the council loses quorum for more than about 40 seconds, every app with
+  a standby stops. The home can't tell "I'm cut off" from "nobody can
+  answer", so it stops; it starts again once a leader answers. The owner's
+  journal says `the writer lease runs out in ... ms; stopping the workload`.
+- An app with a standby needs a runtime whose workload owner can enforce the
+  lease: `runc`, or `process` with its durable owner. Apple Container has
+  none, and refuses such an app.
+- Declaring a standby on a running app restarts each of its replicas once,
+  so that the replica runs under a lease from its start.
+- The lease fences the app's own container only, so `relish apply` refuses
+  init containers and sidecars on an app with a standby: they mount the
+  same volumes.
+- A replica the leader takes away in the ordinary way (scaled in, moved by
+  `relish move` or a drain) stops with its full grace. Only a failover
+  kills the old home at once.
+- Leaders changing faster than every 80 seconds delay a failover, since
+  each new leader counts the home's silence from its own takeover.
+
+**Don't pause a VM that runs an app with a standby.** A hypervisor that
+pauses a whole VM stops its clocks too: on QEMU with KVM or HVF, a guest
+paused for 90 seconds comes back believing no time has passed
+([#3251](https://github.com/reliaburger/reliaburger/issues/3251)). If the app
+failed over meanwhile, the old home goes on writing until its next renewal
+is refused, which revokes the lease and kills the app at once: about 10
+seconds, or up to a minute if it can't reach the leader. Those writes stay
+on the old home's copy, not the standby. The manual failover
+0.4.2 adds skips the lease wait on your word that the old home is off: off
+has to mean not paused as well. On arm64 QEMU with KVM,
+`-cpu host,kvm-no-adjvtime=on` keeps the guest's clocks counting through a
+pause, which closes the gap. Suspending the whole host (a laptop's sleep)
+is fine: the lease's clock, `CLOCK_BOOTTIME`, counts through a suspend.
+
 ## Sizing a node's disk
 
 A node's disk holds four growing things besides images and volumes: logs,

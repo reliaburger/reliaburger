@@ -356,6 +356,11 @@ pub(crate) const UNAUDITED_ROUTES: &[(RouteMethod, &str, &str)] = &[
     ),
     (
         Post,
+        "/v1/moves/writer-leases/renew",
+        "node-to-node writer lease renewal, every ten seconds",
+    ),
+    (
+        Post,
         "/v1/addresses/release",
         "node-to-node failover address release, written to Raft",
     ),
