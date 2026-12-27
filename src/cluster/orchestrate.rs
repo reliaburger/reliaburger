@@ -284,6 +284,9 @@ pub struct NodeAssignments {
     pub move_generation: String,
     /// The standbys this node takes part in, as home or standby (#2114).
     pub standbys: Vec<crate::standby::node::StandbyOrder>,
+    /// Which received copies must stay wherever they are, and the
+    /// standbys this node is the home of, lost ones included (#2114).
+    pub standby_standing: crate::standby::node::StandbyStanding,
 }
 
 /// How the leader's scheduling loop is configured.
@@ -4654,7 +4657,13 @@ fn spawn_placement_reconciler_with_io_timeout(
             // Pull the standby cuts that are due, report the whole ones and
             // prune what the record no longer needs (#2114).
             standby_worker
-                .pass(&links, &assignments.standbys, &leader_url, io_timeout)
+                .pass(
+                    &links,
+                    &assignments.standbys,
+                    &assignments.standby_standing,
+                    &leader_url,
+                    io_timeout,
+                )
                 .await;
 
             // Placements already gone from this node retire before anything

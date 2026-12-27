@@ -634,6 +634,8 @@ means, the numbers that decide it and the line of code that does (see
 | `quota-blocked` | warning | A namespace quota keeps an app unplaced |
 | `standby-stale` | warning | An app's standby copy is older than its `max_loss` |
 | `standby-lost` | warning | An app has `[standby]`, but no node holds its copy |
+| `standby-seeding-slow` | warning | An app's standby has been seeding its first copy for longer than its `max_loss` and an hour more |
+| `standby-new-volume` | warning | An app was started afresh on another node with a new volume, and its standby keeps the last copy of the old one |
 | `volume-unprotected` | warning | An app with one replica and a managed volume has no standby, and its node uploads no archives |
 | `volume-home-away` | critical | An app waits for the node holding its volume |
 | `replicas-unknown` | warning | An app's replicas are on a suspect or dead node: they may still run |

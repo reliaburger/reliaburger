@@ -578,6 +578,17 @@ pub(super) fn council_app_evidence(
                     &desired.standbys,
                     app_id,
                     spec,
+                    desired
+                        .scheduling
+                        .get(app_id)
+                        .and_then(|placements| placements.first())
+                        .map(|placement| {
+                            let epoch = desired.moves.epoch(&crate::moves::Replica {
+                                app: app_id.clone(),
+                                ordinal: placement.ordinal,
+                            });
+                            (&placement.node_id, epoch)
+                        }),
                     now_unix_secs.saturating_mul(1000),
                 ),
             }

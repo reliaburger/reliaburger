@@ -19,7 +19,7 @@ use futures_util::StreamExt;
 use tokio::task::JoinHandle;
 
 use super::copy::{HeldCuts, HeldReceipt, HomeCuts, RECEIPT_SCHEMA, ReceivedVolume};
-use super::node::StandbyOrder;
+use super::node::{StandbyOrder, StandbyStanding};
 use super::types::StandbyCut;
 use crate::cluster::move_guard::VolumeLinks;
 use crate::meat::types::AppId;
@@ -30,11 +30,24 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// How often each side prunes what the record no longer needs.
 pub const PRUNE_EVERY: Duration = Duration::from_secs(60);
 
-/// How long a node keeps the cuts of an app it's no longer home or
-/// standby of, counted from the first prune that found it in no order. A
-/// leader that briefly hands out a short list, or a reassignment that's
-/// undone, shouldn't cost a full copy.
+/// How long a node keeps cuts it no longer needs, counted from the first
+/// prune that found them so: a home's cuts of an app it's no longer the
+/// home of, and received cuts the leader has released. A leader that
+/// briefly hands out a short list, or a reassignment that's undone,
+/// shouldn't cost a full copy.
 pub const ORPHAN_AFTER: Duration = Duration::from_secs(600);
+
+/// Which side of a standby a node's cuts are on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Side {
+    /// `.standby-cuts/`: snapshots the home took to send.
+    Home,
+    /// `.standby/`: copies the standby received.
+    Held,
+}
+
+/// One app's cuts on one side, `(side, (namespace, name))`.
+pub type SideApp = (Side, (String, String));
 
 /// How long the home may take to answer an ask for a cut: a Btrfs snapshot
 /// per volume.
@@ -125,15 +138,8 @@ pub struct StandbyWorker {
     /// Whether this node has taken part in a standby since it started, so
     /// it may hold cuts to prune after its last order goes.
     had_orders: bool,
-    /// When each app with cuts here was first found in no order.
-    orphaned_since: HashMap<(String, String), Instant>,
-}
-
-fn now_unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or_default()
+    /// When each app's cuts on each side were first found unneeded.
+    orphaned_since: HashMap<SideApp, Instant>,
 }
 
 /// The cut a receipt names, as the leader records it.
@@ -190,11 +196,12 @@ impl StandbyWorker {
         &mut self,
         links: &VolumeLinks<'_>,
         orders: &[StandbyOrder],
+        standing: &StandbyStanding,
         leader_url: &str,
         io_timeout: Duration,
     ) {
         super::node::record(links.node_name, orders);
-        super::gauge::record(links.node_name, orders, now_unix_ms());
+        super::gauge::record(links.node_name, &standing.homes);
         self.had_orders |= !orders.is_empty();
         // A node that has taken part in no standby since it started has
         // nothing to do, and nothing to ask its agent.
@@ -211,53 +218,86 @@ impl StandbyWorker {
             self.pruned_at = Some(Instant::now());
             let copying = self.copies.keys().cloned().collect();
             prune(links.node_name, orders, &volumes_dir, copying).await;
-            self.prune_orphans(orders, &volumes_dir, Instant::now())
-                .await;
+            self.prune_orphans(
+                links.node_name,
+                orders,
+                standing,
+                &volumes_dir,
+                Instant::now(),
+            )
+            .await;
         }
     }
 
-    /// Delete the cuts of apps this node has been in no order of for
-    /// [`ORPHAN_AFTER`], as home or standby.
+    /// Delete the cuts this node no longer needs: a home's of an app it
+    /// isn't the home of any more, and received ones the leader has
+    /// released ([`keeps`]), each once unneeded for [`ORPHAN_AFTER`].
     async fn prune_orphans(
         &mut self,
+        node: &str,
         orders: &[StandbyOrder],
+        standing: &StandbyStanding,
         volumes_dir: &std::path::Path,
         now: Instant,
     ) {
         let dir = volumes_dir.to_path_buf();
-        let found = tokio::task::spawn_blocking(move || {
-            let mut apps = HomeCuts::new(&dir).apps().unwrap_or_default();
-            apps.extend(HeldCuts::new(&dir).apps().unwrap_or_default());
-            apps.sort();
-            apps.dedup();
-            apps
+        let listed = tokio::task::spawn_blocking(move || {
+            (HomeCuts::new(&dir).apps(), HeldCuts::new(&dir).apps())
         })
-        .await
-        .unwrap_or_default();
-        let due = orphans_due(&found, orders, &mut self.orphaned_since, now);
+        .await;
+        let (home, held) = match listed {
+            Ok(lists) => lists,
+            Err(error) => {
+                crate::diag!("standby: listing the cuts here stopped: {error}");
+                return;
+            }
+        };
+        let mut found: Vec<SideApp> = Vec::new();
+        for (side, apps) in [(Side::Home, home), (Side::Held, held)] {
+            match apps {
+                Ok(apps) => found.extend(apps.into_iter().map(|app| (side, app))),
+                Err(error) => {
+                    crate::diag!("standby: listing the {side:?} cuts here failed: {error}")
+                }
+            }
+        }
+        let due = orphans_due(
+            &found,
+            |side, app| keeps(side, node, app, orders, standing),
+            &mut self.orphaned_since,
+            now,
+        );
         if due.is_empty() {
             return;
         }
         let dir = volumes_dir.to_path_buf();
         let forgotten = tokio::task::spawn_blocking(move || {
             due.into_iter()
-                .map(|(namespace, app)| {
-                    let home = HomeCuts::new(&dir).forget(&namespace, &app);
-                    let held = HeldCuts::new(&dir).forget(&namespace, &app);
-                    (namespace, app, home.and(held))
+                .map(|(side, (namespace, app))| {
+                    let result = match side {
+                        Side::Home => HomeCuts::new(&dir).forget(&namespace, &app),
+                        Side::Held => HeldCuts::new(&dir).forget(&namespace, &app),
+                    };
+                    (side, namespace, app, result)
                 })
                 .collect::<Vec<_>>()
         })
         .await
         .unwrap_or_default();
-        for (namespace, app, result) in forgotten {
-            match result {
-                Ok(()) => crate::diag!(
-                    "standby: removed {namespace}/{app}'s cuts: this node has been in no standby \
-                     of it for {}s",
+        for (side, namespace, app, result) in forgotten {
+            match (side, result) {
+                (Side::Home, Ok(())) => crate::diag!(
+                    "standby: removed the cuts taken here of {namespace}/{app}: this node hasn't \
+                     been its home for {}s",
                     ORPHAN_AFTER.as_secs()
                 ),
-                Err(error) => {
+                (Side::Held, Ok(())) => crate::diag!(
+                    "standby: removed the copies received here of {namespace}/{app}: the leader \
+                     released them {}s ago (another node holds a whole copy, or the app or its \
+                     [standby] is gone)",
+                    ORPHAN_AFTER.as_secs()
+                ),
+                (_, Err(error)) => {
                     crate::diag!("standby: removing {namespace}/{app}'s cuts failed: {error}")
                 }
             }
@@ -441,20 +481,44 @@ pub(crate) fn prune_now(
     failures
 }
 
-/// The apps in `found` (with cuts on this node) that no order names and
-/// that have been so for [`ORPHAN_AFTER`]; `since` keeps when each was
-/// first found orphaned, and forgets the ones an order names again.
-pub fn orphans_due(
-    found: &[(String, String)],
+/// Whether `node` must keep its `side` cuts of `app` (review of #3288). A
+/// home keeps the cuts it took while it's the app's home. A node keeps
+/// the copies it received while it's the app's standby, and also while
+/// the leader lists the app as unsettled: no node holds a recorded whole
+/// cut of its current generation (it's being re-seeded elsewhere, or its
+/// standby is lost), so these may be the only copy there is. Being in no
+/// order is never enough: only the leader's word releases a copy.
+pub fn keeps(
+    side: Side,
+    node: &str,
+    (namespace, app): &(String, String),
     orders: &[StandbyOrder],
-    since: &mut HashMap<(String, String), Instant>,
-    now: Instant,
-) -> Vec<(String, String)> {
-    let named = |(namespace, app): &(String, String)| {
-        orders
+    standing: &StandbyStanding,
+) -> bool {
+    let named = |id: &AppId| &id.namespace == namespace && &id.name == app;
+    match side {
+        Side::Home => orders
             .iter()
-            .any(|order| &order.app.namespace == namespace && &order.app.name == app)
-    };
+            .any(|order| named(&order.app) && order.home.0 == node),
+        Side::Held => {
+            orders
+                .iter()
+                .any(|order| named(&order.app) && order.node.0 == node)
+                || standing.unsettled.iter().any(named)
+        }
+    }
+}
+
+/// The cuts in `found` that `keep` hasn't wanted for [`ORPHAN_AFTER`];
+/// `since` keeps when each was first found unwanted, and forgets the ones
+/// wanted again.
+pub fn orphans_due(
+    found: &[SideApp],
+    keep: impl Fn(Side, &(String, String)) -> bool,
+    since: &mut HashMap<SideApp, Instant>,
+    now: Instant,
+) -> Vec<SideApp> {
+    let named = |(side, app): &SideApp| keep(*side, app);
     since.retain(|app, _| found.contains(app) && !named(app));
     let mut due = Vec::new();
     for app in found.iter().filter(|app| !named(app)) {
@@ -841,33 +905,138 @@ mod tests {
         ));
     }
 
+    fn db_on(side: Side) -> SideApp {
+        (side, ("default".to_string(), "db".to_string()))
+    }
+
+    fn unsettled() -> StandbyStanding {
+        StandbyStanding {
+            unsettled: vec![AppId::new("db", "default")],
+            homes: Vec::new(),
+        }
+    }
+
+    /// Run `orphans_due` for node `b` at `at`.
+    fn due_on_b(
+        found: &[SideApp],
+        orders: &[StandbyOrder],
+        standing: &StandbyStanding,
+        since: &mut HashMap<SideApp, Instant>,
+        at: Instant,
+    ) -> Vec<SideApp> {
+        orphans_due(
+            found,
+            |side, app| keeps(side, "b", app, orders, standing),
+            since,
+            at,
+        )
+    }
+
+    /// Review of #3288: b held db's standby and was replaced (c seeds a
+    /// new generation) or lost: it's in no order, but the leader lists db
+    /// as unsettled, so b keeps its copy however long that lasts. Once c
+    /// holds a recorded whole cut the leader stops listing it, and b
+    /// deletes its copy after the grace.
     #[test]
-    fn an_app_in_no_order_is_pruned_only_after_the_grace() {
-        let found = vec![("default".to_string(), "db".to_string())];
+    fn a_received_copy_waits_for_the_leader_s_release() {
+        let found = vec![db_on(Side::Held)];
         let mut since = HashMap::new();
         let start = Instant::now();
-        let ordered = vec![order("b", "a", None)];
-        assert!(orphans_due(&found, &ordered, &mut since, start).is_empty());
+        let replaced = vec![order("c", "a", None)];
+        for at in [start, start + ORPHAN_AFTER * 10] {
+            assert!(due_on_b(&found, &replaced, &unsettled(), &mut since, at).is_empty());
+            assert!(due_on_b(&found, &[], &unsettled(), &mut since, at).is_empty());
+        }
         assert!(since.is_empty());
-        assert!(orphans_due(&found, &[], &mut since, start).is_empty());
-        assert!(
-            orphans_due(
+        let released = StandbyStanding::default();
+        let later = start + ORPHAN_AFTER * 11;
+        assert!(due_on_b(&found, &replaced, &released, &mut since, later).is_empty());
+        assert_eq!(
+            due_on_b(
                 &found,
-                &[],
+                &replaced,
+                &released,
                 &mut since,
-                start + ORPHAN_AFTER - Duration::from_secs(1)
+                later + ORPHAN_AFTER
+            ),
+            found
+        );
+    }
+
+    /// A home's own cuts go 10 minutes after it stops being the home,
+    /// whatever the leader lists; being named again restarts the count.
+    #[test]
+    fn a_home_s_cuts_go_after_the_grace_once_it_is_no_longer_the_home() {
+        let found = vec![db_on(Side::Home)];
+        let mut since = HashMap::new();
+        let start = Instant::now();
+        let home = vec![order("c", "b", None)];
+        assert!(due_on_b(&found, &home, &unsettled(), &mut since, start).is_empty());
+        assert!(since.is_empty());
+        assert!(due_on_b(&found, &[], &unsettled(), &mut since, start).is_empty());
+        let almost = start + ORPHAN_AFTER - Duration::from_secs(1);
+        assert!(due_on_b(&found, &[], &unsettled(), &mut since, almost).is_empty());
+        assert!(
+            due_on_b(
+                &found,
+                &home,
+                &unsettled(),
+                &mut since,
+                start + ORPHAN_AFTER
             )
             .is_empty()
         );
-        // Named again: the count starts over.
-        assert!(orphans_due(&found, &ordered, &mut since, start + ORPHAN_AFTER).is_empty());
         let later = start + ORPHAN_AFTER * 2;
-        assert!(orphans_due(&found, &[], &mut since, later).is_empty());
+        assert!(due_on_b(&found, &[], &unsettled(), &mut since, later).is_empty());
         assert_eq!(
-            orphans_due(&found, &[], &mut since, later + ORPHAN_AFTER),
+            due_on_b(&found, &[], &unsettled(), &mut since, later + ORPHAN_AFTER),
             found
         );
         assert!(since.is_empty());
+    }
+
+    /// After a role change each side is judged on its own: b, now db's home
+    /// (a failover onto it), keeps the copies it received while db is
+    /// unsettled and loses them once released; a, now the standby, drops
+    /// the cuts it took as home after the grace.
+    #[test]
+    fn after_a_role_change_each_side_is_judged_on_its_own() {
+        let now_home = vec![order("a", "b", None)];
+        assert!(keeps(
+            Side::Held,
+            "b",
+            &db_on(Side::Held).1,
+            &now_home,
+            &unsettled()
+        ));
+        assert!(!keeps(
+            Side::Held,
+            "b",
+            &db_on(Side::Held).1,
+            &now_home,
+            &StandbyStanding::default()
+        ));
+        assert!(keeps(
+            Side::Home,
+            "b",
+            &db_on(Side::Home).1,
+            &now_home,
+            &unsettled()
+        ));
+        assert!(!keeps(
+            Side::Home,
+            "a",
+            &db_on(Side::Home).1,
+            &now_home,
+            &unsettled()
+        ));
+        assert!(keeps(
+            Side::Held,
+            "a",
+            &db_on(Side::Held).1,
+            &now_home,
+            &unsettled()
+        ));
     }
 
     #[test]

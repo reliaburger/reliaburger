@@ -821,6 +821,8 @@ mod tests {
                     copy_age_secs: Some(130),
                     reason: None,
                     fits: false,
+                    seeding_for_secs: None,
+                    new_volume: None,
                 }),
                 ..desired(1, &[("node-1", 1)])
             }]),

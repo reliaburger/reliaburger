@@ -437,14 +437,17 @@ fn status_for(
     }
 }
 
-/// The 5 built-in alert rules, at `thresholds` (`[alerts.thresholds]` in
-/// node.toml, #2757). Each description quotes its rule's threshold.
+/// The 7 built-in alert rules, at `thresholds` (`[alerts.thresholds]` in
+/// node.toml, #2757). Each pressure rule's description quotes its
+/// threshold.
 ///
 /// The first four are node-level and fire on pressure, never on idleness:
-/// an idle node is spare capacity, not a fault (#2171). The fifth,
-/// `standby_stale` (#2114), reads the standby copy ages a home node writes
-/// for its apps ([`crate::standby::gauge`]): a copy older than its app's
-/// `max_loss` for a minute.
+/// an idle node is spare capacity, not a fault (#2171). The last three
+/// (#2114) read what a home node writes of its apps' standbys
+/// ([`crate::standby::gauge`]), each for a minute: `standby_stale`, a copy
+/// older than its app's `max_loss`; `standby_seeding_slow`, a first copy
+/// still on its way past `max_loss` plus an hour; and `standby_lost`, no
+/// node able to hold one.
 pub fn builtin_rules(thresholds: &AlertThresholds) -> Vec<AlertRule> {
     let rule = |name: &str,
                 metric_name: &str,
@@ -493,16 +496,39 @@ pub fn builtin_rules(thresholds: &AlertThresholds) -> Vec<AlertRule> {
             AlertSeverity::Warning,
             "Disk",
         ),
-        AlertRule {
-            name: "standby_stale".to_string(),
-            metric_name: crate::standby::gauge::RATIO_METRIC.to_string(),
-            threshold: 1.0,
-            operator: AlertOperator::GreaterThan,
-            for_duration: Duration::from_secs(60),
-            severity: AlertSeverity::Warning,
-            description: "A standby copy older than its app's max_loss for 1 minute".to_string(),
-        },
+        standby_rule(
+            "standby_stale",
+            crate::standby::gauge::RATIO_METRIC,
+            1.0,
+            "A standby copy older than its app's max_loss for 1 minute",
+        ),
+        standby_rule(
+            "standby_seeding_slow",
+            crate::standby::gauge::SEEDING_METRIC,
+            1.0,
+            "A standby's first copy still on its way an hour past its app's max_loss",
+        ),
+        standby_rule(
+            "standby_lost",
+            crate::standby::gauge::LOST_METRIC,
+            0.0,
+            "No node can hold an app's standby copy, for 1 minute",
+        ),
     ]
+}
+
+/// One of the standby rules: a warning once `metric_name` has stayed above
+/// `threshold` for a minute.
+fn standby_rule(name: &str, metric_name: &str, threshold: f64, description: &str) -> AlertRule {
+    AlertRule {
+        name: name.to_string(),
+        metric_name: metric_name.to_string(),
+        threshold,
+        operator: AlertOperator::GreaterThan,
+        for_duration: Duration::from_secs(60),
+        severity: AlertSeverity::Warning,
+        description: description.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -870,7 +896,7 @@ mod tests {
     #[test]
     fn default_rules_count() {
         let rules = builtin_rules(&AlertThresholds::default());
-        assert_eq!(rules.len(), 5);
+        assert_eq!(rules.len(), 7);
     }
 
     /// The built-in rules at their default thresholds: memory warns at 85%
@@ -909,6 +935,17 @@ mod tests {
                     1.0,
                     "A standby copy older than its app's max_loss for 1 minute".into()
                 ),
+                (
+                    "standby_seeding_slow".into(),
+                    1.0,
+                    "A standby's first copy still on its way an hour past its app's max_loss"
+                        .into()
+                ),
+                (
+                    "standby_lost".into(),
+                    0.0,
+                    "No node can hold an app's standby copy, for 1 minute".into()
+                ),
             ]
         );
     }
@@ -936,6 +973,15 @@ mod tests {
                 (
                     1.0,
                     "A standby copy older than its app's max_loss for 1 minute".into()
+                ),
+                (
+                    1.0,
+                    "A standby's first copy still on its way an hour past its app's max_loss"
+                        .into()
+                ),
+                (
+                    0.0,
+                    "No node can hold an app's standby copy, for 1 minute".into()
                 ),
             ]
         );
@@ -1009,6 +1055,49 @@ mod tests {
         assert!(evaluator.firing_alerts().is_empty());
     }
 
+    /// Review of #3288: a first copy slow past its deadline, and a lost
+    /// standby, each fire their own rule from the series the home writes.
+    #[test]
+    fn a_slow_seed_and_a_lost_standby_fire_their_own_rules() {
+        let rules = builtin_rules(&AlertThresholds::default())
+            .into_iter()
+            .filter(|rule| rule.name.starts_with("standby_"))
+            .map(|rule| AlertRule {
+                for_duration: Duration::from_secs(0),
+                ..rule
+            })
+            .collect();
+        let mut evaluator = AlertEvaluator::new(rules);
+        let series = |name: &str, value: f64| {
+            HashMap::from([(
+                MetricKey::with_labels(
+                    name,
+                    BTreeMap::from([("app".to_string(), "default/db".to_string())]),
+                ),
+                value,
+            )])
+        };
+        for (name, quiet, loud, rule) in [
+            (
+                crate::standby::gauge::SEEDING_METRIC,
+                0.9,
+                1.1,
+                "standby_seeding_slow",
+            ),
+            (crate::standby::gauge::LOST_METRIC, 0.0, 1.0, "standby_lost"),
+        ] {
+            evaluator.evaluate(&series(name, quiet));
+            assert!(evaluator.firing_alerts().is_empty(), "{rule}");
+            evaluator.evaluate(&series(name, loud));
+            evaluator.evaluate(&series(name, loud));
+            let firing = evaluator.firing_alerts();
+            assert_eq!(firing.len(), 1, "{firing:?}");
+            assert_eq!(firing[0].rule_name, rule);
+            evaluator.evaluate(&series(name, quiet));
+            assert!(evaluator.firing_alerts().is_empty(), "{rule}");
+        }
+    }
+
     /// An idle node is spare capacity, not a fault (#2171). With every
     /// default rule's `for` window zeroed, a node reading near-zero CPU
     /// and modest memory and disk must raise nothing, or `relish status`
@@ -1054,7 +1143,7 @@ mod tests {
     fn all_statuses_includes_every_rule() {
         let eval = AlertEvaluator::with_thresholds(&AlertThresholds::default());
         let statuses = eval.all_statuses();
-        assert_eq!(statuses.len(), 5);
+        assert_eq!(statuses.len(), 7);
         assert!(statuses.iter().all(|s| s.state == AlertPhase::Inactive));
     }
 

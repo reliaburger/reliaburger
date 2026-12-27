@@ -475,11 +475,7 @@ pub fn render_apps(rows: &[AppRow], desired: &[DesiredAppEvidence]) -> String {
             .find(|app| app.app == row.app && app.namespace == row.namespace)?
             .standby
             .as_ref()?;
-        matches!(
-            standby.state,
-            crate::standby::StandbyState::Stale | crate::standby::StandbyState::Lost
-        )
-        .then(|| {
+        standby.needs_attention().then(|| {
             format!(
                 "{} (namespace {}) {}",
                 row.app,
@@ -598,12 +594,7 @@ pub fn render_instances(
     let standbys: Vec<_> = desired
         .iter()
         .filter_map(|app| app.standby.as_ref().map(|standby| (app, standby)))
-        .filter(|(_, standby)| {
-            matches!(
-                standby.state,
-                crate::standby::StandbyState::Stale | crate::standby::StandbyState::Lost
-            )
-        })
+        .filter(|(_, standby)| standby.needs_attention())
         .collect();
     if !standbys.is_empty()
         || !blocked.is_empty()
@@ -1218,6 +1209,8 @@ mod tests {
                 copy_age_secs: age,
                 reason: None,
                 fits: true,
+                seeding_for_secs: None,
+                new_volume: None,
             }),
             ..evidence("db", 1)
         };
@@ -1234,7 +1227,14 @@ mod tests {
         assert!(render_apps(&rows, &[stale]).contains("older than its window"));
         let current = with(crate::standby::StandbyState::Current, Some(10));
         let output = render_instances(&[], &[current], &Instances::default());
-        assert_eq!(output, "no instances\n");
+        assert_eq!(output, "no instances\n"); // Review of #3288: a slow first copy is a note too.
+        let mut slow = with(crate::standby::StandbyState::Seeding, None);
+        slow.standby.as_mut().unwrap().seeding_for_secs = Some(300 + 3601);
+        let output = render_instances(&[], &[slow], &Instances::default());
+        assert!(
+            output.contains("seeding its first copy for 1h 5m 1s"),
+            "{output}"
+        );
     }
 
     /// #702: an app placed only in part says how many replicas found a

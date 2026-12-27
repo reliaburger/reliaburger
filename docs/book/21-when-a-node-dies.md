@@ -602,17 +602,33 @@ apart in what they call a stale copy:
 The alert is the fourth place, and it's the one that has to work when
 things are going wrong. Which node should raise it? Not the standby: when
 the standby is the node that's cut off, it can't tell anyone. The app's home
-keeps hearing the leader, and the copy it last heard of keeps getting older,
-so the home writes the age into its own metrics. `src/standby/gauge.rs`
-keeps the latest readings in a `LazyLock<Mutex<BTreeMap<...>>>`, the same
-pattern Chapter 1 used for the workload groups: the worker records the
-samples once a pass, and Mayo's collector copies them out on its tick. The
-lock is a `std::sync::Mutex` because neither side holds it across an
-`.await`: it guards a swap and a clone. Mayo's new built-in rule,
-`standby_stale`, reads `reliaburger_standby_copy_age_ratio`, the age over the
-app's `max_loss`, and fires when it stays above 1 for a minute. The
+keeps hearing the leader, so the home writes the standby's state into its
+own metrics. `src/standby/gauge.rs` keeps what the leader last said in a
+`LazyLock<Mutex<BTreeMap<...>>>`, the same pattern Chapter 1 used for the
+workload groups: the worker stores it once a pass, and Mayo's collector
+reads it on its tick. The lock is a `std::sync::Mutex` because neither side
+holds it across an `.await`: it guards a swap and a clone. The
 `reliaburger_standby_` prefix is reserved, so an app's own metrics can't
-take the name and fake or hide the alert.
+take the names and fake or hide the alerts.
+
+The first version of this had two flaws, both found in review, and both
+the kind that make an alert lie when it matters. It computed the copy's age
+when the leader's answer arrived, and stored the number. A home that lost
+touch with the leader then went on reporting the age it last heard, frozen,
+while the real copy grew older. Now the worker stores when the cut was
+taken and the window, and the collector computes the age as it reads it.
+The second flaw: there was only one series, the age of a recorded copy. A
+standby being re-seeded on a new node, or lost altogether, has no recorded
+copy, so the series vanished, and a firing `standby_stale` alert resolved
+itself just as things got worse. Now each phase writes its own series:
+`reliaburger_standby_copy_age_ratio` with a copy (`standby_stale` past 1),
+`reliaburger_standby_seeding_ratio` while a first copy is on its way, over
+the window plus an hour (`standby_seeding_slow` past 1), and
+`reliaburger_standby_lost` at 1 while no node can hold one
+(`standby_lost`). The hour is `SEED_ALLOWANCE_SECS`: a first copy sends the
+whole volume, and holding it to the window alone would flag every large
+one. `relish wtf` uses the same deadline for `standby-seeding-slow`, so the
+two never disagree about what's slow.
 
 `relish wtf` gains a finding that isn't about standbys at all, but about
 apps without one. The whitepaper has promised since 0.1.0 that a volume app
@@ -623,17 +639,60 @@ schedule uploads no archives. It's judged only from evidence: each node now
 says in its diagnostics whether it uploads archives, and a node that didn't
 answer isn't taken to be one that doesn't.
 
-Last, the copies a node no longer needs. When the leader hands a standby to
-another node, the old one still holds every cut it received, and nothing
-pruned them: the prune only looks at apps in its orders. Now the worker also
-lists every app it holds cuts of, and deletes the ones no order has named for
-ten minutes. The wait is there for a leader that briefly hands out a short
-list, or a reassignment it undoes, either of which would otherwise cost a
-full copy. `orphans_due` is a pure function over the apps found, the orders
-and a map of when each was first found orphaned, with the time passed in, so
-its test can walk the clock forward without sleeping. It uses `Instant`,
-the monotonic clock, for the same reason the copy schedule now does: a wall
-clock that jumps shouldn't decide when data is deleted.
+### Deleting a copy
+
+Last, the copies a node no longer needs, and the hardest call in this part:
+when may a node delete data? Our first answer was "when no order has named
+the app for ten minutes", and review showed what that costs. A standby
+drops out of its orders at exactly the wrong moments: when the leader
+replaces it with a new node, which may seed for hours; when the leader
+writes `Lose` because no node is ready; or when gossip loses it one way. In
+each case, if the home died next, the copy just deleted was the only one.
+Absence from the orders is not evidence that a copy is unneeded.
+
+So the leader now says so in words. Every placement poll carries a
+`StandbyStanding` beside the orders: `unsettled`, every app with `[standby]`
+whose standby doesn't yet hold a recorded whole cut of its current
+generation, and `homes`, which the gauges read. A node deletes the copies
+it received of an app only when that app is in none of its orders *and* not
+unsettled: the app is gone, its `[standby]` is gone, or another node holds a
+complete copy of the current generation. The decision is one pure function,
+
+```rust
+pub fn keeps(
+    side: Side,
+    node: &str,
+    (namespace, app): &(String, String),
+    orders: &[StandbyOrder],
+    standing: &StandbyStanding,
+) -> bool {
+```
+
+The parameter `(namespace, app): &(String, String)` destructures the
+borrowed tuple in the signature itself, the way a `let` would, so the body
+names its two halves directly. `Side` is an enum with two variants, `Home`
+for the snapshots a home took to send and `Held` for the copies a standby
+received, because the two follow different rules: a home's own snapshots
+are only a means of sending, and may go ten minutes after it stops being
+the home. `orphans_due` then applies the ten-minute wait to whatever `keeps`
+doesn't want, with the time passed in, so its tests walk the clock forward
+without sleeping. It uses `Instant`, the monotonic clock, for the same
+reason the copy schedule does: a wall clock that jumps shouldn't decide
+when data is deleted.
+
+Review also asked a question we hadn't: when a standby-protected app's
+home dies, can the scheduler start the app somewhere else with an empty
+volume, so that the standby re-seeds from nothing and prunes the last good
+copy? Not by itself: a replica with a managed volume stays placed on its
+node, dead or not (`keeps_volume_home` in the scheduler), and waits for it.
+But an operator can write the node off, by decommissioning it or changing
+the app's labels, and then the scheduler does start it afresh. The leader
+can tell, because a move that carries a volume always hands the replica a
+new ownership epoch: a replica on another node at no later epoch is on a
+new volume. `StandbyRecord::new_volume_elsewhere` says so, and the leader
+then leaves the record alone, so the standby keeps its copy pinned. `relish
+wtf` reports it as `standby-new-volume`, and dropping `[standby]` from the
+app is how an operator says the old copy can go.
 
 ### What the tests check
 
@@ -647,9 +706,22 @@ clock that jumps shouldn't decide when data is deleted.
   the alert rule against a ratio that crosses 1 and comes back.
 - `the_leader_refuses_a_standby_by_what_the_nodes_report` applies a standby
   app through a real leader's API, once with no Btrfs node and once with one.
-- `an_app_in_no_order_is_pruned_only_after_the_grace` and
-  `forgetting_an_app_takes_every_cut_and_receipt_and_leaves_the_others`
-  cover the orphan prune.
+- `copies_stay_until_another_node_holds_a_recorded_whole_cut` checks what
+  the leader lists as unsettled through assignment, a cut, a replacement, a
+  loss and a dropped `[standby]`; `a_received_copy_waits_for_the_leader_s_release`
+  keeps a replaced or lost standby's copy for as long as that lasts and
+  deletes it once released;
+  `a_home_s_cuts_go_after_the_grace_once_it_is_no_longer_the_home` and
+  `after_a_role_change_each_side_is_judged_on_its_own` cover the rest, and
+  `forgetting_an_app_takes_every_cut_and_receipt_and_leaves_the_others` the
+  deleting itself.
+- `a_replica_started_afresh_elsewhere_never_reseeds_over_the_last_copy`
+  writes a home off and checks the record, and so the copy, stays.
+- `seeding_and_lost_standbys_have_their_own_series`,
+  `the_age_grows_between_polls` and
+  `a_slow_seed_and_a_lost_standby_fire_their_own_rules` cover the alerts'
+  two fixes; `a_first_copy_is_fine_until_an_hour_past_its_window` the
+  matching `wtf` finding.
 - Two new Btrfs tests: `btrfs_receive_s_missing_parent_error_is_recognised`
   pins the error text, and
   `btrfs_standby_an_increment_after_a_restore_in_place_is_the_restored_volume`

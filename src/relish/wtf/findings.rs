@@ -666,6 +666,23 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "standby-seeding-slow",
+        severities: WARNING,
+        meaning: "an app's standby has been seeding its first copy for longer than its max_loss and an hour more",
+        thresholds: &[Threshold {
+            constant: "SEED_ALLOWANCE_SECS",
+            value: crate::standby::types::SEED_ALLOWANCE_SECS,
+            unit: Unit::Seconds,
+            meaning: "added to the app's max_loss: how long a first copy may take",
+        }],
+    },
+    FindingKind {
+        id: "standby-new-volume",
+        severities: WARNING,
+        meaning: "an app was started afresh on another node with a new volume, and its standby keeps the last copy of the old one",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "volume-unprotected",
         severities: WARNING,
         meaning: "an app with one replica and a managed volume has no standby, and its node uploads no archives: the volume dies with the node",

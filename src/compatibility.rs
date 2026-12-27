@@ -641,6 +641,12 @@ pub struct Compatibility {
 /// `<volumes>/.standby/` with each received cut's `*.receipt.json` (schema
 /// 1), are new node state. The release's 66/82 bumps keep older nodes out
 /// of a cluster that has any of them.
+/// Seeing a standby (#2114): `NodeAssignments::standby_standing` in the
+/// placement poll (protocol) and `LocalDiagnosticSnapshot::archives_volumes`
+/// in `GET /v1/diagnostics`, both required; and `DesiredAppEvidence::standby`
+/// in the desired-apps answer, with its `seeding_for_secs` and
+/// `new_volume`, left out when unset. The release's bumps keep older nodes
+/// out; an older `relish` ignores the fields it doesn't know.
 /// A cordoned node with no fresh report (#3215): `ClusterCapacity` gains
 /// `not_reporting_cordons`, defaulted and left out when empty, in `GET
 /// /v1/cluster/capacity`. An older `relish` ignores it and shows such a

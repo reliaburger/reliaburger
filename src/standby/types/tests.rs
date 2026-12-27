@@ -61,6 +61,27 @@ fn seeded() -> Standbys {
     standbys
 }
 
+/// Review of #3288: a replica on another node at no later epoch runs on a
+/// new volume, so a standby holding a copy keeps it; a move's new epoch,
+/// the same home, or a standby with nothing yet isn't that.
+#[test]
+fn a_replica_elsewhere_at_the_same_epoch_runs_on_a_new_volume() {
+    let mut standbys = seeded();
+    let seeding = standbys.get(&db()).unwrap().clone();
+    assert!(!seeding.new_volume_elsewhere(&node("c"), 0));
+    standbys.apply(&cut(1, "b", 1, 10), &on("a", 0)).unwrap();
+    let current = standbys.get(&db()).unwrap();
+    assert!(current.new_volume_elsewhere(&node("c"), 0));
+    assert!(!current.new_volume_elsewhere(&node("c"), 1));
+    assert!(!current.new_volume_elsewhere(&node("a"), 0));
+}
+
+#[test]
+fn the_seed_deadline_adds_an_hour_to_the_window() {
+    assert_eq!(seed_deadline_ms(300_000), 300_000 + 3_600_000);
+    assert_eq!(seed_deadline_ms(u64::MAX), u64::MAX);
+}
+
 #[test]
 fn a_first_assignment_seeds_generation_one() {
     let standbys = seeded();

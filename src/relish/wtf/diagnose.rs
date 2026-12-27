@@ -2286,7 +2286,7 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(apps) = inputs.applications.replicas.value() else {
         return;
     };
-    let mut held = 0;
+    let (mut current, mut seeding) = (0, 0);
     for app in apps
         .iter()
         .filter(|app| app_matches(inputs.app.as_deref(), &app.app))
@@ -2294,67 +2294,132 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
         let Some(standby) = &app.standby else {
             continue;
         };
+        let warn = |id: &str, title: String, details: Vec<String>, suggestion: String| WtfFinding {
+            id: id.to_string(),
+            title,
+            details,
+            suggestion,
+            correlated_events: Vec::new(),
+            affected_resource: app_resource(&app.app, &app.namespace),
+            cause: None,
+            strands: Vec::new(),
+        };
         let window = crate::standby::evidence::short_duration(standby.max_loss_secs);
+        if let Some(moved) = &standby.new_volume {
+            report.warnings.push(warn(
+                "standby-new-volume",
+                format!(
+                    "app {}/{} runs on {} with a new volume; its standby keeps the last copy of \
+                     the one it had on {}",
+                    app.app, app.namespace, moved.now_on, moved.old_home
+                ),
+                vec![standby.describe()],
+                format!(
+                    "the app was started afresh after {} was written off; the copy on {} is \
+                     kept until you drop `[standby]` from the app (which deletes it) and \
+                     apply it again to protect the new volume",
+                    moved.old_home,
+                    standby.node.as_deref().unwrap_or("the standby node")
+                ),
+            ));
+            continue;
+        }
         match standby.state {
             crate::standby::StandbyState::Stale => {
                 let age = standby
                     .copy_age_secs
                     .map_or_else(|| "?".to_string(), crate::standby::evidence::short_duration);
-                report.warnings.push(WtfFinding {
-                    id: "standby-stale".to_string(),
-                    title: format!(
+                report.warnings.push(warn(
+                    "standby-stale",
+                    format!(
                         "app {}/{}'s standby copy is {age} old, past its max_loss of {window}",
                         app.app, app.namespace
                     ),
-                    details: vec![format!(
+                    vec![format!(
                         "if its node died now, the app would lose {age} of writes; {}",
                         standby.describe()
                     )],
-                    suggestion: format!(
-                        "check that {} is up and reachable from the app's node; `relish                          timeline {}` and its node's log (`relish logs` on it, lines starting                          `standby:`) say why the copies stopped",
+                    format!(
+                        "check that {} is up and reachable from the app's node; `relish \
+                         timeline {}` and its node's log (`relish logs` on it, lines starting \
+                         `standby:`) say why the copies stopped",
                         standby.node.as_deref().unwrap_or("the standby node"),
                         app.app
                     ),
-                    correlated_events: Vec::new(),
-                    affected_resource: app_resource(&app.app, &app.namespace),
-                    cause: None,
-                    strands: Vec::new(),
-                });
+                ));
             }
             crate::standby::StandbyState::Lost => {
-                report.warnings.push(WtfFinding {
-                    id: "standby-lost".to_string(),
-                    title: format!(
+                report.warnings.push(warn(
+                    "standby-lost",
+                    format!(
                         "app {}/{} has [standby], but no node holds a copy",
                         app.app, app.namespace
                     ),
-                    details: vec![
+                    vec![
                         standby
                             .reason
                             .clone()
                             .unwrap_or_else(|| "no node can hold it".to_string()),
                     ],
-                    suggestion: "give the cluster another ready node with the app's required                                  labels and its `[storage] volumes` on Btrfs, or uncordon one"
+                    "give the cluster another ready node with the app's required labels and \
+                     its `[storage] volumes` on Btrfs, or uncordon one"
                         .to_string(),
-                    correlated_events: Vec::new(),
-                    affected_resource: app_resource(&app.app, &app.namespace),
-                    cause: None,
-                    strands: Vec::new(),
-                });
+                ));
             }
-            crate::standby::StandbyState::Current | crate::standby::StandbyState::Seeding => {
-                held += 1;
+            crate::standby::StandbyState::Seeding if standby.seeding_slow() => {
+                let took = standby
+                    .seeding_for_secs
+                    .map_or_else(|| "?".to_string(), crate::standby::evidence::short_duration);
+                report.warnings.push(warn(
+                    "standby-seeding-slow",
+                    format!(
+                        "app {}/{}'s standby has been seeding its first copy for {took}",
+                        app.app, app.namespace
+                    ),
+                    vec![format!(
+                        "a first copy may take its max_loss of {window} and an hour more; until \
+                         it lands, the app's node's death loses the volume; {}",
+                        standby.describe()
+                    )],
+                    format!(
+                        "check that {} is up and reachable from the app's node, and its node's \
+                         log (`relish logs` on it, lines starting `standby:`); a large volume on \
+                         a slow link may just need longer",
+                        standby.node.as_deref().unwrap_or("the standby node")
+                    ),
+                ));
             }
+            crate::standby::StandbyState::Seeding => seeding += 1,
+            crate::standby::StandbyState::Current => current += 1,
         }
     }
-    if held > 0 {
+    let mut held = Vec::new();
+    if current > 0 {
+        held.push(format!(
+            "{current} standby {} within {} window",
+            if current == 1 {
+                "copy is"
+            } else {
+                "copies are"
+            },
+            if current == 1 { "its" } else { "their" }
+        ));
+    }
+    if seeding > 0 {
+        held.push(format!(
+            "{seeding} {} seeding {} first copy",
+            if seeding == 1 {
+                "standby is"
+            } else {
+                "standbys are"
+            },
+            if seeding == 1 { "its" } else { "their" }
+        ));
+    }
+    if !held.is_empty() {
         report.ok.push(WtfOk {
             id: "standby".to_string(),
-            description: format!(
-                "{held} standby {} within {} window or seeding",
-                if held == 1 { "copy is" } else { "copies are" },
-                if held == 1 { "its" } else { "their" }
-            ),
+            description: held.join("; "),
         });
     }
 }
@@ -7631,6 +7696,8 @@ pub(super) mod tests {
             copy_age_secs: age,
             reason: Some("no other node is ready".to_string()),
             fits: true,
+            seeding_for_secs: None,
+            new_volume: None,
         }
     }
 
@@ -7673,6 +7740,75 @@ pub(super) mod tests {
             report.warnings
         );
         assert!(report.ok.iter().any(|ok| ok.id == "standby"));
+    }
+
+    /// Review of #3288: a first copy is fine until its window and an hour
+    /// more have passed, then a warning; the OK line tells seeding from
+    /// within the window.
+    #[test]
+    fn a_first_copy_is_fine_until_an_hour_past_its_window() {
+        use crate::standby::StandbyState;
+        let seeding_for = |secs| {
+            diagnose(&db_with(|db| {
+                let mut seeding = standby(StandbyState::Seeding, None);
+                seeding.seeding_for_secs = Some(secs);
+                db.standby = Some(seeding);
+            }))
+        };
+        let early = seeding_for(300 + 3600);
+        assert!(
+            early
+                .warnings
+                .iter()
+                .all(|finding| !finding.id.starts_with("standby"))
+        );
+        let ok = early.ok.iter().find(|ok| ok.id == "standby").unwrap();
+        assert_eq!(ok.description, "1 standby is seeding its first copy");
+        let late = seeding_for(300 + 3601);
+        let slow = late
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-seeding-slow")
+            .expect("a standby-seeding-slow warning");
+        assert!(slow.title.contains("for 1h 5m 1s"), "{}", slow.title);
+
+        let current = diagnose(&db_with(|db| {
+            db.standby = Some(standby(StandbyState::Current, Some(10)));
+        }));
+        let ok = current.ok.iter().find(|ok| ok.id == "standby").unwrap();
+        assert_eq!(ok.description, "1 standby copy is within its window");
+    }
+
+    /// Review of #3288, check 5: an app started afresh on another node is a
+    /// warning that names both nodes, not a stale copy.
+    #[test]
+    fn an_app_started_afresh_elsewhere_names_the_kept_copy() {
+        use crate::standby::StandbyState;
+        let report = diagnose(&db_with(|db| {
+            let mut kept = standby(StandbyState::Stale, Some(900));
+            kept.new_volume = Some(crate::standby::evidence::NewVolume {
+                old_home: "node-1".into(),
+                now_on: "node-3".into(),
+            });
+            db.standby = Some(kept);
+        }));
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-new-volume")
+            .expect("a standby-new-volume warning");
+        assert!(
+            finding.title.contains("runs on node-3"),
+            "{}",
+            finding.title
+        );
+        assert!(finding.title.contains("on node-1"), "{}", finding.title);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .all(|finding| finding.id != "standby-stale")
+        );
     }
 
     /// #2114, the whitepaper's promise: one replica, a managed volume, no

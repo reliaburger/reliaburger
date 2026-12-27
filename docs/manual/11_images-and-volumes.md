@@ -982,21 +982,29 @@ move does. Each volume sent is recorded in the audit log as
   Standby:   standby on node-2, copy 2m 10s old (max_loss 5m)
 ```
 
-The line says `seeding its first copy` before the first copy lands, `older
-than its window` once the copy is older than `max_loss`, `no standby: ...`
-with the reason when no node can hold one, and `the app wouldn't fit there
-today` when the standby node lacks the room to run the app if it took over.
-`relish apps` and `relish status` add the same line as a note under their
-tables for every app whose copy is past its window or which has no standby,
-and `relish wtf` reports them as `standby-stale` and `standby-lost`
-warnings.
+The line says `seeding its first copy for ...` before the first copy
+lands, `older than its window` once the copy is older than `max_loss`, `no
+standby: ...` with the reason when no node can hold one, and `the app
+wouldn't fit there today` when the standby node lacks the room to run the
+app if it took over. A first copy sends the whole volume, so it may take
+`max_loss` and an hour more before it counts as slow. `relish apps` and
+`relish status` add the same line as a note under their tables for every
+app whose copy is past its window, which has no standby, or whose first copy
+is slow, and `relish wtf` reports them as `standby-stale`, `standby-lost`
+and `standby-seeding-slow` warnings.
 
-The app's node writes the copy's age into its own metrics every collection
-tick: `reliaburger_standby_copy_age_seconds` and
-`reliaburger_standby_copy_age_ratio` (the age over `max_loss`), each with
-`app="namespace/name"`. It's the app's node, not the standby, because the
-alert matters most when the standby is the node that's cut off. The built-in
-`standby_stale` alert fires when the ratio stays above 1 for a minute (see
+The app's node writes into its own metrics, every collection tick and for
+each app it's the home of, labelled `app="namespace/name"`:
+`reliaburger_standby_copy_age_seconds` and
+`reliaburger_standby_copy_age_ratio` (the age over `max_loss`) once a copy is
+recorded; `reliaburger_standby_seeding_ratio` while a first copy is on its
+way (how long, over `max_loss` plus an hour); and `reliaburger_standby_lost`,
+1 while no node can hold one. It computes the ages as it writes them, so
+they keep growing while it can't reach the leader. It's the app's node, not
+the standby, because the alerts matter most when the standby is the node
+that's cut off. Three built-in alerts read them, each once its value has
+held for a minute: `standby_stale` (the age ratio above 1),
+`standby_seeding_slow` (the seeding ratio above 1) and `standby_lost` (see
 `observability`).
 
 `relish wtf` also warns, as `volume-unprotected`, about every app that runs
@@ -1004,7 +1012,20 @@ one replica with a managed volume, has no `[standby]`, and whose node's
 snapshot schedule uploads no archives (`[storage.snapshots] interval_secs`
 with an `upload_url`): if that node dies, the volume goes with it.
 
-A node that is no longer in any app's standby, as the app's node or as the
-standby, deletes that app's copies 10 minutes after it last saw it in one,
-so a reassignment the leader undoes doesn't cost a full copy.
+A node that held an app's standby keeps the copies it received after the
+leader hands the standby to another node, or loses it, for as long as no
+node holds a recorded complete copy: while the new node seeds, those copies
+may be the only ones there are. It deletes them 10 minutes after the leader
+releases them: another node now holds a complete copy, or the app or its
+`[standby]` is gone. The app's node deletes the snapshots it took for its
+standby 10 minutes after it stops being the app's node.
+
+If the app's node is written off (decommissioned, or the app's labels
+changed so it no longer matches) and the scheduler starts the app afresh on
+another node, the new node's volume starts empty. The standby doesn't copy
+from it: that would replace the last copy of the old volume with copies of
+an empty one. It keeps that copy, `relish inspect` says so, and `relish
+wtf` reports `standby-new-volume`. The new volume has no standby until you
+drop `[standby]` from the app, which releases the old copy, and apply it
+again.
 
