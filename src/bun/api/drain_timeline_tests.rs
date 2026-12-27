@@ -334,6 +334,11 @@ async fn drain_node_2(
 #[tokio::test]
 async fn a_drain_through_the_api_reads_back_as_a_timeline() {
     let data = forced_drain_timeline("drain-timeline", false).await;
+    let table = timeline::render_table(&data);
+    // The forced request started the drain again in a later second, and the
+    // node was cordoned by the drain throughout: one cordon line (#3206).
+    let cordoned = table.matches("cordoned by a drain").count();
+    assert_eq!(cordoned, 1, "{table}");
     insta::assert_snapshot!(timeline::render_table(&data));
 
     // The decisions among them name their rule, newest first, and each has
@@ -436,10 +441,11 @@ async fn forced_drain_timeline(tag: &str, a_second_after_forcing: bool) -> timel
     let before = events.read().await.recent(1_000, None, None).len();
 
     // alice drains node-2 with ten minutes to do it.
-    // The forced request below starts the drain again, and a drain started
-    // again in a later second sets its cordon again, which the timeline
-    // shows. Two requests ten minutes apart never share a second, so these
-    // two mustn't either: a second passes after this one on every run.
+    // The forced request below starts the drain again. Two requests ten
+    // minutes apart never share a second, so these two mustn't either: a
+    // second passes after this one on every run. A drain started again in
+    // a later second used to set its cordon again, a second "cordoned by a
+    // drain" line in the timeline (#3206); now its mark keeps its time.
     let request = r#"{"timeout_secs": 600}"#;
     drain_node_2(&app, &council, &alice, request, true).await;
     // web's replacement is placed, then serves, and the old replica stops.

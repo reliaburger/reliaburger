@@ -1326,8 +1326,9 @@ with its workload files beside it, and link it from this section.
 ### Upgrading from 0.4.1
 
 0.4.2 can't roll onto a 0.4.1 cluster. Its first wire change moves the
-protocol from 65 to 66, so a 0.4.2 node refuses a 0.4.1 peer: start a fresh
-cluster, and carry your configuration over as
+protocol from 65 to 66 and its first state change moves the state format
+from 81 to 82, so a 0.4.2 node refuses a 0.4.1 peer and a 0.4.1 data
+directory: start a fresh cluster, and carry your configuration over as
 [above](#carrying-your-configuration-to-a-fresh-cluster). Each later 0.4.2
 change that needs the bump is listed under the 0.4.2 note in
 `src/compatibility.rs`.
@@ -3390,7 +3391,9 @@ the real `curl … | sh` install against it on every host we advertise.
     `python3 scripts/ci/features_page.py check-closing N...` with the gate
     PR's `Fixes` numbers, and update every row that links an issue the gate
     closes on the train before the gate PR merges: `features.yml`'s
-    `closing` job refuses the gate PR otherwise. A row fix after the release
+    `closing` job refuses the gate PR otherwise. Run
+    `python3 scripts/ci/flakes_register.py check-closing N...` with the same
+    numbers for the flakes register's Open rows, which the same job checks. A row fix after the release
     goes to main directly, not to the next train
     ([#2492](https://github.com/reliaburger/reliaburger/issues/2492)).
 
