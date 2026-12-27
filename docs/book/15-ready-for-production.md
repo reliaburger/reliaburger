@@ -1084,6 +1084,16 @@ outage of every cross-node route that no switch was running in. So the row now s
 many failed requests fell during a switch and how many outside any, and each of the three
 has its own issue.
 
+The 0.4.1 rehearsal soaks found the next layer down (#3221). Three WebSocket closes had
+no roll or fault to explain them. Two were Close 1001s from the drain lane moving soak-ws
+off the node it drained: correct, but the checker only knew about rolls. It reads the
+drain lane's `drain-drains.txt` now, and a Close 1001 during a drain is the drain's. The
+third was a bare EOF in a drain of node 2, followed by a 502: node 2 retired its replica
+without asking the leader whether node 1 had dropped it, which a rolling retirement has
+asked since #1355. Chapter 3 tells that fix. The roll that "didn't drain" never started:
+its `relish apply --wait` failed in five seconds on an unrelated record read, so there
+was no drain to judge. That failure has its own issue (#3270).
+
 ### Who may connect, every five seconds
 
 The first feature to use those files is `network`: namespace isolation with `allow_from`,

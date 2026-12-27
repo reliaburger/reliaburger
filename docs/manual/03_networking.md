@@ -521,7 +521,10 @@ still open when the drain timeout ends gets a Close frame with code 1001
 than reporting an error. When the instance runs on a different node from the
 ingress the client came through, that Close comes as soon as the ingress node
 stops routing to the instance, before its drain timeout: the instance's own
-node stops it on its own clock.
+node stops it on its own clock. That node keeps the instance running until
+every other node has stopped routing to it, for up to five seconds, whether
+the instance goes in a rolling deploy, a `relish drain` or a `relish stop`, so
+the Close comes before the instance stops.
 
 Your app sees the `Host` the client asked for (`web.example.com`, not the
 instance's own address), so absolute links, cookie domains and virtual hosts

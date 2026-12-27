@@ -375,32 +375,13 @@ impl InstanceStop {
     }
 }
 
-/// Drain then stop a single instance using cloneable handles, so the wait can
-/// run on a spawned deploy task instead of the command loop (M7): start the
-/// drain (new traffic is routed away; the Wrapper proxy shares this drain
-/// tracker, so the wait reflects real in-flight HTTP/WebSocket traffic), let
-/// in-flight requests finish (up to `drain_timeout`), then stop and wait for
-/// exit, killing if it overruns the grace (DEP5). Every deploy retire — the
-/// per-step rolling retire, the rolling scale-down surplus, and the blue-green
-/// bulk cut-over — funnels through here on the worker.
-async fn drain_and_stop_instance<G: Grill>(
-    drains: &crate::wrapper::draining::SharedDrains,
-    grill: &G,
-    id: &InstanceId,
-    drain_timeout: std::time::Duration,
-    stop: &InstanceStop,
-    confirmation_timeout: std::time::Duration,
-) -> Result<(), BunError> {
-    drain_instance(drains, id, drain_timeout).await;
-    stop_runtime_instance(grill, id, stop, confirmation_timeout).await
-}
-
 /// Route new ingress traffic away from `id` and wait until its in-flight
 /// requests finish, or `drain_timeout` passes.
 ///
 /// This sees only connections that come through this node's Wrapper. Other
-/// nodes connect to the backend directly; a rolling retirement waits for
-/// them separately, before the stop (#1355).
+/// nodes connect to the backend directly; a rolling retirement (#1355) and
+/// an app leaving this node (#3221) wait for them separately, before the
+/// stop.
 async fn drain_instance(
     drains: &crate::wrapper::draining::SharedDrains,
     id: &InstanceId,
