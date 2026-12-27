@@ -463,6 +463,12 @@
   },
   {
     "source": "tests/cluster_failover.rs",
+    "function": "an_os_rollouts_steps_outlive_the_leader_it_reboots",
+    "binary": "reliaburger::cluster_failover",
+    "test": "an_os_rollouts_steps_outlive_the_leader_it_reboots"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
     "function": "a_drain_and_a_rolling_deploy_spend_one_availability_budget",
     "binary": "reliaburger::cluster_failover",
     "test": "a_drain_and_a_rolling_deploy_spend_one_availability_budget"

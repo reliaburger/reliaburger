@@ -893,6 +893,7 @@ mod tests {
                 warnings: Vec::new(),
             }),
             deploys: None,
+            os_rollouts: None,
         }
     }
 

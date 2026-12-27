@@ -612,6 +612,11 @@ pub struct Compatibility {
 /// its first `set_at_unix_ms`, where 0.4.1 stored the new start. Two
 /// replicas applying one log would store different marks, so this makes
 /// the release's state bump (81 -> 82).
+/// An OS rollout's steps (#3212): `OsRollout` gains a required `steps`
+/// (`OsRolloutStep`), in `DesiredState::os_rollout`, its history, the
+/// `OsRolloutStart` and `OsRolloutUpdate` entries and `GET /v1/os/rollout`.
+/// A 0.4.1 node can't read a record without it; the bump above keeps one
+/// out.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

@@ -734,7 +734,7 @@ See [observability](04_observability.md).
 - `relish logs-export --dest <DEST>`: Copy a node's Parquet log files here, or have it ship them to object storage
 - `relish logs-search <SOURCE> <SQL>`: Search exported Parquet log archives with SQL
 - `relish events`: Show the cluster's recent events: deploys, restarts, health, faults, tokens, secrets and audited operations, newest last
-- `relish timeline`: What changed in a window, newest first: events (with the decisions they record), the audit log and an app's deploys
+- `relish timeline`: What changed in a window, newest first: events (with the decisions they record), the audit log, OS rollouts' steps and an app's deploys
 
 ### Diagnose and test
 

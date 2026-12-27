@@ -1349,6 +1349,17 @@ on different versions.
 A bun upgrade and an OS rollout never run at once: both restart nodes, so
 each refuses to start while the other is under way.
 
+`relish timeline` tells the rollout's story afterwards, node by node: when
+each node's drain started, when the leader told it to update, when it
+rebooted, when it came back and was uncordoned, and any pause, resume or
+abort, with the rollout's id and target in each entry's details. These steps
+are kept in the rollout's own record in the council, not in a node's
+memory, so the reboots the rollout causes, the leader's included, don't
+lose them. The council keeps the last 20 rollouts, each with its newest 512
+steps. The finer lines (which replicas a drain moved, which cordon came and
+went) are events in the leader's memory: the leader's own reboot, at the
+end, takes the ones it recorded with it.
+
 ### An OS update can't change the cluster's formats
 
 Each OS image carries its own bun, and that bun speaks one pair of cluster

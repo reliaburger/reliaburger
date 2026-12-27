@@ -61,6 +61,90 @@ pub struct OsRollout {
     pub phase: OsRolloutPhase,
     /// In the order they're updated: workers, council, the leader last.
     pub nodes: Vec<OsNodeRecord>,
+    /// What the rollout has done so far, oldest first, at most
+    /// [`MAX_STEPS`] (#3212). The timeline reads them from here.
+    pub steps: Vec<OsRolloutStep>,
+}
+
+/// The most steps one rollout's record keeps; older ones are dropped.
+/// About four a node, so a rollout of a hundred nodes keeps all of its
+/// own, and twenty finished rollouts in `os_rollout_history` stay small.
+pub const MAX_STEPS: usize = 512;
+
+/// `GET /v1/os/rollout`: the rollout in progress, if any, and the
+/// finished ones the council keeps, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OsRollouts {
+    pub active: Option<OsRollout>,
+    pub history: Vec<OsRollout>,
+}
+
+/// One thing an OS rollout did, as its record keeps it (#3212).
+///
+/// The rollout reboots every node, the leader last, so anything held only
+/// in a node's memory (its events ring) is lost exactly when an operator
+/// wants to read the rollout back. The record lives in Raft and outlives
+/// every reboot, so each step is written into it, in the same entry that
+/// makes the change, and `relish timeline` reads them from there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OsRolloutStep {
+    /// Unix seconds.
+    pub at: u64,
+    /// The rollout's id when the step was taken: a resume renames it.
+    pub rollout_id: String,
+    /// The node it's about, if it's about one.
+    pub node: Option<String>,
+    /// What happened.
+    pub change: OsRolloutChange,
+    /// What happened, for a person.
+    pub message: String,
+}
+
+/// What an [`OsRolloutStep`] records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OsRolloutChange {
+    /// The rollout started.
+    Started,
+    /// A node's drain started: the node is cordoned and its work moves.
+    Draining,
+    /// The node was told to stage the target and reboot.
+    Updating,
+    /// The node is rebooting, by its own word or by going quiet.
+    Rebooting,
+    /// The node is back on the target and healthy; the rollout uncordons
+    /// it.
+    Back,
+    /// The rollout stopped for the operator.
+    Paused,
+    /// The operator resumed it, under a new id.
+    Resumed,
+    /// Every node is on the target.
+    Completed,
+    /// The operator aborted it.
+    Aborted,
+}
+
+impl OsRolloutChange {
+    /// The word the timeline uses for it, as serde writes it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Started => "started",
+            Self::Draining => "draining",
+            Self::Updating => "updating",
+            Self::Rebooting => "rebooting",
+            Self::Back => "back",
+            Self::Paused => "paused",
+            Self::Resumed => "resumed",
+            Self::Completed => "completed",
+            Self::Aborted => "aborted",
+        }
+    }
+
+    /// Whether the operator should look: the rollout stopped.
+    pub fn needs_attention(self) -> bool {
+        matches!(self, Self::Paused | Self::Aborted)
+    }
 }
 
 /// Where the rollout as a whole is.
@@ -150,6 +234,48 @@ pub enum RolloutHold {
 }
 
 impl OsRollout {
+    /// Add a step at `at`, about `node`, under the rollout's current id,
+    /// dropping the oldest once there are [`MAX_STEPS`].
+    pub fn record(
+        &mut self,
+        at: u64,
+        node: Option<&str>,
+        change: OsRolloutChange,
+        message: String,
+    ) {
+        self.steps.push(OsRolloutStep {
+            at,
+            rollout_id: self.rollout_id.clone(),
+            node: node.map(str::to_string),
+            change,
+            message,
+        });
+        if self.steps.len() > MAX_STEPS {
+            let excess = self.steps.len() - MAX_STEPS;
+            self.steps.drain(..excess);
+        }
+    }
+
+    /// End the rollout for the operator (`relish os abort`). Nodes keep
+    /// whatever version they're on.
+    pub fn abort(&mut self, now: u64, reason: &str) {
+        self.phase = OsRolloutPhase::Aborted {
+            reason: reason.to_string(),
+        };
+        let message = format!("OS rollout {} aborted: {reason}", self.rollout_id);
+        self.record(now, None, OsRolloutChange::Aborted, message);
+    }
+
+    /// Whether `node_id`'s reboot is recorded since `since`, so a reboot
+    /// seen on many ticks is one step.
+    fn reboot_recorded(&self, node_id: &str, since: u64) -> bool {
+        self.steps.iter().rev().any(|step| {
+            step.change == OsRolloutChange::Rebooting
+                && step.at >= since
+                && step.node.as_deref() == Some(node_id)
+        })
+    }
+
     /// The nodes a running rollout holds cordoned: those draining or
     /// updating, each with when it entered its phase, in Unix milliseconds.
     /// The council writes them into the cordon record in the entry that
@@ -281,6 +407,11 @@ pub async fn step<C: OsControl>(
         .position(|node| !matches!(node.phase, OsNodePhase::Done | OsNodePhase::Skipped))
     else {
         rollout.phase = OsRolloutPhase::Completed;
+        let message = format!(
+            "OS rollout {} complete: every node is on {}",
+            rollout.rollout_id, rollout.target
+        );
+        rollout.record(context.now, None, OsRolloutChange::Completed, message);
         return rollout;
     };
     let directive = OsDirective {
@@ -291,6 +422,8 @@ pub async fn step<C: OsControl>(
     let target = rollout.target.clone();
     let alone = context.live_nodes <= 1;
     let node = &mut rollout.nodes[index];
+    let before = node.phase.clone();
+    let mut rebooting = None;
     let failure = match node.phase.clone() {
         OsNodePhase::Pending => {
             if !node.council || context.quorum_ok {
@@ -329,6 +462,13 @@ pub async fn step<C: OsControl>(
                         },
                         context.now,
                     );
+                    let node_id = node.node_id.clone();
+                    rollout.record(
+                        context.now,
+                        Some(&node_id),
+                        OsRolloutChange::Paused,
+                        paused_message(&reason),
+                    );
                     rollout.phase = OsRolloutPhase::Paused { reason };
                     return rollout;
                 }
@@ -343,10 +483,44 @@ pub async fn step<C: OsControl>(
                 direct(node, control, &directive, context.now).await
             }
         }
-        OsNodePhase::Updating => watch(node, control, &target, context.now).await,
+        OsNodePhase::Updating => {
+            let watched = watch(node, control, &target, context.now).await;
+            rebooting = watched.rebooting;
+            watched.failure
+        }
         OsNodePhase::Failed { reason } | OsNodePhase::DrainStalled { reason } => Some(reason),
         OsNodePhase::Done | OsNodePhase::Skipped => None,
     };
+    let node = &rollout.nodes[index];
+    let node_id = node.node_id.clone();
+    let entered = (node.phase != before).then(|| match node.phase {
+        OsNodePhase::Draining => Some((
+            OsRolloutChange::Draining,
+            format!("draining {node_id} before updating it to {target}"),
+        )),
+        OsNodePhase::Updating => Some((
+            OsRolloutChange::Updating,
+            updating_message(&node_id, &target, node.skip_drain, alone),
+        )),
+        OsNodePhase::Done => Some((
+            OsRolloutChange::Back,
+            format!("{node_id} is back on {target} and healthy; the rollout uncordons it"),
+        )),
+        _ => None,
+    });
+    if let Some((change, message)) = entered.flatten() {
+        rollout.record(context.now, Some(&node_id), change, message);
+    }
+    if let Some(message) = rebooting
+        && !rollout.reboot_recorded(&node_id, rollout.nodes[index].since)
+    {
+        rollout.record(
+            context.now,
+            Some(&node_id),
+            OsRolloutChange::Rebooting,
+            message,
+        );
+    }
     if let Some(reason) = failure {
         let node = &mut rollout.nodes[index];
         let reason = format!("{}: {reason}", node.node_id);
@@ -357,9 +531,37 @@ pub async fn step<C: OsControl>(
             },
             context.now,
         );
+        rollout.record(
+            context.now,
+            Some(&node_id),
+            OsRolloutChange::Paused,
+            paused_message(&reason),
+        );
         rollout.phase = OsRolloutPhase::Paused { reason };
     }
     rollout
+}
+
+/// What a pause step says: the reason, and the two ways on.
+fn paused_message(reason: &str) -> String {
+    format!("paused: {reason}; relish os resume or relish os abort")
+}
+
+/// What the step that sends a node its update says, by why it may go.
+fn updating_message(node: &str, target: &str, skip_drain: bool, alone: bool) -> String {
+    if skip_drain {
+        format!(
+            "{node}: told to update to {target} without waiting on its drain (--skip-drain); \
+             what's still on it rides the reboot"
+        )
+    } else if alone {
+        format!(
+            "{node} is the only node, so its work has nowhere to go; told to update to \
+             {target}, it stages the update and reboots"
+        )
+    } else {
+        format!("{node} is drained; told to update to {target}, it stages the update and reboots")
+    }
 }
 
 /// What a node's drain still waits for before the node may reboot, in
@@ -465,18 +667,34 @@ async fn direct<C: OsControl>(
     }
 }
 
-/// Poll an updating node. Returns why it failed, if it did.
+/// What one poll of an updating node found.
+struct Watched {
+    /// Why the node failed, if it did.
+    failure: Option<String>,
+    /// What says it's rebooting, if anything does: its own answer, or no
+    /// answer at all.
+    rebooting: Option<String>,
+}
+
+/// Poll an updating node.
 async fn watch<C: OsControl>(
     node: &mut OsNodeRecord,
     control: &C,
     target: &str,
     now: u64,
-) -> Option<String> {
+) -> Watched {
     let timed_out = now.saturating_sub(node.since) >= UPDATE_TIMEOUT.as_secs();
     let Some(probe) = control.probe(&node.address).await else {
         // Rebooting, most likely.
-        return timed_out
-            .then(|| format!("not back after {} minutes", UPDATE_TIMEOUT.as_secs() / 60));
+        return Watched {
+            failure: timed_out
+                .then(|| format!("not back after {} minutes", UPDATE_TIMEOUT.as_secs() / 60)),
+            rebooting: Some(format!(
+                "{} stopped answering after it was told to update: rebooting into {target}, \
+                 most likely",
+                node.node_id
+            )),
+        };
     };
     // A failure first: a target booted with no tries left runs, answers
     // and isn't on trial, and has still failed (#2581).
@@ -486,22 +704,34 @@ async fn watch<C: OsControl>(
     } = &probe.update
         && failed == target
     {
-        return Some(reason.clone());
+        return Watched {
+            failure: Some(reason.clone()),
+            rebooting: None,
+        };
     }
+    let rebooting =
+        matches!(&probe.update, OsUpdateState::Rebooting { target: into } if into == target)
+            .then(|| format!("{} staged {target} and is rebooting into it", node.node_id));
     // Done only once the boot is blessed: a trial boot can still fail its
     // boot check and fall back, and the leader polls only nodes that are
     // updating.
     if probe.os_version.as_deref() == Some(target) && probe.healthy && !probe.trial {
         enter(node, OsNodePhase::Done, now);
-        return None;
+        return Watched {
+            failure: None,
+            rebooting: None,
+        };
     }
-    timed_out.then(|| {
-        format!(
-            "still on {} after {} minutes",
-            probe.os_version.as_deref().unwrap_or("an unknown version"),
-            UPDATE_TIMEOUT.as_secs() / 60
-        )
-    })
+    Watched {
+        failure: timed_out.then(|| {
+            format!(
+                "still on {} after {} minutes",
+                probe.os_version.as_deref().unwrap_or("an unknown version"),
+                UPDATE_TIMEOUT.as_secs() / 60
+            )
+        }),
+        rebooting,
+    }
 }
 
 /// Order the nodes for a rollout: workers, then council members, then the
@@ -532,13 +762,25 @@ pub fn plan(
         })
         .collect();
     nodes.sort_by_key(|node| (node.node_id == leader, node.council, node.node_id.clone()));
-    OsRollout {
+    let skipped = nodes
+        .iter()
+        .filter(|node| node.phase == OsNodePhase::Skipped)
+        .count();
+    let message = format!(
+        "OS rollout {rollout_id} to {target} started: {} node{} to update, {skipped} already on it",
+        nodes.len() - skipped,
+        if nodes.len() - skipped == 1 { "" } else { "s" },
+    );
+    let mut rollout = OsRollout {
         rollout_id: rollout_id.to_string(),
         target: target.to_string(),
         channel_url: channel_url.to_string(),
         phase: OsRolloutPhase::Running,
         nodes,
-    }
+        steps: Vec::new(),
+    };
+    rollout.record(now, None, OsRolloutChange::Started, message);
+    rollout
 }
 
 /// Resume a paused rollout under a new id: failed nodes start again from
@@ -574,6 +816,13 @@ pub fn resume(
             _ => {}
         }
     }
+    let mut message = format!("resumed as {}", rollout.rollout_id);
+    if let Some(name) = skip_drain {
+        message.push_str(&format!(
+            "; {name} reboots without waiting on its drain (--skip-drain)"
+        ));
+    }
+    rollout.record(now, None, OsRolloutChange::Resumed, message);
     Ok(rollout)
 }
 
@@ -1880,5 +2129,201 @@ mod tests {
             serde_json::from_value::<OsUpdateState>(serde_json::json!({"state": "idle"})).unwrap(),
             OsUpdateState::Idle
         );
+    }
+
+    /// The changes `rollout` has recorded, with the node each is about.
+    fn changes(rollout: &OsRollout) -> Vec<(OsRolloutChange, Option<&str>, u64)> {
+        rollout
+            .steps
+            .iter()
+            .map(|step| (step.change, step.node.as_deref(), step.at))
+            .collect()
+    }
+
+    /// #3212: every step of a node's update is kept in the rollout's own
+    /// record, which lives in Raft, so it outlives the reboots it causes.
+    /// The leader that wrote a step can reboot and the step is still there.
+    #[tokio::test]
+    async fn the_record_keeps_each_step_of_each_nodes_update() {
+        let fleet = Fleet::default();
+        let mut rollout = three_nodes();
+        assert_eq!(changes(&rollout), [(OsRolloutChange::Started, None, 0)]);
+        assert_eq!(
+            rollout.steps[0].message,
+            "OS rollout r1 to 2026.42.0 started: 3 nodes to update, 1 already on it"
+        );
+
+        rollout = step(rollout, &fleet, &context(0)).await;
+        rollout = step(rollout, &fleet, &draining(20, drained("w1"))).await;
+        // Unreachable twice: one reboot, recorded once.
+        rollout = step(rollout, &fleet, &context(30)).await;
+        rollout = step(rollout, &fleet, &context(35)).await;
+        fleet.answers("10.0.0.3:9117", on("2026.42.0"));
+        rollout = step(rollout, &fleet, &context(50)).await;
+        assert_eq!(
+            changes(&rollout),
+            [
+                (OsRolloutChange::Started, None, 0),
+                (OsRolloutChange::Draining, Some("w1"), 0),
+                (OsRolloutChange::Updating, Some("w1"), 20),
+                (OsRolloutChange::Rebooting, Some("w1"), 30),
+                (OsRolloutChange::Back, Some("w1"), 50),
+            ]
+        );
+        let messages: Vec<&str> = rollout.steps.iter().map(|s| s.message.as_str()).collect();
+        assert_eq!(
+            messages[1..],
+            [
+                "draining w1 before updating it to 2026.42.0",
+                "w1 is drained; told to update to 2026.42.0, it stages the update and reboots",
+                "w1 stopped answering after it was told to update: rebooting into 2026.42.0, \
+                 most likely",
+                "w1 is back on 2026.42.0 and healthy; the rollout uncordons it",
+            ]
+        );
+        assert!(rollout.steps.iter().all(|step| step.rollout_id == "r1"));
+
+        // The next node says so when it reports the reboot itself.
+        rollout = step(rollout, &fleet, &context(60)).await;
+        rollout = step(rollout, &fleet, &draining(70, drained("n2"))).await;
+        fleet.answers(
+            "10.0.0.2:9117",
+            Some(OsProbe {
+                os_version: Some("2026.41.0".into()),
+                healthy: true,
+                update: OsUpdateState::Rebooting {
+                    target: "2026.42.0".into(),
+                },
+                trial: false,
+            }),
+        );
+        rollout = step(rollout, &fleet, &context(80)).await;
+        fleet.answers("10.0.0.2:9117", None);
+        rollout = step(rollout, &fleet, &context(85)).await;
+        let rebooting: Vec<&OsRolloutStep> = rollout
+            .steps
+            .iter()
+            .filter(|step| step.change == OsRolloutChange::Rebooting)
+            .collect();
+        assert_eq!(rebooting.len(), 2, "{:?}", rollout.steps);
+        assert_eq!(
+            rebooting[1].message,
+            "n2 staged 2026.42.0 and is rebooting into it"
+        );
+    }
+
+    /// #3212: a step that changes nothing records nothing, so a waiting
+    /// rollout doesn't write to Raft every tick.
+    #[tokio::test]
+    async fn waiting_records_nothing() {
+        let fleet = Fleet::default();
+        let rollout = step(three_nodes(), &fleet, &context(0)).await;
+        let mut busy = drained("w1");
+        busy.moving.push(workload("web", 0));
+        let waited = step(rollout.clone(), &fleet, &draining(10, busy)).await;
+        assert_eq!(waited, rollout);
+    }
+
+    /// #3212: a pause names its node and reason, a resume its new id, and
+    /// the steps before the resume stay in the record under the old id.
+    #[tokio::test]
+    async fn a_pause_and_a_resume_are_steps_too() {
+        let fleet = Fleet::default();
+        let mut rollout = step(three_nodes(), &fleet, &context(0)).await;
+        let mut busy = drained("w1");
+        busy.moving.push(workload("web", 2));
+        rollout = step(rollout, &fleet, &draining(DRAIN_TIMEOUT.as_secs(), busy)).await;
+        let paused = rollout.steps.last().unwrap();
+        assert_eq!(paused.change, OsRolloutChange::Paused);
+        assert_eq!(paused.node.as_deref(), Some("w1"));
+        assert!(
+            paused
+                .message
+                .starts_with("paused: w1: its drain didn't finish in 30 minutes"),
+            "{}",
+            paused.message
+        );
+
+        let resumed = resume(rollout, 5000, Some("w1")).unwrap();
+        let last = resumed.steps.last().unwrap();
+        assert_eq!(last.change, OsRolloutChange::Resumed);
+        assert_eq!(last.rollout_id, "r1-retry");
+        assert_eq!(last.at, 5000);
+        assert_eq!(
+            last.message,
+            "resumed as r1-retry; w1 reboots without waiting on its drain (--skip-drain)"
+        );
+        assert_eq!(resumed.steps[0].rollout_id, "r1");
+        let stepped = step(resumed, &fleet, &context(5010)).await;
+        let updating = stepped.steps.last().unwrap();
+        assert_eq!(updating.change, OsRolloutChange::Updating);
+        assert_eq!(
+            updating.message,
+            "w1: told to update to 2026.42.0 without waiting on its drain (--skip-drain); \
+             what's still on it rides the reboot"
+        );
+    }
+
+    /// #3212: a failed node pauses the rollout with a step naming why.
+    #[tokio::test]
+    async fn a_node_that_never_comes_back_is_a_paused_step() {
+        let fleet = Fleet::default();
+        let mut rollout = three_nodes();
+        rollout.nodes[0].phase = OsNodePhase::Updating;
+        rollout = step(rollout, &fleet, &context(UPDATE_TIMEOUT.as_secs())).await;
+        let last = rollout.steps.last().unwrap();
+        assert_eq!(last.change, OsRolloutChange::Paused);
+        assert_eq!(
+            last.message,
+            "paused: w1: not back after 45 minutes; relish os resume or relish os abort"
+        );
+    }
+
+    /// #3212: the end of a rollout, either way, is its last step.
+    #[tokio::test]
+    async fn completion_and_abort_are_the_last_steps() {
+        let fleet = Fleet::default();
+        let mut rollout = three_nodes();
+        for node in &mut rollout.nodes {
+            if node.phase == OsNodePhase::Pending {
+                node.phase = OsNodePhase::Done;
+            }
+        }
+        rollout = step(rollout, &fleet, &context(90)).await;
+        let last = rollout.steps.last().unwrap();
+        assert_eq!(
+            (last.change, last.at, last.message.as_str()),
+            (
+                OsRolloutChange::Completed,
+                90,
+                "OS rollout r1 complete: every node is on 2026.42.0"
+            )
+        );
+
+        let mut rollout = three_nodes();
+        rollout.abort(120, "aborted by the operator");
+        assert!(matches!(rollout.phase, OsRolloutPhase::Aborted { .. }));
+        let last = rollout.steps.last().unwrap();
+        assert_eq!(
+            (last.change, last.at, last.message.as_str()),
+            (
+                OsRolloutChange::Aborted,
+                120,
+                "OS rollout r1 aborted: aborted by the operator"
+            )
+        );
+    }
+
+    /// #3212: the record is in Raft, so it keeps only the newest
+    /// [`MAX_STEPS`] steps.
+    #[test]
+    fn the_record_keeps_only_its_newest_steps() {
+        let mut rollout = three_nodes();
+        for at in 1..=(MAX_STEPS as u64 + 10) {
+            rollout.record(at, Some("w1"), OsRolloutChange::Draining, "again".into());
+        }
+        assert_eq!(rollout.steps.len(), MAX_STEPS);
+        assert_eq!(rollout.steps[0].at, 11);
+        assert_eq!(rollout.steps.last().unwrap().at, MAX_STEPS as u64 + 10);
     }
 }

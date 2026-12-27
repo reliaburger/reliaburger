@@ -23,6 +23,7 @@ Not released yet: this is what the train carries.
 
 - `relish drain status -o json` and `GET /v1/nodes/{node}/drain` gain `waiting`: the replicas the drain would move that no other node can take, each with its `app`, `ordinal`, the scheduler's `reason` and, when labels are the reason, the app's `required` labels ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
 - `relish wtf` reports a drain with a waiting replica as the `drain-waiting` finding, and the timeline records it once per wait as the `placement.drain_waiting` decision ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
+- Each OS rollout's record keeps its steps (`steps` in `GET /v1/os/rollout`, its newest 512): the start, each node's drain, update, reboot and return, and any pause, resume, abort or completion, each with its time, node and message ([#3212](https://github.com/reliaburger/reliaburger/issues/3212)).
 
 ### Changed
 
@@ -31,6 +32,7 @@ Not released yet: this is what the train carries.
 ### Fixed
 
 - A drain no longer lists a replica that no other node can take as moving until its deadline. `relish drain` and `relish drain status` list it as waiting with the scheduler's reason, the replica keeps running, and it moves once another node can take it; `relish uncordon NODE` cancels the drain. An OS rollout doesn't reboot a node while such a replica waits ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
+- `relish timeline` keeps an OS rollout's story after the reboots it causes. Each node's drain, update, reboot and return, and the rollout's start, pauses and end, are read from the rollout's record in the council (source `os`, kind `os_rollout`), so the leader's own reboot at the end no longer takes them with it. The drain's finer lines are still events in the leader's memory ([#3212](https://github.com/reliaburger/reliaburger/issues/3212)).
 - `relish drain NODE --force` on a node you're already draining, or any second `relish drain` of it, no longer adds a second "cordoned by a drain" line to the timeline. The node's cordon keeps the time the drain first set it, in `relish nodes` and `relish wtf` ([#3206](https://github.com/reliaburger/reliaburger/issues/3206)).
 
 ### Known issues

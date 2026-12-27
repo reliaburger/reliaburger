@@ -2297,6 +2297,78 @@ code that ignores a field. And when a decision is recorded somewhere, read
 the record. Working it out again from what it was based on gives you the
 decision someone would make now, not the one that was made.
 
+### What the rollout remembers
+
+The first run on real hardware, three Wyse 3040s on Christmas Eve, rolled a
+new OS across the lab without a hitch. Then we asked `relish timeline` what
+had happened, and it had almost nothing to say: the audit entries, and the
+leader's last three lines about a drain and a cordon (#3212). Where did the
+rest go?
+
+Into the reboots. A drain's lines are events, and an event lives in the
+events ring of the node that recorded it, in memory. The leader records
+every drain's lines, and the rollout reboots every node, the leader last.
+So the leader that wrote the story is the last node to lose it, just before
+anybody reads it. The new leader starts with an empty ring and says nothing
+about what it didn't see, as the drain observer promises. Correct, and
+useless.
+
+There were two ways out. One was to write the ring to disk before a planned
+reboot and read it back on the way up. That saves everything on that node,
+but only on a clean shutdown: a node that hangs on its way down, or loses
+power, still forgets. The other was to keep the rollout's own story where
+the rollout already lives, in its record in Raft, which no single reboot can
+touch. We took the second. The record already said where each node was; now
+it also says how it got there:
+
+```rust
+pub struct OsRolloutStep {
+    pub at: u64,
+    pub rollout_id: String,
+    pub node: Option<String>,
+    pub change: OsRolloutChange,
+    pub message: String,
+}
+```
+
+`OsRolloutChange` names the step: `started`, `draining`, `updating`,
+`rebooting`, `back`, `paused`, `resumed`, `completed` or `aborted`.
+`step()` compares the node's phase before and after its transition and
+appends what changed, with the leader's clock, which it already passed in
+for the timeouts. So a step goes into Raft in the same entry that makes the
+change, and there's no window in which the change is committed and its line
+isn't. A tick that changes nothing appends nothing, so a node that drains
+for twenty minutes doesn't write twenty minutes of "still draining" to the
+log.
+
+`rebooting` was the one step with no phase of its own. The leader learns a
+node is rebooting by polling it, and every poll during a reboot says the
+same thing: the node reports `rebooting`, or doesn't answer at all.
+Appending on every poll would add a step every five seconds. So before
+appending one, the leader looks back through the record for a `rebooting` step about the same
+node since it entered `updating`. The record is its own memory, and a new
+leader that takes over mid-reboot reads the same record, so it doesn't say
+it twice either.
+
+`relish timeline` reads the steps from `GET /v1/os/rollout`, which any node
+answers from its replica, as a fourth source beside the rings, the audit
+log and the deploy history. They're about nodes, not apps, so `--app`
+leaves them out. Raft isn't a log store, though. The record is part of
+`DesiredState`, which every snapshot carries, and the council keeps the
+last 20 rollouts. So each record keeps its newest 512 steps, about four a
+node, and the timeline says so when a window reaches past what a record
+still holds.
+
+The drain's finer lines (which replicas moved, which cordon mark came and
+went) are still events in the leader's ring, and the leader's own reboot
+still takes them. That's the price of the simpler fix. The rollout's
+spine, each node's drain, update, reboot and return, is what an operator
+reads first, and that now outlasts the machines it rebooted. The cluster
+test kills the leader the moment it tells itself to update, and reads the
+timeline from the survivor that finishes the job: every node's `draining`,
+`updating` and `back`, in order, with no drain line from the dead leader's
+ring left beside them.
+
 ## A promise with a version number
 
 `relish test --profile full-runc` runs whatever the catalogue holds, and
