@@ -61,14 +61,25 @@
 //! after the faults stop, messages arrive within `max_delay` and a leader
 //! stays elected.
 //!
-//! The pieces group 4 lifts into product code are [`WriterLease`],
-//! [`should_fail_over`] and [`required_margin_us`]. The knobs in [`Params`]
-//! that switch a piece of the design off exist so the tests can show the
-//! model catches each one.
+//! The pieces group 4 lifted into product code run here as the product
+//! runs them (`super::writer_lease`): the lease's grant and its check
+//! ([`product::WriterLease`]), the margin bound
+//! ([`product::required_margin`]), the leader's grant decision
+//! ([`product::grant_decision`]), its memory of grants per term
+//! ([`product::WriterContacts`]) and the failover decision
+//! ([`product::should_fail_over`]). A change to any of them that breaks
+//! the design fails these tests. The knobs in [`Params`] that switch a
+//! piece of the design off exist so the tests can show the model catches
+//! each one.
 
-use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
+
+use super::types::Replica;
+use super::writer_lease as product;
+use crate::meat::NodeId;
+use crate::meat::types::AppId;
 
 const NODES: usize = 3;
 const MS: u64 = 1_000;
@@ -148,9 +159,8 @@ impl Params {
 /// at least `(lease + margin) / (1 + ρ)`. The second must not be shorter
 /// than the first.
 fn required_margin_us(lease_us: u64, drift_ppm: u64) -> u64 {
-    let numerator = u128::from(lease_us) * 2 * u128::from(drift_ppm);
-    let denominator = u128::from(PPM - drift_ppm);
-    u64::try_from(numerator.div_ceil(denominator)).unwrap_or(u64::MAX)
+    let margin = product::required_margin(Duration::from_micros(lease_us), drift_ppm);
+    u64::try_from(margin.as_nanos().div_ceil(1_000)).unwrap_or(u64::MAX)
 }
 
 /// The workload owner's lease for one app, on one boot of its node.
@@ -173,29 +183,36 @@ impl WriterLease {
         sent_us: u64,
         lease_us: u64,
     ) -> Option<WriterLease> {
-        let expires_us = sent_us.saturating_add(lease_us);
-        let fresh = WriterLease {
-            boot,
+        // The product's lease lives in memory, so it never sees another
+        // boot's: the model drops one before asking.
+        let held = held
+            .filter(|held| held.boot == boot)
+            .map(|held| product::WriterLease {
+                epoch: held.epoch,
+                expires_ns: held.expires_us * 1_000,
+            });
+        let lease = product::WriterLease::grant(
+            held,
             epoch,
-            expires_us,
-        };
-        match held {
-            Some(held) if held.boot != boot => Some(fresh),
-            Some(held) if held.epoch > epoch => Some(held),
-            Some(held) if held.epoch == epoch => Some(WriterLease {
-                expires_us: held.expires_us.max(expires_us),
-                ..held
-            }),
-            _ => Some(fresh),
-        }
+            sent_us * 1_000,
+            Duration::from_micros(lease_us),
+        );
+        Some(WriterLease {
+            boot,
+            epoch: lease.epoch,
+            expires_us: lease.expires_ns / 1_000,
+        })
     }
 
     /// Whether the app may start or keep running at `now_us`: the owner
     /// stops it `stop_budget_us` early, so it's gone by expiry.
     fn allows(&self, boot: u64, epoch: u64, now_us: u64, stop_budget_us: u64) -> bool {
+        let lease = product::WriterLease {
+            epoch: self.epoch,
+            expires_ns: self.expires_us * 1_000,
+        };
         self.boot == boot
-            && self.epoch == epoch
-            && now_us.saturating_add(stop_budget_us) < self.expires_us
+            && lease.allows(epoch, now_us * 1_000, Duration::from_micros(stop_budget_us))
     }
 }
 
@@ -214,14 +231,46 @@ struct FailoverView {
     standby_ready: bool,
 }
 
-/// The leader's failover decision.
+/// The leader's failover decision: the product's.
 fn should_fail_over(view: &FailoverView, params: &Params) -> bool {
-    view.quorum
-        && view.standby_ready
-        && view
-            .home_dead_for_us
-            .is_some_and(|dead| dead >= params.failover_after_us)
-        && view.home_silence_us >= params.lease_us + params.margin_us
+    product::should_fail_over(
+        &product::FailoverView {
+            home_dead_for: view.home_dead_for_us.map(Duration::from_micros),
+            home_silence: Duration::from_micros(view.home_silence_us),
+            quorum: view.quorum,
+            standby_ready: view.standby_ready,
+        },
+        &product::FailoverTimings {
+            failover_after: Duration::from_micros(params.failover_after_us),
+            lease: Duration::from_micros(params.lease_us),
+            margin: Duration::from_micros(params.margin_us),
+        },
+    )
+}
+
+/// The one replica the model's app has.
+fn replica() -> Replica {
+    Replica {
+        app: AppId::new("db", "default"),
+        ordinal: 0,
+    }
+}
+
+fn node_id(node: usize) -> NodeId {
+    NodeId(format!("n{node}"))
+}
+
+/// The product's grant decision, for a renewal from `from` at `epoch`
+/// against the placement a leader believes in.
+fn grants(view: Placement, from: usize, epoch: u64) -> bool {
+    let placed = product::PlacementView {
+        home: Some(node_id(view.home)),
+        epoch: view.epoch,
+        protected: true,
+        // Every epoch move in the model is a failover.
+        failed_over_at: (view.epoch > 0).then_some(view.epoch),
+    };
+    product::grant_decision(&placed, &node_id(from), epoch).is_ok()
 }
 
 /// A small deterministic random source, seeded by proptest.
@@ -306,12 +355,11 @@ impl Node {
 #[derive(Clone)]
 struct Leader {
     node: usize,
-    /// When it took over, on its node's clock.
-    since_us: u64,
-    /// When it last served each node a renewal, on its clock.
-    served: BTreeMap<usize, u64>,
+    /// When it granted the app's lease, on its clock, counting from its
+    /// takeover: the product's memory, which a new term starts afresh.
+    contacts: product::WriterContacts,
     /// When it first saw each node unreachable, on its clock.
-    unreachable_since: BTreeMap<usize, u64>,
+    unreachable_since: std::collections::BTreeMap<usize, u64>,
     /// The placement it believes in (a deposed leader's goes stale).
     view: Placement,
 }
@@ -370,6 +418,10 @@ struct Simulation {
     writer: Option<(usize, u64)>,
     /// When a node other than the first home first ran the app.
     standby_serving_at: Option<u64>,
+    /// Raft terms so far: each new leader takes the next.
+    terms: u64,
+    /// Where every node's clock reads zero, as the product's `Instant`.
+    epoch: Instant,
 }
 
 impl Simulation {
@@ -419,22 +471,32 @@ impl Simulation {
             stats: Stats::default(),
             writer: None,
             standby_serving_at: None,
+            terms: 0,
+            epoch: Instant::now(),
         };
         for node in 0..NODES {
             simulation.nodes[node].rate_ppm = simulation.draw_rate();
         }
-        simulation.leader = Some(simulation.new_leader(BYSTANDER));
+        let leader = simulation.new_leader(BYSTANDER);
+        simulation.leader = Some(leader);
         simulation
     }
 
-    fn new_leader(&self, node: usize) -> Leader {
+    fn new_leader(&mut self, node: usize) -> Leader {
+        self.terms += 1;
+        let mut contacts = product::WriterContacts::new();
+        contacts.observe_term(self.terms, self.instant(self.nodes[node].now_us()));
         Leader {
             node,
-            since_us: self.nodes[node].now_us(),
-            served: BTreeMap::new(),
-            unreachable_since: BTreeMap::new(),
+            contacts,
+            unreachable_since: std::collections::BTreeMap::new(),
             view: self.placement,
         }
+    }
+
+    /// A time on some node's clock, as the product's `Instant`.
+    fn instant(&self, clock_us: u64) -> Instant {
+        self.epoch + Duration::from_micros(clock_us)
     }
 
     /// A clock rate within the drift bound, at either extreme two times in
@@ -727,7 +789,8 @@ impl Simulation {
                 self.election_at = Some(self.now + SECOND);
             } else {
                 let node = candidates[self.rng.below(candidates.len() as u64) as usize];
-                self.leader = Some(self.new_leader(node));
+                let leader = self.new_leader(node);
+                self.leader = Some(leader);
                 self.election_at = None;
                 self.stats.leader_changes += 1;
                 if self.stale.as_ref().is_some_and(|stale| stale.node == node) {
@@ -781,16 +844,16 @@ impl Simulation {
     }
 
     fn serve_renewal(&mut self, from: usize, to: usize, boot: u64, epoch: u64, sent_us: u64) {
-        let asked = Placement { home: from, epoch };
         let leader_now = self.nodes[to].now_us();
         if self.leader.as_ref().is_some_and(|leader| leader.node == to) {
             // The real leader: its proof succeeds, since it holds a quorum.
-            if self.placement != asked {
+            if !grants(self.placement, from, epoch) {
                 self.stats.epoch_refusals += 1;
                 return;
             }
+            let now = self.instant(leader_now);
             if let Some(leader) = self.leader.as_mut() {
-                leader.served.insert(from, leader_now);
+                leader.contacts.record(&replica(), now);
             }
         } else if self.stale.as_ref().is_some_and(|stale| stale.node == to) {
             // A deposed leader: its proof fails, unless it skips the proof.
@@ -798,7 +861,11 @@ impl Simulation {
                 self.stats.stale_refusals += 1;
                 return;
             }
-            if self.stale.as_ref().is_some_and(|stale| stale.view != asked) {
+            if self
+                .stale
+                .as_ref()
+                .is_some_and(|stale| !grants(stale.view, from, epoch))
+            {
                 return;
             }
         } else {
@@ -959,20 +1026,26 @@ impl Simulation {
                 .get(&home)
                 .map(|since| leader_now - since)
                 .and_then(|unreachable| unreachable.checked_sub(self.params.detect_us));
-            let last = leader
-                .served
-                .get(&home)
-                .copied()
-                .unwrap_or(leader.since_us)
-                .max(leader.since_us);
+            let silence = leader
+                .contacts
+                .silence(&replica(), self.instant(leader_now));
             let view = FailoverView {
                 home_dead_for_us: dead_for,
-                home_silence_us: leader_now - last,
+                home_silence_us: u64::try_from(silence.as_micros()).unwrap_or(u64::MAX),
                 quorum: true,
                 standby_ready: self.seeded && self.can_talk(leader.node, self.standby),
             };
             if should_fail_over(&view, &self.params) {
+                // The product's commit window: renewals refused while it
+                // commits, and the new home's silence counted from it. The
+                // model commits in one step, so both happen at once.
+                let now = self.instant(leader_now);
+                let bound = Duration::from_micros(self.params.lease_us + self.params.margin_us);
+                if !leader.contacts.try_begin_failover(&replica(), now, bound) {
+                    return Err("the product refused a failover the model decided".into());
+                }
                 self.check_old_lease_expired()?;
+                leader.contacts.finish_failover(&replica(), now);
                 self.placement = Placement {
                     home: self.standby,
                     epoch: self.placement.epoch + 1,
@@ -1321,7 +1394,8 @@ fn deposed_leader_case(confirm_quorum: bool) -> Result<Stats, String> {
     };
     let mut simulation = Simulation::new(11, params);
     simulation.faults = false;
-    simulation.leader = Some(simulation.new_leader(HOME));
+    let leader = simulation.new_leader(HOME);
+    simulation.leader = Some(leader);
     simulation.run_for(60 * SECOND)?;
     simulation.nodes[HOME].island = 1;
     simulation.run_for(300 * SECOND)?;

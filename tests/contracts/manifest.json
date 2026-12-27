@@ -6285,6 +6285,28 @@
           "sources": [
             "src/grill/runc.rs"
           ]
+        },
+        {
+          "id": "issue-2114-reliaburger-grill-runc-tests-runc_container_under_a_writer_lease_stops_before_it_runs_out_without_bun",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_container_under_a_writer_lease_stops_before_it_runs_out_without_bun",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-2114-reliaburger-grill-runc-tests-runc_container_that_ignores_its_stop_is_killed_before_its_lease_runs_out",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_container_that_ignores_its_stop_is_killed_before_its_lease_runs_out",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
         }
       ]
     },
@@ -6933,6 +6955,17 @@
           "id": "legacy-ci-reliaburger-placement-ingress_reaches_nodes_without_local_replicas",
           "binary": "reliaburger::placement",
           "test": "ingress_reaches_nodes_without_local_replicas",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-placement-a_joining_node_answers_503_not_404_until_its_routes_arrive",
+          "binary": "reliaburger::placement",
+          "test": "a_joining_node_answers_503_not_404_until_its_routes_arrive",
           "requires": [
             "cluster-tests"
           ],
