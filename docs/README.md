@@ -1697,6 +1697,14 @@ activation switches it in, and the app starts there. `relish move status`
 follows it, and a failed archive is reported by its code (`corrupted`,
 `wrong_key`, `other_cluster`, ...).
 
+`relish snapshot rehearse APP --from URL [--validate CMD...]` proves an archive
+restores without touching the app: it fills a scratch copy in a test lease's
+own namespace from the archives, starts it with no ingress, no secrets and its
+egress denied, runs the check inside it and removes it. The report gives the
+recovery point, how long each step took, the outcome by code and whether the
+copy was confirmed gone; `relish snapshot rehearsals`, `relish inspect` and
+`relish wtf` show the last ones. Rehearse on a schedule from a cron job.
+
 ### Apps
 
 ```toml

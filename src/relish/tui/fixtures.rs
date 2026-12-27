@@ -94,6 +94,7 @@ impl TestScenario {
                 rollout_waiting_on: Vec::new(),
                 owner: None,
                 cpu_autoscale: None,
+                last_rehearsal: None,
             });
             for replica in 0..2 {
                 let degraded = matches!(self, Self::DegradedApp) && app_index == 0 && replica == 1;

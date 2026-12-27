@@ -989,3 +989,101 @@ at the archive's key that isn't that archive (cut short, or zeroed by a
 before trusting it; S3 and GCS store objects whole, so there it checks the
 size. A multipart upload cut off by a power cut leaves its parts on S3 until
 a lifecycle rule aborts incomplete uploads, so give the bucket one.
+
+### Rehearsing a recovery
+
+An archive that uploads isn't yet a backup anyone has restored. A rehearsal
+restores one, starts your app on it, checks it and throws it away, without
+going near the app itself:
+
+```sh
+relish snapshot rehearse db --from s3://backups/volumes --validate pg_isready -U postgres
+relish snapshot rehearsals db
+```
+
+It takes the newest readable archive of each volume from the store (or the
+ones you name with `--archive`, as for a restore), never the live volume. The
+council creates a test lease with its own `rbtest-*` namespace and records the
+rehearsal there as running; `relish` applies a scratch copy of the app into
+that namespace. The copy's node provisions fresh volumes for it, as it does
+for `relish test`, and before it first starts the copy unpacks each archive
+into one, with every check a restore makes. Then the copy starts on the
+archive's data.
+
+The copy runs the app's image, command, config files and health check, as one
+replica, and nothing that would let it act as the app:
+
+- no ingress route, and no connections from other namespaces: its service
+  name is the lease namespace's, never one in your app's;
+- none of the app's secrets (encrypted or provider values), so it runs with no
+  credentials of its own;
+- egress denied: its allowlist is its own loopback, so it can resolve names
+  but connect nowhere. That needs a node that enforces egress allowlists
+  (rootful runc with eBPF); `--allow-egress` runs it with the app's own
+  allowlist instead, on nodes that can't, or for an app that must reach
+  something to start.
+
+Once the copy is up (and has passed its health check, if it has one), the
+rehearsal runs `--validate` inside it: exit status 0 passes. Without
+`--validate`, starting and passing its health check is the check. Then
+`relish` releases the lease, which stops the copy and removes its volumes,
+and waits until the cluster confirms they're gone. A rehearsal whose cleanup
+isn't confirmed never reports success: its record says
+`cleanup_unconfirmed`, and the lease's own expiry removes the copy later.
+
+The report says what you'd want to know before the real thing:
+
+- the **recovery point**, when the oldest restored archive's snapshot was
+  taken, which is what a restore from these archives gets back to;
+- how long the **restore** (pulling the image and fetching, checking and
+  unpacking the archives), the **start**, the **check** and the **cleanup**
+  took, as `relish` measured them;
+- the **outcome**, and for a failure its code;
+- what it **didn't test**: the ingress route, the secrets, anything outside
+  the cluster, and application consistency.
+
+That last one matters. An archive is a snapshot of a running volume, so a
+rehearsal proves the app starts on what a power cut would have left
+(crash-consistent), not that a dump your app wrote is whole. A database that
+recovers from a crash passes; one that needs a clean shutdown fails, and
+that's worth knowing too.
+
+A failure has a code. An archive that won't restore has the reader's
+(`wrong_key`, `corrupted`, `truncated`, `manifest_missing` and the rest listed
+under "Restoring onto any node"); otherwise `unschedulable` (no node could
+place the copy), `start_failed`, `start_timeout` (not running after
+`--timeout` seconds, 600 by default), `validation_failed` (the check exited
+non-zero; the report quotes the end of its output, credentials redacted),
+`validation_error` (it couldn't run), `cancelled` (you pressed Ctrl-C) or
+`cleanup_unconfirmed`. `relish` exits non-zero for any of them.
+
+If `relish` dies part-way, the copy stays until the lease expires, a few
+minutes after `--timeout`. The rehearsal then reads as `abandoned`, and its
+cleanup as confirmed once the lease is gone.
+
+The council keeps the last five rehearsals of each app. `relish snapshot
+rehearsals` lists them, `relish inspect db` shows the last one, `relish wtf`
+warns when the last one failed (`rehearsal-failed`), and the timeline has a
+`rehearsal` event for each start and end.
+
+To rehearse on a schedule, run it from a cron job. The job needs a `relish`
+in its image, the cluster's address in `RELIABURGER_ENDPOINT`, a deployer token in
+`RELIABURGER_TOKEN` (an encrypted value; see `security`) and the object
+store's credentials:
+
+```toml
+[job.rehearse-db]
+image = "registry.example/ops/relish:0.4.2"
+command = ["relish", "snapshot", "rehearse", "db", "--from", "s3://backups/volumes", "--validate", "pg_isready", "-U", "postgres"]
+schedule = "0 4 * * 0"
+task_timeout_secs = 1800
+```
+
+A rehearsal needs a deployer token that may deploy the app and isn't scoped
+to namespaces (the copy's namespace is the lease's, which a scoped token
+doesn't cover), the master key on
+the node the copy lands on (the same one a restore needs), and the object
+store's credentials on that node and wherever `relish` runs. It doesn't need
+`[testing] allowed_operations`: the council creates the lease for the
+rehearsal itself, and only that lease's copy may fill its volumes from those
+archives.

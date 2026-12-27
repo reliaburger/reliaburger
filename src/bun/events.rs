@@ -135,6 +135,8 @@ pub enum EventKind {
     Drain,
     /// A replica's move was requested, activated or ended (#659).
     Move,
+    /// A recovery rehearsal started or ended (#632).
+    Rehearsal,
 }
 
 /// Importance of an event.

@@ -573,6 +573,11 @@ pub(super) fn council_app_evidence(
                     spec,
                     override_replicas,
                 ),
+                last_rehearsal: desired
+                    .rehearsals
+                    .latest(app_id, &desired.test_leases)
+                    .as_ref()
+                    .map(crate::rehearsal::LastRehearsal::from),
             }
         })
         .collect::<Vec<_>>();

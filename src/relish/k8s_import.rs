@@ -1928,6 +1928,7 @@ pub(super) fn empty_app_spec() -> AppSpec {
         runtime: None,
         owner: None,
         restarted_at: None,
+        restore_from: None,
         firewall: None,
         egress: None,
         autoscale: None,

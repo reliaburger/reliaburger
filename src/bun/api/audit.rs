@@ -248,6 +248,10 @@ pub(crate) const HANDLER_AUDITED_ROUTES: &[(RouteMethod, &str)] = &[
     // the command and how it ended (#710). Its success is a `101`, which
     // the layer doesn't see as one.
     (Get, "/v1/ws/exec/{app}/{namespace}"),
+    // A rehearsal's start and end record their own `rehearsal` events, with
+    // its id, lease, archives' store and outcome (#632).
+    (Post, "/v1/rehearsals"),
+    (Post, "/v1/rehearsals/{id}/finish"),
     (Post, "/v1/fault"),
     (Delete, "/v1/fault"),
     (Delete, "/v1/fault/{id}"),

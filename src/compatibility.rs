@@ -628,6 +628,14 @@ pub struct Compatibility {
 /// `MoveOrder` gains `restore` and `MoveReport` gains `RestoreFailed`
 /// (protocol). All under this release's bump.
 ///
+/// Recovery rehearsals (#632): `DesiredState::rehearsals` and
+/// `RaftRequest::Rehearsal` (state); `AppSpec::restore_from`, which a
+/// scratch copy's assignment carries to its node, the `rehearsal` event
+/// kind in `/v1/events`, `DesiredAppEvidence::last_rehearsal` and the
+/// `/v1/rehearsals` routes (protocol); and a test volume's `seeded` flag in
+/// the node's test-storage journal (node state). All under this release's
+/// bump.
+///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with

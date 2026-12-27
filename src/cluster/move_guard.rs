@@ -966,7 +966,7 @@ async fn restore_volumes(
 
 /// Remove everything inside a staging root, keeping the root (a subvolume
 /// or a mountpoint). Blocking.
-fn clear_staging_contents(staged: &Path) -> std::io::Result<()> {
+pub(crate) fn clear_staging_contents(staged: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(staged)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
@@ -979,7 +979,7 @@ fn clear_staging_contents(staged: &Path) -> std::io::Result<()> {
 }
 
 /// Sync every file and directory under `root`, children first. Blocking.
-fn sync_tree(root: &Path) -> Result<(), String> {
+pub(crate) fn sync_tree(root: &Path) -> Result<(), String> {
     let mut dirs = vec![root.to_path_buf()];
     let mut order = Vec::new();
     while let Some(dir) = dirs.pop() {

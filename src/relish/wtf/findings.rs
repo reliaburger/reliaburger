@@ -684,6 +684,12 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "rehearsal-failed",
+        severities: WARNING,
+        meaning: "an app's last recovery rehearsal failed, so its archives may not bring it back; the finding gives the code and whether the scratch copy is gone",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "rollout-waiting",
         severities: WARNING,
         meaning: "a node out of the cluster holds a step of an app's rollout, and with it part of the rollout's budget, so the rest of the rollout waits",

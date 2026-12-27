@@ -321,6 +321,12 @@ pub const ROUTE_MATRIX: &[Route] = &[
     // A source serves its frozen volume copy to the move's target only.
     route(Get, "/v1/moves/{id}/volumes", System),
     route(Get, "/v1/moves/{id}/volumes/chunk", System),
+    // Recovery rehearsals (#632): anyone may read the ones their token's
+    // scope covers; starting or finishing one starts or ends a copy of an
+    // app, which is deploying it.
+    route(Get, "/v1/rehearsals", AnyToken),
+    gated(Post, "/v1/rehearsals", Deployer, Body(DEPLOY)),
+    gated(Post, "/v1/rehearsals/{id}/finish", Deployer, Body(DEPLOY)),
     route(Get, "/v1/gitops", AnyToken),
     gated(Post, "/v1/gitops/config", Admin, Cluster(ADMIN)),
     // Policies (#1117): anyone may read them; deleting one is an Admin
@@ -877,6 +883,7 @@ mod tests {
         include_str!("api/acme.rs"),
         include_str!("api/addresses.rs"),
         include_str!("api/moves.rs"),
+        include_str!("api/rehearsals.rs"),
         include_str!("api/drain.rs"),
         include_str!("api/gitops.rs"),
         include_str!("api/identity.rs"),

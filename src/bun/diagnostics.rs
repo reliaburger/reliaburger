@@ -562,6 +562,10 @@ pub struct DesiredAppEvidence {
     /// which runs no autoscaler.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_autoscale: Option<CpuAutoscaleEvidence>,
+    /// The app's last recovery rehearsal (#632), as a reader should see
+    /// it. `None` when it was never rehearsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rehearsal: Option<crate::rehearsal::LastRehearsal>,
 }
 
 /// An app's CPU autoscaler (#2880): how many replicas it wants now and the

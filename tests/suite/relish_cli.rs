@@ -2258,3 +2258,26 @@ fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     }
     files
 }
+
+/// #632: `relish snapshot rehearse` picks its archives from the store
+/// before it asks the cluster for anything, so an empty store is refused by
+/// name, with a non-zero exit, and nothing is started.
+#[test]
+fn snapshot_rehearse_refuses_a_store_with_no_archive_for_the_app() {
+    let destination = tempfile::tempdir().unwrap();
+    let url = format!("file://{}", destination.path().display());
+    let output = run(&[
+        "snapshot",
+        "rehearse",
+        "db",
+        "--from",
+        &url,
+        "--validate",
+        "pg_isready",
+        "-U",
+        "postgres",
+    ]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no readable archive"), "{stderr}");
+}

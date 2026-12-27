@@ -231,6 +231,15 @@ namespace quota keeps unplaced gets a `Blocked:` line with the quota it would
 break (see `deploy-an-app`), and `wtf` reports it as a `quota-blocked` warning
 rather than a generic under-replication.
 
+An app that has been through a recovery rehearsal gets a `Rehearsed:` line
+with how the last one went, when, the recovery point it restored and whether
+its scratch copy is gone (see `images-and-volumes`), and `wtf` warns with
+`rehearsal-failed` when that one failed:
+
+```text
+  Rehearsed: failed (wrong_key), started 2026-12-27T10:02:11Z, recovery point 2026-12-27T03:00:00Z; scratch copy removed (rehearsal 5f0c2a9d81e4b7c3)
+```
+
 An app the scheduler could place only in part gets an `Unplaced:` line saying
 how many of its replicas found a node and why the rest didn't: no ready node,
 no node with its required labels, none that can enforce its needs or run its
@@ -637,6 +646,7 @@ means, the numbers that decide it and the line of code that does (see
 | `unschedulable` | warning | Some of an app's replicas have no node |
 | `under-replicated` | warning | An app runs fewer replicas than it wants |
 | `rollout-failed` | warning | An app's spec failed to roll out on a node |
+| `rehearsal-failed` | warning | An app's last recovery rehearsal failed, so its archives may not bring it back; the finding gives the code and whether the scratch copy is gone (see `images-and-volumes`, "Rehearsing a recovery") |
 | `rollout-waiting` | warning | A node out of the cluster holds a step of an app's rollout, so the rest of it waits |
 | `rollout-waiting-for-drain` | warning | A drain is moving an app's replicas off a node, so the rollout gives the node no step and completes once they've moved |
 | `jobs-waiting-on-nodes` | warning | A job run waits because every node that could run it is not ready, retired or cordoned (by an operator, a drain, a bun upgrade, an OS rollout or a node-drain fault); a cordoned node is named with every reason and who set it |
@@ -658,7 +668,7 @@ relish timeline --since 10m --until 1762560000
 
 It merges three sources into one list, newest first: each node's events
 (deploys, restarts, health, placement, alerts, faults, cordons, drains,
-moves, audited operations), the audit log (applies, policy changes, refused deploys, faults, tokens,
+moves, recovery rehearsals, audited operations), the audit log (applies, policy changes, refused deploys, faults, tokens,
 including the ones that have left the events ring) and, with `--app`, the
 app's deploy history. `--since` and `--until` take a duration or epoch
 seconds, and a window covers at most a day; `--limit` (100 by default, at most

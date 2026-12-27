@@ -555,7 +555,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             });
         }
         // Claim test storage and provision every bind source before launch.
-        self.prepare_storage(app_name, namespace, spec).await?;
+        if let Err(error) = self.prepare_storage(app_name, namespace, spec).await {
+            self.fail_unrestorable_copy(instance_id, &error).await;
+            return Err(error);
+        }
 
         // The per-instance identity dir must exist before create (PKI7).
         if let Err(e) = self.prepare_instance_identity(instance_id).await {
@@ -583,6 +586,18 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             cgroup_path,
             has_init: !spec.init.is_empty(),
         })
+    }
+
+    /// A rehearsal copy whose archive can't be restored (#632) fails the
+    /// same way every time (a wrong key, a corrupted archive), so its
+    /// instance fails at once with the reader's code in its reason, which
+    /// `relish snapshot rehearse` reads back. A store or disk that failed
+    /// for a moment leaves it to retry.
+    async fn fail_unrestorable_copy(&mut self, instance_id: &InstanceId, error: &BunError) {
+        let reason = error.to_string();
+        if crate::rehearsal::seed::failure_code(&reason).is_some_and(|(_, retry)| !retry) {
+            self.record_launch_failure(instance_id, reason).await;
+        }
     }
 
     /// The runtime refused to launch `instance_id` because its binary can't
@@ -778,7 +793,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 ),
             });
         }
-        self.prepare_storage(app_name, namespace, spec).await?;
+        if let Err(error) = self.prepare_storage(app_name, namespace, spec).await {
+            self.fail_unrestorable_copy(instance_id, &error).await;
+            return Err(error);
+        }
         if let Err(e) = self.prepare_instance_identity(instance_id).await {
             crate::diag!("bun: warning: {e}");
         }

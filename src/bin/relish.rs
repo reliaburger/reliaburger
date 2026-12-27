@@ -2880,6 +2880,54 @@ enum SnapshotAction {
         #[arg(long)]
         volume: Option<String>,
     },
+    /// Rehearse a recovery: restore the app's archives into an isolated
+    /// scratch copy, start it, check it, and remove it.
+    ///
+    /// The copy runs in a test lease's own namespace with no ingress, its
+    /// egress denied and none of the app's secrets; the app itself, its
+    /// volume and its service are never touched. The report says the
+    /// archives' recovery point, how long the restore, the start and the
+    /// check took, and whether the copy was confirmed gone. Exits non-zero
+    /// when the rehearsal fails; run it from a cron job to rehearse on a
+    /// schedule.
+    Rehearse {
+        /// App name.
+        app: String,
+        /// The object store the snapshot schedule uploads to (`file://`,
+        /// `s3://`, `gs://`).
+        #[arg(long)]
+        from: String,
+        /// The manifest (or archive) key of the archive to rehearse, as
+        /// `relish snapshot list --from` shows it; once per volume.
+        /// Omitted = the newest readable archive of each volume.
+        #[arg(long)]
+        archive: Vec<String>,
+        /// A command to run inside the copy once it's up, e.g.
+        /// `--validate pg_isready`; exit status 0 passes. Omitted = the
+        /// copy passes once it runs and passes its own health check.
+        #[arg(long, num_args = 1.., allow_hyphen_values = true)]
+        validate: Option<Vec<String>>,
+        /// Run the copy with the app's own egress instead of denying it:
+        /// for a node that can't enforce an egress allowlist, or an app
+        /// that must reach something to start.
+        #[arg(long)]
+        allow_egress: bool,
+        /// How long to wait for the copy to run, in seconds.
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+        /// Namespace (default: "default").
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+    },
+    /// List the recovery rehearsals the cluster keeps, newest first: the
+    /// last five of each app.
+    Rehearsals {
+        /// Only this app's.
+        app: Option<String>,
+        /// Namespace (default: "default").
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+    },
     /// Delete a snapshot.
     Delete {
         /// App name.
@@ -3535,6 +3583,37 @@ async fn main() -> ExitCode {
                 let name = name.as_deref().unwrap_or_default();
                 commands::snapshot_restore(app, namespace, name, volume.as_deref(), cli.output)
                     .await
+            }
+            SnapshotAction::Rehearse {
+                app,
+                from,
+                archive,
+                validate,
+                allow_egress,
+                timeout,
+                namespace,
+            } => {
+                reliaburger::relish::rehearse::snapshot_rehearse(
+                    &reliaburger::relish::rehearse::RehearseOptions {
+                        app: app.clone(),
+                        namespace: namespace.clone(),
+                        from: from.clone(),
+                        archives: archive.clone(),
+                        validate: validate.clone(),
+                        allow_egress: *allow_egress,
+                        timeout: std::time::Duration::from_secs(*timeout),
+                    },
+                    cli.output,
+                )
+                .await
+            }
+            SnapshotAction::Rehearsals { app, namespace } => {
+                reliaburger::relish::rehearse::snapshot_rehearsals(
+                    app.as_deref(),
+                    namespace,
+                    cli.output,
+                )
+                .await
             }
             SnapshotAction::Delete {
                 app,
