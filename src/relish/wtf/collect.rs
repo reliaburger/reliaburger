@@ -1456,14 +1456,15 @@ fn collect_cordons(
     for reason in failures {
         builder.unavailable(reason);
     }
-    for node in capacity.nodes {
-        if node.cordoned_by.is_empty() || unread.contains(&node.node) {
+    // #3215: a node with no fresh report keeps its marks in the view too.
+    for (node, marks) in capacity.cordoned_nodes() {
+        if unread.contains(node) {
             continue;
         }
         builder.values.push(CordonObservation {
-            drain: drains.remove(&node.node).flatten(),
-            node_id: node.node,
-            cordoned_by: node.cordoned_by,
+            drain: drains.remove(node).flatten(),
+            node_id: node.to_string(),
+            cordoned_by: marks.to_vec(),
         });
     }
     // A draining node with no fresh report: the capacity view leaves it
@@ -3142,6 +3143,7 @@ mod tests {
                 capacity_node("c", &[(CordonReason::Drain, "alice")]),
             ],
             not_reporting: vec!["d".to_string()],
+            not_reporting_cordons: Default::default(),
         };
         assert_eq!(drain_candidates(&capacity), ["c", "d"]);
 
@@ -3175,6 +3177,7 @@ mod tests {
         let capacity = ClusterCapacity {
             nodes: vec![capacity_node("a", &[])],
             not_reporting: vec!["d".to_string()],
+            not_reporting_cordons: Default::default(),
         };
         let cordons = collect_cordons(
             Ok(capacity),
@@ -3194,6 +3197,40 @@ mod tests {
         );
     }
 
+    /// #3215: a node the OS rollout holds through its reboot, back with no
+    /// fresh report yet, carries the record's own marks, the rollout's
+    /// among them, not one made up from its drain.
+    #[test]
+    fn a_node_with_no_fresh_report_carries_the_records_marks() {
+        let marks = vec![
+            NodeCordon {
+                reason: CordonReason::Drain,
+                set_by: "OS rollout os-1".to_string(),
+                set_at_unix_ms: 7_000,
+            },
+            NodeCordon {
+                reason: CordonReason::OsRollout,
+                set_by: "OS rollout os-1".to_string(),
+                set_at_unix_ms: 7_000,
+            },
+        ];
+        let capacity = ClusterCapacity {
+            nodes: vec![capacity_node("a", &[])],
+            not_reporting: vec!["d".to_string()],
+            not_reporting_cordons: BTreeMap::from([("d".to_string(), marks.clone())]),
+        };
+        let cordons = collect_cordons(
+            Ok(capacity),
+            vec![("d".to_string(), Ok(Some(drain_of("d"))))],
+            9,
+        );
+        let value = cordons.value().unwrap();
+        assert_eq!(value.len(), 1);
+        assert_eq!(value[0].node_id, "d");
+        assert_eq!(value[0].cordoned_by, marks);
+        assert!(value[0].drain.is_some());
+    }
+
     /// The review of #3120: a node whose drain couldn't be read is left
     /// out, so `wtf` gives it no OK note beside the UNKNOWN row; the other
     /// cordoned nodes stay.
@@ -3205,6 +3242,7 @@ mod tests {
                 capacity_node("c", &[(CordonReason::Drain, "alice")]),
             ],
             not_reporting: Vec::new(),
+            not_reporting_cordons: Default::default(),
         };
         let cordons = collect_cordons(
             Ok(capacity),

@@ -11940,6 +11940,39 @@ image = "web:v1"
         assert!(decisions.is_empty(), "updating: {decisions:?}");
     }
 
+    /// #3215: a node the OS rollout is updating takes no new work, even
+    /// once it's back from its reboot with a fresh report and ready. The
+    /// pass reads the cordon from the council's record, which holds the
+    /// rollout's mark until the rollout marks the node done, not from the
+    /// capacity view `relish nodes` read its label from.
+    #[test]
+    fn a_node_the_os_rollout_is_updating_takes_no_new_work_once_it_is_back() {
+        use crate::os::rollout::OsNodePhase;
+
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), app_spec(100, 2));
+        desired.os_rollout = Some(os_rollout_on("home", OsNodePhase::Updating));
+        desired.cordons.sync_reason(
+            crate::cluster::cordon::CordonReason::OsRollout,
+            &desired.os_rollout.as_ref().unwrap().cordoned_nodes(),
+            "OS rollout r1",
+        );
+        let mut cache = ClusterStateCache::new();
+        // Back, ready and emptier than the other node: fit alone would
+        // pick it.
+        cache.set_node(sched_node("home", 8000, BTreeMap::new()));
+        cache.set_node(sched_node("busy", 4000, BTreeMap::new()));
+        crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
+        let alive = HashSet::from([NodeId::new("busy"), NodeId::new("home")]);
+
+        let decisions =
+            plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
+
+        let placed: Vec<&str> = decisions.iter().flat_map(nodes_of).collect();
+        assert_eq!(placed, ["busy", "busy"], "{decisions:?}");
+    }
+
     /// Outside an OS rollout a host-path app moves off a node that can't
     /// run it, as before: the path may be shared storage every node mounts.
     #[test]

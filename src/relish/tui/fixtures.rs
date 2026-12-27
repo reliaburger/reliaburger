@@ -150,6 +150,7 @@ impl TestScenario {
                     })
                     .collect(),
                 not_reporting: Vec::new(),
+                not_reporting_cordons: Default::default(),
             };
             data.nodes = node_rows(members, &shares, &[], Some(&capacity));
             data.council = Some(CouncilStatus {
