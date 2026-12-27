@@ -40,6 +40,16 @@ pub struct NodeCapabilities {
     /// Container, rootless runc and the process runtime can't (#1120).
     #[serde(default)]
     pub shared_network: bool,
+    /// The node can run a standby-protected app (#3284): its workload owner
+    /// enforces the app's writer lease, and the app dies with the owner, so
+    /// neither a dead Bun nor a dead owner leaves it writing past its lease.
+    /// Rootful runc can (a guardian kills the container's cgroup, #3269),
+    /// and so can host processes on Linux (a parent-death signal); rootless
+    /// runc, which has no cgroup to kill, Apple Container and host processes
+    /// on macOS can't. The scheduler keeps an app with a standby off a node
+    /// that can't.
+    #[serde(default)]
+    pub writer_lease: bool,
 }
 
 #[cfg(test)]

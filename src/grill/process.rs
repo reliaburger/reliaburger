@@ -757,6 +757,12 @@ impl super::Grill for ProcessGrill {
             .unwrap_or_default()
     }
 
+    /// A leased host process dies with its owner through Linux's
+    /// parent-death signal (#2114). macOS has none (#3284).
+    fn enforces_writer_lease(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+
     /// The owned execution gate joins the spec's cgroup before it runs the
     /// command, on rootful cgroup v2 Linux.
     fn places_host_processes(&self) -> bool {
@@ -2009,6 +2015,19 @@ pub(crate) mod tests {
                 assert_eq!(grill.exit_code(&id).await.unwrap(), Some(exit));
             }
         }
+    }
+
+    /// #3284: a leased host process dies with its owner through Linux's
+    /// parent-death signal. macOS has none, so a host process there can't
+    /// run an app with a standby.
+    #[test]
+    fn host_processes_enforce_a_writer_lease_only_on_linux() {
+        let grill = ProcessGrill::new();
+        assert_eq!(grill.enforces_writer_lease(), cfg!(target_os = "linux"));
+        assert_eq!(
+            crate::grill::AnyGrill::Process(grill).enforces_writer_lease(),
+            cfg!(target_os = "linux")
+        );
     }
 
     #[tokio::test]

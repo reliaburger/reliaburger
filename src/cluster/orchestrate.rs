@@ -9084,6 +9084,7 @@ image = "web:v1"
                 secret_providers: Default::default(),
                 runtime_knobs: Default::default(),
                 shared_network: false,
+                writer_lease: false,
             },
             egress_enforcement: Vec::new(),
             egress_degraded: false,

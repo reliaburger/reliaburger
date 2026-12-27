@@ -528,3 +528,38 @@ And the lease fences one container: the app's own. An init container or a
 sidecar mounts the same volumes, and nothing leases it, so `relish apply`
 refuses either on an app with a standby. The app's main container is its
 only writer.
+
+Last, the lease needs an owner that takes its app with it when it dies, and
+not every runtime has one. Rootless runc gives a container no cgroup of its
+own, so there's nothing to empty when the owner goes, and the container
+outlives it (#3284). We could have built one: a cgroup delegated by
+systemd's user manager, or one Bun carves out of a subtree it owns. Both add
+a setup step that differs on every distribution, for a mode whose users
+mostly run development clusters. So a node says what it can do instead, and
+the scheduler believes it. Every runtime answers one question:
+
+```rust
+/// Whether this runtime can run an app with a standby (#3284) ...
+fn enforces_writer_lease(&self) -> bool {
+    false
+}
+```
+
+That's a *default method* on the `Grill` trait. A trait in Rust is close to
+a Go interface, but it can carry code: every runtime gets this body for free
+and overrides it only if it can do better. Rootful runc answers
+`!self.rootless`; the process runtime answers `cfg!(target_os = "linux")`,
+a compile-time constant that's `true` only in a Linux build, since macOS has
+no parent-death signal; Apple Container keeps the default. The mixed
+runtime, which runs containers and host processes side by side, answers
+`true` only if both of its halves do, because the scheduler judges a node,
+not an app's kind.
+
+Bun puts the answer in its capability report as `writer_lease`, beside
+`shared_network`, which keeps sidecars off the same runtimes for a similar
+reason. The scheduler's filter adds one line, and when no node passes it,
+says so by name: `it has a standby, and no ready node can stop it if its
+workload owner dies`. That's what `relish wtf` and `relish inspect` print
+for the app, and `relish move` to a rootless node refuses and says why. A node that gets the app anyway, from a standalone `relish apply`
+or a leader working from an old report, refuses it at admission, before it
+allocates a port.

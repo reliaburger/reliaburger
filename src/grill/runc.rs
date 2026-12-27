@@ -963,6 +963,14 @@ impl super::Grill for RuncGrill {
         !self.rootless
     }
 
+    /// Rootful runc's guardian kills a leased container's cgroup when its
+    /// owner dies (#3269). Rootless runc clears the cgroup path, so nothing
+    /// could kill the container, which would outlive its owner and run
+    /// past its lease (#3284).
+    fn enforces_writer_lease(&self) -> bool {
+        !self.rootless
+    }
+
     async fn adopt(
         &self,
         instance: &InstanceId,
@@ -1317,6 +1325,26 @@ mod tests {
             .await
             .unwrap();
         assert!(!leftover.exists());
+    }
+
+    /// #3284: rootless runc has no cgroup the guardian can kill when a
+    /// container's owner dies, so it can't run an app with a standby;
+    /// rootful runc can.
+    #[test]
+    fn only_rootful_runc_enforces_a_writer_lease() {
+        let tmp = tempfile::tempdir().unwrap();
+        let grill = |rootless| {
+            RuncGrill::new(
+                tmp.path().join(format!("bundles-{rootless}")),
+                pinned_image_store(tmp.path()),
+                rootless,
+                tmp.path().join(format!("state-{rootless}")),
+                test_owner(),
+            )
+            .unwrap()
+        };
+        assert!(grill(false).enforces_writer_lease());
+        assert!(!grill(true).enforces_writer_lease());
     }
 
     #[tokio::test]
