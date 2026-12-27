@@ -27,12 +27,13 @@ Not released yet: this is what the train carries.
 
 ### Changed
 
-- Nothing yet.
+- The timeline's drain start counts the replicas it found as `N replicas to move or wait`: it's written before the scheduler has said which of them no other node can take, and the `placement.drain_waiting` decision after it names those ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
 
 ### Fixed
 
 - A drain no longer lists a replica that no other node can take as moving until its deadline. `relish drain` and `relish drain status` list it as waiting with the scheduler's reason, the replica keeps running, and it moves once another node can take it; `relish uncordon NODE` cancels the drain. An OS rollout doesn't reboot a node while such a replica waits ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
 - `relish drain NODE --force` on a node you're already draining, or any second `relish drain` of it, no longer adds a second "cordoned by a drain" line to the timeline. The node's cordon keeps the time the drain first set it, in `relish nodes` and `relish wtf` ([#3206](https://github.com/reliaburger/reliaburger/issues/3206)).
+- `relish nodes`, `relish status` and `relish wtf` show a node as cordoned while it has no fresh state report, as when an OS rollout's node is back from its reboot but hasn't reported yet. `GET /v1/cluster/capacity` gains `not_reporting_cordons` with those nodes' marks. The scheduler kept work off such a node all along; only the label was missing ([#3215](https://github.com/reliaburger/reliaburger/issues/3215)).
 
 ### Known issues
 

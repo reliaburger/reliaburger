@@ -158,10 +158,12 @@ pub fn node_rows(
                 memory_percent: usage
                     .and_then(|u| ratio(u.memory_used_bytes, u.memory_total_bytes)),
                 disk_percent,
-                cordoned: allocated.as_ref().is_some_and(|a| a.cordoned),
-                cordoned_by: allocated
-                    .as_ref()
-                    .map(|a| a.cordoned_by.clone())
+                // #3215: from the record, reporting or not. A node the OS
+                // rollout holds through its reboot may not have reported
+                // since, and it's still cordoned.
+                cordoned: capacity.is_some_and(|c| !c.cordons_of(&status.node_id).is_empty()),
+                cordoned_by: capacity
+                    .map(|c| c.cordons_of(&status.node_id).to_vec())
                     .unwrap_or_default(),
                 disk_pressure: disk_percent.is_some_and(|p| p >= DISK_PRESSURE_PERCENT),
                 allocated,
@@ -443,6 +445,7 @@ mod tests {
                     capacity("node-4", vec![mark(CordonReason::Upgrade, "upgrade up-1")]),
                 ],
                 not_reporting: vec!["node-3".to_string()],
+                not_reporting_cordons: Default::default(),
             }),
         )
     }
@@ -496,6 +499,7 @@ mod tests {
                     ),
                 ],
                 not_reporting: Vec::new(),
+                not_reporting_cordons: Default::default(),
             }),
         )
     }
@@ -509,6 +513,43 @@ mod tests {
             [mark(CordonReason::OsRollout, "OS rollout os-1")]
         );
         insta::assert_snapshot!(render_nodes(&rows));
+    }
+
+    /// #3215: a node the OS rollout is updating, back in gossip after its
+    /// reboot but with no fresh report yet, is still cordoned, and the
+    /// table says so: the capacity view lists its marks beside
+    /// `not_reporting`. It used to read as a plain `alive` node.
+    #[test]
+    fn a_node_the_os_rollout_holds_reads_cordoned_before_it_reports_again() {
+        let rows = node_rows(
+            vec![
+                member("node-1", "alive", true),
+                member("node-2", "alive", false),
+            ],
+            &[share("node-1", 34.0, 40.0), share("node-2", 12.0, 20.0)],
+            &[],
+            Some(&ClusterCapacity {
+                nodes: vec![capacity("node-1", Vec::new())],
+                not_reporting: vec!["node-2".to_string()],
+                not_reporting_cordons: std::collections::BTreeMap::from([(
+                    "node-2".to_string(),
+                    vec![mark(CordonReason::OsRollout, "OS rollout os-1")],
+                )]),
+            }),
+        );
+        assert_eq!(rows[0].status.node_id, "node-2");
+        assert!(rows[0].cordoned);
+        assert_eq!(
+            rows[0].cordoned_by,
+            [mark(CordonReason::OsRollout, "OS rollout os-1")]
+        );
+        assert_eq!(rows[0].allocated, None, "no fresh report, no allocation");
+        let table = render_nodes(&rows);
+        assert!(table.contains("alive,cordoned"), "{table}");
+        assert!(
+            table.contains("node-2 is cordoned by the OS rollout"),
+            "{table}"
+        );
     }
 
     #[test]

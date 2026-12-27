@@ -614,7 +614,7 @@ pub struct Compatibility {
 /// the release's state bump (81 -> 82).
 /// Standby copies (#2114): `AppSpec::standby` (`[app.x.standby]` with
 /// `max_loss`), in every applied config the council stores (state); a
-/// node's share of the app leaves it out, so nodes never see it.
+/// node's share keeps only the protection marker below.
 /// `DesiredState::standbys` (no serde default): a cluster-wide
 /// `last_generation` and each app's `StandbyRecord` (home, ordinal and
 /// ownership epoch, node, generation, phase, last and base cut with their
@@ -633,6 +633,10 @@ pub struct Compatibility {
 /// `NodeCapabilities::volume_snapshots`, in every capability report a node
 /// sends the leader (protocol): postcard has no field names, so a 0.4.1
 /// leader can't decode a 0.4.2 node's report, or the other way round.
+/// A cordoned node with no fresh report (#3215): `ClusterCapacity` gains
+/// `not_reporting_cordons`, defaulted and left out when empty, in `GET
+/// /v1/cluster/capacity`. An older `relish` ignores it and shows such a
+/// node uncordoned, as before; the bump above keeps old nodes out anyway.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
