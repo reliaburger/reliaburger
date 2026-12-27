@@ -318,8 +318,9 @@ pub struct FailoverFacts {
     /// home's last contact with the leader, both on the leader's clock
     /// (the cut's time clamped to the leader that recorded it). The time
     /// spent waiting for the home to be called dead isn't in it: nothing
-    /// was written then. Judged against `max_loss_ms`.
-    #[serde(default)]
+    /// was written then. What the home could still write under its last
+    /// lease after that word is (`standby::failover::lease_tail_ms`), so
+    /// it's "up to". Judged against `max_loss_ms`.
     pub loss_bound_ms: u64,
     /// How long this leader had seen the home dead when it decided, in
     /// milliseconds; `None` for an operator's failover.

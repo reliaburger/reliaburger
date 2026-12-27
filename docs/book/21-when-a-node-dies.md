@@ -1558,9 +1558,21 @@ by the cut's age when the failover *activated*, which includes the two
 minutes the leader waits before calling the home dead. Nothing is written
 in those two minutes, so any app with a window under about three and a half
 minutes would have every failover flagged as breaking its promise. The loss
-is now measured from the cut to the home's last contact with the leader
-(`FailoverFacts::loss_bound_ms`), both on the leader's clock, and the age at
-activation stays only for display.
+is now measured from the cut to the home's last contact with the leader,
+both on the leader's clock, plus the 55 seconds a home cut off at that
+moment could still write under its last lease before its owner killed the
+app (`FailoverFacts::loss_bound_ms`): a bound, so the timeline says "up to".
+The age at activation stays only for display.
+
+A re-check found three more. A home gossip had forgotten (it reaps a dead
+member after a minute) couldn't be failed over by hand by any leader
+started since: the roster check refused a node it didn't know. The lease's
+wait from the leader's takeover is the real guard, so an unknown home is
+now taken as gone. A standby that hadn't said whether it can fence the app
+is refused by hand as well as automatically. And deleting an app now forgets
+its moves, failover included: the failover's order used to outlive it, so a
+new app of the same name landing on the failover's target would have been
+handed the old app's copy as its volume.
 
 ### What the tests check
 

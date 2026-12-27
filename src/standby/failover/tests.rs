@@ -830,7 +830,11 @@ fn the_loss_is_judged_up_to_the_homes_last_contact_not_the_activation() {
         .failover
         .clone()
         .unwrap();
-    assert_eq!(facts.loss_bound_ms, 60_000);
+    // Up to the home's last word, plus what it may still have written
+    // under its last lease before its owner killed the app.
+    let tail = (crate::moves::writer_lease::LEASE - crate::moves::writer_lease::KILL_BUDGET)
+        .as_millis() as u64;
+    assert_eq!(facts.loss_bound_ms, 60_000 + tail);
     assert_eq!(facts.cut_age_ms, 300_000);
     assert!(!facts.over_window());
     // Without a last contact (a leader that never heard the home), the

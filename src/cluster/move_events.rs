@@ -306,9 +306,9 @@ fn failover_event(record: &MoveRecord) -> MoveEvent {
         let lost = facts.loss_bound_ms / 1000;
         let window = facts.max_loss_ms / 1000;
         message.push_str(&format!(
-            ": it starts from cut {}, taken {} before; the writes {} took in the {} between \
-             that cut and its last word to the leader are on its copy, kept aside, and not on \
-             {}; the app's max_loss is {}",
+            ": it starts from cut {}, taken {} before; the writes {} took in up to {} after \
+             that cut (to its last word to the leader, and under its last lease after) are on \
+             its copy, kept aside, and not on {}; the app's max_loss is {}",
             facts.cut.name,
             duration_words(age),
             record.source,
@@ -605,7 +605,7 @@ mod tests {
         );
         assert!(
             event.message.contains("cut g3-7, taken 5m30s before")
-                && event.message.contains("in the 2m10s between"),
+                && event.message.contains("in up to 2m10s after"),
             "{}",
             event.message
         );

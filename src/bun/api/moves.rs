@@ -184,9 +184,10 @@ pub(super) async fn move_request_handler(
 
 /// `POST /v1/volumes/failover` — fail a standby-protected app over onto its
 /// standby now, on the operator's word that its home is off (admin only,
-/// #2114). It skips the leader's waits (gossip's two minutes and the
-/// writer lease's eighty seconds), so it's refused while gossip still sees
-/// the home, and needs `yes`.
+/// #2114). It skips gossip's two minutes, never the writer lease's wait
+/// (counted from the home's last grant or this leader's takeover); it's
+/// refused while gossip sees the home alive or suspect, unless the standby
+/// is alive and says it can fence the app, and needs `yes`.
 pub(super) async fn volumes_failover_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
@@ -269,15 +270,31 @@ pub(super) async fn volumes_failover_handler(
                 ),
             );
         }
+        // Gossip forgets a dead member a minute after declaring it dead, so
+        // a leader started since has never heard of it: it's gone, as far as
+        // gossip can say, and the lease's wait below, counted from this
+        // leader's takeover, is what keeps a home it can't see from writing
+        // beside the standby (re-check of #3292).
         None => {
-            return refuse(
-                StatusCode::CONFLICT,
-                format!(
-                    "this node's gossip roster doesn't know {}: a leader that just started \
-                     hasn't heard of it yet. Ask again in a minute",
-                    change.from
-                ),
-            );
+            let retired = council
+                .read_desired(|desired| {
+                    desired
+                        .security_state
+                        .crl
+                        .retired_nodes
+                        .contains_key(&change.from.0)
+                })
+                .await;
+            if retired {
+                return refuse(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "{} is retired, so its volume was released with it; there's nothing \
+                         to fail over from",
+                        change.from
+                    ),
+                );
+            }
         }
     }
     if known.state_of(&change.to).await != Some(NodeState::Alive) {
@@ -297,12 +314,13 @@ pub(super) async fn volumes_failover_handler(
             .get(&change.to)
             .map(|report| report.capabilities.writer_lease)
     });
-    if fences == Some(false) {
+    if fences != Some(true) {
         return refuse(
             StatusCode::CONFLICT,
             format!(
-                "{} can't stop the app if its workload owner dies (rootless runc, or host \
-                 processes outside a cgroup), so the app can't run there under its writer lease",
+                "{} hasn't said it can stop the app if its workload owner dies (rootless runc \
+                 and host processes outside a cgroup can't), so the app can't run there under \
+                 its writer lease",
                 change.to
             ),
         );

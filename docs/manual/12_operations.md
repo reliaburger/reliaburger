@@ -525,7 +525,11 @@ no live node named node-2: the live nodes are rb-b61af60035e1-1, rb-b61af60035e1
 
 `relish cordon` keeps new work off the node. What it already runs stays where
 it is. `relish nodes` names the cordon and who set it, by the name of their
-token (the audit log has the token's id).
+token (the audit log has the token's id). A cordoned node's downtime counts
+as planned: if it dies, the leader doesn't fail its standby-protected apps
+over by itself ([failing over](#failing-over-onto-a-standby)), so a cordon
+left in place for weeks turns automatic failover off for its apps until you
+`relish uncordon` it.
 
 `relish drain` cordons the node and moves what can move. For each replica on
 it, the leader starts a replacement on another node first and stops the old
@@ -1194,16 +1198,18 @@ What it costs is in the timeline:
 ```text
 $ relish timeline --app db
 ... move m7 failed db-0 over from node-3 to node-2, decided by the leader: it
-    starts from cut g4-31, taken 4m10s before; the writes node-3 took in the
-    1m50s between that cut and its last word to the leader are on its copy,
-    kept aside, and not on node-2; the app's max_loss is 5m
+    starts from cut g4-31, taken 4m10s before; the writes node-3 took in up to
+    2m45s after that cut (to its last word to the leader, and under its last
+    lease after) are on its copy, kept aside, and not on node-2; the app's
+    max_loss is 5m
 ```
 
-What the failover lost is the writes between the cut and the home's last
-contact with the leader, both on the leader's clock: the two minutes spent
-waiting for gossip to call the home dead aren't in it, since nothing was
-written then. That event is a warning, and critical when the loss was more
-than `max_loss`. Its details carry the same numbers (`lost_ms`,
+What the failover lost is at most the writes between the cut and the home's
+last contact with the leader, both on the leader's clock, plus the 55
+seconds a home cut off then could still write under its last lease before
+its owner killed the app. The two minutes spent waiting for gossip to call
+the home dead aren't in it beyond that. That event is a warning, and
+critical when the bound was more than `max_loss`. Its details carry the same numbers (`lost_ms`,
 `cut_age_ms`, `max_loss_ms`, `cut`), and `relish move status -o json` has
 them under `failover` (`loss_bound_ms`).
 
@@ -1234,10 +1240,12 @@ Follow it with `relish move status`.
 commits only once the leader hasn't renewed the home's lease for 80 seconds
 (counted from its own takeover if it never has), and until then it's refused
 with the seconds left (`Wait 23s more and ask again`). The leader also
-refuses unless its gossip roster calls the home dead or left (a home only
-suspect, or one a leader that just started hasn't heard of, is refused), the
-standby is alive and doesn't say it can't stop the app if its owner dies,
-and the council isn't in a recovery hold. So a node that's only paused or cut
+refuses while its gossip roster calls the home alive or suspect, unless the
+standby is alive and says it can stop the app if its owner dies, and during
+a council's recovery hold. A home the roster no longer knows (gossip forgets
+a dead member after about a minute, so a leader started since never heard
+of it) is taken as gone: the lease's wait from the leader's takeover still
+holds. So a node that's only paused or cut
 off can't be failed over onto while its lease may still run; a VM paused
 longer than that and then thawed is the one case the lease doesn't cover
 ([the writer lease](#the-writer-lease)). `--to NODE` names the standby, to

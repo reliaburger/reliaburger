@@ -38,6 +38,10 @@ pub struct MoveGuard {
     /// cancelled move sets this and clears its staging only once the
     /// import has stopped (#657 step 2 review round 2, R2S-3).
     stops: std::collections::HashMap<crate::moves::MoveId, Arc<AtomicBool>>,
+    /// Moves whose volumes this node has made live (switched in, or a
+    /// failover's cut activated) since it started: until then, the standby
+    /// cut handler takes no cut of their apps.
+    made_live: std::collections::BTreeSet<crate::moves::MoveId>,
     /// Moves this node can't carry the volumes of, and why, found before
     /// the source stops the replica ([`MoveGuard::vet`]).
     refusals: std::collections::BTreeMap<crate::moves::MoveId, String>,
@@ -474,18 +478,21 @@ impl MoveGuard {
             .filter(|order| !order.volumes.is_empty())
             .cloned()
             .collect();
-        // Every app whose moved volume this pass hasn't made live, until it
-        // has: the standby cut handler takes no cut of it meanwhile.
+        // Every app whose moved volume this node hasn't made live yet: the
+        // standby cut handler takes no cut of it. Recorded before this pass
+        // acts, so a cut asked for while it does is refused too.
+        let app_of = |order: &MoveOrder| {
+            (
+                order.replica.app.namespace.clone(),
+                order.replica.app.name.clone(),
+            )
+        };
         let mut not_live: std::collections::BTreeSet<(String, String)> = incoming
             .iter()
-            .filter(|order| order.phase.past_activation())
-            .map(|order| {
-                (
-                    order.replica.app.namespace.clone(),
-                    order.replica.app.name.clone(),
-                )
-            })
+            .filter(|order| order.phase.past_activation() && !self.made_live.contains(&order.id))
+            .map(app_of)
             .collect();
+        crate::moves::serving::record_not_live(links.node_name, not_live.clone());
         for order in &incoming {
             match order.phase {
                 MovePhase::SourceFenced
@@ -518,10 +525,8 @@ impl MoveGuard {
                     let sizes = volume_sizes(assignments, order);
                     let activated = activate_failover(&volumes_dir, order, sizes).await;
                     if activated.is_ok() {
-                        not_live.remove(&(
-                            order.replica.app.namespace.clone(),
-                            order.replica.app.name.clone(),
-                        ));
+                        not_live.remove(&app_of(order));
+                        self.made_live.insert(order.id);
                     }
                     if let Err(reason) = activated {
                         crate::diag!(
@@ -535,10 +540,8 @@ impl MoveGuard {
                 phase if phase.past_activation() => {
                     let switched = switch_in(&volumes_dir, order).await;
                     if switched.is_ok() {
-                        not_live.remove(&(
-                            order.replica.app.namespace.clone(),
-                            order.replica.app.name.clone(),
-                        ));
+                        not_live.remove(&app_of(order));
+                        self.made_live.insert(order.id);
                     }
                     if let Err(reason) = switched {
                         crate::diag!(
@@ -553,6 +556,9 @@ impl MoveGuard {
         }
         crate::moves::serving::record_not_live(links.node_name, not_live);
         let live: std::collections::BTreeSet<_> = incoming.iter().map(|order| order.id).collect();
+        // A move the leader no longer lists (forgotten, or its app deleted)
+        // owes this node nothing.
+        self.made_live.retain(|id| live.contains(id));
         self.imported.retain(|id| live.contains(id));
         // An import whose move this node no longer hears of stops too.
         for (id, stop) in &self.stops {
