@@ -24,11 +24,13 @@ Not released yet: this is what the train carries.
 
 - `relish snapshot list APP --from URL` lists the volume archives an object store holds for an app, from every node, newest first, reading only their manifests: no master key or running cluster needed ([#2115](https://github.com/reliaburger/reliaburger/issues/2115)).
 - Volume archive manifests are schema 2: the cluster that sealed the archive, the release that wrote it, the volume's backend, size and container user, and the file properties the archive keeps and drops. A reader refuses a manifest, an archive from another cluster, a missing, truncated or corrupted archive, and one sealed under another master key, each with its own reason ([#2115](https://github.com/reliaburger/reliaburger/issues/2115)).
+- `relish snapshot restore APP --from URL [--archive KEY]... [--to NODE]` restores an app's volumes from the archives in an object store onto any node, as a cold move whose source is the archive: the target unpacks each archive into private staging with the volume's size applied, activation switches it in and moves the app's home there, and the app starts on it. It works onto Btrfs, loop-ext4 and plain-directory volumes, picks a node the app fits on without `--to` and the newest archive of each volume without `--archive`, and refuses while the app runs on a live node. `relish move status` shows it, and a failed restore keeps the archive reader's code (`corrupted`, `wrong_key`, `other_cluster`, ...) under `restore.failure` ([#2115](https://github.com/reliaburger/reliaburger/issues/2115)).
 - `relish drain status -o json` and `GET /v1/nodes/{node}/drain` gain `waiting`: the replicas the drain would move that no other node can take, each with its `app`, `ordinal`, the scheduler's `reason` and, when labels are the reason, the app's `required` labels ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
 - `relish wtf` reports a drain with a waiting replica as the `drain-waiting` finding, and the timeline records it once per wait as the `placement.drain_waiting` decision ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
 
 ### Changed
 
+- `relish snapshot create` and the snapshot schedule, on a volume that isn't on Btrfs, now say what to do instead: put `[storage] volumes` on Btrfs, or dump the app's data to the object store from a cron job; a restore works on any backend ([#2115](https://github.com/reliaburger/reliaburger/issues/2115)).
 - Volume archives keep hardlinks as links and a volume root's owner and mode, and leave out sockets, FIFOs and device nodes instead of failing the export on a socket. Extended attributes and ACLs are still not kept; each manifest says so ([#2115](https://github.com/reliaburger/reliaburger/issues/2115)).
 
 ### Fixed

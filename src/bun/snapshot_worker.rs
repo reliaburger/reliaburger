@@ -2527,6 +2527,106 @@ mod tests {
         assert_eq!(std::fs::read(out.path().join("keep")).unwrap(), b"mine");
     }
 
+    fn db_data() -> crate::grill::archive::ArchiveVolume {
+        crate::grill::archive::ArchiveVolume {
+            namespace: "default".into(),
+            app: "db".into(),
+            volume_path: "/data".into(),
+        }
+    }
+
+    /// #2115: a restore unpacks into a move's private staging, which the
+    /// target made (a subvolume or a mounted image, so it can't be created
+    /// by the reader), and counts its progress as it goes.
+    #[tokio::test]
+    async fn a_restore_into_staging_unpacks_into_the_empty_directory_and_counts_its_bytes() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, &incompressible(100_000)).await;
+        let out = tempfile::tempdir().unwrap();
+        let staging = out.path().join("data.move-staged-m1");
+        std::fs::create_dir(&staging).unwrap();
+        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let read = read_back(&store)
+            .restore_into_staging(
+                &manifest,
+                &test_seal(),
+                &staging,
+                &db_data(),
+                progress.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(staging.join("state")).unwrap(),
+            incompressible(100_000)
+        );
+        let counted = progress.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            counted >= 2 * read.archive_bytes,
+            "downloaded then read: {counted} of {}",
+            read.archive_bytes
+        );
+        let left: Vec<_> = std::fs::read_dir(out.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("data.move-staged-m1")]);
+    }
+
+    /// #2115: an archive of another app or volume never lands in a volume,
+    /// and a failed restore leaves the staging there, empty, for its owner
+    /// to discard; one that isn't empty is never unpacked over.
+    #[tokio::test]
+    async fn a_restore_into_staging_refuses_another_volume_and_a_full_staging() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, b"rows").await;
+        let out = tempfile::tempdir().unwrap();
+        let staging = out.path().join("staged");
+        std::fs::create_dir(&staging).unwrap();
+        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let other = crate::grill::archive::ArchiveVolume {
+            volume_path: "/logs".into(),
+            ..db_data()
+        };
+        let error = read_back(&store)
+            .restore_into_staging(&manifest, &test_seal(), &staging, &other, progress.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "other_volume", "{error}");
+
+        std::fs::write(staging.join("keep"), b"mine").unwrap();
+        let error = read_back(&store)
+            .restore_into_staging(
+                &manifest,
+                &test_seal(),
+                &staging,
+                &db_data(),
+                progress.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "destination_exists", "{error}");
+        assert_eq!(std::fs::read(staging.join("keep")).unwrap(), b"mine");
+
+        std::fs::remove_file(staging.join("keep")).unwrap();
+        let other_key = ArchiveSeal {
+            master_key: [9; 32],
+            ..test_seal()
+        };
+        let error = read_back(&store)
+            .restore_into_staging(&manifest, &other_key, &staging, &db_data(), progress)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "wrong_key", "{error}");
+        assert!(staging.is_dir(), "the staging stays");
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0, "emptied");
+        assert_eq!(
+            std::fs::read_dir(out.path()).unwrap().count(),
+            1,
+            "no spool left"
+        );
+    }
+
     #[tokio::test]
     async fn list_finds_every_node_archives_newest_first_without_a_key() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());

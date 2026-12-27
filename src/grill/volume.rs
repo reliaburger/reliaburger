@@ -980,6 +980,17 @@ pub(crate) fn record_moved_volume(
     host_path: &Path,
     size_bytes: Option<u64>,
 ) -> Result<(), VolumeError> {
+    record_moved_volume_owned(host_path, size_bytes, None)
+}
+
+/// [`record_moved_volume`], with the container user the copy was last
+/// handed to when its origin knows it (a restored archive, #2115), so the
+/// first start keeps its files' owners rather than handing the tree over.
+pub(crate) fn record_moved_volume_owned(
+    host_path: &Path,
+    size_bytes: Option<u64>,
+    owner: Option<VolumeOwner>,
+) -> Result<(), VolumeError> {
     use super::btrfs::VolumeBackend;
     if read_sidecar(host_path)?.is_some() {
         return Ok(());
@@ -996,7 +1007,7 @@ pub(crate) fn record_moved_volume(
         &VolumeSidecar {
             schema: 1,
             backend,
-            owner: None,
+            owner,
             quota_bytes: size_bytes.filter(|_| backend == VolumeBackend::BtrfsSubvolume),
             size_bytes,
             retiring: false,

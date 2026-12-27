@@ -774,7 +774,10 @@ relish apply db.toml     # start it again
 ```
 
 Restore overwrites the live volume, so stop the app first. On other
-filesystems, snapshot commands fail with an error saying so.
+filesystems, snapshot commands fail with an error that names the two ways
+out: put `[storage] volumes` on Btrfs, or have the app dump its own data to
+the object store from a cron job. Restoring an archive works on any
+filesystem ([Restoring onto any node](#restoring-onto-any-node)).
 
 A managed volume lives on the node that runs its app, and snapshot commands
 act there whichever node you send them to: the node that receives one asks the
@@ -892,17 +895,69 @@ one. It reads manifests only, so it needs no master key and no running
 cluster, the same as `relish council backups`. A manifest it can't read is
 listed as `unreadable`, with the reason, rather than left out.
 
-Restoring an archive onto a node is still to come in 0.4.2
-([#2115](https://github.com/reliaburger/reliaburger/issues/2115)); the reader
-it will use is in place. It checks an archive in order, and each problem
-fails with its own reason (and `code` in JSON output): a manifest it can't read, including one
-from 0.4.1 or earlier, whose archive isn't sealed (`manifest_unreadable`); an
-archive another cluster wrote (`other_cluster`); a missing archive
-(`archive_missing`); one shorter than its manifest says (`truncated`); one
-whose bytes don't match its digest or whose seal doesn't hold (`corrupted`);
-and one sealed under another master key (`wrong_key`). A restore that fails
-leaves nothing behind. Archives are the one format meant to cross releases
-before 1.0: the release after 0.4.2 will still restore 0.4.2's archives.
+Archives are the one format meant to cross releases before 1.0: the release
+after 0.4.2 will still restore 0.4.2's archives.
+
+### Restoring onto any node
+
+When a node dies with your database on it, or a volume goes bad, put the
+newest archive back on whichever node you like:
+
+```sh
+relish stop db
+relish snapshot restore db --from s3://backups/volumes --to node-2
+relish move status
+```
+
+A restore is a cold move whose source is an archive rather than a node, so
+`relish move status`, `relish drain status` and the timeline show it the way
+they show a move, with `archive` where a move names its source. The target
+downloads each volume's archive, checks it against its manifest's digest, and
+unpacks it into private staging beside the volume, made the way that node
+makes a volume: a Btrfs subvolume or a loop-mounted image gets the `size` the
+app's spec gives the volume now. Only once every volume is unpacked and
+synced does the council activate the restore, which switches the staged copy
+in by rename and places the app on the target at a new ownership epoch. The
+app then starts there, so a restore ends with your app running on the
+archive's data. A restore killed at any point leaves the old volume or the
+restored one at the live path, never a half-unpacked one.
+
+It works onto any backend: unpacking needs no snapshots, so a Btrfs archive
+restores onto a loop-ext4 or plain-directory node, and back.
+
+Without `--to`, the leader picks a live node the app fits on, preferring the
+one with the fewest placements. Without `--archive`, each volume gets its
+newest readable archive, from whichever node uploaded it. Name archives with
+`--archive`, once per volume, using the manifest keys `relish snapshot list
+--from` prints.
+
+A restore is refused while the app runs on a node that's alive: stop it
+first, so nothing writes to the copy being replaced. If its home node is dead,
+you don't need to stop it; the restore releases the dead home without a
+decommission, and if that node comes back it finds the app placed elsewhere
+and stops it. Either way, the old home's copy becomes a labelled tombstone
+(`<volume>.move-tombstone-<id>-e<epoch>`), which `relish volumes` lists and
+`relish volumes delete` removes, as a move's is. A copy already at the
+target's live path is kept aside as `<volume>.move-displaced-<id>`.
+
+Only an app with one replica can be restored: each replica keeps its own copy
+of its volumes, and a restore puts back one. The app needs an archive for
+every managed volume, and the target needs the master key
+(`[security] master_key_path`) to open them, and the object store's
+credentials in its environment.
+
+The target checks each archive in order, and a restore that fails is
+cancelled with the reader's `code` on the record (`relish move status -o
+json` shows it as `restore.failure`), leaving the app's volumes as they were:
+a manifest it can't read, including one from 0.4.1 or earlier, whose archive
+isn't sealed (`manifest_unreadable`), or one that's gone (`manifest_missing`);
+an archive of another app or volume (`other_volume`); an archive another
+cluster wrote (`other_cluster`); a missing archive (`archive_missing`); one
+shorter than its manifest says (`truncated`); one whose bytes don't match its
+digest or whose seal doesn't hold (`corrupted`); one sealed under another
+master key (`wrong_key`); one that won't unpack, as when it doesn't fit the
+volume's size (`unpack_failed`); and a target with no master key
+(`no_master_key`). An object store that doesn't answer is tried again.
 
 A snapshot counts as exported only once its archive and manifest are stored
 and its receipt is written, so a power cut or a restart mid-upload just means

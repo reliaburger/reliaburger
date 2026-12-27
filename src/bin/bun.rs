@@ -2170,21 +2170,25 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         );
     }
 
-    // Scheduled volume snapshots ([storage.snapshots], Phase 12 E3). Their
-    // archives are sealed with the master key, for this cluster (#2115).
+    // Volume archives are sealed with the master key, for this cluster
+    // (#2115): the scheduled snapshots seal with it, and a restore that
+    // targets this node opens with it.
+    let seal = api_council
+        .as_ref()
+        .and_then(|council| council.wrapping_ikm().copied())
+        .zip(api_identity.as_ref())
+        .map(
+            |(master_key, identity)| reliaburger::grill::archive::ArchiveSeal {
+                master_key,
+                cluster: reliaburger::grill::archive::cluster_identity(
+                    &identity.snapshot().root_ca_der,
+                ),
+            },
+        );
+    reliaburger::moves::restore::set_archive_seal(&node_name, seal.clone());
+
+    // Scheduled volume snapshots ([storage.snapshots], Phase 12 E3).
     if config.storage.snapshots.interval_secs > 0 {
-        let seal = api_council
-            .as_ref()
-            .and_then(|council| council.wrapping_ikm().copied())
-            .zip(api_identity.as_ref())
-            .map(
-                |(master_key, identity)| reliaburger::grill::archive::ArchiveSeal {
-                    master_key,
-                    cluster: reliaburger::grill::archive::cluster_identity(
-                        &identity.snapshot().root_ca_der,
-                    ),
-                },
-            );
         tokio::spawn(reliaburger::bun::snapshot_worker::run_snapshot_loop(
             config.storage.volumes.clone(),
             config.storage.snapshots.clone(),

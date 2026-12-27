@@ -41,6 +41,9 @@ pub struct MoveGuard {
     /// Moves this node can't carry the volumes of, and why, found before
     /// the source stops the replica ([`MoveGuard::vet`]).
     refusals: std::collections::BTreeMap<crate::moves::MoveId, String>,
+    /// Restores whose archive this node, as their target, can't unpack and
+    /// never will: the archive reader's code, and why (#2115).
+    restore_failures: std::collections::BTreeMap<crate::moves::MoveId, (String, String)>,
     /// The node's managed volumes directory, once the agent has said.
     volumes_dir: Option<PathBuf>,
     /// `None` for an ephemeral test node with no state directory: its fence
@@ -221,11 +224,34 @@ impl MoveGuard {
             .map(|order| order.id)
             .collect();
         self.refusals.retain(|id, _| listed.contains(id));
+        self.restore_failures.retain(|id, _| listed.contains(id));
+        // A restore's target opens sealed archives: without the master key
+        // it never can, and says so by its own code before the home stops
+        // anything (#2115).
+        for order in moves.incoming.iter().filter(|order| {
+            order.restore.is_some()
+                && matches!(order.phase, MovePhase::Requested | MovePhase::Prepared)
+        }) {
+            if crate::moves::restore::archive_seal(links.node_name).is_none() {
+                self.fail_restore(
+                    order.id,
+                    crate::moves::restore::NO_MASTER_KEY,
+                    "this node has no master key to open sealed archives with".to_string(),
+                );
+            }
+        }
         let unvetted = |order: &&MoveOrder| {
             !order.volumes.is_empty()
                 && matches!(order.phase, MovePhase::Requested | MovePhase::Prepared)
         };
-        let outgoing: Vec<MoveOrder> = moves.outgoing.iter().filter(unvetted).cloned().collect();
+        // A restore's source serves nothing: its data comes from an archive.
+        let outgoing: Vec<MoveOrder> = moves
+            .outgoing
+            .iter()
+            .filter(unvetted)
+            .filter(|order| order.restore.is_none())
+            .cloned()
+            .collect();
         let incoming: Vec<MoveOrder> = moves
             .incoming
             .iter()
@@ -247,6 +273,16 @@ impl MoveGuard {
         for order in incoming {
             let reason = target_refusal(&volumes_dir, order.sized).await;
             self.refuse(&order, reason);
+        }
+    }
+
+    fn fail_restore(&mut self, id: crate::moves::MoveId, code: &str, reason: String) {
+        if self
+            .restore_failures
+            .insert(id, (code.to_string(), reason.clone()))
+            .is_none()
+        {
+            crate::diag!("moves: this node can't restore {id} ({code}): {reason}");
         }
     }
 
@@ -301,24 +337,25 @@ impl MoveGuard {
                     && app.ordinals.contains(&replica.ordinal)
             })
         };
-        let mut reports =
-            node::reports(
-                &NodeId(node_name.to_string()),
-                &assignments.epochs,
-                &assignments.moves,
-                &self.fence,
-                &observed,
-                placed,
-                // The target pulls the image when it starts the replica.
-                // TODO(#657): pull it while the move is prepared, step 2. A
-                // target that refused the move isn't ready for it.
-                |replica| {
-                    !assignments.moves.incoming.iter().any(|order| {
-                        &order.replica == replica && self.refusals.contains_key(&order.id)
-                    })
-                },
-                |id| self.imported.contains(&id),
-            );
+        let mut reports = node::reports(
+            &NodeId(node_name.to_string()),
+            &assignments.epochs,
+            &assignments.moves,
+            &self.fence,
+            &observed,
+            placed,
+            // The target pulls the image when it starts the replica.
+            // TODO(#657): pull it while the move is prepared, step 2. A
+            // target that refused the move isn't ready for it.
+            |replica| {
+                !assignments.moves.incoming.iter().any(|order| {
+                    &order.replica == replica
+                        && (self.refusals.contains_key(&order.id)
+                            || self.restore_failures.contains_key(&order.id))
+                })
+            },
+            |id| self.imported.contains(&id),
+        );
         for order in assignments
             .moves
             .incoming
@@ -333,6 +370,19 @@ impl MoveGuard {
                     id: order.id,
                     node: NodeId(node_name.to_string()),
                     reason: reason.clone(),
+                });
+            }
+        }
+        for order in &assignments.moves.incoming {
+            if let Some((code, reason)) = self.restore_failures.get(&order.id)
+                && !order.phase.activated()
+                && !order.phase.is_finished()
+            {
+                reports.push(MoveReport::RestoreFailed {
+                    id: order.id,
+                    node: NodeId(node_name.to_string()),
+                    code: code.clone(),
+                    reason: crate::moves::restore::clipped(reason),
                 });
             }
         }
@@ -376,6 +426,9 @@ enum ImportFailure {
     /// It can never succeed on this node: the target refuses the move, and
     /// the leader cancels it before activation (#657 step 3 review, T5).
     Refuse(String),
+    /// A restore's archive can't be unpacked, and never will be: `code` is
+    /// the archive reader's name for why (#2115).
+    Archive { code: String, reason: String },
 }
 
 impl From<String> for ImportFailure {
@@ -477,9 +530,14 @@ impl MoveGuard {
             match order.phase {
                 MovePhase::SourceFenced
                     if !self.imported.contains(&order.id)
-                        && !self.imports.contains_key(&order.id) =>
+                        && !self.imports.contains_key(&order.id)
+                        && !self.restore_failures.contains_key(&order.id) =>
                 {
-                    self.start_import(links, &volumes_dir, order);
+                    if order.restore.is_some() {
+                        self.start_restore(links, &volumes_dir, order);
+                    } else {
+                        self.start_import(links, &volumes_dir, order);
+                    }
                 }
                 MovePhase::Cancelled => {
                     if let Some(stop) = self.stops.get(&order.id) {
@@ -527,6 +585,15 @@ impl MoveGuard {
             .outgoing
             .iter()
             .filter(|order| !order.volumes.is_empty() && order.phase.past_activation())
+            // A restore in place has its source as its target: the copy at
+            // the live path is the restored one (#2115).
+            .filter(|order| {
+                !(order.restore.is_some()
+                    && order
+                        .peer
+                        .as_ref()
+                        .is_some_and(|peer| peer.0 == links.node_name))
+            })
         {
             match tombstone_source(&volumes_dir, order).await {
                 Ok(()) => self.note_tombstones(order).await,
@@ -709,6 +776,9 @@ impl MoveGuard {
                     crate::diag!("moves: this node can't take {id}'s volumes: {reason}");
                     self.refusals.insert(id, reason);
                 }
+                Ok(Err(ImportFailure::Archive { code, reason })) => {
+                    self.fail_restore(id, &code, reason);
+                }
                 Err(error) => {
                     crate::diag!("moves: importing {id}'s volumes stopped: {error}; trying again")
                 }
@@ -751,6 +821,191 @@ impl MoveGuard {
         self.progress.insert(id, written);
         self.stops.insert(id, stop);
     }
+}
+
+impl MoveGuard {
+    /// Unpack a restore's archives into staging beside each live volume, in
+    /// the background (#2115).
+    fn start_restore(&mut self, links: &VolumeLinks<'_>, volumes_dir: &Path, order: &MoveOrder) {
+        let Some(seal) = crate::moves::restore::archive_seal(links.node_name) else {
+            self.fail_restore(
+                order.id,
+                crate::moves::restore::NO_MASTER_KEY,
+                "this node has no master key to open sealed archives with".to_string(),
+            );
+            return;
+        };
+        let id = order.id;
+        let order = order.clone();
+        let volumes_dir = volumes_dir.to_path_buf();
+        let written = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = written.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let task = tokio::spawn(async move {
+            restore_volumes(volumes_dir, order, seal, counted, stopped).await
+        });
+        self.imports.insert(id, task);
+        self.progress.insert(id, written);
+        self.stops.insert(id, stop);
+    }
+}
+
+/// Unpack each of a restore's archives into the move's staging beside its
+/// live volume, sync it, and write the move's receipt for it. A volume
+/// whose receipt is already there for this move is done. The staging is
+/// made as this node makes the volume, with the size the app's spec gives
+/// it now, so the target's quota or image size applies to the restored
+/// copy.
+async fn restore_volumes(
+    volumes_dir: PathBuf,
+    order: MoveOrder,
+    seal: crate::grill::archive::ArchiveSeal,
+    written: Arc<std::sync::atomic::AtomicU64>,
+    stop: Arc<AtomicBool>,
+) -> Result<(), ImportFailure> {
+    let Some(restore) = order.restore.clone() else {
+        return Err(ImportFailure::Refuse("the move restores nothing".into()));
+    };
+    let archive_failure = |error: crate::grill::archive::ArchiveError| {
+        if crate::moves::restore::worth_retrying(&error) {
+            ImportFailure::Retry(error.to_string())
+        } else {
+            ImportFailure::Archive {
+                code: error.code().to_string(),
+                reason: error.to_string(),
+            }
+        }
+    };
+    let store =
+        crate::grill::archive::ArchiveStore::from_url(&restore.from).map_err(archive_failure)?;
+    {
+        let volumes_dir = volumes_dir.clone();
+        tokio::task::spawn_blocking(move || free_bytes(&volumes_dir))
+            .await
+            .map_err(|error| error.to_string())??;
+    }
+    for archive in &restore.archives {
+        if stop.load(Ordering::Relaxed) {
+            return Err("the restore was cancelled".to_string().into());
+        }
+        if !order.volumes.contains(&archive.volume) {
+            return Err(ImportFailure::Refuse(format!(
+                "the restore names volume {} the app doesn't have",
+                archive.volume
+            )));
+        }
+        let live = crate::grill::volume::managed_host_path(
+            &volumes_dir,
+            &order.replica.app.namespace,
+            &order.replica.app.name,
+            Path::new(&archive.volume),
+        )
+        .map_err(|error| error.to_string())?;
+        let paths = crate::moves::volume::MovePaths::of(&live, order.id);
+        let staging = {
+            let paths = paths.clone();
+            let volumes_dir = volumes_dir.clone();
+            let volume = archive.volume.clone();
+            let size = archive.size_bytes;
+            let id = order.id;
+            tokio::task::spawn_blocking(move || -> Result<bool, ImportFailure> {
+                let done = crate::moves::volume::read_receipt(&paths.receipt)
+                    .map_err(|error| error.to_string())?
+                    .is_some_and(|receipt| receipt.move_id == id)
+                    && paths.staged.is_dir();
+                if done {
+                    return Ok(true);
+                }
+                // An earlier attempt's receipt-less staging is nothing:
+                // emptied, and filled again.
+                crate::grill::volume::VolumeManager::new(volumes_dir)
+                    .prepare_move_staging(&paths.staged, Path::new(&volume), size)
+                    .map_err(|error| ImportFailure::Refuse(format!("staging {volume}: {error}")))?;
+                clear_staging_contents(&paths.staged).map_err(|error| error.to_string())?;
+                Ok(false)
+            })
+            .await
+            .map_err(|error| error.to_string())??
+        };
+        if staging {
+            continue;
+        }
+        let expect = crate::grill::archive::ArchiveVolume {
+            namespace: order.replica.app.namespace.clone(),
+            app: order.replica.app.name.clone(),
+            volume_path: archive.volume.clone(),
+        };
+        let manifest = store
+            .restore_into_staging(
+                &archive.manifest,
+                &seal,
+                &paths.staged,
+                &expect,
+                written.clone(),
+            )
+            .await
+            .map_err(archive_failure)?;
+        let receipt = crate::moves::volume::Receipt {
+            move_id: order.id,
+            epoch: order.epoch,
+            manifest_digest: manifest.sha256.clone(),
+            size_bytes: archive.size_bytes,
+            owner: manifest.volume.owner,
+        };
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            // Everything unpacked is on disk before the receipt vouches for it.
+            sync_tree(&paths.staged)?;
+            crate::moves::volume::write_receipt(&paths, &receipt).map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+    }
+    Ok(())
+}
+
+/// Remove everything inside a staging root, keeping the root (a subvolume
+/// or a mountpoint). Blocking.
+fn clear_staging_contents(staged: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(staged)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Sync every file and directory under `root`, children first. Blocking.
+fn sync_tree(root: &Path) -> Result<(), String> {
+    let mut dirs = vec![root.to_path_buf()];
+    let mut order = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        let entries =
+            std::fs::read_dir(&dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("read {}: {e}", dir.display()))?;
+            let kind = entry
+                .file_type()
+                .map_err(|e| format!("read {}: {e}", entry.path().display()))?;
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if kind.is_file() {
+                std::fs::File::open(entry.path())
+                    .and_then(|file| file.sync_all())
+                    .map_err(|e| format!("sync {}: {e}", entry.path().display()))?;
+            }
+        }
+        order.push(dir);
+    }
+    for dir in order.iter().rev() {
+        std::fs::File::open(dir)
+            .and_then(|file| file.sync_all())
+            .map_err(|e| format!("sync {}: {e}", dir.display()))?;
+    }
+    Ok(())
 }
 
 /// Fetch a move's manifests from its source and import every volume into
@@ -950,9 +1205,10 @@ async fn switch_in(volumes_dir: &Path, order: &MoveOrder) -> Result<(), String> 
 /// crash at any point. Blocking.
 pub(crate) fn switch_volume(live: &Path, id: crate::moves::MoveId) -> Result<bool, String> {
     let paths = crate::moves::volume::MovePaths::of(live, id);
-    let size_bytes = crate::moves::volume::read_receipt(&paths.receipt)
-        .map_err(|error| error.to_string())?
-        .and_then(|receipt| receipt.size_bytes);
+    let receipt =
+        crate::moves::volume::read_receipt(&paths.receipt).map_err(|error| error.to_string())?;
+    let size_bytes = receipt.as_ref().and_then(|receipt| receipt.size_bytes);
+    let owner = receipt.and_then(|receipt| receipt.owner);
     if paths.staged.is_dir() {
         // A mountpoint can't be renamed: neither a loop staging nor an old
         // loop-mounted copy at the live path, which the switch moves aside
@@ -968,7 +1224,7 @@ pub(crate) fn switch_volume(live: &Path, id: crate::moves::MoveId) -> Result<boo
     // So the next deploy takes it as provisioned, as the backend this node
     // made it with, not as a new volume to make over it (#657 step 2
     // review, S2-1; step 3).
-    crate::grill::volume::record_moved_volume(live, size_bytes)
+    crate::grill::volume::record_moved_volume_owned(live, size_bytes, owner)
         .map_err(|error| error.to_string())?;
     Ok(true)
 }
@@ -1268,6 +1524,302 @@ fn observed(statuses: &[InstanceStatus], moves: &NodeMoves) -> Vec<Observed> {
 mod tests {
     use super::*;
 
+    fn restore_seal() -> crate::grill::archive::ArchiveSeal {
+        crate::grill::archive::ArchiveSeal {
+            master_key: [7; 32],
+            cluster: "sha256:restore-test".into(),
+        }
+    }
+
+    /// Export one snapshot of `default/db`'s `/data` holding `files`, as
+    /// node `a` would, into the `file://` store at `store`; its manifest key.
+    async fn exported(store: &Path, files: &[(&str, &[u8])]) -> String {
+        let source = tempfile::tempdir().unwrap();
+        let meta = crate::grill::snapshot::SnapshotMeta {
+            schema: crate::grill::snapshot::SNAPSHOT_META_SCHEMA,
+            namespace: "default".into(),
+            app: "db".into(),
+            volume_path: "/data".into(),
+            name: "1000".into(),
+            created_at: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000),
+            size_bytes: 0,
+            exports: Vec::new(),
+        };
+        let snapshots = crate::grill::snapshot::SnapshotManager::new(source.path());
+        let dir = snapshots.snapshot_path(&meta);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, bytes) in files {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        snapshots.write_meta(&dir, &meta).unwrap();
+        let uploader = crate::bun::snapshot_worker::SnapshotUploader::from_url(
+            &format!("file://{}", store.display()),
+            "a",
+            std::time::Duration::from_secs(60),
+            restore_seal(),
+        )
+        .unwrap();
+        let report = crate::bun::snapshot_worker::snapshot_tick(
+            source.path(),
+            7,
+            Some(&uploader),
+            std::time::SystemTime::UNIX_EPOCH,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(report.uploaded, 1, "{:?}", report.errors);
+        snapshots.list("default", "db").unwrap()[0].exports[0]
+            .manifest
+            .clone()
+    }
+
+    fn restore_order(store: &Path, manifest: &str) -> MoveOrder {
+        MoveOrder {
+            id: crate::moves::MoveId(3),
+            replica: Replica {
+                app: crate::meat::types::AppId::new("db", "default"),
+                ordinal: 0,
+            },
+            epoch: 1,
+            phase: MovePhase::SourceFenced,
+            volumes: vec!["/data".into()],
+            peer: Some(NodeId("a".into())),
+            sized: false,
+            restore: Some(crate::moves::RestoreSource {
+                from: format!("file://{}", store.display()),
+                archives: vec![crate::moves::RestoreArchive {
+                    volume: "/data".into(),
+                    manifest: manifest.to_string(),
+                    size_bytes: None,
+                }],
+                failure: None,
+            }),
+        }
+    }
+
+    async fn run_restore(
+        volumes: &Path,
+        order: &MoveOrder,
+        seal: crate::grill::archive::ArchiveSeal,
+    ) -> Result<(), ImportFailure> {
+        restore_volumes(
+            volumes.to_path_buf(),
+            order.clone(),
+            seal,
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+    }
+
+    /// #2115: a restore's target unpacks the archive into the move's
+    /// staging and writes its receipt; nothing touches the live path until
+    /// activation switches the copy in, which keeps the old copy aside and
+    /// records the archive's owner. Unpacking again after a crash before
+    /// the receipt starts from an empty staging.
+    #[tokio::test]
+    async fn a_restore_stages_the_archive_and_switches_it_in_at_activation() {
+        let store = tempfile::tempdir().unwrap();
+        let manifest = exported(store.path(), &[("rows", b"from the archive")]).await;
+        let volumes = tempfile::tempdir().unwrap();
+        let live = crate::grill::volume::managed_host_path(
+            volumes.path(),
+            "default",
+            "db",
+            Path::new("/data"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("rows"), b"old").unwrap();
+        let order = restore_order(store.path(), &manifest);
+        let paths = crate::moves::volume::MovePaths::of(&live, order.id);
+        // A crash mid-unpack left a half-filled staging and no receipt.
+        std::fs::create_dir_all(&paths.staged).unwrap();
+        std::fs::write(paths.staged.join("half"), b"torn").unwrap();
+
+        run_restore(volumes.path(), &order, restore_seal())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(live.join("rows")).unwrap(),
+            b"old",
+            "live untouched"
+        );
+        assert!(
+            !paths.staged.join("half").exists(),
+            "the torn attempt is gone"
+        );
+        assert_eq!(
+            std::fs::read(paths.staged.join("rows")).unwrap(),
+            b"from the archive"
+        );
+        let receipt = crate::moves::volume::read_receipt(&paths.receipt)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.move_id, order.id);
+
+        // Done already: a second run doesn't unpack again.
+        std::fs::write(paths.staged.join("marker"), b"kept").unwrap();
+        run_restore(volumes.path(), &order, restore_seal())
+            .await
+            .unwrap();
+        assert!(paths.staged.join("marker").exists());
+
+        assert!(switch_volume(&live, order.id).unwrap());
+        assert_eq!(
+            std::fs::read(live.join("rows")).unwrap(),
+            b"from the archive"
+        );
+        assert_eq!(std::fs::read(paths.displaced.join("rows")).unwrap(), b"old");
+    }
+
+    /// As root on Linux with Btrfs tools (#2115, the 0.4.2 plan's group 2
+    /// done-when): one archive restores onto a Btrfs volumes directory as a
+    /// subvolume with the app's quota, onto an ext4 one as a loop image of
+    /// the app's size, and onto a plain directory when the volume is
+    /// unsized; each switches in, is recorded as that backend with the
+    /// archive's owner, and the next deploy takes it as provisioned with its
+    /// data.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+    async fn btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes() {
+        use crate::grill::btrfs::VolumeBackend;
+        assert!(nix::unistd::geteuid().is_root(), "needs root");
+        assert!(
+            std::env::var("RELIABURGER_BTRFS_TESTS").is_ok(),
+            "set RELIABURGER_BTRFS_TESTS=1 after provisioning Btrfs tools and root access"
+        );
+        let run = |program: &str, args: &[&str]| {
+            let status = std::process::Command::new(program)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{program} {args:?} failed");
+        };
+        let store = tempfile::tempdir().unwrap();
+        let manifest = exported(store.path(), &[("rows", b"from the archive")]).await;
+        let scratch = tempfile::tempdir().unwrap();
+        let image = scratch.path().join("btrfs.img");
+        let btrfs = scratch.path().join("btrfs");
+        std::fs::create_dir_all(&btrfs).unwrap();
+        run("truncate", &["-s", "1G", image.to_str().unwrap()]);
+        run("mkfs.btrfs", &["-q", image.to_str().unwrap()]);
+        run(
+            "mount",
+            &[
+                "-o",
+                "loop",
+                image.to_str().unwrap(),
+                btrfs.to_str().unwrap(),
+            ],
+        );
+        let other = tempfile::tempdir().unwrap();
+        let plain = tempfile::tempdir().unwrap();
+        let mut outcome = Vec::new();
+        for (volumes, size, size_label, expected) in [
+            (
+                btrfs.clone(),
+                Some(64 << 20),
+                Some("64Mi"),
+                VolumeBackend::BtrfsSubvolume,
+            ),
+            (
+                other.path().to_path_buf(),
+                Some(16 << 20),
+                Some("16Mi"),
+                VolumeBackend::LoopMount,
+            ),
+            (plain.path().to_path_buf(), None, None, VolumeBackend::Plain),
+        ] {
+            let mut order = restore_order(store.path(), &manifest);
+            if let Some(restore) = order.restore.as_mut() {
+                restore.archives[0].size_bytes = size;
+            }
+            order.sized = size.is_some();
+            let restored = run_restore(&volumes, &order, restore_seal()).await;
+            let live = crate::grill::volume::managed_host_path(
+                &volumes,
+                "default",
+                "db",
+                Path::new("/data"),
+            )
+            .unwrap();
+            let checked = restored
+                .map_err(|failure| format!("{failure:?}"))
+                .and_then(|()| switch_volume(&live, order.id))
+                .and_then(|switched| {
+                    let recorded =
+                        crate::grill::volume::recorded_volume(&live).map_err(|e| e.to_string())?;
+                    let path = crate::grill::volume::VolumeManager::new(volumes.clone())
+                        .create_managed_volume("default", "db", Path::new("/data"), size_label)
+                        .map_err(|e| e.to_string())?;
+                    let data = std::fs::read(path.join("rows")).map_err(|e| e.to_string())?;
+                    Ok((switched, recorded, data))
+                });
+            let _ = crate::grill::volume::release_moved_source(&live);
+            outcome.push((expected, size, checked));
+        }
+        let _ = std::process::Command::new("umount").arg(&btrfs).status();
+        for (expected, size, checked) in outcome {
+            let (switched, recorded, data) =
+                checked.unwrap_or_else(|e| panic!("{expected:?}: {e}"));
+            assert!(switched, "{expected:?}");
+            assert_eq!(recorded, Some((expected, size)), "{expected:?}");
+            assert_eq!(data, b"from the archive", "{expected:?}");
+        }
+    }
+
+    /// #2115: an archive the target can't open ends the restore with the
+    /// reader's code, leaving no staged copy that could be switched in; a
+    /// store that doesn't answer is tried again.
+    #[tokio::test]
+    async fn a_restore_that_cant_open_its_archive_fails_by_the_readers_code() {
+        let store = tempfile::tempdir().unwrap();
+        let manifest = exported(store.path(), &[("rows", b"x")]).await;
+        let volumes = tempfile::tempdir().unwrap();
+        let order = restore_order(store.path(), &manifest);
+        let other_key = crate::grill::archive::ArchiveSeal {
+            master_key: [8; 32],
+            ..restore_seal()
+        };
+        match run_restore(volumes.path(), &order, other_key).await {
+            Err(ImportFailure::Archive { code, .. }) => assert_eq!(code, "wrong_key"),
+            other => panic!("expected wrong_key: {other:?}"),
+        }
+        let other_cluster = crate::grill::archive::ArchiveSeal {
+            cluster: "sha256:elsewhere".into(),
+            ..restore_seal()
+        };
+        match run_restore(volumes.path(), &order, other_cluster).await {
+            Err(ImportFailure::Archive { code, .. }) => assert_eq!(code, "other_cluster"),
+            other => panic!("expected other_cluster: {other:?}"),
+        }
+        let live = crate::grill::volume::managed_host_path(
+            volumes.path(),
+            "default",
+            "db",
+            Path::new("/data"),
+        )
+        .unwrap();
+        let paths = crate::moves::volume::MovePaths::of(&live, order.id);
+        assert!(
+            crate::moves::volume::read_receipt(&paths.receipt)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !switch_volume(&live, order.id).unwrap(),
+            "nothing to switch in"
+        );
+
+        let missing = restore_order(store.path(), "default/db/a/data/manifests/nope.json");
+        match run_restore(volumes.path(), &missing, restore_seal()).await {
+            Err(ImportFailure::Archive { code, .. }) => assert_eq!(code, "manifest_missing"),
+            other => panic!("expected manifest_missing: {other:?}"),
+        }
+    }
+
     /// #657 step 3 review, T5: a sized volume whose files can't fit its size
     /// on the target (a compressed or reflinked Btrfs volume holds more than
     /// its quota) is refused at once, not after an import fills the disk.
@@ -1424,6 +1976,7 @@ mod tests {
             volumes: vec!["/data".into()],
             peer: Some(crate::meat::NodeId("b".into())),
             sized: false,
+            restore: None,
         }
     }
 
@@ -1562,6 +2115,7 @@ mod tests {
                         replica: web(1),
                         epoch: 0,
                         phase,
+                        restore: None,
                     })
                     .into_iter()
                     .collect(),

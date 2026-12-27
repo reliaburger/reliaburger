@@ -619,6 +619,11 @@ pub struct Compatibility {
 /// `SEAL_VERSION` in `grill::archive`), which a restore checks by name.
 /// Archives are how data crosses releases, so they need no bump here.
 ///
+/// Restores (#2115): `MoveRecord` and `MoveChange::Request` gain `restore`,
+/// `MoveMode` gains `restore`, `MoveChange` gains `RestoreFailed` (state);
+/// `MoveOrder` gains `restore` and `MoveReport` gains `RestoreFailed`
+/// (protocol). All under this release's bump.
+///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with

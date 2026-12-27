@@ -196,6 +196,12 @@ pub enum ArchiveError {
     Unpack { archive: String, reason: String },
     #[error("restore destination {path} already exists")]
     DestinationExists { path: PathBuf },
+    #[error("manifest {manifest} is for {found}, not {expected}")]
+    OtherVolume {
+        manifest: String,
+        found: String,
+        expected: String,
+    },
     #[error("object store: {0}")]
     Store(String),
     #[error("{0}")]
@@ -216,6 +222,7 @@ impl ArchiveError {
             Self::WrongKey { .. } => "wrong_key",
             Self::Unpack { .. } => "unpack_failed",
             Self::DestinationExists { .. } => "destination_exists",
+            Self::OtherVolume { .. } => "other_volume",
             Self::Store(_) => "object_store",
             Self::Io(_) => "io",
         }
@@ -381,8 +388,78 @@ impl ArchiveStore {
         seal: &ArchiveSeal,
         destination: &Path,
     ) -> Result<ArchiveManifest, ArchiveError> {
+        self.restore(
+            manifest_key,
+            seal,
+            Unpacking {
+                destination,
+                into: Into_::New,
+                expect: None,
+                progress: None,
+            },
+        )
+        .await
+    }
+
+    /// Restore the archive `manifest_key` names into `staging`, an empty
+    /// directory that already exists: a cold move's private staging, which
+    /// the target made as it makes a volume (a Btrfs subvolume with its
+    /// quota, or a mounted loop image), so it can't be created here (#2115).
+    /// The manifest must be for `expect`'s volume. `progress` counts the
+    /// bytes downloaded, then the archive's bytes read as it unpacks.
+    ///
+    /// On failure `staging` is emptied but kept: the caller made it, and
+    /// discards it. Nothing is renamed into place here; the move switches
+    /// the staged copy in, by rename, only after activation.
+    pub async fn restore_into_staging(
+        &self,
+        manifest_key: &str,
+        seal: &ArchiveSeal,
+        staging: &Path,
+        expect: &ArchiveVolume,
+        progress: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Result<ArchiveManifest, ArchiveError> {
+        self.restore(
+            manifest_key,
+            seal,
+            Unpacking {
+                destination: staging,
+                into: Into_::EmptyStaging,
+                expect: Some(expect),
+                progress: Some(progress),
+            },
+        )
+        .await
+    }
+
+    async fn restore(
+        &self,
+        manifest_key: &str,
+        seal: &ArchiveSeal,
+        unpacking: Unpacking<'_>,
+    ) -> Result<ArchiveManifest, ArchiveError> {
+        let Unpacking {
+            destination,
+            into,
+            expect,
+            progress,
+        } = unpacking;
         let key = object_store::path::Path::from(manifest_key);
         let manifest = self.read_manifest(&key).await?;
+        if let Some(expect) = expect
+            && (manifest.namespace != expect.namespace
+                || manifest.app != expect.app
+                || manifest.volume_path != expect.volume_path)
+        {
+            return Err(ArchiveError::OtherVolume {
+                manifest: manifest_key.to_string(),
+                found: format!(
+                    "{}/{} {}",
+                    manifest.namespace, manifest.app, manifest.volume_path
+                ),
+                expected: format!("{}/{} {}", expect.namespace, expect.app, expect.volume_path),
+            });
+        }
         if manifest.cluster != seal.cluster {
             return Err(ArchiveError::OtherCluster {
                 archive: manifest.archive,
@@ -395,7 +472,9 @@ impl ArchiveStore {
             .ok_or_else(|| ArchiveError::Io(format!("{} has no parent", destination.display())))?
             .to_path_buf();
 
-        let download = self.download(&manifest, &parent).await?;
+        let download = self
+            .download(&manifest, &parent, progress.as_deref())
+            .await?;
         let archive = manifest.archive.clone();
         let seal = seal.clone();
         let destination = destination.to_path_buf();
@@ -403,14 +482,23 @@ impl ArchiveStore {
             // Closed and unlinked here, off the runtime, before the
             // restore returns.
             let download = download.into_inner();
-            let result = unpack_download(&download, &archive, &seal, &destination);
+            let result = match into {
+                Into_::New => unpack_download(&download, &archive, &seal, &destination),
+                Into_::EmptyStaging => {
+                    unpack_into_staging(&download, &archive, &seal, &destination, progress)
+                }
+            };
             drop(download);
             // Remove what this restore unpacked, never a directory that
-            // was there before it.
-            if let Err(e) = &result
-                && !matches!(e, ArchiveError::DestinationExists { .. })
-            {
-                let _ = std::fs::remove_dir_all(&destination);
+            // was there before it. A staging the caller made stays, empty.
+            match (&result, into) {
+                (Err(ArchiveError::DestinationExists { .. }), _) | (Ok(()), _) => {}
+                (Err(_), Into_::New) => {
+                    let _ = std::fs::remove_dir_all(&destination);
+                }
+                (Err(_), Into_::EmptyStaging) => {
+                    let _ = clear_dir(&destination);
+                }
             }
             result
         })
@@ -425,6 +513,7 @@ impl ArchiveStore {
         &self,
         manifest: &ArchiveManifest,
         parent: &Path,
+        progress: Option<&std::sync::atomic::AtomicU64>,
     ) -> Result<crate::off_runtime_drop::DropOffRuntime<tempfile::NamedTempFile>, ArchiveError>
     {
         let archive_key = object_store::path::Path::from(manifest.archive.as_str());
@@ -447,7 +536,7 @@ impl ArchiveStore {
         .map_err(|e| ArchiveError::Io(format!("download task: {e}")))?
         .map_err(|e| ArchiveError::Io(format!("download spool: {e}")))?;
         let spool = crate::off_runtime_drop::DropOffRuntime::new(spool);
-        match Self::fill_spool(manifest, &spool, &mut stream).await {
+        match Self::fill_spool(manifest, &spool, &mut stream, progress).await {
             Ok(()) => Ok(spool),
             Err(e) => {
                 // Gone before the caller hears of the failure.
@@ -462,6 +551,7 @@ impl ArchiveStore {
         manifest: &ArchiveManifest,
         spool: &tempfile::NamedTempFile,
         stream: &mut S,
+        progress: Option<&std::sync::atomic::AtomicU64>,
     ) -> Result<(), ArchiveError>
     where
         S: futures_util::Stream<Item = object_store::Result<B>> + Unpin,
@@ -490,6 +580,9 @@ impl ArchiveStore {
                 });
             }
             hasher.update(chunk);
+            if let Some(progress) = progress {
+                progress.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             file.write_all(chunk)
                 .await
                 .map_err(|e| ArchiveError::Io(format!("download spool: {e}")))?;
@@ -516,7 +609,86 @@ impl ArchiveStore {
     }
 }
 
-/// Open a downloaded archive and unpack it into `destination`. Blocking.
+/// Which volume an archive must be of, for a restore that knows where it
+/// puts it (#2115).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveVolume {
+    pub namespace: String,
+    pub app: String,
+    /// The volume's mount path in the app's spec.
+    pub volume_path: String,
+}
+
+/// Where [`ArchiveStore::restore`] unpacks.
+#[derive(Debug, Clone, Copy)]
+enum Into_ {
+    /// A directory it creates, which mustn't exist.
+    New,
+    /// An empty directory the caller made.
+    EmptyStaging,
+}
+
+/// What one restore unpacks, where, and what it checks on the way.
+struct Unpacking<'a> {
+    destination: &'a Path,
+    into: Into_,
+    expect: Option<&'a ArchiveVolume>,
+    progress: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+/// Remove everything inside `dir`, keeping `dir`. Never follows a symlink.
+/// Blocking.
+fn clear_dir(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Unpack a downloaded archive into `staging`, an empty directory that
+/// exists. Blocking.
+fn unpack_into_staging(
+    download: &tempfile::NamedTempFile,
+    archive: &str,
+    seal: &ArchiveSeal,
+    staging: &Path,
+    progress: Option<Arc<std::sync::atomic::AtomicU64>>,
+) -> Result<(), ArchiveError> {
+    let empty = std::fs::read_dir(staging)
+        .map_err(|e| ArchiveError::Io(format!("{}: {e}", staging.display())))?
+        .next()
+        .is_none();
+    if !empty {
+        return Err(ArchiveError::DestinationExists {
+            path: staging.to_path_buf(),
+        });
+    }
+    unpack_file(download, archive, seal, staging, progress)
+}
+
+/// Counts the bytes read through it, for a restore's progress.
+struct Counted<R> {
+    inner: R,
+    progress: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        if let Some(progress) = &self.progress {
+            progress.fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(read)
+    }
+}
+
+/// Open a downloaded archive and unpack it into `destination`, which it
+/// creates. Blocking.
 fn unpack_download(
     download: &tempfile::NamedTempFile,
     archive: &str,
@@ -532,8 +704,22 @@ fn unpack_download(
         }
         Err(e) => return Err(ArchiveError::Io(format!("{}: {e}", destination.display()))),
     }
+    unpack_file(download, archive, seal, destination, None)
+}
+
+fn unpack_file(
+    download: &tempfile::NamedTempFile,
+    archive: &str,
+    seal: &ArchiveSeal,
+    destination: &Path,
+    progress: Option<Arc<std::sync::atomic::AtomicU64>>,
+) -> Result<(), ArchiveError> {
     let file = std::fs::File::open(download.path())
         .map_err(|e| ArchiveError::Io(format!("download spool: {e}")))?;
-    read_archive(std::io::BufReader::new(file), seal, destination)
+    let counted = Counted {
+        inner: file,
+        progress,
+    };
+    read_archive(std::io::BufReader::new(counted), seal, destination)
         .map_err(|problem| ArchiveError::from_read(archive, problem))
 }
