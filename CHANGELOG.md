@@ -31,6 +31,7 @@ Not released yet: this is what the train carries.
 ### Fixed
 
 - A drain no longer lists a replica that no other node can take as moving until its deadline. `relish drain` and `relish drain status` list it as waiting with the scheduler's reason, the replica keeps running, and it moves once another node can take it; `relish uncordon NODE` cancels the drain. An OS rollout doesn't reboot a node while such a replica waits ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
+- A stop of an instance that has already stopped no longer runs its `pre_stop` command again. A retried retirement, and the node's shutdown before an OS rollout's reboot, logged `pre_stop could not run: ... runtime exec admission is sealed` for the drain's last replica ([#3216](https://github.com/reliaburger/reliaburger/issues/3216)).
 
 ### Known issues
 
