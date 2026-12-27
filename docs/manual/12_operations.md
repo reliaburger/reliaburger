@@ -992,7 +992,11 @@ a subvolume with the same quota), and refuses a sized volume it can't
 enforce (a node without root), before anything stops. A moved
 file never keeps its setuid or setgid bits; sockets and FIFOs stay behind
 (the app makes them again), and extended attributes, ACLs and modification
-times aren't carried yet. Without node certificates a cluster can't tell
+times aren't carried yet. With node certificates the two ends check each
+other: the source serves the volume only to the node whose certificate says
+it's the target, and the target takes it only from the node whose
+certificate says it's the source, not from any other node the cluster CA
+signed, whatever answers at the source's address. Without node certificates a cluster can't tell
 which node asks for a volume, so there the council refuses to start a volume
 move, and a source refuses to serve one. On a development cluster you can
 opt in with `[security] allow_insecure_volume_transfer = true` on every node

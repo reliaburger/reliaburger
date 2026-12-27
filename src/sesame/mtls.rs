@@ -712,6 +712,20 @@ pub fn build_live_cluster_http_client(
     cluster_http_client(tls, bearer)
 }
 
+/// [`build_live_cluster_http_client`] bound to `expected_node_id` (PKI3):
+/// the peer's leaf must carry that node's node-id URI SAN, so a call that
+/// knows which node it dials can't be answered by another node of the same
+/// cluster.
+pub fn build_live_cluster_http_client_bound(
+    identity: &super::credentials::LiveNodeIdentity,
+    crl: CrlHandle,
+    bearer: Option<&str>,
+    expected_node_id: &str,
+) -> Result<reqwest::Client, MtlsError> {
+    let tls = (*build_live_mtls_client_config(identity, crl, Some(expected_node_id))?).clone();
+    cluster_http_client(tls, bearer)
+}
+
 /// The certificate chain this node presents, plus its private key.
 pub(super) fn identity_chain_and_key(
     identity: &NodeIdentity,
