@@ -214,7 +214,8 @@ pub async fn run_failover_leader(
             _ = interval.tick() => {}
         }
         // The proof is the quorum the decision needs, and it waits until
-        // this node has applied everything committed before its term.
+        // this node has applied everything committed before its term. A
+        // background loop: a round followers answer late skips a tick (#1393).
         if !council.is_leader().await {
             watch.clear();
             continue;

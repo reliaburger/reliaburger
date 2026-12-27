@@ -2832,6 +2832,12 @@
     "test": "standby::copy::tests::btrfs_standby_seeds_then_sends_increments_and_survives_bad_streams"
   },
   {
+    "source": "src/standby/activate.rs",
+    "function": "btrfs_failover_activates_the_received_cut_and_sends_back_against_it",
+    "binary": "reliaburger",
+    "test": "standby::activate::tests::btrfs_failover_activates_the_received_cut_and_sends_back_against_it"
+  },
+  {
     "source": "src/standby/copy.rs",
     "function": "btrfs_standby_cuts_match_the_home_under_a_steady_write_load",
     "binary": "reliaburger",
