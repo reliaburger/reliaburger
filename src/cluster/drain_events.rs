@@ -653,9 +653,18 @@ fn started_event(
     let blocked = still_blocked(status).count();
     let mut found = Vec::new();
     if !status.moving.is_empty() {
+        // A drain usually starts before the scheduler's pass has recorded
+        // which of its replicas no node can take (#3218), and until then
+        // a replica that will wait is listed as moving. With nothing
+        // waiting yet, the start can't say which it is.
         found.push(format!(
-            "{} to move",
-            count(status.moving.len(), "replica", "replicas")
+            "{} to move{}",
+            count(status.moving.len(), "replica", "replicas"),
+            if status.waiting.is_empty() {
+                " or wait"
+            } else {
+                ""
+            }
         ));
     }
     if !status.waiting.is_empty() {
@@ -1457,7 +1466,7 @@ mod tests {
         assert_eq!(started.severity, EventSeverity::Info);
         assert_eq!(
             started.message,
-            "drain of n1 started: 2 replicas to move, 1 daemon set copy stays"
+            "drain of n1 started: 2 replicas to move or wait, 1 daemon set copy stays"
         );
         assert_eq!(started.details["set_by"], "alice");
         assert_eq!(started.details["timeout_secs"], "1800");
@@ -1971,7 +1980,7 @@ mod tests {
         assert_eq!(changes(&events), ["started"]);
         assert_eq!(
             events[0].message,
-            "drain of n1 started: 1 replica to move, 2 replicas to move cold"
+            "drain of n1 started: 1 replica to move or wait, 2 replicas to move cold"
         );
         assert_eq!(events[0].details["moving_cold"], "2");
         assert_eq!(events[0].details["workloads"], "db@default,web@default");
@@ -2580,6 +2589,22 @@ mod tests {
         );
     }
 
+    /// Before the scheduler's first pass has recorded which replicas no
+    /// node can take, the start can't tell moving from waiting, so it says
+    /// "to move or wait". Once the pass has sorted them, it says which.
+    #[test]
+    fn a_start_after_the_pass_sorted_its_replicas_says_which_move_and_which_wait() {
+        let mut observer = leading();
+        let mut draining = status("n1");
+        draining.moving = vec![workload("api", 0)];
+        draining.waiting = vec![waiting("web", 0)];
+        let events = observer.observe(&one(draining), 1_001);
+        assert_eq!(
+            events[0].message,
+            "drain of n1 started: 1 replica to move, 1 replica with no node to move to"
+        );
+    }
+
     /// #3218: an OS rollout's drain says the same, without an operator's
     /// ways on.
     #[test]
@@ -2650,7 +2675,7 @@ mod tests {
         assert_eq!(changes(&events), ["started", "placement.drain_blocked"]);
         assert_eq!(
             events[0].message,
-            "drain of n1 for OS rollout os-3 started: 2 replicas to move, 1 replica blocked"
+            "drain of n1 for OS rollout os-3 started: 2 replicas to move or wait, 1 replica blocked"
         );
         assert_no_operator_advice(&events);
     }
@@ -2879,7 +2904,7 @@ mod tests {
         assert_eq!(changes(&events), ["started"]);
         assert_eq!(
             events[0].message,
-            "drain of n1 for OS rollout os-3-retry started again: 1 replica to move"
+            "drain of n1 for OS rollout os-3-retry started again: 1 replica to move or wait"
         );
     }
 

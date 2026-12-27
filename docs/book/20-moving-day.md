@@ -315,6 +315,22 @@ every reason, who set it and when:
 node-2 is cordoned by an operator (set by alice at 2026-12-19T10:00:00Z) and by a node-drain fault (set by node-drain fault 3 at 2026-12-19T10:00:00Z): it takes no new work (relish nodes, relish fault list)
 ```
 
+Both read the marks from the capacity view, `GET /v1/cluster/capacity`,
+and that view lists only nodes with a fresh state report: the others go in
+`not_reporting`, so they're never counted as having nothing allocated. The
+0.4.1 Wyse lab found the hole in that. A node back from its OS update's
+reboot, still `updating` in the rollout and still cordoned in the record,
+hadn't reported yet. For one poll, `relish nodes` showed it as a plain
+`alive` node while `relish drain status` said it was draining (#3215). The
+scheduler was never fooled: it applies the council's record to its own view
+on every pass, and the test
+`a_node_the_os_rollout_is_updating_takes_no_new_work_once_it_is_back` places
+both of an app's replicas on the other node while the rollout holds this
+one. Only the label was wrong. So the view now carries
+`not_reporting_cordons`, every mark of each node in `not_reporting`, and
+`ClusterCapacity::cordons_of` and `cordoned_nodes` read both halves for
+`relish nodes`, `relish status` and `wtf`.
+
 The timeline gets a new event kind, `cordon`. The leader's scheduling loop
 keeps the last record it saw and, each tick, records one event per mark set or
 cleared, from `Cordons::changes_since`. A leader that has just been elected
@@ -1607,6 +1623,15 @@ the scheduler's verdict is written by the pass after the drain's cordon
 lands. `relish wtf` raises `drain-waiting`, a warning, while the drain is
 within its timeout: nothing will finish this drain except a change somewhere
 else.
+
+That tick or two matters for the `started` line too. It's written when the
+observer first sees the drain, and by then the scheduler hasn't yet said
+which replicas no node can take, so a replica that's about to wait is still
+in `moving`. "2 replicas to move" would be a promise the drain can't keep, so
+the start says `2 replicas to move or wait`, and the `placement.drain_waiting`
+decision after it says which. If the pass has already sorted them, as when a
+drain starts again, it says `1 replica to move, 1 replica with no node to
+move to`.
 
 "The first time" is per replica, not per reason. If the scheduler's verdict
 changes while the replica waits (no room, then no label), that's the same

@@ -612,6 +612,10 @@ pub struct Compatibility {
 /// its first `set_at_unix_ms`, where 0.4.1 stored the new start. Two
 /// replicas applying one log would store different marks, so this makes
 /// the release's state bump (81 -> 82).
+/// A cordoned node with no fresh report (#3215): `ClusterCapacity` gains
+/// `not_reporting_cordons`, defaulted and left out when empty, in `GET
+/// /v1/cluster/capacity`. An older `relish` ignores it and shows such a
+/// node uncordoned, as before; the bump above keeps old nodes out anyway.
 /// Resilience goals (#631): `PlacementSpec` gains `survive_node_loss` and
 /// `spread_across`, in every applied config the council stores (state).
 /// A node gets the full spec and strips them from its share, so they
