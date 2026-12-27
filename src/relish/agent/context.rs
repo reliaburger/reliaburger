@@ -1592,6 +1592,7 @@ mod tests {
                 job_waits: available(Vec::new()),
                 cordons: available(Vec::new()),
                 resilience: available(Default::default()),
+                moves: available(Vec::new()),
             },
             applications: ApplicationEvidence {
                 restarts: available(vec![

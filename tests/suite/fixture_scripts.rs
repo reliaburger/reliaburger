@@ -78,3 +78,34 @@ fn installing_over_an_existing_file_replaces_it_without_writing_through() {
     assert!(Command::new(&again).status().unwrap().success());
     assert_eq!(Command::new(&path).status().unwrap().code(), Some(4));
 }
+
+/// #3253: Linux refuses to run a file that any process holds open for
+/// writing (`ETXTBSY`, "Text file busy"). A fixture script is written by
+/// one test process and run by many, and a writer's descriptor also lives
+/// on for a moment in any child its process forks before that child's
+/// `exec` closes it. So a launch can meet a script that is whole and still
+/// busy. It waits for the writer to let go; it doesn't fail the test.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_script_still_open_for_writing_is_launched_once_the_writer_lets_go() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("busy");
+    std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let writer = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    assert_eq!(
+        Command::new(&path).status().unwrap_err().kind(),
+        std::io::ErrorKind::ExecutableFileBusy,
+        "the kernel refuses it while the writer is open"
+    );
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(writer);
+    });
+    crate::first_launch::first_launch(&[(&path, &[])]);
+    release.join().unwrap();
+}

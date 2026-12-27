@@ -321,6 +321,15 @@ pub async fn collect_with_latency(
         // A standalone node has no other node to lose.
         Evidence::available(collected_at, Default::default())
     };
+    let moves = if cluster_enabled {
+        match bounded("moves", client.moves()).await {
+            Ok(listing) => Evidence::available(collected_at, listing.moves),
+            Err(reason) => Evidence::Unavailable { reason },
+        }
+    } else {
+        // Moves live in the council; a standalone node has none.
+        Evidence::available(collected_at, Vec::new())
+    };
     let recent_logs = collect_logs(client, app, &restarts, collected_at).await;
     let backups = if cluster_enabled {
         collect_backups(&endpoints, &collected, collected_at)
@@ -355,6 +364,7 @@ pub async fn collect_with_latency(
             job_waits,
             cordons,
             resilience,
+            moves,
         },
         applications: ApplicationEvidence {
             restarts,

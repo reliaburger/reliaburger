@@ -636,6 +636,11 @@ pub struct ClusterEvidence {
     /// scheduler (#631). An assessment the leader couldn't make is
     /// unavailable, with its reason.
     pub resilience: Evidence<crate::cluster::resilience::Assessment>,
+    /// The moves in flight and the last ones that ended, as `relish move
+    /// status` lists them (#3214), so an app a cold move stopped names the
+    /// move. Only context for the replica checks: `wtf` reports no UNKNOWN
+    /// when it can't be read.
+    pub moves: Evidence<Vec<crate::moves::MoveRecord>>,
 }
 
 /// One cordoned node (#656): every reason the cordon record holds it for,

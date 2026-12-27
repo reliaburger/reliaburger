@@ -2809,9 +2809,18 @@ and the number of steps and prints the smallest failing case, and since the
 generator is deterministic the same seed replays the same disaster every
 time.
 
+Xorshift has one trap: a state of zero stays zero forever. The first version
+dodged it with `seed | 1`, which sets the lowest bit, and so seeds 2k and
+2k + 1 became the same seed. Half of every property run was a repeat, and
+nothing failed to say so (#3250). Spike F1's lease model hit the same bug
+first. Both now spread the seed with splitmix64, a few add, shift and
+multiply rounds that send different seeds to different states (the one seed
+that lands on zero is bumped to one), and a plain test checks that
+neighbouring seeds draw different faults.
+
 How do we know the test isn't passing because it can't fail? Two ways. A
 plain test runs a quiet cluster and checks that a move completes, and another
-checks that across 400 seeds the model reaches all three outcomes. And while
+checks that across 200 seeds the model reaches all three outcomes. And while
 writing it we broke the code on purpose. A leader that advanced to
 `SourceFenced` without waiting for the source's report failed within a few
 steps ("activation of m1 committed before the source fenced epoch 0"), and so
@@ -3555,6 +3564,35 @@ seconds in all for a few kilobytes. The tour ends the step with `relish
 delete till`, so the next step's lost node has nothing on it that waits for
 its disk. Delete keeps the volume, as it always does, and `relish wtf`
 names it as a volume no app claims.
+
+### What `wtf` said about a move
+
+The 0.4.1 Wyse lab ran a cold move of a sized volume and asked `relish wtf`
+halfway through. It warned `app mv-sized runs 0 of 1 replicas`. True: a cold
+move stops the replica before it copies the volume. But nothing in the
+finding said so, and an operator who hadn't started the move would read an
+outage (#3214).
+
+`wtf` didn't know about moves at all. It now reads `GET /v1/moves` beside
+everything else it collects, the same list `relish move status` prints, and
+the `under-replicated` check asks whether moves in flight explain the
+shortfall. "In flight" means the source has been told to stop the replica
+(`source_told_to_stop`) and the move hasn't ended (`is_finished`): a move
+still `requested` leaves the replica running, so it explains nothing. When
+they cover the whole of it, the title names the first one and what it's
+doing, and the next step points at the move:
+
+```text
+app mv-sized/default runs 0 of 1 replicas: move m2 is copying its volume to wyse-2 (`relish move status m2`)
+```
+
+Covering the whole shortfall is the same rule the forced-drain cause learned
+from review: a move doesn't excuse a second replica that's crash-looping. We
+kept it a warning rather than an OK row. The app really is short, and a
+move that stops making progress is cancelled or held for recovery by the
+leader within its deadline, after which the plain warning is the right one. The moves are
+context, not a check of their own, so a credential that can't read them
+leaves the finding as it was and adds no UNKNOWN row.
 
 ### Loose ends from the review
 
