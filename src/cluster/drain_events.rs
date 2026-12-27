@@ -1941,6 +1941,7 @@ mod tests {
             waiting: at
                 .is_none()
                 .then(|| crate::cluster::drain::COLD_MOVE_FINDING_A_NODE.to_string()),
+            transfer: None,
         }
     }
 

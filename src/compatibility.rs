@@ -626,6 +626,18 @@ pub struct Compatibility {
 /// gains `drain_waiting`, defaulted and left out when empty, in `GET
 /// /v1/diagnostics/apps`. It denies unknown fields, so a 0.4.1 `relish` can't
 /// read a 0.4.2 answer for an app that has some; the bump above covers it.
+/// A copy's entries (#3176): `MoveReport::Importing` gains a required
+/// `entries` (protocol), and `MoveChange::Progress` a required `entries`
+/// and `MoveRecord` `imported_entries` (state). All under this release's
+/// bump.
+/// A transfer note for people (#3178): `MoveChange::Counted` and
+/// `MoveRecord::transfer` (state), and `ColdMoveWorkload::transfer` in the
+/// relayed `GET /v1/nodes/{node}/drain` (protocol). Under the same bump.
+/// Transfer attempts (#3175): `MoveReport::Hashing` and `Importing` gain a
+/// required `started_at_unix_ms` (protocol); `MoveChange::Progress` gains
+/// `started_at_unix_ms` and `Transfer` gains `attempt`,
+/// `started_at_unix_ms` and `hashing_started_at_unix_ms` (state). Under the
+/// same bump.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

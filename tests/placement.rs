@@ -202,6 +202,15 @@ struct NodeSetup {
     /// Where the node keeps its data, when not this process's scratch
     /// directory (a Btrfs filesystem, for #657's exit test on Btrfs).
     data_root: Option<std::path::PathBuf>,
+    /// The node's certificate, for a cluster with node certificates
+    /// (#3181): its API speaks TLS, and the test's client trusts `ca_pem`.
+    node_certificate: Option<NodeCertificate>,
+}
+
+/// A node's certificate, and the CAs a client checks it against.
+struct NodeCertificate {
+    identity: reliaburger::sesame::identity_store::NodeIdentity,
+    ca_pem: String,
 }
 
 impl Default for NodeSetup {
@@ -214,6 +223,7 @@ impl Default for NodeSetup {
             process_only: false,
             council_size_cap: None,
             data_root: None,
+            node_certificate: None,
         }
     }
 }
@@ -245,6 +255,7 @@ async fn start_node_with(
         process_only,
         council_size_cap,
         data_root: node_data_root,
+        node_certificate,
     } = setup;
     let wired = start_wired_node(WiredNodeOptions {
         name: name.to_string(),
@@ -275,13 +286,22 @@ async fn start_node_with(
         task_arrays_on_agent_budget: None,
         process_only,
         council_size_cap,
+        node_identity: node_certificate
+            .as_ref()
+            .map(|certificate| certificate.identity.clone()),
     })
     .await;
 
-    let client = BunClient::new_with_token(
-        &format!("http://127.0.0.1:{}", wired.api_port),
-        auth.as_ref().map(|auth| auth.plaintext.as_str()),
-    );
+    let token = auth.as_ref().map(|auth| auth.plaintext.as_str());
+    let client = match &node_certificate {
+        Some(certificate) => BunClient::new_with_ca(
+            &format!("https://127.0.0.1:{}", wired.api_port),
+            token,
+            certificate.ca_pem.as_bytes(),
+        )
+        .unwrap(),
+        None => BunClient::new_with_token(&format!("http://127.0.0.1:{}", wired.api_port), token),
+    };
     for _ in 0..40 {
         if client.health().await.is_ok() {
             break;
@@ -1597,6 +1617,288 @@ async fn a_cold_move_carries_a_volume_and_its_data_to_another_node() {
         1,
         "the source keeps its old copy: {tombstones:?}"
     );
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
+/// How big the sparse file is whose hash must outlast the source's hold
+/// on an ask for its manifests (#3181). A hole reads back as zeros at
+/// memory speed and SHA-256 is built optimised even in tests, so only size
+/// slows the hash: this takes several seconds where the source answers
+/// "still hashing" after two. It takes no disk, on either node.
+const LONG_HASH_BYTES: u64 = 12 << 30;
+
+/// A node certificate for `name`, from `hierarchy`.
+fn node_certificate(
+    hierarchy: &reliaburger::sesame::ca::CaHierarchy,
+    name: &str,
+    serial: u64,
+) -> NodeCertificate {
+    let (certificate_der, private_key_der, serial) = reliaburger::sesame::ca::issue_node_cert(
+        name,
+        reliaburger::sesame::types::SerialNumber(serial),
+        &hierarchy.node.signing_keypair,
+        &hierarchy.node.certificate_params,
+    )
+    .unwrap();
+    let now = std::time::SystemTime::now();
+    NodeCertificate {
+        identity: reliaburger::sesame::identity_store::NodeIdentity {
+            node_id: name.to_string(),
+            certificate_der,
+            private_key_der,
+            serial,
+            ca_generation: 0,
+            trust: reliaburger::sesame::trust::TrustSet::single(
+                hierarchy.node.ca.certificate_der.clone(),
+                hierarchy.root.ca.certificate_der.clone(),
+            ),
+            node_ca_der: hierarchy.node.ca.certificate_der.clone(),
+            root_ca_der: hierarchy.root.ca.certificate_der.clone(),
+            not_before: now,
+            not_after: now + Duration::from_secs(24 * 60 * 60),
+        },
+        ca_pem: reliaburger::sesame::identity::ca_bundle_pem(&[
+            hierarchy.node.ca.certificate_der.clone(),
+            hierarchy.root.ca.certificate_der.clone(),
+        ]),
+    }
+}
+
+/// #3181: a cold move on a cluster with node certificates, whose source
+/// takes longer to hash the volume than it holds an ask for the manifests.
+/// The target's asks go over mTLS with its node certificate and the
+/// service token, through the same client, authorisation and `202` loop a
+/// real cluster uses: the source answers `202 Accepted` while it hashes,
+/// the leader hears the source's `Hashing` and notes it in the move's
+/// record, a `Hashing` from any other node is refused, and the move
+/// completes with the data in place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_cold_move_over_node_certificates_waits_out_a_long_hash() {
+    const SERVICE_TOKEN: &str = "placement-test-internal-service-identity";
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let hierarchy = reliaburger::sesame::ca::generate_ca_hierarchy("hash-loop", &[31; 32]).unwrap();
+    let auth = NodeFaultAuth::admin("hash-loop-admin");
+    let setup = |name: &str, serial| NodeSetup {
+        node_certificate: Some(node_certificate(&hierarchy, name, serial)),
+        ..NodeSetup::default()
+    };
+    let names = ["h1", "h2", "h3"];
+    let n1 = start_node_with(
+        names[0],
+        base,
+        vec![],
+        &shutdown,
+        Some(auth.clone()),
+        setup(names[0], 10),
+    )
+    .await;
+    let n2 = start_node_with(
+        names[1],
+        base + 4,
+        vec![local(base)],
+        &shutdown,
+        Some(auth.clone()),
+        setup(names[1], 11),
+    )
+    .await;
+    let n3 = start_node_with(
+        names[2],
+        base + 8,
+        vec![local(base)],
+        &shutdown,
+        Some(auth.clone()),
+        setup(names[2], 12),
+    )
+    .await;
+    let nodes = [&n1, &n2, &n3];
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    // The council checks a peer's certificate against the CAs in its
+    // security state, as `relish init` leaves them.
+    let leader = nodes.iter().find(|n| *n.thinks_leader.borrow()).unwrap();
+    leader
+        .handle
+        .council
+        .as_ref()
+        .unwrap()
+        .write(reliaburger::council::RaftRequest::SecurityStateInit(
+            Box::new(reliaburger::sesame::types::SecurityState {
+                certificate_authorities: vec![hierarchy.root.ca.clone(), hierarchy.node.ca.clone()],
+                next_serial: 100,
+                ..Default::default()
+            }),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let db = r#"
+        [app.db]
+        image = "db:v1"
+        command = ["sleep", "600"]
+        [[app.db.volumes]]
+        path = "/data"
+    "#;
+    let source = apply_until_live(&n1, &nodes, db, "db").await;
+    assert_eq!(source.len(), 1, "{source:?}");
+    let source = source[0].clone();
+    let volume = volume_on(&source, "db");
+    let provisioned = wait_until(Duration::from_secs(15), || volume.is_dir()).await;
+    assert!(provisioned, "{} was never provisioned", volume.display());
+    acknowledged_write(&volume.join("ledger"), b"write 1\n");
+    std::fs::File::create(volume.join("table"))
+        .unwrap()
+        .set_len(LONG_HASH_BYTES)
+        .unwrap();
+
+    let target = names.into_iter().find(|name| *name != source).unwrap();
+    let node_named = |name: &str| *nodes.iter().find(|n| n.name == name).unwrap();
+    let record = n1
+        .client
+        .move_request(&reliaburger::moves::MoveCommand {
+            app: "db".into(),
+            namespace: "default".into(),
+            replica: None,
+            to: target.to_string(),
+            mode: reliaburger::moves::MoveMode::Cold,
+        })
+        .await
+        .expect("move accepted");
+    assert!(record.carries_volumes, "{record:?}");
+    let as_target = reliaburger::sesame::mtls::build_cluster_http_client(
+        &node_certificate(&hierarchy, target, 12).identity,
+        reliaburger::sesame::mtls::CrlHandle::default(),
+    )
+    .unwrap();
+    let source_api = format!("https://127.0.0.1:{}", node_named(&source)._wired.api_port);
+    let leader_api = |node: &Node| format!("https://127.0.0.1:{}", node._wired.api_port);
+
+    let mut answered_not_yet = false;
+    let mut noted_hashing = false;
+    let mut forged_refused = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the move never completed: 202 {answered_not_yet}, noted {noted_hashing}"
+        );
+        let listing = n1.client.moves().await.expect("move listing");
+        let moving = listing
+            .moves
+            .iter()
+            .find(|m| m.id == record.id)
+            .cloned()
+            .unwrap();
+        assert!(
+            !matches!(
+                moving.phase,
+                reliaburger::moves::MovePhase::Cancelled
+                    | reliaburger::moves::MovePhase::RecoveryRequired
+                    | reliaburger::moves::MovePhase::Released
+            ),
+            "the move failed: {moving:?}"
+        );
+        if moving.phase == reliaburger::moves::MovePhase::Completed {
+            break;
+        }
+        noted_hashing |= moving.phase == reliaburger::moves::MovePhase::SourceFenced
+            && moving
+                .transfer
+                .is_some_and(|t| t.stage == reliaburger::moves::TransferStage::Hashing);
+        if moving.phase == reliaburger::moves::MovePhase::SourceFenced && !answered_not_yet {
+            // Ask as the target does: its certificate, the service token.
+            let asked = as_target
+                .get(format!("{source_api}/v1/moves/{}/volumes", record.id))
+                .bearer_auth(SERVICE_TOKEN)
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await
+                .expect("the source answers over mTLS");
+            // The source hasn't polled the fenced move yet.
+            if asked.status() == reqwest::StatusCode::CONFLICT {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            assert_eq!(
+                asked.status(),
+                reqwest::StatusCode::ACCEPTED,
+                "the source must still be hashing {LONG_HASH_BYTES} bytes two seconds in: {}",
+                asked.text().await.unwrap_or_default()
+            );
+            let body: serde_json::Value = asked.json().await.unwrap();
+            assert!(body["hashing"]["bytes"].as_u64().unwrap() > 0, "{body}");
+            answered_not_yet = true;
+        }
+        if moving.phase == reliaburger::moves::MovePhase::SourceFenced && !forged_refused {
+            // `Hashing` comes from the source; the target can't send one,
+            // and no node can speak for another.
+            let leader = nodes.iter().find(|n| *n.thinks_leader.borrow()).unwrap();
+            let forged = |from: &str| {
+                serde_json::json!({
+                    "node": from,
+                    "reports": [{
+                        "report": "hashing", "id": record.id.0, "node": from,
+                        "bytes": 1u64 << 40, "entries": 1, "done": false,
+                        "started_at_unix_ms": 1,
+                    }],
+                })
+            };
+            let posted = as_target
+                .post(format!("{}/v1/moves/report", leader_api(leader)))
+                .bearer_auth(SERVICE_TOKEN)
+                .json(&forged(target))
+                .send()
+                .await
+                .unwrap();
+            if posted.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                continue; // leadership moved between the two reads
+            }
+            let answer: serde_json::Value = posted.json().await.unwrap();
+            assert_eq!(answer["kept"], 0, "{answer}");
+            assert_eq!(answer["dropped"], 1, "{answer}");
+            let impersonated = as_target
+                .post(format!("{}/v1/moves/report", leader_api(leader)))
+                .bearer_auth(SERVICE_TOKEN)
+                .json(&forged(&source))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(impersonated.status(), reqwest::StatusCode::FORBIDDEN);
+            forged_refused = true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(answered_not_yet, "the source never answered 202");
+    assert!(noted_hashing, "the leader never noted the source hashing");
+    assert!(forged_refused, "the forged reports were never tried");
+
+    let moved = volume_on(target, "db");
+    assert_eq!(std::fs::read(moved.join("ledger")).unwrap(), b"write 1\n");
+    assert_eq!(
+        std::fs::metadata(moved.join("table")).unwrap().len(),
+        LONG_HASH_BYTES
+    );
+    let mut live = Vec::new();
+    for _ in 0..60 {
+        live = nodes_with_live(&nodes, "db").await;
+        if live == [target.to_string()] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(live, vec![target.to_string()]);
 
     shutdown.cancel();
     for n in nodes {

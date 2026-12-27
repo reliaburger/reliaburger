@@ -953,12 +953,42 @@ volume's size. Each has to keep making progress:
   hashed only 4.0 KiB and 1 entry of default/db-0's volumes in 11 minutes
   (5.0 GiB and 341 entries so far), under the floor of 64 KiB or one entry a
   second; the copy to node-3 hadn't started`. Look at the source's disk.
-- **Copying.** From its first byte, the target must write at least 64 KiB a
-  second, averaged over ten minutes or more. Under that, the reason is
-  `target node-3 wrote only 4.0 KiB of default/db-0's volumes in 11 minutes
-  (5.0 GiB so far), under the floor of 64 KiB a second`. Look at the network
-  between the two nodes and at the target's disk. The ten minutes the copy
-  is measured over never include the hashing.
+- **Copying.** From its first byte or file, the target must write at least
+  64 KiB or make one entry a second, averaged over ten minutes or more. Each
+  file, directory or link counts, so a volume of many empty or tiny files (a
+  maildir, say) keeps going on its files. Under that, the reason is `target
+  node-3 wrote only 4.0 KiB and 2 entries of default/db-0's volumes in 11
+  minutes (5.0 GiB and 341 entries so far), under the floor of 64 KiB or one
+  entry a second`. Look at the network between the two nodes and at the
+  target's disk. The ten minutes the copy is measured over never include the
+  hashing.
+
+While the volumes are carried, `relish move status m4` says which stage the
+move is in and how far it has got, and `relish drain status` says the same
+on the move's line:
+
+```text
+m4 default/db-0: node-1 -> node-3, in progress; the source still owns it
+  phase:        source-fenced
+  epoch:        3
+  requested by: alice
+  transfer:     the source is hashing the volumes: 5.0 GiB and 340 entries read; last grew 20s ago
+  unresolved:   waiting for node-3 to copy the volumes from node-1
+```
+
+When the copy or the hashing fails and starts again (a network error, a
+node's Bun restarting), it starts from zero, and the line says so:
+`the target is copying the volumes (attempt 2, from zero): 1.0 GiB and 12
+entries written`. A move gets five attempts; the sixth cancels it with
+`the transfer of default/db-0's volumes started again 5 times, more than
+the 5 attempts a move allows; now ...`. Look at both nodes' logs for why each
+attempt failed.
+
+The counts are the leader's, written to the move's record every half minute
+while they grow, so they can be that far behind. "Last grew" is the one to
+watch: a figure that keeps climbing is a move at work, and one that hasn't
+grown for minutes is the stall the leader ends at ten. `-o json` has the
+same in the record's `transfer`.
 
 A stall at any other point of the transfer (the target never asked for the
 volume, or stopped writing altogether) reads `it stayed source-fenced within
