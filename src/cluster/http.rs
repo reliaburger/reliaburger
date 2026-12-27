@@ -139,6 +139,22 @@ impl ClusterHttp {
         }
     }
 
+    /// A client for one request to `node`, bound to it under mTLS: the
+    /// server's leaf must carry `node`'s node-id, not just the cluster CA's
+    /// signature. Built per call, since it's for one node. Plaintext, and a
+    /// fixed test client, have nothing to bind and give the shared client.
+    pub fn client_bound_to(&self, node: &str) -> Result<Client, crate::sesame::mtls::MtlsError> {
+        match &self.client {
+            Clients::Fixed(client) => Ok(client.clone()),
+            Clients::Live(live) => crate::sesame::mtls::build_live_cluster_http_client_bound(
+                &live.identity,
+                live.crl.clone(),
+                live.default_bearer.as_deref(),
+                node,
+            ),
+        }
+    }
+
     /// A `GET` to `url` carrying the attached bearer (if any). Callers that
     /// build their own requests can read [`Self::bearer`] and apply it
     /// themselves; this is the convenience path for a plain authenticated GET.

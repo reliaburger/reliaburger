@@ -81,14 +81,27 @@ pub(super) enum LaunchExecution {
 
 impl LaunchExecution {
     /// Read `id`'s execution from the runtime's launch inventory, waiting at
-    /// most [`RUNTIME_INVENTORY_TIMEOUT`].
+    /// most [`RUNTIME_INVENTORY_TIMEOUT`] in all.
+    ///
+    /// The inventory covers every launch on the node, so a read can fail on
+    /// a record that has nothing to do with `id`, such as a job executor's
+    /// route caught mid-replacement (#3270). A failed read is asked again,
+    /// pausing a little longer each time, until the deadline: one busy
+    /// record mustn't fail a launch that a moment later would have read.
     pub(super) async fn read<G: Grill>(grill: &G, id: &InstanceId) -> Self {
-        let inventory =
-            tokio::time::timeout(RUNTIME_INVENTORY_TIMEOUT, grill.launch_inventory()).await;
-        match inventory {
-            Err(_) => Self::Unknown("runtime inventory timed out".into()),
-            Ok(Err(error)) => Self::Unknown(error.to_string()),
-            Ok(Ok(launches)) => Self::of(launches.as_deref().unwrap_or_default(), id),
+        let deadline = tokio::time::Instant::now() + RUNTIME_INVENTORY_TIMEOUT;
+        let mut pause = INVENTORY_RETRY_PAUSE;
+        loop {
+            let error = match tokio::time::timeout_at(deadline, grill.launch_inventory()).await {
+                Err(_) => return Self::Unknown("runtime inventory timed out".into()),
+                Ok(Ok(launches)) => return Self::of(launches.as_deref().unwrap_or_default(), id),
+                Ok(Err(error)) => error,
+            };
+            if tokio::time::Instant::now() + pause >= deadline {
+                return Self::Unknown(error.to_string());
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(INVENTORY_RETRY_PAUSE_CEILING);
         }
     }
 
@@ -102,6 +115,12 @@ impl LaunchExecution {
             })
     }
 }
+
+/// The first pause before a failed launch inventory read is asked again.
+const INVENTORY_RETRY_PAUSE: Duration = Duration::from_millis(20);
+
+/// The longest pause between two launch inventory reads.
+const INVENTORY_RETRY_PAUSE_CEILING: Duration = Duration::from_millis(500);
 
 /// How long a pre-start waits for its egress allowlist's DNS before the
 /// instance starts deny-all, for the re-resolution loop to repair.

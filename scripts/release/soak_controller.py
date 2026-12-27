@@ -11,7 +11,9 @@ at the replica count the harness writes to every node, applying it with
 `owner = "soak-controller"`:
 
 - it follows GET /v1/events?follow=true, and any event about soak-ctl
-  wakes it; a stream that drops is opened again, a second later at first;
+  wakes it; a stream that drops, or carries nothing (not even Bun's
+  keep-alive) for STREAM_IDLE seconds, is opened again, a second later at
+  first;
 - every CHECK_EVERY seconds, or when woken, it reads GET /v1/diagnostics/apps
   and applies soak-owned (POST /v1/apply) unless the cluster already wants
   the count, owned by soak-controller.
@@ -43,8 +45,10 @@ CHECK_EVERY = 5
 ALIVE_EVERY = 60
 LOG_LIMIT = 4 * 1024 * 1024
 REQUEST_TIMEOUT = 30
-# A stream with no event for this long is opened again.
-STREAM_IDLE = 600
+# Bun sends a keep-alive comment on the stream every 15 s, so a stream
+# silent for three of them is dead (its node went without closing it), not
+# quiet, and is opened again (#3220).
+STREAM_IDLE = 45
 BUSYBOX = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
 
 
@@ -165,6 +169,7 @@ class Controller:
         self.stream_open = False
         self.events = 0
         self.converged = None
+        self.stream_idle = STREAM_IDLE
 
     def want(self):
         try:
@@ -182,7 +187,7 @@ class Controller:
                 continue
             connection = None
             try:
-                connection, response = self.api.stream()
+                connection, response = self.api.stream(self.stream_idle)
                 if response.status != 200:
                     raise OSError(f"status {response.status}")
                 self.stream_open = True
