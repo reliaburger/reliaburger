@@ -612,6 +612,12 @@ these keys inside it too.
 | `f` | logs | follow the newest lines, or stop |
 | PgUp/PgDn | logs, events | scroll |
 
+The events and logs views follow the cluster over WebSockets and ping the
+node every 15 seconds. If nothing comes back for 45 seconds, not even a pong,
+the view shows the stream as down with "silent for 45s", and opens a new one
+five seconds later: the node may have lost power without closing the
+connection.
+
 ## Every relish command
 
 <!-- relish-commands:start -->
