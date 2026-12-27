@@ -286,6 +286,7 @@ mod tests {
             owner: None,
             stopped: false,
             cpu_autoscale: None,
+            standby: None,
         }
     }
 

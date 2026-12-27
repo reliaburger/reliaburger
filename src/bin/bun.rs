@@ -3973,6 +3973,8 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 .as_ref()
                 .map(reliaburger::grill::ImageStore::status)
                 .unwrap_or_default(),
+            archives_volumes: config.storage.snapshots.interval_secs > 0
+                && config.storage.snapshots.upload_url.is_some(),
         },
         test_policy: config.testing.clone(),
         token_lifetime: config.security.token_lifetime(),

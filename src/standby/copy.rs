@@ -1109,11 +1109,7 @@ pub(crate) mod tests {
         let home = HomeCuts::new(root.path());
         for app in ["db", "cache"] {
             std::fs::create_dir_all(held.path("default", app, "/data", "g1-1").unwrap()).unwrap();
-            std::fs::write(
-                held.receipt_path("default", app, "g1-1").unwrap(),
-                b"{}",
-            )
-            .unwrap();
+            std::fs::write(held.receipt_path("default", app, "g1-1").unwrap(), b"{}").unwrap();
             std::fs::create_dir_all(home.path("default", app, "/data", "g1-1").unwrap()).unwrap();
         }
         assert_eq!(

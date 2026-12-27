@@ -666,6 +666,12 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "volume-unprotected",
+        severities: WARNING,
+        meaning: "an app with one replica and a managed volume has no standby, and its node uploads no archives: the volume dies with the node",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "volume-home-away",
         severities: CRITICAL,
         meaning: "a managed-volume app waits for the node holding its volume, which is out of the cluster",

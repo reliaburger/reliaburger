@@ -353,6 +353,7 @@ pub(super) async fn diagnostics_handler(
         image_collection,
         move_fence: crate::moves::fence::problem(&state.static_capabilities.node_id)
             .map(|(problem, since)| crate::bun::diagnostics::MoveFenceEvidence { problem, since }),
+        archives_volumes: state.static_capabilities.diagnostics.archives_volumes,
     })
 }
 

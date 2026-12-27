@@ -635,6 +635,7 @@ means, the numbers that decide it and the line of code that does (see
 | `volume-home-away` | critical | An app waits for the node holding its volume |
 | `standby-stale` | warning | An app's standby copy is older than its `max_loss` |
 | `standby-lost` | warning | An app has `[standby]`, but no node holds its copy |
+| `volume-unprotected` | warning | An app with one replica and a managed volume has no standby, and its node uploads no archives |
 | `replicas-unknown` | warning | An app's replicas are on a suspect or dead node: they may still run |
 | `unschedulable` | warning | Some of an app's replicas have no node |
 | `under-replicated` | warning | An app runs fewer replicas than it wants |

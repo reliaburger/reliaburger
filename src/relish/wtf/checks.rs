@@ -384,10 +384,14 @@ pub const CHECKS: &[CheckKind] = &[
     },
     CheckKind {
         id: "standby",
-        findings: &["standby-stale", "standby-lost"],
-        sources: &["replicas"],
+        findings: &["standby-stale", "standby-lost", "volume-unprotected"],
+        // The app evidence is the replicas check's; this one adds the
+        // nodes that upload archives.
+        sources: &["archiving_nodes"],
         tests: "For every app with [standby], reads the leader's record of its copy: older \
-                than the app's max_loss is a warning, and so is no node holding one.",
+                than the app's max_loss is a warning, and so is no node holding one. An app \
+                with one replica, a managed volume and no standby, on a node whose snapshot \
+                schedule uploads no archives, is a warning too.",
         docs: "11_images-and-volumes.md#standby-copies",
         manual: "images-and-volumes",
     },

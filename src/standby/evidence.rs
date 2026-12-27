@@ -35,7 +35,10 @@ impl StandbyEvidence {
     /// copy 2m 10s old (max_loss 5m)`.
     pub fn describe(&self) -> String {
         let window = super::spec::MaxLoss::new(std::time::Duration::from_secs(self.max_loss_secs))
-            .map_or_else(|_| format!("{}s", self.max_loss_secs), |loss| loss.to_string());
+            .map_or_else(
+                |_| format!("{}s", self.max_loss_secs),
+                |loss| loss.to_string(),
+            );
         let age = self
             .copy_age_secs
             .map(|secs| format!("copy {} old", short_duration(secs)));
@@ -222,7 +225,9 @@ mod tests {
         let evidence = evidence(&standbys, &db(), &spec(), 0).unwrap();
         assert!(!evidence.fits);
         assert!(
-            evidence.describe().ends_with("; the app wouldn't fit there today"),
+            evidence
+                .describe()
+                .ends_with("; the app wouldn't fit there today"),
             "{}",
             evidence.describe()
         );
@@ -253,7 +258,13 @@ mod tests {
 
     #[test]
     fn short_durations_drop_empty_units() {
-        for (secs, shown) in [(0, "0s"), (45, "45s"), (90, "1m 30s"), (7200, "2h"), (3661, "1h 1m 1s")] {
+        for (secs, shown) in [
+            (0, "0s"),
+            (45, "45s"),
+            (90, "1m 30s"),
+            (7200, "2h"),
+            (3661, "1h 1m 1s"),
+        ] {
             assert_eq!(short_duration(secs), shown);
         }
     }

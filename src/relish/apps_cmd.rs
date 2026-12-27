@@ -479,7 +479,14 @@ pub fn render_apps(rows: &[AppRow], desired: &[DesiredAppEvidence]) -> String {
             standby.state,
             crate::standby::StandbyState::Stale | crate::standby::StandbyState::Lost
         )
-        .then(|| format!("{} (namespace {}) {}", row.app, row.namespace, standby.describe()))
+        .then(|| {
+            format!(
+                "{} (namespace {}) {}",
+                row.app,
+                row.namespace,
+                standby.describe()
+            )
+        })
     }));
     if !notes.is_empty() {
         out.push('\n');
@@ -759,6 +766,7 @@ mod tests {
             managed_volumes: Vec::new(),
             stopped: false,
             cpu_autoscale: None,
+            standby: None,
         }
     }
 

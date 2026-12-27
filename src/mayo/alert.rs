@@ -1054,7 +1054,7 @@ mod tests {
     fn all_statuses_includes_every_rule() {
         let eval = AlertEvaluator::with_thresholds(&AlertThresholds::default());
         let statuses = eval.all_statuses();
-        assert_eq!(statuses.len(), 4);
+        assert_eq!(statuses.len(), 5);
         assert!(statuses.iter().all(|s| s.state == AlertPhase::Inactive));
     }
 

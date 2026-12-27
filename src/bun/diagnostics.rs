@@ -79,6 +79,9 @@ pub struct DiagnosticStaticEvidence {
     /// The node's image store: unpacked sizes and how its last collection
     /// pass went (#2524). Unset on a node whose runtime pulls no images.
     pub image_store: crate::grill::image::ImageStoreStatus,
+    /// Whether the node's snapshot schedule uploads archives
+    /// (`[storage.snapshots]` with an interval and an `upload_url`).
+    pub archives_volumes: bool,
 }
 
 /// A store whose export is failing (#2062). With an export destination set,
@@ -486,6 +489,10 @@ pub struct LocalDiagnosticSnapshot {
     /// acting (#3099 review F1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub move_fence: Option<MoveFenceEvidence>,
+    /// Whether the node's snapshot schedule uploads archives of its volumes
+    /// to an object store (#2114): a volume app with no standby on a node
+    /// that doesn't is lost with the node.
+    pub archives_volumes: bool,
 }
 
 /// Desired service state used to distinguish an intentionally empty service
@@ -1048,6 +1055,7 @@ mod tests {
             export_holds: Vec::new(),
             image_collection: None,
             move_fence: None,
+            archives_volumes: false,
         };
 
         let json = serde_json::to_string(&snapshot).unwrap();

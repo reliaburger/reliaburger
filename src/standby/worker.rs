@@ -208,7 +208,8 @@ impl StandbyWorker {
             self.pruned_at = Some(Instant::now());
             let copying = self.copies.keys().cloned().collect();
             prune(links.node_name, orders, &volumes_dir, copying).await;
-            self.prune_orphans(orders, &volumes_dir, Instant::now()).await;
+            self.prune_orphans(orders, &volumes_dir, Instant::now())
+                .await;
         }
     }
 
@@ -839,8 +840,13 @@ mod tests {
         assert!(since.is_empty());
         assert!(orphans_due(&found, &[], &mut since, start).is_empty());
         assert!(
-            orphans_due(&found, &[], &mut since, start + ORPHAN_AFTER - Duration::from_secs(1))
-                .is_empty()
+            orphans_due(
+                &found,
+                &[],
+                &mut since,
+                start + ORPHAN_AFTER - Duration::from_secs(1)
+            )
+            .is_empty()
         );
         // Named again: the count starts over.
         assert!(orphans_due(&found, &ordered, &mut since, start + ORPHAN_AFTER).is_empty());

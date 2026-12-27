@@ -84,6 +84,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
     check_services(inputs, &mut report);
     check_replicas(inputs, &mut report);
     check_standbys(inputs, &mut report);
+    check_volume_protection(inputs, &mut report);
     check_health(inputs, &mut report);
     check_rollouts(inputs, &mut report);
     check_deploys(inputs, &mut report);
@@ -206,6 +207,7 @@ fn record_cluster_unknowns(evidence: &ClusterEvidence, report: &mut WtfReport) {
         report,
     );
     record_unknown("move_fence", &evidence.move_fence, "cluster", report);
+    record_unknown("archiving_nodes", &evidence.archiving_nodes, "cluster", report);
     record_unknown("certificates", &evidence.certificates, "cluster", report);
     record_unknown("registry", &evidence.registry, "cluster", report);
     record_unknown("tokens", &evidence.tokens, "cluster", report);
@@ -2348,6 +2350,58 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
                 if held == 1 { "copy is" } else { "copies are" },
                 if held == 1 { "its" } else { "their" }
             ),
+        });
+    }
+}
+
+/// #2114, the whitepaper's promise since 0.1.0: an app with one replica and
+/// a managed volume, no standby, on a node whose snapshot schedule uploads
+/// no archives, loses its data with its node. Only judged where the node's
+/// own answer says so: a node that didn't answer is no evidence.
+fn check_volume_protection(inputs: &WtfInputs, report: &mut WtfReport) {
+    let (Some(apps), Some(archiving)) = (
+        inputs.applications.replicas.value(),
+        inputs.cluster.archiving_nodes.value(),
+    ) else {
+        return;
+    };
+    // The nodes whose diagnostics answered: each reports its disks.
+    let answered: std::collections::BTreeSet<&str> = inputs
+        .cluster
+        .disks
+        .value()
+        .map(|disks| disks.iter().map(|disk| disk.node_id.as_str()).collect())
+        .unwrap_or_default();
+    for app in apps
+        .iter()
+        .filter(|app| app.unprotected_volume && app_matches(inputs.app.as_deref(), &app.app))
+    {
+        let Some(home) = app.placed.keys().next() else {
+            continue;
+        };
+        if !answered.contains(home.as_str()) || archiving.iter().any(|node| node == home) {
+            continue;
+        }
+        report.warnings.push(WtfFinding {
+            id: "volume-unprotected".to_string(),
+            title: format!(
+                "app {}/{} keeps its only copy of its volume on {home}",
+                app.app, app.namespace
+            ),
+            details: vec![format!(
+                "it runs one replica, has no [standby], and {home}'s snapshot schedule uploads no \
+                 archives: if {home} dies, the volume goes with it"
+            )],
+            suggestion: format!(
+                "give it a standby (`[app.{}.standby] max_loss = \"5m\"`, on nodes with Btrfs \
+                 volumes), or upload archives from {home} (`[storage.snapshots] interval_secs` \
+                 and `upload_url`)",
+                app.app
+            ),
+            correlated_events: Vec::new(),
+            affected_resource: app_resource(&app.app, &app.namespace),
+            cause: None,
+            strands: Vec::new(),
         });
     }
 }
@@ -4584,6 +4638,7 @@ pub(super) mod tests {
                 image_collection: available(Vec::new()),
                 orphan_volumes: available(Vec::new()),
                 move_fence: available(Vec::new()),
+                archiving_nodes: available(vec!["node-1".to_string()]),
                 certificates: available(vec![CertificateObservation {
                     certificate_kind: "node".to_string(),
                     identity: "node-1".to_string(),
@@ -4663,6 +4718,8 @@ pub(super) mod tests {
                     never_ready: Vec::new(),
                     launch_failures: Vec::new(),
                     cpu_autoscale: None,
+                    standby: None,
+                    unprotected_volume: false,
                 }]),
                 alerts: available(Vec::new()),
                 cpu_throttling: available(Vec::new()),
@@ -4693,6 +4750,7 @@ pub(super) mod tests {
                 image_collection: gone(),
                 orphan_volumes: gone(),
                 move_fence: gone(),
+                archiving_nodes: gone(),
                 certificates: gone(),
                 registry: gone(),
                 tokens: gone(),
@@ -4918,6 +4976,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: Some(crate::bun::diagnostics::CpuAutoscaleEvidence { replicas, max }),
+            standby: None,
+            unprotected_volume: false,
         }
     }
 
@@ -7539,8 +7599,109 @@ pub(super) mod tests {
             health,
             never_ready,
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
         inputs
+    }
+
+    /// `db`, one replica on node-1, changed by `change`.
+    fn db_with(change: impl FnOnce(&mut ReplicaObservation)) -> WtfInputs {
+        let mut inputs = db_with_health(Vec::new(), Vec::new());
+        let mut db = inputs.applications.replicas.value().unwrap()[0].clone();
+        db.running = BTreeMap::from([("node-1".to_string(), 1)]);
+        change(&mut db);
+        inputs.applications.replicas = available(vec![db]);
+        inputs
+    }
+
+    fn standby(
+        state: crate::standby::StandbyState,
+        age: Option<u64>,
+    ) -> crate::standby::evidence::StandbyEvidence {
+        crate::standby::evidence::StandbyEvidence {
+            node: Some("node-2".to_string()),
+            state,
+            max_loss_secs: 300,
+            copy_age_secs: age,
+            reason: Some("no other node is ready".to_string()),
+            fits: true,
+        }
+    }
+
+    /// #2114: a copy past its window is a warning that says how much a
+    /// failover would lose; no standby at all is one too; a current copy is
+    /// fine.
+    #[test]
+    fn a_stale_or_lost_standby_is_a_warning_and_a_current_one_is_ok() {
+        use crate::standby::StandbyState;
+        let report = diagnose(&db_with(|db| {
+            db.standby = Some(standby(StandbyState::Stale, Some(420)));
+        }));
+        let stale = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-stale")
+            .expect("a standby-stale warning");
+        assert!(stale.title.contains("7m old"), "{}", stale.title);
+        assert!(stale.title.contains("max_loss of 5m"), "{}", stale.title);
+
+        let report = diagnose(&db_with(|db| {
+            db.standby = Some(standby(StandbyState::Lost, None));
+        }));
+        let lost = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-lost")
+            .expect("a standby-lost warning");
+        assert_eq!(lost.details, vec!["no other node is ready".to_string()]);
+
+        let report = diagnose(&db_with(|db| {
+            db.standby = Some(standby(StandbyState::Current, Some(10)));
+        }));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .all(|finding| !finding.id.starts_with("standby")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(report.ok.iter().any(|ok| ok.id == "standby"));
+    }
+
+    /// #2114, the whitepaper's promise: one replica, a managed volume, no
+    /// standby and no archives from its node is a warning; archives from
+    /// the node, or a node that didn't answer, aren't.
+    #[test]
+    fn an_unprotected_volume_app_is_a_warning_unless_its_node_archives() {
+        let warned = |inputs: &WtfInputs| {
+            diagnose(inputs)
+                .warnings
+                .iter()
+                .any(|finding| finding.id == "volume-unprotected")
+        };
+        let mut inputs = db_with(|db| db.unprotected_volume = true);
+        inputs.cluster.archiving_nodes = available(Vec::new());
+        assert!(warned(&inputs));
+        let finding = diagnose(&inputs)
+            .warnings
+            .into_iter()
+            .find(|finding| finding.id == "volume-unprotected")
+            .unwrap();
+        assert!(
+            finding.suggestion.contains("standby"),
+            "{}",
+            finding.suggestion
+        );
+        inputs.cluster.archiving_nodes = available(vec!["node-1".to_string()]);
+        assert!(!warned(&inputs));
+        inputs.cluster.archiving_nodes = Evidence::Unavailable {
+            reason: "node-1 didn't answer".to_string(),
+        };
+        assert!(!warned(&inputs));
+        let protected = db_with(|db| db.unprotected_volume = false);
+        assert!(!warned(&protected));
     }
 
     fn observed(
@@ -7666,6 +7827,8 @@ pub(super) mod tests {
             health: Vec::new(),
             never_ready: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -7725,6 +7888,8 @@ pub(super) mod tests {
             health: Vec::new(),
             never_ready: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -7775,6 +7940,8 @@ pub(super) mod tests {
             health: Vec::new(),
             never_ready: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -7821,6 +7988,8 @@ pub(super) mod tests {
                 reason: "binary not found: /opt/ghost/server".to_string(),
             }],
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -7877,6 +8046,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -7915,6 +8086,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
         let report = diagnose(&inputs);
         let finding = report
@@ -7951,6 +8124,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
         let report = diagnose(&inputs);
         let finding = report
@@ -8008,6 +8183,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
         inputs
     }
@@ -8113,6 +8290,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -8181,6 +8360,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
         inputs
     }
@@ -8328,6 +8509,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -8396,6 +8579,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -8451,6 +8636,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -8499,6 +8686,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -8549,6 +8738,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -8589,6 +8780,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -8640,6 +8833,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
         let report = diagnose(&inputs);
         assert!(report.critical.is_empty(), "{:?}", report.critical);
@@ -8668,6 +8863,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
         let report = diagnose(&inputs);
         assert!(report.warnings.is_empty());
@@ -9250,6 +9447,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }
     }
 
