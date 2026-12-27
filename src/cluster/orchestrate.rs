@@ -4560,6 +4560,9 @@ fn spawn_placement_reconciler_with_io_timeout(
         // Placements already reported as waiting for their allocation, so
         // the wait is logged once rather than every poll.
         let mut awaiting: HashSet<(String, String)> = HashSet::new();
+        // Protected placements already reported as waiting for their writer
+        // lease (#2114), logged once per wait.
+        let mut awaiting_lease: HashSet<(String, String)> = HashSet::new();
         let retirer = Retirer {
             node_name: &node_name,
             cmd_tx: &cmd_tx,
@@ -4646,6 +4649,17 @@ fn spawn_placement_reconciler_with_io_timeout(
             // in at activation (or leave the replica out), label the old copy
             // as a source (#657, step 2).
             move_guard.carry_volumes(&links, &mut assignments).await;
+            // The standby-protected replicas the council places here, for
+            // the writer lease's renewals (#2114). Only a leader's answer
+            // places them: a fresh Bun renews and starts nothing protected
+            // from its checkpoint alone.
+            crate::moves::writer_lease::book().place(
+                &writer_lease_placements(
+                    &assignments,
+                    crate::moves::writer_lease::standby_protected,
+                ),
+                crate::onion::lease::boot_clock_ns(),
+            );
 
             // Placements already gone from this node retire before anything
             // deploys: that costs no availability, and a deploy may take
@@ -4714,6 +4728,25 @@ fn spawn_placement_reconciler_with_io_timeout(
                     continue;
                 }
                 awaiting.remove(&key);
+                // A standby-protected app starts only under a writer lease
+                // the leader granted since this Bun started (#2114). The
+                // renewal loop asks within a second of the placement.
+                if let Some(reason) = awaits_writer_lease(
+                    crate::moves::writer_lease::book(),
+                    assignment,
+                    crate::moves::writer_lease::standby_protected,
+                    crate::onion::lease::boot_clock_ns(),
+                ) {
+                    if awaiting_lease.insert(key.clone()) {
+                        crate::diag!(
+                            "orchestrator: {}/{} waits for its writer lease: {reason}",
+                            key.0,
+                            key.1
+                        );
+                    }
+                    continue;
+                }
+                awaiting_lease.remove(&key);
 
                 if !backoff.may_attempt(&key, &fingerprint, std::time::Instant::now()) {
                     continue;
@@ -5156,6 +5189,50 @@ fn awaits_allocation(
     catalog
         .resolve(&service)
         .is_none_or(|allocation| allocation.port != port)
+}
+
+/// Every standby-protected replica `assignments` places on this node, at
+/// its ownership epoch: what this node renews writer leases for (#2114).
+fn writer_lease_placements(
+    assignments: &NodeAssignments,
+    protected: impl Fn(&AppSpec) -> bool,
+) -> std::collections::BTreeMap<crate::moves::Replica, u64> {
+    let mut placed = std::collections::BTreeMap::new();
+    for assignment in assignments.apps.iter().filter(|app| protected(&app.spec)) {
+        let app = crate::meat::types::AppId::new(&assignment.name, &assignment.namespace);
+        for ordinal in &assignment.ordinals {
+            let replica = crate::moves::Replica {
+                app: app.clone(),
+                ordinal: *ordinal,
+            };
+            let epoch = crate::moves::node::granted_epoch(&assignments.epochs, &replica);
+            placed.insert(replica, epoch);
+        }
+    }
+    placed
+}
+
+/// Why `assignment` can't deploy yet, if it's standby-protected and a
+/// replica of it has no writer lease to start under (#2114).
+fn awaits_writer_lease(
+    book: &crate::moves::writer_lease::LeaseBook,
+    assignment: &NodeAssignment,
+    protected: impl Fn(&AppSpec) -> bool,
+    now_ns: u64,
+) -> Option<String> {
+    if !protected(&assignment.spec) {
+        return None;
+    }
+    let app = crate::meat::types::AppId::new(&assignment.name, &assignment.namespace);
+    assignment.ordinals.iter().find_map(|ordinal| {
+        let replica = crate::moves::Replica {
+            app: app.clone(),
+            ordinal: *ordinal,
+        };
+        book.start_lease(&replica, now_ns)
+            .err()
+            .map(|refusal| refusal.to_string())
+    })
 }
 
 /// The (name, namespace) of every app `assignments` places on this node.
@@ -6178,6 +6255,56 @@ mod tests {
             ordinals: vec![0],
             spec: spec_from_toml(toml),
         }
+    }
+
+    /// #2114: a node renews writer leases for exactly the protected
+    /// replicas the leader places on it, at their epochs.
+    #[test]
+    fn writer_leases_cover_the_protected_replicas_placed_here() {
+        let mut db = assigned("db", "default", "[app.db]\nimage = 'postgres:17'");
+        db.ordinals = vec![0, 2];
+        let web = assigned("web", "default", "[app.web]\nimage = 'nginx'");
+        let assignments = NodeAssignments {
+            apps: vec![db, web],
+            epochs: vec![crate::moves::node::ReplicaGrant {
+                replica: crate::moves::Replica {
+                    app: crate::meat::types::AppId::new("db", "default"),
+                    ordinal: 2,
+                },
+                epoch: 5,
+            }],
+            ..Default::default()
+        };
+        let only_db = |spec: &AppSpec| spec.image.as_deref() == Some("postgres:17");
+        let placed = writer_lease_placements(&assignments, only_db);
+        let replica = |ordinal| crate::moves::Replica {
+            app: crate::meat::types::AppId::new("db", "default"),
+            ordinal,
+        };
+        assert_eq!(
+            placed,
+            std::collections::BTreeMap::from([(replica(0), 0), (replica(2), 5)])
+        );
+        assert!(writer_lease_placements(&assignments, |_| false).is_empty());
+    }
+
+    /// #2114: a protected app deploys only once every replica placed here
+    /// holds a writer lease; an unprotected one never waits.
+    #[test]
+    fn a_protected_app_waits_for_its_writer_lease() {
+        let db = assigned("db", "default", "[app.db]\nimage = 'postgres:17'");
+        let book = crate::moves::writer_lease::LeaseBook::default();
+        assert_eq!(awaits_writer_lease(&book, &db, |_| false, 0), None);
+        let waiting = awaits_writer_lease(&book, &db, |_| true, 0).unwrap();
+        assert!(waiting.contains("standby-protected"), "{waiting}");
+        let replica = crate::moves::Replica {
+            app: crate::meat::types::AppId::new("db", "default"),
+            ordinal: 0,
+        };
+        book.place(&std::collections::BTreeMap::from([(replica.clone(), 0)]), 0);
+        assert!(awaits_writer_lease(&book, &db, |_| true, 0).is_some());
+        book.grant(&replica, 0, 0);
+        assert_eq!(awaits_writer_lease(&book, &db, |_| true, 0), None);
     }
 
     fn deployed_app(config: &Config) -> String {
@@ -10907,6 +11034,7 @@ image = "web:v1"
         assert_eq!(homes.len(), 1, "{homes:?}");
         let kept = homes[0].clone();
         let evidence = crate::bun::diagnostics::DesiredAppEvidence {
+            drain_waiting: Vec::new(),
             moving_copies: Vec::new(),
             app: "db".into(),
             namespace: "default".into(),

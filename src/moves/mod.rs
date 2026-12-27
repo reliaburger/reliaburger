@@ -31,6 +31,7 @@ pub mod serving;
 pub mod tombstones;
 pub mod types;
 pub mod volume;
+pub mod writer_lease;
 
 #[cfg(test)]
 mod hashing_tests;
