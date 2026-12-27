@@ -2729,6 +2729,60 @@ mod tests {
         assert_eq!(left, vec![std::ffi::OsString::from("data.move-staged-m1")]);
     }
 
+    /// #2115 (the #3257 re-check): a manifest whose `archive_bytes` was
+    /// changed is refused by its tag before a byte of the archive is
+    /// downloaded: only the header's few bytes are read, and the progress
+    /// that counts the download stays at zero.
+    #[tokio::test]
+    async fn a_tampered_archive_size_is_refused_before_the_archive_downloads() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, &incompressible(100_000)).await;
+        let key = object_store::path::Path::from(manifest.as_str());
+        let bytes = store.get(&key).await.unwrap().bytes().await.unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        json["archive_bytes"] = serde_json::json!(1u64 << 40);
+        store
+            .put(&key, PutPayload::from(serde_json::to_vec(&json).unwrap()))
+            .await
+            .unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let staging = out.path().join("staged");
+        std::fs::create_dir(&staging).unwrap();
+        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let error = read_back(&store)
+            .restore_into_staging(
+                &manifest,
+                &test_seal(),
+                &staging,
+                &db_data(),
+                progress.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "manifest_mismatch", "{error}");
+        assert_eq!(progress.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(
+            std::fs::read_dir(out.path()).unwrap().count(),
+            1,
+            "no spool"
+        );
+
+        // A wrong key is still told apart from a tampered manifest.
+        let other_key = Arc::new(ArchiveSeal::new([9; 32], TEST_CLUSTER.to_string()));
+        let error = read_back(&store)
+            .restore_into_staging(
+                &manifest,
+                &other_key,
+                &staging,
+                &db_data(),
+                progress.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "wrong_key", "{error}");
+        assert_eq!(progress.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
     /// #2115: an archive of another app or volume never lands in a volume,
     /// and a failed restore leaves the staging there, empty, for its owner
     /// to discard; one that isn't empty is never unpacked over.

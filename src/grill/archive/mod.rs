@@ -659,6 +659,12 @@ impl ArchiveStore {
             .ok_or_else(|| ArchiveError::Io(format!("{} has no parent", destination.display())))?
             .to_path_buf();
 
+        // Nothing the manifest says is trusted until its tag holds, and its
+        // `archive_bytes` sizes the download: check the archive's header
+        // (key, cluster, snapshot) and then the tag first, from the
+        // header's few bytes, and fetch the archive only after.
+        self.check_before_download(manifest_key, &manifest, seal)
+            .await?;
         let download = self
             .download(&manifest, &parent, progress.as_deref())
             .await?;
@@ -696,6 +702,59 @@ impl ArchiveStore {
         .await
         .map_err(|e| ArchiveError::Io(format!("restore task: {e}")))??;
         Ok(manifest)
+    }
+
+    /// Check `manifest`'s archive header and the manifest's own tag before
+    /// anything downloads (#2115, the #3257 re-check). Reads at most
+    /// [`seal::MAX_HEADER_BYTES`] of the archive. A wrong master key fails
+    /// on the header's key check as `wrong_key`, before the tag (which the
+    /// same key verifies) could call it `manifest_mismatch`.
+    async fn check_before_download(
+        &self,
+        manifest_key: &str,
+        manifest: &ArchiveManifest,
+        seal: &ArchiveSeal,
+    ) -> Result<(), ArchiveError> {
+        let archive_key = object_store::path::Path::from(manifest.archive.as_str());
+        let stored = match self.store.head(&archive_key).await {
+            Ok(meta) => meta.size,
+            Err(object_store::Error::NotFound { .. }) => {
+                return Err(ArchiveError::ArchiveMissing {
+                    archive: manifest.archive.clone(),
+                });
+            }
+            Err(e) => return Err(ArchiveError::Store(e.to_string())),
+        };
+        let wanted = (seal::MAX_HEADER_BYTES as u64).min(stored);
+        let header = match self.store.get_range(&archive_key, 0..wanted).await {
+            Ok(bytes) => bytes,
+            Err(object_store::Error::NotFound { .. }) => {
+                return Err(ArchiveError::ArchiveMissing {
+                    archive: manifest.archive.clone(),
+                });
+            }
+            Err(e) => return Err(ArchiveError::Store(e.to_string())),
+        };
+        let salt = manifest_salt(manifest);
+        let from_read = |problem| ArchiveError::from_read(manifest_key, &manifest.archive, problem);
+        seal::OpenReader::new(
+            std::io::Cursor::new(header.as_ref()),
+            seal.master_key(),
+            Some(&seal.cluster),
+            Some(&salt),
+        )
+        .map_err(|e| match e {
+            seal::OpenError::Archive(e) => from_read(ReadProblem::Seal(e)),
+            seal::OpenError::Io(e) => ArchiveError::Io(format!("read: {e}")),
+        })?;
+        if !manifest_authentic(manifest, seal) {
+            return Err(ArchiveError::ManifestMismatch {
+                manifest: manifest_key.to_string(),
+                reason: "its authentication doesn't hold under this cluster's master key"
+                    .to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// Download the archive beside `parent` into a temporary file, checking
