@@ -152,11 +152,19 @@ mod tests {
                 &StandbyChange::Assign {
                     app: db(),
                     home: NodeId::new("a"),
+                    ordinal: 0,
+                    epoch: 0,
                     node: NodeId::new("b"),
+                    fits: true,
+                    base: None,
                     reason: None,
                     at_unix_ms: 1,
                 },
-                &StandbyAdmission { has_standby: true },
+                &StandbyAdmission {
+                    has_standby: true,
+                    placed_on: Some(NodeId::new("a")),
+                    epoch: 0,
+                },
             )
             .unwrap();
         state
@@ -185,7 +193,9 @@ mod tests {
         let mut order = node_view(&state, &NodeId::new("b")).remove(0);
         assert!(order.due(0));
         order.last_cut = Some(StandbyCut {
-            name: "g1-1000".into(),
+            name: "g1-1".into(),
+            sequence: 1,
+            recorded_at_unix_ms: 1_000,
             taken_at_unix_ms: 1_000,
             epoch: 0,
             bytes: 1,

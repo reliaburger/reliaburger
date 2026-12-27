@@ -32,8 +32,9 @@
 //! takes any other. A stream that names a subvolume other than the cut's
 //! lands in the cut's directory too, and goes with it.
 //!
-//! Cut names are `g{generation}-{taken_at_unix_ms}`: the assignment the cut
-//! was taken for, and when, so they sort in the order they were taken.
+//! Cut names are `g{generation}-{sequence}`: the assignment the cut
+//! was taken for and its place in it, so they sort in the order they were
+//! taken, whatever either clock says.
 
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
@@ -77,9 +78,9 @@ pub enum CopyError {
     Io(#[from] io::Error),
 }
 
-/// A cut's name for an assignment's `generation`, taken at `taken_at_unix_ms`.
-pub fn cut_name(generation: u64, taken_at_unix_ms: u64) -> String {
-    format!("g{generation}-{taken_at_unix_ms}")
+/// A cut's name: the `sequence`-th cut of an assignment's `generation`.
+pub fn cut_name(generation: u64, sequence: u64) -> String {
+    format!("g{generation}-{sequence}")
 }
 
 /// The generation and time in a cut's name, or `None` when it isn't one.
@@ -294,6 +295,31 @@ impl HomeCuts {
         Ok(())
     }
 
+    /// The sequence the next cut of `generation` takes: one past both the
+    /// cut the leader recorded (`recorded`, of this generation) and any cut
+    /// of the generation already here, so a cut the standby never finished
+    /// isn't named twice.
+    pub fn next_sequence(
+        &self,
+        namespace: &str,
+        app: &str,
+        volumes: &[String],
+        generation: u64,
+        recorded: Option<u64>,
+    ) -> io::Result<u64> {
+        let mut highest = recorded.unwrap_or(0);
+        for volume in volumes {
+            for name in self.names(namespace, app, volume)? {
+                if let Some((cut_generation, sequence)) = parse_cut_name(&name)
+                    && cut_generation == generation
+                {
+                    highest = highest.max(sequence);
+                }
+            }
+        }
+        Ok(highest + 1)
+    }
+
     /// The cuts of `volume` here, in the order they were taken.
     pub fn names(&self, namespace: &str, app: &str, volume: &str) -> io::Result<Vec<String>> {
         Ok(sorted_cuts(entries(
@@ -362,6 +388,8 @@ pub struct HeldReceipt {
     pub name: String,
     /// The assignment's generation it was received for.
     pub generation: u64,
+    /// Its place in the generation's cuts.
+    pub sequence: u64,
     /// When the home took it, on the home's clock.
     pub taken_at_unix_ms: u64,
     /// The replica's ownership epoch on the home when it took it.
@@ -767,6 +795,7 @@ pub(crate) mod tests {
             schema: RECEIPT_SCHEMA,
             name: "g1-5".into(),
             generation: 1,
+            sequence: 5,
             taken_at_unix_ms: 5,
             epoch: 0,
             home: "a".into(),
@@ -857,12 +886,13 @@ pub(crate) mod tests {
         parent: Option<&str>,
         checked: crate::standby::frame::Checked,
     ) -> HeldReceipt {
-        let (generation, taken) = parse_cut_name(name).unwrap();
+        let (generation, sequence) = parse_cut_name(name).unwrap();
         HeldReceipt {
             schema: RECEIPT_SCHEMA,
             name: name.to_string(),
             generation,
-            taken_at_unix_ms: taken,
+            sequence,
+            taken_at_unix_ms: sequence,
             epoch: 0,
             home: "home".into(),
             volumes: vec![ReceivedVolume {

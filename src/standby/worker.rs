@@ -51,6 +51,8 @@ pub struct CutRequest {
 pub struct CutTaken {
     /// Its name.
     pub name: String,
+    /// Its place in the generation's cuts.
+    pub sequence: u64,
     /// When, on the home's clock.
     pub taken_at_unix_ms: u64,
     /// The replica's ownership epoch the home holds.
@@ -92,7 +94,9 @@ fn now_unix_ms() -> u64 {
 pub fn cut_of(receipt: &HeldReceipt) -> StandbyCut {
     StandbyCut {
         name: receipt.name.clone(),
+        sequence: receipt.sequence,
         taken_at_unix_ms: receipt.taken_at_unix_ms,
+        recorded_at_unix_ms: 0,
         epoch: receipt.epoch,
         bytes: receipt.bytes(),
     }
@@ -206,7 +210,7 @@ impl StandbyWorker {
                     && order
                         .last_cut
                         .as_ref()
-                        .is_none_or(|last| last.taken_at_unix_ms < cut.taken_at_unix_ms)
+                        .is_none_or(|last| last.sequence < cut.sequence)
             })
         });
         for (app, (generation, cut)) in &self.unreported {
@@ -389,8 +393,7 @@ pub(crate) async fn copy_cut(
         .json()
         .await
         .map_err(|error| format!("reading {}'s cut: {error}", order.home))?;
-    if super::copy::parse_cut_name(&taken.name) != Some((order.generation, taken.taken_at_unix_ms))
-    {
+    if super::copy::parse_cut_name(&taken.name) != Some((order.generation, taken.sequence)) {
         return Err(format!("{} answered with cut {:?}", order.home, taken.name));
     }
     // The parent both sides hold: the cut the leader recorded, if this node
@@ -457,6 +460,7 @@ pub(crate) async fn copy_cut(
         schema: RECEIPT_SCHEMA,
         name: taken.name.clone(),
         generation: order.generation,
+        sequence: taken.sequence,
         taken_at_unix_ms: taken.taken_at_unix_ms,
         epoch: taken.epoch,
         home: order.home.0.clone(),
@@ -571,6 +575,8 @@ mod tests {
             volumes: vec!["/data".into()],
             last_cut: last.map(|taken| StandbyCut {
                 name: format!("g1-{taken}"),
+                sequence: taken,
+                recorded_at_unix_ms: taken,
                 taken_at_unix_ms: taken,
                 epoch: 0,
                 bytes: 1,

@@ -51,6 +51,8 @@ pub mod runtime_threads;
 pub mod snapshot_worker;
 pub mod spec_read;
 pub mod standby;
+#[cfg(test)]
+mod standby_tests;
 pub mod summary;
 pub mod supervisor;
 pub mod task_array_api;

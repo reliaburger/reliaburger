@@ -132,21 +132,36 @@ async fn council_with_standby(home: &str, standby: &str) -> Arc<CouncilNode> {
         })
         .await
         .unwrap();
-    council
-        .write(RaftRequest::SchedulingDecision(SchedulingDecision {
-            app_id: db(),
-            placements: vec![Placement {
-                node_id: NodeId::new(home),
-                resources: Resources::new(100, 0, 0),
-                ordinal: 0,
+    let expected_log_id = council.desired_state().await.last_applied_log;
+    let placed = council
+        .write(RaftRequest::SchedulingDecisions {
+            expected_log_id,
+            decisions: vec![SchedulingDecision {
+                app_id: db(),
+                placements: vec![Placement {
+                    node_id: NodeId::new(home),
+                    resources: Resources::new(100, 0, 0),
+                    ordinal: 0,
+                }],
             }],
-        }))
+        })
         .await
         .unwrap();
+    assert!(
+        !matches!(
+            placed,
+            crate::council::types::CouncilResponse::Refused { .. }
+        ),
+        "{placed:?}"
+    );
     council
         .write(RaftRequest::Standby(Box::new(StandbyChange::Assign {
             app: db(),
             home: NodeId::new(home),
+            ordinal: 0,
+            epoch: 0,
+            fits: true,
+            base: None,
             node: NodeId::new(standby),
             reason: None,
             at_unix_ms: 1,
@@ -241,20 +256,27 @@ async fn the_leader_records_a_cut_only_from_the_standby_at_its_generation() {
     let council = council_with_standby("api-home-2", "api-standby-2").await;
     let dir = tempfile::tempdir().unwrap();
     let leader = node_api(&council, "api-leader-2", dir.path().to_path_buf()).await;
-    let report = |node: &str, generation: u64, taken: u64| {
+    let report = |node: &str, generation: u64, sequence: u64| {
         post_json(
             format!("http://{leader}/v1/standby/report"),
             serde_json::json!({
                 "node": node,
                 "app": { "name": "db", "namespace": "default" },
                 "generation": generation,
-                "cut": { "name": format!("g{generation}-{taken}"), "taken_at_unix_ms": taken, "epoch": 0, "bytes": 42 },
+                "cut": {
+                    "name": format!("g{generation}-{sequence}"),
+                    "sequence": sequence,
+                    "taken_at_unix_ms": 1_000,
+                    "recorded_at_unix_ms": 0,
+                    "epoch": 0,
+                    "bytes": 42,
+                },
             }),
         )
     };
-    let (status, body) = report("api-other-2", 1, 1_000).await;
+    let (status, body) = report("api-other-2", 1, 2).await;
     assert_eq!(status, 409, "{body}");
-    let (status, body) = report("api-standby-2", 2, 1_000).await;
+    let (status, body) = report("api-standby-2", 2, 2).await;
     assert_eq!(status, 409, "{body}");
     assert!(
         council
@@ -267,7 +289,7 @@ async fn the_leader_records_a_cut_only_from_the_standby_at_its_generation() {
             .is_none()
     );
 
-    let (status, body) = report("api-standby-2", 1, 1_000).await;
+    let (status, body) = report("api-standby-2", 1, 2).await;
     assert_eq!(status, 200, "{body}");
     let record = council
         .desired_state()
@@ -278,9 +300,9 @@ async fn the_leader_records_a_cut_only_from_the_standby_at_its_generation() {
         .unwrap();
     assert_eq!(record.phase, crate::standby::StandbyPhase::Current);
     let cut = record.last_cut.unwrap();
-    assert_eq!((cut.name.as_str(), cut.bytes), ("g1-1000", 42));
-    // An older cut, reported late, changes nothing.
-    let (status, body) = report("api-standby-2", 1, 500).await;
+    assert_eq!((cut.name.as_str(), cut.bytes), ("g1-2", 42));
+    // An earlier cut, reported late, changes nothing.
+    let (status, body) = report("api-standby-2", 1, 1).await;
     assert_eq!(status, 409, "{body}");
 }
 

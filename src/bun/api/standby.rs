@@ -121,20 +121,29 @@ pub(super) async fn standby_cut_handler(
             ),
         );
     }
-    let taken_at_unix_ms = now_unix_ms();
-    let name = crate::standby::copy::cut_name(order.generation, taken_at_unix_ms);
     let cuts = crate::standby::copy::HomeCuts::new(&volumes_dir);
-    let (namespace, app, volumes, cut) = (
-        namespace.clone(),
-        app.clone(),
-        order.volumes.clone(),
-        name.clone(),
-    );
-    let taken =
-        tokio::task::spawn_blocking(move || cuts.take(&namespace, &app, &volumes, &cut)).await;
+    let (generation, volumes) = (order.generation, order.volumes.clone());
+    let recorded = order
+        .last_cut
+        .as_ref()
+        .filter(|cut| {
+            crate::standby::copy::parse_cut_name(&cut.name)
+                .map(|(cut_generation, _)| cut_generation)
+                == Some(generation)
+        })
+        .map(|cut| cut.sequence);
+    let taken = tokio::task::spawn_blocking(move || {
+        let sequence = cuts.next_sequence(&namespace, &app, &volumes, generation, recorded)?;
+        let name = crate::standby::copy::cut_name(generation, sequence);
+        let taken_at_unix_ms = now_unix_ms();
+        cuts.take(&namespace, &app, &volumes, &name)?;
+        Ok::<_, crate::standby::copy::CopyError>((name, sequence, taken_at_unix_ms))
+    })
+    .await;
     match taken {
-        Ok(Ok(())) => Json(CutTaken {
+        Ok(Ok((name, sequence, taken_at_unix_ms))) => Json(CutTaken {
             name,
+            sequence,
             taken_at_unix_ms,
             epoch: order.epoch,
         })

@@ -8,14 +8,20 @@
 //!   5), carries every `required` placement label of the app, and isn't
 //!   cordoned or retired.
 //! - It reserves nothing. A node with room for the app today is preferred,
-//!   so a failover is likely to fit, and `wtf` says when it wouldn't.
-//! - It prefers a node in another failure domain than the home, when the
-//!   app names the label key that says what a domain is.
+//!   so a failover is likely to fit, and the record says when it wouldn't.
+//! - It's meant to prefer a node in another failure domain than the home,
+//!   once the app can name the label key that says what a domain is (#631's
+//!   `spread_across`). Until then every node is one domain.
 //! - Then the node holding the fewest standbys, then the first by name, so
 //!   every leader picks the same node from the same view.
 //! - A standby stays where it is while its node can still hold it. Moving
 //!   it means a full send, so a node that's merely late with a report, or
-//!   down for less than [`LOST_AFTER`], keeps it.
+//!   down for less than [`LOST_AFTER`], keeps it. So does one whose
+//!   capability report this leader hasn't had yet: only a report that says
+//!   "not Btrfs" counts against it.
+//! - A replica that lands on its own standby (a failover, or a move) gets
+//!   its old home as the new standby when that home can hold it, with the
+//!   last cut both hold as the base of its first send.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -24,7 +30,7 @@ use crate::config::app::AppSpec;
 use crate::meat::NodeId;
 use crate::meat::types::AppId;
 
-use super::types::{StandbyChange, StandbyPhase, StandbyRecord};
+use super::types::{StandbyChange, StandbyCut, StandbyPhase, StandbyRecord, bounded};
 
 /// How long gossip must have called a standby's node dead (or gone) before
 /// the leader gives its standby to another node. The same as the failover's
@@ -42,13 +48,12 @@ pub struct Candidate {
     pub labels: BTreeMap<String, String>,
     /// Gossip sees it alive and the leader has a fresh, ready report.
     pub ready: bool,
-    /// It reports its volumes directory on Btrfs, as root: it can take and
-    /// receive consistent cuts.
-    pub snapshots: bool,
+    /// What its capability report says about its volumes taking consistent
+    /// cuts (Btrfs, as root), or `None` when this leader hasn't had one yet:
+    /// after a leader change, a node's state report can come before it.
+    pub snapshots: Option<bool>,
     /// The cordon record holds it.
     pub cordoned: bool,
-    /// It's retired.
-    pub retired: bool,
     /// It has room for the app's requests today.
     pub fits: bool,
 }
@@ -74,15 +79,16 @@ pub struct AppView<'a> {
     pub app: &'a AppId,
     /// Its spec, or `None` when it's gone.
     pub spec: Option<&'a AppSpec>,
-    /// The node its replica is placed on, or `None` when it isn't placed.
-    pub home: Option<&'a NodeId>,
+    /// Where its replica is placed, its ordinal and its ownership epoch, or
+    /// `None` when it isn't placed.
+    pub home: Option<(&'a NodeId, u32, u64)>,
     /// Its standby record, if it has one.
     pub record: Option<&'a StandbyRecord>,
 }
 
 /// The label key that names a failure domain for this app, if it names one.
 fn domain_key(_spec: &AppSpec) -> Option<&str> {
-    // TODO(#2114): read `[placement] spread_across` once #631's resilience
+    // TODO(#631): read `[placement] spread_across` once the resilience
     // goals land on the train; until then every node is one domain.
     None
 }
@@ -101,11 +107,11 @@ fn matches_labels(candidate: &Candidate, required: &BTreeMap<String, String>) ->
         .all(|(key, value)| candidate.labels.get(key) == Some(value))
 }
 
-/// Whether `node` can go on holding the app's standby: it isn't down or
-/// retired, and if the leader has a report from it, it still carries the
-/// app's labels and its Btrfs volumes. A node the leader hasn't heard from
-/// lately but gossip doesn't call dead keeps it.
-fn keeps(node: &NodeId, spec: &AppSpec, cluster: &ClusterView) -> Option<String> {
+/// Why `node` can't go on holding the app's standby, or `None` when it can:
+/// it isn't down or retired, and what the leader has heard from it doesn't
+/// rule it out. A node it hasn't heard from lately, or whose capability
+/// report it hasn't had yet, keeps it.
+fn cannot_keep(node: &NodeId, spec: &AppSpec, cluster: &ClusterView) -> Option<String> {
     if cluster.retired.contains(node) {
         return Some(format!("{node} was retired"));
     }
@@ -116,13 +122,12 @@ fn keeps(node: &NodeId, spec: &AppSpec, cluster: &ClusterView) -> Option<String>
         ));
     }
     let candidate = cluster.candidates.get(node)?;
-    if !candidate.snapshots {
+    if candidate.snapshots == Some(false) {
         return Some(format!(
             "{node} no longer has its volumes directory on Btrfs"
         ));
     }
-    let required = required_labels(spec);
-    if !matches_labels(candidate, &required) {
+    if !matches_labels(candidate, &required_labels(spec)) {
         return Some(format!(
             "{node} no longer carries the app's required labels"
         ));
@@ -130,18 +135,24 @@ fn keeps(node: &NodeId, spec: &AppSpec, cluster: &ClusterView) -> Option<String>
     None
 }
 
+/// Whether `node` may be given a new standby of the app.
+fn eligible(node: &Candidate, spec: &AppSpec, cluster: &ClusterView) -> bool {
+    node.ready
+        && node.snapshots == Some(true)
+        && !node.cordoned
+        && !cluster.down.contains(&node.node)
+        && !cluster.retired.contains(&node.node)
+        && matches_labels(node, &required_labels(spec))
+}
+
 /// The node to give the standby to, never `home`, or why there's none. A
-/// node the standby can't stay on fails these filters too, so a standby being
-/// replaced never comes back to the node it leaves.
+/// node the standby can't stay on fails these filters too, so a standby
+/// being replaced never comes back to the node it leaves.
 pub fn choose(spec: &AppSpec, home: &NodeId, cluster: &ClusterView) -> Result<NodeId, String> {
-    let others: Vec<&Candidate> = cluster
+    let ready: Vec<&Candidate> = cluster
         .candidates
         .values()
-        .filter(|candidate| &candidate.node != home)
-        .filter(|candidate| !cluster.down.contains(&candidate.node))
-        .collect();
-    let ready: Vec<&Candidate> = others
-        .into_iter()
+        .filter(|candidate| &candidate.node != home && !cluster.down.contains(&candidate.node))
         .filter(|candidate| candidate.ready)
         .collect();
     if ready.is_empty() {
@@ -157,20 +168,18 @@ pub fn choose(spec: &AppSpec, home: &NodeId, cluster: &ClusterView) -> Result<No
     }
     let capable: Vec<&Candidate> = labelled
         .into_iter()
-        .filter(|candidate| candidate.snapshots)
+        .filter(|candidate| candidate.snapshots == Some(true))
         .collect();
     if capable.is_empty() {
         return Err(
-            "no other ready node with the app's labels has its volumes directory on Btrfs \
-             (`[storage] volumes`), which a standby copy needs"
+            "no other ready node with the app's labels has reported its volumes directory on \
+             Btrfs (`[storage] volumes`), which a standby copy needs"
                 .to_string(),
         );
     }
     let open: Vec<&Candidate> = capable
         .into_iter()
-        .filter(|candidate| {
-            !candidate.cordoned && !candidate.retired && !cluster.retired.contains(&candidate.node)
-        })
+        .filter(|candidate| !candidate.cordoned && !cluster.retired.contains(&candidate.node))
         .collect();
     if open.is_empty() {
         return Err(
@@ -202,31 +211,46 @@ pub fn choose(spec: &AppSpec, home: &NodeId, cluster: &ClusterView) -> Result<No
 
 /// Why the leader refuses to apply `app`'s `[standby]` in this cluster
 /// (decided question 5), or `None`. `snapshots` holds what each node that
-/// has reported its capabilities says about its volumes; `home` is where
-/// the app runs now, if it's placed. A node that hasn't reported is never
-/// held against the app: the placement filter keeps the app off it anyway.
+/// has reported its capabilities to this leader says about its volumes;
+/// `home` is where the app runs now, if it's placed. A node that hasn't
+/// reported is never held against the app: the placement filter keeps the
+/// app off it anyway. With no reports at all the leader can't tell, so the
+/// caller answers "retry" instead ([`ApplyRefusal::Unknown`]).
 pub fn apply_refusal(
     name: &str,
     snapshots: &BTreeMap<NodeId, bool>,
     home: Option<&NodeId>,
-) -> Option<String> {
+) -> Option<ApplyRefusal> {
+    if snapshots.is_empty() {
+        return Some(ApplyRefusal::Unknown);
+    }
     if !snapshots.values().any(|takes| *takes) {
-        return Some(format!(
+        return Some(ApplyRefusal::Refused(format!(
             "app {name:?} has [standby], which needs nodes whose volumes directory is on \
              Btrfs, and no node in this cluster has one: put `[storage] volumes` on Btrfs \
              (every appliance node has it)"
-        ));
+        )));
     }
     let home = home?;
     if snapshots.get(home) == Some(&false) {
-        return Some(format!(
+        return Some(ApplyRefusal::Refused(format!(
             "app {name:?} runs on {home}, whose volumes directory isn't on Btrfs, and a \
              standby needs a consistent cut of its volumes, which only Btrfs gives: move it \
              to a node with Btrfs volumes first (`relish move`), or put `[storage] volumes` \
              on Btrfs there"
-        ));
+        )));
     }
     None
+}
+
+/// Why an apply with `[standby]` can't go ahead now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyRefusal {
+    /// The cluster can't give it one: a 400 with the words.
+    Refused(String),
+    /// This leader hasn't heard any node's capabilities yet (it has just
+    /// taken over): a 503, try again shortly.
+    Unknown,
 }
 
 /// The change the leader should write for one app this round, if any.
@@ -238,37 +262,78 @@ pub fn next(app: AppView<'_>, cluster: &ClusterView, now_unix_ms: u64) -> Option
     };
     // An app that isn't placed (stopped, or waiting for room) keeps its
     // standby as it is: the copy is worth more than ever.
-    let home = app.home?;
-    let assign = |node: NodeId, reason: Option<String>| StandbyChange::Assign {
-        app: app.app.clone(),
-        home: home.clone(),
-        node,
-        reason,
-        at_unix_ms: now_unix_ms,
+    let (home, ordinal, epoch) = app.home?;
+    let fits = |node: &NodeId| {
+        cluster
+            .candidates
+            .get(node)
+            .is_some_and(|candidate| candidate.fits)
     };
+    let assign =
+        |node: NodeId, base: Option<StandbyCut>, reason: Option<String>| StandbyChange::Assign {
+            app: app.app.clone(),
+            home: home.clone(),
+            ordinal,
+            epoch,
+            fits: fits(&node),
+            node,
+            base,
+            reason,
+            at_unix_ms: now_unix_ms,
+        };
+    let lose = |reason: String| {
+        let reason = bounded(&reason);
+        let unchanged = app.record.is_some_and(|record| {
+            record.phase == StandbyPhase::Lost
+                && &record.home == home
+                && record.ordinal == ordinal
+                && record.epoch == epoch
+                && record.reason.as_deref() == Some(reason.as_str())
+        });
+        (!unchanged).then(|| StandbyChange::Lose {
+            app: app.app.clone(),
+            home: home.clone(),
+            ordinal,
+            epoch,
+            reason,
+            at_unix_ms: now_unix_ms,
+        })
+    };
+    // A home that says it can't take cuts (learned after the apply, a
+    // policy default, a restore onto another backend) has no standby.
+    if cluster
+        .candidates
+        .get(home)
+        .and_then(|candidate| candidate.snapshots)
+        == Some(false)
+    {
+        return lose(format!(
+            "the app runs on {home}, whose volumes directory isn't on Btrfs, so it can't take \
+             consistent cuts; move it to a node with Btrfs volumes (`relish move`)"
+        ));
+    }
     let replace = |why: Option<String>| match choose(spec, home, cluster) {
-        Ok(node) => Some(assign(node, why)),
+        Ok(node) => Some(assign(node, None, why)),
         Err(none) => {
-            let none_reason = none.clone();
-            let reason = match why {
-                Some(why) => format!("{why}, and {none}"),
-                None => none,
-            };
             // A lost standby keeps the reason it was lost with ("b has been
             // dead ..., and no other node ...") while the rest of it still
             // holds, rather than being rewritten every round without it.
-            let unchanged = app.record.is_some_and(|record| {
+            let kept = app.record.is_some_and(|record| {
                 record.phase == StandbyPhase::Lost
                     && &record.home == home
-                    && record.reason.as_deref().is_some_and(|stored| {
-                        stored == reason || stored.ends_with(&format!(", and {none_reason}"))
-                    })
+                    && record.ordinal == ordinal
+                    && record.epoch == epoch
+                    && record
+                        .reason
+                        .as_deref()
+                        .is_some_and(|stored| stored.ends_with(&format!(", and {none}")))
             });
-            (!unchanged).then(|| StandbyChange::Lose {
-                app: app.app.clone(),
-                home: home.clone(),
-                reason,
-                at_unix_ms: now_unix_ms,
+            if kept {
+                return None;
+            }
+            lose(match why {
+                Some(why) => format!("{why}, and {none}"),
+                None => none,
             })
         }
     };
@@ -279,19 +344,42 @@ pub fn next(app: AppView<'_>, cluster: &ClusterView, now_unix_ms: u64) -> Option
         return replace(None);
     };
     if node == home {
-        // The replica moved onto its own standby (a move, or a failover):
-        // the standby goes elsewhere, seeded afresh.
+        // The replica landed on its own standby (a failover, or a move):
+        // its old home is the natural standby, and the last cut both hold
+        // spares a full send.
+        let old_home = &record.home;
+        if old_home != home
+            && cluster
+                .candidates
+                .get(old_home)
+                .is_some_and(|candidate| eligible(candidate, spec, cluster))
+        {
+            return Some(assign(
+                old_home.clone(),
+                record.last_cut.clone(),
+                Some(format!("the app now runs on {node}, its standby")),
+            ));
+        }
         return replace(Some(format!("the app now runs on {node}, its standby")));
     }
-    if let Some(why) = keeps(node, spec, cluster) {
+    if let Some(why) = cannot_keep(node, spec, cluster) {
         return replace(Some(why));
     }
-    if &record.home != home {
-        // The replica moved: the same node re-seeds from the new home.
-        return Some(assign(
-            node.clone(),
-            Some(format!("the app moved from {} to {home}", record.home)),
-        ));
+    if &record.home != home || record.ordinal != ordinal || record.epoch != epoch {
+        // The replica moved, or its ownership changed hands: the same node
+        // re-seeds from the replica as it is now.
+        let why = if &record.home != home {
+            format!("the app moved from {} to {home}", record.home)
+        } else {
+            format!(
+                "the replica's ownership moved from epoch {} to {epoch}",
+                record.epoch
+            )
+        };
+        return Some(assign(node.clone(), None, Some(why)));
+    }
+    if record.fits != fits(node) && cluster.candidates.contains_key(node) {
+        return Some(assign(node.clone(), None, record.reason.clone()));
     }
     None
 }
@@ -322,9 +410,8 @@ mod tests {
             node: node(name),
             labels: BTreeMap::new(),
             ready: true,
-            snapshots: true,
+            snapshots: Some(true),
             cordoned: false,
-            retired: false,
             fits: true,
         }
     }
@@ -343,10 +430,22 @@ mod tests {
         cluster([candidate("a"), candidate("b"), candidate("c")])
     }
 
-    /// Apply what `next` says, as the state machine would.
+    /// Apply what `next` says, as the state machine would, for replica 0
+    /// on `home` at epoch 0.
     fn settle(
         spec: &AppSpec,
         home: &str,
+        cluster: &ClusterView,
+        standbys: &mut Standbys,
+        now: u64,
+    ) -> Option<StandbyChange> {
+        settle_at(spec, home, 0, cluster, standbys, now)
+    }
+
+    fn settle_at(
+        spec: &AppSpec,
+        home: &str,
+        epoch: u64,
         cluster: &ClusterView,
         standbys: &mut Standbys,
         now: u64,
@@ -356,14 +455,21 @@ mod tests {
             AppView {
                 app: &db(),
                 spec: Some(spec),
-                home: Some(&home),
+                home: Some((&home, 0, epoch)),
                 record: standbys.get(&db()),
             },
             cluster,
             now,
         )?;
         standbys
-            .apply(&change, &StandbyAdmission { has_standby: true })
+            .apply(
+                &change,
+                &StandbyAdmission {
+                    has_standby: true,
+                    placed_on: Some(home.clone()),
+                    epoch,
+                },
+            )
             .unwrap();
         Some(change)
     }
@@ -376,10 +482,10 @@ mod tests {
 
     /// One node of a random cluster: (ready, snapshots, cordoned, retired,
     /// down, labelled).
-    fn arbitrary_node() -> impl Strategy<Value = (bool, bool, bool, bool, bool, bool)> {
+    fn arbitrary_node() -> impl Strategy<Value = (bool, Option<bool>, bool, bool, bool, bool)> {
         (
             any::<bool>(),
-            any::<bool>(),
+            proptest::option::of(any::<bool>()),
             any::<bool>(),
             any::<bool>(),
             any::<bool>(),
@@ -418,7 +524,6 @@ mod tests {
                         ready: *ready,
                         snapshots: *snapshots,
                         cordoned: *cordoned,
-                        retired: false,
                         fits: index % 2 == 0,
                     });
                     if *retired {
@@ -435,15 +540,21 @@ mod tests {
                 if let Some(StandbyChange::Assign { node: chosen, .. }) = &change {
                     let candidate = &view.candidates[chosen];
                     prop_assert_ne!(chosen, &node(&home));
-                    prop_assert!(candidate.snapshots);
+                    prop_assert!(candidate.snapshots != Some(false));
                     prop_assert!(!view.retired.contains(chosen) && !view.down.contains(chosen));
                     prop_assert_eq!(candidate.labels.get("disk").map(String::as_str), Some("ssd"));
-                    // A new node must be ready and open; a standby that stays
-                    // where it is (re-seeded from a new home) need only still
-                    // hold.
+                    // A new node must be ready, open and say it's on
+                    // Btrfs; a standby that stays where it is (re-seeded
+                    // from a new home) need only still hold.
                     if before.as_ref() != Some(chosen) {
                         prop_assert!(candidate.ready && !candidate.cordoned);
+                        prop_assert_eq!(candidate.snapshots, Some(true));
                     }
+                }
+                // Whatever the round wrote, the standby it leaves meets the
+                // rules for staying.
+                if let Some(standing) = standbys.get(&db()).and_then(|record| record.node.clone()) {
+                    prop_assert!(cannot_keep(&standing, &spec, &view).is_none());
                 }
                 let record = standbys.get(&db()).unwrap();
                 prop_assert_ne!(record.node.as_ref(), Some(&node(&home)));
@@ -461,16 +572,28 @@ mod tests {
                 .map(|(name, takes)| (node(name), *takes))
                 .collect()
         };
-        let none = apply_refusal("db", &reported(&[("a", false), ("b", false)]), None).unwrap();
+        let Some(ApplyRefusal::Refused(none)) =
+            apply_refusal("db", &reported(&[("a", false), ("b", false)]), None)
+        else {
+            panic!("expected a refusal");
+        };
         assert!(
             none.contains("\"db\"") && none.contains("[storage] volumes"),
             "{none}"
         );
-        assert!(apply_refusal("db", &BTreeMap::new(), None).is_some());
+        // No capability report yet (a leader that just took over): retry,
+        // never a false "no node has Btrfs".
+        assert_eq!(
+            apply_refusal("db", &BTreeMap::new(), None),
+            Some(ApplyRefusal::Unknown)
+        );
         let mixed = reported(&[("a", false), ("b", true)]);
         assert_eq!(apply_refusal("db", &mixed, None), None);
         assert_eq!(apply_refusal("db", &mixed, Some(&node("b"))), None);
-        let home = apply_refusal("db", &mixed, Some(&node("a"))).unwrap();
+        let Some(ApplyRefusal::Refused(home)) = apply_refusal("db", &mixed, Some(&node("a")))
+        else {
+            panic!("expected a refusal");
+        };
         assert!(
             home.contains("runs on a") && home.contains("relish move"),
             "{home}"
@@ -517,12 +640,13 @@ mod tests {
                 .labels
                 .insert("disk".into(), "ssd".into());
         }
-        view.candidates.get_mut(&node("b")).unwrap().snapshots = false;
+        view.candidates.get_mut(&node("b")).unwrap().snapshots = Some(false);
         assert_eq!(choose(&spec, &node("a"), &view), Ok(node("c")));
-        view.candidates.get_mut(&node("c")).unwrap().snapshots = false;
+        // A node that hasn't reported its capabilities isn't chosen.
+        view.candidates.get_mut(&node("c")).unwrap().snapshots = None;
         let reason = choose(&spec, &node("a"), &view).unwrap_err();
         assert!(reason.contains("Btrfs"), "{reason}");
-        view.candidates.get_mut(&node("c")).unwrap().snapshots = true;
+        view.candidates.get_mut(&node("c")).unwrap().snapshots = Some(true);
         view.candidates.get_mut(&node("c")).unwrap().cordoned = true;
         let reason = choose(&spec, &node("a"), &view).unwrap_err();
         assert!(reason.contains("cordoned or retired"), "{reason}");
@@ -597,7 +721,7 @@ mod tests {
                 }) as fn(&mut ClusterView),
             ),
             ("Btrfs", |view: &mut ClusterView| {
-                view.candidates.get_mut(&node("b")).unwrap().snapshots = false;
+                view.candidates.get_mut(&node("b")).unwrap().snapshots = Some(false);
             }),
             ("labels", |view: &mut ClusterView| {
                 view.candidates.get_mut(&node("b")).unwrap().labels.clear();
@@ -641,6 +765,81 @@ mod tests {
         assert!(reason.contains("cordoned or retired"), "{reason}");
     }
 
+    /// Review of #3259: after a leader change a node's state report can
+    /// arrive before its capability report. Its standby stays, and so does
+    /// the app's record.
+    #[test]
+    fn a_standby_whose_capabilities_havent_arrived_keeps_its_copy() {
+        let spec = spec("");
+        let mut standbys = Standbys::default();
+        settle(&spec, "a", &three(), &mut standbys, 1).unwrap();
+        let mut fresh_leader = three();
+        for candidate in fresh_leader.candidates.values_mut() {
+            candidate.snapshots = None;
+        }
+        assert_eq!(settle(&spec, "a", &fresh_leader, &mut standbys, 2), None);
+        assert_eq!(standby_of(&standbys), Some(node("b")));
+    }
+
+    /// Review of #3259: a home that reports it can't take cuts has no
+    /// standby, and the record says why.
+    #[test]
+    fn a_home_without_btrfs_loses_its_standby_by_name() {
+        let spec = spec("");
+        let mut standbys = Standbys::default();
+        settle(&spec, "a", &three(), &mut standbys, 1).unwrap();
+        let mut view = three();
+        view.candidates.get_mut(&node("a")).unwrap().snapshots = Some(false);
+        settle(&spec, "a", &view, &mut standbys, 2).unwrap();
+        let record = standbys.get(&db()).unwrap();
+        assert_eq!(record.phase, StandbyPhase::Lost);
+        assert!(
+            record.reason.as_deref().unwrap_or("").contains("runs on a"),
+            "{record:?}"
+        );
+        assert_eq!(settle(&spec, "a", &view, &mut standbys, 3), None);
+    }
+
+    /// Review of #3259: a new ownership epoch re-seeds, even on the same
+    /// home (a cancelled move hands the replica back at a new epoch).
+    #[test]
+    fn a_new_epoch_on_the_same_home_reseeds() {
+        let spec = spec("");
+        let mut standbys = Standbys::default();
+        settle(&spec, "a", &three(), &mut standbys, 1).unwrap();
+        settle_at(&spec, "a", 1, &three(), &mut standbys, 2).unwrap();
+        let record = standbys.get(&db()).unwrap();
+        assert_eq!((record.generation, record.epoch), (2, 1));
+        assert_eq!(record.node, Some(node("b")));
+        assert!(
+            record
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("epoch 0 to 1"),
+            "{record:?}"
+        );
+    }
+
+    /// Q7: the record says whether its node has room for the app today,
+    /// and keeps saying so as that changes, without a re-seed.
+    #[test]
+    fn the_record_says_whether_the_standby_would_fit_today() {
+        let spec = spec("");
+        let mut standbys = Standbys::default();
+        settle(&spec, "a", &three(), &mut standbys, 1).unwrap();
+        assert!(standbys.get(&db()).unwrap().fits);
+        let mut full = three();
+        for candidate in full.candidates.values_mut() {
+            candidate.fits = false;
+        }
+        settle(&spec, "a", &full, &mut standbys, 2).unwrap();
+        let record = standbys.get(&db()).unwrap();
+        assert!(!record.fits);
+        assert_eq!(record.generation, 1);
+        assert_eq!(settle(&spec, "a", &full, &mut standbys, 3), None);
+    }
+
     #[test]
     fn a_cordoned_standby_keeps_its_copy() {
         let spec = spec("");
@@ -666,15 +865,45 @@ mod tests {
     }
 
     #[test]
-    fn a_replica_that_lands_on_its_standby_gets_a_new_one() {
+    fn a_replica_that_lands_on_its_standby_makes_its_old_home_the_standby() {
         let spec = spec("");
         let mut standbys = Standbys::default();
-        settle(&spec, "a", &three(), &mut standbys, 1).unwrap();
-        settle(&spec, "b", &three(), &mut standbys, 2).unwrap();
+        // c would win on name alone, after a: make a the busier, so only
+        // the old-home rule picks it.
+        let mut view = three();
+        view.held.insert(node("a"), 5);
+        settle(&spec, "a", &view, &mut standbys, 1).unwrap();
+        standbys
+            .apply(
+                &StandbyChange::Cut {
+                    app: db(),
+                    generation: 1,
+                    node: node("b"),
+                    cut: StandbyCut {
+                        name: "g1-1".into(),
+                        sequence: 1,
+                        taken_at_unix_ms: 1,
+                        recorded_at_unix_ms: 0,
+                        epoch: 0,
+                        bytes: 1,
+                    },
+                    at_unix_ms: 1,
+                },
+                &StandbyAdmission {
+                    has_standby: true,
+                    placed_on: Some(node("a")),
+                    epoch: 0,
+                },
+            )
+            .unwrap();
+        settle_at(&spec, "b", 1, &view, &mut standbys, 2).unwrap();
         let record = standbys.get(&db()).unwrap();
-        // The old home is the obvious place for it now.
         assert_eq!(record.node, Some(node("a")));
         assert_eq!(record.home, node("b"));
+        assert_eq!(
+            record.base.as_ref().map(|cut| cut.name.as_str()),
+            Some("g1-1")
+        );
         assert!(
             record
                 .reason
@@ -698,13 +927,19 @@ mod tests {
                     node: node("b"),
                     cut: StandbyCut {
                         name: "c1".into(),
+                        sequence: 1,
                         taken_at_unix_ms: 5,
+                        recorded_at_unix_ms: 0,
                         epoch: 0,
                         bytes: 1,
                     },
                     at_unix_ms: 6,
                 },
-                &StandbyAdmission { has_standby: true },
+                &StandbyAdmission {
+                    has_standby: true,
+                    placed_on: Some(node("a")),
+                    epoch: 0,
+                },
             )
             .unwrap();
         let record = standbys.get(&db()).cloned();
@@ -730,7 +965,7 @@ mod tests {
         let never = AppView {
             app: &db(),
             spec: Some(&plain),
-            home: Some(&node("a")),
+            home: Some((&node("a"), 0, 0)),
             record: None,
         };
         assert_eq!(next(never, &three(), 7), None);
