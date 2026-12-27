@@ -208,21 +208,66 @@ pub fn unpack_tree<R: Read>(reader: R, destination: &Path) -> io::Result<()> {
         }
         // Directories last, deepest first, as the crate's own `unpack`
         // does, so a read-only directory doesn't stop its contents landing.
-        if entry.header().entry_type() == tar::EntryType::Directory {
+        let kind = entry.header().entry_type();
+        if !matches!(
+            kind,
+            tar::EntryType::Regular
+                | tar::EntryType::Directory
+                | tar::EntryType::Symlink
+                | tar::EntryType::Link
+                | tar::EntryType::GNUSparse
+                | tar::EntryType::GNULongName
+                | tar::EntryType::GNULongLink
+                | tar::EntryType::XHeader
+        ) {
+            // The writer never makes devices or FIFOs; the crate would
+            // write either as an empty regular file.
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{}: an entry kind archives don't hold",
+                    String::from_utf8_lossy(&entry.path_bytes())
+                ),
+            ));
+        }
+        if kind == tar::EntryType::Directory {
             directories.push(entry);
         } else {
-            entry.unpack_in(destination)?;
+            unpack_one(&mut entry, destination)?;
         }
     }
     directories.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
     for mut directory in directories {
-        directory.unpack_in(destination)?;
+        unpack_one(&mut directory, destination)?;
     }
 
     if let Some(root) = root {
         apply_root(destination, &root, as_root)?;
     }
     Ok(())
+}
+
+/// Unpack one entry inside `destination`. The crate answers `Ok(false)` for
+/// an entry it skipped (a path with `..` in it, say); an archive we wrote
+/// never has one, so that's a damaged or hostile archive, not success.
+///
+/// The crate checks paths by name: it canonicalises each entry's parent
+/// and refuses one outside `destination`. That holds because nothing else
+/// writes `destination` while a restore fills it, so no name can change
+/// between the check and the write; descriptor-relative opens (`openat`)
+/// would hold without that.
+fn unpack_one<R: Read>(entry: &mut tar::Entry<'_, R>, destination: &Path) -> io::Result<()> {
+    if entry.unpack_in(destination)? {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{}: refused as outside the archive",
+                String::from_utf8_lossy(&entry.path_bytes())
+            ),
+        ))
+    }
 }
 
 fn apply_root(destination: &Path, root: &RootAttributes, as_root: bool) -> io::Result<()> {
@@ -454,6 +499,106 @@ mod tests {
             builder.into_inner().unwrap()
         };
         assert_eq!(stream(), stream());
+    }
+
+    /// A hand-made archive, `entries` as (path, kind, link target, data).
+    fn hostile(entries: &[(&str, tar::EntryType, Option<&str>, &[u8])]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (path, kind, target, data) in entries {
+            // Written header by header, so names the builder would refuse
+            // (`..`, absolute paths) still get in.
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*kind);
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            let name = &mut header.as_gnu_mut().unwrap().name;
+            name[..path.len()].copy_from_slice(path.as_bytes());
+            if let Some(target) = target {
+                header.set_link_name(target).unwrap();
+            }
+            header.set_cksum();
+            bytes.extend_from_slice(header.as_bytes());
+            bytes.extend_from_slice(data);
+            bytes.resize(bytes.len().div_ceil(512) * 512, 0);
+        }
+        bytes.extend_from_slice(&[0; 1024]);
+        bytes
+    }
+
+    fn refused(entries: &[(&str, tar::EntryType, Option<&str>, &[u8])]) -> tempfile::TempDir {
+        let out = tempfile::tempdir().unwrap();
+        let bytes = hostile(entries);
+        assert!(
+            unpack_tree(bytes.as_slice(), out.path()).is_err(),
+            "{entries:?} was accepted"
+        );
+        out
+    }
+
+    #[test]
+    fn a_dot_dot_path_is_an_error_not_a_skip() {
+        let parent = tempfile::tempdir().unwrap();
+        let destination = parent.path().join("restored");
+        std::fs::create_dir(&destination).unwrap();
+        let bytes = hostile(&[("../escaped", tar::EntryType::Regular, None, b"x")]);
+        assert!(unpack_tree(bytes.as_slice(), &destination).is_err());
+        assert!(!parent.path().join("escaped").exists());
+    }
+
+    #[test]
+    fn an_absolute_path_lands_inside_the_destination() {
+        let out = tempfile::tempdir().unwrap();
+        let bytes = hostile(&[("/etc/planted-by-test", tar::EntryType::Regular, None, b"x")]);
+        unpack_tree(bytes.as_slice(), out.path()).unwrap();
+        assert!(out.path().join("etc/planted-by-test").exists());
+        assert!(!Path::new("/etc/planted-by-test").exists());
+    }
+
+    #[test]
+    fn a_hard_link_to_outside_the_tree_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), b"s").unwrap();
+        let target = outside.path().join("secret");
+        let out = refused(&[(
+            "stolen",
+            tar::EntryType::Link,
+            Some(target.to_str().unwrap()),
+            b"",
+        )]);
+        assert!(!out.path().join("stolen").exists());
+        refused(&[("stolen", tar::EntryType::Link, Some("../../secret"), b"")]);
+    }
+
+    #[test]
+    fn device_and_fifo_entries_are_refused() {
+        refused(&[("dev", tar::EntryType::Char, None, b"")]);
+        refused(&[("disk", tar::EntryType::Block, None, b"")]);
+        let out = refused(&[("pipe", tar::EntryType::Fifo, None, b"")]);
+        assert!(!out.path().join("pipe").exists());
+    }
+
+    #[test]
+    fn a_duplicate_entry_is_refused() {
+        refused(&[
+            ("twice", tar::EntryType::Regular, None, b"first"),
+            ("twice", tar::EntryType::Regular, None, b"second"),
+        ]);
+    }
+
+    #[test]
+    fn a_directory_entry_over_a_symlink_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        let out = refused(&[
+            (
+                "d",
+                tar::EntryType::Symlink,
+                Some(outside.path().to_str().unwrap()),
+                b"",
+            ),
+            ("d", tar::EntryType::Directory, None, b""),
+        ]);
+        assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+        drop(out);
     }
 
     #[test]

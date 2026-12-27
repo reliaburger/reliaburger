@@ -58,7 +58,7 @@ pub struct SnapshotUploader {
     /// This node's name: archives from different nodes never share a key.
     node: String,
     /// The master key and cluster identity every archive is sealed with.
-    seal: ArchiveSeal,
+    seal: Arc<ArchiveSeal>,
     part_bytes: usize,
     /// Deadline for each stage (spooling, uploading) of one export.
     stage_timeout: Duration,
@@ -81,7 +81,7 @@ impl SnapshotUploader {
         upload_url: &str,
         node: &str,
         stage_timeout: Duration,
-        seal: ArchiveSeal,
+        seal: Arc<ArchiveSeal>,
     ) -> Result<Self, String> {
         let parsed = url::Url::parse(upload_url)
             .map_err(|e| format!("invalid upload_url {upload_url}: {e}"))?;
@@ -388,9 +388,9 @@ async fn export_snapshot(
     let read_space = uploader.spool_space;
     let deadline = std::time::Instant::now() + uploader.stage_timeout;
     let archive_cancel = cancel.clone();
-    let seal = uploader.seal.clone();
+    let seal = Arc::clone(&uploader.seal);
     let salt = crate::grill::archive::archive_salt(
-        &seal.cluster,
+        seal.cluster(),
         &uploader.node,
         &meta.namespace,
         &meta.app,
@@ -460,9 +460,9 @@ async fn publish_spooled(
     let stats = upload_archive(uploader, &archive, spooled, cancel).await?;
 
     let manifest_key = uploader.manifest_key(meta, &spooled.sha256);
-    let manifest = ArchiveManifest {
+    let mut manifest = ArchiveManifest {
         schema: MANIFEST_SCHEMA,
-        cluster: uploader.seal.cluster.clone(),
+        cluster: uploader.seal.cluster().to_string(),
         written_by: env!("CARGO_PKG_VERSION").to_string(),
         node: uploader.node.clone(),
         namespace: meta.namespace.clone(),
@@ -478,7 +478,10 @@ async fn publish_spooled(
         archive: archive.to_string(),
         sha256: spooled.sha256.clone(),
         archive_bytes: spooled.bytes,
+        authentication: String::new(),
     };
+    crate::grill::archive::authenticate_manifest(&mut manifest, &uploader.seal)
+        .map_err(|e| format!("manifest authentication: {e}"))?;
     let body = serde_json::to_vec_pretty(&manifest).map_err(|e| format!("manifest: {e}"))?;
     let put = uploader.store.put(&manifest_key, PutPayload::from(body));
     tokio::select! {
@@ -826,7 +829,7 @@ pub async fn run_snapshot_loop(
     volumes_dir: PathBuf,
     config: SnapshotsSection,
     node: String,
-    seal: Option<ArchiveSeal>,
+    seal: Option<Arc<ArchiveSeal>>,
     shutdown: CancellationToken,
 ) {
     let uploader = match (&config.upload_url, seal) {
@@ -1106,11 +1109,10 @@ mod tests {
     }
 
     /// The master key and cluster every test archive is sealed with.
-    pub(crate) fn test_seal() -> ArchiveSeal {
-        ArchiveSeal {
-            master_key: [7; 32],
-            cluster: "sha256:test-cluster".to_string(),
-        }
+    const TEST_CLUSTER: &str = "sha256:test-cluster";
+
+    pub(crate) fn test_seal() -> Arc<ArchiveSeal> {
+        Arc::new(ArchiveSeal::new([7; 32], TEST_CLUSTER.to_string()))
     }
 
     /// A sealed archive's tar stream.
@@ -1118,8 +1120,9 @@ mod tests {
         let seal = test_seal();
         let opener = crate::grill::archive::seal::OpenReader::new(
             archive,
-            &seal.master_key,
-            Some(&seal.cluster),
+            &[7; 32],
+            Some(seal.cluster()),
+            None,
         )
         .unwrap();
         let mut raw = Vec::new();
@@ -2262,16 +2265,75 @@ mod tests {
         secs: u64,
         content: &[u8],
     ) -> String {
+        export_app(store, "db", node, secs, content).await
+    }
+
+    async fn export_app(
+        store: &Arc<dyn ObjectStore>,
+        app: &str,
+        node: &str,
+        secs: u64,
+        content: &[u8],
+    ) -> String {
         let volumes_dir = tempfile::tempdir().unwrap();
-        let snapshot = meta("db", "/data", &secs.to_string(), secs);
+        let snapshot = meta(app, "/data", &secs.to_string(), secs);
         fake_snapshot(volumes_dir.path(), &snapshot, content);
         let uploader = store_uploader(store.clone(), "memory:///shared", node);
         let report = tick(volumes_dir.path(), 7, Some(&uploader)).await;
         assert_eq!(report.uploaded, 1, "{:?}", report.errors);
         let listed = SnapshotManager::new(volumes_dir.path())
-            .list("default", "db")
+            .list("default", app)
             .unwrap();
         listed[0].exports[0].manifest.clone()
+    }
+
+    async fn get_json(store: &Arc<dyn ObjectStore>, key: &str) -> serde_json::Value {
+        let key = object_store::path::Path::from(key);
+        serde_json::from_slice(&store.get(&key).await.unwrap().bytes().await.unwrap()).unwrap()
+    }
+
+    async fn put_json(store: &Arc<dyn ObjectStore>, key: &str, json: &serde_json::Value) {
+        let key = object_store::path::Path::from(key);
+        store
+            .put(&key, PutPayload::from(serde_json::to_vec(json).unwrap()))
+            .await
+            .unwrap();
+    }
+
+    async fn get_bytes(store: &Arc<dyn ObjectStore>, key: &str) -> Vec<u8> {
+        let key = object_store::path::Path::from(key);
+        store
+            .get(&key)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    /// Put `bytes` beside `manifest_key`'s archive under their own digest's
+    /// name, and point the manifest at them, as someone with write access
+    /// to the bucket (and no key) can.
+    async fn point_manifest_at(store: &Arc<dyn ObjectStore>, manifest_key: &str, bytes: Vec<u8>) {
+        let mut json = get_json(store, manifest_key).await;
+        let sha256 = hex::encode(Sha256::digest(&bytes));
+        let directory = manifest_key.rsplit_once("/manifests/").unwrap().0;
+        let archive = format!(
+            "{directory}/archives/{}",
+            crate::grill::archive::archive_file_name(&sha256)
+        );
+        json["archive"] = archive.clone().into();
+        json["sha256"] = sha256.into();
+        json["archive_bytes"] = bytes.len().into();
+        store
+            .put(
+                &object_store::path::Path::from(archive.as_str()),
+                PutPayload::from(bytes),
+            )
+            .await
+            .unwrap();
+        put_json(store, manifest_key, &json).await;
     }
 
     fn read_back(store: &Arc<dyn ObjectStore>) -> ArchiveStore {
@@ -2281,7 +2343,7 @@ mod tests {
     async fn restore_code(
         store: &Arc<dyn ObjectStore>,
         manifest: &str,
-        seal: &ArchiveSeal,
+        seal: &Arc<ArchiveSeal>,
     ) -> (&'static str, String) {
         let out = tempfile::tempdir().unwrap();
         let destination = out.path().join("restored");
@@ -2367,7 +2429,7 @@ mod tests {
         let listed = read_back(&store).list("default", "db").await.unwrap();
         let manifest = listed[0].manifest.as_ref().unwrap();
         assert_eq!(manifest.schema, 2);
-        assert_eq!(manifest.cluster, test_seal().cluster);
+        assert_eq!(manifest.cluster, TEST_CLUSTER);
         assert_eq!(manifest.written_by, env!("CARGO_PKG_VERSION"));
         assert_eq!(
             manifest.volume.backend,
@@ -2429,10 +2491,7 @@ mod tests {
     async fn an_archive_sealed_under_another_key_fails_restore_as_wrong_key() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let manifest = export_one(&store, "node-a", 1000, b"secret rows").await;
-        let other_key = ArchiveSeal {
-            master_key: [9; 32],
-            ..test_seal()
-        };
+        let other_key = Arc::new(ArchiveSeal::new([9; 32], TEST_CLUSTER.to_string()));
         let (code, message) = restore_code(&store, &manifest, &other_key).await;
         assert_eq!(code, "wrong_key", "{message}");
         assert!(message.contains("another master key"), "{message}");
@@ -2442,10 +2501,10 @@ mod tests {
     async fn an_archive_from_another_cluster_fails_restore_as_other_cluster() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let manifest = export_one(&store, "node-a", 1000, b"rows").await;
-        let elsewhere = ArchiveSeal {
-            cluster: "sha256:another-cluster".to_string(),
-            ..test_seal()
-        };
+        let elsewhere = Arc::new(ArchiveSeal::new(
+            [7; 32],
+            "sha256:another-cluster".to_string(),
+        ));
         let (code, message) = restore_code(&store, &manifest, &elsewhere).await;
         assert_eq!(code, "other_cluster", "{message}");
         assert!(message.contains("sha256:test-cluster"), "{message}");
@@ -2466,10 +2525,10 @@ mod tests {
             .put(&key, PutPayload::from(serde_json::to_vec(&json).unwrap()))
             .await
             .unwrap();
-        let elsewhere = ArchiveSeal {
-            cluster: "sha256:another-cluster".to_string(),
-            ..test_seal()
-        };
+        let elsewhere = Arc::new(ArchiveSeal::new(
+            [7; 32],
+            "sha256:another-cluster".to_string(),
+        ));
         let (code, message) = restore_code(&store, &manifest_key, &elsewhere).await;
         assert_eq!(code, "other_cluster", "{message}");
     }
@@ -2496,6 +2555,103 @@ mod tests {
         assert_eq!(code, "manifest_unreadable", "{message}");
         assert!(message.contains(key.as_ref()), "{message}");
         assert!(message.contains("written before 0.4.2"), "{message}");
+    }
+
+    /// #3257 review: someone with write access to the bucket points one
+    /// app's manifest at another app's archive. The victim's data must not
+    /// unpack as the attacker's volume.
+    #[tokio::test]
+    async fn one_app_manifest_pointed_at_another_app_archive_is_refused() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let victim = export_app(&store, "db", "node-a", 1000, b"victim rows").await;
+        let attacker = export_app(&store, "web", "node-a", 1000, b"web").await;
+        let victim_json = get_json(&store, &victim).await;
+        let bytes = get_bytes(&store, victim_json["archive"].as_str().unwrap()).await;
+        point_manifest_at(&store, &attacker, bytes).await;
+
+        let (code, message) = restore_code(&store, &attacker, &test_seal()).await;
+        assert_eq!(code, "manifest_mismatch", "{message}");
+        assert!(message.contains("another snapshot"), "{message}");
+    }
+
+    /// An older snapshot's archive served under a newer manifest would roll
+    /// the volume back while everything said "newest".
+    #[tokio::test]
+    async fn an_older_snapshot_archive_under_a_newer_manifest_is_refused() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let old = export_one(&store, "node-a", 1000, b"old rows").await;
+        let new = export_one(&store, "node-a", 2000, b"new rows").await;
+        let old_json = get_json(&store, &old).await;
+        let bytes = get_bytes(&store, old_json["archive"].as_str().unwrap()).await;
+        point_manifest_at(&store, &new, bytes).await;
+
+        let (code, message) = restore_code(&store, &new, &test_seal()).await;
+        assert_eq!(code, "manifest_mismatch", "{message}");
+    }
+
+    /// The fields the salt doesn't cover (the volume's owner, size and
+    /// backend among them) are covered by the manifest's authentication.
+    #[tokio::test]
+    async fn a_manifest_with_an_edited_field_is_refused() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, b"rows").await;
+        let mut json = get_json(&store, &manifest).await;
+        json["volume"]["owner"] = serde_json::json!({"uid": 0, "gid": 0});
+        put_json(&store, &manifest, &json).await;
+
+        let (code, message) = restore_code(&store, &manifest, &test_seal()).await;
+        assert_eq!(code, "manifest_mismatch", "{message}");
+        assert!(message.contains("authentication"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_manifest_filed_under_another_app_is_refused() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, b"rows").await;
+        let moved = manifest.replace("/db/", "/web/");
+        put_json(&store, &moved, &get_json(&store, &manifest).await).await;
+
+        let (code, message) = restore_code(&store, &moved, &test_seal()).await;
+        assert_eq!(code, "manifest_mismatch", "{message}");
+        let listed = read_back(&store).list("default", "web").await.unwrap();
+        assert_eq!(
+            listed[0].manifest.as_ref().unwrap_err().code(),
+            "manifest_mismatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_manifest_is_unreadable() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, b"rows").await;
+        let mut json = get_json(&store, &manifest).await;
+        json["padding"] = "x".repeat(70 * 1024).into();
+        put_json(&store, &manifest, &json).await;
+        let (code, message) = restore_code(&store, &manifest, &test_seal()).await;
+        assert_eq!(code, "manifest_unreadable", "{message}");
+    }
+
+    /// The chunk tags are the last line: even with the manifest's digest,
+    /// size, name and authentication all made to match a tampered archive
+    /// (which takes the master key), the restore fails as corrupted and
+    /// leaves nothing behind.
+    #[tokio::test]
+    async fn a_tampered_chunk_with_everything_else_fixed_up_fails_as_corrupted() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, &incompressible(300_000)).await;
+        let json = get_json(&store, &manifest).await;
+        let mut bytes = get_bytes(&store, json["archive"].as_str().unwrap()).await;
+        let in_a_chunk = bytes.len() - 1000;
+        bytes[in_a_chunk] ^= 0x10;
+        point_manifest_at(&store, &manifest, bytes).await;
+        let mut fixed: crate::grill::archive::ArchiveManifest =
+            serde_json::from_value(get_json(&store, &manifest).await).unwrap();
+        crate::grill::archive::authenticate_manifest(&mut fixed, &test_seal()).unwrap();
+        put_json(&store, &manifest, &serde_json::to_value(&fixed).unwrap()).await;
+
+        let (code, message) = restore_code(&store, &manifest, &test_seal()).await;
+        assert_eq!(code, "corrupted", "{message}");
+        assert!(message.contains("fails authentication"), "{message}");
     }
 
     #[tokio::test]
@@ -2609,10 +2765,7 @@ mod tests {
         assert_eq!(std::fs::read(staging.join("keep")).unwrap(), b"mine");
 
         std::fs::remove_file(staging.join("keep")).unwrap();
-        let other_key = ArchiveSeal {
-            master_key: [9; 32],
-            ..test_seal()
-        };
+        let other_key = Arc::new(ArchiveSeal::new([9; 32], TEST_CLUSTER.to_string()));
         let error = read_back(&store)
             .restore_into_staging(&manifest, &other_key, &staging, &db_data(), progress)
             .await

@@ -951,7 +951,10 @@ cancelled with the reader's `code` on the record (`relish move status -o
 json` shows it as `restore.failure`), leaving the app's volumes as they were:
 a manifest it can't read, including one from 0.4.1 or earlier, whose archive
 isn't sealed (`manifest_unreadable`), or one that's gone (`manifest_missing`);
-an archive of another app or volume (`other_volume`); an archive another
+a manifest that doesn't match its archive or its place in the store, or whose
+authentication doesn't hold under the master key, as when someone with write
+access to the bucket edited it (`manifest_mismatch`); an archive of another
+app or volume (`other_volume`); an archive another
 cluster wrote (`other_cluster`); a missing archive (`archive_missing`); one
 shorter than its manifest says (`truncated`); one whose bytes don't match its
 digest or whose seal doesn't hold (`corrupted`); one sealed under another

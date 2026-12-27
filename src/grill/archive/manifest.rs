@@ -76,6 +76,21 @@ pub struct ArchiveManifest {
     /// Hex SHA-256 of the archive's bytes, as stored.
     pub sha256: String,
     pub archive_bytes: u64,
+    /// Hex HMAC-SHA-256 of the rest of the manifest
+    /// ([`canonical_bytes`]), under a key derived from the master key and
+    /// the archive's salt ([`super::authenticate_manifest`]). Listing
+    /// can't check it; a restore does before it trusts any field.
+    pub authentication: String,
+}
+
+/// The bytes a manifest's authentication covers: the manifest as JSON with
+/// `authentication` empty. Field order is the struct's, so a reader that
+/// parsed it gets the same bytes back.
+pub fn canonical_bytes(manifest: &ArchiveManifest) -> Vec<u8> {
+    let mut unsigned = manifest.clone();
+    unsigned.authentication = String::new();
+    // Serialising plain strings, numbers and enums can't fail.
+    serde_json::to_vec(&unsigned).unwrap_or_default()
 }
 
 /// Why a manifest can't be used.
@@ -160,6 +175,7 @@ pub(crate) mod tests {
             ),
             sha256,
             archive_bytes: 123,
+            authentication: "00".repeat(32),
         }
     }
 

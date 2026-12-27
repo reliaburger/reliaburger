@@ -1207,11 +1207,14 @@ async fn run_volume_writer(layout: &VolumeLayout) {
 
 /// What the fixture's archives are sealed with (#2115): fixed, so the
 /// check after the power cut opens what the sweeper sealed before it.
-fn archive_seal() -> reliaburger::grill::archive::ArchiveSeal {
-    reliaburger::grill::archive::ArchiveSeal {
-        master_key: [0x42; 32],
-        cluster: "sha256:power-cut-fixture".to_string(),
-    }
+const ARCHIVE_KEY: [u8; 32] = [0x42; 32];
+const ARCHIVE_CLUSTER: &str = "sha256:power-cut-fixture";
+
+fn archive_seal() -> std::sync::Arc<reliaburger::grill::archive::ArchiveSeal> {
+    std::sync::Arc::new(reliaburger::grill::archive::ArchiveSeal::new(
+        ARCHIVE_KEY,
+        ARCHIVE_CLUSTER.to_string(),
+    ))
 }
 
 /// Run Bun's snapshot sweep over and over, acknowledging each export once
@@ -1308,11 +1311,11 @@ fn volume_ledgers(layout: &VolumeLayout) -> (u64, Vec<AcknowledgedExport>, Vec<S
 /// order, so they must run from 0 without a gap.
 fn archived_records(path: &Path) -> u64 {
     let file = std::fs::File::open(path).unwrap();
-    let seal = archive_seal();
     let opened = reliaburger::grill::archive::seal::OpenReader::new(
         file,
-        &seal.master_key,
-        Some(&seal.cluster),
+        &ARCHIVE_KEY,
+        Some(ARCHIVE_CLUSTER),
+        None,
     )
     .unwrap_or_else(|error| panic!("{} is torn: {error}", path.display()));
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(opened));

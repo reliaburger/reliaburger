@@ -150,8 +150,12 @@ fn ready(
     if certificate.sealed_key.hkdf_info != CERTIFICATE_KEY_WRAP_INFO {
         return Err("the key was not sealed as an ACME certificate key".to_string());
     }
-    let key = crate::sesame::crypto::unwrap_key(wrapping_key, &certificate.sealed_key)
-        .map_err(|error| format!("unsealing the key: {error}"))?;
+    let key = crate::sesame::crypto::unwrap_key(
+        wrapping_key,
+        &certificate.sealed_key,
+        CERTIFICATE_KEY_WRAP_INFO,
+    )
+    .map_err(|error| format!("unsealing the key: {error}"))?;
     let chain: Vec<CertificateDer<'static>> = parse_pem_certificates(&certificate.chain_pem)?
         .into_iter()
         .map(CertificateDer::from)

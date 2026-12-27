@@ -5837,24 +5837,30 @@ pub async fn snapshot_list(
 
 /// One row of `relish snapshot list --from`: an archive in the object
 /// store, or a manifest there that can't be read, and why.
+///
+/// Every string here came from the bucket, which anyone with write access
+/// to it controls, and `list` reads manifests without a key, so nothing in
+/// a row is authenticated. In JSON each string travels as an `untrusted`
+/// object (origin `archive_manifest`), cleaned of control characters, as
+/// an agent reads a workload's logs.
 #[derive(Debug, serde::Serialize)]
 struct ArchiveListing {
     /// The manifest's object key: what a restore names.
-    manifest: String,
+    manifest: crate::relish::agent::untrusted::Untrusted,
     #[serde(skip_serializing_if = "Option::is_none")]
     created_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    node: Option<String>,
+    node: Option<crate::relish::agent::untrusted::Untrusted>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    volume_path: Option<String>,
+    volume_path: Option<crate::relish::agent::untrusted::Untrusted>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    snapshot: Option<String>,
+    snapshot: Option<crate::relish::agent::untrusted::Untrusted>,
     #[serde(skip_serializing_if = "Option::is_none")]
     archive_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    cluster: Option<String>,
+    cluster: Option<crate::relish::agent::untrusted::Untrusted>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    written_by: Option<String>,
+    written_by: Option<crate::relish::agent::untrusted::Untrusted>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<ArchiveListingError>,
 }
@@ -5862,7 +5868,19 @@ struct ArchiveListing {
 #[derive(Debug, serde::Serialize)]
 struct ArchiveListingError {
     code: &'static str,
-    message: String,
+    /// The reason, which can quote the manifest (a field name serde didn't
+    /// expect, say).
+    message: crate::relish::agent::untrusted::Untrusted,
+}
+
+fn from_bucket(text: &str) -> crate::relish::agent::untrusted::Untrusted {
+    use crate::relish::agent::untrusted::{Origin, Untrusted};
+    Untrusted::new(Origin::ArchiveManifest, [text])
+}
+
+/// An [`Untrusted`]'s cleaned text, for a table.
+fn cleaned(text: &crate::relish::agent::untrusted::Untrusted) -> String {
+    text.lines().join(" ")
 }
 
 /// List the archives an object store holds for `namespace/app`, from every
@@ -5879,12 +5897,12 @@ pub async fn snapshot_list_from(
     let listed = store
         .list(namespace, app)
         .await
-        .map_err(|e| RelishError::Recovery(e.to_string()))?;
+        .map_err(|e| RelishError::Recovery(cleaned(&from_bucket(&e.to_string()))))?;
     let rows: Vec<ArchiveListing> = listed
         .into_iter()
         .map(|listed| match listed.manifest {
             Ok(manifest) => ArchiveListing {
-                manifest: listed.manifest_key,
+                manifest: from_bucket(&listed.manifest_key),
                 created_at: rfc3339(
                     manifest
                         .created_at
@@ -5892,16 +5910,16 @@ pub async fn snapshot_list_from(
                         .unwrap_or_default()
                         .as_secs(),
                 ),
-                node: Some(manifest.node),
-                volume_path: Some(manifest.volume_path),
-                snapshot: Some(manifest.snapshot),
+                node: Some(from_bucket(&manifest.node)),
+                volume_path: Some(from_bucket(&manifest.volume_path)),
+                snapshot: Some(from_bucket(&manifest.snapshot)),
                 archive_bytes: Some(manifest.archive_bytes),
-                cluster: Some(manifest.cluster),
-                written_by: Some(manifest.written_by),
+                cluster: Some(from_bucket(&manifest.cluster)),
+                written_by: Some(from_bucket(&manifest.written_by)),
                 error: None,
             },
             Err(e) => ArchiveListing {
-                manifest: listed.manifest_key,
+                manifest: from_bucket(&listed.manifest_key),
                 created_at: None,
                 node: None,
                 volume_path: None,
@@ -5911,7 +5929,7 @@ pub async fn snapshot_list_from(
                 written_by: None,
                 error: Some(ArchiveListingError {
                     code: e.code(),
-                    message: e.to_string(),
+                    message: from_bucket(&e.to_string()),
                 }),
             },
         })
@@ -5937,18 +5955,21 @@ pub async fn snapshot_list_from(
         "{:<20} {:<12} {:<12} {:<16} {:>12}  MANIFEST",
         "TAKEN (UTC)", "NODE", "VOLUME", "SNAPSHOT", "SIZE"
     );
+    let text = |field: &Option<crate::relish::agent::untrusted::Untrusted>| {
+        field.as_ref().map_or("-".to_string(), cleaned)
+    };
     for row in &rows {
         match &row.error {
             None => println!(
                 "{:<20} {:<12} {:<12} {:<16} {:>12}  {}",
                 row.created_at.as_deref().unwrap_or("-"),
-                row.node.as_deref().unwrap_or("-"),
-                row.volume_path.as_deref().unwrap_or("-"),
-                row.snapshot.as_deref().unwrap_or("-"),
+                text(&row.node),
+                text(&row.volume_path),
+                text(&row.snapshot),
                 row.archive_bytes.unwrap_or(0),
-                row.manifest,
+                cleaned(&row.manifest),
             ),
-            Some(error) => println!("unreadable: {}", error.message),
+            Some(error) => println!("unreadable: {}", cleaned(&error.message)),
         }
     }
     Ok(())

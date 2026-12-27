@@ -2824,5 +2824,17 @@
     "function": "a_restarted_agent_adopts_a_live_host_app_bound_to_its_namespace",
     "binary": "reliaburger::ebpf",
     "test": "a_restarted_agent_adopts_a_live_host_app_bound_to_its_namespace"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_restore_puts_an_archive_back_on_the_other_node_of_two",
+    "binary": "reliaburger::placement",
+    "test": "a_restore_puts_an_archive_back_on_the_other_node_of_two"
+  },
+  {
+    "source": "src/cluster/move_guard.rs",
+    "function": "btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes",
+    "binary": "reliaburger",
+    "test": "cluster::move_guard::tests::btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes"
   }
 ]

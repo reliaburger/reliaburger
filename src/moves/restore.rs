@@ -14,7 +14,7 @@
 //! and which archive failures are worth another try.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::grill::archive::{ArchiveError, ArchiveSeal};
 
@@ -23,8 +23,8 @@ pub const NO_MASTER_KEY: &str = "no_master_key";
 
 // A std mutex: every use is a short synchronous read or write, never held
 // across an `.await`, as `serving`'s registries are.
-fn seals() -> MutexGuard<'static, BTreeMap<String, ArchiveSeal>> {
-    static SEALS: OnceLock<Mutex<BTreeMap<String, ArchiveSeal>>> = OnceLock::new();
+fn seals() -> MutexGuard<'static, BTreeMap<String, Arc<ArchiveSeal>>> {
+    static SEALS: OnceLock<Mutex<BTreeMap<String, Arc<ArchiveSeal>>>> = OnceLock::new();
     // A poisoned lock only means a panic elsewhere while holding it; the
     // map itself is still whole.
     SEALS
@@ -36,7 +36,7 @@ fn seals() -> MutexGuard<'static, BTreeMap<String, ArchiveSeal>> {
 /// Register the seal `node` opens archives with, or forget it with `None`.
 /// Keyed by node name, so the nodes of an in-process test cluster each
 /// have their own.
-pub fn set_archive_seal(node: &str, seal: Option<ArchiveSeal>) {
+pub fn set_archive_seal(node: &str, seal: Option<Arc<ArchiveSeal>>) {
     match seal {
         Some(seal) => {
             seals().insert(node.to_string(), seal);
@@ -48,7 +48,7 @@ pub fn set_archive_seal(node: &str, seal: Option<ArchiveSeal>) {
 }
 
 /// The seal `node` opens archives with, if it has the master key.
-pub fn archive_seal(node: &str) -> Option<ArchiveSeal> {
+pub fn archive_seal(node: &str) -> Option<Arc<ArchiveSeal>> {
     seals().get(node).cloned()
 }
 
@@ -110,10 +110,7 @@ mod tests {
 
     #[test]
     fn each_node_has_its_own_seal() {
-        let seal = ArchiveSeal {
-            master_key: [1; 32],
-            cluster: "sha256:aa".into(),
-        };
+        let seal = Arc::new(ArchiveSeal::new([1; 32], "sha256:aa".into()));
         set_archive_seal("restore-test-a", Some(seal));
         assert!(archive_seal("restore-test-a").is_some());
         assert!(archive_seal("restore-test-b").is_none());

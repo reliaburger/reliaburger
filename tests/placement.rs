@@ -1613,7 +1613,7 @@ async fn a_cold_move_carries_a_volume_and_its_data_to_another_node() {
 async fn export_archive(
     store: &std::path::Path,
     node: &str,
-    seal: &reliaburger::grill::archive::ArchiveSeal,
+    seal: &std::sync::Arc<reliaburger::grill::archive::ArchiveSeal>,
     files: &[(&str, &[u8])],
 ) -> String {
     let source = tempfile::tempdir().unwrap();
@@ -1675,10 +1675,10 @@ async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
     .await;
     assert!(ready, "no leader elected");
     tokio::time::sleep(Duration::from_secs(3)).await;
-    let seal = reliaburger::grill::archive::ArchiveSeal {
-        master_key: [5; 32],
-        cluster: "sha256:restore-cluster-test".into(),
-    };
+    let seal = std::sync::Arc::new(reliaburger::grill::archive::ArchiveSeal::new(
+        [5; 32],
+        "sha256:restore-cluster-test".into(),
+    ));
     for node in ["r1", "r2"] {
         reliaburger::moves::restore::set_archive_seal(node, Some(seal.clone()));
     }

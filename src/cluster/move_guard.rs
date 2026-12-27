@@ -860,7 +860,7 @@ impl MoveGuard {
 async fn restore_volumes(
     volumes_dir: PathBuf,
     order: MoveOrder,
-    seal: crate::grill::archive::ArchiveSeal,
+    seal: Arc<crate::grill::archive::ArchiveSeal>,
     written: Arc<std::sync::atomic::AtomicU64>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), ImportFailure> {
@@ -1524,16 +1524,21 @@ fn observed(statuses: &[InstanceStatus], moves: &NodeMoves) -> Vec<Observed> {
 mod tests {
     use super::*;
 
-    fn restore_seal() -> crate::grill::archive::ArchiveSeal {
-        crate::grill::archive::ArchiveSeal {
-            master_key: [7; 32],
-            cluster: "sha256:restore-test".into(),
-        }
+    fn restore_seal() -> Arc<crate::grill::archive::ArchiveSeal> {
+        Arc::new(crate::grill::archive::ArchiveSeal::new(
+            [7; 32],
+            "sha256:restore-test".into(),
+        ))
     }
 
     /// Export one snapshot of `default/db`'s `/data` holding `files`, as
     /// node `a` would, into the `file://` store at `store`; its manifest key.
     async fn exported(store: &Path, files: &[(&str, &[u8])]) -> String {
+        exported_to(&format!("file://{}", store.display()), files).await
+    }
+
+    /// [`exported`], to any store URL.
+    async fn exported_to(url: &str, files: &[(&str, &[u8])]) -> String {
         let source = tempfile::tempdir().unwrap();
         let meta = crate::grill::snapshot::SnapshotMeta {
             schema: crate::grill::snapshot::SNAPSHOT_META_SCHEMA,
@@ -1553,7 +1558,7 @@ mod tests {
         }
         snapshots.write_meta(&dir, &meta).unwrap();
         let uploader = crate::bun::snapshot_worker::SnapshotUploader::from_url(
-            &format!("file://{}", store.display()),
+            url,
             "a",
             std::time::Duration::from_secs(60),
             restore_seal(),
@@ -1574,6 +1579,10 @@ mod tests {
     }
 
     fn restore_order(store: &Path, manifest: &str) -> MoveOrder {
+        restore_order_from(&format!("file://{}", store.display()), manifest)
+    }
+
+    fn restore_order_from(from: &str, manifest: &str) -> MoveOrder {
         MoveOrder {
             id: crate::moves::MoveId(3),
             replica: Replica {
@@ -1586,7 +1595,7 @@ mod tests {
             peer: Some(NodeId("a".into())),
             sized: false,
             restore: Some(crate::moves::RestoreSource {
-                from: format!("file://{}", store.display()),
+                from: from.to_string(),
                 archives: vec![crate::moves::RestoreArchive {
                     volume: "/data".into(),
                     manifest: manifest.to_string(),
@@ -1600,7 +1609,7 @@ mod tests {
     async fn run_restore(
         volumes: &Path,
         order: &MoveOrder,
-        seal: crate::grill::archive::ArchiveSeal,
+        seal: Arc<crate::grill::archive::ArchiveSeal>,
     ) -> Result<(), ImportFailure> {
         restore_volumes(
             volumes.to_path_buf(),
@@ -1770,6 +1779,41 @@ mod tests {
         }
     }
 
+    /// #2115: a restore end to end through S3: the snapshot schedule's
+    /// export to a bucket, and a target that downloads, checks and unpacks
+    /// it into staging, switched in. The bucket is a throwaway local
+    /// SeaweedFS one unless `RELIABURGER_TEST_S3_URL` names a real one.
+    #[tokio::test]
+    #[ignore = "needs an S3 server, which make test-s3 starts (or a real bucket in RELIABURGER_TEST_S3_URL); run with make test-s3"]
+    async fn a_restore_round_trips_through_real_s3() {
+        let Ok(base) = std::env::var("RELIABURGER_TEST_S3_URL") else {
+            panic!("run this suite with make test-s3, which sets RELIABURGER_TEST_S3_URL");
+        };
+        let run = format!(
+            "{}/restore-{:032x}",
+            base.trim_end_matches('/'),
+            rand::random::<u128>()
+        );
+        let content: Vec<u8> = (0..6 * 1024 * 1024u32)
+            .map(|i| (i * 7 % 251) as u8)
+            .collect();
+        let manifest = exported_to(&run, &[("rows", &content)]).await;
+        let volumes = tempfile::tempdir().unwrap();
+        let order = restore_order_from(&run, &manifest);
+        run_restore(volumes.path(), &order, restore_seal())
+            .await
+            .unwrap();
+        let live = crate::grill::volume::managed_host_path(
+            volumes.path(),
+            "default",
+            "db",
+            Path::new("/data"),
+        )
+        .unwrap();
+        assert!(switch_volume(&live, order.id).unwrap());
+        assert_eq!(std::fs::read(live.join("rows")).unwrap(), content);
+    }
+
     /// #2115: an archive the target can't open ends the restore with the
     /// reader's code, leaving no staged copy that could be switched in; a
     /// store that doesn't answer is tried again.
@@ -1779,18 +1823,18 @@ mod tests {
         let manifest = exported(store.path(), &[("rows", b"x")]).await;
         let volumes = tempfile::tempdir().unwrap();
         let order = restore_order(store.path(), &manifest);
-        let other_key = crate::grill::archive::ArchiveSeal {
-            master_key: [8; 32],
-            ..restore_seal()
-        };
+        let other_key = Arc::new(crate::grill::archive::ArchiveSeal::new(
+            [8; 32],
+            "sha256:restore-test".into(),
+        ));
         match run_restore(volumes.path(), &order, other_key).await {
             Err(ImportFailure::Archive { code, .. }) => assert_eq!(code, "wrong_key"),
             other => panic!("expected wrong_key: {other:?}"),
         }
-        let other_cluster = crate::grill::archive::ArchiveSeal {
-            cluster: "sha256:elsewhere".into(),
-            ..restore_seal()
-        };
+        let other_cluster = Arc::new(crate::grill::archive::ArchiveSeal::new(
+            [7; 32],
+            "sha256:elsewhere".into(),
+        ));
         match run_restore(volumes.path(), &order, other_cluster).await {
             Err(ImportFailure::Archive { code, .. }) => assert_eq!(code, "other_cluster"),
             other => panic!("expected other_cluster: {other:?}"),
