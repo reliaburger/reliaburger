@@ -1,0 +1,211 @@
+# When a Node Dies
+
+<!-- Draft: written PR by PR through 0.4.2 (#2114). This PR adds the opening
+and the writer lease; the standby copy, failover, restore and rehearsals
+follow with their groups. -->
+
+The PostgreSQL on node-3 was doing fine until somebody tripped over node-3's
+power lead. Now what?
+
+Until 0.4.2 the answer was "wait". The scheduler kept the app placed on
+node-3, because that's where its data was, and `relish wtf` called it
+critical until node-3 came back. Chapter 20 took the planned half of the
+problem away: a drain carries a volume to another node before you switch the
+first one off. But nobody drains a node before a power cut.
+
+So 0.4.2 keeps a second copy. A standby node holds a recent copy of the
+volume, a few minutes old at most, and when the home node dies the app starts
+there. You lose the writes since the last copy, and you said in advance how
+many minutes of them you could afford to lose.
+
+That's the easy part. The hard part is the question Kubernetes answers with a
+human: how do you know node-3 is really gone?
+
+## The node that isn't dead
+
+From the leader's seat, a powered-off node and a node behind a broken switch
+look exactly the same. Gossip stops hearing from both. One of them is
+harmless. The other is still running PostgreSQL, and any client on its side
+of the break is still writing to it. Start a second PostgreSQL on the
+standby, and you have two databases accepting writes that will never be
+reconciled. That's split brain, and it's the one failure a standby must
+never cause, since the whole point was to *lose less* data.
+
+It gets worse. Bun runs the gossip. If Bun crashes on node-3, gossip says
+node-3 is dead, while the container Bun started carries on, because the
+workload owner (Chapter 1) keeps containers running through a Bun crash on
+purpose. So "dead in gossip" doesn't even mean "the machine is off". It can
+mean "the one process that would have stopped the app is the one that died".
+
+What do other systems do? Kubernetes doesn't move a StatefulSet's pod off an
+unreachable node until a person deletes the pod or taints the node
+`out-of-service`. Pacemaker clusters use STONITH, "shoot the other node in
+the head": cut its power through a smart PDU or IPMI before taking over.
+Both work. One needs a human at 3 a.m., the other needs hardware most VPS
+users can't buy.
+
+We used neither. The old home fences *itself*.
+
+## A lease the old home keeps for itself
+
+Here's the deal the home node strikes with the leader. Every 10 seconds, its
+Bun asks the leader to renew a **writer lease** for each standby-protected
+app. Each answer lets the home run the app for 60 seconds, counted from when
+Bun *sent* the request. If the answers stop, the home stops the app before
+the 60 seconds are up, whatever else is going on. And the leader won't start
+the standby until it has heard nothing from the home for 60 seconds plus a
+20-second margin.
+
+The home stops before the leader starts. Neither has to trust the other's
+clock to know it.
+
+We've seen this shape twice before, both in Chapter 3. Onion's view lease
+lets a node route with a cluster view only for a minute after the leader last
+answered it, and the leader waits longer than that before reusing an address
+the node might still route to. And the failover address of 0.4.0 lives on a
+5-second lease, which the kernel enforces when Bun can't. The writer lease is
+the same idea pointed at a database. Three details make it hold.
+
+**The workload owner enforces it, not Bun.** The owner is the small process
+that holds a container's kernel identity and outlives Bun. It holds the
+lease's expiry, and checks it whether Bun is alive or not. Ten seconds before
+expiry it stops the app; if it ever finds the lease already past, it kills
+it. A lease only Bun enforced would be useless in exactly the case we
+started with, a dead Bun and a live container.
+
+**The lease counts from the send, on the home's own clock.** The leader
+answers some time after Bun asked, and the answer arrives some time after
+that. If the lease ran from the answer's arrival, a reply stuck in a queue
+for two minutes could land after the leader had already given up on the
+home, and start the old PostgreSQL again. Counting from the send means a
+late answer only ever confirms a lease that's already over.
+
+The clock matters too. Rust's `std::time::Instant` is a monotonic clock:
+it never jumps backwards when NTP corrects the time, unlike
+`std::time::SystemTime`, which is the wall clock and can. Go's `time.Now()`
+carries both readings and uses the monotonic one for subtraction; Python
+makes you choose between `time.time()` and `time.monotonic()`. Rust makes
+you choose by type, so you can't subtract a wall-clock time from a monotonic
+one by accident: they don't share a type, and the compiler won't let you mix
+them.
+
+For a lease, even `Instant` isn't quite enough. On Linux it reads
+`CLOCK_MONOTONIC`, which stops while the machine is suspended, so a laptop
+VM that sleeps through its lease would wake up believing it still had time.
+The lease uses `CLOCK_BOOTTIME` instead, which keeps counting through a
+suspend. `onion::lease::boot_clock_ns` already reads it, for the eBPF hook
+that enforces the view lease, and a writer lease reads the same clock.
+
+**The lease dies with the boot.** It lives in memory, never on disk. A node
+that loses power and comes back has a new boot clock that starts near zero,
+and Bun reads its placement checkpoint before it has heard anyone. The
+checkpoint says "you run PostgreSQL". Without a lease granted since this
+boot, Bun waits. Write the old expiry to disk and read it back against the
+new clock, and the expiry looks hours away: the old home would start
+PostgreSQL beside the standby. That's not hypothetical. The model below
+found it.
+
+The leader's side has one more rule. It answers a renewal only after proving
+it still leads: a heartbeat round to the council that starts after the
+request arrived, the same `SharedProof` (`src/council/proof.rs`) the job and
+upgrade handlers wait on. Why? A leader cut off in a minority with node-3
+still believes it leads for a while. Without the proof, it would keep
+renewing node-3's lease from the wrong side of the partition, while the
+majority elected a new leader and failed over.
+
+## How much margin?
+
+Clocks don't run at quite the same rate. A cheap crystal drifts by tens of
+parts per million, and NTP slews a clock by at most 500 ppm while it corrects
+it. Suppose the home's clock runs slow and the leader's runs fast. The home
+thinks less time has passed than really has, so its 60 seconds last longer in
+real time; the leader thinks more has passed, so its 80 seconds are over
+sooner. How far apart can the two clocks be before the leader's wait ends
+before the home's lease?
+
+If every clock is within a fraction ρ of true time, the home's lease runs out
+at most `60 / (1 − ρ)` real seconds after it sent the renewal. The leader
+served that renewal later, and waits at least `80 / (1 + ρ)`. Solve for the
+margin and you get:
+
+```text
+margin ≥ lease × 2ρ / (1 − ρ)
+```
+
+At 1% drift, far worse than any real clock, a 60-second lease needs 1.2
+seconds of margin. Our 20 seconds covers clocks up to a seventh apart. So the
+margin isn't really there for drift. We kept Onion's 20 seconds because the
+leader's 80-second wait hides inside the two minutes `failover_after` waits
+anyway, so a bigger margin costs nothing.
+
+## Proving it with a model
+
+Spike F1 was the go or no-go for automatic failover: if no lease held with
+Bun dead, failover would have been operator-confirmed only. Like S12 in
+Chapter 20, it's a property test: `src/moves/lease_model_tests.rs`.
+
+The model is three nodes, one app, and time in 100 ms steps. Each node has
+its own clock running at its own rate, kept as microseconds multiplied by a
+million so a rate in parts per million adds up exactly, with no
+floating-point rounding to argue about. (The failover address has a model
+of the same kind, `src/address/model_tests.rs`.) The test throws at it
+everything the plan listed: Bun crashes, partitions, zombies (cut off, Bun
+dead, container running), leader changes, power cuts, nodes that reboot into
+a partition and read their checkpoint, messages delayed by up to two minutes,
+and clocks at the extremes of the drift bound. After every step it checks that no two
+nodes run the app, that no node runs it past its own lease, and that when a
+failover commits, the old home's lease is over by its own clock. Then the
+faults stop, and the app has to end up running on exactly one node.
+
+The pieces the product will use are small pure functions:
+`WriterLease::grant` and `WriterLease::allows` for the owner,
+`should_fail_over` for the leader, and `required_margin_us` for the bound.
+Pure functions again, as in Chapter 20, because a function of its inputs is
+one you can run a hundred thousand times with made-up clocks.
+
+The interesting tests are the ones that fail. The model has a switch for
+each part of the design, and the tests turn each one off and expect a
+violation: a lease only Bun enforces, a lease kept across a reboot, a
+deposed leader that skips the proof, no margin with clocks 10% apart. Random
+faults find every one of them within 256 runs. We also broke the code by hand,
+five ways, and every one fails something.
+
+The first version of the model wasn't so sharp, and how it fell short is
+worth a paragraph. It let an owner that stopped the app *at* expiry, rather
+than before it, pass every test, because the model's kill took no time at
+all. Its partitions re-shuffled every 40 seconds or so, too briefly to outlast
+an 80-second wait, so a deposed leader never got the chance to do damage. And
+it seeded its random generator with `seed | 1`, as S12's model does, which
+quietly gave seeds 2k and 2k + 1 the same run: half of every proptest was a
+repeat. A model that can't catch a broken design isn't evidence of anything,
+so each of those got fixed, and now a kill takes a step, a partition lasts
+until it heals, and the seed goes through splitmix64 first. A lease that
+counts from the answer's arrival is still hard for random faults to find, so
+it has a directed test of its own: a grant held up 150 seconds, landing the
+instant the old home reconnects.
+
+And the bound is tight. With the home's clock as slow and the leader's as
+fast as the drift allows, a 1 ms step and no message delay, the required
+margin keeps the leases apart, and 10 ms less doesn't, at every drift from
+0.1% to 20%.
+
+F1 said yes. That's the go.
+
+### What the lease can't promise
+
+Two honest limits.
+
+A council without quorum for about 40 seconds stops every standby-protected
+app. The home can't tell "I'm cut off" from "nobody can answer me", and
+stopping is the only safe guess. Raft elections take seconds, so only a real
+outage hits it.
+
+And the lease assumes the home's clock counts while the home is paused. Pause
+a whole VM in its hypervisor and its boot clock may stop with it; thaw it
+after the standby has taken over, and it wakes up with time left on its lease
+and writes until it runs out. The model shows both sides of that:
+`a_vm_whose_clock_stops_while_frozen_breaks_the_lease`, and with a clock that
+counts, an overlap of just the kill itself. Those writes land on the old
+home's copy, which we keep aside rather than delete, but they're writes a
+client was told had succeeded. Measuring what a paused QEMU guest's clock
+really does is on group 4's list.

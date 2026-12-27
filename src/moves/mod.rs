@@ -35,6 +35,8 @@ pub mod volume;
 #[cfg(test)]
 mod hashing_tests;
 #[cfg(test)]
+mod lease_model_tests;
+#[cfg(test)]
 mod model_tests;
 
 pub use types::{

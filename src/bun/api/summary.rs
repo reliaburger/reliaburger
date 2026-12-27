@@ -599,6 +599,12 @@ pub(super) fn capacity_from_reports(
             .filter(|_| reports.report_is_fresh(&node));
         let Some(report) = report else {
             capacity.not_reporting.push(name.clone());
+            let cordoned_by = cordons.of_node(name);
+            if !cordoned_by.is_empty() {
+                capacity
+                    .not_reporting_cordons
+                    .insert(name.clone(), cordoned_by);
+            }
             continue;
         };
         let usage = &report.resource_usage;
