@@ -186,6 +186,12 @@
     "test": "grill::runc::tests::runc_sysctl_and_device_knobs_take_effect_inside_the_container"
   },
   {
+    "source": "src/grill/runc.rs",
+    "function": "runc_container_under_a_writer_lease_stops_before_it_runs_out_without_bun",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_container_under_a_writer_lease_stops_before_it_runs_out_without_bun"
+  },
+  {
     "source": "src/grill/snapshot.rs",
     "function": "btrfs_snapshot_restore_recovers_corrupted_data",
     "binary": "reliaburger",

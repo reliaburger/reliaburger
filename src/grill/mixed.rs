@@ -454,6 +454,30 @@ impl<C: Grill + Clone + 'static, H: Grill + Clone + 'static> Grill for MixedGril
         })
         .await
     }
+    async fn renew_writer_lease(
+        &self,
+        id: &InstanceId,
+        expires_ns: u64,
+    ) -> Result<u64, GrillError> {
+        self.operation(id, move |this, id| async move {
+            if this.selected(&id).await?.runtime == RuntimeKind::Process {
+                this.host.renew_writer_lease(&id, expires_ns).await
+            } else {
+                this.container.renew_writer_lease(&id, expires_ns).await
+            }
+        })
+        .await
+    }
+    async fn revoke_writer_lease(&self, id: &InstanceId) -> Result<(), GrillError> {
+        self.operation(id, |this, id| async move {
+            if this.selected(&id).await?.runtime == RuntimeKind::Process {
+                this.host.revoke_writer_lease(&id).await
+            } else {
+                this.container.revoke_writer_lease(&id).await
+            }
+        })
+        .await
+    }
     async fn stop(&self, id: &InstanceId) -> Result<(), GrillError> {
         self.operation(id, |this, id| async move {
             let route = this.selected(&id).await?;

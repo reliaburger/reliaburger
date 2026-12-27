@@ -149,6 +149,7 @@ impl OwnedCommands {
             reusable_executor: false,
             host_process: false,
             initialiser: false,
+            writer_lease: false,
             root: OciRoot {
                 path: "/".into(),
                 readonly: false,
@@ -217,8 +218,32 @@ impl OwnedCommands {
 
     /// Activate the prepared generation through its independent owner.
     pub async fn start(&self, id: &CommandId) -> Result<(), CommandError> {
-        self.control.start(&id.0).await?;
+        self.start_leased(id, None).await
+    }
+
+    /// Activate the prepared generation under a writer lease that runs out
+    /// at `writer_lease_ns` on the boot clock, when it's `Some` (#2114).
+    pub async fn start_leased(
+        &self,
+        id: &CommandId,
+        writer_lease_ns: Option<u64>,
+    ) -> Result<(), CommandError> {
+        self.control.start_leased(&id.0, writer_lease_ns).await?;
         Ok(())
+    }
+
+    /// Extend a running command's writer lease (#2114).
+    pub async fn renew_writer_lease(
+        &self,
+        id: &CommandId,
+        expires_ns: u64,
+    ) -> Result<u64, CommandError> {
+        Ok(self.control.renew_writer_lease(&id.0, expires_ns).await?)
+    }
+
+    /// End a running command's writer lease now (#2114).
+    pub async fn revoke_writer_lease(&self, id: &CommandId) -> Result<(), CommandError> {
+        Ok(self.control.revoke_writer_lease(&id.0).await?)
     }
 
     /// Cancel an attempt that was prepared but whose owner never started,

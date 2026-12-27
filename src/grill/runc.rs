@@ -799,6 +799,18 @@ impl super::Grill for RuncGrill {
         self.owned_stop(instance).await
     }
 
+    async fn renew_writer_lease(
+        &self,
+        instance: &InstanceId,
+        expires_ns: u64,
+    ) -> Result<u64, GrillError> {
+        self.owned_writer_lease(instance, Some(expires_ns)).await
+    }
+
+    async fn revoke_writer_lease(&self, instance: &InstanceId) -> Result<(), GrillError> {
+        self.owned_writer_lease(instance, None).await.map(|_| ())
+    }
+
     async fn kill(&self, instance: &InstanceId) -> Result<(), GrillError> {
         self.owned_kill(instance).await
     }
@@ -1233,6 +1245,7 @@ mod tests {
             reusable_executor: false,
             host_process: false,
             initialiser: false,
+            writer_lease: false,
             port_mapping: None,
             stop: None,
             root: crate::grill::oci::OciRoot {
@@ -1333,6 +1346,7 @@ mod tests {
             reusable_executor: false,
             host_process: false,
             initialiser: false,
+            writer_lease: false,
             port_mapping: None,
             stop: None,
             root: crate::grill::oci::OciRoot {
@@ -1411,6 +1425,7 @@ mod tests {
             reusable_executor: false,
             host_process: false,
             initialiser: false,
+            writer_lease: false,
             port_mapping: None,
             stop: None,
             root: crate::grill::oci::OciRoot {
@@ -1518,6 +1533,7 @@ mod tests {
             reusable_executor: false,
             host_process: false,
             initialiser: false,
+            writer_lease: false,
             port_mapping: None,
             stop: None,
             root: crate::grill::oci::OciRoot {
@@ -1830,6 +1846,7 @@ mod tests {
                 reusable_executor: false,
                 host_process: false,
                 initialiser: false,
+                writer_lease: false,
                 port_mapping: None,
                 stop: None,
                 root: crate::grill::oci::OciRoot {
@@ -2009,6 +2026,7 @@ mod tests {
             reusable_executor: false,
             host_process: false,
             initialiser: false,
+            writer_lease: false,
             port_mapping: None,
             stop: None,
             root: crate::grill::oci::OciRoot {
@@ -2082,6 +2100,7 @@ mod tests {
             reusable_executor: false,
             host_process: false,
             initialiser: false,
+            writer_lease: false,
             port_mapping: None,
             stop: None,
             root: crate::grill::oci::OciRoot {
@@ -2291,6 +2310,7 @@ mod tests {
             reusable_executor: false,
             host_process: false,
             initialiser: false,
+            writer_lease: false,
             port_mapping: None,
             stop: None,
             root: crate::grill::oci::OciRoot {
@@ -2349,6 +2369,63 @@ mod tests {
         );
 
         grill.kill(&id).await.unwrap();
+    }
+
+    /// #2114, F1's first condition with a real container: with Bun gone,
+    /// the runc launcher's workload owner stops a container under a writer
+    /// lease before the lease runs out.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_container_under_a_writer_lease_stops_before_it_runs_out_without_bun() {
+        use crate::moves::writer_lease::{LEASE, book};
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let id = InstanceId("default__writer-lease-0".to_string());
+        remove_test_network(&id);
+        let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+        let (grill, mut spec) = image_app(
+            tmp.path(),
+            &id,
+            &format!(
+                "image = \"{}\"\ncommand = [\"/bin/sh\", \"-c\", \"trap 'exit 0' TERM; while :; do sleep 0.1; done\"]",
+                crate::testkit::PINNED_TEST_WORKLOAD_IMAGE
+            ),
+        );
+        spec.writer_lease = true;
+        let _kill = KillOnDrop {
+            grill: grill.clone(),
+            id: id.clone(),
+        };
+        grill.create(&id, &spec).await.unwrap();
+        let replica = crate::moves::Replica {
+            app: crate::meat::types::AppId::new("writer-lease", "default"),
+            ordinal: 0,
+        };
+        // No lease yet: the container never starts.
+        book().place(&[(replica.clone(), 0)].into_iter().collect());
+        let refused = grill.start(&id).await.unwrap_err().to_string();
+        assert!(refused.contains("standby-protected"), "{refused}");
+        let now = crate::onion::lease::boot_clock_ns();
+        let sent = (now + 13_000_000_000).saturating_sub(LEASE.as_nanos() as u64);
+        let expires = book().grant(&replica, 0, sent).unwrap();
+        grill.start(&id).await.unwrap();
+        assert_eq!(grill.state(&id).await.ok(), Some(ContainerState::Running));
+        // Bun goes away: only the owner is left to stop it.
+        let observer = grill.clone();
+        drop(grill);
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(25), async {
+            loop {
+                if matches!(observer.state(&id).await, Ok(ContainerState::Stopped)) {
+                    return crate::onion::lease::boot_clock_ns();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the container outlived its writer lease");
+        assert!(stopped < expires, "seen running past its lease");
+        assert_eq!(observer.exit_code(&id).await.unwrap(), Some(0));
     }
 
     /// A rootful grill and the spec Bun would generate for `app_toml`.

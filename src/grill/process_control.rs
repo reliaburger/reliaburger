@@ -643,6 +643,19 @@ impl ProcessControl {
     /// execution gate has reported about `exec` (#905), or once the owner
     /// has retired, which it may do without recording a report.
     pub(crate) async fn start(&self, id: &InstanceId) -> io::Result<OwnerRecord> {
+        self.start_leased(id, None).await
+    }
+
+    /// Start a prepared generation, under a writer lease that runs out at
+    /// `writer_lease_ns` on the boot clock when it's `Some` (#2114). A
+    /// generation whose own spec runs under a writer lease takes its lease
+    /// from this Bun's lease book when none is given, and doesn't start
+    /// without one.
+    pub(crate) async fn start_leased(
+        &self,
+        id: &InstanceId,
+        writer_lease_ns: Option<u64>,
+    ) -> io::Result<OwnerRecord> {
         // Cancellation can leave a blocking mutation queued behind another
         // operation. Bind its authority before queueing that mutation, so it
         // cannot activate a successor prepared by the intervening lock holder.
@@ -671,17 +684,27 @@ impl ProcessControl {
             if !matches!(record.phase, OwnerPhase::Prepared) {
                 return Err(io::Error::other("process generation is not prepared"));
             }
+            let writer_lease_ns = match writer_lease_ns {
+                Some(expires_ns) => Some(expires_ns),
+                None if record.launch.spec.writer_lease => Some(book_lease(&id)?),
+                None => None,
+            };
             let output = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .mode(0o600)
                 .custom_flags(nix::libc::O_NOFOLLOW)
                 .open(directory.join("owner.log"))?;
-            let mut child = tokio::process::Command::new(&this.executable)
+            let mut owner = tokio::process::Command::new(&this.executable);
+            owner
                 .args(["__process-owner", "--detach", "--directory"])
                 .arg(&directory)
                 .arg("--generation")
-                .arg(&record.nonce)
+                .arg(&record.nonce);
+            if let Some(expires_ns) = writer_lease_ns {
+                owner.arg("--writer-lease-ns").arg(expires_ns.to_string());
+            }
+            let mut child = owner
                 .process_group(0)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -740,6 +763,42 @@ impl ProcessControl {
             }
         })
         .await
+    }
+
+    /// Extend the writer lease of a running generation to `expires_ns` on
+    /// the boot clock (#2114). Returns the expiry its owner now holds.
+    pub(crate) async fn renew_writer_lease(
+        &self,
+        id: &InstanceId,
+        expires_ns: u64,
+    ) -> io::Result<u64> {
+        let record = self.record(id).await?;
+        let response = tokio::task::spawn_blocking(move || {
+            request_json(
+                &record,
+                serde_json::json!({"nonce": record.nonce, "action": "lease", "expires_ns": expires_ns}),
+            )
+        })
+        .await
+        .map_err(io::Error::other)??;
+        response["expires_ns"]
+            .as_u64()
+            .ok_or_else(|| io::Error::other("the owner's lease answer has no expiry"))
+    }
+
+    /// End the writer lease of a running generation now (#2114): its owner
+    /// kills the workload.
+    pub(crate) async fn revoke_writer_lease(&self, id: &InstanceId) -> io::Result<()> {
+        let record = self.record(id).await?;
+        tokio::task::spawn_blocking(move || {
+            request_json(
+                &record,
+                serde_json::json!({"nonce": record.nonce, "action": "revoke"}),
+            )
+        })
+        .await
+        .map_err(io::Error::other)??;
+        Ok(())
     }
 
     pub(crate) async fn record(&self, id: &InstanceId) -> io::Result<OwnerRecord> {
@@ -1682,16 +1741,36 @@ fn owner_timeout(error: io::Error) -> io::Error {
 }
 
 fn request(record: &OwnerRecord, action: &str) -> io::Result<serde_json::Value> {
+    request_json(
+        record,
+        serde_json::json!({"nonce": record.nonce, "action": action}),
+    )
+}
+
+/// The lease this Bun's book holds for the replica `id` names, to start it
+/// under (#2114).
+pub(crate) fn book_lease(id: &InstanceId) -> io::Result<u64> {
+    let identity = super::InstanceIdentity::parse(&id.0).ok_or_else(|| {
+        io::Error::other("a workload under a writer lease needs a replica's instance id")
+    })?;
+    let replica = crate::moves::Replica {
+        app: crate::meat::types::AppId::new(&identity.app, &identity.namespace),
+        ordinal: identity.ordinal,
+    };
+    crate::moves::writer_lease::book()
+        .start_lease(&replica, crate::onion::lease::boot_clock_ns())
+        .map_err(io::Error::other)
+}
+
+/// Send one request line to the owner and read its one-line answer.
+fn request_json(record: &OwnerRecord, body: serde_json::Value) -> io::Result<serde_json::Value> {
     use std::io::{Read, Write};
     let path = process_owner::socket_path(record);
     process_owner::validate_socket_directory(
         path.parent()
             .ok_or_else(|| io::Error::other("invalid socket path"))?,
     )?;
-    let request = format!(
-        "{}\n",
-        serde_json::json!({"nonce": record.nonce, "action": action})
-    );
+    let request = format!("{body}\n");
     // This function runs on a blocking worker, and Tokio lets those finish
     // after it has stopped its timer during shutdown: a Tokio timeout here
     // panicked a Bun that had just shut down cleanly. A plain socket with one
@@ -1824,6 +1903,7 @@ mod tests {
             reusable_executor: false,
             host_process: false,
             initialiser: false,
+            writer_lease: false,
             root: OciRoot {
                 path: "/".into(),
                 readonly: false,

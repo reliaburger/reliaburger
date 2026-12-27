@@ -1,8 +1,9 @@
 # When a Node Dies
 
-<!-- Draft: written PR by PR through 0.4.2 (#2114). This PR adds the opening
-and the writer lease; the standby copy, failover, restore and rehearsals
-follow with their groups. -->
+<!-- Draft: written PR by PR through 0.4.2 (#2114). Spike F1 added the
+opening and the writer lease's design; group 4's first PR adds the lease in
+the product and the paused-VM measurement. The standby copy, failover,
+restore and rehearsals follow with their groups. -->
 
 The PostgreSQL on node-3 was doing fine until somebody tripped over node-3's
 power lead. Now what?
@@ -157,11 +158,13 @@ nodes run the app, that no node runs it past its own lease, and that when a
 failover commits, the old home's lease is over by its own clock. Then the
 faults stop, and the app has to end up running on exactly one node.
 
-The pieces the product will use are small pure functions:
-`WriterLease::grant` and `WriterLease::allows` for the owner,
-`should_fail_over` for the leader, and `required_margin_us` for the bound.
+The pieces the product uses are small pure functions:
+`WriterLease::grant` and `WriterLease::allows` for the lease,
+`should_fail_over` for the leader, and `required_margin` for the bound.
 Pure functions again, as in Chapter 20, because a function of its inputs is
-one you can run a hundred thousand times with made-up clocks.
+one you can run a hundred thousand times with made-up clocks. They started
+life inside the model; the next section moves them into the product and
+points the model at the product's copies.
 
 The interesting tests are the ones that fail. The model has a switch for
 each part of the design, and the tests turn each one off and expect a
@@ -191,6 +194,251 @@ margin keeps the leases apart, and 10 ms less doesn't, at every drift from
 
 F1 said yes. That's the go.
 
+## The lease in the product
+
+The spike's model proved a design. Group 4's first job was to build that
+design into four places that already existed: the workload owner, Bun, the
+leader and the placement reconciler. The pure pieces live in
+`src/moves/writer_lease.rs`, and each of the four calls them.
+
+### The owner: a lease on the command line
+
+The workload owner is a `bun __process-owner` process that Bun starts for
+every workload, once, and that runs until the workload has gone. Chapter 1
+built it; the runc launcher of Chapter 5 runs under one too, so the same code
+fences a host process and a container. The owner gets its lease the moment
+it starts, as an argument:
+
+```text
+bun __process-owner --directory ... --generation ... --writer-lease-ns 81234567890123
+```
+
+Why not in its record, `owner.json`, with everything else it starts from?
+Because that file is on disk, and the lease must not be. The record does
+carry one new flag, `writer_lease: true` in the workload's `OciSpec`, which
+says "this workload runs under a lease". A flag is safe to keep on disk: it
+says what kind of workload this is, not how long it may run. An owner whose
+spec carries the flag and that got no lease refuses to start the workload at
+all. It marks the launch cancelled and exits, and no user code ever runs.
+
+Once running, the owner asks one question on every turn of its loop:
+
+```rust
+pub fn verdict(&self, now_ns: u64) -> OwnerVerdict {
+    let kill_at = self.expires_ns.saturating_sub(nanos(KILL_BUDGET));
+    let stop_at = self.expires_ns.saturating_sub(nanos(STOP_BUDGET));
+    if now_ns >= kill_at {
+        OwnerVerdict::Kill
+    } else if now_ns >= stop_at {
+        OwnerVerdict::Stop { kill_at_ns: kill_at }
+    } else {
+        OwnerVerdict::Run {
+            look_by_ns: stop_at.min(now_ns.saturating_add(nanos(OWNER_CHECK_EVERY))),
+        }
+    }
+}
+```
+
+Ten seconds before expiry the owner sends the app its stop signal; five
+seconds before, it sends SIGKILL to whatever is left. `saturating_sub` is
+Rust's subtraction that stops at zero instead of wrapping round: in C,
+`3 - 10` on an unsigned type is a number near four billion billion, and a
+lease that started near zero would look like it had years to run. Rust
+panics on that overflow in a debug build, and a lease check that panics is
+no better, so the code says what it means instead.
+
+`OwnerVerdict` is an enum whose variants carry data. `Stop` carries the time
+to kill at, and `Run` the time to look again. Go would return a struct with
+a kind field and some fields that mean nothing for some kinds; in Rust, a
+`Run` simply has no `kill_at_ns` to misread, and a `match` that forgets the
+`Kill` case doesn't compile.
+
+The owner sleeps between turns, waiting for a client or its child, so
+`look_by_ns` caps the sleep. It's never more than a second, for a subtle
+reason: the sleep is measured on `CLOCK_MONOTONIC`, which stops during a
+suspend, and the lease on `CLOCK_BOOTTIME`, which doesn't. A machine that
+suspended with 50 seconds left on a sleep would otherwise wake and sleep out
+the rest of it, lease or no lease.
+
+Bun reaches a running owner over its control socket, the one `relish exec`
+already uses. Two new requests join `status`, `exec` and `terminate`:
+`lease`, which extends the expiry and never shortens it, and `revoke`, which
+ends it at once, for good. The owner refuses both for a workload that started
+without a lease. That one is deliberate: a lease that could begin after the
+start would let the leader count a home as fenced at a time when its owner
+was still running it unfenced.
+
+### Bun: a book, and a gate
+
+Bun keeps its leases in a `LeaseBook`: for each standby-protected replica
+the council places on this node, its ownership epoch and its lease. The
+placement reconciler tells the book what's placed here after every poll, the
+renewal loop applies the leader's answers, and a start of a protected
+workload asks the book for an expiry to hand the owner.
+
+That's three tasks sharing one map, and the book is a single value for the
+whole process:
+
+```rust
+pub fn book() -> &'static LeaseBook {
+    static BOOK: OnceLock<LeaseBook> = OnceLock::new();
+    BOOK.get_or_init(LeaseBook::default)
+}
+```
+
+`OnceLock` is the standard library's run-once cell, Go's `sync.Once` and the
+value it guards in one type. The `'static` lifetime says the reference lives
+as long as the program, so any task can keep it. Inside, the map sits behind
+a `std::sync::Mutex`, not Tokio's. The project's rule is to use the
+standard mutex only where nothing holds it across an `.await`, and every
+method here takes the lock, changes one entry and returns. The guard
+releases the lock when it goes out of scope, so there's no `unlock` to
+forget.
+
+A fresh Bun has an empty book, so it starts no protected workload until the
+leader has both placed the replica here and granted its lease. That is the
+F1 rule "never from a checkpoint alone", made structural: the checkpoint
+isn't consulted at all. The reconciler holds a protected app back, with one
+line in the journal ("waits for its writer lease"), until the renewal loop
+has a grant. And the runtime's start asks the book again, so a restart after
+a crash goes through the same gate.
+
+The renewal loop runs on its own task, every 10 seconds, or every second
+while a protected replica has no lease. It reads the boot clock *before* it
+sends:
+
+```rust
+let sent_ns = boot_clock_ns();
+let request = WriterRenewRequest { node_id: node_name.to_string(), replicas };
+match link.renew(request).await {
+    Some(answer) => book.apply(&answer, sent_ns),
+    None => Vec::new(),
+}
+```
+
+Swap those two lines and you have the spike's mutant m3, a lease that runs
+from the answer's arrival. Each grant becomes an extension for the owners of
+that replica's running instances, and each refusal that says the council
+has moved on (another node, another epoch, a failover committing) becomes a
+revocation.
+
+### The leader: memory per term, shared with the failover address
+
+The leader answers `POST /v1/moves/writer-leases/renew` after a leadership
+proof that starts after the request arrived, and grants each replica only to
+the node the council places it on, at its epoch. Then it writes down when it
+granted, in memory: the failover decision needs that, and only the leader
+that granted knows it.
+
+The failover address of 0.4.0 keeps exactly this memory for its holders, in
+`AddressContacts`, and the spike recommended we not write a third copy (Onion's
+`ConsumerContacts` is the first). So the part both need moved into
+`src/council/term_contacts.rs`:
+
+```rust
+pub trait Answered {
+    fn answered_at(&self) -> Instant;
+}
+
+pub struct TermContacts<K, V> {
+    term: Option<u64>,
+    leader_since: Option<Instant>,
+    answered: BTreeMap<K, V>,
+}
+```
+
+`TermContacts<K, V>` is generic: the address side keys it by node and stores
+a node's whole report, the writer lease keys it by replica and stores just
+the time. `Answered` is a trait, Rust's version of a Go interface, with one
+difference that matters here: a type implements a trait on purpose, with an
+`impl` block, instead of by having the right method names. The writer lease
+stores a bare `Instant`, so this file implements `Answered` for the standard
+library's `Instant` type, which Rust allows because the trait is ours. The
+methods of `TermContacts` are only available where `K: Ord, V: Answered`;
+the compiler checks that bound where the code is written, not when someone
+first calls it with the wrong type, which is what Python duck typing would
+give you.
+
+The rule it enforces is the one from Chapter 3: a new term forgets every
+contact and counts silence from the takeover, so a new leader can fail over
+later than a leader with full memory would, never sooner. On top,
+`WriterContacts` keeps the failovers it's committing, and refuses renewals of
+those replicas until the outcome is known. Nothing calls `begin_failover`
+yet. The failover itself is group 4's next PR.
+
+### The model runs the product
+
+The model used to carry its own copies of the lease rules. Now it calls the
+product's: `WriterLease::grant` and `allows`, `required_margin`,
+`grant_decision` for the leader's answer, `WriterContacts` for its memory,
+with each node's microsecond clock mapped onto an `Instant`, and
+`should_fail_over`. A change to any of them runs through every fault the
+spike threw at its own copies.
+
+To check that the wiring catches something, we broke the product code four
+ways, one at a time, and ran the model against each:
+
+| The product code, broken | The model tests that fail |
+|---|---|
+| `should_fail_over` waits the lease alone, no margin | 4, both proptests among them |
+| `WriterLease::allows` lets the app run until expiry, not 10 s before | 8, both proptests and five directed tests |
+| `WriterContacts::silence` trusts a silence from before the takeover | 4, both proptests among them |
+| `grant_decision` ignores the placement altogether | 4, both proptests among them |
+| `grant_decision` ignores only the epoch | none |
+
+The last line is worth a moment. The model's leader still refuses any node
+the council doesn't place the app on, and with that check in place, a
+renewal at a stale epoch from the right node never put two writers on the
+data in any run. The epoch check stays anyway: a node's assignment can lag
+the council's, and a lease at an old epoch should never be one Bun could
+mistake for the current one. `the_leader_grants_only_the_placed_home_at_its_epoch`
+is the test that holds it.
+
+The fifth of the spike's mutants, a lease counted from the answer's arrival,
+lives in the renewal loop, which the model doesn't run. Its unit test,
+`a_grant_runs_from_before_the_send`, reads the boot clock either side of a
+renewal and checks the expiry falls in between.
+
+## A paused VM's clock
+
+The spike left one question open
+([#3251](https://github.com/reliaburger/reliaburger/issues/3251)): does a
+guest's `CLOCK_BOOTTIME` count while its hypervisor has paused it? If it
+doesn't, a home frozen past its lease wakes up believing it still has time.
+
+So we measured. A small static C program in a busybox initramfs prints the
+guest's boot, monotonic and wall clocks once a second. QEMU booted it, the
+QMP monitor's `stop` paused the whole guest for 90 seconds (longer than the
+lease) and `cont` resumed it, and we compared the guest's clocks either side
+of the gap:
+
+| Hypervisor | The guest's clocks across a 90 s pause |
+|---|---|
+| QEMU 10.2 with KVM, arm64, defaults | all three stopped: the guest lost the 90 s |
+| QEMU 10.2 with KVM, `-cpu host,kvm-no-adjvtime=on` | all three counted: +90.1 s |
+| QEMU 11.1 with HVF on macOS (Apple silicon) | all three stopped |
+
+So the answer is no, by default. QEMU on arm64 holds the guest's virtual
+counter still over a pause on purpose, so the guest doesn't see its time
+jump, and that takes `CLOCK_BOOTTIME` with it. We had no x86 host to measure;
+x86 guests read kvmclock, which QEMU also saves when it stops a guest and
+restores when it resumes it, so we expect the same there. A paused home wakes
+with its lease frozen at what was left.
+
+The guard is the leader's next answer. The frozen home's renewal loop fires
+within ten seconds of the thaw, by its own frozen clock, and the leader,
+which failed the app over long ago, refuses it: the council places the replica
+elsewhere, at a newer epoch. A refusal like that revokes the lease, and the
+owner kills the app at once. So a thawed home writes for at most a renewal
+interval plus a round trip, when it can reach the leader, and for at most
+the rest of its lease, up to a minute, when it can't. Those writes land on its
+diverged copy, which the old home keeps aside.
+
+What would close the gap entirely? A clock the guest can't stop. The guest
+has none of its own, by design: the hypervisor owns time. `kvm-no-adjvtime`
+on arm64 makes the guest's clocks count through a pause, and we say so in the
+manual; on the hardware lane there's no hypervisor to pause anything.
+
 ### What the lease can't promise
 
 Two honest limits.
@@ -200,12 +448,10 @@ app. The home can't tell "I'm cut off" from "nobody can answer me", and
 stopping is the only safe guess. Raft elections take seconds, so only a real
 outage hits it.
 
-And the lease assumes the home's clock counts while the home is paused. Pause
-a whole VM in its hypervisor and its boot clock may stop with it; thaw it
-after the standby has taken over, and it wakes up with time left on its lease
-and writes until it runs out. The model shows both sides of that:
+And the lease assumes the home's clock counts while the home is paused. It
+doesn't, as the measurement above shows: a thawed VM writes until its next
+renewal is refused. The model shows both sides of that:
 `a_vm_whose_clock_stops_while_frozen_breaks_the_lease`, and with a clock that
 counts, an overlap of just the kill itself. Those writes land on the old
 home's copy, which we keep aside rather than delete, but they're writes a
-client was told had succeeded. Measuring what a paused QEMU guest's clock
-really does is on group 4's list.
+client was told had succeeded.

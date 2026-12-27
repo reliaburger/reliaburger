@@ -686,6 +686,79 @@ pub(super) async fn move_volume_chunk_handler(
     }
 }
 
+/// `POST /v1/moves/writer-leases/renew` — a node renews the writer leases
+/// on the standby-protected replicas the council places on it (#2114), once
+/// every ten seconds. Answered only after a leadership proof that started
+/// after the renewal arrived, so a leader cut off in a minority keeps no
+/// home alive; and only for the replicas the council places on that node,
+/// at their epochs. Not a Raft write: the grant is recorded in the
+/// leader's memory, for its failover decision.
+pub(super) async fn writer_lease_renew_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    peer: Option<axum::Extension<crate::sesame::renewal::TlsPeerCertificate>>,
+    State(state): State<ApiState>,
+    Json(request): Json<crate::moves::writer_lease::WriterRenewRequest>,
+) -> Response {
+    // A credential-free development cluster has no service token to send.
+    let credential_free =
+        super::internal::credential_free_development_cluster(auth.as_deref(), &state).await;
+    if !credential_free && let Err(response) = crate::sesame::auth::require_system(auth.as_deref())
+    {
+        return response;
+    }
+    let Some(council) = &state.council else {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not running in cluster mode",
+        );
+    };
+    if let Err(response) =
+        super::addresses::authorise_node(&state, council, peer.as_deref(), &request.node_id).await
+    {
+        return response;
+    }
+    if request.replicas.len() > MAX_WRITER_RENEWALS {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            format!("a renewal names at most {MAX_WRITER_RENEWALS} replicas"),
+        );
+    }
+    if !crate::bun::leadership::leads(council).await {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer leases are granted by a leader that can prove it leads",
+        );
+    }
+    let asked = council
+        .read_desired(|desired| {
+            request
+                .replicas
+                .iter()
+                .map(|grant| {
+                    (
+                        grant.clone(),
+                        crate::moves::writer_lease::placement_view(desired, &grant.replica),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .await;
+    let node = crate::meat::NodeId(request.node_id);
+    let answer = {
+        let mut contacts = council.writer_contacts().lock().await;
+        // After the proof: a grant is recorded no earlier than the leader
+        // knew it led.
+        let now = std::time::Instant::now();
+        contacts.observe_term(council.current_term(), now);
+        crate::moves::writer_lease::answer_renewal(&asked, &node, &mut contacts, now)
+    };
+    Json(answer).into_response()
+}
+
+/// The most replicas one renewal may name: a node runs one replica of each
+/// standby-protected app, so this is far above any real node.
+const MAX_WRITER_RENEWALS: usize = 4096;
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

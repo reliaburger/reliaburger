@@ -296,11 +296,28 @@ impl IntentCommands {
     /// Only a network helper may replace an earlier positively retired role;
     /// the workload launcher is never implicitly repeated.
     pub async fn start_role(
+        self,
+        role: RuntimeRole,
+        program: &Path,
+        arguments: &[String],
+        environment: &BTreeMap<String, String>,
+    ) -> io::Result<Self> {
+        self.start_role_leased(role, program, arguments, environment, None)
+            .await
+    }
+
+    /// Bind a long-lived command durably before asking its owner to activate it.
+    /// Cancellation retains the claim through binding and activation acknowledgement.
+    /// Only a network helper may replace an earlier positively retired role;
+    /// the workload launcher is never implicitly repeated. A launcher for a
+    /// workload under a writer lease (#2114) starts with `writer_lease_ns`.
+    pub async fn start_role_leased(
         mut self,
         role: RuntimeRole,
         program: &Path,
         arguments: &[String],
         environment: &BTreeMap<String, String>,
+        writer_lease_ns: Option<u64>,
     ) -> io::Result<Self> {
         let program = program.to_owned();
         let arguments = arguments.to_vec();
@@ -332,7 +349,7 @@ impl IntentCommands {
                 .map_err(io::Error::other)?;
             self.claim = self.claim.bind_role(role, id.clone()).await?;
             self.collection(role)
-                .start(&id)
+                .start_leased(&id, writer_lease_ns)
                 .await
                 .map_err(io::Error::other)?;
             Ok(self)
@@ -343,6 +360,24 @@ impl IntentCommands {
 
     /// Recover positive state from the exact role binding, never an adopted PID.
     /// None means no command was authorised for this role, including prepared attempts.
+    /// Extend the writer lease of `role`'s bound command to `expires_ns`, or
+    /// end it now when `None` (#2114). Returns the expiry its owner holds.
+    pub async fn role_writer_lease(
+        &self,
+        role: RuntimeRole,
+        expires_ns: Option<u64>,
+    ) -> io::Result<u64> {
+        let id = self
+            .binding(role)
+            .ok_or_else(|| io::Error::other("the runtime role has no bound command"))?;
+        let commands = self.collection(role);
+        match expires_ns {
+            Some(expires_ns) => commands.renew_writer_lease(id, expires_ns).await,
+            None => commands.revoke_writer_lease(id).await.map(|()| 0),
+        }
+        .map_err(io::Error::other)
+    }
+
     pub async fn role_state(&self, role: RuntimeRole) -> io::Result<Option<CommandState>> {
         self.validate_roles().await?;
         match self.binding(role) {

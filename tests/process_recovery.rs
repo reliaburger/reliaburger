@@ -32,6 +32,7 @@ fn spec(script: &str) -> OciSpec {
         reusable_executor: false,
         host_process: true,
         initialiser: false,
+        writer_lease: false,
         root: OciRoot {
             path: reliaburger::grill::oci::HOST_ROOT.into(),
             readonly: false,
@@ -2376,4 +2377,162 @@ async fn retirement_and_startup_remove_what_a_crash_left_behind() {
         recovered.launch_inventory().await.unwrap().unwrap()[0].instance_id,
         id
     );
+}
+
+/// The writer lease (#2114): a workload whose spec runs under one, as
+/// replica `default/{app}-0`.
+fn leased(app: &str, script: &str) -> (InstanceId, OciSpec) {
+    let mut spec = spec(script);
+    spec.writer_lease = true;
+    (InstanceId(format!("default__{app}-0")), spec)
+}
+
+/// Grant `default/{app}-0` a writer lease that runs out `seconds` from now,
+/// in this process's lease book, as the leader's answer would. Returns its
+/// expiry on the boot clock.
+fn grant_lease(app: &str, seconds: u64) -> u64 {
+    use reliaburger::moves::writer_lease::{LEASE, book};
+    let replica = reliaburger::moves::Replica {
+        app: reliaburger::meat::types::AppId::new(app, "default"),
+        ordinal: 0,
+    };
+    book().place(&[(replica.clone(), 0)].into_iter().collect());
+    let now = reliaburger::onion::lease::boot_clock_ns();
+    let sent = (now + seconds * 1_000_000_000).saturating_sub(LEASE.as_nanos() as u64);
+    book().grant(&replica, 0, sent).unwrap()
+}
+
+/// Wait for `id` to stop, reading it through a fresh runtime as a
+/// restarted Bun would, and return the boot-clock time it was first seen
+/// stopped.
+async fn seen_stopped_at(directory: &Path, id: &InstanceId, within: Duration) -> u64 {
+    tokio::time::timeout(within, async {
+        loop {
+            let observer = runtime(directory);
+            if matches!(observer.state(id).await, Ok(ContainerState::Stopped)) {
+                return reliaburger::onion::lease::boot_clock_ns();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the workload outlived its writer lease")
+}
+
+/// #2114, F1's first condition: with Bun gone, the workload owner stops a
+/// workload before its writer lease runs out, by its stop signal.
+#[tokio::test]
+async fn the_owner_stops_a_workload_before_its_writer_lease_runs_out_without_bun() {
+    let directory = tempfile::tempdir().unwrap();
+    let (id, spec) = leased("stops", "trap 'exit 0' TERM; while :; do sleep 0.1; done");
+    let grill = runtime(directory.path());
+    grill.create(&id, &spec).await.unwrap();
+    let expires = grant_lease("stops", 13);
+    grill.start(&id).await.unwrap();
+    // Bun goes away: nothing renews, nothing stops it but its owner.
+    drop(grill);
+    let stopped = seen_stopped_at(directory.path(), &id, Duration::from_secs(20)).await;
+    assert!(
+        stopped < expires,
+        "seen running {} ms past its lease",
+        (stopped - expires) / 1_000_000
+    );
+    let observer = runtime(directory.path());
+    assert_eq!(observer.exit_code(&id).await.unwrap(), Some(0));
+}
+
+/// #2114: a workload that ignores its stop signal is killed before its
+/// lease runs out, not after.
+#[tokio::test]
+async fn the_owner_kills_a_workload_that_ignores_its_stop_before_the_lease_runs_out() {
+    let directory = tempfile::tempdir().unwrap();
+    let (id, spec) = leased("stubborn", "trap '' TERM; while :; do sleep 0.1; done");
+    let grill = runtime(directory.path());
+    grill.create(&id, &spec).await.unwrap();
+    let expires = grant_lease("stubborn", 13);
+    grill.start(&id).await.unwrap();
+    drop(grill);
+    let stopped = seen_stopped_at(directory.path(), &id, Duration::from_secs(20)).await;
+    assert!(stopped < expires, "seen running past its lease");
+}
+
+/// #2114: no lease, or one too short to run under, and the workload never
+/// starts: Bun refuses, naming why.
+#[tokio::test]
+async fn a_workload_under_a_writer_lease_never_starts_without_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let grill = runtime(directory.path());
+    let mut unleased = spec("sleep 60");
+    unleased.writer_lease = true;
+    let id = InstanceId("default__unleased-0".into());
+    grill.create(&id, &unleased).await.unwrap();
+    let error = grill.start(&id).await.unwrap_err().to_string();
+    assert!(error.contains("standby-protected"), "{error}");
+    assert!(!matches!(
+        grill.state(&id).await,
+        Ok(ContainerState::Running)
+    ));
+
+    // Five seconds left is inside the owner's stop budget: too short.
+    let (short, spec) = leased("short", "sleep 60");
+    grill.create(&short, &spec).await.unwrap();
+    grant_lease("short", 5);
+    let error = grill.start(&short).await.unwrap_err().to_string();
+    assert!(error.contains("runs out too soon"), "{error}");
+}
+
+/// #2114: renewing keeps a workload past its first lease; revoking it,
+/// when the leader says the council moved it on, kills it at once.
+#[tokio::test]
+async fn a_renewed_lease_keeps_the_workload_and_a_revoked_one_kills_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let (id, spec) = leased("renewed", "while :; do sleep 0.1; done");
+    let grill = runtime(directory.path());
+    grill.create(&id, &spec).await.unwrap();
+    let expires = grant_lease("renewed", 13);
+    grill.start(&id).await.unwrap();
+    let held = grill
+        .renew_writer_lease(&id, expires + 60_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(held, expires + 60_000_000_000);
+    // An older expiry never shortens it.
+    assert_eq!(grill.renew_writer_lease(&id, expires).await.unwrap(), held);
+    // Past where the first lease would have stopped it.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(matches!(
+        grill.state(&id).await,
+        Ok(ContainerState::Running)
+    ));
+    grill.revoke_writer_lease(&id).await.unwrap();
+    let revoked = reliaburger::onion::lease::boot_clock_ns();
+    let stopped = seen_stopped_at(directory.path(), &id, Duration::from_secs(5)).await;
+    assert!(stopped - revoked < 3_000_000_000);
+    // No grant revives a revoked lease: its owner holds 0, or has gone.
+    assert!(
+        grill
+            .renew_writer_lease(&id, u64::MAX)
+            .await
+            .is_ok_and(|held| held == 0)
+            || matches!(grill.state(&id).await, Ok(ContainerState::Stopped))
+    );
+}
+
+/// #2114: a workload started without a writer lease can't be put under
+/// one later: its owner refuses, so the leader can never count it fenced.
+#[tokio::test]
+async fn a_workload_started_without_a_lease_refuses_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let id = InstanceId("default__plain-0".into());
+    let grill = runtime(directory.path());
+    grill.create(&id, &spec("sleep 60")).await.unwrap();
+    grill.start(&id).await.unwrap();
+    let error = grill.renew_writer_lease(&id, u64::MAX).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("doesn't run under a writer lease"),
+        "{error}"
+    );
+    grill.kill(&id).await.unwrap();
 }

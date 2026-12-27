@@ -1,0 +1,1093 @@
+//! The writer lease: what keeps a standby-protected app's old home from
+//! writing once its standby takes over (#2114, spike F1).
+//!
+//! A failover can't assume a node gossip calls dead really is dead. A home
+//! cut off by a partition, or whose Bun crashed, still runs its container,
+//! and the leader can't tell it from a powered-off one. So the home may run
+//! a standby-protected app only while it holds a lease, and the leader fails
+//! the app over only once that lease has run out on any clock. Spike F1
+//! (`docs/plans/2026-12-26-spike-f1-writer-lease.md`) found five conditions
+//! that make this safe, and its model (`lease_model_tests.rs`) runs the
+//! pieces in this file:
+//!
+//! 1. **The workload owner enforces the lease**, not Bun: it outlives Bun.
+//!    [`OwnerLease`] is its half. It stops the app [`STOP_BUDGET`] before
+//!    the lease runs out and kills it [`KILL_BUDGET`] before, so the app is
+//!    gone by expiry even when Bun is dead.
+//! 2. **The lease runs from when Bun sent the renewal**, on this boot's
+//!    `CLOCK_BOOTTIME` ([`crate::onion::lease::boot_clock_ns`]), never
+//!    shrinks, and lives in memory only. [`WriterLease::grant`] is the rule,
+//!    and [`LeaseBook`] is Bun's copy, which a start of a protected app must
+//!    find valid.
+//! 3. **The leader grants only after proving it leads, and only to the
+//!    placement**: [`grant_decision`], called after a leadership proof that
+//!    started after the renewal arrived.
+//! 4. **The leader counts silence on its own clock, from its own takeover**,
+//!    and refuses renewals while a failover of the app is committing:
+//!    [`WriterContacts`].
+//! 5. **Failover waits for both clocks**: [`should_fail_over`].
+//!
+//! Neither side reads the other's clock. The home's lease starts before the
+//! leader's count does and is shorter than the leader's wait, by [`MARGIN`],
+//! which covers clocks up to a seventh apart ([`required_margin`]).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::app::AppSpec;
+use crate::council::term_contacts::TermContacts;
+use crate::meat::NodeId;
+
+use super::node::ReplicaGrant;
+use super::types::Replica;
+
+/// How long a grant lets the home run the app, from when Bun sent the
+/// renewal. Onion's view lease (`CONSUMER_VIEW_LEASE`) is the same: it rides
+/// out about 40 s without a leader.
+pub const LEASE: Duration = Duration::from_secs(60);
+
+/// How often Bun renews a lease it holds: six chances per lease.
+pub const RENEW_EVERY: Duration = Duration::from_secs(10);
+
+/// How often Bun asks while it holds no valid lease for a protected app.
+pub const RETRY_EVERY: Duration = Duration::from_secs(1);
+
+/// How long before expiry the workload owner sends the app its stop signal.
+/// It must cover the longest stop plus one late check on a fast clock:
+/// `STOP_BUDGET >= (stop + check interval) × (1 + drift)`.
+pub const STOP_BUDGET: Duration = Duration::from_secs(10);
+
+/// How long before expiry the owner kills an app that hasn't stopped yet,
+/// and kills at once one it finds past this point. What's left of
+/// [`STOP_BUDGET`] after this is the app's grace.
+pub const KILL_BUDGET: Duration = Duration::from_secs(5);
+
+/// The longest the owner sleeps between two looks at its lease. A sleep is
+/// measured on a clock that stops while the machine is suspended, and the
+/// lease on one that doesn't, so a long sleep could outlast the lease.
+pub const OWNER_CHECK_EVERY: Duration = Duration::from_secs(1);
+
+/// How much longer than [`LEASE`] the leader waits in silence before a
+/// failover. Onion's `CONSUMER_DISCHARGE_MARGIN`; it covers clocks up to a
+/// seventh apart, where real ones are within 0.05%.
+pub const MARGIN: Duration = Duration::from_secs(20);
+
+/// The silence, on the leader's clock, after which the home's lease has run
+/// out on its own clock.
+pub const SILENCE_BEFORE_FAILOVER: Duration =
+    Duration::from_secs(LEASE.as_secs() + MARGIN.as_secs());
+
+/// How long gossip must call the home Dead before the leader fails an app
+/// over (the plan's question 2). At least the lease plus its margin, so the
+/// lease costs no downtime.
+pub const FAILOVER_AFTER: Duration = Duration::from_secs(120);
+
+/// The most any clock's rate may differ from true time, in parts per
+/// million, that the design assumes: 1%.
+pub const MAX_DRIFT_PPM: u64 = 10_000;
+
+const PPM: u128 = 1_000_000;
+
+fn nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The least margin that keeps the home's lease and the leader's wait
+/// disjoint when every clock runs within `drift_ppm` of true time.
+///
+/// The home's lease runs out at most `lease / (1 − ρ)` of true time after
+/// Bun sent the renewal. The leader served that renewal later, and waits at
+/// least `(lease + margin) / (1 + ρ)`. The second must not be shorter than
+/// the first, which gives `margin ≥ lease × 2ρ / (1 − ρ)`.
+pub fn required_margin(lease: Duration, drift_ppm: u64) -> Duration {
+    let drift = u128::from(drift_ppm.min(999_999));
+    let numerator = lease.as_nanos() * 2 * drift;
+    let margin = numerator.div_ceil(PPM - drift);
+    Duration::from_nanos(u64::try_from(margin).unwrap_or(u64::MAX))
+}
+
+/// A node's lease on one replica, at one ownership epoch, on this boot's
+/// clock. Held in memory only: a lease read back after a reboot would be
+/// measured against a clock that started again near zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriterLease {
+    /// The replica's ownership epoch the grant was for.
+    pub epoch: u64,
+    /// Expiry in nanoseconds on [`crate::onion::lease::boot_clock_ns`].
+    pub expires_ns: u64,
+}
+
+impl WriterLease {
+    /// Apply a grant for a renewal Bun sent at `sent_ns`. A grant never
+    /// shortens a lease, and an older epoch's grant never replaces a newer
+    /// one's.
+    pub fn grant(held: Option<Self>, epoch: u64, sent_ns: u64, lease: Duration) -> Self {
+        let fresh = Self {
+            epoch,
+            expires_ns: sent_ns.saturating_add(nanos(lease)),
+        };
+        match held {
+            Some(held) if held.epoch > epoch => held,
+            Some(held) if held.epoch == epoch => Self {
+                expires_ns: held.expires_ns.max(fresh.expires_ns),
+                ..held
+            },
+            _ => fresh,
+        }
+    }
+
+    /// Whether the app may start or keep running at `epoch` at `now_ns`:
+    /// the owner stops it `stop_budget` early, so it's gone by expiry.
+    pub fn allows(&self, epoch: u64, now_ns: u64, stop_budget: Duration) -> bool {
+        self.epoch == epoch && now_ns.saturating_add(nanos(stop_budget)) < self.expires_ns
+    }
+}
+
+/// What the workload owner does about its lease now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerVerdict {
+    /// Keep running; look again by `look_by_ns` at the latest.
+    Run {
+        /// When the owner must look at its lease again.
+        look_by_ns: u64,
+    },
+    /// Send the app its stop signal now; kill it at `kill_at_ns`.
+    Stop {
+        /// When an app still running is killed.
+        kill_at_ns: u64,
+    },
+    /// Kill the app now: the lease is too close to its end for a grace.
+    Kill,
+}
+
+/// The workload owner's half of the lease: an expiry on this boot's clock
+/// that only ever moves later, until it's revoked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnerLease {
+    expires_ns: u64,
+    revoked: bool,
+}
+
+impl OwnerLease {
+    /// A lease that runs out at `expires_ns` on the boot clock.
+    pub fn new(expires_ns: u64) -> Self {
+        Self {
+            expires_ns,
+            revoked: false,
+        }
+    }
+
+    /// Extend the lease to `expires_ns`, never shortening it, and never
+    /// after a revocation. Returns the expiry now held.
+    pub fn extend(&mut self, expires_ns: u64) -> u64 {
+        if !self.revoked {
+            self.expires_ns = self.expires_ns.max(expires_ns);
+        }
+        self.expires_ns
+    }
+
+    /// End the lease now, for good: the leader said this node no longer
+    /// holds the app, so a grant still on its way means nothing.
+    pub fn revoke(&mut self) {
+        self.revoked = true;
+        self.expires_ns = 0;
+    }
+
+    /// The expiry on the boot clock.
+    pub fn expires_ns(&self) -> u64 {
+        self.expires_ns
+    }
+
+    /// What to do at boot-clock time `now_ns`.
+    pub fn verdict(&self, now_ns: u64) -> OwnerVerdict {
+        let kill_at = self.expires_ns.saturating_sub(nanos(KILL_BUDGET));
+        let stop_at = self.expires_ns.saturating_sub(nanos(STOP_BUDGET));
+        if now_ns >= kill_at {
+            OwnerVerdict::Kill
+        } else if now_ns >= stop_at {
+            OwnerVerdict::Stop {
+                kill_at_ns: kill_at,
+            }
+        } else {
+            OwnerVerdict::Run {
+                look_by_ns: stop_at.min(now_ns.saturating_add(nanos(OWNER_CHECK_EVERY))),
+            }
+        }
+    }
+}
+
+/// What the leader knows when it considers failing an app over, all on its
+/// own clock.
+#[derive(Debug, Clone, Copy)]
+pub struct FailoverView {
+    /// How long gossip has called the home Dead, if it does.
+    pub home_dead_for: Option<Duration>,
+    /// How long since this leader last granted the home's lease, or since
+    /// it took over if it never has ([`WriterContacts::silence`]).
+    pub home_silence: Duration,
+    /// The leader has proved its quorum.
+    pub quorum: bool,
+    /// The standby holds a complete cut and is reachable.
+    pub standby_ready: bool,
+}
+
+/// The waits a failover decision uses.
+#[derive(Debug, Clone, Copy)]
+pub struct FailoverTimings {
+    /// How long the home must be Dead in gossip.
+    pub failover_after: Duration,
+    /// The lease the home was granted.
+    pub lease: Duration,
+    /// How much longer than the lease the leader waits in silence.
+    pub margin: Duration,
+}
+
+impl Default for FailoverTimings {
+    fn default() -> Self {
+        Self {
+            failover_after: FAILOVER_AFTER,
+            lease: LEASE,
+            margin: MARGIN,
+        }
+    }
+}
+
+/// Whether the leader may fail an app over now. Gossip is the policy: the
+/// home has been Dead for `failover_after`. The lease is the safety: the
+/// leader hasn't granted it for the lease plus the margin, so the home's
+/// own clock has run its lease out.
+pub fn should_fail_over(view: &FailoverView, timings: &FailoverTimings) -> bool {
+    view.quorum
+        && view.standby_ready
+        && view
+            .home_dead_for
+            .is_some_and(|dead| dead >= timings.failover_after)
+        && view.home_silence >= timings.lease.saturating_add(timings.margin)
+}
+
+/// Why the leader refused to grant a replica's lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum WriterRefusal {
+    /// The app has no standby, so it needs no lease.
+    #[error("the app has no standby, so it needs no writer lease")]
+    NotProtected,
+    /// The council doesn't place the replica on the node that asked.
+    #[error("the council doesn't place this replica on the node that asked")]
+    NotPlacedHere,
+    /// The node asked at an epoch the council has moved on from, or not
+    /// reached.
+    #[error("the replica is at epoch {current}, not {asked}")]
+    EpochMoved {
+        /// The epoch the node asked at.
+        asked: u64,
+        /// The council's epoch.
+        current: u64,
+    },
+    /// The leader is committing a failover of the app.
+    #[error("the app is failing over")]
+    FailingOver,
+}
+
+impl WriterRefusal {
+    /// Whether the refusal means the node must stop the replica now: the
+    /// council has it elsewhere, at another epoch, or is failing it over.
+    /// An app that no longer has a standby needs no lease, so that refusal
+    /// stops nothing.
+    pub fn revokes(&self) -> bool {
+        !matches!(self, WriterRefusal::NotProtected)
+    }
+}
+
+/// What a node's workload owners must be told after a renewal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeasePush {
+    /// Extend the running replica's lease to `expires_ns`.
+    Extend {
+        /// The replica.
+        replica: Replica,
+        /// The new expiry on the boot clock.
+        expires_ns: u64,
+    },
+    /// End the running replica's lease now: its owner kills it.
+    Revoke {
+        /// The replica.
+        replica: Replica,
+    },
+}
+
+/// Where the council places one replica, as the leader sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacementView {
+    /// The node the council places it on, if any.
+    pub home: Option<NodeId>,
+    /// Its ownership epoch.
+    pub epoch: u64,
+    /// Its app has a standby.
+    pub protected: bool,
+}
+
+/// Whether the leader, having just proved it leads, may grant `node` a
+/// lease on a replica at `asked_epoch`: only for a protected app, only to
+/// the node the council places it on, at that epoch.
+pub fn grant_decision(
+    view: &PlacementView,
+    node: &NodeId,
+    asked_epoch: u64,
+) -> Result<(), WriterRefusal> {
+    if !view.protected {
+        return Err(WriterRefusal::NotProtected);
+    }
+    if view.home.as_ref() != Some(node) {
+        return Err(WriterRefusal::NotPlacedHere);
+    }
+    if view.epoch != asked_epoch {
+        return Err(WriterRefusal::EpochMoved {
+            asked: asked_epoch,
+            current: view.epoch,
+        });
+    }
+    Ok(())
+}
+
+/// The leader's answer to a renewal from `node`, once it has proved it
+/// leads: each replica asked for, with where the council places it, is
+/// granted only to its placed home at its epoch, and never while its
+/// failover is committing. `now` is taken after the proof, and each grant
+/// is recorded at it.
+pub fn answer_renewal(
+    asked: &[(ReplicaGrant, PlacementView)],
+    node: &NodeId,
+    contacts: &mut WriterContacts,
+    now: Instant,
+) -> WriterRenewAnswer {
+    let mut answer = WriterRenewAnswer::default();
+    for (grant, view) in asked {
+        let decided = grant_decision(view, node, grant.epoch).and_then(|()| {
+            if contacts.record(&grant.replica, now) {
+                Ok(())
+            } else {
+                Err(WriterRefusal::FailingOver)
+            }
+        });
+        match decided {
+            Ok(()) => answer.granted.push(grant.clone()),
+            Err(refusal) => answer.refused.push(WriterRefused {
+                replica: grant.replica.clone(),
+                refusal,
+            }),
+        }
+    }
+    answer
+}
+
+/// Where the council places `replica`, and whether its app has a standby,
+/// in committed state.
+pub fn placement_view(
+    desired: &crate::council::types::DesiredState,
+    replica: &Replica,
+) -> PlacementView {
+    let home = desired.scheduling.get(&replica.app).and_then(|placements| {
+        placements
+            .iter()
+            .find(|placement| placement.ordinal == replica.ordinal)
+            .map(|placement| placement.node_id.clone())
+    });
+    PlacementView {
+        home,
+        epoch: desired.moves.epoch(replica),
+        protected: desired
+            .apps
+            .get(&replica.app)
+            .is_some_and(standby_protected),
+    }
+}
+
+/// Whether an app's replicas run under a writer lease: whether it has a
+/// standby.
+///
+/// Nothing has one yet: group 3 of the 0.4.2 plan adds `[app.x.standby]`
+/// (#2114), and this becomes `spec.standby.is_some()` when it lands. Until
+/// then every lease path is built and tested, and no app takes it.
+// TODO(#2114): `spec.standby.is_some()` once group 3's spec is on the train.
+pub fn standby_protected(spec: &AppSpec) -> bool {
+    let _ = spec;
+    false
+}
+
+/// The leader's memory of the writer leases it granted, this term, and of
+/// the failovers it is committing.
+///
+/// Volatile on purpose, as [`crate::onion::lease::ConsumerContacts`] is: a
+/// new leader has granted nothing, so it counts every replica's silence
+/// from the moment it took over, and can only fail over later than a leader
+/// with full memory would, never sooner.
+#[derive(Debug, Clone, Default)]
+pub struct WriterContacts {
+    granted: TermContacts<Replica, Instant>,
+    committing: BTreeSet<Replica>,
+}
+
+impl WriterContacts {
+    /// No term yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Note the current Raft term. A new term forgets every grant and
+    /// counts silence from `now`. A failover in flight keeps refusing
+    /// renewals until its outcome is known.
+    pub fn observe_term(&mut self, term: u64, now: Instant) {
+        self.granted.observe_term(term, now);
+    }
+
+    /// Record that `replica` was granted at `now`, to the node the council
+    /// places it on. Returns `false`, recording nothing, while a failover
+    /// of `replica` is committing: granting it then could hand the old home
+    /// a lease the failover is about to stop waiting for.
+    pub fn record(&mut self, replica: &Replica, now: Instant) -> bool {
+        if self.committing.contains(replica) {
+            return false;
+        }
+        self.granted.record(replica.clone(), now);
+        true
+    }
+
+    /// Whether a failover of `replica` is committing.
+    pub fn failing_over(&self, replica: &Replica) -> bool {
+        self.committing.contains(replica)
+    }
+
+    /// How long `replica` has gone without a grant from this leader:
+    /// since its last one, or since this leader took over. Zero before any
+    /// term, so nothing fails over before the leader has counted.
+    pub fn silence(&self, replica: &Replica, now: Instant) -> Duration {
+        self.granted
+            .last_heard(replica)
+            .map_or(Duration::ZERO, |last| now.saturating_duration_since(last))
+    }
+
+    /// Refuse renewals of `replica` until its failover has an outcome.
+    /// Part (b) of group 4 calls this before it writes the failover.
+    pub fn begin_failover(&mut self, replica: &Replica) {
+        self.committing.insert(replica.clone());
+    }
+
+    /// The failover of `replica` committed or was refused at `now`. Its
+    /// silence counts from now: the new home has been granted nothing yet.
+    pub fn finish_failover(&mut self, replica: &Replica, now: Instant) {
+        self.committing.remove(replica);
+        self.granted.record(replica.clone(), now);
+    }
+}
+
+/// A node's renewal of the writer leases on the protected replicas the
+/// council places on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriterRenewRequest {
+    /// The node asking.
+    pub node_id: String,
+    /// Each replica it asks for, at the epoch it was placed at.
+    pub replicas: Vec<ReplicaGrant>,
+}
+
+/// One replica the leader didn't grant, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriterRefused {
+    /// The replica.
+    pub replica: Replica,
+    /// Why.
+    pub refusal: WriterRefusal,
+}
+
+/// The leader's answer to a renewal. A replica in `granted` holds its lease
+/// until [`LEASE`] after the node *sent* the request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriterRenewAnswer {
+    /// The replicas granted, at the epoch asked.
+    pub granted: Vec<ReplicaGrant>,
+    /// The replicas refused.
+    pub refused: Vec<WriterRefused>,
+}
+
+/// Why Bun won't start a protected replica.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StartRefusal {
+    /// The council hasn't told this Bun that it places the replica here,
+    /// at an epoch, since it started.
+    #[error("{0} is standby-protected and this node hasn't been placed it since Bun started")]
+    NotPlaced(Replica),
+    /// No grant, or none that runs long enough.
+    #[error("{replica} is standby-protected and has no writer lease to start under ({detail})")]
+    NoLease {
+        /// The replica.
+        replica: Replica,
+        /// What the book holds.
+        detail: String,
+    },
+}
+
+/// One protected replica placed on this node, and its lease.
+#[derive(Debug, Clone, Copy)]
+struct BookEntry {
+    epoch: u64,
+    lease: Option<WriterLease>,
+}
+
+/// Bun's copy of its writer leases, in memory, for this Bun process.
+///
+/// The placement reconciler says which protected replicas the council
+/// places here ([`LeaseBook::place`]), the renewal loop applies grants
+/// ([`LeaseBook::grant`]), and every start of a protected replica asks for
+/// a lease to start under ([`LeaseBook::start_lease`]). A fresh Bun knows
+/// nothing, so it starts nothing protected until the council has placed
+/// the replica and granted it: never from a checkpoint alone.
+#[derive(Debug, Default)]
+pub struct LeaseBook {
+    entries: Mutex<BTreeMap<Replica, BookEntry>>,
+}
+
+impl LeaseBook {
+    fn entries(&self) -> std::sync::MutexGuard<'_, BTreeMap<Replica, BookEntry>> {
+        // A panic while holding this lock leaves the map whole: every
+        // change is one insert or remove.
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The protected replicas the council places here now, at their
+    /// epochs. A replica no longer placed here is forgotten, and one placed
+    /// at a newer epoch starts again with no lease.
+    pub fn place(&self, placed: &BTreeMap<Replica, u64>) {
+        let mut entries = self.entries();
+        entries.retain(|replica, _| placed.contains_key(replica));
+        for (replica, epoch) in placed {
+            let entry = entries.entry(replica.clone()).or_insert(BookEntry {
+                epoch: *epoch,
+                lease: None,
+            });
+            if entry.epoch != *epoch {
+                *entry = BookEntry {
+                    epoch: *epoch,
+                    lease: None,
+                };
+            }
+        }
+    }
+
+    /// The replicas to renew, at the epochs they're placed at.
+    pub fn renewals(&self) -> Vec<ReplicaGrant> {
+        self.entries()
+            .iter()
+            .map(|(replica, entry)| ReplicaGrant {
+                replica: replica.clone(),
+                epoch: entry.epoch,
+            })
+            .collect()
+    }
+
+    /// Whether every protected replica here holds a lease valid at `now_ns`.
+    pub fn all_leased(&self, now_ns: u64) -> bool {
+        self.entries().values().all(|entry| {
+            entry
+                .lease
+                .is_some_and(|lease| lease.allows(entry.epoch, now_ns, STOP_BUDGET))
+        })
+    }
+
+    /// Apply a grant for a renewal sent at `sent_ns`. Returns the lease's
+    /// expiry if the grant is for the epoch the replica is placed at here.
+    pub fn grant(&self, replica: &Replica, epoch: u64, sent_ns: u64) -> Option<u64> {
+        let mut entries = self.entries();
+        let entry = entries.get_mut(replica)?;
+        if entry.epoch != epoch {
+            return None;
+        }
+        let lease = WriterLease::grant(entry.lease, epoch, sent_ns, LEASE);
+        entry.lease = Some(lease);
+        Some(lease.expires_ns)
+    }
+
+    /// Drop `replica`'s lease: the leader said this node doesn't hold it.
+    /// It stays placed, so a later grant at its epoch can lease it again.
+    pub fn revoke(&self, replica: &Replica) {
+        if let Some(entry) = self.entries().get_mut(replica) {
+            entry.lease = None;
+        }
+    }
+
+    /// Apply the leader's answer to a renewal Bun sent at `sent_ns`, and
+    /// return what the workload owners must be told. A refusal that says
+    /// the council has moved the replica on revokes its lease at once: a
+    /// home that wakes from a frozen VM with time left on its own clock
+    /// stops at its next renewal, not when that time runs out (#3251).
+    pub fn apply(&self, answer: &WriterRenewAnswer, sent_ns: u64) -> Vec<LeasePush> {
+        let mut pushes = Vec::new();
+        for granted in &answer.granted {
+            if let Some(expires_ns) = self.grant(&granted.replica, granted.epoch, sent_ns) {
+                pushes.push(LeasePush::Extend {
+                    replica: granted.replica.clone(),
+                    expires_ns,
+                });
+            }
+        }
+        for refused in &answer.refused {
+            if refused.refusal.revokes() && self.is_placed(&refused.replica) {
+                self.revoke(&refused.replica);
+                pushes.push(LeasePush::Revoke {
+                    replica: refused.replica.clone(),
+                });
+            }
+        }
+        pushes
+    }
+
+    /// Whether `replica` is protected and placed here.
+    pub fn is_placed(&self, replica: &Replica) -> bool {
+        self.entries().contains_key(replica)
+    }
+
+    /// The expiry to start `replica` under at `now_ns`, if its lease allows
+    /// a start at the epoch it's placed at.
+    pub fn start_lease(&self, replica: &Replica, now_ns: u64) -> Result<u64, StartRefusal> {
+        let entries = self.entries();
+        let entry = entries
+            .get(replica)
+            .ok_or_else(|| StartRefusal::NotPlaced(replica.clone()))?;
+        match entry.lease {
+            Some(lease) if lease.allows(entry.epoch, now_ns, STOP_BUDGET) => Ok(lease.expires_ns),
+            Some(lease) => Err(StartRefusal::NoLease {
+                replica: replica.clone(),
+                detail: if lease.epoch != entry.epoch {
+                    format!("its lease is for epoch {}", lease.epoch)
+                } else {
+                    "its lease runs out too soon".into()
+                },
+            }),
+            None => Err(StartRefusal::NoLease {
+                replica: replica.clone(),
+                detail: "the leader hasn't granted one yet".into(),
+            }),
+        }
+    }
+}
+
+/// This Bun process's lease book.
+///
+/// One per process, like the boot clock it's measured on: the reconciler,
+/// the renewal loop and every runtime start share it, and none of them
+/// holds its lock across an `.await`.
+pub fn book() -> &'static LeaseBook {
+    static BOOK: OnceLock<LeaseBook> = OnceLock::new();
+    BOOK.get_or_init(LeaseBook::default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meat::types::AppId;
+
+    const SECOND: u64 = 1_000_000_000;
+
+    fn replica(ordinal: u32) -> Replica {
+        Replica {
+            app: AppId::new("db", "default"),
+            ordinal,
+        }
+    }
+
+    #[test]
+    fn the_parameters_meet_the_spikes_bounds() {
+        // The margin covers the drift the design assumes, and more.
+        assert!(required_margin(LEASE, MAX_DRIFT_PPM) <= MARGIN);
+        assert!(required_margin(LEASE, 142_000) <= MARGIN);
+        assert!(required_margin(LEASE, 143_000) > MARGIN);
+        // The lease costs no downtime: gossip's wait hides it.
+        assert!(SILENCE_BEFORE_FAILOVER <= FAILOVER_AFTER);
+        assert_eq!(SILENCE_BEFORE_FAILOVER, LEASE + MARGIN);
+        // The kill comes after the stop, and both before expiry.
+        assert!(KILL_BUDGET < STOP_BUDGET);
+        assert!(OWNER_CHECK_EVERY < KILL_BUDGET);
+        // Six renewals per lease, and a retry well inside one.
+        assert_eq!(LEASE.as_secs() / RENEW_EVERY.as_secs(), 6);
+        assert!(RETRY_EVERY < RENEW_EVERY);
+    }
+
+    #[test]
+    fn the_margin_bound_is_the_spikes() {
+        // 60 s at 1%: 1.2 s, rounded up; at 10%: 13.3 s.
+        assert_eq!(
+            required_margin(LEASE, 10_000),
+            Duration::from_nanos(1_212_121_213)
+        );
+        assert_eq!(
+            required_margin(LEASE, 100_000).as_millis(),
+            13_333,
+            "60 s at 10% drift"
+        );
+        assert_eq!(required_margin(LEASE, 0), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_grant_runs_from_the_send_and_never_shortens_a_lease() {
+        let lease = WriterLease::grant(None, 3, 100 * SECOND, LEASE);
+        assert_eq!(lease.expires_ns, 160 * SECOND);
+        // A slow answer to an older renewal lands after a newer one.
+        let lease = WriterLease::grant(Some(lease), 3, 90 * SECOND, LEASE);
+        assert_eq!(lease.expires_ns, 160 * SECOND);
+        let lease = WriterLease::grant(Some(lease), 3, 110 * SECOND, LEASE);
+        assert_eq!(lease.expires_ns, 170 * SECOND);
+    }
+
+    #[test]
+    fn an_older_epochs_grant_never_replaces_a_newer_one() {
+        let newer = WriterLease::grant(None, 4, 100 * SECOND, LEASE);
+        let after = WriterLease::grant(Some(newer), 3, 200 * SECOND, LEASE);
+        assert_eq!(after, newer);
+        // A newer epoch's grant replaces an older lease outright.
+        let newest = WriterLease::grant(Some(newer), 5, 50 * SECOND, LEASE);
+        assert_eq!(
+            newest,
+            WriterLease {
+                epoch: 5,
+                expires_ns: 110 * SECOND
+            }
+        );
+    }
+
+    #[test]
+    fn a_lease_allows_only_its_epoch_and_only_before_the_stop_budget() {
+        let lease = WriterLease {
+            epoch: 2,
+            expires_ns: 100 * SECOND,
+        };
+        assert!(lease.allows(2, 89 * SECOND, STOP_BUDGET));
+        assert!(!lease.allows(2, 90 * SECOND, STOP_BUDGET));
+        assert!(!lease.allows(1, 10 * SECOND, STOP_BUDGET));
+        assert!(!lease.allows(3, 10 * SECOND, STOP_BUDGET));
+    }
+
+    #[test]
+    fn the_owner_stops_ten_seconds_early_and_kills_five_seconds_early() {
+        let mut lease = OwnerLease::new(100 * SECOND);
+        assert_eq!(
+            lease.verdict(10 * SECOND),
+            OwnerVerdict::Run {
+                look_by_ns: 11 * SECOND
+            }
+        );
+        assert_eq!(
+            lease.verdict(89_500_000_000),
+            OwnerVerdict::Run {
+                look_by_ns: 90 * SECOND
+            }
+        );
+        assert_eq!(
+            lease.verdict(90 * SECOND),
+            OwnerVerdict::Stop {
+                kill_at_ns: 95 * SECOND
+            }
+        );
+        assert_eq!(lease.verdict(95 * SECOND), OwnerVerdict::Kill);
+        // Found already past: killed at once, no grace.
+        assert_eq!(lease.verdict(500 * SECOND), OwnerVerdict::Kill);
+        // An extension never shortens it.
+        assert_eq!(lease.extend(50 * SECOND), 100 * SECOND);
+        assert_eq!(lease.extend(130 * SECOND), 130 * SECOND);
+        assert!(matches!(
+            lease.verdict(95 * SECOND),
+            OwnerVerdict::Run { .. }
+        ));
+        // A revoked lease kills at once, and no late grant revives it.
+        lease.revoke();
+        assert_eq!(lease.verdict(95 * SECOND), OwnerVerdict::Kill);
+        assert_eq!(lease.extend(1_000 * SECOND), 0);
+        assert_eq!(lease.verdict(95 * SECOND), OwnerVerdict::Kill);
+    }
+
+    #[test]
+    fn a_lease_that_starts_near_zero_never_underflows() {
+        let lease = OwnerLease::new(3 * SECOND);
+        assert_eq!(lease.verdict(0), OwnerVerdict::Kill);
+    }
+
+    fn view(dead: Option<u64>, silence: u64) -> FailoverView {
+        FailoverView {
+            home_dead_for: dead.map(Duration::from_secs),
+            home_silence: Duration::from_secs(silence),
+            quorum: true,
+            standby_ready: true,
+        }
+    }
+
+    #[test]
+    fn failover_waits_for_every_condition() {
+        let timings = FailoverTimings::default();
+        assert!(should_fail_over(&view(Some(120), 80), &timings));
+        assert!(!should_fail_over(&view(Some(119), 500), &timings));
+        assert!(!should_fail_over(&view(None, 500), &timings));
+        assert!(
+            !should_fail_over(&view(Some(500), 79), &timings),
+            "the lease plus its margin, not the lease alone"
+        );
+        let no_quorum = FailoverView {
+            quorum: false,
+            ..view(Some(500), 500)
+        };
+        assert!(!should_fail_over(&no_quorum, &timings));
+        let no_cut = FailoverView {
+            standby_ready: false,
+            ..view(Some(500), 500)
+        };
+        assert!(!should_fail_over(&no_cut, &timings));
+    }
+
+    fn node(name: &str) -> NodeId {
+        NodeId(name.into())
+    }
+
+    #[test]
+    fn the_leader_grants_only_the_placed_home_at_its_epoch() {
+        let placed = PlacementView {
+            home: Some(node("n1")),
+            epoch: 4,
+            protected: true,
+        };
+        assert_eq!(grant_decision(&placed, &node("n1"), 4), Ok(()));
+        assert_eq!(
+            grant_decision(&placed, &node("n2"), 4),
+            Err(WriterRefusal::NotPlacedHere)
+        );
+        assert_eq!(
+            grant_decision(&placed, &node("n1"), 3),
+            Err(WriterRefusal::EpochMoved {
+                asked: 3,
+                current: 4
+            })
+        );
+        let unprotected = PlacementView {
+            protected: false,
+            ..placed
+        };
+        assert_eq!(
+            grant_decision(&unprotected, &node("n1"), 4),
+            Err(WriterRefusal::NotProtected)
+        );
+        let unplaced = PlacementView {
+            home: None,
+            epoch: 4,
+            protected: true,
+        };
+        assert_eq!(
+            grant_decision(&unplaced, &node("n1"), 4),
+            Err(WriterRefusal::NotPlacedHere)
+        );
+    }
+
+    #[test]
+    fn a_new_leader_counts_silence_from_its_own_takeover() {
+        let start = Instant::now();
+        let mut contacts = WriterContacts::new();
+        assert_eq!(contacts.silence(&replica(0), start), Duration::ZERO);
+        contacts.observe_term(3, start);
+        assert!(contacts.record(&replica(0), start));
+        let later = start + Duration::from_secs(70);
+        assert_eq!(
+            contacts.silence(&replica(0), later),
+            Duration::from_secs(70)
+        );
+        // A new leader trusts no silence it didn't see.
+        contacts.observe_term(4, later);
+        assert_eq!(contacts.silence(&replica(0), later), Duration::ZERO);
+        assert_eq!(
+            contacts.silence(&replica(0), later + SILENCE_BEFORE_FAILOVER),
+            SILENCE_BEFORE_FAILOVER
+        );
+    }
+
+    #[test]
+    fn renewals_are_refused_while_a_failover_commits() {
+        let start = Instant::now();
+        let mut contacts = WriterContacts::new();
+        contacts.observe_term(1, start);
+        contacts.begin_failover(&replica(0));
+        assert!(contacts.failing_over(&replica(0)));
+        assert!(!contacts.record(&replica(0), start));
+        // Another replica isn't held up.
+        assert!(contacts.record(&replica(1), start));
+        // A new term doesn't end a failover in flight.
+        contacts.observe_term(2, start);
+        assert!(contacts.failing_over(&replica(0)));
+        let done = start + Duration::from_secs(5);
+        contacts.finish_failover(&replica(0), done);
+        assert!(!contacts.failing_over(&replica(0)));
+        // The new home's silence counts from the failover.
+        assert_eq!(
+            contacts.silence(&replica(0), done + Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
+        assert!(contacts.record(&replica(0), done));
+    }
+
+    #[test]
+    fn the_leader_answers_each_replica_and_records_only_grants() {
+        let start = Instant::now();
+        let mut contacts = WriterContacts::new();
+        contacts.observe_term(1, start);
+        let home = |epoch| PlacementView {
+            home: Some(node("n1")),
+            epoch,
+            protected: true,
+        };
+        let asked = |ordinal, epoch| ReplicaGrant {
+            replica: replica(ordinal),
+            epoch,
+        };
+        contacts.begin_failover(&replica(2));
+        let now = start + Duration::from_secs(30);
+        let answer = answer_renewal(
+            &[
+                (asked(0, 1), home(1)),
+                (asked(1, 1), home(2)),
+                (asked(2, 1), home(1)),
+            ],
+            &node("n1"),
+            &mut contacts,
+            now,
+        );
+        assert_eq!(answer.granted, vec![asked(0, 1)]);
+        assert_eq!(
+            answer
+                .refused
+                .iter()
+                .map(|refused| refused.refusal.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                WriterRefusal::EpochMoved {
+                    asked: 1,
+                    current: 2
+                },
+                WriterRefusal::FailingOver
+            ]
+        );
+        assert_eq!(contacts.silence(&replica(0), now), Duration::ZERO);
+        // A refused replica's silence still runs from the takeover.
+        assert_eq!(contacts.silence(&replica(1), now), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_fresh_book_starts_nothing() {
+        let book = LeaseBook::default();
+        assert_eq!(
+            book.start_lease(&replica(0), 0),
+            Err(StartRefusal::NotPlaced(replica(0)))
+        );
+        // Placed, but not granted: it waits for the leader.
+        book.place(&BTreeMap::from([(replica(0), 2)]));
+        assert!(matches!(
+            book.start_lease(&replica(0), 0),
+            Err(StartRefusal::NoLease { .. })
+        ));
+        assert!(!book.all_leased(0));
+    }
+
+    #[test]
+    fn a_book_grants_only_the_placed_epoch_and_forgets_on_a_new_one() {
+        let book = LeaseBook::default();
+        book.place(&BTreeMap::from([(replica(0), 2)]));
+        assert_eq!(book.grant(&replica(0), 1, 100 * SECOND), None);
+        assert_eq!(book.grant(&replica(1), 2, 100 * SECOND), None);
+        assert_eq!(book.grant(&replica(0), 2, 100 * SECOND), Some(160 * SECOND));
+        assert_eq!(
+            book.start_lease(&replica(0), 120 * SECOND),
+            Ok(160 * SECOND)
+        );
+        assert!(book.all_leased(120 * SECOND));
+        // Too close to expiry to start.
+        assert!(book.start_lease(&replica(0), 150 * SECOND).is_err());
+        assert_eq!(
+            book.renewals(),
+            vec![ReplicaGrant {
+                replica: replica(0),
+                epoch: 2
+            }]
+        );
+        // Failed over and back: a new epoch needs a new grant.
+        book.place(&BTreeMap::from([(replica(0), 4)]));
+        assert!(book.start_lease(&replica(0), 120 * SECOND).is_err());
+        // No longer placed here: forgotten.
+        book.place(&BTreeMap::new());
+        assert!(!book.is_placed(&replica(0)));
+        assert!(book.renewals().is_empty());
+    }
+
+    #[test]
+    fn an_answer_extends_grants_and_revokes_what_the_council_moved_on() {
+        let book = LeaseBook::default();
+        book.place(&BTreeMap::from([
+            (replica(0), 2),
+            (replica(1), 2),
+            (replica(2), 2),
+        ]));
+        let refused = |ordinal, refusal| WriterRefused {
+            replica: replica(ordinal),
+            refusal,
+        };
+        let answer = WriterRenewAnswer {
+            granted: vec![ReplicaGrant {
+                replica: replica(0),
+                epoch: 2,
+            }],
+            refused: vec![
+                refused(
+                    1,
+                    WriterRefusal::EpochMoved {
+                        asked: 2,
+                        current: 3,
+                    },
+                ),
+                refused(2, WriterRefusal::NotProtected),
+                // Not placed here: nothing to tell an owner.
+                refused(7, WriterRefusal::FailingOver),
+            ],
+        };
+        book.grant(&replica(1), 2, 0);
+        let pushes = book.apply(&answer, 100 * SECOND);
+        assert_eq!(
+            pushes,
+            vec![
+                LeasePush::Extend {
+                    replica: replica(0),
+                    expires_ns: 160 * SECOND
+                },
+                LeasePush::Revoke {
+                    replica: replica(1)
+                },
+            ]
+        );
+        assert!(book.start_lease(&replica(1), 1).is_err());
+        assert!(book.is_placed(&replica(1)));
+    }
+
+    #[test]
+    fn only_a_refusal_that_moves_the_replica_on_revokes() {
+        assert!(!WriterRefusal::NotProtected.revokes());
+        assert!(WriterRefusal::NotPlacedHere.revokes());
+        assert!(WriterRefusal::FailingOver.revokes());
+        assert!(
+            WriterRefusal::EpochMoved {
+                asked: 1,
+                current: 2
+            }
+            .revokes()
+        );
+    }
+
+    #[test]
+    fn no_app_is_protected_before_group_three_lands() {
+        let spec: AppSpec = toml::from_str("image = 'postgres:17'\n").unwrap();
+        assert!(!standby_protected(&spec));
+    }
+}
