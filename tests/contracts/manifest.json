@@ -10841,6 +10841,34 @@
       ]
     },
     {
+      "id": "issue-631-node-loss-assessment",
+      "issue": 631,
+      "promise": "A follower asked what losing each node would do gets the leader scheduler's answer from real placements and reported capacity: three replicas on three nodes keep serving whichever node dies, one replica doesn't, and asking moves no replica.",
+      "supported_paths": [
+        "Three-node ProcessGrill clusters wired as bun --cluster runs"
+      ],
+      "refused_paths": [
+        "A namespace-scoped token: the assessment names every app and node"
+      ],
+      "boundaries": [
+        "A forecast from the leader's placement pass, not a measured failure: it counts placed replicas, not healthy ones, and doesn't read standby copies or image holders"
+      ],
+      "cases": [
+        {
+          "id": "issue-631-a_follower_answers_what_losing_each_node_would_do",
+          "binary": "reliaburger::placement",
+          "test": "a_follower_answers_what_losing_each_node_would_do",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-3202-host-apps-survive-a-bun-restart",
       "issue": 3202,
       "promise": "A Bun restart on a rootful cgroup v2 eBPF node adopts a live host exec or script app whose namespace binding names its own cgroup: the process runtime reports that cgroup's inode, so adoption matches the binding, the app's process lives on and Bun starts first time.",
