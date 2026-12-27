@@ -1388,19 +1388,37 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
             let verb = if unplaced == 1 { "has" } else { "have" };
             details.push(format!("{} {verb} no placement yet", replicas(unplaced)));
         }
+        let mut title = format!(
+            "app {}/{} runs {running} of {} replicas",
+            app.app, app.namespace, app.desired_replicas
+        );
+        let mut suggestion = format!(
+            "the scheduler replaces replicas on a lost node within a minute or two; \
+             if this persists, check `relish apps {}` and `relish logs {}`, and bring a \
+             stopped node back with `relish local start <node>` on a laptop cluster",
+            app.app, app.app
+        );
+        // #3214: a cold move stops the replica it carries, so the app is
+        // short until the target starts it. Name the move, or it reads as
+        // an outage.
+        let missing = app.desired_replicas.saturating_sub(running);
+        if let Some(record) = moving_replica(inputs, app, missing) {
+            title.push_str(&format!(
+                ": {} (`relish move status {}`)",
+                move_doing(record),
+                record.id
+            ));
+            suggestion = format!(
+                "a cold move stops the replica while it carries it from {} to {}, and starts \
+                 it there once its state is in; `relish move status {}` follows it",
+                record.source, record.target, record.id
+            );
+        }
         report.warnings.push(WtfFinding {
             id: "under-replicated".to_string(),
-            title: format!(
-                "app {}/{} runs {running} of {} replicas",
-                app.app, app.namespace, app.desired_replicas
-            ),
+            title,
             details,
-            suggestion: format!(
-                "the scheduler replaces replicas on a lost node within a minute or two; \
-                 if this persists, check `relish apps {}` and `relish logs {}`, and bring a \
-                 stopped node back with `relish local start <node>` on a laptop cluster",
-                app.app, app.app
-            ),
+            suggestion,
             correlated_events: Vec::new(),
             affected_resource: app_resource(&app.app, &app.namespace),
             cause: None,
@@ -1412,6 +1430,53 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
             id: "replicas".to_string(),
             description: "every app runs its desired replicas".to_string(),
         });
+    }
+}
+
+/// A move in flight that keeps one of `app`'s replicas from running: its
+/// source has been told to stop it, and the target hasn't finished taking
+/// it over (#3214). Only when such moves cover the whole of `missing`: a
+/// move doesn't explain a second replica that's down for its own reasons,
+/// as a forced drain doesn't (`causes.rs`).
+fn moving_replica<'a>(
+    inputs: &'a WtfInputs,
+    app: &ReplicaObservation,
+    missing: u32,
+) -> Option<&'a crate::moves::MoveRecord> {
+    let moving: Vec<&crate::moves::MoveRecord> = inputs
+        .cluster
+        .moves
+        .value()?
+        .iter()
+        .filter(|record| {
+            record.replica.app.name == app.app
+                && record.replica.app.namespace == app.namespace
+                && record.phase.source_told_to_stop()
+                && !record.phase.is_finished()
+        })
+        .collect();
+    let covered = u32::try_from(moving.len()).unwrap_or(u32::MAX) >= missing;
+    covered.then(|| moving.first().copied()).flatten()
+}
+
+/// What a move is doing to the replica it carries, for a finding's title:
+/// `move m2 is copying its volume to wyse-2`.
+fn move_doing(record: &crate::moves::MoveRecord) -> String {
+    use crate::moves::MovePhase::*;
+    let (id, source, target) = (record.id, &record.source, &record.target);
+    match record.phase {
+        Prepared => format!("move {id} is stopping it on {source} for {target}"),
+        SourceFenced if record.carries_volumes => {
+            format!("move {id} is copying its volume to {target}")
+        }
+        SourceFenced => format!("move {id} is handing it to {target}"),
+        StateReady | ActivationAuthorised => format!("move {id} is starting it on {target}"),
+        Active | SourceIndependent => {
+            format!("move {id} is waiting for it to turn healthy on {target}")
+        }
+        Requested | Completed | Cancelled | RecoveryRequired | Released => {
+            format!("move {id} is {}", record.phase)
+        }
     }
 }
 
@@ -4630,6 +4695,7 @@ pub(super) mod tests {
                 }]),
                 job_waits: available(Vec::new()),
                 cordons: available(Vec::new()),
+                moves: available(Vec::new()),
             },
             applications: ApplicationEvidence {
                 restarts: available(Vec::new()),
@@ -4702,6 +4768,7 @@ pub(super) mod tests {
                 backups: gone(),
                 job_waits: gone(),
                 cordons: gone(),
+                moves: gone(),
             },
             applications: ApplicationEvidence {
                 restarts: gone(),
@@ -9325,6 +9392,136 @@ pub(super) mod tests {
             app: AppId::new(app, "default"),
             ordinal: 1,
         }
+    }
+
+    /// A cold move of `app`'s replica 0 from wyse-1 to wyse-2, in `phase`.
+    fn cold_move_of(app: &str, phase: crate::moves::MovePhase) -> crate::moves::MoveRecord {
+        crate::moves::MoveRecord {
+            id: crate::moves::MoveId(2),
+            replica: crate::moves::Replica {
+                app: AppId::new(app, "default"),
+                ordinal: 0,
+            },
+            source: crate::meat::types::NodeId::new("wyse-1"),
+            target: crate::meat::types::NodeId::new("wyse-2"),
+            mode: crate::moves::MoveMode::Cold,
+            epoch: 4,
+            spec_fingerprint: "v1".into(),
+            phase,
+            carries_volumes: true,
+            volumes: vec!["/data".into()],
+            requested_by: "alice".into(),
+            cause: crate::moves::MoveCause::Operator,
+            requested_at_unix_ms: 1_000,
+            changed_at_unix_ms: 1_000,
+            imported_bytes: 0,
+            sized_volumes: false,
+            reason: None,
+            stopped_in: None,
+        }
+    }
+
+    /// #3214: an app a cold move stopped to copy its volume is short, and
+    /// says why: the finding names the move, what it's doing, and the
+    /// command that follows it, so it doesn't read as an outage.
+    #[test]
+    fn an_app_a_cold_move_stopped_names_the_move() {
+        let mut inputs = healthy_inputs();
+        let mut sized = down("mv-sized");
+        sized.placed = BTreeMap::from([("wyse-1".to_string(), 1)]);
+        inputs.applications.replicas = available(vec![sized]);
+        inputs.cluster.moves = available(vec![cold_move_of(
+            "mv-sized",
+            crate::moves::MovePhase::SourceFenced,
+        )]);
+
+        let report = diagnose(&inputs);
+
+        let finding =
+            finding_on(&report, "under-replicated", "app.mv-sized/default").expect("still short");
+        assert_eq!(
+            finding.title,
+            "app mv-sized/default runs 0 of 1 replicas: move m2 is copying its volume to \
+             wyse-2 (`relish move status m2`)"
+        );
+        assert!(
+            finding.suggestion.contains("relish move status m2"),
+            "{}",
+            finding.suggestion
+        );
+
+        // Short by two, with one move: the move doesn't explain it all.
+        let mut twice = down("mv-sized");
+        twice.desired_replicas = 2;
+        inputs.applications.replicas = available(vec![twice]);
+        let report = diagnose(&inputs);
+        let finding = finding_on(&report, "under-replicated", "app.mv-sized/default").unwrap();
+        assert_eq!(finding.title, "app mv-sized/default runs 0 of 2 replicas");
+    }
+
+    /// #3214: each phase of a move that keeps the replica from running is
+    /// worded for what the move is doing; a move that has ended isn't named.
+    #[test]
+    fn the_move_named_says_what_it_is_doing() {
+        use crate::moves::MovePhase::*;
+        for (phase, doing) in [
+            (
+                Prepared,
+                Some("move m2 is stopping it on wyse-1 for wyse-2"),
+            ),
+            (
+                SourceFenced,
+                Some("move m2 is copying its volume to wyse-2"),
+            ),
+            (StateReady, Some("move m2 is starting it on wyse-2")),
+            (
+                ActivationAuthorised,
+                Some("move m2 is starting it on wyse-2"),
+            ),
+            (
+                Active,
+                Some("move m2 is waiting for it to turn healthy on wyse-2"),
+            ),
+            (Completed, None),
+            (Cancelled, None),
+        ] {
+            let mut inputs = healthy_inputs();
+            inputs.applications.replicas = available(vec![down("mv-sized")]);
+            inputs.cluster.moves = available(vec![cold_move_of("mv-sized", phase)]);
+            let report = diagnose(&inputs);
+            let finding = finding_on(&report, "under-replicated", "app.mv-sized/default").unwrap();
+            match doing {
+                Some(doing) => assert!(
+                    finding
+                        .title
+                        .ends_with(&format!(": {doing} (`relish move status m2`)")),
+                    "{phase}: {}",
+                    finding.title
+                ),
+                None => assert_eq!(
+                    finding.title, "app mv-sized/default runs 0 of 1 replicas",
+                    "{phase}"
+                ),
+            }
+        }
+    }
+
+    /// #3214: a move that copies nothing hands the replica over instead.
+    #[test]
+    fn a_move_without_volumes_hands_the_replica_over() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![down("web")]);
+        let mut record = cold_move_of("web", crate::moves::MovePhase::SourceFenced);
+        record.carries_volumes = false;
+        record.volumes.clear();
+        inputs.cluster.moves = available(vec![record]);
+        let report = diagnose(&inputs);
+        let finding = finding_on(&report, "under-replicated", "app.web/default").unwrap();
+        assert_eq!(
+            finding.title,
+            "app web/default runs 0 of 1 replicas: move m2 is handing it to wyse-2 \
+             (`relish move status m2`)"
+        );
     }
 
     /// An app with one replica wanted and none placed or running.
