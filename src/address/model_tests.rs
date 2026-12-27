@@ -35,6 +35,15 @@ const STEP_MS: u64 = 50;
 struct Rng(u64);
 
 impl Rng {
+    /// Spread the seed with splitmix64 first: xorshift needs a non-zero
+    /// state, and `seed | 1` would give seeds 2k and 2k + 1 the same run.
+    fn seeded(seed: u64) -> Self {
+        let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        Self((z ^ (z >> 31)).max(1))
+    }
+
     fn next(&mut self) -> u64 {
         // xorshift64*
         self.0 ^= self.0 >> 12;
@@ -143,7 +152,7 @@ impl Simulation {
             .unwrap();
         Self {
             base: Instant::now(),
-            rng: Rng(seed | 1),
+            rng: Rng::seeded(seed),
             nodes,
             state,
             leader: None,
@@ -498,6 +507,25 @@ proptest! {
         let mut simulation = Simulation::new(seed, &skews, kernel_lag_ms, loss_per_million);
         let (overlap, _) = simulation.run(180_000);
         prop_assert!(overlap.is_none(), "{}", overlap.unwrap_or_default());
+    }
+}
+
+/// Every seed proptest hands over is its own case: seeds 2k and 2k + 1 must
+/// not draw the same faults (#3250).
+#[test]
+fn adjacent_seeds_draw_different_faults() {
+    for even in [0u64, 2, 6, 1 << 40] {
+        let mut first = Simulation::new(even, &[0, 0, 0], 0, 0);
+        let mut second = Simulation::new(even + 1, &[0, 0, 0], 0, 0);
+        let draws = |simulation: &mut Simulation| -> Vec<u64> {
+            (0..8).map(|_| simulation.rng.next()).collect()
+        };
+        assert_ne!(
+            draws(&mut first),
+            draws(&mut second),
+            "seeds {even} and {} draw the same faults",
+            even + 1
+        );
     }
 }
 
