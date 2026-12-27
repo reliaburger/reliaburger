@@ -205,8 +205,9 @@ leader and the placement reconciler. The pure pieces live in
 
 The workload owner is a `bun __process-owner` process that Bun starts for
 every workload, once, and that runs until the workload has gone. Chapter 1
-built it; the runc launcher of Chapter 5 runs under one too, so the same code
-fences a host process and a container. The owner gets its lease the moment
+built it, and every command runc runs starts under one, the long-lived
+`runc run` launcher included, so the same code fences a host process and a
+container. The owner gets its lease the moment
 it starts, as an argument:
 
 ```text
