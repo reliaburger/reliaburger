@@ -2071,6 +2071,23 @@ it closes. The plain process runtime didn't. It spawned the command with
 `tokio::process::Command`, whose child carries on after its handle is
 dropped unless you ask otherwise, so `exec` now sets `kill_on_drop(true)`.
 
+A stop can also reach an instance that's already stopped, and then the
+hook has nowhere to run. The 0.4.1 Wyse lab saw it on every node an OS
+rollout drained: a second or two after the drain's last replica had run its
+pre-stop and exited, `bun` logged `pre_stop could not run: ... runtime exec
+admission is sealed` for it (#3216). Two paths can stop an instance again. The
+orchestrator retries a retirement whose finish failed, because the other
+nodes hadn't yet confirmed the service's backend was gone, and each retry
+began the whole app stop afresh. And Bun's own shutdown, for the reboot,
+stops every instance it still lists. It skips one the runtime reports
+stopped, but a runc instance whose retirement has sealed its intent record
+refuses that question too, and an unanswered state reads as "maybe
+running". Neither was
+wrong to ask the runtime again: that confirms the exit and finishes any
+cleanup. But the hook had already run once. So `instance_stop`, which builds
+the `InstanceStop` for both, leaves out the pre-stop for an instance the
+supervisor already records as `Stopped`, and logs that it did.
+
 `InstanceStop::for_policy` turns a policy into the grace and pre-stop for
 one stop, with the caller's own grace wherever the app names none. That
 keeps the old behaviour exactly: a deploy still gives an old instance its
