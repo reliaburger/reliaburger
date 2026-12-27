@@ -10,9 +10,15 @@ status starts with "Open" is still flaky, so every issue it links must also
 still be open: an open row that points at a closed issue has lost its owner.
 
     flakes_register.py check [--register docs/flakes.md] [--offline]
+    flakes_register.py check-closing [--register docs/flakes.md] N...
 
 `--offline` checks only that unresolved rows link an issue. Without it, each linked
 issue's state comes from `gh issue view` (GH_TOKEN must be set in CI).
+
+`check-closing` takes the issues a pull request into main will close and
+reports every Open row that links one: merged as it is, the nightly check on
+main would fail the next day, so the row changes on the branch first. It
+asks GitHub nothing.
 
 Fixtures: scripts/ci/test_flakes_register.py.
 """
@@ -113,6 +119,30 @@ def closed_issues(rows, state_of):
     return problems
 
 
+def closing(rows, fixes):
+    """A message for each open row that links an issue in `fixes`, the
+    issues a pull request into main will close."""
+    return [
+        f"docs/flakes.md:{row.line}: {row.test} is open but links #{number}, which this pull "
+        "request closes; say Fixed or link a successor before it merges"
+        for row in rows
+        if row.is_open()
+        for number in row.issues()
+        if number in fixes
+    ]
+
+
+def parse_issue_numbers(words):
+    """Issue numbers from the command line, written `405` or `#405`."""
+    numbers = set()
+    for word in words:
+        digits = word.removeprefix("#")
+        if not digits.isdigit():
+            raise ValueError(f"{word!r} isn't an issue number")
+        numbers.add(int(digits))
+    return numbers
+
+
 def github_state(number):
     """The issue's state as `gh` reports it."""
     result = subprocess.run(
@@ -127,9 +157,25 @@ def main(argv=None):
     check = commands.add_parser("check", help="report open rows without a live issue")
     check.add_argument("--register", type=Path, default=Path("docs/flakes.md"))
     check.add_argument("--offline", action="store_true", help="don't ask GitHub for issue states")
+    check_closing = commands.add_parser(
+        "check-closing", help="report open rows that link an issue a pull request closes")
+    check_closing.add_argument("--register", type=Path, default=Path("docs/flakes.md"))
+    check_closing.add_argument("issues", nargs="*", help="the issues the pull request closes")
     arguments = parser.parse_args(argv)
 
     rows = parse(arguments.register.read_text())
+    if arguments.command == "check-closing":
+        try:
+            fixes = parse_issue_numbers(arguments.issues)
+        except ValueError as error:
+            parser.error(str(error))
+        problems = closing(rows, fixes)
+        for problem in problems:
+            print(problem, file=sys.stderr)
+        if problems:
+            return 1
+        print(f"no Open row links any of the {len(fixes)} issue(s) this pull request closes")
+        return 0
     problems = missing_issues(rows)
     if not arguments.offline:
         problems += closed_issues(rows, github_state)
