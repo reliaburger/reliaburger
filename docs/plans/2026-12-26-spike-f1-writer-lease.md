@@ -195,11 +195,13 @@ Both proptests also pass at 4,096 cases each (`PROPTEST_CASES=4096`, 19 s).
   4 arms a parent-death signal for a leased host process on Linux, and a
   guardian the owner forks before the workload starts empties the
   workload's cgroup (`cgroup.kill`) the moment the owner's end of their
-  pipe closes, which covers a container's processes too (#3269). What's
-  left rests on Linux with cgroup v2: a rootless node whose containers have
-  no cgroup of their own, and macOS, rely on the owner alone; and someone
-  who kills both the owner and its guardian on purpose gets what they
-  asked for.
+  pipe closes, which covers a container's processes too (#3269). The
+  guardian lives in the root cgroup, so killing the owner's unit cgroup
+  misses it, and its owner replaces it if it dies. What's left rests on
+  Linux 5.14 with cgroup v2: Bun refuses a leased container on a rootless
+  node (no cgroup of its own, #3284) or without `cgroup.kill`; a host
+  process on macOS relies on the owner alone; and someone who kills both
+  the owner and its guardian on purpose gets what they asked for.
 - **For liveness only:** once the faults stop, messages arrive within 1.5 s
   and a leader stays elected. Each new leader counts silence from its own
   takeover, so leaders changing faster than every 80 s delay a failover. They

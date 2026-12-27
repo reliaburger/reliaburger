@@ -335,6 +335,30 @@ included. A guardian can't outlive its generation and kill the next one's
 cgroup by mistake, which is the one thing a fence must never do to a
 healthy app.
 
+Review then asked who guards the guardian, and found three holes.
+
+The guardian is a process too, and the owner wasn't watching it. Now the
+owner, which is its parent, checks it on every turn of its loop, and forks
+a new one the moment it's gone. If it can't, it ends the lease, and the
+workload is killed rather than left to run unfenced.
+
+The guardian also sat next to the owner, in the cgroup of Bun's systemd
+unit. `KillMode=process` keeps the owners alive when Bun's unit stops, but
+`systemctl kill`, an operator's `cgroup.kill` or `memory.oom.group` kill a
+cgroup as a unit, owner and guardian together, and then the container runs
+to the end of its lease. So the owner moves each guardian into the root
+cgroup, which no unit's kill reaches, and refuses to start the workload if
+it can't. The test moves an owner into a cgroup of its own and kills that
+cgroup: the container dies with it.
+
+And the fence was silent when it couldn't work. On cgroup v1, or a kernel
+before 5.14, there is no `cgroup.kill`; the guardian's write would fail and
+it would exit, having fenced nothing. Now Bun checks the container's
+`cgroup.kill` once the container is running, and refuses it, saying why, if
+it's missing; the owner checks again on every turn. A rootless node gives
+its containers no cgroup at all, so it refuses an app with a standby up
+front (#3284 tracks giving it one).
+
 ### Bun: a book, and a gate
 
 Bun keeps its leases in a `LeaseBook`: for each standby-protected replica

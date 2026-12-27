@@ -457,8 +457,11 @@ fn run_locked_owner(
     }
     // Before any user code: if this owner dies with the workload running,
     // nothing would stop it before its lease runs out, so a guardian
-    // empties its cgroup the moment this owner is gone (#3269).
-    let _guardian = match &fence {
+    // empties its cgroup the moment this owner is gone (#3269). If this
+    // owner then fails before the workload starts, the guardian fires on a
+    // cgroup that is empty or not made yet, which costs nothing: no other
+    // generation of this instance can run until this one is retired.
+    let mut guardian = match &fence {
         Some(cgroup) if lease.is_some() => Some(guardian::spawn(cgroup)?),
         _ => None,
     };
@@ -601,6 +604,9 @@ fn run_locked_owner(
                 &mut lease,
             );
         })?;
+        if exit_code.is_none() && lease.is_some() {
+            watch_the_fence(fence.as_deref(), &mut guardian, &mut lease);
+        }
         reap_orphans(owned.child.id(), &executions)?;
         if watches_runc && exit_code.is_none() {
             let runc = owned.child.id();
@@ -721,6 +727,46 @@ fn die_with_owner(gate: &mut Command) {
 /// alone.
 #[cfg(not(target_os = "linux"))]
 fn die_with_owner(_gate: &mut Command) {}
+
+/// Keep the fence on a running leased workload standing (#3269): a guardian
+/// that died is replaced at once, and a fence that can't work ends the
+/// lease, so the workload is killed rather than run unfenced.
+fn watch_the_fence(
+    fence: Option<&Path>,
+    guardian: &mut Option<guardian::Guardian>,
+    lease: &mut Option<OwnerLease>,
+) {
+    let Some(cgroup) = fence else {
+        return;
+    };
+    let mut end_lease = |why: String| {
+        eprintln!("bun: {why}; killing the workload under its writer lease (#3269)");
+        if let Some(held) = lease.as_mut() {
+            held.revoke();
+        }
+    };
+    // The cgroup appears when the workload starts in it. Without
+    // `cgroup.kill` in it (cgroup v1 or hybrid, or Linux before 5.14) the
+    // guardian would have nothing to write to.
+    if cgroup.is_dir() && !cgroup.join("cgroup.kill").exists() {
+        return end_lease(format!(
+            "{} has no cgroup.kill, so nothing could kill it if this owner died              (the writer lease needs cgroup v2 on Linux 5.14 or later)",
+            cgroup.display()
+        ));
+    }
+    if guardian.as_ref().is_some_and(guardian::Guardian::gone) {
+        *guardian = None;
+        match guardian::spawn(cgroup) {
+            Ok(next) => {
+                eprintln!("bun: the writer lease's guardian died; forked another (#3269)");
+                *guardian = Some(next);
+            }
+            Err(error) => end_lease(format!(
+                "the writer lease's guardian died and no other could start ({error})"
+            )),
+        }
+    }
+}
 
 /// Why a workload can't start under the lease it was handed, if it can't.
 fn lease_refusal(required: bool, lease: Option<OwnerLease>, now_ns: u64) -> Option<String> {
