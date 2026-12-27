@@ -191,9 +191,12 @@ pub(super) async fn volumes_failover_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
     directory: Option<axum::Extension<LeaderDirectory>>,
+    known: Option<axum::Extension<super::KnownMembers>>,
+    timings: Option<axum::Extension<crate::moves::writer_lease::FailoverTimings>>,
     headers: HeaderMap,
     body: String,
 ) -> Response {
+    use crate::mustard::state::NodeState;
     if let Err(response) = authorize_cluster_admin(&state, auth.as_deref()).await {
         return response;
     }
@@ -209,7 +212,8 @@ pub(super) async fn volumes_failover_handler(
     if !command.yes {
         return refuse(
             StatusCode::BAD_REQUEST,
-            "a failover by hand doesn't wait for the old home's writer lease to run out: confirm              with --yes that the home is powered off, not paused or cut off, or the app may run              on two nodes at once",
+            "a failover by hand doesn't wait for gossip's two minutes: confirm with --yes that \
+             the home is powered off, not paused or cut off",
         );
     }
     let Some(council) = &state.council else {
@@ -239,12 +243,67 @@ pub(super) async fn volumes_failover_handler(
         Ok(change) => change,
         Err(refusal) => return refuse(StatusCode::CONFLICT, refusal.to_string()),
     };
-    if is_member(&state, &change.from).await && state.membership.is_some() {
+    // The operator's word skips gossip's wait, never the lease's: the home
+    // must be gone in gossip's own roster, and the standby there.
+    let Some(known) = known else {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this node has no gossip roster to check the home against; ask again in a few \
+             seconds",
+        );
+    };
+    match known.state_of(&change.from).await {
+        Some(NodeState::Dead | NodeState::Left) => {}
+        Some(other) => {
+            let word = match other {
+                NodeState::Alive => "alive",
+                _ => "suspect",
+            };
+            return refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "gossip sees {} {word}: a failover now could leave the app running on two \
+                     nodes. Power it off and wait for gossip to call it dead, or move the app \
+                     with `relish move`",
+                    change.from
+                ),
+            );
+        }
+        None => {
+            return refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "this node's gossip roster doesn't know {}: a leader that just started \
+                     hasn't heard of it yet. Ask again in a minute",
+                    change.from
+                ),
+            );
+        }
+    }
+    if known.state_of(&change.to).await != Some(NodeState::Alive) {
         return refuse(
             StatusCode::CONFLICT,
             format!(
-                "gossip still sees {} alive: a failover now would leave the app running on two                  nodes. Power it off first, or move the app with `relish move`",
-                change.from
+                "the standby {} isn't alive in gossip, so nothing could start the app there",
+                change.to
+            ),
+        );
+    }
+    // Never onto a node that says it can't stop the app if its owner dies
+    // (#3284).
+    let fences = state.aggregated_rx.as_ref().and_then(|rx| {
+        rx.borrow()
+            .capabilities
+            .get(&change.to)
+            .map(|report| report.capabilities.writer_lease)
+    });
+    if fences == Some(false) {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "{} can't stop the app if its workload owner dies (rootless runc, or host \
+                 processes outside a cgroup), so the app can't run there under its writer lease",
+                change.to
             ),
         );
     }
@@ -253,7 +312,9 @@ pub(super) async fn volumes_failover_handler(
         .map_or_else(|| "operator".to_string(), |auth| auth.token_name.clone());
     change.at_unix_ms = now_unix_ms();
     let replica = change.replica();
-    match crate::bun::failover::commit(council, change, std::time::Duration::ZERO).await {
+    let timings = timings.map(|timings| timings.0).unwrap_or_default();
+    let bound = timings.lease.saturating_add(timings.margin);
+    match crate::bun::failover::commit(council, change, bound).await {
         Ok(crate::moves::writer_lease::FailoverOutcome::Applied) => {
             let record = council
                 .read_desired(|desired| desired.moves.latest_for(&replica).cloned())
@@ -268,8 +329,9 @@ pub(super) async fn volumes_failover_handler(
         }
         Ok(_) => refuse(
             StatusCode::SERVICE_UNAVAILABLE,
-            "the failover was proposed but its outcome isn't known yet; it may still commit. \
-             See `relish move status`, and don't ask again until it says",
+            "the failover was proposed but its outcome isn't known yet: it may still commit, \
+             even after a leader change. `relish move status` lists it once it has; don't ask \
+             again until it says",
         ),
         Err(reason) => refuse(StatusCode::CONFLICT, reason),
     }

@@ -392,7 +392,17 @@ pub fn next(app: AppView<'_>, cluster: &ClusterView, now_unix_ms: u64) -> Option
                 record.epoch
             )
         };
-        return Some(assign(node.clone(), None, Some(why)));
+        // On the same home and the same standby node (a cancelled move
+        // handed the replica back at a new epoch), the last whole cut is
+        // still held on both sides: the first send goes against it, rather
+        // than in full (review of #3292, L3). If either side has pruned it
+        // since, the send falls back to a full one.
+        let base = (&record.home == home)
+            .then_some(record.last_whole_cut.as_ref())
+            .flatten()
+            .filter(|whole| &whole.node == node)
+            .map(|whole| whole.cut.clone());
+        return Some(assign(node.clone(), base, Some(why)));
     }
     if record.fits != fits(node) && cluster.candidates.contains_key(node) {
         return Some(assign(node.clone(), None, record.reason.clone()));

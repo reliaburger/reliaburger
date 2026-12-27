@@ -2385,6 +2385,43 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
             strands: Vec::new(),
         };
         let window = crate::standby::evidence::short_duration(standby.max_loss_secs);
+        // Review of #3292: a failover that couldn't make the copy live,
+        // and an app that's down and won't fail over by itself.
+        if let Some(stuck) = &standby.failover_stuck {
+            report.warnings.push(warn(
+                "failover-needs-recovery",
+                format!(
+                    "app {}/{}'s failover {} to {} needs recovery",
+                    app.app, app.namespace, stuck.move_id, stuck.target
+                ),
+                stuck.reason.iter().cloned().collect(),
+                format!(
+                    "`relish move status {}` says why the copy didn't start on {}; once the \
+                     cause is fixed it keeps trying, and `relish move resolve {}` gives the \
+                     replica back to ordinary scheduling. Until then no other failover of the \
+                     app starts",
+                    stuck.move_id, stuck.target, stuck.move_id
+                ),
+            ));
+        }
+        if let Some(why) = &standby.withheld
+            && app.desired_replicas > 0
+            && app.running.values().sum::<u32>() == 0
+        {
+            report.warnings.push(warn(
+                "failover-withheld",
+                format!(
+                    "app {}/{} isn't running, and the leader won't fail it over by itself",
+                    app.app, app.namespace
+                ),
+                vec![why.clone()],
+                format!(
+                    "once you know its node is powered off (not paused or cut off), `relish \
+                     volumes failover {} -n {} --yes` starts it on its standby's copy",
+                    app.app, app.namespace
+                ),
+            ));
+        }
         if let Some(moved) = &standby.new_volume {
             let mut details = vec![standby.describe()];
             // The copy is all that's left of the old volume: say so when
@@ -7811,7 +7848,64 @@ pub(super) mod tests {
             fits: true,
             seeding_for_secs: None,
             new_volume: None,
+            withheld: None,
+            failover_stuck: None,
         }
+    }
+
+    /// Review of #3292: a failover that needs recovery names its move and
+    /// how to resolve it; a down app the leader leaves to its operator
+    /// says why, and nothing is said while the app runs.
+    #[test]
+    fn a_stuck_or_withheld_failover_is_a_warning() {
+        use crate::standby::StandbyState;
+        let report = diagnose(&db_with(|db| {
+            let mut evidence = standby(StandbyState::Current, Some(10));
+            evidence.failover_stuck = Some(crate::standby::evidence::FailoverStuck {
+                move_id: "m7".into(),
+                target: "node-2".into(),
+                reason: Some("node-2 hasn't said it started db-0 within 10 minutes".into()),
+            });
+            db.standby = Some(evidence);
+        }));
+        let stuck = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "failover-needs-recovery")
+            .expect("a failover-needs-recovery warning");
+        assert!(
+            stuck.suggestion.contains("relish move resolve m7"),
+            "{}",
+            stuck.suggestion
+        );
+
+        let withheld = |running: bool| {
+            diagnose(&db_with(|db| {
+                let mut evidence = standby(StandbyState::Current, Some(10));
+                evidence.withheld = Some("the app says failover = \"manual\"".into());
+                db.standby = Some(evidence);
+                if !running {
+                    db.running = BTreeMap::new();
+                }
+            }))
+        };
+        let report = withheld(false);
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "failover-withheld")
+            .expect("a failover-withheld warning");
+        assert!(
+            finding.suggestion.contains("relish volumes failover db"),
+            "{}",
+            finding.suggestion
+        );
+        assert!(
+            withheld(true)
+                .warnings
+                .iter()
+                .all(|finding| finding.id != "failover-withheld")
+        );
     }
 
     /// #2114: a copy past its window is a warning that says how much a

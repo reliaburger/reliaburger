@@ -1178,6 +1178,28 @@ impl Moves {
     }
 }
 
+/// An admission for changes that read none (every change but a
+/// request), for tests elsewhere in the crate.
+#[cfg(test)]
+pub(crate) fn tests_admission() -> Admission {
+    Admission {
+        placed_on: None,
+        spec_fingerprint: None,
+        managed_volumes: false,
+        volume_sharers: false,
+        volumes: Vec::new(),
+        sized_volumes: false,
+        host_paths: false,
+        daemon_set: false,
+        target_retired: false,
+        target_cordoned: false,
+        rollout_in_flight: false,
+        max_unavailable: 1,
+        others_unavailable: 0,
+        step_held: false,
+    }
+}
+
 /// `epochs` as a list of entries: JSON object keys must be strings.
 mod epoch_entries {
     use std::collections::BTreeMap;

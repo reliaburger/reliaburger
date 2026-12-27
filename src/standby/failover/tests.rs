@@ -522,7 +522,7 @@ fn a_failover_starts_from_the_last_whole_cut_while_a_new_standby_seeds() {
     apply(&mut state, &change()).unwrap();
     let after = state.standbys.get(&db()).unwrap();
     assert_eq!(after.last_whole_cut.as_ref().unwrap().cut.name, "g1-2");
-    assert!(usable_for(after, &node("b"), 1).is_none());
+    assert!(usable_for(&state, after, &node("b"), 1).is_none());
 }
 
 /// #3298: a record held back keeps the last copy of a volume the app no
@@ -544,4 +544,255 @@ fn a_held_back_standby_is_failed_over_only_by_an_operator() {
     assert!(candidates(&state, true).is_empty());
     assert_eq!(candidates(&state, false).len(), 1);
     assert!(manual(&state, &db(), None).is_ok());
+}
+
+fn fresh_heard() -> u64 {
+    // The cut was taken at 1 000 000; the home was heard from two minutes
+    // later.
+    1_120_000
+}
+
+/// Review of #3292, item 2: the leader fails over by itself only onto a
+/// copy that was within the window when the home was last heard from, give
+/// or take [`FRESHNESS_SLACK`]; a week-old copy is the operator's to use.
+#[test]
+fn the_leader_fails_over_only_onto_a_copy_within_its_window() {
+    let state = current();
+    let change = candidates(&state, true).remove(0);
+    assert_eq!(withheld(&state, &change, fresh_heard(), Some(true)), None);
+    let window = 300_000;
+    let slack = FRESHNESS_SLACK.as_millis() as u64;
+    assert_eq!(
+        withheld(&state, &change, 1_000_000 + window + slack, Some(true)),
+        None
+    );
+    let week = 7 * 24 * 3600 * 1000;
+    let refused = withheld(&state, &change, 1_000_000 + week, Some(true)).unwrap();
+    assert_eq!(
+        refused,
+        Withheld::CopyTooOld {
+            age_ms: week,
+            max_loss_ms: window
+        }
+    );
+    assert!(refused.to_string().contains("168h"), "{refused}");
+    assert!(matches!(
+        withheld(&state, &change, 1_000_000 + window + slack + 1, Some(true)),
+        Some(Withheld::CopyTooOld { .. })
+    ));
+    // An operator may still.
+    assert!(manual(&state, &db(), None).is_ok());
+}
+
+/// A week-old copy the standby that just came back briefly still holds,
+/// while a new standby seeds: not the leader's to fail over onto.
+#[test]
+fn a_copy_kept_while_a_new_standby_seeds_is_left_to_the_operator() {
+    let mut state = current();
+    {
+        let record = state.standbys.records.get_mut(&db()).unwrap();
+        record.node = Some(node("c"));
+        record.phase = StandbyPhase::Seeding;
+        record.generation = 2;
+        record.last_cut = None;
+    }
+    let change = candidates(&state, true).remove(0);
+    assert_eq!(
+        withheld(&state, &change, fresh_heard(), Some(true)),
+        Some(Withheld::NotSettled)
+    );
+    assert!(manual(&state, &db(), None).is_ok());
+}
+
+/// Review of #3292, item 4: a home cordoned by hand, draining, or held by
+/// an OS rollout or an upgrade is planned downtime, and waits; Smoker's
+/// node-drain fault isn't.
+#[test]
+fn a_planned_downtime_waits_rather_than_fail_over() {
+    use crate::cluster::cordon::CordonReason;
+    for reason in [
+        CordonReason::Operator,
+        CordonReason::Drain,
+        CordonReason::Upgrade,
+        CordonReason::OsRollout,
+    ] {
+        let mut state = current();
+        state.cordons.set("a", reason, "someone", 1);
+        let change = candidates(&state, true).remove(0);
+        assert_eq!(
+            withheld(&state, &change, fresh_heard(), Some(true)),
+            Some(Withheld::HomeCordoned("a".into())),
+            "{reason:?}"
+        );
+    }
+    let mut state = current();
+    state.cordons.set("a", CordonReason::Fault, "smoker", 1);
+    let change = candidates(&state, true).remove(0);
+    assert_eq!(withheld(&state, &change, fresh_heard(), Some(true)), None);
+}
+
+/// #3291: never onto a node that can't stop the app if its owner dies, or
+/// hasn't said; a manual app is the operator's.
+#[test]
+fn the_leader_fails_over_only_onto_a_node_that_fences_and_never_a_manual_app() {
+    let state = current();
+    let change = candidates(&state, true).remove(0);
+    for fences in [None, Some(false)] {
+        assert_eq!(
+            withheld(&state, &change, fresh_heard(), fences),
+            Some(Withheld::TargetCannotFence("b".into()))
+        );
+    }
+    let mut manual_app = current();
+    manual_app
+        .apps
+        .get_mut(&db())
+        .unwrap()
+        .standby
+        .as_mut()
+        .unwrap()
+        .failover = crate::standby::FailoverMode::Manual;
+    let change = candidates(&manual_app, false).remove(0);
+    assert_eq!(
+        withheld(&manual_app, &change, fresh_heard(), Some(true)),
+        Some(Withheld::Manual)
+    );
+}
+
+/// `current()` after a planned move of `db` from `a` to `c` was cancelled:
+/// the replica is back on `a` at epoch 1, and the standby record re-seeds
+/// there, on `b` again, keeping the whole copy of epoch 0.
+fn after_a_cancelled_move() -> DesiredState {
+    let mut state = current();
+    let mut cancelled = state.moves.latest_for(&replica()).cloned();
+    assert!(cancelled.is_none());
+    state.moves.last_id += 1;
+    let id = crate::moves::MoveId(state.moves.last_id);
+    let template = {
+        let mut probe = current();
+        probe.moves.record_failover(
+            &replica(),
+            &node("a"),
+            &node("c"),
+            0,
+            String::new(),
+            vec!["/data".into()],
+            false,
+            "alice",
+            crate::moves::types::FailoverFacts {
+                cut: StandbyCut {
+                    name: "x".into(),
+                    sequence: 1,
+                    taken_at_unix_ms: 0,
+                    recorded_at_unix_ms: 0,
+                    epoch: 0,
+                    bytes: 0,
+                    volume_ids: Default::default(),
+                },
+                generation: 1,
+                automatic: false,
+                max_loss_ms: 0,
+                cut_age_ms: 0,
+                home_dead_for_ms: None,
+            },
+            1,
+        );
+        probe.moves.latest_for(&replica()).cloned().unwrap()
+    };
+    cancelled = Some(crate::moves::MoveRecord {
+        id,
+        mode: MoveMode::Cold,
+        phase: MovePhase::Cancelled,
+        cause: crate::moves::MoveCause::Drain { node: "a".into() },
+        failover: None,
+        ..template
+    });
+    state.moves.records.insert(id, cancelled.unwrap());
+    state.moves.epochs.insert(replica(), 1);
+    let record = state.standbys.records.get_mut(&db()).unwrap();
+    record.epoch = 1;
+    record.generation = 2;
+    record.phase = StandbyPhase::Seeding;
+    record.last_cut = None;
+    state
+}
+
+/// Review of #3292, H1: a home that dies after a drain's move was
+/// cancelled still fails over onto the copy of the volume it never left,
+/// automatically and by hand. A move that activated in between breaks the
+/// bridge.
+#[test]
+fn a_cancelled_move_leaves_the_copy_usable() {
+    let state = after_a_cancelled_move();
+    let found = candidates(&state, true);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let change = &found[0];
+    assert_eq!((change.epoch, change.cut.as_str()), (1, "g1-2"));
+    assert_eq!(withheld(&state, change, fresh_heard(), Some(true)), None);
+    assert!(manual(&state, &db(), None).is_ok());
+    let mut state = state;
+    apply(&mut state, change).unwrap();
+    assert_eq!(state.moves.epoch(&replica()), 2);
+
+    let mut activated = after_a_cancelled_move();
+    let id = activated.moves.latest_for(&replica()).unwrap().id;
+    activated.moves.records.get_mut(&id).unwrap().phase = MovePhase::Completed;
+    assert!(candidates(&activated, false).is_empty());
+    let refused = manual(&activated, &db(), None).unwrap_err().to_string();
+    assert!(refused.contains("epoch 0"), "{refused}");
+    assert!(!refused.contains("no node holds"), "{refused}");
+}
+
+/// Review of #3292, item 3: a failover whose new home never starts the
+/// copy (the cut gone, a disk fault) is held for recovery after the move's
+/// start deadline, like any move past activation. It then counts no more
+/// against [`MAX_FAILOVERS_AT_ONCE`], holds the replica until an operator
+/// resolves it, and `relish wtf` names it.
+#[test]
+fn a_failover_that_never_starts_needs_recovery_and_stops_counting() {
+    let mut state = current();
+    apply(&mut state, &change()).unwrap();
+    state.scheduling.insert(
+        db(),
+        vec![Placement {
+            node_id: node("b"),
+            resources: Resources::default(),
+            ordinal: 0,
+        }],
+    );
+    assert_eq!(in_flight(&state), 1);
+    let record = state.moves.latest_for(&replica()).cloned().unwrap();
+    let reports = std::collections::BTreeSet::new();
+    let context = |waited_ms| crate::moves::plan::Context {
+        reports: &reports,
+        spec_fingerprint: Some(record.spec_fingerprint.as_str()),
+        placed_on: Some(&record.target),
+        source: crate::moves::plan::NodeHealth::Down,
+        target: crate::moves::plan::NodeHealth::Up,
+        waited_ms,
+        now_unix_ms: 2_000_000,
+        import: None,
+        hashing: None,
+    };
+    assert_eq!(crate::moves::plan::next(&record, context(60_000)), None);
+    let held =
+        crate::moves::plan::next(&record, context(crate::moves::plan::START_DEADLINE_MS + 1))
+            .unwrap();
+    assert!(
+        matches!(held, crate::moves::MoveChange::RecoveryRequired { .. }),
+        "{held:?}"
+    );
+    state
+        .moves
+        .apply(&held, &crate::moves::types::tests_admission())
+        .unwrap();
+    assert_eq!(in_flight(&state), 0);
+    assert!(
+        candidates(&state, false).is_empty(),
+        "the move holds the replica"
+    );
+    let (_, stuck) = crate::standby::evidence::failover_evidence(&state, &db(), 2_000_000);
+    let stuck = stuck.unwrap();
+    assert_eq!(stuck.target, "b");
+    assert!(stuck.reason.unwrap().contains("hasn't said it started"));
 }

@@ -767,6 +767,20 @@ pub(crate) fn parent_held(
     let Some(base) = &order.base else {
         return Ok(None);
     };
+    // The same standby kept through a cancelled move received the base
+    // itself; after a failover, the old home took it as the home.
+    let held = HeldCuts::new(volumes_dir);
+    let received = held
+        .whole(namespace, app)?
+        .iter()
+        .any(|receipt| receipt.name == base.name)
+        && order.volumes.iter().all(|volume| {
+            held.path(namespace, app, volume, &base.name)
+                .is_ok_and(|path| path.is_dir())
+        });
+    if received {
+        return Ok(Some(base.name.clone()));
+    }
     let home = HomeCuts::new(volumes_dir);
     let held_everywhere = order.volumes.iter().all(|volume| {
         home.path(namespace, app, volume, &base.name)

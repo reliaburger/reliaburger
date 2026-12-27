@@ -2515,6 +2515,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 tokio::spawn(reliaburger::bun::failover::run_failover_leader(
                     Arc::clone(council),
                     membership_rx.clone(),
+                    standby_reports.clone(),
                     reliaburger::moves::writer_lease::FailoverTimings::default(),
                     shutdown.clone(),
                 ));

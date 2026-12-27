@@ -175,23 +175,56 @@ fn placed_on(state: &DesiredState, replica: &Replica) -> Option<NodeId> {
         .map(|placement| placement.node_id.clone())
 }
 
+/// Whether every ownership epoch of `replica` from `from` up to `to` came
+/// from a cancelled move: the replica went nowhere in between, so a cut
+/// taken at `from` is of the volume it runs on at `to` (review of #3292,
+/// H1). A move cancelled before activation hands the replica back to its
+/// source at the next epoch; any other epoch change (an activation, a
+/// failover) moved it. A move record the council has forgotten proves
+/// nothing, so it doesn't bridge.
+pub fn bridged_by_cancels(
+    moves: &crate::moves::Moves,
+    replica: &Replica,
+    from: u64,
+    to: u64,
+) -> bool {
+    (from..to).all(|epoch| {
+        let at: Vec<&crate::moves::MoveRecord> = moves
+            .records
+            .values()
+            .filter(|record| &record.replica == replica && record.epoch == epoch)
+            .collect();
+        !at.is_empty() && at.iter().all(|record| record.phase == MovePhase::Cancelled)
+    })
+}
+
 /// The cut a failover of `record`'s app may start from, with its node and
 /// the generation it was received for: the newest whole cut recorded of
 /// the volume ([`StandbyRecord::last_whole_cut`], kept while a replacement
 /// standby seeds), which must copy the replica as it's placed now (`home`
-/// at `epoch`), have been taken at that epoch, and be on another node.
+/// at `epoch`), and be on another node. The cut's epoch is `epoch`, or an
+/// earlier one the replica only left through cancelled moves
+/// ([`bridged_by_cancels`]): a home that dies during a drain whose move it
+/// cancelled still has its copy.
 pub fn usable_for<'a>(
+    state: &DesiredState,
     record: &'a StandbyRecord,
     home: &NodeId,
     epoch: u64,
 ) -> Option<&'a WholeCut> {
-    if &record.home != home || record.epoch != epoch {
+    if &record.home != home || record.epoch > epoch {
         return None;
     }
-    record
-        .last_whole_cut
-        .as_ref()
-        .filter(|whole| &whole.node != home && whole.cut.epoch == epoch)
+    let whole = record.last_whole_cut.as_ref()?;
+    if &whole.node == home || whole.cut.epoch > epoch {
+        return None;
+    }
+    let replica = Replica {
+        app: record.app.clone(),
+        ordinal: record.ordinal,
+    };
+    (whole.cut.epoch == epoch || bridged_by_cancels(&state.moves, &replica, whole.cut.epoch, epoch))
+        .then_some(whole)
 }
 
 fn no_usable_cut(
@@ -202,19 +235,29 @@ fn no_usable_cut(
 ) -> FailoverRefusal {
     let why = match record {
         None => ": it has no standby record".to_string(),
-        Some(record) if &record.home != home || record.epoch != epoch => format!(
-            ": its standby copies {} at epoch {}, an earlier placement",
-            record.home, record.epoch
+        Some(record) if &record.home != home => format!(
+            ": its standby copies {}, not {home}, where it runs now",
+            record.home
         ),
-        Some(record) => match record.phase {
-            StandbyPhase::Seeding => {
-                ": its standby is still seeding, and no node holds a whole copy yet".to_string()
-            }
-            StandbyPhase::Lost => format!(
-                ": it has no standby ({})",
-                record.reason.as_deref().unwrap_or("lost")
+        Some(record) => match &record.last_whole_cut {
+            Some(whole) if whole.cut.epoch != epoch => format!(
+                ": the whole copy on {} is of epoch {}, and the replica has moved since (it's \
+                 at {epoch})",
+                whole.node, whole.cut.epoch
             ),
-            StandbyPhase::Current => String::new(),
+            Some(whole) if &whole.node == home => {
+                format!(": its only whole copy is on {home} itself")
+            }
+            Some(_) => String::new(),
+            None => match record.phase {
+                StandbyPhase::Lost => format!(
+                    ": it has no standby ({}), and no node holds a whole copy",
+                    record.reason.as_deref().unwrap_or("lost")
+                ),
+                _ => {
+                    ": its standby is still seeding, and no node holds a whole copy yet".to_string()
+                }
+            },
         },
     };
     FailoverRefusal::NoUsableCut {
@@ -268,7 +311,8 @@ pub fn admit(state: &DesiredState, change: &FailoverChange) -> Result<bool, Fail
         });
     }
     let record = state.standbys.get(&change.app);
-    let Some(whole) = record.and_then(|record| usable_for(record, &change.from, change.epoch))
+    let Some(whole) =
+        record.and_then(|record| usable_for(state, record, &change.from, change.epoch))
     else {
         return Err(no_usable_cut(
             &change.app,
@@ -373,6 +417,144 @@ pub fn apply(
     })
 }
 
+/// How much older than `max_loss` the copy may have been when the home was
+/// last heard from, and still be failed over to by the leader alone. The
+/// leader learns of a cut only once the standby has received it and
+/// reported it on its next placement pass (seconds to half a minute), and
+/// it hears from the home only every renewal (10 s), so a copy that was
+/// within the window at the home's last write can read up to about that
+/// much older here. A minute covers both with room to spare; anything older
+/// is the operator's call.
+pub const FRESHNESS_SLACK: Duration = Duration::from_secs(60);
+
+/// Why the leader leaves an app's failover to an operator, when it does
+/// (review of #3292): each is a case where failing over by itself would
+/// lose more than the app's window promised, throw a volume away, or fail
+/// over a node someone took down on purpose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Withheld {
+    /// The app says `failover = "manual"`.
+    Manual,
+    /// The standby is held back: the copy kept is of a volume the app no
+    /// longer runs on (#3298).
+    HeldBack,
+    /// No standby of the current assignment holds a whole copy: the one
+    /// there is an older standby's, kept while a new one seeds.
+    NotSettled,
+    /// The copy was older than the window when the home was last heard
+    /// from.
+    CopyTooOld {
+        /// Its age then, in milliseconds.
+        age_ms: u64,
+        /// The app's `max_loss`, in milliseconds.
+        max_loss_ms: u64,
+    },
+    /// The home is cordoned (cordoned by hand, draining, or held by an OS
+    /// rollout or an upgrade): planned downtime waits rather than lose up
+    /// to the window.
+    HomeCordoned(String),
+    /// The standby's node can't stop the app if its workload owner dies
+    /// (#3284), or hasn't said whether it can.
+    TargetCannotFence(String),
+}
+
+impl std::fmt::Display for Withheld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let secs = |ms: u64| super::evidence::short_duration(ms / 1000);
+        match self {
+            Withheld::Manual => f.write_str("the app says failover = \"manual\""),
+            Withheld::HeldBack => f.write_str(
+                "its standby keeps the copy of a volume the app no longer runs on, so failing \
+                 over would throw the new volume away",
+            ),
+            Withheld::NotSettled => f.write_str(
+                "its standby is still seeding, and the only whole copy is an earlier \
+                 standby's",
+            ),
+            Withheld::CopyTooOld {
+                age_ms,
+                max_loss_ms,
+            } => write!(
+                f,
+                "its copy was {} old when its node was last heard from, past its max_loss of \
+                 {}",
+                secs(*age_ms),
+                secs(*max_loss_ms)
+            ),
+            Withheld::HomeCordoned(node) => write!(
+                f,
+                "{node} is cordoned (by hand, a drain, an OS rollout or an upgrade), so its \
+                 downtime is taken as planned"
+            ),
+            Withheld::TargetCannotFence(node) => write!(
+                f,
+                "{node} hasn't said it can stop the app if its workload owner dies, as the \
+                 writer lease needs"
+            ),
+        }
+    }
+}
+
+/// Why the leader would leave `change`, a candidate from [`candidates`],
+/// to an operator, or `None` when it may fail it over by itself.
+/// `home_heard_unix_ms` is when the home was last heard from, on the
+/// leader's clock; `target_fences` what the standby's node reports of its
+/// writer lease (`None`: no report yet).
+pub fn withheld(
+    state: &DesiredState,
+    change: &FailoverChange,
+    home_heard_unix_ms: u64,
+    target_fences: Option<bool>,
+) -> Option<Withheld> {
+    let spec = state.apps.get(&change.app)?;
+    let standby = spec.standby.as_ref()?;
+    if standby.failover == super::spec::FailoverMode::Manual {
+        return Some(Withheld::Manual);
+    }
+    let record = state.standbys.get(&change.app)?;
+    if record.held_back(&change.from, change.epoch) {
+        return Some(Withheld::HeldBack);
+    }
+    // Settled, or re-seeding only because a cancelled move handed the
+    // replica back at a new epoch, onto the node that holds the copy.
+    let whole = record.last_whole_cut.as_ref()?;
+    let replica = change.replica();
+    let rebridged = record.node.as_ref() == Some(&whole.node)
+        && bridged_by_cancels(&state.moves, &replica, whole.cut.epoch, change.epoch);
+    if !record.settled() && !rebridged {
+        return Some(Withheld::NotSettled);
+    }
+    let cut = &record.last_whole_cut.as_ref()?.cut;
+    let age_ms = home_heard_unix_ms.saturating_sub(cut.taken_at_unix_ms);
+    let max_loss_ms = standby.max_loss.as_millis();
+    let slack_ms = u64::try_from(FRESHNESS_SLACK.as_millis()).unwrap_or(u64::MAX);
+    if age_ms > max_loss_ms.saturating_add(slack_ms) {
+        return Some(Withheld::CopyTooOld {
+            age_ms,
+            max_loss_ms,
+        });
+    }
+    // Smoker's node-drain fault isn't planned downtime: a game day that
+    // kills the home is what failover is for.
+    use crate::cluster::cordon::CordonReason;
+    let planned = [
+        CordonReason::Operator,
+        CordonReason::Drain,
+        CordonReason::Upgrade,
+        CordonReason::OsRollout,
+    ];
+    if planned
+        .into_iter()
+        .any(|reason| state.cordons.holds(&change.from.0, reason))
+    {
+        return Some(Withheld::HomeCordoned(change.from.0.clone()));
+    }
+    if target_fences != Some(true) {
+        return Some(Withheld::TargetCannotFence(change.to.0.clone()));
+    }
+    None
+}
+
 /// What the leader knows about one standby-protected app when it considers
 /// failing it over, on its own clock.
 #[derive(Debug, Clone)]
@@ -390,7 +572,10 @@ pub struct Candidate {
 
 /// The failovers to start now, oldest-declared first: each candidate the
 /// writer lease's rule allows ([`should_fail_over`]), at most
-/// [`MAX_FAILOVERS_AT_ONCE`] counting the `in_flight` ones.
+/// [`MAX_FAILOVERS_AT_ONCE`] counting the `in_flight` ones. `quorum` is
+/// whether the leader has just proved it leads; the loop calls this only
+/// after a proof, so it passes `true`, and the rule's own test of it is
+/// kept for the model, which can pass `false`.
 pub fn decide(
     candidates: Vec<Candidate>,
     in_flight: usize,
@@ -459,11 +644,11 @@ pub fn candidates(state: &DesiredState, automatic_only: bool) -> Vec<FailoverCha
         // A record held back keeps the last copy of a volume the app no
         // longer runs on: failing over onto it would throw away the new
         // one. That's an operator's call (`relish volumes failover`), never
-        // the leader's.
+        // the leader's ([`withheld`] says so too).
         if automatic_only && record.held_back(&home, epoch) {
             continue;
         }
-        let Some(whole) = usable_for(record, &home, epoch) else {
+        let Some(whole) = usable_for(state, record, &home, epoch) else {
             continue;
         };
         if state.moves.holds(&replica) {
@@ -537,7 +722,7 @@ pub fn manual(
             actual_epoch: epoch,
         });
     };
-    let usable = record.and_then(|record| usable_for(record, &from, epoch));
+    let usable = record.and_then(|record| usable_for(state, record, &from, epoch));
     let whole = usable.ok_or_else(|| no_usable_cut(app, record, &from, epoch))?;
     let change = FailoverChange {
         app: app.clone(),
