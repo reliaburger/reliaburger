@@ -3426,6 +3426,28 @@ tests in one process (nextest gives each test its own), and the gates and
 the hashing jobs live in statics keyed by node name, so each test names its
 own pair of nodes.
 
+That test proves the loop on the plaintext development path, and a real
+cluster doesn't take that path. There a target asks over mTLS with its node
+certificate, through another client, and the source checks the certificate
+on every ask. A redirect policy, a body-length check or a per-request
+authorisation that treated the `202` wrongly would show up only as a move
+stuck in `source-fenced` (#3181). So `make test-cluster` now runs a cold
+move on a three-node cluster with node certificates. The in-process cluster
+harness learned to serve each node's API over TLS and make its peer calls
+with its certificate, which it hadn't needed before.
+
+How do you make a hash outlast the two seconds the source holds an ask,
+without the gate, which a test in `tests/` can't see? With size, and no
+disk: a 12 GiB sparse file. A hole reads back as zeros as fast as memory
+allows, and SHA-256 is built optimised even in test builds, so the hash
+takes several seconds and the copy writes holes back on the other side.
+The test asks the source for the manifests the way the target does (its
+certificate, the service token) and gets `202 Accepted` with the counts;
+it watches `GET /v1/moves` until the record notes the source `hashing`;
+it posts a `Hashing` report as the target (dropped: it isn't the source)
+and one claiming to be the source with the target's certificate (403);
+and the move completes with the data on the target.
+
 ### Letting go of the old copy
 
 The source keeps its old copy as a tombstone so that, if anything is wrong

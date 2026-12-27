@@ -10822,6 +10822,34 @@
       "boundaries": [
         "Aborting an in-process agent stands in for a crash or SIGKILL of Bun; the owners, the cgroup and the workload process are real. The image runtime is a mock."
       ]
+    },
+    {
+      "id": "issue-3181-a-cold-move-over-node-certificates-waits-out-a-long-hash",
+      "issue": 3181,
+      "promise": "On a cluster with node certificates, a cold move whose source takes longer to hash the volume than it holds an ask for the manifests completes: the source answers the target's certificate and service token with 202 Accepted and its counts while it hashes, the leader notes the source hashing in the move's record, a Hashing report from a node that isn't the source is dropped, one naming another node than the certificate is refused, and the data arrives on the target.",
+      "supported_paths": [
+        "In-process wired nodes whose APIs speak TLS with node certificates and make their peer calls over mTLS; gossip and Raft stay plaintext"
+      ],
+      "cases": [
+        {
+          "id": "issue-3181-a_cold_move_over_node_certificates_waits_out_a_long_hash",
+          "binary": "reliaburger::placement",
+          "test": "a_cold_move_over_node_certificates_waits_out_a_long_hash",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A Hashing report from the move's target is dropped, and a report naming another node than its TLS certificate is refused."
+      ],
+      "boundaries": [
+        "A 12 GiB sparse file stands in for a volume whose hash is slow: its holes hash at memory speed, so the hash lasts seconds, not the hours a real large volume takes. The runtime runs the app as a host process."
+      ]
     }
   ]
 }
