@@ -496,19 +496,54 @@ fn an_assessment_reads_back_from_json() {
 
 /// The review of #3254: gossip reaps a dead node after a minute while the
 /// council can still place a replica there. Such a replica may not run, so
-/// "if n1 dies" can't count n2's as serving: the assessment is unknown, and
-/// names n2.
+/// "if n1 dies" can't count n2's as serving: web is unknown, and names n2.
+/// That says nothing about an app with no replica there (#3258): api still
+/// gets a definite answer.
 #[test]
-fn a_replica_on_a_reaped_node_makes_the_assessment_unknown() {
+fn a_replica_on_a_reaped_node_makes_only_its_app_unknown() {
     let mut cluster = Cluster::new(vec![node("n1", 4000, &[]), node("n3", 4000, &[])]);
     cluster.run("web", with_goals(spec(500, 2), true, None), &["n1", "n2"]);
+    cluster.run("api", with_goals(spec(500, 2), true, None), &["n1", "n3"]);
     let assessment = cluster.assess();
-    let unknown = assessment.unknown.expect("unknown, not a guess");
+    assert_eq!(assessment.unknown, None);
+
+    let web = app(&assessment, "web");
+    let unknown = web.unknown.as_deref().expect("unknown, not a guess");
     assert!(
-        unknown.contains("n2 holds a replica of web but sent no fresh report"),
+        unknown.contains("n2 holds a replica but sent no fresh report"),
         "{unknown}"
     );
-    assert!(assessment.apps.is_empty());
+    assert!(web.losses.is_empty(), "{web:#?}");
+    assert!(!web.keeps_serving_after_any_node());
+    assert_eq!(
+        web.goals[0].verdict,
+        Verdict::Unknown {
+            reason: unknown.to_string()
+        }
+    );
+
+    let api = app(&assessment, "api");
+    assert_eq!(api.unknown, None);
+    assert_eq!(api.goals[0].verdict, Verdict::Met);
+    assert_eq!(
+        on_node(api, "n1").replacement,
+        Replacement::Restored {
+            onto: vec!["n3".into()]
+        }
+    );
+}
+
+/// Two reaped nodes under one app are named together.
+#[test]
+fn an_app_on_two_reaped_nodes_names_both() {
+    let mut cluster = Cluster::new(vec![node("n1", 4000, &[])]);
+    cluster.run("web", spec(500, 3), &["n1", "n2", "n4"]);
+    let assessment = cluster.assess();
+    let unknown = app(&assessment, "web").unknown.clone().unwrap();
+    assert!(
+        unknown.contains("n2, n4 hold replicas but sent no fresh report"),
+        "{unknown}"
+    );
 }
 
 /// A replica a move in flight holds stays where the move has it (#657), so
@@ -904,14 +939,17 @@ fn an_assessment_of_fifty_nodes_and_five_hundred_apps_is_bounded() {
 struct Generated {
     nodes: Vec<(u64, bool)>,
     apps: Vec<(u64, u32)>,
+    /// Whether one more app has its replica on a node gossip has reaped.
+    stranded: bool,
 }
 
 fn generated() -> impl Strategy<Value = Generated> {
     (
         prop::collection::vec((1u64..=8, any::<bool>()), 2..=5),
         prop::collection::vec((1u64..=8, 1u32..=3), 1..=4),
+        any::<bool>(),
     )
-        .prop_map(|(nodes, apps)| Generated {
+        .prop_map(|(nodes, apps, stranded)| Generated {
             nodes: nodes
                 .into_iter()
                 .map(|(cpu, zone_a)| (cpu * 500, zone_a))
@@ -920,6 +958,7 @@ fn generated() -> impl Strategy<Value = Generated> {
                 .into_iter()
                 .map(|(cpu, replicas)| (cpu * 250, replicas))
                 .collect(),
+            stranded,
         })
 }
 
@@ -975,8 +1014,28 @@ fn placed(generated: &Generated) -> DesiredState {
             .insert(decision.app_id, decision.placements);
     }
     desired.unschedulable = plan.unschedulable.into_iter().collect();
+    if generated.stranded {
+        let stranded = AppId::new(STRANDED_APP, "default");
+        desired.apps.insert(
+            stranded.clone(),
+            with_goals(spec(250, 1), true, Some("zone")),
+        );
+        desired.scheduling.insert(
+            stranded,
+            vec![Placement {
+                node_id: NodeId::new(REAPED_NODE),
+                resources: Resources::new(250, 0, 0),
+                ordinal: 0,
+            }],
+        );
+    }
     desired
 }
+
+/// The generated app placed on a node the scheduler's cache doesn't hold.
+const STRANDED_APP: &str = "stranded";
+/// The node gossip has reaped.
+const REAPED_NODE: &str = "reaped";
 
 /// How many of the app's replicas a pass without `lost` places off the
 /// lost nodes.
@@ -1017,7 +1076,8 @@ proptest! {
     /// least as many of its replicas off them as it ran before; where it
     /// says short, fewer. It keeps serving exactly when replicas are left
     /// off the lost nodes. Where it says a goal holds, every loss the goal
-    /// covers is restored.
+    /// covers is restored. An app stranded on a reaped node is unknown,
+    /// naming it, and changes none of that for the rest (#3258).
     #[test]
     fn the_assessment_agrees_with_a_placement_pass_without_the_node(generated in generated()) {
         let desired = placed(&generated);
@@ -1033,8 +1093,23 @@ proptest! {
             stale: Vec::new(),
             abandoned: &|| false,
         });
-        prop_assert_eq!(assessment.apps.len(), generated.apps.len());
+        prop_assert_eq!(assessment.unknown, None);
+        prop_assert_eq!(
+            assessment.apps.len(),
+            generated.apps.len() + usize::from(generated.stranded)
+        );
         for assessed in &assessment.apps {
+            if assessed.app.name == STRANDED_APP {
+                let reason = assessed.unknown.as_deref().unwrap_or_default();
+                prop_assert!(reason.contains(REAPED_NODE), "{:?}", assessed);
+                prop_assert!(assessed.losses.is_empty(), "{:?}", assessed);
+                prop_assert!(
+                    assessed.goals.iter().all(|goal| matches!(goal.verdict, Verdict::Unknown { .. })),
+                    "{:?}", assessed
+                );
+                continue;
+            }
+            prop_assert_eq!(&assessed.unknown, &None);
             let before = desired.scheduling.get(&assessed.app).cloned().unwrap_or_default();
             for outcome in &assessed.losses {
                 let lost: BTreeSet<String> = match &outcome.loss {

@@ -488,7 +488,6 @@ fn render_resilience(
     resilience: Option<&Result<Resilience, String>>,
     namespace: &str,
 ) {
-    use crate::cluster::resilience::Verdict;
     let Some(resilience) = resilience else {
         return;
     };
@@ -506,26 +505,9 @@ fn render_resilience(
     else {
         return;
     };
-    if app.losses.is_empty() {
-        let _ = writeln!(
-            out,
-            "  Node loss: no replica is placed, so it serves nothing to lose yet"
-        );
-    }
-    for (index, outcome) in app.losses.iter().enumerate() {
-        let label = if index == 0 { "Node loss:" } else { "" };
-        let _ = writeln!(out, "  {label:<10} {}", outcome.describe());
-    }
-    for goal in &app.goals {
-        let verdict = match &goal.verdict {
-            Verdict::Met => match &goal.caveat {
-                Some(caveat) => format!("met, {caveat}"),
-                None => "met".to_string(),
-            },
-            Verdict::NotMet { reasons } => format!("not met: {}", reasons.join("; ")),
-            Verdict::Unknown { reason } => format!("unknown: {reason}"),
-        };
-        let _ = writeln!(out, "  Goal:      {}: {verdict}", goal.goal);
+    match &app.unknown {
+        Some(reason) => render_unknown_app(out, app, reason),
+        None => render_losses_and_goals(out, app),
     }
     let critical = resilience.council.critical_voters();
     let exposed: Vec<&String> = critical
@@ -550,6 +532,44 @@ fn render_resilience(
                 "voters"
             },
         );
+    }
+}
+
+/// An app the leader couldn't assess (#3258): why, and its goals unknown.
+fn render_unknown_app(
+    out: &mut String,
+    app: &crate::cluster::resilience::AppAssessment,
+    reason: &str,
+) {
+    let _ = writeln!(out, "  Node loss: unknown ({reason})");
+    for goal in &app.goals {
+        let _ = writeln!(out, "  Goal:      {}: unknown", goal.goal);
+    }
+}
+
+/// What each loss does to an assessed app, and whether each goal holds.
+fn render_losses_and_goals(out: &mut String, app: &crate::cluster::resilience::AppAssessment) {
+    use crate::cluster::resilience::Verdict;
+    if app.losses.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Node loss: no replica is placed, so it serves nothing to lose yet"
+        );
+    }
+    for (index, outcome) in app.losses.iter().enumerate() {
+        let label = if index == 0 { "Node loss:" } else { "" };
+        let _ = writeln!(out, "  {label:<10} {}", outcome.describe());
+    }
+    for goal in &app.goals {
+        let verdict = match &goal.verdict {
+            Verdict::Met => match &goal.caveat {
+                Some(caveat) => format!("met, {caveat}"),
+                None => "met".to_string(),
+            },
+            Verdict::NotMet { reasons } => format!("not met: {}", reasons.join("; ")),
+            Verdict::Unknown { reason } => format!("unknown: {reason}"),
+        };
+        let _ = writeln!(out, "  Goal:      {}: {verdict}", goal.goal);
     }
 }
 
@@ -658,6 +678,7 @@ mod tests {
             nodes: vec!["node-1".into(), "node-2".into()],
             daemon: false,
             volume: false,
+            unknown: None,
             goals: vec![GoalAssessment {
                 goal: Goal::SurviveNodeLoss,
                 verdict: Verdict::NotMet {
@@ -744,6 +765,35 @@ mod tests {
                 .unwrap()
                 .contains("node-3 is dead")
         );
+    }
+
+    /// #3258: an app with a replica on a node gossip has reaped is unknown
+    /// on its own, naming the node; its goals are unknown with it.
+    #[test]
+    fn an_app_the_leader_couldnt_assess_says_why() {
+        let mut inspection = hello_on_a_dead_node(1);
+        let mut assessment = hello_assessment();
+        let reason = "node-4 holds a replica but sent no fresh report, so whether it still \
+                      runs is unknown";
+        assessment.apps[0].unknown = Some(reason.into());
+        assessment.apps[0].losses.clear();
+        inspection.resilience = Some(Ok(Resilience {
+            apps: vec![assessment.apps[0].clone()],
+            council: assessment.council,
+        }));
+        let output = render(&inspection);
+        assert!(
+            output.contains(&format!("  Node loss: unknown ({reason})\n")),
+            "{output}"
+        );
+        assert!(
+            output.contains("  Goal:      survive_node_loss: unknown\n"),
+            "{output}"
+        );
+        assert!(!output.contains("no replica is placed"), "{output}");
+        let json = serde_json::to_value(&inspection).unwrap();
+        assert_eq!(json["resilience"][0]["unknown"], reason, "{json}");
+        assert!(json["resilience_error"].is_null(), "{json}");
     }
 
     /// A three-node cluster's entry node (node-1). Its own `/v1/status`

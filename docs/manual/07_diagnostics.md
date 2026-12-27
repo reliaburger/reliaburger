@@ -613,10 +613,19 @@ serving whichever node dies: 4 of 6`, which names up to ten of the ones a
 single node would stop.
 
 The answer is honest about what it can't see. If any member isn't alive or
-hasn't sent the leader a fresh report, or the council still places a replica
-on a node gossip has already forgotten, the whole assessment is UNKNOWN and
+hasn't sent the leader a fresh report, the whole assessment is UNKNOWN and
 says which node: there's no way to say what losing a node does while
-another is already in doubt. It counts placed replicas, not healthy ones
+another is already in doubt. If the council still places a replica on a node
+gossip has already forgotten (it does that a minute after the node dies), only
+that app is unknown, naming the node, and the rest are assessed as usual.
+`wtf` gives it its own UNKNOWN row and leaves it out of the OK row's count:
+
+```text
+UNKNOWN [resilience] app.web/default: app default/web: node-4 holds a replica but sent no fresh report, so whether it still runs is unknown
+```
+
+`inspect` prints `Node loss: unknown (...)` with the same reason, and each of
+its goals as `unknown`. It counts placed replicas, not healthy ones
 (the other checks report replicas that are placed but failing). It doesn't
 look at image copies (`registry-redundancy` does), and it doesn't yet know
 about standby copies of volumes, so today a volume app on a dead node always
@@ -631,7 +640,9 @@ apps of three replicas it took 0.4 s on a debug build on our Mac Studio.
 entry per namespace with the app's name (its `losses`, each with `serving`,
 `replacement`, `data` and `council_keeps_quorum`, and its `goals`, each
 with its `verdict` and `caveat`), `resilience_error` says why the leader
-couldn't assess when it couldn't (and `resilience` is then `null`), and
+couldn't assess when it couldn't (and `resilience` is then `null`), an app's
+own `unknown` says why that one app couldn't be assessed (its `losses` are
+then empty), and
 `council` has the voters, the ones answering and the majority. A standalone
 agent leaves all three out. `GET /v1/resilience` answers the same for
 every app.

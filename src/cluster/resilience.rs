@@ -53,8 +53,9 @@ pub struct ClusterView<'a> {
 /// council runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Assessment {
-    /// Why the leader couldn't assess, when it couldn't: missing or stale
-    /// evidence about a member gives "unknown", never a guess.
+    /// Why the leader couldn't assess any app, when it couldn't: missing or
+    /// stale evidence about a member gives "unknown", never a guess. One
+    /// app's own doubt is on that app instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown: Option<String>,
     /// The council's margin, apart from any app.
@@ -128,6 +129,12 @@ pub struct AppAssessment {
     pub daemon: bool,
     /// Whether it keeps data in a managed volume on the node it runs on.
     pub volume: bool,
+    /// Why the leader couldn't assess this app, when it couldn't: a replica
+    /// on a node with no fresh report, by name (#3258). Its `losses` are
+    /// then empty and each goal is unknown with the same reason; the other
+    /// apps are assessed as usual.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<String>,
     /// Its declared goals and whether each holds today.
     pub goals: Vec<GoalAssessment>,
     /// What each loss it's exposed to does to it: every node it runs on,
@@ -137,9 +144,11 @@ pub struct AppAssessment {
 
 impl AppAssessment {
     /// Whether it keeps serving whichever one node dies. An app with no
-    /// replica placed serves nothing to begin with, so it doesn't.
+    /// replica placed serves nothing to begin with, so it doesn't, and an
+    /// app the leader couldn't assess isn't counted as one that does.
     pub fn keeps_serving_after_any_node(&self) -> bool {
-        self.placed > 0
+        self.unknown.is_none()
+            && self.placed > 0
             && self
                 .losses
                 .iter()
@@ -413,16 +422,21 @@ pub enum Verdict {
 
 /// Assess every app that isn't stopped. Reads only: the cache is copied
 /// for each imagined loss, and nothing is written anywhere.
+///
+/// A member with stale evidence makes the whole assessment unknown, since
+/// every app's replacements depend on what that member can take. A replica
+/// on a node gossip has already reaped makes only its own app unknown
+/// (#3258). The other apps' answers stand: each imagined loss runs the
+/// leader's own pass, which already moves that replica (or, for a volume
+/// app, keeps it waiting) as the next real pass would.
 pub fn assess(view: &ClusterView<'_>) -> Assessment {
     let council = CouncilMargin::new(view.voters, &view.members.alive);
-    let mut stale = view.stale.clone();
-    stale.extend(placed_off_the_cluster(view));
-    if !stale.is_empty() {
+    if !view.stale.is_empty() {
         return Assessment {
             unknown: Some(format!(
                 "the leader has no fresh evidence from every node ({}), so it can't say what \
                  losing one would do",
-                stale.join("; ")
+                view.stale.join("; ")
             )),
             council,
             apps: Vec::new(),
@@ -459,35 +473,31 @@ pub fn assess(view: &ClusterView<'_>) -> Assessment {
     }
 }
 
-/// The nodes that hold a placement of an app that isn't stopped but aren't
+/// Why `placements` can't be assessed, when some are on nodes that aren't
 /// in the scheduler's cache: gossip may have reaped a dead node while the
 /// council still places a replica there. A replica nobody can see may or
-/// may not serve, so they make the assessment unknown, by name.
-fn placed_off_the_cluster(view: &ClusterView<'_>) -> Vec<String> {
-    let mut nodes: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for (app, placements) in &view.desired.scheduling {
-        if view.desired.stopped_apps.contains(app) || !view.desired.apps.contains_key(app) {
-            continue;
-        }
-        for placement in placements {
-            if view.cache.get_node(&placement.node_id).is_none() {
-                nodes
-                    .entry(placement.node_id.0.as_str())
-                    .or_default()
-                    .insert(app.name.as_str());
-            }
-        }
+/// may not serve, so the app is unknown, naming the nodes.
+fn placed_off_the_cluster(cache: &ClusterStateCache, placements: &[Placement]) -> Option<String> {
+    let nodes: BTreeSet<&str> = placements
+        .iter()
+        .filter(|p| cache.get_node(&p.node_id).is_none())
+        .map(|p| p.node_id.0.as_str())
+        .collect();
+    if nodes.is_empty() {
+        return None;
     }
-    nodes
-        .into_iter()
-        .map(|(node, apps)| {
-            let apps: Vec<&str> = apps.into_iter().collect();
-            format!(
-                "{node} holds a replica of {} but sent no fresh report",
-                apps.join(", ")
-            )
-        })
-        .collect()
+    let nodes: Vec<&str> = nodes.into_iter().collect();
+    Some(if nodes.len() == 1 {
+        format!(
+            "{} holds a replica but sent no fresh report, so whether it still runs is unknown",
+            nodes[0]
+        )
+    } else {
+        format!(
+            "{} hold replicas but sent no fresh report, so whether they still run is unknown",
+            nodes.join(", ")
+        )
+    })
 }
 
 /// What the leader's scheduling loop hands an assessment: its own copies,
@@ -641,6 +651,9 @@ fn assess_app(
         .map(Vec::as_slice)
         .unwrap_or_default();
     let nodes: BTreeSet<String> = placements.iter().map(|p| p.node_id.0.clone()).collect();
+    if let Some(reason) = placed_off_the_cluster(view.cache, placements) {
+        return unknown_app(app, spec, placements, nodes, reason);
+    }
     let exposure = Exposure {
         app,
         spec,
@@ -678,8 +691,50 @@ fn assess_app(
         nodes: nodes.into_iter().collect(),
         daemon: spec.replicas == Replicas::DaemonSet,
         volume: has_local_volume(spec),
+        unknown: None,
         goals,
         losses,
+    }
+}
+
+/// An app the leader can't assess: no losses, and each declared goal
+/// unknown for `reason`.
+fn unknown_app(
+    app: &AppId,
+    spec: &AppSpec,
+    placements: &[Placement],
+    nodes: BTreeSet<String>,
+    reason: String,
+) -> AppAssessment {
+    let placement = spec.placement.as_ref();
+    let mut declared = Vec::new();
+    if placement.is_some_and(|p| p.survive_node_loss) {
+        declared.push(Goal::SurviveNodeLoss);
+    }
+    if let Some(label) = placement.and_then(|p| p.spread_across.as_deref()) {
+        declared.push(Goal::SpreadAcross {
+            label: label.to_string(),
+        });
+    }
+    let goals = declared
+        .into_iter()
+        .map(|goal| GoalAssessment {
+            goal,
+            verdict: Verdict::Unknown {
+                reason: reason.clone(),
+            },
+            caveat: None,
+        })
+        .collect();
+    AppAssessment {
+        app: app.clone(),
+        placed: u32::try_from(placements.len()).unwrap_or(u32::MAX),
+        nodes: nodes.into_iter().collect(),
+        daemon: spec.replicas == Replicas::DaemonSet,
+        volume: has_local_volume(spec),
+        unknown: Some(reason),
+        goals,
+        losses: Vec::new(),
     }
 }
 
@@ -799,13 +854,12 @@ struct Exposure<'a> {
 impl Exposure<'_> {
     fn outcome(&self, passes: &mut Passes<'_>, loss: Loss) -> LossOutcome {
         let lost = loss.lost_nodes();
-        // Only a replica on a node the leader has a fresh report from
-        // counts: one on a node gossip has reaped may not run at all.
-        let cache = passes.view.cache;
+        // An app with a replica on a reaped node never gets here, so every
+        // replica left is on a node with a fresh report.
         let survivors = self
             .placements
             .iter()
-            .filter(|p| !lost.contains(&p.node_id) && cache.get_node(&p.node_id).is_some())
+            .filter(|p| !lost.contains(&p.node_id))
             .count();
         let serving = if survivors == 0 {
             Serving::Stops

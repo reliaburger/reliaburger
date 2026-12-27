@@ -3620,8 +3620,9 @@ fn check_job_waits(inputs: &WtfInputs, report: &mut WtfReport) {
 /// The `resilience` check (#631): what losing a node would do to every
 /// app, from the leader's assessment. A goal an app declares and doesn't
 /// meet is a warning, one detail per loss it doesn't come through; one the
-/// evidence can't judge is unknown. Apps without a goal only count towards
-/// the OK row, which says which of them would stop serving: a team that
+/// evidence can't judge is unknown, and so is an app with a replica on a
+/// node gossip has reaped, as one row. Apps without a goal only count
+/// towards the OK row, which says which of them would stop serving: a team that
 /// runs one replica may mean to. With no app there's no row, and `--app`
 /// narrows it to that app.
 fn check_resilience(inputs: &WtfInputs, report: &mut WtfReport) {
@@ -3645,6 +3646,24 @@ fn check_resilience(inputs: &WtfInputs, report: &mut WtfReport) {
         .iter()
         .filter(|app| app_matches(scope, &app.app.name))
         .collect();
+    if apps.is_empty() {
+        return;
+    }
+    // An app the leader couldn't assess is one unknown row, whatever its
+    // goals, and it isn't counted either way in the OK row (#3258).
+    let (doubtful, apps): (Vec<_>, Vec<_>) =
+        apps.into_iter().partition(|app| app.unknown.is_some());
+    for app in &doubtful {
+        report.unknown.push(WtfUnknown {
+            source: "resilience".to_string(),
+            reason: format!(
+                "app {}: {}",
+                app.app,
+                app.unknown.as_deref().unwrap_or_default()
+            ),
+            affected_resource: app_resource(&app.app.name, &app.app.namespace),
+        });
+    }
     if apps.is_empty() {
         return;
     }
@@ -3688,6 +3707,12 @@ fn check_resilience(inputs: &WtfInputs, report: &mut WtfReport) {
         "apps that keep serving whichever node dies: {serving} of {}",
         apps.len()
     );
+    if !doubtful.is_empty() {
+        description.push_str(&format!(
+            " ({} more unknown, each in its own UNKNOWN row)",
+            doubtful.len()
+        ));
+    }
     if !stopping.is_empty() {
         let mut named: Vec<String> = stopping
             .iter()
@@ -8444,6 +8469,7 @@ pub(super) mod tests {
             nodes: nodes.iter().map(|node| node.to_string()).collect(),
             daemon: false,
             volume: false,
+            unknown: None,
             goals,
             losses,
         };
@@ -8570,6 +8596,59 @@ pub(super) mod tests {
 
         let healthy = diagnose(&healthy_inputs());
         assert!(!healthy.ok.iter().any(|ok| ok.id == "resilience"));
+    }
+
+    /// #3258: an app with a replica on a reaped node is one UNKNOWN row
+    /// naming the node, whatever its goals, and the others are judged as
+    /// usual: the OK row counts only the apps it could assess.
+    #[test]
+    fn an_app_on_a_reaped_node_is_unknown_and_the_rest_are_judged() {
+        let mut assessment = resilience_assessment();
+        let reason = "node-4 holds a replica but sent no fresh report, so whether it still runs \
+                      is unknown";
+        for app in &mut assessment.apps {
+            if app.app.name == "web" {
+                app.unknown = Some(reason.into());
+                app.losses.clear();
+                for goal in &mut app.goals {
+                    goal.verdict = crate::cluster::resilience::Verdict::Unknown {
+                        reason: reason.into(),
+                    };
+                }
+            } else {
+                app.goals.clear();
+            }
+        }
+        let mut inputs = healthy_inputs();
+        inputs.cluster.resilience = available(assessment);
+        let report = diagnose(&inputs);
+        let unknown: Vec<_> = report
+            .unknown
+            .iter()
+            .filter(|unknown| unknown.source == "resilience")
+            .collect();
+        assert_eq!(unknown.len(), 1, "{unknown:?}");
+        assert_eq!(unknown[0].affected_resource, "app.web/default");
+        assert_eq!(unknown[0].reason, format!("app default/web: {reason}"));
+        assert!(finding_on(&report, "resilience-goal-unmet", "app.web/default").is_none());
+        let ok = report.ok.iter().find(|ok| ok.id == "resilience").unwrap();
+        assert_eq!(
+            ok.description,
+            "apps that keep serving whichever node dies: 1 of 2 (1 more unknown, each in its \
+             own UNKNOWN row); losing one node would stop default/db (`relish inspect APP` \
+             says which node and whether it comes back)"
+        );
+
+        // `--app web` has only the unknown row.
+        inputs.app = Some("web".into());
+        let report = diagnose(&inputs);
+        assert!(!report.ok.iter().any(|ok| ok.id == "resilience"));
+        assert!(
+            report
+                .unknown
+                .iter()
+                .any(|unknown| unknown.affected_resource == "app.web/default")
+        );
     }
 
     /// #631: an assessment the leader couldn't make is an UNKNOWN row with
