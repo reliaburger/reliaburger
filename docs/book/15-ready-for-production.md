@@ -9183,6 +9183,75 @@ fails the deploy or the restart. What changed is *where* the five seconds
 are spent: in the step's task, not inside a turn everyone else is waiting
 behind.
 
+"A wedged runtime still fails the deploy" turned out to be too broad. The
+0.4.1 rehearsal soak rolled a WebSocket app, `soak-ws`, on a node that was
+also running the jobs tier, and the roll failed in under a second (#3270):
+
+```
+RolloutFailed on rb-f71dce01a978-1: cannot restore workload ownership:
+publication container default__executor-45dba477a9b61e98de4b192e4c33c706-14
+state unavailable: .../runtime-routes/default__executor-...-14.json:
+record replaced too often while reading
+```
+
+Why would a WebSocket app's deploy care about a job executor? Because the
+inventory lists every launch on the node, and on a node that runs both host
+processes and containers each launch has a route record in
+`runtime-routes/` saying which runtime owns it. Reading the inventory reads
+all of them. A job executor's slot starts a fresh runtime generation for
+every task, and each one rewrites the slot's route three times: created,
+committed, retired. Each write is a real change, so there was nothing to
+skip on the writer's side. At thousands of jobs a second, a slot's route is
+replaced every few milliseconds.
+
+Route records are read with `Access::Exclusive`, which insists on a mode
+`0600` file with exactly one hard link. A record replaced by `rename` after
+we opened it has no links left, so the reader opens the new one and checks
+again. It used to do that eight times and then give up, and on a loaded
+host eight replacements fit in one read. The bound was a count when it
+should have been a time. `open_validated` in `src/durable.rs` now keeps
+reopening for up to two seconds, pausing between tries, 1 ms at first and
+doubling up to 32 ms, so the reader doesn't spin, and its next open lands
+somewhere else in the writer's cycle:
+
+```rust
+if access == Access::Exclusive && metadata.nlink() == 0 {
+    if started.elapsed() >= patience {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "record replaced too often while reading",
+        ));
+    }
+    std::thread::sleep(pause);
+    pause = (pause * 2).clamp(Duration::from_millis(1), REPLACEMENT_PAUSE_CEILING);
+    file = open_record(path)?;
+}
+```
+
+`std::thread::sleep` would be a bug in async code, and the blocking-call
+rule would catch it. This is a synchronous function, and every caller runs
+it on Tokio's blocking pool, so the pause holds one of those threads, never
+a runtime worker. `Duration::clamp` keeps the pause between its two
+bounds, which also lifts the first pause from zero to 1 ms.
+
+That fixes this record. The other half is that one failed read, of a record
+that has nothing to do with the app, shouldn't fail a rollout at all. So
+`LaunchExecution::read` now treats a failed inventory read the way the
+finalise turns treat a slow one: as unknown for now, not wrong. It asks
+again, pausing 20 ms and doubling up to 500 ms, until its five-second
+deadline. A runtime that keeps failing still comes back as `Unknown` and
+still fails the step; a record caught mid-replacement costs a few
+milliseconds instead of a rollback.
+
+Two tests pin the record read. `a_record_replaced_many_times_in_a_row_is_still_read`
+replaces the record thirty times, once before every check, which the old
+count of eight refused. `reads_never_fail_while_a_writer_replaces_the_record_in_a_tight_loop`
+is the soak's race with a real writer thread renaming as fast as it can
+while the test reads two thousand times. The rollout side is
+`a_rollout_completes_when_an_inventory_read_fails_for_a_moment`, which fails
+the next two inventory reads during a rolling and a blue-green deploy.
+Before the fix both rolled back.
+
 The egress allowlist went the same way. The deploy worker resolves it right
 after it retains the network reference, and the restart's Create step does
 the same after `create`. Both hand the loop an `EgressResolution`:
