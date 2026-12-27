@@ -707,6 +707,7 @@ async fn hollow_council_member() {
                 process_only: false,
                 council_size_cap: Some(size),
                 node_identity: None,
+                producer_release: false,
             })
             .await,
         );

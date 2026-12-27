@@ -143,6 +143,7 @@ async fn start_node(
         process_only: false,
         council_size_cap: None,
         node_identity: None,
+        producer_release: false,
     })
     .await
 }
@@ -657,6 +658,7 @@ async fn start_common_node(
         process_only: false,
         council_size_cap: None,
         node_identity: None,
+        producer_release: false,
     })
     .await
 }
@@ -1432,6 +1434,7 @@ async fn start_hung_node(
         process_only: false,
         council_size_cap: None,
         node_identity: None,
+        producer_release: false,
     })
     .await
 }
@@ -1750,6 +1753,7 @@ async fn shared_budget_node(
         process_only: false,
         council_size_cap: None,
         node_identity: None,
+        producer_release: false,
     })
     .await
 }
@@ -2030,6 +2034,7 @@ async fn chaos_node(
         process_only: false,
         council_size_cap: None,
         node_identity: None,
+        producer_release: false,
     })
     .await
 }

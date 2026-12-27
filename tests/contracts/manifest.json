@@ -10868,6 +10868,35 @@
       ]
     },
     {
+      "id": "issue-3221-a-drained-replica-stops-only-after-every-other-node-drops-it",
+      "issue": 3221,
+      "promise": "A replica a drain moves off a node keeps running until every other node has dropped it as a backend: the moment its process is gone, no other node's installed view still names it.",
+      "supported_paths": [
+        "In-process wired nodes with node certificates that release a leaving instance through the leader's producer release, with durable discovery ownership and an owned process runtime, as a runc node with eBPF enforcement does (#3275)"
+      ],
+      "cases": [
+        {
+          "id": "issue-3221-a_drained_replica_stops_only_after_every_other_node_drops_it",
+          "binary": "reliaburger::placement",
+          "test": "a_drained_replica_stops_only_after_every_other_node_drops_it",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs",
+            "tests/support/host_containers.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A node without durable discovery ownership, as a node on the process runtime runs in production, frees a leaving instance once its own view has dropped it and doesn't wait for other nodes."
+      ],
+      "boundaries": [
+        "The workloads are host processes on the process runtime, not runc containers, and nothing is enforced in the kernel; the release, the leader's fence and the withdrawal receipts are the production code."
+      ]
+    },
+    {
       "id": "issue-3181-a-cold-move-over-node-certificates-waits-out-a-long-hash",
       "issue": 3181,
       "promise": "On a cluster with node certificates, a cold move whose source takes longer to hash the volume than it holds an ask for the manifests completes: the source answers the target's certificate and service token with 202 Accepted and its counts while it hashes, the leader notes the source hashing in the move's record, a Hashing report from a node that isn't the source is dropped, one naming another node than the certificate is refused, and the data arrives on the target.",

@@ -525,6 +525,23 @@ nodes a service token, writes the CAs into the council's security state (a peer'
 certificate is checked against them), and reaches the API with `BunClient::new_with_ca`.
 `placement`'s `NodeSetup::node_certificate` wires all of that for its nodes.
 
+`WiredNodeOptions::producer_release` wires the node the way `bun` wires a runc node with
+eBPF enforcement, which keeps durable discovery ownership (#3275). Its agent keeps
+instance records and the discovery journal under the node's data directory, recovers
+consumer ownership before its first turn, and gets a `ProducerReleaseClient` for the
+leader's `/v1/discovery/retire`. A leaving instance then waits for the leader to confirm
+that every other node has dropped its backend: the path behind rolling retirement (#1355),
+the remote WebSocket close (#2712) and a drain's retirement wait (#3221). Without it a wired
+node is a node on the process runtime, which never takes that path, so a test of those
+waits must turn it on. It needs `node_identity` and `service_identity` (the leader takes a
+release only over mTLS with the service token) and `process_only`: the node runs a
+`ProcessGrill` with a `bun` owner process, whose launch inventory is complete, and the
+release checks that a launch matches the spec the agent asked for, which the container
+double rewrites. The node also routes cluster services only while the leader keeps
+answering it (the view lease). It is off by default because it changes how every instance
+retires. `placement`'s `NodeSetup::producer_release` turns it on, and
+`a_drained_replica_stops_only_after_every_other_node_drops_it` uses it.
+
 A cluster test shares nothing with another test or with an earlier run. `make test-cluster`
 runs its binaries side by side, and #721 found two ways that went wrong in
 `cluster_failover`: a fixed port block that `placement` also used (node `fo3`'s reporting
