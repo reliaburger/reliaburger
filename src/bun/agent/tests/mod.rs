@@ -13,6 +13,7 @@ mod cutover;
 mod exec_target;
 mod fault_coverage;
 mod finalise_inventory;
+mod inventory_retry;
 mod job_faults;
 mod loop_harness;
 mod loop_rule;
@@ -12543,6 +12544,7 @@ fn adoption_record(
             reusable_executor: false,
             host_process: false,
             initialiser: false,
+            writer_lease: false,
             port_mapping: None,
             stop: None,
             root: crate::grill::oci::OciRoot {

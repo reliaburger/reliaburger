@@ -73,6 +73,7 @@ mod unanswered;
 pub mod volume_maintenance;
 pub mod volume_retirement;
 pub mod withheld;
+pub mod writer_leases;
 
 pub use gpu::{GpuDetector, GpuInfo, NvidiaGpuDetector, StubGpuDetector};
 pub use health::{HealthCheckConfig, HealthChecker, HealthCounters, HealthStatus, evaluate_result};

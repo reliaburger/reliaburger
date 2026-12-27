@@ -442,6 +442,22 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "batch-jobs",
     },
     CheckKind {
+        id: "resilience",
+        findings: &["resilience-goal-unmet"],
+        sources: &["resilience"],
+        tests: "Asks the leader what losing each node would do to every app (#631): its \
+                scheduler runs its placement pass with the node gone, so the answer matches \
+                what it would place. An app that declares a goal under `[placement]` \
+                (`survive_node_loss`, or `spread_across` a label such as `zone`) and doesn't \
+                meet it is a warning naming each loss it doesn't come through: it stops \
+                serving, no survivor can take a replacement, its volume is only on that \
+                node, or the council loses its majority. A goal the evidence can't judge, \
+                such as a node without the label, is unknown. The OK row counts the apps \
+                that keep serving whichever node dies. With no app there's no row.",
+        docs: "07_diagnostics.md#if-a-node-dies",
+        manual: "diagnostics",
+    },
+    CheckKind {
         id: "health",
         findings: &["never-ready", "health-flapping"],
         sources: &[],
