@@ -21,7 +21,7 @@ Before 1.0.0, all of it is for home labs and dev clusters, not production. 1.0.0
 
 The release gate is what every release passes before it ships: two installs from empty caches, hours of soak under faults with apps and jobs, and power cuts mid-write ([how it works](https://github.com/reliaburger/reliaburger/blob/v0.4.1/docs/releasing.md#the-release-gate)). Unit tests alone don't make a feature Ready.
 
-In 0.4.1, 63 features are Ready, 38 are Beta and 2 are Alpha, 103 in all, and 18 more are planned.
+In 0.4.1, 63 features are Ready, 38 are Beta and 2 are Alpha, 103 in all, and 19 more are planned.
 
 ## Getting a cluster
 
