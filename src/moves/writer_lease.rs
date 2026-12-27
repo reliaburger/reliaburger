@@ -430,11 +430,9 @@ pub fn grant_decision(
     node: &NodeId,
     asked_epoch: u64,
 ) -> Result<(), WriterRefusal> {
-    if !view.protected {
-        return Err(WriterRefusal::NotProtected);
-    }
-    // Before the placement check: the old home of a failover isn't placed
-    // any more either, and its refusal is the one that must kill at once.
+    // First of all: the old home of a failover isn't placed any more, and
+    // its app may have dropped [standby] since, but its refusal is the one
+    // that must kill at once (review of #3292).
     if let Some(current) = view.failed_over_at
         && asked_epoch < current
     {
@@ -442,6 +440,9 @@ pub fn grant_decision(
             asked: asked_epoch,
             current,
         });
+    }
+    if !view.protected {
+        return Err(WriterRefusal::NotProtected);
     }
     if view.home.as_ref() != Some(node) {
         return Err(WriterRefusal::NotPlacedHere);
@@ -2333,6 +2334,32 @@ mod tests {
         assert!(
             reason.contains("1 init container(s) or 1 sidecar(s)"),
             "{reason}"
+        );
+    }
+
+    /// Review of #3292: an app whose `[standby]` was dropped after a
+    /// failover still revokes its old home: the failover's refusal comes
+    /// before "not protected", which wouldn't kill a thawed old home.
+    #[test]
+    fn a_failed_over_home_is_revoked_even_once_the_standby_is_dropped() {
+        let view = PlacementView {
+            home: Some(node("n2")),
+            epoch: 2,
+            protected: false,
+            failed_over_at: Some(2),
+        };
+        let refusal = grant_decision(&view, &node("n1"), 1).unwrap_err();
+        assert_eq!(
+            refusal,
+            WriterRefusal::FailedOver {
+                asked: 1,
+                current: 2
+            }
+        );
+        assert!(refusal.revokes());
+        assert_eq!(
+            grant_decision(&view, &node("n2"), 2),
+            Err(WriterRefusal::NotProtected)
         );
     }
 
