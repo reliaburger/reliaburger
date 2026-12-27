@@ -2321,22 +2321,38 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
                     down.membership_state
                 ));
             }
-            report.warnings.push(warn(
-                "standby-new-volume",
-                format!(
-                    "app {}/{} runs on {} with a new volume; its standby keeps the last copy of \
-                     the one it had on {}",
-                    app.app, app.namespace, moved.now_on, moved.old_home
+            let (title, suggestion) = match &moved.in_place_volume {
+                Some(volume) => (
+                    format!(
+                        "app {}/{} has a new volume in place at {}: {volume} was made again, \
+                         and its standby keeps the last copy of the old one",
+                        app.app, app.namespace, moved.now_on
+                    ),
+                    format!(
+                        "{} lost its volume (a replaced disk, a wiped volumes directory, a \
+                         reinstall); the copy on {holder} is kept, and nothing copies the new \
+                         volume, until you drop `[standby]` from the app (which deletes the \
+                         copy) and apply it again",
+                        moved.now_on
+                    ),
                 ),
-                details,
-                format!(
-                    "the app was started afresh after {} was written off; the copy on {} is \
-                     kept until you drop `[standby]` from the app (which deletes it) and \
-                     apply it again to protect the new volume",
-                    moved.old_home,
-                    standby.node.as_deref().unwrap_or("the standby node")
+                None => (
+                    format!(
+                        "app {}/{} runs on {} with a new volume; its standby keeps the last \
+                         copy of the one it had on {}",
+                        app.app, app.namespace, moved.now_on, moved.old_home
+                    ),
+                    format!(
+                        "the app was started afresh after {} was written off; the copy on \
+                         {holder} is kept until you drop `[standby]` from the app (which \
+                         deletes it) and apply it again to protect the new volume",
+                        moved.old_home
+                    ),
                 ),
-            ));
+            };
+            report
+                .warnings
+                .push(warn("standby-new-volume", title, details, suggestion));
             continue;
         }
         match standby.state {
@@ -7804,6 +7820,7 @@ pub(super) mod tests {
             kept.new_volume = Some(crate::standby::evidence::NewVolume {
                 old_home: "node-1".into(),
                 now_on: "node-3".into(),
+                in_place_volume: None,
             });
             db.standby = Some(kept);
         }));
@@ -7832,6 +7849,7 @@ pub(super) mod tests {
             kept.new_volume = Some(crate::standby::evidence::NewVolume {
                 old_home: "node-1".into(),
                 now_on: "node-3".into(),
+                in_place_volume: None,
             });
             db.standby = Some(kept);
         });
@@ -7849,6 +7867,36 @@ pub(super) mod tests {
             .unwrap();
         assert!(
             finding.details[1].starts_with("node-2, which holds that copy, is Dead"),
+            "{:?}",
+            finding.details
+        );
+    }
+
+    /// Follow-up to #3288: a volume made again in place says so, and where.
+    #[test]
+    fn a_volume_made_again_in_place_says_where() {
+        use crate::standby::StandbyState;
+        let report = diagnose(&db_with(|db| {
+            let mut kept = standby(StandbyState::Stale, Some(900));
+            kept.new_volume = Some(crate::standby::evidence::NewVolume {
+                old_home: "node-1".into(),
+                now_on: "node-1".into(),
+                in_place_volume: Some("/data".into()),
+            });
+            db.standby = Some(kept);
+        }));
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-new-volume")
+            .expect("a standby-new-volume warning");
+        assert!(
+            finding.title.contains("new volume in place at node-1"),
+            "{}",
+            finding.title
+        );
+        assert!(
+            finding.details[0].starts_with("new volume in place at node-1: /data was made again"),
             "{:?}",
             finding.details
         );

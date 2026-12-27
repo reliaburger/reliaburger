@@ -16,7 +16,8 @@
 //!   its standby keeps the last copy of the old one,
 //!   `reliaburger_standby_new_volume` at 1, instead of the others (the
 //!   old home is gone, so this node writes it); `standby_new_volume`
-//!   fires on it.
+//!   fires on it. A volume made again in place on the home writes the same
+//!   series, with `in_place_at="<node>"`.
 //!
 //! The home, not the standby, because the alerts matter most when the
 //! standby is the node that's cut off: the home keeps hearing the leader.
@@ -81,7 +82,11 @@ pub fn samples_for(homes: &[HomeStandby], now_unix_ms: u64) -> Vec<(MetricKey, f
         };
         let window = home.max_loss_ms.max(1) as f64;
         if home.new_volume {
-            samples.push((key(NEW_VOLUME_METRIC), 1.0));
+            let mut labels = BTreeMap::from([("app".to_string(), home.app.to_string())]);
+            if let Some(node) = &home.in_place_at {
+                labels.insert("in_place_at".to_string(), node.0.clone());
+            }
+            samples.push((MetricKey::with_labels(NEW_VOLUME_METRIC, labels), 1.0));
             continue;
         }
         match (home.phase, home.taken_at_unix_ms) {
@@ -129,6 +134,7 @@ mod tests {
             assigned_at_unix_ms: 1_000,
             taken_at_unix_ms: taken_at,
             new_volume: false,
+            in_place_at: None,
         }
     }
 
@@ -175,6 +181,15 @@ mod tests {
         let pinned = by_name(&samples_for(&[pinned], 999_999));
         assert_eq!(pinned.len(), 1);
         assert_eq!(pinned[NEW_VOLUME_METRIC], 1.0);
+        // Follow-up to #3288: made again in place, it says where.
+        let mut in_place = home(StandbyPhase::Current, Some(1_000));
+        in_place.new_volume = true;
+        in_place.in_place_at = Some(crate::meat::NodeId::new("a"));
+        let readings = samples_for(&[in_place], 5);
+        assert_eq!(
+            readings[0].0.labels.get("in_place_at").map(String::as_str),
+            Some("a")
+        );
     }
 
     /// Review of #3288: the age is computed when it's read, so it keeps

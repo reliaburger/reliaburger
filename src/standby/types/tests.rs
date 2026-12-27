@@ -15,6 +15,7 @@ fn on(home: &str, epoch: u64) -> StandbyAdmission {
         has_standby: true,
         placed_on: Some(node(home)),
         epoch,
+        volumes: vec!["/data".to_string()],
     }
 }
 
@@ -151,11 +152,12 @@ fn the_last_whole_cut_outlives_a_reseed_and_a_loss() {
     );
 }
 
-/// Review of #3288, C: a cut of a volume recreated in place (another
-/// identity at the same epoch) never replaces the whole cut of the old
-/// one; at a move's new epoch it does.
+/// Review of #3288, C, and its follow-up: a cut of a volume recreated in
+/// place (another identity at the same epoch) never replaces the whole cut
+/// of the old one. The council notes it on the record, so the standby stops
+/// copying, and every later cut is held back too until the record goes.
 #[test]
-fn a_cut_of_a_volume_recreated_in_place_is_refused() {
+fn a_cut_of_a_volume_recreated_in_place_is_held_back() {
     let mut standbys = seeded();
     standbys.apply(&cut(1, "b", 1, 10), &on("a", 0)).unwrap();
     let mut wiped = a_cut(2, 20, 0);
@@ -169,27 +171,81 @@ fn a_cut_of_a_volume_recreated_in_place_is_refused() {
     };
     assert!(matches!(
         standbys.apply(&report(wiped.clone(), 1), &on("a", 0)),
-        Err(StandbyRefusal::OtherVolume { volume, .. }) if volume == "/data"
+        Ok(StandbyApplied::HeldBack(StandbyRefusal::OtherVolume { volume, .. })) if volume == "/data"
     ));
+    let record = standbys.get(&db()).unwrap();
+    assert_eq!(record.last_cut.as_ref().unwrap().sequence, 1);
     assert_eq!(
-        standbys
-            .get(&db())
-            .unwrap()
-            .last_cut
-            .as_ref()
-            .unwrap()
-            .sequence,
-        1
+        record.new_volume_in_place,
+        Some(NewVolumeInPlace {
+            node: node("a"),
+            volume: "/data".into(),
+            at_unix_ms: 25
+        })
     );
+    assert!(record.held_back(&node("a"), 0));
+    // Any later cut is held back, even one of the old identity.
+    assert!(matches!(
+        standbys.apply(&report(a_cut(3, 30, 0), 1), &on("a", 0)),
+        Err(StandbyRefusal::HeldBack { .. })
+    ));
+    // A new standby keeps the note.
+    standbys
+        .apply(&assign("a", "c", 0, 40), &on("a", 0))
+        .unwrap();
+    assert!(standbys.get(&db()).unwrap().new_volume_in_place.is_some());
+}
 
-    // A move to c carries the volume at epoch 1: its identity there is new.
+/// A move carries the volume and hands the replica a new epoch: its new
+/// identity on the target is the same data.
+#[test]
+fn a_moved_volume_s_new_identity_is_recorded() {
+    let mut standbys = seeded();
+    standbys.apply(&cut(1, "b", 1, 10), &on("a", 0)).unwrap();
     standbys
         .apply(&assign("c", "b", 1, 30), &on("c", 1))
         .unwrap();
     let mut moved = a_cut(1, 40, 1);
     moved.volume_ids.insert("/data".into(), "v3".into());
-    standbys.apply(&report(moved, 2), &on("c", 1)).unwrap();
-    assert!(standbys.get(&db()).unwrap().settled());
+    standbys
+        .apply(
+            &StandbyChange::Cut {
+                app: db(),
+                generation: 2,
+                node: node("b"),
+                cut: moved,
+                at_unix_ms: 45,
+            },
+            &on("c", 1),
+        )
+        .unwrap();
+    let record = standbys.get(&db()).unwrap();
+    assert!(record.settled());
+    assert_eq!(record.new_volume_in_place, None);
+}
+
+/// Follow-up to #3288: a cut that leaves out a volume the last whole cut
+/// has is refused, unless the spec no longer declares it.
+#[test]
+fn a_cut_missing_a_declared_volume_is_refused() {
+    let mut standbys = seeded();
+    standbys.apply(&cut(1, "b", 1, 10), &on("a", 0)).unwrap();
+    let mut partial = a_cut(2, 20, 0);
+    partial.volume_ids.clear();
+    let report = StandbyChange::Cut {
+        app: db(),
+        generation: 1,
+        node: node("b"),
+        cut: partial,
+        at_unix_ms: 25,
+    };
+    assert!(matches!(
+        standbys.apply(&report, &on("a", 0)),
+        Err(StandbyRefusal::MissingVolume { volume, .. }) if volume == "/data"
+    ));
+    let mut dropped = on("a", 0);
+    dropped.volumes.clear();
+    standbys.apply(&report, &dropped).unwrap();
 }
 
 #[test]
@@ -248,6 +304,7 @@ fn an_assignment_must_match_where_the_replica_is_placed_and_its_epoch() {
         has_standby: true,
         placed_on: None,
         epoch: 0,
+        volumes: vec!["/data".to_string()],
     };
     assert!(standbys.apply(&assign("a", "b", 0, 1), &unplaced).is_err());
     assert!(standbys.records.is_empty());

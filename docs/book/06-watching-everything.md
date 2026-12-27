@@ -471,8 +471,8 @@ Four built-in alert rules catch the most common failure modes:
 a minute: **standby_stale**, an app's copy older than its `max_loss`;
 **standby_seeding_slow**, a first copy still on its way an hour past it;
 **standby_lost**, no node able to hold one; and **standby_new_volume**, an
-app started afresh on a new volume while its standby keeps the old one's
-last copy. Unlike the first four, they read series with an `app` label,
+app on a new volume while its standby keeps the old one's last copy, which
+waits five minutes instead of one. Unlike the first four, they read series with an `app` label,
 which the app's node writes; Chapter 21 explains why that node and not the
 standby.
 

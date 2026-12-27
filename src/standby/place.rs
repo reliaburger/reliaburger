@@ -265,10 +265,11 @@ pub fn next(app: AppView<'_>, cluster: &ClusterView, now_unix_ms: u64) -> Option
     let (home, ordinal, epoch) = app.home?;
     if app
         .record
-        .is_some_and(|record| record.new_volume_elsewhere(home, epoch))
+        .is_some_and(|record| record.held_back(home, epoch))
     {
         // The replica was started afresh on another node, with a new
-        // volume (its home was written off), maybe on the standby itself:
+        // volume (its home was written off), maybe on the standby itself,
+        // or its volume was made again in place on its home:
         // a node holds the last whole copy of the old one, which nothing
         // else does. Re-seeding from the new volume, assigning another
         // standby or losing it would all end with that copy pruned, so the
@@ -483,6 +484,7 @@ mod tests {
                     has_standby: true,
                     placed_on: Some(home.clone()),
                     epoch,
+                    volumes: vec!["/data".to_string()],
                 },
             )
             .unwrap();
@@ -905,6 +907,7 @@ mod tests {
                     has_standby: true,
                     placed_on: Some(node(home)),
                     epoch,
+                    volumes: vec!["/data".to_string()],
                 },
             )
             .unwrap();
@@ -941,6 +944,29 @@ mod tests {
         let mut view = three();
         view.retired.insert(node("a"));
         assert_eq!(settle(&spec, "b", &view, &mut standbys, 2), None);
+        assert_eq!(standbys.get(&db()), Some(&before));
+    }
+
+    /// Follow-up to #3288: a record held back for a volume made again in
+    /// place changes no more, even when its standby dies or the replica
+    /// moves: only the operator's new `[standby]` starts over.
+    #[test]
+    fn a_volume_made_again_in_place_holds_the_record() {
+        let spec = spec("");
+        let mut standbys = Standbys::default();
+        settle(&spec, "a", &three(), &mut standbys, 1).unwrap();
+        record_cut(&mut standbys, "a", 0);
+        standbys.records.get_mut(&db()).unwrap().new_volume_in_place =
+            Some(crate::standby::types::NewVolumeInPlace {
+                node: node("a"),
+                volume: "/data".into(),
+                at_unix_ms: 2,
+            });
+        let before = standbys.get(&db()).unwrap().clone();
+        let mut b_down = three();
+        b_down.down.insert(node("b"));
+        assert_eq!(settle(&spec, "a", &b_down, &mut standbys, 3), None);
+        assert_eq!(settle_at(&spec, "c", 1, &three(), &mut standbys, 4), None);
         assert_eq!(standbys.get(&db()), Some(&before));
     }
 
@@ -1008,6 +1034,7 @@ mod tests {
                     has_standby: true,
                     placed_on: Some(node("a")),
                     epoch: 0,
+                    volumes: vec!["/data".to_string()],
                 },
             )
             .unwrap();
@@ -1055,6 +1082,7 @@ mod tests {
                     has_standby: true,
                     placed_on: Some(node("a")),
                     epoch: 0,
+                    volumes: vec!["/data".to_string()],
                 },
             )
             .unwrap();
