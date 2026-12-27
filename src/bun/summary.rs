@@ -858,6 +858,41 @@ pub struct ClusterCapacity {
     /// Live members whose report is missing or stale, so they're left out
     /// of `nodes` and of every total.
     pub not_reporting: Vec<String>,
+    /// Every reason the cordon record holds each `not_reporting` node for,
+    /// by node; a node that isn't cordoned isn't listed (#3215). A node the
+    /// OS rollout is updating has rebooted and may not have reported since,
+    /// but it's still cordoned, and readers that took its cordon from
+    /// `nodes` alone showed it as an ordinary node.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub not_reporting_cordons: BTreeMap<String, Vec<crate::cluster::cordon::NodeCordon>>,
+}
+
+impl ClusterCapacity {
+    /// Every reason the cordon record holds `node` for, whether it reports
+    /// or not; empty when it isn't cordoned or the view doesn't list it.
+    pub fn cordons_of(&self, node: &str) -> &[crate::cluster::cordon::NodeCordon] {
+        self.nodes
+            .iter()
+            .find(|capacity| capacity.node == node)
+            .map(|capacity| capacity.cordoned_by.as_slice())
+            .or_else(|| self.not_reporting_cordons.get(node).map(Vec::as_slice))
+            .unwrap_or_default()
+    }
+
+    /// Each cordoned node in the view, reporting or not, with its marks.
+    pub fn cordoned_nodes(
+        &self,
+    ) -> impl Iterator<Item = (&str, &[crate::cluster::cordon::NodeCordon])> {
+        self.nodes
+            .iter()
+            .filter(|capacity| !capacity.cordoned_by.is_empty())
+            .map(|capacity| (capacity.node.as_str(), capacity.cordoned_by.as_slice()))
+            .chain(
+                self.not_reporting_cordons
+                    .iter()
+                    .map(|(node, marks)| (node.as_str(), marks.as_slice())),
+            )
+    }
 }
 
 /// One node's committed and schedulable resources.
@@ -1293,24 +1328,34 @@ fn nodes_section(
     leader: Option<&LeaderView>,
 ) -> NodesSection {
     let state = |name: &str| count(members.iter().filter(|m| m.state == name).count());
-    let cordoned = |matches: fn(&NodeCapacity) -> bool| {
+    // #3215: a node with no fresh report is cordoned too, if the record
+    // holds it.
+    let cordoned = |matches: fn(&[crate::cluster::cordon::NodeCordon]) -> bool| {
         leader
             .and_then(|view| view.capacity.as_ref())
             .map_or(0, |capacity| {
-                count(capacity.nodes.iter().filter(|n| matches(n)).count())
+                count(
+                    capacity
+                        .cordoned_nodes()
+                        .filter(|(_, marks)| matches(marks))
+                        .count(),
+                )
             })
     };
+    fn held_for(marks: &[crate::cluster::cordon::NodeCordon], reason: CordonReason) -> bool {
+        marks.iter().any(|mark| mark.reason == reason)
+    }
     NodesSection {
         alive: state("alive"),
         suspect: state("suspect"),
         dead: state("dead"),
         left: state("left"),
-        cordoned: cordoned(|node| node.cordoned),
-        cordoned_by_operator: cordoned(|node| node.cordoned_for(CordonReason::Operator)),
-        cordoned_by_drain: cordoned(|node| node.cordoned_for(CordonReason::Drain)),
-        cordoned_by_upgrade: cordoned(|node| node.cordoned_for(CordonReason::Upgrade)),
-        cordoned_by_os_rollout: cordoned(|node| node.cordoned_for(CordonReason::OsRollout)),
-        cordoned_by_fault: cordoned(|node| node.cordoned_for(CordonReason::Fault)),
+        cordoned: cordoned(|marks| !marks.is_empty()),
+        cordoned_by_operator: cordoned(|marks| held_for(marks, CordonReason::Operator)),
+        cordoned_by_drain: cordoned(|marks| held_for(marks, CordonReason::Drain)),
+        cordoned_by_upgrade: cordoned(|marks| held_for(marks, CordonReason::Upgrade)),
+        cordoned_by_os_rollout: cordoned(|marks| held_for(marks, CordonReason::OsRollout)),
+        cordoned_by_fault: cordoned(|marks| held_for(marks, CordonReason::Fault)),
         disk_pressure: count(
             shares
                 .iter()
@@ -2100,6 +2145,7 @@ mod tests {
                     node_capacity("node-3"),
                 ],
                 not_reporting: Vec::new(),
+                not_reporting_cordons: Default::default(),
             }),
             apps: vec![desired("api", 3), desired("web", 3), desired("batch", 0)],
             upgrade_in_progress: false,

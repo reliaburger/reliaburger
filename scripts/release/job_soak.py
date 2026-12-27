@@ -12,6 +12,7 @@ jobs/report.json with the accepted rate, retry causes, audited effects and the
 September plan's M8 measurements, which are recorded, never gated.
 """
 import argparse
+import contextlib
 import copy
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
@@ -316,10 +317,16 @@ class EffectLedger:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self.connect() as db:
             db.execute("CREATE TABLE IF NOT EXISTS effects (run TEXT, idx INTEGER, attempts INTEGER, ts INTEGER, boot TEXT, ticks INTEGER, PRIMARY KEY(run,idx))")
+    @contextlib.contextmanager
     def connect(self):
-        db = sqlite3.connect(self.path, timeout=2)
-        db.execute("PRAGMA synchronous=FULL")
-        return db
+        """A connection that commits (or rolls back) and then closes.
+        sqlite3's own `with connection:` never closes, and an unclosed
+        connection lives until the cyclic collector finds it, holding SQLite's
+        memory, which the collector can't see: the verifier's cgroup ran out
+        every 18 minutes (#3224)."""
+        with contextlib.closing(sqlite3.connect(self.path, timeout=2)) as db, db:
+            db.execute("PRAGMA synchronous=FULL")
+            yield db
     def accept(self, run, index, now, boot="", ticks=0):
         if not re.fullmatch(r"[a-z0-9-]{1,63}", run) or type(index) is not int or not 0 <= index < 512:
             raise InvalidEvidence("invalid effect identity")
