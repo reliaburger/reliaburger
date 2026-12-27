@@ -269,6 +269,7 @@ mod tests {
         homes: &[&str],
     ) -> DesiredAppEvidence {
         DesiredAppEvidence {
+            drain_waiting: Vec::new(),
             moving_copies: Vec::new(),
             app: app.to_string(),
             namespace: namespace.to_string(),

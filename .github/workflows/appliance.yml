@@ -60,7 +60,9 @@ on:
     # boots. A train's gate PR into main that touches any of
     # these waits for this workflow's run: ci.yml's `appliance` job, which
     # reads this list (scripts/ci/appliance_gate.py). There's no merge_group:
-    # a run takes 60 to 90 minutes, too long for every queued group.
+    # a run takes 60 to 90 minutes, too long for every queued group. The
+    # seeded pair builds the burger's Dockerfile from base images that
+    # scripts/test-images/mirror.py serves (#3281).
     paths:
       - "image/**"
       - ".github/workflows/appliance.yml"
@@ -69,6 +71,8 @@ on:
       - "build.rs"
       - "scripts/demo/netboot.sh"
       - "scripts/release/os_release.py"
+      - "scripts/test-images/mirror.py"
+      - "examples/demo/burger/Dockerfile"
       - "Cargo.toml"
       - "Cargo.lock"
     # A draft, or a 0-4-0/ branch, builds no image (24 November 2026):
@@ -616,16 +620,50 @@ jobs:
           chmod +x source-bin/relish-linux-x86_64
           image/tests/relish-netboot-install.sh image/mkosi.output "$IMAGE_VERSION" source-bin/relish-linux-x86_64 dhcp-proxy
 
+      # The burger's base images, pinned by digest, for the seeded pair's
+      # build (#3281). ECR Public refused the nodes' anonymous pulls with
+      # `toomanyrequests` when the runner's shared address ran out of
+      # quota, so the runner warms them once (retries, then Docker Hub by
+      # the same digest), keeps them in the Actions cache keyed on the
+      # Dockerfile that pins them, and seeded-pair.sh serves them to the
+      # nodes. A failed warm is only a warning: seeded-pair.sh tries again,
+      # and failing that the nodes pull from ECR Public themselves.
+      - name: Restore the burger's base images
+        id: base-images
+        if: matrix.arch == 'x86_64' && env.BROKEN_BUN != '1' && hashFiles('source-bin/relish-linux-x86_64') != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/burger-base-images
+          key: burger-base-images-${{ hashFiles('examples/demo/burger/Dockerfile', 'scripts/test-images/mirror.py') }}
+
+      - name: Warm the burger's base images
+        id: warm-base-images
+        if: matrix.arch == 'x86_64' && env.BROKEN_BUN != '1' && hashFiles('source-bin/relish-linux-x86_64') != ''
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          python3 scripts/test-images/mirror.py warm --cache "$RUNNER_TEMP/burger-base-images" \
+            --dockerfile examples/demo/burger/Dockerfile --arch amd64 --arch arm64
+
+      - name: Keep the burger's base images
+        if: matrix.arch == 'x86_64' && steps.base-images.outcome == 'success' && steps.base-images.outputs.cache-hit != 'true' && steps.warm-base-images.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/burger-base-images
+          key: burger-base-images-${{ hashFiles('examples/demo/burger/Dockerfile', 'scripts/test-images/mirror.py') }}
+
       - name: Seeded pair (x86-64, KVM)
         # Two appliances form a cluster from their seeds alone, with the
         # bun and relish of the commit under test (lab builds only). Node 1
         # reads its seed from an RBSEED stick: qemu-img and mtools make it.
         # Node 1's console dashboard must show the cluster's verdict on
         # tty1 (#2150). Then the pair builds the tour's burger with the
-        # image's Buildah, pulling its base images through the runner's NAT
-        # (#2144).
+        # image's Buildah (#2144), its base images served from the runner
+        # (#3281).
         if: matrix.arch == 'x86_64' && env.BROKEN_BUN != '1' && hashFiles('source-bin/relish-linux-x86_64') != ''
         timeout-minutes: 40
+        env:
+          BASE_IMAGE_CACHE: ${{ runner.temp }}/burger-base-images
         run: |
           set -euo pipefail
           sudo apt-get install -y -qq dnsmasq-base qemu-utils mtools

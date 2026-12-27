@@ -11092,6 +11092,7 @@ image = "web:v1"
         assert_eq!(homes.len(), 1, "{homes:?}");
         let kept = homes[0].clone();
         let evidence = crate::bun::diagnostics::DesiredAppEvidence {
+            drain_waiting: Vec::new(),
             moving_copies: Vec::new(),
             app: "db".into(),
             namespace: "default".into(),

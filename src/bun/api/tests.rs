@@ -52,6 +52,7 @@ fn desired_app_diagnostics_filter_to_the_token_scope() {
         scoped_namespaces: Some(vec!["tenant-a".to_string()]),
     };
     let evidence = |app: &str, namespace: &str| crate::bun::diagnostics::DesiredAppEvidence {
+        drain_waiting: Vec::new(),
         moving_copies: Vec::new(),
         owner: None,
         app: app.to_string(),
@@ -9697,6 +9698,64 @@ fn council_app_evidence_carries_the_quota_block() {
     assert_eq!(evidence[1].blocked, Some(reason));
 }
 
+/// #3238: an app whose replicas run on a draining node, and whose
+/// replacements no other node can take, carries those replicas with the
+/// scheduler's reason and the labels it looked for, so `relish apps` can
+/// say it's the replacements that can't be placed, not the app.
+#[test]
+fn council_app_evidence_carries_the_replicas_a_drain_cannot_replace() {
+    let mut desired = crate::council::types::DesiredState::default();
+    let pinned = crate::meat::types::AppId::new("pin-web", "default");
+    desired.apps.insert(
+        pinned.clone(),
+        toml::from_str("image = \"x:1\"\nreplicas = 2\n[placement]\nrequired = [\"pin=yes\"]\n")
+            .unwrap(),
+    );
+    let on_n1 = |ordinal| crate::meat::types::Placement {
+        node_id: crate::meat::types::NodeId::new("n1"),
+        resources: Default::default(),
+        ordinal,
+    };
+    desired
+        .scheduling
+        .insert(pinned.clone(), vec![on_n1(0), on_n1(1)]);
+    desired.unschedulable.insert(
+        pinned,
+        crate::meat::types::Unschedulable {
+            placed: 0,
+            wanted: 2,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+        },
+    );
+    // Not draining yet: the shortfall is the app's own.
+    assert!(
+        council_app_evidence(&desired, None)[0]
+            .drain_waiting
+            .is_empty()
+    );
+
+    desired.drains.insert(
+        "n1".to_string(),
+        crate::cluster::drain::DrainRecord {
+            set_by: "alice".into(),
+            owner: crate::cluster::drain::DrainOwner::Operator,
+            started_at_unix_secs: 100,
+            timeout_secs: 60,
+            force: false,
+            forced_stops: Vec::new(),
+            move_volumes: false,
+        },
+    );
+    let evidence = council_app_evidence(&desired, None);
+    let waiting = &evidence[0].drain_waiting;
+    let ordinals: Vec<u32> = waiting.iter().map(|wait| wait.ordinal).collect();
+    assert_eq!(ordinals, [0, 1]);
+    assert_eq!(
+        waiting[0].why(),
+        "no ready node has its required labels (pin=yes)"
+    );
+}
+
 /// #2880: an app with a CPU autoscaler carries the replicas it wants (its
 /// override once it has scaled) and its max, so `wtf` can tell throttling
 /// the autoscaler answers from throttling nothing will. A memory autoscaler
@@ -9912,6 +9971,7 @@ fn council_app_evidence_names_the_nodes_holding_an_apps_volume() {
 #[test]
 fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
     let ledger = crate::bun::diagnostics::DesiredAppEvidence {
+        drain_waiting: Vec::new(),
         moving_copies: Vec::new(),
         owner: None,
         app: "ledger".into(),
@@ -9966,6 +10026,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
     failed.state = "failed".into();
     let desired = vec![
         crate::bun::diagnostics::DesiredAppEvidence {
+            drain_waiting: Vec::new(),
             moving_copies: Vec::new(),
             owner: None,
             app: "web".into(),
@@ -9986,6 +10047,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             standby: None,
         },
         crate::bun::diagnostics::DesiredAppEvidence {
+            drain_waiting: Vec::new(),
             moving_copies: Vec::new(),
             owner: None,
             app: "pending".into(),
@@ -15258,6 +15320,7 @@ async fn a_stopped_apps_volume_is_removed_and_the_answer_says_it_starts_empty() 
             match command {
                 AgentCommand::DesiredApps { response } => {
                     let _ = response.send(vec![crate::bun::diagnostics::DesiredAppEvidence {
+                        drain_waiting: Vec::new(),
                         moving_copies: Vec::new(),
                         app: "web".into(),
                         namespace: "prod".into(),
@@ -15321,6 +15384,7 @@ async fn a_volume_an_app_still_claims_is_refused_naming_the_app_and_node() {
             match command {
                 AgentCommand::DesiredApps { response } => {
                     let _ = response.send(vec![crate::bun::diagnostics::DesiredAppEvidence {
+                        drain_waiting: Vec::new(),
                         moving_copies: Vec::new(),
                         app: "web".into(),
                         namespace: "prod".into(),

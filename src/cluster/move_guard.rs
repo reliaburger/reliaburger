@@ -749,7 +749,19 @@ impl MoveGuard {
             return;
         };
         let base = links.cluster_http.url(&address.to_string(), "");
-        let client = links.cluster_http.client();
+        // Bound to the source (#3273): the volume is only taken from the
+        // node the leader named, not from any node the cluster CA signed,
+        // whoever answers at that address.
+        let client = match links.cluster_http.client_bound_to(&source.0) {
+            Ok(client) => client,
+            Err(error) => {
+                crate::diag!(
+                    "moves: no client bound to {source} for {}'s volumes: {error}",
+                    order.id
+                );
+                return;
+            }
+        };
         let token = links.service_token.clone();
         let id = order.id;
         let order = order.clone();
@@ -1504,6 +1516,131 @@ mod tests {
             peer: Some(crate::meat::NodeId("b".into())),
             sized: false,
             failover_cut: None,
+        }
+    }
+
+    /// A source's agent API over required mTLS, presenting `node`'s leaf
+    /// from `hierarchy`. It answers every request 404 and counts the
+    /// requests that got past the handshake.
+    async fn tls_source(
+        hierarchy: &crate::sesame::ca::CaHierarchy,
+        node: &str,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicU64>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let identity = node_identity(hierarchy, node, 20);
+        let config =
+            crate::sesame::mtls::build_mtls_server_config(&identity, Default::default()).unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let Ok(mut stream) = acceptor.accept(socket).await else {
+                    continue;
+                };
+                let mut head = [0u8; 1024];
+                if stream.read(&mut head).await.unwrap_or(0) > 0 {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (address, requests)
+    }
+
+    fn node_identity(
+        hierarchy: &crate::sesame::ca::CaHierarchy,
+        node: &str,
+        serial: u64,
+    ) -> crate::sesame::identity_store::NodeIdentity {
+        let (certificate_der, private_key_der, serial) = crate::sesame::ca::issue_node_cert(
+            node,
+            crate::sesame::types::SerialNumber(serial),
+            &hierarchy.node.signing_keypair,
+            &hierarchy.node.certificate_params,
+        )
+        .unwrap();
+        let now = std::time::SystemTime::now();
+        crate::sesame::identity_store::NodeIdentity {
+            node_id: node.to_string(),
+            certificate_der,
+            private_key_der,
+            serial,
+            ca_generation: 0,
+            trust: crate::sesame::trust::TrustSet::single(
+                hierarchy.node.ca.certificate_der.clone(),
+                hierarchy.root.ca.certificate_der.clone(),
+            ),
+            node_ca_der: hierarchy.node.ca.certificate_der.clone(),
+            root_ca_der: hierarchy.root.ca.certificate_der.clone(),
+            not_before: now - std::time::Duration::from_secs(60),
+            not_after: now + std::time::Duration::from_secs(24 * 3600),
+        }
+    }
+
+    /// #3273: a cold move's target dials its source bound to the source's
+    /// node id (PKI3), not just to the cluster CA. A server at the source's
+    /// address holding another node's certificate, signed by the same CA, is
+    /// refused in the handshake: no request reaches it, so not one byte of a
+    /// volume can come from it. The source itself is let through.
+    #[tokio::test]
+    async fn an_import_refuses_a_source_presenting_another_nodes_certificate() {
+        let hierarchy = crate::sesame::ca::generate_ca_hierarchy("test", b"ikm").unwrap();
+        let identity_dir = tempfile::tempdir().unwrap();
+        crate::sesame::identity_store::save(
+            identity_dir.path(),
+            &node_identity(&hierarchy, "a", 10),
+        )
+        .unwrap();
+        let live = crate::sesame::credentials::LiveNodeIdentity::load(identity_dir.path()).unwrap();
+        let http = crate::cluster::ClusterHttp::live(live, Default::default()).unwrap();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel(1);
+        // The move's source is node "b" (see `order`).
+        for (presented, reaches) in [("c", false), ("b", true)] {
+            let (address, requests) = tls_source(&hierarchy, presented).await;
+            let mut directory = crate::mustard::directory::NodeDirectory::default();
+            directory.endpoints.insert(
+                crate::meat::NodeId("b".into()),
+                crate::mustard::directory::NodeEndpoints {
+                    api_address: address,
+                    reporting_address: address,
+                },
+            );
+            let (_directory_tx, directory) = tokio::sync::watch::channel(directory);
+            let links = VolumeLinks {
+                cmd_tx: &cmd_tx,
+                cluster_http: &http,
+                service_token: &None,
+                directory: &directory,
+                node_name: "a",
+                policy: Default::default(),
+            };
+            let volumes = tempfile::tempdir().unwrap();
+            let mut guard = MoveGuard::default();
+            guard.start_import(&links, volumes.path(), &order(4, MovePhase::SourceFenced));
+            let task = guard.imports.remove(&MoveId(4)).expect("an import started");
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+                .await
+                .expect("the import ends")
+                .unwrap();
+            assert!(outcome.is_err(), "{presented}: the stub serves nothing");
+            assert_eq!(
+                requests.load(Ordering::Relaxed) > 0,
+                reaches,
+                "{presented}'s certificate"
+            );
+            assert_eq!(
+                std::fs::read_dir(volumes.path()).unwrap().count(),
+                0,
+                "{presented}: nothing staged"
+            );
         }
     }
 

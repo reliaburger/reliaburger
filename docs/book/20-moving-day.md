@@ -1633,6 +1633,16 @@ decision after it says which. If the pass has already sorted them, as when a
 drain starts again, it says `1 replica to move, 1 replica with no node to
 move to`.
 
+`relish apps` reads the same shortfall from `desired.unschedulable`, and at
+first printed it the way it prints any short app: `pin-web (namespace
+default) is unschedulable: placed 0 of 2 replicas`, while both replicas ran
+and served on the draining node (#3238). The words were true of the
+replacements and read as an outage. So the desired-apps evidence carries the
+drain's waiting replicas, computed by the same `waiting_for_a_node`, and when
+they make up the whole shortfall and at least as many replicas run, the line
+says `waits on a drain: its replacements can't be placed (0 of 2)`, with the
+labels. An app with nothing running is still unschedulable: then it is down.
+
 "The first time" is per replica, not per reason. If the scheduler's verdict
 changes while the replica waits (no room, then no label), that's the same
 wait and nothing more is said. A replica that starts moving and then waits
@@ -3097,6 +3107,19 @@ a way to lose or leak the very data the move exists to keep:
   catches any new way to ask for a move that forgets to say), and the
   source checks again. Development clusters opt in with
   `[security] allow_insecure_volume_transfer`.
+- **And who is answering?** The target was the mirror image of that
+  check, and a later review found it missing. It dialled the source with
+  the node's shared client, which checks only that the server's leaf was
+  signed by the cluster CA. Any node of the cluster, answering at the
+  source's address (or at an address a poisoned gossip entry put there),
+  could have fed the target a volume. Now `start_import` asks
+  `ClusterHttp::client_bound_to(source)` for a client whose verifier also
+  wants the source's node-id in the leaf (the PKI3 binding the Raft
+  transport already uses), and a test stands up a server with another
+  node's certificate at the source's address and checks that no request
+  ever reaches it (#3273). The bound client is built per import rather
+  than kept: it's for one node, and an import is rare enough that a fresh
+  TLS configuration costs nothing worth saving.
 - **A file can carry more than its bytes.** A setuid binary copied from a
   peer would run as its owner on this node, so the import clears the
   setuid and setgid bits.

@@ -623,6 +623,7 @@ mod tests {
 
     fn desired(app: &str, volumes: &[&str], node: &str) -> DesiredAppEvidence {
         DesiredAppEvidence {
+            drain_waiting: Vec::new(),
             moving_copies: Vec::new(),
             app: app.to_string(),
             namespace: "prod".to_string(),

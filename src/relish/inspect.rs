@@ -470,6 +470,7 @@ mod tests {
 
     fn desired(replicas: u32, placements: &[(&str, u32)]) -> DesiredAppEvidence {
         DesiredAppEvidence {
+            drain_waiting: Vec::new(),
             moving_copies: Vec::new(),
             owner: None,
             app: "hello".to_string(),
