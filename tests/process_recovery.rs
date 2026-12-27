@@ -2408,6 +2408,7 @@ fn at_epoch_0(expires_ns: u64) -> reliaburger::moves::writer_lease::WriterLease 
     reliaburger::moves::writer_lease::WriterLease {
         epoch: 0,
         expires_ns,
+        recovery_epoch: 0,
     }
 }
 
@@ -2517,6 +2518,7 @@ async fn a_renewed_lease_keeps_the_workload_and_a_revoked_one_kills_it() {
     let other_epoch = reliaburger::moves::writer_lease::WriterLease {
         epoch: 1,
         expires_ns: u64::MAX,
+        recovery_epoch: 0,
     };
     let refused = grill
         .renew_writer_lease(&id, other_epoch)
@@ -2542,6 +2544,92 @@ async fn a_renewed_lease_keeps_the_workload_and_a_revoked_one_kills_it() {
             .is_ok_and(|held| held == 0)
             || matches!(grill.state(&id).await, Ok(ContainerState::Stopped))
     );
+}
+
+/// #3294: a workload started under a lease from a council at recovery
+/// epoch 2 takes no extension from one at recovery epoch 1, the council an
+/// operator replaced with `relish council recover --force` while its
+/// majority was only cut off. The owner remembers even if Bun restarts.
+#[tokio::test]
+async fn an_owner_takes_no_extension_from_an_older_council() {
+    use reliaburger::moves::node::ReplicaGrant;
+    use reliaburger::moves::writer_lease::{WriterLease, WriterRenewAnswer, book};
+    let directory = tempfile::tempdir().unwrap();
+    let (id, spec) = leased("recovered", "while :; do sleep 0.1; done");
+    let grill = runtime(directory.path());
+    grill.create(&id, &spec).await.unwrap();
+    let replica = reliaburger::moves::Replica {
+        app: reliaburger::meat::types::AppId::new("recovered", "default"),
+        ordinal: 0,
+    };
+    let now = reliaburger::onion::lease::boot_clock_ns();
+    book().place(&[(replica.clone(), 0)].into_iter().collect(), now);
+    // The new council answers: the book, and the lease it hands the owner
+    // at the start, are at its recovery epoch.
+    let pushes = book().apply(
+        &WriterRenewAnswer {
+            granted: vec![ReplicaGrant { replica, epoch: 0 }],
+            refused: Vec::new(),
+            recovery_epoch: 2,
+        },
+        now,
+    );
+    assert_eq!(pushes.len(), 1);
+    grill.start(&id).await.unwrap();
+    // The owner started at recovery epoch 2: an older council extends
+    // nothing, before or after a newer one's extension.
+    let refused = grill
+        .renew_writer_lease(
+            &id,
+            WriterLease {
+                epoch: 0,
+                expires_ns: u64::MAX,
+                recovery_epoch: 1,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("recovery epoch 1"), "{refused}");
+    let held = grill
+        .renew_writer_lease(
+            &id,
+            WriterLease {
+                epoch: 0,
+                expires_ns: now + 120_000_000_000,
+                recovery_epoch: 2,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(held, now + 120_000_000_000);
+    let refused = grill
+        .renew_writer_lease(
+            &id,
+            WriterLease {
+                epoch: 0,
+                expires_ns: u64::MAX,
+                recovery_epoch: 1,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("recovery epoch 1"), "{refused}");
+    // A newer council's grant is taken.
+    let held = grill
+        .renew_writer_lease(
+            &id,
+            WriterLease {
+                epoch: 0,
+                expires_ns: now + 180_000_000_000,
+                recovery_epoch: 3,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(held, now + 180_000_000_000);
+    grill.revoke_writer_lease(&id).await.unwrap();
 }
 
 /// #2114: a workload started without a writer lease can't be put under

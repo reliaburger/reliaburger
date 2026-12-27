@@ -55,6 +55,7 @@ pub async fn renew_once<L: RenewalLink>(
     let request = WriterRenewRequest {
         node_id: node_name.to_string(),
         replicas,
+        recovery_epoch: book.recovery_epoch(),
     };
     match link.renew(request).await {
         Some(answer) => book.apply(&answer, sent_ns),
@@ -123,6 +124,8 @@ mod tests {
         asked: Mutex<Vec<WriterRenewRequest>>,
         refuse: bool,
         silent: bool,
+        /// The council's recovery epoch, named in every answer.
+        recovery_epoch: u64,
     }
 
     impl RenewalLink for Granting {
@@ -142,11 +145,13 @@ mod tests {
                             refusal: WriterRefusal::FailingOver,
                         })
                         .collect(),
+                    recovery_epoch: self.recovery_epoch,
                 }
             } else {
                 WriterRenewAnswer {
                     granted: request.replicas,
                     refused: Vec::new(),
+                    recovery_epoch: self.recovery_epoch,
                 }
             })
         }
@@ -210,5 +215,26 @@ mod tests {
         let pushes = renew_once(&refusing, &book, "n1").await;
         assert_eq!(pushes, vec![LeasePush::Revoke { replica: replica() }]);
         assert!(book.start_lease(&replica(), boot_clock_ns()).is_err());
+    }
+
+    /// #3294: every renewal names the newest council recovery epoch the
+    /// book has had an answer from, so a leader of an older council can
+    /// tell it was replaced; and an older council's grant extends nothing.
+    #[tokio::test]
+    async fn a_renewal_names_the_newest_council_and_ignores_an_older_one() {
+        let book = LeaseBook::default();
+        book.place(&BTreeMap::from([(replica(), 0)]), 0);
+        let new_council = Granting {
+            recovery_epoch: 2,
+            ..Granting::default()
+        };
+        assert_eq!(renew_once(&new_council, &book, "n1").await.len(), 1);
+        assert_eq!(new_council.asked.lock().unwrap()[0].recovery_epoch, 0);
+        let old_council = Granting {
+            recovery_epoch: 1,
+            ..Granting::default()
+        };
+        assert!(renew_once(&old_council, &book, "n1").await.is_empty());
+        assert_eq!(old_council.asked.lock().unwrap()[0].recovery_epoch, 2);
     }
 }

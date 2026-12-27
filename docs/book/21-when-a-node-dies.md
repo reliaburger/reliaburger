@@ -504,9 +504,92 @@ The hold has one assumption, and review found where it breaks: it assumes
 the lost council has stopped. `recover --force` on one side of a partition
 leaves the old majority alive on the other, still renewing the node it
 promoted. Waiting doesn't help there, because those leases never run out.
-What would help is for every renewal to carry the council's recovery epoch,
-so a node that has heard from the newer council ignores the older one
-(#3294). Until that lands, the manual says to stop the old voters first.
+
+### Two councils at once
+
+So now there are two councils, both with a quorum, both sure they lead. Can
+a node tell them apart? It can, because the recovery already numbered them.
+`enter_recovery_epoch` bumps `DesiredState::recovery_epoch` on every
+recovery, and the move fence and the gossip leader hints already use it to
+tell councils apart. The old council is at the epoch it had; the recovered one is
+one higher. All we have to do is put the number on the wire (#3294).
+
+Every answer names the leader's epoch, and every renewal names the newest
+the node has heard:
+
+```rust
+pub struct WriterRenewRequest {
+    pub node_id: String,
+    pub replicas: Vec<ReplicaGrant>,
+    #[serde(default)]
+    pub recovery_epoch: u64,
+}
+```
+
+`#[serde(default)]` lets a request without the field parse as epoch 0, the
+epoch a council no recovery started is at. We don't need it for
+compatibility (there's none before 1.0); it just makes 0 mean what it
+already means.
+
+Three rules use the number, one per party:
+
+- **Bun's `LeaseBook`** remembers the newest epoch it has had an answer
+  from, and ignores every answer from an older one, grants and refusals
+  alike. It doesn't revoke the old council's lease: it simply stops
+  extending it, so the lease runs out on its own.
+- **The workload owner** remembers the newest epoch it has taken an
+  extension from, starting with the lease it was launched under, and
+  refuses one from an older council. Bun forgets everything when it
+  restarts; the owner doesn't, because it outlives Bun. That's condition 1
+  of the spike again: the part that must hold is the part that survives.
+- **The old leader** refuses every replica in a renewal that names a newer
+  epoch than its own, with `OlderCouncil`, and records nothing. The node
+  would ignore its grant anyway. The refusal is there so the old council's
+  own logs say what happened, and so it doesn't count that node as served.
+
+The book holds the two locks in one order, the epoch first and then the
+entries, for the whole of `apply`:
+
+```rust
+pub fn apply(&self, answer: &WriterRenewAnswer, sent_ns: u64) -> Vec<LeasePush> {
+    let mut newest = self.recovery_epoch_lock();
+    if answer.recovery_epoch < *newest {
+        return Vec::new();
+    }
+    *newest = answer.recovery_epoch;
+    // ... grants and refusals, as before
+}
+```
+
+`self.recovery_epoch_lock()` returns a `MutexGuard<'_, u64>`, and `*newest`
+reads or writes the number through it. The guard lives until the end of the
+function, so no other answer can raise the epoch between the check and the
+grants. It's a `std::sync::Mutex`, not tokio's: `apply` never awaits, and
+the book is shared by synchronous code in the runtime too.
+
+Why ignore the old council's refusals as well as its grants? Because a
+recovered council placed the app somewhere, and that's now the truth. If the
+old council failed the app over and says "you've been failed over", the
+revocation would kill an app the recovered council placed here, and go on
+killing it at every renewal for as long as the partition lasts.
+
+A property test, `a_node_never_holds_an_old_councils_grant_after_the_new_ones`,
+drives both councils' real `answer_renewal` against one node's real
+`LeaseBook` and `OwnerLease`, with answers delayed and reordered, the old
+council failing the app over, the new one's hold ending, and Bun
+restarting. It checks three things after every answer: the book never takes
+an old grant once it has seen the new council, the owner never extends by
+one once it has taken a newer grant, and the old council never grants a
+node that names the new one. Switch off the owner's check and the test
+finds the Bun restart that breaks it.
+
+What the epoch can't do is reach a node that never hears from the recovered
+council. The node the old council promoted, cut off on the old side, keeps
+writing under the old council's leases, and the recovered council will grant
+the old home once its hold is over. Nothing in either council can stop
+that; only stopping the old voters does. So the manual still says to stop
+them, or cut them off from the workers, before `recover --force`. The epoch
+closes the case where a node can reach both.
 
 ### The model runs the product
 

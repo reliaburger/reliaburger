@@ -783,6 +783,7 @@ impl ProcessControl {
                     "action": "lease",
                     "epoch": lease.epoch,
                     "expires_ns": lease.expires_ns,
+                    "recovery_epoch": lease.recovery_epoch,
                 }),
             )
         })

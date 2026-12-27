@@ -110,6 +110,10 @@ enum Command {
         /// The ownership epoch the writer lease is for (#2114).
         #[arg(long, requires = "writer_lease_ns")]
         writer_lease_epoch: Option<u64>,
+        /// The recovery epoch of the council that granted the writer lease
+        /// (#3294). The owner takes no extension from an older council.
+        #[arg(long, default_value_t = 0)]
+        writer_lease_recovery_epoch: u64,
     },
     /// Internal workload activation gate; never executes before durable ownership.
     #[command(name = "__process-exec-gate", hide = true)]
@@ -964,6 +968,7 @@ fn main() -> anyhow::Result<()> {
             detach,
             writer_lease_ns,
             writer_lease_epoch,
+            writer_lease_recovery_epoch,
         }) => {
             let writer_lease =
                 writer_lease_epoch
@@ -972,6 +977,7 @@ fn main() -> anyhow::Result<()> {
                         |(epoch, expires_ns)| reliaburger::moves::writer_lease::WriterLease {
                             epoch,
                             expires_ns,
+                            recovery_epoch: *writer_lease_recovery_epoch,
                         },
                     );
             if *detach {
