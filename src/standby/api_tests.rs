@@ -369,3 +369,105 @@ async fn btrfs_standby_copies_a_seed_and_an_increment_over_the_api() {
         assert_eq!(recorded.last_cut.unwrap().name, receipt.name);
     }
 }
+
+/// A leader's API with `capabilities` as the nodes' capability reports
+/// (node name, whether its volumes take cuts).
+async fn leader_api_with_capabilities(
+    council: &Arc<CouncilNode>,
+    capabilities: &[(&str, bool)],
+) -> std::net::SocketAddr {
+    let mut state = crate::reporting::aggregator::AggregatedState::default();
+    for (name, snapshots) in capabilities {
+        state.capabilities.insert(
+            NodeId::new(*name),
+            crate::reporting::types::NodeCapabilityReport {
+                node_id: NodeId::new(*name),
+                capabilities: crate::meat::cluster_state::NodeCapabilities {
+                    containers: true,
+                    volume_snapshots: *snapshots,
+                    ..Default::default()
+                },
+                egress_enforcement: Vec::new(),
+                egress_degraded: false,
+                egress_affected_workloads: Vec::new(),
+            },
+        );
+    }
+    let (_reports_tx, reports_rx) = tokio::sync::watch::channel(state);
+    // The sender may go: the receiver keeps the last value.
+    let (tx, _rx) = mpsc::channel::<crate::bun::agent::AgentCommand>(32);
+    let router = crate::bun::api::router_with_upgrade(
+        tx,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(Arc::clone(council)),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+        None,
+        None,
+        Some(reports_rx),
+        "default".to_string(),
+        Some("api-leader".to_string()),
+        crate::bun::build_runner::BuildSettings::with_timeout(900),
+        crate::cluster::ClusterHttp::plaintext(),
+        5050,
+        "http",
+        256 * 1024 * 1024,
+        false,
+        crate::bun::capabilities::StaticCapabilities::default(),
+        crate::bun::readiness::ReadinessTracker::new(),
+        None,
+        None,
+        None,
+        None,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    address
+}
+
+async fn apply_db(address: std::net::SocketAddr) -> (u16, String) {
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/apply"))
+        .body(
+            "[app.db]\nimage = 'postgres:17'\n[[app.db.volumes]]\npath = '/data'\n\
+             [app.db.standby]\nmax_loss = '5m'\n",
+        )
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    (status, response.text().await.unwrap())
+}
+
+/// The leader refuses a standby the cluster can't give, through
+/// `standby_refusal_on_leader`: no node with Btrfs volumes is a 400 by
+/// name, and a leader that has heard no capability report yet answers 503
+/// "run it again" rather than claiming there's none.
+#[tokio::test]
+async fn the_leader_refuses_a_standby_by_what_the_nodes_report() {
+    let council = single_node_leader().await;
+    let unheard = leader_api_with_capabilities(&council, &[]).await;
+    let (status, body) = apply_db(unheard).await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("hasn't heard"), "{body}");
+
+    let none = leader_api_with_capabilities(&council, &[("a", false), ("b", false)]).await;
+    let (status, body) = apply_db(none).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("[storage] volumes"), "{body}");
+    assert!(council.desired_state().await.apps.get(&db()).is_none());
+
+    let some = leader_api_with_capabilities(&council, &[("a", false), ("b", true)]).await;
+    let (status, body) = apply_db(some).await;
+    assert!(!body.contains("[standby]"), "{status}: {body}");
+}

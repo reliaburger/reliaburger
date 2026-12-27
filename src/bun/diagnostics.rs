@@ -562,6 +562,10 @@ pub struct DesiredAppEvidence {
     /// which runs no autoscaler.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_autoscale: Option<CpuAutoscaleEvidence>,
+    /// The app's standby copy (#2114): its node, where it stands and how
+    /// old its copy is. `None` for an app without `[standby]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standby: Option<crate::standby::evidence::StandbyEvidence>,
 }
 
 /// An app's CPU autoscaler (#2880): how many replicas it wants now and the

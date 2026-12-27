@@ -383,6 +383,15 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "deploy-an-app",
     },
     CheckKind {
+        id: "standby",
+        findings: &["standby-stale", "standby-lost"],
+        sources: &["replicas"],
+        tests: "For every app with [standby], reads the leader's record of its copy: older \
+                than the app's max_loss is a warning, and so is no node holding one.",
+        docs: "11_images-and-volumes.md#standby-copies",
+        manual: "images-and-volumes",
+    },
+    CheckKind {
         id: "replicas",
         findings: &[
             "launch-failed",

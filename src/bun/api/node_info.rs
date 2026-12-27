@@ -573,6 +573,12 @@ pub(super) fn council_app_evidence(
                     spec,
                     override_replicas,
                 ),
+                standby: crate::standby::evidence::evidence(
+                    &desired.standbys,
+                    app_id,
+                    spec,
+                    now_unix_secs.saturating_mul(1000),
+                ),
             }
         })
         .collect::<Vec<_>>();

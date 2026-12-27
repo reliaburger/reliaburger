@@ -30,6 +30,12 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// How often each side prunes what the record no longer needs.
 pub const PRUNE_EVERY: Duration = Duration::from_secs(60);
 
+/// How long a node keeps the cuts of an app it's no longer home or
+/// standby of, counted from the first prune that found it in no order. A
+/// leader that briefly hands out a short list, or a reassignment that's
+/// undone, shouldn't cost a full copy.
+pub const ORPHAN_AFTER: Duration = Duration::from_secs(600);
+
 /// How long the home may take to answer an ask for a cut: a Btrfs snapshot
 /// per volume.
 const CUT_ANSWER: Duration = Duration::from_secs(60);
@@ -81,6 +87,11 @@ pub struct StandbyWorker {
     retry_at: HashMap<AppId, Instant>,
     pruned_at: Option<Instant>,
     volumes_dir: Option<PathBuf>,
+    /// Whether this node has taken part in a standby since it started, so
+    /// it may hold cuts to prune after its last order goes.
+    had_orders: bool,
+    /// When each app with cuts here was first found in no order.
+    orphaned_since: HashMap<(String, String), Instant>,
 }
 
 fn now_unix_ms() -> u64 {
@@ -148,9 +159,11 @@ impl StandbyWorker {
         io_timeout: Duration,
     ) {
         super::node::record(links.node_name, orders);
-        // A node with no standby to serve or hold has nothing to do, and
-        // nothing to ask its agent.
-        if orders.is_empty() && self.copies.is_empty() && self.unreported.is_empty() {
+        super::gauge::record(links.node_name, orders, now_unix_ms());
+        self.had_orders |= !orders.is_empty();
+        // A node that has taken part in no standby since it started has
+        // nothing to do, and nothing to ask its agent.
+        if !self.had_orders {
             return;
         }
         let Some(volumes_dir) = self.volumes_dir(links).await else {
@@ -162,6 +175,55 @@ impl StandbyWorker {
         if self.pruned_at.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
             self.pruned_at = Some(Instant::now());
             prune(links.node_name, orders, &volumes_dir).await;
+            self.prune_orphans(orders, &volumes_dir, Instant::now()).await;
+        }
+    }
+
+    /// Delete the cuts of apps this node has been in no order of for
+    /// [`ORPHAN_AFTER`], as home or standby.
+    async fn prune_orphans(
+        &mut self,
+        orders: &[StandbyOrder],
+        volumes_dir: &std::path::Path,
+        now: Instant,
+    ) {
+        let dir = volumes_dir.to_path_buf();
+        let found = tokio::task::spawn_blocking(move || {
+            let mut apps = HomeCuts::new(&dir).apps().unwrap_or_default();
+            apps.extend(HeldCuts::new(&dir).apps().unwrap_or_default());
+            apps.sort();
+            apps.dedup();
+            apps
+        })
+        .await
+        .unwrap_or_default();
+        let due = orphans_due(&found, orders, &mut self.orphaned_since, now);
+        if due.is_empty() {
+            return;
+        }
+        let dir = volumes_dir.to_path_buf();
+        let forgotten = tokio::task::spawn_blocking(move || {
+            due.into_iter()
+                .map(|(namespace, app)| {
+                    let home = HomeCuts::new(&dir).forget(&namespace, &app);
+                    let held = HeldCuts::new(&dir).forget(&namespace, &app);
+                    (namespace, app, home.and(held))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        for (namespace, app, result) in forgotten {
+            match result {
+                Ok(()) => crate::diag!(
+                    "standby: removed {namespace}/{app}'s cuts: this node has been in no standby \
+                     of it for {}s",
+                    ORPHAN_AFTER.as_secs()
+                ),
+                Err(error) => {
+                    crate::diag!("standby: removing {namespace}/{app}'s cuts failed: {error}")
+                }
+            }
         }
     }
 
@@ -294,6 +356,34 @@ impl StandbyWorker {
             self.copies.insert(app, task);
         }
     }
+}
+
+/// The apps in `found` (with cuts on this node) that no order names and
+/// that have been so for [`ORPHAN_AFTER`]; `since` keeps when each was
+/// first found orphaned, and forgets the ones an order names again.
+pub fn orphans_due(
+    found: &[(String, String)],
+    orders: &[StandbyOrder],
+    since: &mut HashMap<(String, String), Instant>,
+    now: Instant,
+) -> Vec<(String, String)> {
+    let named = |(namespace, app): &(String, String)| {
+        orders
+            .iter()
+            .any(|order| &order.app.namespace == namespace && &order.app.name == app)
+    };
+    since.retain(|app, _| found.contains(app) && !named(app));
+    let mut due = Vec::new();
+    for app in found.iter().filter(|app| !named(app)) {
+        let first = *since.entry(app.clone()).or_insert(now);
+        if now.saturating_duration_since(first) >= ORPHAN_AFTER {
+            due.push(app.clone());
+        }
+    }
+    for app in &due {
+        since.remove(app);
+    }
+    due
 }
 
 /// Prune each side's cuts to what the record needs, off the runtime.
@@ -576,6 +666,7 @@ mod tests {
             node: NodeId::new(node),
             generation: 1,
             interval_ms: 1_000,
+            max_loss_ms: 2_000,
             epoch: 0,
             volumes: vec!["/data".into()],
             last_cut: last.map(|taken| StandbyCut {
@@ -601,6 +692,30 @@ mod tests {
         assert!(due_copies("b", &orders, &none, &all, 6_000).is_empty());
         let seeding = vec![order("b", "a", None)];
         assert_eq!(due_copies("b", &seeding, &none, &none, 0).len(), 1);
+    }
+
+    #[test]
+    fn an_app_in_no_order_is_pruned_only_after_the_grace() {
+        let found = vec![("default".to_string(), "db".to_string())];
+        let mut since = HashMap::new();
+        let start = Instant::now();
+        let ordered = vec![order("b", "a", None)];
+        assert!(orphans_due(&found, &ordered, &mut since, start).is_empty());
+        assert!(since.is_empty());
+        assert!(orphans_due(&found, &[], &mut since, start).is_empty());
+        assert!(
+            orphans_due(&found, &[], &mut since, start + ORPHAN_AFTER - Duration::from_secs(1))
+                .is_empty()
+        );
+        // Named again: the count starts over.
+        assert!(orphans_due(&found, &ordered, &mut since, start + ORPHAN_AFTER).is_empty());
+        let later = start + ORPHAN_AFTER * 2;
+        assert!(orphans_due(&found, &[], &mut since, later).is_empty());
+        assert_eq!(
+            orphans_due(&found, &[], &mut since, later + ORPHAN_AFTER),
+            found
+        );
+        assert!(since.is_empty());
     }
 
     #[test]

@@ -1029,6 +1029,7 @@ fn collect_replicas(
                 health,
                 never_ready,
                 cpu_autoscale: desired.cpu_autoscale,
+                standby: desired.standby.clone(),
             }
         })
         .collect();

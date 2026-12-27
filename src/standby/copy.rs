@@ -195,10 +195,60 @@ pub fn standby_prune(whole: &[String], recorded: Option<&str>, generation: u64) 
         .collect()
 }
 
+/// The apps with anything under `root` (`.standby-cuts` or `.standby`):
+/// `{root}/{namespace}/{app}`.
+fn apps_under(root: &Path) -> io::Result<Vec<(String, String)>> {
+    let mut apps = Vec::new();
+    for namespace in entries(root)? {
+        let dir = root.join(&namespace);
+        if !dir.is_dir() {
+            continue;
+        }
+        for app in entries(&dir)? {
+            if dir.join(&app).is_dir() {
+                apps.push((namespace.clone(), app));
+            }
+        }
+    }
+    apps.sort();
+    Ok(apps)
+}
+
+/// Delete everything under `dir`: every subvolume (a cut), then the plain
+/// directories and files around them, then `dir` itself.
+fn remove_tree(dir: &Path) -> Result<(), CopyError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for name in entries(dir)? {
+        let path = dir.join(&name);
+        let meta = std::fs::symlink_metadata(&path)?;
+        if !meta.is_dir() {
+            std::fs::remove_file(&path)?;
+        } else if parse_cut_name(&name).is_some() && is_subvolume(&path) {
+            delete_subvolume(&path)?;
+        } else {
+            remove_tree(&path)?;
+        }
+    }
+    std::fs::remove_dir(dir)?;
+    Ok(())
+}
+
+/// Whether `path` is a Btrfs subvolume: its inode is 256. A plain directory
+/// a test stands in for one isn't.
+fn is_subvolume(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    crate::grill::btrfs::is_btrfs(path) && std::fs::metadata(path).is_ok_and(|meta| meta.ino() == 256)
+}
+
 /// Delete a subvolume, or a plain directory a test stands in for one.
 fn delete_subvolume(path: &Path) -> Result<(), CopyError> {
     if !path.exists() {
         return Ok(());
+    }
+    if !is_subvolume(path) {
+        return remove_tree(path);
     }
     crate::grill::btrfs::run_btrfs(&crate::grill::snapshot::subvolume_delete_args(path))
         .map_err(CopyError::Btrfs)
@@ -318,6 +368,18 @@ impl HomeCuts {
             }
         }
         Ok(highest + 1)
+    }
+
+    /// Every app with cuts here.
+    pub fn apps(&self) -> io::Result<Vec<(String, String)>> {
+        apps_under(&self.volumes_dir.join(CUTS_DIR))
+    }
+
+    /// Delete every cut of `app` here: the node is no longer its home.
+    pub fn forget(&self, namespace: &str, app: &str) -> Result<(), CopyError> {
+        require_plain("namespace", namespace)?;
+        require_plain("app", app)?;
+        remove_tree(&self.volumes_dir.join(CUTS_DIR).join(namespace).join(app))
     }
 
     /// The cuts of `volume` here, in the order they were taken.
@@ -474,6 +536,23 @@ impl HeldCuts {
         Ok(self
             .app_dir(namespace, app)?
             .join(format!("{name}.receipt.json")))
+    }
+
+    /// Every app with received cuts here.
+    pub fn apps(&self) -> io::Result<Vec<(String, String)>> {
+        apps_under(&self.volumes_dir.join(HELD_DIR))
+    }
+
+    /// Delete every cut of `app` here, receipts first: the node no longer
+    /// holds its standby.
+    pub fn forget(&self, namespace: &str, app: &str) -> Result<(), CopyError> {
+        let dir = self.app_dir(namespace, app)?;
+        for name in entries(&dir)? {
+            if name.ends_with(".receipt.json") {
+                std::fs::remove_file(dir.join(name))?;
+            }
+        }
+        remove_tree(&dir)
     }
 
     /// Delete `volume`'s copy in cut `name` and its directory, whatever a
@@ -785,6 +864,40 @@ pub(crate) mod tests {
             cuts.send_args("default", "db", "/data", "g1-3", None),
             Err(CopyError::Missing(_))
         ));
+    }
+
+    #[test]
+    fn forgetting_an_app_takes_every_cut_and_receipt_and_leaves_the_others() {
+        let root = tempfile::tempdir().unwrap();
+        let held = HeldCuts::new(root.path());
+        let home = HomeCuts::new(root.path());
+        for app in ["db", "cache"] {
+            std::fs::create_dir_all(held.path("default", app, "/data", "g1-1").unwrap()).unwrap();
+            std::fs::write(
+                held.receipt_path("default", app, "g1-1").unwrap(),
+                b"{}",
+            )
+            .unwrap();
+            std::fs::create_dir_all(home.path("default", app, "/data", "g1-1").unwrap()).unwrap();
+        }
+        assert_eq!(
+            held.apps().unwrap(),
+            vec![
+                ("default".to_string(), "cache".to_string()),
+                ("default".to_string(), "db".to_string())
+            ]
+        );
+        held.forget("default", "db").unwrap();
+        home.forget("default", "db").unwrap();
+        assert_eq!(
+            held.apps().unwrap(),
+            vec![("default".to_string(), "cache".to_string())]
+        );
+        assert_eq!(
+            home.apps().unwrap(),
+            vec![("default".to_string(), "cache".to_string())]
+        );
+        assert!(held.forget("..", "db").is_err());
     }
 
     #[test]
@@ -1128,5 +1241,55 @@ pub(crate) mod tests {
         let written = writer.join().unwrap();
         assert!(written > 6, "the writer wrote {written} rows");
         assert_eq!(held.whole("default", "db").unwrap().len(), 1);
+    }
+
+    /// A restore in place on the home (`relish snapshot restore`) swaps the
+    /// live subvolume for a copy of an older snapshot, and doesn't move the
+    /// replica's ownership epoch, so the standby isn't re-seeded. The next
+    /// incremental send still goes against the cut both sides hold, and
+    /// what the standby receives is the restored volume.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+    fn btrfs_standby_an_increment_after_a_restore_in_place_is_the_restored_volume() {
+        let home_fs = BtrfsMount::new();
+        let standby_fs = BtrfsMount::new();
+        let live = crate::grill::volume::VolumeManager::new(&home_fs.mount)
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        let home = HomeCuts::new(&home_fs.mount);
+        let held = HeldCuts::new(&standby_fs.mount);
+        let volumes = vec!["/data".to_string()];
+        let snapshots = crate::grill::snapshot::SnapshotManager::new(&home_fs.mount);
+        let copy = |name: &str, parent: Option<&str>| {
+            home.take("default", "db", &volumes, name).unwrap();
+            let framed =
+                send_framed(&home.send_args("default", "db", "/data", name, parent).unwrap());
+            let checked = held
+                .receive("default", "db", "/data", name, &framed[..])
+                .unwrap();
+            held.write_receipt("default", "db", &receipt(name, parent, checked))
+                .unwrap();
+            held.path("default", "db", "/data", name).unwrap()
+        };
+
+        std::fs::write(live.join("state"), b"before").unwrap();
+        std::fs::write(live.join("kept"), b"same").unwrap();
+        let good = snapshots
+            .create("default", "db", "/data", Some("good"), std::time::SystemTime::now())
+            .unwrap();
+        copy("g1-1", None);
+        std::fs::write(live.join("state"), b"bad write").unwrap();
+        std::fs::write(live.join("extra"), b"from after").unwrap();
+        let second = copy("g1-2", Some("g1-1"));
+        assert_eq!(std::fs::read(second.join("state")).unwrap(), b"bad write");
+
+        snapshots
+            .restore("default", "db", &good.name, None)
+            .unwrap();
+        let third = copy("g1-3", Some("g1-2"));
+        assert_eq!(std::fs::read(third.join("state")).unwrap(), b"before");
+        assert_eq!(std::fs::read(third.join("kept")).unwrap(), b"same");
+        assert!(!third.join("extra").exists());
     }
 }

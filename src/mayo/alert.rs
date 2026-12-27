@@ -1,7 +1,7 @@
 //! Alert evaluation engine.
 //!
 //! Evaluates threshold-based alert rules against the MayoStore.
-//! State machine: Inactive → Pending → Firing. Four built-in rules
+//! State machine: Inactive → Pending → Firing. Five built-in rules
 //! cover the most common failure modes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -207,7 +207,7 @@ impl AlertEvaluator {
         }
     }
 
-    /// Create an evaluator with the four built-in rules at `thresholds`.
+    /// Create an evaluator with the five built-in rules at `thresholds`.
     pub fn with_thresholds(thresholds: &AlertThresholds) -> Self {
         Self::new(builtin_rules(thresholds))
     }
@@ -437,11 +437,14 @@ fn status_for(
     }
 }
 
-/// The 4 built-in alert rules, at `thresholds` (`[alerts.thresholds]` in
+/// The 5 built-in alert rules, at `thresholds` (`[alerts.thresholds]` in
 /// node.toml, #2757). Each description quotes its rule's threshold.
 ///
-/// All four are node-level and fire on pressure, never on idleness: an
-/// idle node is spare capacity, not a fault (#2171).
+/// The first four are node-level and fire on pressure, never on idleness:
+/// an idle node is spare capacity, not a fault (#2171). The fifth,
+/// `standby_stale` (#2114), reads the standby copy ages a home node writes
+/// for its apps ([`crate::standby::gauge`]): a copy older than its app's
+/// `max_loss` for a minute.
 pub fn builtin_rules(thresholds: &AlertThresholds) -> Vec<AlertRule> {
     let rule = |name: &str,
                 metric_name: &str,
@@ -490,6 +493,15 @@ pub fn builtin_rules(thresholds: &AlertThresholds) -> Vec<AlertRule> {
             AlertSeverity::Warning,
             "Disk",
         ),
+        AlertRule {
+            name: "standby_stale".to_string(),
+            metric_name: crate::standby::gauge::RATIO_METRIC.to_string(),
+            threshold: 1.0,
+            operator: AlertOperator::GreaterThan,
+            for_duration: Duration::from_secs(60),
+            severity: AlertSeverity::Warning,
+            description: "A standby copy older than its app's max_loss for 1 minute".to_string(),
+        },
     ]
 }
 
@@ -858,7 +870,7 @@ mod tests {
     #[test]
     fn default_rules_count() {
         let rules = builtin_rules(&AlertThresholds::default());
-        assert_eq!(rules.len(), 4);
+        assert_eq!(rules.len(), 5);
     }
 
     /// The built-in rules at their default thresholds: memory warns at 85%
@@ -892,6 +904,11 @@ mod tests {
                     80.0,
                     "Disk usage above 80% for 5 minutes".into()
                 ),
+                (
+                    "standby_stale".into(),
+                    1.0,
+                    "A standby copy older than its app's max_loss for 1 minute".into()
+                ),
             ]
         );
     }
@@ -916,6 +933,10 @@ mod tests {
                 (97.5, "Memory usage above 97.5% for 2 minutes".into()),
                 (90.0, "Memory usage above 90% for 10 minutes".into()),
                 (70.0, "Disk usage above 70% for 5 minutes".into()),
+                (
+                    1.0,
+                    "A standby copy older than its app's max_loss for 1 minute".into()
+                ),
             ]
         );
     }
@@ -952,6 +973,40 @@ mod tests {
             firing[0].description,
             "Memory usage above 90% for 10 minutes"
         );
+    }
+
+    /// #2114: `standby_stale` fires for an app whose standby copy has
+    /// passed its window, names the app in its labels, and clears once a
+    /// newer copy brings the ratio back under 1.
+    #[test]
+    fn standby_stale_fires_past_the_window_and_clears_after_a_new_copy() {
+        let rules = builtin_rules(&AlertThresholds::default())
+            .into_iter()
+            .filter(|rule| rule.name == "standby_stale")
+            .map(|rule| AlertRule {
+                for_duration: Duration::from_secs(0),
+                ..rule
+            })
+            .collect();
+        let mut evaluator = AlertEvaluator::new(rules);
+        let ratio = |value: f64| {
+            HashMap::from([(
+                MetricKey::with_labels(
+                    crate::standby::gauge::RATIO_METRIC,
+                    BTreeMap::from([("app".to_string(), "default/db".to_string())]),
+                ),
+                value,
+            )])
+        };
+        evaluator.evaluate(&ratio(0.4));
+        assert!(evaluator.firing_alerts().is_empty());
+        evaluator.evaluate(&ratio(1.2));
+        evaluator.evaluate(&ratio(1.2));
+        let firing = evaluator.firing_alerts();
+        assert_eq!(firing.len(), 1, "{firing:?}");
+        assert_eq!(firing[0].rule_name, "standby_stale");
+        evaluator.evaluate(&ratio(0.1));
+        assert!(evaluator.firing_alerts().is_empty());
     }
 
     /// An idle node is spare capacity, not a fault (#2171). With every

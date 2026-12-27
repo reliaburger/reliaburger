@@ -654,6 +654,18 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "standby-stale",
+        severities: WARNING,
+        meaning: "an app's standby copy is older than the max_loss it states: a failover now would lose more than it accepted",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "standby-lost",
+        severities: WARNING,
+        meaning: "an app has [standby], but no node holds its copy",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "volume-home-away",
         severities: CRITICAL,
         meaning: "a managed-volume app waits for the node holding its volume, which is out of the cluster",

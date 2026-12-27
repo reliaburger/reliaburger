@@ -3225,6 +3225,10 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     // turn holds every caller, so this is the loop's health.
                     samples.extend(collection_loop_meter.samples());
 
+                    // How old each standby copy this node is the home of
+                    // is (#2114), for the `standby_stale` rule.
+                    samples.extend(reliaburger::standby::gauge::samples(&collection_node));
+
                     // The leader's withdrawal ledger (zero on followers).
                     for (name, value) in
                         reliaburger::cluster::orchestrate::withdrawal_ledger_gauge().samples()

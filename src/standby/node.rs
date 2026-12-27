@@ -30,6 +30,9 @@ pub struct StandbyOrder {
     pub generation: u64,
     /// How often a cut is due: half the app's `max_loss`, in milliseconds.
     pub interval_ms: u64,
+    /// The app's `max_loss`, in milliseconds: the home reports its copy's
+    /// age against it.
+    pub max_loss_ms: u64,
     /// The replica's ownership epoch now (#657): the home names it in each
     /// cut it takes.
     pub epoch: u64,
@@ -82,6 +85,7 @@ pub fn node_view(state: &crate::council::types::DesiredState, node: &NodeId) -> 
                 generation: record.generation,
                 interval_ms: u64::try_from(standby_spec.copy_interval().as_millis())
                     .unwrap_or(u64::MAX),
+                max_loss_ms: standby_spec.max_loss.as_millis(),
                 epoch,
                 volumes: spec
                     .volumes

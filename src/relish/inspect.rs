@@ -364,6 +364,9 @@ pub fn render(inspection: &Inspection) -> String {
                         "  Waiting:   for {home}, which holds its volume and is out of the cluster"
                     );
                 }
+                if let Some(standby) = &app.standby {
+                    let _ = writeln!(out, "  Standby:   {}", standby.describe());
+                }
                 for replicas in &unseen {
                     let _ = writeln!(out, "  Unknown:   {}", replicas.describe());
                 }

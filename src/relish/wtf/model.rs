@@ -297,6 +297,9 @@ pub struct ReplicaObservation {
     /// (#2880). `None` when nothing scales the app on CPU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_autoscale: Option<crate::bun::diagnostics::CpuAutoscaleEvidence>,
+    /// The app's standby copy (#2114), as the leader read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standby: Option<crate::standby::evidence::StandbyEvidence>,
 }
 
 /// One sidecar as its node reports it (#1315).

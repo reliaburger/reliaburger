@@ -83,6 +83,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
     check_orphaned_workloads(inputs, &mut report);
     check_services(inputs, &mut report);
     check_replicas(inputs, &mut report);
+    check_standbys(inputs, &mut report);
     check_health(inputs, &mut report);
     check_rollouts(inputs, &mut report);
     check_deploys(inputs, &mut report);
@@ -2271,6 +2272,86 @@ fn sustained_throttling(instances: &[&CpuThrottleObservation], now_minute: u64) 
 /// burst raises nothing and an episode clears within five minutes of
 /// ending. It's a warning at most. While a CPU autoscaler on the app is
 /// below its max, scaling is the answer, and it's an OK row that says so.
+/// #2114: each app's standby copy against the window it stated. A copy
+/// older than `max_loss` means a failover now would lose more than the app
+/// accepted; no standby at all means its node's death loses the volume.
+fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(apps) = inputs.applications.replicas.value() else {
+        return;
+    };
+    let mut held = 0;
+    for app in apps
+        .iter()
+        .filter(|app| app_matches(inputs.app.as_deref(), &app.app))
+    {
+        let Some(standby) = &app.standby else {
+            continue;
+        };
+        let window = crate::standby::evidence::short_duration(standby.max_loss_secs);
+        match standby.state {
+            crate::standby::StandbyState::Stale => {
+                let age = standby
+                    .copy_age_secs
+                    .map_or_else(|| "?".to_string(), crate::standby::evidence::short_duration);
+                report.warnings.push(WtfFinding {
+                    id: "standby-stale".to_string(),
+                    title: format!(
+                        "app {}/{}'s standby copy is {age} old, past its max_loss of {window}",
+                        app.app, app.namespace
+                    ),
+                    details: vec![format!(
+                        "if its node died now, the app would lose {age} of writes; {}",
+                        standby.describe()
+                    )],
+                    suggestion: format!(
+                        "check that {} is up and reachable from the app's node; `relish                          timeline {}` and its node's log (`relish logs` on it, lines starting                          `standby:`) say why the copies stopped",
+                        standby.node.as_deref().unwrap_or("the standby node"),
+                        app.app
+                    ),
+                    correlated_events: Vec::new(),
+                    affected_resource: app_resource(&app.app, &app.namespace),
+                    cause: None,
+                    strands: Vec::new(),
+                });
+            }
+            crate::standby::StandbyState::Lost => {
+                report.warnings.push(WtfFinding {
+                    id: "standby-lost".to_string(),
+                    title: format!(
+                        "app {}/{} has [standby], but no node holds a copy",
+                        app.app, app.namespace
+                    ),
+                    details: vec![
+                        standby
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| "no node can hold it".to_string()),
+                    ],
+                    suggestion: "give the cluster another ready node with the app's required                                  labels and its `[storage] volumes` on Btrfs, or uncordon one"
+                        .to_string(),
+                    correlated_events: Vec::new(),
+                    affected_resource: app_resource(&app.app, &app.namespace),
+                    cause: None,
+                    strands: Vec::new(),
+                });
+            }
+            crate::standby::StandbyState::Current | crate::standby::StandbyState::Seeding => {
+                held += 1;
+            }
+        }
+    }
+    if held > 0 {
+        report.ok.push(WtfOk {
+            id: "standby".to_string(),
+            description: format!(
+                "{held} standby {} within {} window or seeding",
+                if held == 1 { "copy is" } else { "copies are" },
+                if held == 1 { "its" } else { "their" }
+            ),
+        });
+    }
+}
+
 fn check_cpu_throttling(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(observations) = inputs.applications.cpu_throttling.value() else {
         return;
