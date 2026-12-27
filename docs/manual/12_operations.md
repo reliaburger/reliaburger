@@ -663,6 +663,11 @@ itself once a node can take it. Until then the drain can't finish, and
 such a replica: give another node what the reason names (the label, or room),
 or `relish uncordon` the node.
 
+The scheduler finds that out a few seconds after the drain starts, so the
+timeline's `started` line counts such a replica with the ones that move: `2
+replicas to move or wait`. The `placement.drain_waiting` decision that
+follows names the ones that wait.
+
 ```text
 node-3: draining (started by alice, times out at unix 1765800000)
   waiting  default/web replica 1: no node can take a replacement: no ready node has its required labels (zone=a)
@@ -747,20 +752,19 @@ node back. Read it from the bottom:
 
 ```text
 TIME (UTC)            SOURCE  KIND        RULE OR ACTION            NODE          APP                       MESSAGE
-2027-01-15 08:02:30   event   placement   placement.volume_home     node-1        db                        placed default/db: default__db-0 on node-2
-2027-01-15 08:02:20   event   drain       -                         node-2        -                         drain of node-2 ended: the node was drained; the 1 replica it stopped by --force starts there again
-2027-01-15 08:02:10   event   cordon      -                         node-2        -                         node-2 uncordoned: a drain's cordon cleared (set by alice), the last it held
-2027-01-15 08:02:00   event   operation   node.uncordoned           node-1        -                         node.uncordoned node-2 by alice
-2027-01-15 08:01:50   event   drain       -                         node-2        -                         node-2 is drained after 10m20s: 1 replica stopped by --force with its data left in place; it stays cordoned until relish uncordon node-2
-2027-01-15 08:01:40   event   placement   placement.drain_forced    node-2        db                        forced drain of node-2 stops default__db-0, not moved: its data stays in a managed volume there, and it starts there again after uncordon
-2027-01-15 08:01:30   event   drain       -                         node-2        -                         drain of node-2 started again, forced: 1 replica to stop where it is
-2027-01-15 08:01:20   event   cordon      -                         node-2        -                         node-2 cordoned by a drain (set by alice): it takes no new work
+2027-01-15 08:02:20   event   placement   placement.volume_home     node-1        db                        placed default/db: default__db-0 on node-2
+2027-01-15 08:02:10   event   drain       -                         node-2        -                         drain of node-2 ended: the node was drained; the 1 replica it stopped by --force starts there again
+2027-01-15 08:02:00   event   cordon      -                         node-2        -                         node-2 uncordoned: a drain's cordon cleared (set by alice), the last it held
+2027-01-15 08:01:50   event   operation   node.uncordoned           node-1        -                         node.uncordoned node-2 by alice
+2027-01-15 08:01:40   event   drain       -                         node-2        -                         node-2 is drained after 10m20s: 1 replica stopped by --force with its data left in place; it stays cordoned until relish uncordon node-2
+2027-01-15 08:01:30   event   placement   placement.drain_forced    node-2        db                        forced drain of node-2 stops default__db-0, not moved: its data stays in a managed volume there, and it starts there again after uncordon
+2027-01-15 08:01:20   event   drain       -                         node-2        -                         drain of node-2 started again, forced: 1 replica to stop where it is
 2027-01-15 08:01:10   event   operation   node.drain_started        node-1        -                         node.drain_started node-2 by alice (timeout 1h, forced)
 2027-01-15 08:01:00   event   drain       -                         node-2        -                         drain of node-2 timed out after 10m with 1 replica blocked: the node stays cordoned, the moves carry on and nothing blocked was stopped
 2027-01-15 08:00:50   event   placement   placement.drain_moved     node-1        web                       moved default/web off node-2, which is draining: stopped default__web-0 there, which the app can spare
 2027-01-15 08:00:40   event   placement   placement.scored          node-1        web                       placed default/web: default__web-1 on node-1
 2027-01-15 08:00:30   event   placement   placement.drain_blocked   node-2        db                        default/db blocks the drain of node-2: default__db-0 keeps its data in a managed volume there, and stays until --force or uncordon
-2027-01-15 08:00:20   event   drain       -                         node-2        -                         drain of node-2 started: 1 replica to move, 1 replica blocked
+2027-01-15 08:00:20   event   drain       -                         node-2        -                         drain of node-2 started: 1 replica to move or wait, 1 replica blocked
 2027-01-15 08:00:10   event   cordon      -                         node-2        -                         node-2 cordoned by a drain (set by alice): it takes no new work
 2027-01-15 08:00:00   event   operation   node.drain_started        node-1        -                         node.drain_started node-2 by alice (timeout 10m)
 ```
@@ -774,8 +778,9 @@ lines are the scheduler's decisions about one app, each with a rule that
 `relish agent explain --placement db` reads back with its evidence
 ([the rules](07_diagnostics.md#decisions-and-their-rules)). The `cordon` lines
 mark each reason a node is cordoned for as it's set and cleared, with the
-name of the token that set it. The second "cordoned by a drain" line belongs
-to the forced drain: starting a drain again sets its cordon again.
+name of the token that set it. There's one "cordoned by a drain" line though
+alice started the drain twice: starting a drain again leaves its cordon as it
+was, and `relish nodes` still shows when the node was first cordoned.
 
 `relish timeline --app web` shows the same drain from one app's side: its own
 decisions, and the drain's lines for as long as the drain touched it. A forced
@@ -816,7 +821,7 @@ TIME (UTC)            SOURCE  KIND        RULE OR ACTION            NODE        
 2027-01-15 08:00:50   event   move        -                         node-2        db                        move m1 requested by the drain of node-2: default__db-0 from node-2 to node-1, cold, with its volume
 2027-01-15 08:00:40   event   placement   placement.scored          node-1        web                       placed default/web: default__web-1 on node-1
 2027-01-15 08:00:30   event   placement   placement.move_target     node-2        db                        moving default/db cold off node-2, which is draining: default__db-0 goes to node-1, which holds the fewest placements of the 2 nodes that can take it (move m1)
-2027-01-15 08:00:20   event   drain       -                         node-2        -                         drain of node-2 started: 1 replica to move, 1 replica to move cold
+2027-01-15 08:00:20   event   drain       -                         node-2        -                         drain of node-2 started: 1 replica to move or wait, 1 replica to move cold
 2027-01-15 08:00:10   event   cordon      -                         node-2        -                         node-2 cordoned by a drain (set by alice): it takes no new work
 2027-01-15 08:00:00   event   operation   node.drain_started        node-1        -                         node.drain_started node-2 by alice (timeout 10m, moving volumes)
 ```
@@ -854,7 +859,7 @@ drain it is. None of them tells you to uncordon, because the rollout does
 that itself after the reboot:
 
 ```text
-drain of node-2 for OS rollout os-3 started: 1 replica to move, 1 replica blocked
+drain of node-2 for OS rollout os-3 started: 1 replica to move or wait, 1 replica blocked
 default/db stays on node-2 through the reboot of OS rollout os-3: default__db-0 keeps its data in a managed volume there, so the drain doesn't move it and the rollout doesn't wait for it
 node-2 is drained after 2m for OS rollout os-3: the rollout updates and reboots it, and uncordons it after (relish os status)
 drain of node-2 for OS rollout os-3 ended: the node was drained; the rollout no longer holds the node (relish os status)
