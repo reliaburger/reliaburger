@@ -37,17 +37,20 @@ pub struct StandbyOrder {
     pub volumes: Vec<String>,
     /// The newest cut the leader has recorded for this generation: the next
     /// incremental send's parent, which neither side may prune.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_cut: Option<StandbyCut>,
 }
 
 impl StandbyOrder {
-    /// Whether a new cut is due at `now_unix_ms`: there's none yet, or the
-    /// recorded one is an interval old.
-    pub fn due(&self, now_unix_ms: u64) -> bool {
-        self.last_cut
-            .as_ref()
-            .is_none_or(|cut| now_unix_ms.saturating_sub(cut.taken_at_unix_ms) >= self.interval_ms)
+    /// Whether a new cut is due, given how long ago this standby last
+    /// received one whole (`None`: not since its Bun started). It's
+    /// measured on the standby's own monotonic clock, never against the
+    /// time the home's clock put on the cut (review of #3268): a cut is
+    /// due when none is recorded, when this node hasn't received one since
+    /// it started, or an interval after the last it received.
+    pub fn due(&self, since_last_received: Option<std::time::Duration>) -> bool {
+        self.last_cut.is_none()
+            || since_last_received
+                .is_none_or(|since| since.as_millis() >= u128::from(self.interval_ms))
     }
 }
 
@@ -189,9 +192,10 @@ mod tests {
 
     #[test]
     fn a_cut_is_due_with_none_recorded_or_an_interval_after_the_last() {
+        use std::time::Duration;
         let state = state_with_standby();
         let mut order = node_view(&state, &NodeId::new("b")).remove(0);
-        assert!(order.due(0));
+        assert!(order.due(Some(Duration::ZERO)));
         order.last_cut = Some(StandbyCut {
             name: "g1-1".into(),
             sequence: 1,
@@ -200,8 +204,13 @@ mod tests {
             epoch: 0,
             bytes: 1,
         });
-        assert!(!order.due(150_999));
-        assert!(order.due(151_000));
+        assert!(!order.due(Some(Duration::from_millis(149_999))));
+        assert!(order.due(Some(Duration::from_millis(150_000))));
+        // A Bun that has just started copies at once.
+        assert!(order.due(None));
+        // The home's clock on the cut plays no part.
+        order.last_cut.as_mut().unwrap().taken_at_unix_ms = u64::MAX;
+        assert!(order.due(Some(Duration::from_millis(150_000))));
     }
 
     #[test]

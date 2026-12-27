@@ -37,6 +37,35 @@ const CUT_ANSWER: Duration = Duration::from_secs(60);
 /// How long a volume's stream may go without a byte.
 const STREAM_IDLE: Duration = Duration::from_secs(120);
 
+/// The header a home sets on a `404` for a stream when what's missing is
+/// the parent cut, not the cut: the one failure a full send can fix.
+pub const MISSING_HEADER: &str = "x-reliaburger-missing";
+
+/// Why one volume's copy failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReceiveFailure {
+    /// The parent cut isn't held, on the home (its `404` says so) or here
+    /// (`btrfs receive` found no parent): a full send fixes it.
+    ParentMissing(String),
+    /// Anything else: the copy fails and is tried again later.
+    Other(String),
+}
+
+impl std::fmt::Display for ReceiveFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReceiveFailure::ParentMissing(why) | ReceiveFailure::Other(why) => f.write_str(why),
+        }
+    }
+}
+
+/// Whether `btrfs receive`'s error says the parent subvolume of an
+/// incremental stream isn't here.
+pub fn says_parent_missing(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("cannot find parent subvolume") || error.contains("could not find parent")
+}
+
 /// What a node asks a home for: a new cut of `app` for this generation.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CutRequest {
@@ -81,13 +110,9 @@ pub struct StandbyWorker {
     retry_at: HashMap<AppId, Instant>,
     pruned_at: Option<Instant>,
     volumes_dir: Option<PathBuf>,
-}
-
-fn now_unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or_default()
+    /// When this node last received each app's cut whole, on its own
+    /// monotonic clock: what schedules the next copy.
+    received_at: HashMap<AppId, Instant>,
 }
 
 /// The cut a receipt names, as the leader records it.
@@ -110,13 +135,13 @@ pub fn due_copies<'a>(
     orders: &'a [StandbyOrder],
     running: &dyn Fn(&AppId) -> bool,
     waiting: &dyn Fn(&AppId) -> bool,
-    now_unix_ms: u64,
+    since_last_received: &dyn Fn(&AppId) -> Option<Duration>,
 ) -> Vec<&'a StandbyOrder> {
     orders
         .iter()
         .filter(|order| order.node.0 == node)
         .filter(|order| !running(&order.app) && !waiting(&order.app))
-        .filter(|order| order.due(now_unix_ms))
+        .filter(|order| order.due(since_last_received(&order.app)))
         .collect()
 }
 
@@ -161,7 +186,8 @@ impl StandbyWorker {
         self.start_due(links, orders, &volumes_dir);
         if self.pruned_at.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
             self.pruned_at = Some(Instant::now());
-            prune(links.node_name, orders, &volumes_dir).await;
+            let copying = self.copies.keys().cloned().collect();
+            prune(links.node_name, orders, &volumes_dir, copying).await;
         }
     }
 
@@ -183,6 +209,7 @@ impl StandbyWorker {
                         receipt.name,
                         receipt.bytes()
                     );
+                    self.received_at.insert(app.clone(), Instant::now());
                     self.unreported
                         .insert(app, (receipt.generation, cut_of(&receipt)));
                 }
@@ -261,7 +288,11 @@ impl StandbyWorker {
             orders,
             &|app| self.copies.contains_key(app),
             &|app| self.retry_at.contains_key(app) || self.unreported.contains_key(app),
-            now_unix_ms(),
+            &|app| {
+                self.received_at
+                    .get(app)
+                    .map(|at| now.saturating_duration_since(*at))
+            },
         )
         .into_iter()
         .cloned()
@@ -283,7 +314,19 @@ impl StandbyWorker {
                 continue;
             };
             let base = links.cluster_http.url(&address.to_string(), "");
-            let client = links.cluster_http.client();
+            // Bound to the home: a volume copy is only taken from the node
+            // the leader named, whatever else the cluster CA signed.
+            let client = match links.cluster_http.client_bound_to(&order.home.0) {
+                Ok(client) => client,
+                Err(error) => {
+                    crate::diag!(
+                        "standby: no client bound to {} for {}'s copy: {error}",
+                        order.home,
+                        order.app
+                    );
+                    continue;
+                }
+            };
             let token = links.service_token.clone();
             let volumes_dir = volumes_dir.to_path_buf();
             let app = order.app.clone();
@@ -296,32 +339,48 @@ impl StandbyWorker {
     }
 }
 
+/// Prune each side's cuts to what the record needs: the blocking half of
+/// [`prune`]. A standby never prunes an app it's copying: its cut in flight
+/// has no receipt yet, and to the prune that looks like a leftover.
+pub(crate) fn prune_now(
+    node: &str,
+    orders: &[StandbyOrder],
+    volumes_dir: &std::path::Path,
+    copying: &std::collections::BTreeSet<AppId>,
+) -> Vec<String> {
+    let home = HomeCuts::new(volumes_dir);
+    let held = HeldCuts::new(volumes_dir);
+    let mut failures = Vec::new();
+    for order in orders {
+        let (namespace, app) = (&order.app.namespace, &order.app.name);
+        let recorded = order.last_cut.as_ref().map(|cut| cut.name.as_str());
+        let result = if order.home.0 == node {
+            home.prune(namespace, app, &order.volumes, recorded)
+        } else if order.node.0 == node && !copying.contains(&order.app) {
+            held.prune(namespace, app, &order.volumes, recorded, order.generation)
+        } else {
+            continue;
+        };
+        if let Err(error) = result {
+            failures.push(format!("{}: {error}", order.app));
+        }
+    }
+    failures
+}
+
 /// Prune each side's cuts to what the record needs, off the runtime.
-async fn prune(node: &str, orders: &[StandbyOrder], volumes_dir: &std::path::Path) {
+async fn prune(
+    node: &str,
+    orders: &[StandbyOrder],
+    volumes_dir: &std::path::Path,
+    copying: std::collections::BTreeSet<AppId>,
+) {
     let node = node.to_string();
     let orders = orders.to_vec();
     let volumes_dir = volumes_dir.to_path_buf();
-    let pruned = tokio::task::spawn_blocking(move || {
-        let home = HomeCuts::new(&volumes_dir);
-        let held = HeldCuts::new(&volumes_dir);
-        let mut failures = Vec::new();
-        for order in &orders {
-            let (namespace, app) = (&order.app.namespace, &order.app.name);
-            let recorded = order.last_cut.as_ref().map(|cut| cut.name.as_str());
-            let result = if order.home.0 == node {
-                home.prune(namespace, app, &order.volumes, recorded)
-            } else if order.node.0 == node {
-                held.prune(namespace, app, &order.volumes, recorded, order.generation)
-            } else {
-                continue;
-            };
-            if let Err(error) = result {
-                failures.push(format!("{}: {error}", order.app));
-            }
-        }
-        failures
-    })
-    .await;
+    let pruned =
+        tokio::task::spawn_blocking(move || prune_now(&node, &orders, &volumes_dir, &copying))
+            .await;
     match pruned {
         Ok(failures) => {
             for failure in failures {
@@ -375,6 +434,17 @@ pub(crate) async fn copy_cut(
         Some(token) => request.bearer_auth(token),
         None => request,
     };
+    // A standby that would fill its disk receives nothing; it tries again
+    // after the usual wait.
+    let floor_dir = volumes_dir.clone();
+    if let Some(full) =
+        tokio::task::spawn_blocking(move || super::copy::floor_refusal_at(&floor_dir))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?
+    {
+        return Err(format!("not copying: {full}"));
+    }
     let asked = authed(
         client
             .post(format!("{base}/v1/standby/cut"))
@@ -431,10 +501,11 @@ pub(crate) async fn copy_cut(
             parent.as_deref(),
         )
         .await;
-        // A home that no longer holds the parent sends it whole instead.
+        // Only a missing parent, on either side, is worth a full send:
+        // anything else fails the copy and it's tried again later.
         let (checked, sent_against) = match (received, parent.as_deref()) {
             (Ok(checked), parent) => (checked, parent.map(str::to_string)),
-            (Err(error), Some(_)) => {
+            (Err(ReceiveFailure::ParentMissing(error)), Some(_)) => {
                 crate::diag!(
                     "standby: {}'s incremental send of {volume} failed ({error}); sending it whole",
                     order.app
@@ -449,10 +520,11 @@ pub(crate) async fn copy_cut(
                     &taken.name,
                     None,
                 )
-                .await?;
+                .await
+                .map_err(|error| error.to_string())?;
                 (checked, None)
             }
-            (Err(error), None) => return Err(error),
+            (Err(error), _) => return Err(error.to_string()),
         };
         volumes.push(ReceivedVolume {
             volume: volume.clone(),
@@ -491,7 +563,8 @@ async fn receive_volume(
     volume: &str,
     name: &str,
     parent: Option<&str>,
-) -> Result<super::frame::Checked, String> {
+) -> Result<super::frame::Checked, ReceiveFailure> {
+    let other = ReceiveFailure::Other;
     let (namespace, app) = (&order.app.namespace, &order.app.name);
     let mut query = vec![
         ("namespace", namespace.clone()),
@@ -509,9 +582,22 @@ async fn receive_volume(
     );
     let response = tokio::time::timeout(STREAM_IDLE, request.send())
         .await
-        .map_err(|_| format!("{} didn't start sending {volume}", order.home))?
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| format!("asking {} for {volume}: {error}", order.home))?;
+        .map_err(|_| other(format!("{} didn't start sending {volume}", order.home)))?
+        .map_err(|error| other(format!("asking {} for {volume}: {error}", order.home)))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND
+        && response
+            .headers()
+            .get(MISSING_HEADER)
+            .is_some_and(|value| value == "parent")
+    {
+        return Err(ReceiveFailure::ParentMissing(format!(
+            "{} no longer holds the parent cut of {volume}",
+            order.home
+        )));
+    }
+    let response = response
+        .error_for_status()
+        .map_err(|error| other(format!("asking {} for {volume}: {error}", order.home)))?;
     let (sender, chunks) = std::sync::mpsc::sync_channel::<io::Result<Vec<u8>>>(16);
     let held = HeldCuts::new(volumes_dir);
     let (namespace, app, volume_owned, name_owned) = (
@@ -558,10 +644,17 @@ async fn receive_volume(
         }
     }
     drop(sender);
-    receiving
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| format!("receiving {volume}: {error}"))
+    match receiving.await.map_err(|error| other(error.to_string()))? {
+        Ok(checked) => Ok(checked),
+        Err(error) => {
+            let error = format!("receiving {volume}: {error}");
+            Err(if says_parent_missing(&error) {
+                ReceiveFailure::ParentMissing(error)
+            } else {
+                ReceiveFailure::Other(error)
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -594,13 +687,48 @@ mod tests {
         let orders = vec![order("b", "a", Some(5_000))];
         let none = |_: &AppId| false;
         let all = |_: &AppId| true;
-        assert!(due_copies("a", &orders, &none, &none, 10_000).is_empty());
-        assert!(due_copies("b", &orders, &none, &none, 5_500).is_empty());
-        assert_eq!(due_copies("b", &orders, &none, &none, 6_000).len(), 1);
-        assert!(due_copies("b", &orders, &all, &none, 6_000).is_empty());
-        assert!(due_copies("b", &orders, &none, &all, 6_000).is_empty());
+        let ago = |millis: u64| move |_: &AppId| Some(Duration::from_millis(millis));
+        assert!(due_copies("a", &orders, &none, &none, &ago(10_000)).is_empty());
+        assert!(due_copies("b", &orders, &none, &none, &ago(500)).is_empty());
+        assert_eq!(due_copies("b", &orders, &none, &none, &ago(1_000)).len(), 1);
+        assert!(due_copies("b", &orders, &all, &none, &ago(1_000)).is_empty());
+        assert!(due_copies("b", &orders, &none, &all, &ago(1_000)).is_empty());
         let seeding = vec![order("b", "a", None)];
-        assert_eq!(due_copies("b", &seeding, &none, &none, 0).len(), 1);
+        assert_eq!(due_copies("b", &seeding, &none, &none, &ago(0)).len(), 1);
+    }
+
+    /// Review of #3268: a prune that runs while a cut is being received
+    /// leaves it alone. Without a receipt yet it would look like a
+    /// leftover, and any copy longer than a minute would never finish.
+    #[test]
+    fn a_prune_during_a_receive_keeps_the_cut_in_flight() {
+        let root = tempfile::tempdir().unwrap();
+        let held = HeldCuts::new(root.path());
+        let in_flight = held.path("default", "db", "/data", "g1-2").unwrap();
+        std::fs::create_dir_all(&in_flight).unwrap();
+        let orders = vec![order("b", "a", Some(1))];
+        let copying = std::collections::BTreeSet::from([AppId::new("db", "default")]);
+        assert!(prune_now("b", &orders, root.path(), &copying).is_empty());
+        assert!(in_flight.exists());
+        assert!(prune_now("b", &orders, root.path(), &Default::default()).is_empty());
+        assert!(!in_flight.exists());
+    }
+
+    /// Review of #3268: only a missing parent falls back to a full send.
+    #[test]
+    fn only_a_missing_parent_is_worth_a_full_send() {
+        assert!(says_parent_missing(
+            "receiving /data: btrfs: btrfs receive failed: ERROR: cannot find parent subvolume"
+        ));
+        assert!(says_parent_missing(
+            "ERROR: could not find parent subvolume"
+        ));
+        assert!(!says_parent_missing(
+            "btrfs receive failed: No space left on device"
+        ));
+        assert!(!says_parent_missing(
+            "the stream's SHA-256 doesn't match its trailer"
+        ));
     }
 
     #[test]

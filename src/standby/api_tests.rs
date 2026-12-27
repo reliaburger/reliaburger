@@ -241,6 +241,27 @@ async fn only_the_home_serves_a_cut_and_only_for_the_current_generation() {
     assert_eq!(status, 400, "{body}");
     let (status, body) = get("cut=g1-1&volume=/data").await;
     assert_eq!(status, 404, "{body}");
+    // A missing parent is told apart from a missing cut, so the standby
+    // knows a full send will do (review of #3268).
+    std::fs::create_dir_all(
+        crate::standby::copy::HomeCuts::new(home_dir.path())
+            .path("default", "db", "/data", "g1-1")
+            .unwrap(),
+    )
+    .unwrap();
+    let response = reqwest::get(format!(
+        "http://{home}/v1/standby/stream?namespace=default&app=db&cut=g1-1&volume=/data&parent=g1-9"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status().as_u16(), 404);
+    assert_eq!(
+        response
+            .headers()
+            .get(crate::standby::worker::MISSING_HEADER)
+            .map(|value| value.to_str().unwrap()),
+        Some("parent")
+    );
     let (status, body) = get("volume=/data").await;
     assert_eq!(status, 400, "{body}");
     let response = reqwest::get(format!(

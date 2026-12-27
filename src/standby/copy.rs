@@ -61,9 +61,15 @@ pub enum CopyError {
     /// volume the app doesn't have.
     #[error("invalid standby request: {0}")]
     Invalid(String),
-    /// The cut, its parent or a volume isn't here.
+    /// The cut or a volume isn't here.
     #[error("{0} isn't here")]
     Missing(String),
+    /// The volumes filesystem is too full ([`floor_refusal`]).
+    #[error("{0}")]
+    Full(String),
+    /// The parent cut of an incremental send isn't here.
+    #[error("parent cut {0} isn't here")]
+    MissingParent(String),
     /// A volume that isn't a Btrfs subvolume.
     #[error("volume {0} isn't a Btrfs subvolume, so it can't be cut")]
     NotBtrfs(String),
@@ -117,6 +123,57 @@ fn require_plain(what: &str, name: &str) -> Result<(), CopyError> {
             "{what} {name:?} isn't a plain name"
         )))
     }
+}
+
+/// The most free space a cut or a receive keeps in reserve: 5% of the
+/// filesystem, capped here, as a snapshot export's spool does.
+pub const MAX_FREE_RESERVE: u64 = 10 << 30;
+
+/// Why a filesystem with `available` of `total` bytes free is too full to
+/// take or receive a cut, or `None`: it must keep 5% (at most
+/// [`MAX_FREE_RESERVE`]) free. A cut grows with every write to the live
+/// volume after it, and a receive with the stream, so this is the last room
+/// to stop in before the app's own writes fail.
+pub fn floor_refusal(available: u64, total: u64) -> Option<String> {
+    let reserve = (total / 20).min(MAX_FREE_RESERVE);
+    (available < reserve).then(|| {
+        format!(
+            "only {} MiB free, under the {} MiB a standby copy keeps free",
+            available >> 20,
+            reserve >> 20
+        )
+    })
+}
+
+/// [`floor_refusal`] for the filesystem holding `dir` (or the nearest
+/// directory above it that exists).
+pub fn floor_refusal_at(dir: &Path) -> io::Result<Option<String>> {
+    let existing = dir
+        .ancestors()
+        .find(|path| path.exists())
+        .unwrap_or(Path::new("/"));
+    let stats = nix::sys::statvfs::statvfs(existing).map_err(io::Error::from)?;
+    // The statvfs field types differ between platforms, so the casts are
+    // needed on some and not on others.
+    #[allow(clippy::unnecessary_cast)]
+    let fragment = stats.fragment_size() as u64;
+    #[allow(clippy::unnecessary_cast)]
+    let (available, total) = (
+        (stats.blocks_available() as u64).saturating_mul(fragment),
+        (stats.blocks() as u64).saturating_mul(fragment),
+    );
+    Ok(floor_refusal(available, total))
+}
+
+/// What the home writes once every volume of a cut is taken, so a retry
+/// can reuse the cut instead of taking another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TakenCut {
+    /// The cut's name.
+    pub name: String,
+    /// When the home took it, on its clock.
+    pub taken_at_unix_ms: u64,
 }
 
 /// Sort cut names in the order they were taken; names that aren't cuts'
@@ -195,13 +252,59 @@ pub fn standby_prune(whole: &[String], recorded: Option<&str>, generation: u64) 
         .collect()
 }
 
+/// Delete everything under `dir`: every subvolume (a cut), then the plain
+/// directories and files around them, then `dir` itself.
+fn remove_tree(dir: &Path) -> Result<(), CopyError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for name in entries(dir)? {
+        let path = dir.join(&name);
+        let meta = std::fs::symlink_metadata(&path)?;
+        if !meta.is_dir() {
+            std::fs::remove_file(&path)?;
+        } else if parse_cut_name(&name).is_some() && is_subvolume(&path) {
+            delete_subvolume(&path)?;
+        } else {
+            remove_tree(&path)?;
+        }
+    }
+    std::fs::remove_dir(dir)?;
+    Ok(())
+}
+
+/// Whether `path` is a Btrfs subvolume: its inode is 256. A plain directory
+/// a test stands in for one isn't.
+fn is_subvolume(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    crate::grill::btrfs::is_btrfs(path)
+        && std::fs::metadata(path).is_ok_and(|meta| meta.ino() == 256)
+}
+
 /// Delete a subvolume, or a plain directory a test stands in for one.
 fn delete_subvolume(path: &Path) -> Result<(), CopyError> {
     if !path.exists() {
         return Ok(());
     }
+    if !is_subvolume(path) {
+        return remove_tree(path);
+    }
     crate::grill::btrfs::run_btrfs(&crate::grill::snapshot::subvolume_delete_args(path))
         .map_err(CopyError::Btrfs)
+}
+
+/// Flush every dirty page of the filesystem holding `path` to disk.
+#[cfg(target_os = "linux")]
+fn sync_filesystem(path: &Path) -> io::Result<()> {
+    let directory = std::fs::File::open(path)?;
+    nix::unistd::syncfs(&directory).map_err(io::Error::from)
+}
+
+/// Flush every dirty page to disk. macOS has no per-filesystem sync.
+#[cfg(not(target_os = "linux"))]
+fn sync_filesystem(_path: &Path) -> io::Result<()> {
+    nix::unistd::sync();
+    Ok(())
 }
 
 fn sync_dir(path: &Path) -> io::Result<()> {
@@ -232,6 +335,11 @@ impl HomeCuts {
         Self {
             volumes_dir: volumes_dir.into(),
         }
+    }
+
+    /// The volumes directory the cuts live under.
+    pub fn root(&self) -> &Path {
+        &self.volumes_dir
     }
 
     fn volume_dir(&self, namespace: &str, app: &str, volume: &str) -> PathBuf {
@@ -295,6 +403,66 @@ impl HomeCuts {
         Ok(())
     }
 
+    fn taken_path(&self, namespace: &str, app: &str, name: &str) -> Result<PathBuf, CopyError> {
+        require_plain("namespace", namespace)?;
+        require_plain("app", app)?;
+        require_cut_name(name)?;
+        Ok(self
+            .volumes_dir
+            .join(CUTS_DIR)
+            .join(namespace)
+            .join(app)
+            .join(format!("{name}.taken.json")))
+    }
+
+    /// Record that cut `name` is taken whole, at `taken_at_unix_ms`.
+    pub fn mark_taken(
+        &self,
+        namespace: &str,
+        app: &str,
+        name: &str,
+        taken_at_unix_ms: u64,
+    ) -> Result<(), CopyError> {
+        let path = self.taken_path(namespace, app, name)?;
+        let json = serde_json::to_vec(&TakenCut {
+            name: name.to_string(),
+            taken_at_unix_ms,
+        })
+        .map_err(io::Error::other)?;
+        crate::sesame::identity::atomic_write(&path, &json)?;
+        Ok(())
+    }
+
+    /// The newest whole cut of `generation` the leader hasn't recorded
+    /// (later than `recorded` in the sequence) that was taken at or after
+    /// `not_before_unix_ms`: what a standby retrying a copy gets again,
+    /// rather than a new cut each time.
+    pub fn reusable(
+        &self,
+        namespace: &str,
+        app: &str,
+        volumes: &[String],
+        generation: u64,
+        recorded: Option<u64>,
+        not_before_unix_ms: u64,
+    ) -> Option<TakenCut> {
+        let first = volumes.first()?;
+        let names = self.names(namespace, app, first).ok()?;
+        let newest = names.into_iter().rev().find(|name| {
+            parse_cut_name(name).is_some_and(|(cut_generation, sequence)| {
+                cut_generation == generation && recorded.is_none_or(|recorded| sequence > recorded)
+            })
+        })?;
+        let bytes = std::fs::read(self.taken_path(namespace, app, &newest).ok()?).ok()?;
+        let taken: TakenCut = serde_json::from_slice(&bytes).ok()?;
+        let whole = volumes.iter().all(|volume| {
+            self.path(namespace, app, volume, &newest)
+                .is_ok_and(|path| path.is_dir())
+        });
+        (whole && taken.name == newest && taken.taken_at_unix_ms >= not_before_unix_ms)
+            .then_some(taken)
+    }
+
     /// The sequence the next cut of `generation` takes: one past both the
     /// cut the leader recorded (`recorded`, of this generation) and any cut
     /// of the generation already here, so a cut the standby never finished
@@ -345,9 +513,7 @@ impl HomeCuts {
         if let Some(parent) = parent {
             let parent_path = self.path(namespace, app, volume, parent)?;
             if !parent_path.is_dir() {
-                return Err(CopyError::Missing(format!(
-                    "parent cut {parent} of {volume}"
-                )));
+                return Err(CopyError::MissingParent(format!("{parent} of {volume}")));
             }
             args.push("-p".to_string());
             args.push(parent_path.to_string_lossy().into_owned());
@@ -371,6 +537,10 @@ impl HomeCuts {
             for name in home_prune(&names, recorded) {
                 let path = self.path(namespace, app, volume, &name)?;
                 delete_subvolume(&path)?;
+                let taken = self.taken_path(namespace, app, &name)?;
+                if taken.exists() {
+                    std::fs::remove_file(&taken)?;
+                }
                 removed.push(path);
             }
         }
@@ -411,7 +581,6 @@ pub struct ReceivedVolume {
     /// The stream's length.
     pub bytes: u64,
     /// The cut it was sent against, if it was incremental.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
 }
 
@@ -476,6 +645,18 @@ impl HeldCuts {
             .join(format!("{name}.receipt.json")))
     }
 
+    /// Make `.standby` itself root's alone (`0700`). A received cut holds
+    /// whatever the home's volume holds, setuid files, device nodes and
+    /// capability attributes included, and nobody else on the standby has
+    /// any business reaching them before a failover makes them a volume.
+    fn close_root(&self) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            self.volumes_dir.join(HELD_DIR),
+            std::fs::Permissions::from_mode(0o700),
+        )
+    }
+
     /// Delete `volume`'s copy in cut `name` and its directory, whatever a
     /// receive left there.
     fn clear_cut(
@@ -526,6 +707,7 @@ impl HeldCuts {
         self.clear_cut(namespace, app, volume, name)?;
         let dir = self.cut_dir(namespace, app, volume, name)?;
         std::fs::create_dir_all(&dir)?;
+        self.close_root()?;
         let received = receive_into(&dir, stream).and_then(|checked| {
             if self.path(namespace, app, volume, name)?.is_dir() {
                 Ok(checked)
@@ -537,6 +719,9 @@ impl HeldCuts {
         });
         match received {
             Ok(checked) => {
+                // `btrfs receive` writes through the page cache: the cut's
+                // data must be on disk before any receipt can name it.
+                sync_filesystem(&self.path(namespace, app, volume, name)?)?;
                 sync_dir(&dir)?;
                 if let Some(parent) = dir.parent() {
                     sync_dir(parent)?;
@@ -646,13 +831,24 @@ impl HeldCuts {
     }
 }
 
+/// The argv of `btrfs receive` into `dir`, confined to it with `--chroot`:
+/// a stream from the home can name paths, and must not write outside the
+/// cut's own directory.
+pub fn receive_args(dir: &Path) -> Vec<String> {
+    vec![
+        "receive".to_string(),
+        "--chroot".to_string(),
+        dir.to_string_lossy().into_owned(),
+    ]
+}
+
 /// Run `btrfs receive` into `dir`, feeding it the deframed `stream`, and
 /// check the stream once it ends. The receive is killed if the stream fails
-/// part-way.
+/// part-way. When the receive itself gives up first (the feed then fails
+/// with a broken pipe), its own error is the one reported.
 fn receive_into(dir: &Path, stream: impl Read) -> Result<super::frame::Checked, CopyError> {
     let mut child = Command::new("btrfs")
-        .arg("receive")
-        .arg(dir)
+        .args(receive_args(dir))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -665,21 +861,21 @@ fn receive_into(dir: &Path, stream: impl Read) -> Result<super::frame::Checked, 
             .map(|()| drop(stdin)),
         None => Err(io::Error::other("btrfs receive has no stdin")),
     };
+    let receive_gave_up = matches!(&fed, Err(error) if error.kind() == io::ErrorKind::BrokenPipe);
     let checked = fed
         .map_err(CopyError::from)
         .and_then(|()| Ok(deframer.finish()?));
-    if checked.is_err() {
+    if checked.is_err() && !receive_gave_up {
         let _ = child.kill();
     }
     let output = child.wait_with_output()?;
-    let checked = checked?;
-    if !output.status.success() {
+    if !output.status.success() && (checked.is_ok() || receive_gave_up) {
         return Err(CopyError::Btrfs(format!(
             "btrfs receive failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    Ok(checked)
+    checked
 }
 
 #[cfg(test)]
@@ -692,11 +888,8 @@ pub(crate) mod tests {
 
     #[test]
     fn cut_names_read_back_and_refuse_anything_else() {
-        assert_eq!(cut_name(3, 1_700_000_000_000), "g3-1700000000000");
-        assert_eq!(
-            parse_cut_name("g3-1700000000000"),
-            Some((3, 1_700_000_000_000))
-        );
+        assert_eq!(cut_name(3, 12), "g3-12");
+        assert_eq!(parse_cut_name("g3-12"), Some((3, 12)));
         for bad in [
             "", "g", "g-1", "g1-", "3-1", "g1-x", "g01-2", "g1-2/..", "../g1-2", "g1-2-3",
         ] {
@@ -745,6 +938,80 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_nearly_full_filesystem_takes_and_receives_no_cut() {
+        let gib = 1u64 << 30;
+        assert!(floor_refusal(4 * gib, 100 * gib).is_some());
+        assert_eq!(floor_refusal(6 * gib, 100 * gib), None);
+        // The reserve is capped on a large disk.
+        assert_eq!(floor_refusal(11 * gib, 1000 * gib), None);
+        assert!(floor_refusal(9 * gib, 1000 * gib).is_some());
+        let refusal = floor_refusal(gib, 100 * gib).unwrap();
+        assert!(refusal.contains("1024 MiB free"), "{refusal}");
+    }
+
+    /// Review of #3268: a standby retrying a copy gets the cut it was
+    /// sent before, while it's recent, rather than a new one each time.
+    #[test]
+    fn a_retry_reuses_the_newest_unrecorded_whole_cut() {
+        let root = tempfile::tempdir().unwrap();
+        let cuts = HomeCuts::new(root.path());
+        let volumes = vec!["/data".to_string()];
+        for name in ["g1-1", "g1-2"] {
+            std::fs::create_dir_all(cuts.path("default", "db", "/data", name).unwrap()).unwrap();
+        }
+        // Not marked taken (a cut that failed part-way): never reused.
+        assert_eq!(
+            cuts.reusable("default", "db", &volumes, 1, Some(1), 0),
+            None
+        );
+        cuts.mark_taken("default", "db", "g1-2", 5_000).unwrap();
+        assert_eq!(
+            cuts.reusable("default", "db", &volumes, 1, Some(1), 4_000),
+            Some(TakenCut {
+                name: "g1-2".into(),
+                taken_at_unix_ms: 5_000
+            })
+        );
+        // Recorded already, too old, or another generation: not reused.
+        assert_eq!(
+            cuts.reusable("default", "db", &volumes, 1, Some(2), 0),
+            None
+        );
+        assert_eq!(
+            cuts.reusable("default", "db", &volumes, 1, Some(1), 6_000),
+            None
+        );
+        assert_eq!(cuts.reusable("default", "db", &volumes, 2, None, 0), None);
+        // The prune takes its mark with it.
+        cuts.prune("default", "db", &volumes, Some("g1-1")).unwrap();
+        cuts.prune("default", "db", &volumes, Some("g1-9")).unwrap();
+        assert!(!cuts.taken_path("default", "db", "g1-2").unwrap().exists());
+    }
+
+    #[test]
+    fn the_received_copies_are_root_s_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let held = HeldCuts::new(root.path());
+        // No `btrfs` on the test machine, or no stream: the receive fails,
+        // but only after the directory is closed.
+        let _ = held.receive("default", "db", "/data", "g1-1", &b""[..]);
+        let mode = std::fs::metadata(root.path().join(HELD_DIR))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn a_receive_is_confined_to_its_cut_directory() {
+        assert_eq!(
+            receive_args(Path::new("/v/.standby/default/db/data/g1-1")),
+            ["receive", "--chroot", "/v/.standby/default/db/data/g1-1"]
+        );
+    }
+
+    #[test]
     fn paths_refuse_names_that_could_leave_their_directory() {
         let cuts = HomeCuts::new("/v");
         assert!(cuts.path("default", "db", "/data", "../x").is_err());
@@ -773,7 +1040,7 @@ pub(crate) mod tests {
         assert_eq!(args, vec!["send".to_string(), cut.display().to_string()]);
         assert!(matches!(
             cuts.send_args("default", "db", "/data", "g1-2", Some("g1-1")),
-            Err(CopyError::Missing(_))
+            Err(CopyError::MissingParent(_))
         ));
         let parent = cuts.path("default", "db", "/data", "g1-1").unwrap();
         std::fs::create_dir_all(&parent).unwrap();
@@ -892,7 +1159,8 @@ pub(crate) mod tests {
             name: name.to_string(),
             generation,
             sequence,
-            taken_at_unix_ms: sequence,
+            // A test's cuts are a second apart; the clock is only shown.
+            taken_at_unix_ms: sequence * 1000,
             epoch: 0,
             home: "home".into(),
             volumes: vec![ReceivedVolume {
