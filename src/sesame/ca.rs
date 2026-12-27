@@ -175,7 +175,7 @@ fn intermediate_role_name(role: CaRole) -> Result<&'static str, CaError> {
 }
 
 /// The HKDF info an intermediate's wrapped private key is bound to.
-fn intermediate_wrap_info(role: CaRole) -> Result<String, CaError> {
+pub(crate) fn intermediate_wrap_info(role: CaRole) -> Result<String, CaError> {
     Ok(format!(
         "reliaburger-{}-ca-wrap-v1",
         intermediate_role_name(role)?.to_lowercase()
@@ -323,7 +323,7 @@ pub fn ca_signing_material(
         .private_key_wrapped
         .as_ref()
         .ok_or_else(|| CaError::KeyGenFailed("CA private key not stored on this node".into()))?;
-    let key_der = crypto::unwrap_key(wrapping_ikm, wrapped)
+    let key_der = crypto::unwrap_key(wrapping_ikm, wrapped, &intermediate_wrap_info(ca.role)?)
         .map_err(|e| CaError::KeyGenFailed(format!("unwrap CA key: {e}")))?;
     let key_der = rustls::pki_types::PrivateKeyDer::try_from(key_der)
         .map_err(|e| CaError::KeyGenFailed(format!("invalid CA key DER: {e}")))?;
@@ -1044,7 +1044,12 @@ mod tests {
         .unwrap();
 
         let wrapped = node_ca.ca.private_key_wrapped.as_ref().unwrap();
-        let unwrapped = crypto::unwrap_key(wrapping_ikm, wrapped).unwrap();
+        let unwrapped = crypto::unwrap_key(
+            wrapping_ikm,
+            wrapped,
+            &intermediate_wrap_info(CaRole::Node).unwrap(),
+        )
+        .unwrap();
         assert_eq!(unwrapped, node_ca.private_key_der);
     }
 

@@ -155,6 +155,7 @@ pub(super) async fn move_request_handler(
         ),
         at_unix_ms: now_unix_ms(),
         council_id: format!("{:032x}", rand::random::<u128>()),
+        restore: None,
     };
     match council
         .write(crate::council::RaftRequest::Move(Box::new(change)))
@@ -178,6 +179,282 @@ pub(super) async fn move_request_handler(
         Err(error) => refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("could not record the move: {error}"),
+        ),
+    }
+}
+
+/// What the council says about an app a restore names (#2115), read from
+/// desired state alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RestoreSubject {
+    /// The replica the restore hands its volumes to.
+    replica: Replica,
+    /// Where its volumes live now: its placement, or with none the node it
+    /// last ran on; `None` for an app that never ran on this cluster.
+    home: Option<crate::meat::NodeId>,
+    /// Whether it's placed somewhere (and not stopped).
+    placed: bool,
+    /// Whether it's stopped.
+    stopped: bool,
+    /// The archives, each with the size the spec gives its volume now.
+    archives: Vec<crate::moves::RestoreArchive>,
+}
+
+/// Read what a restore needs of its app. The council admits the request;
+/// this only finds the replica and its home, and refuses an app it can't
+/// read.
+fn restore_subject(
+    desired: &crate::council::types::DesiredState,
+    command: &crate::moves::RestoreCommand,
+) -> Result<RestoreSubject, String> {
+    let app = crate::meat::types::AppId::new(&command.app, &command.namespace);
+    let spec = desired
+        .apps
+        .get(&app)
+        .ok_or_else(|| format!("app {app} doesn't exist; apply it first, stopped if you like"))?;
+    let placement = desired
+        .scheduling
+        .get(&app)
+        .and_then(|placements| placements.first())
+        .cloned();
+    let stopped = desired.stopped_apps.contains(&app);
+    let home = placement
+        .as_ref()
+        .map(|placement| placement.node_id.clone())
+        .or_else(|| {
+            crate::cluster::orchestrate::volume_homes(desired, &app, spec)
+                .into_iter()
+                .next()
+        });
+    let size_of = |volume: &str| {
+        spec.volumes
+            .iter()
+            .find(|declared| {
+                declared.source.is_none() && declared.path == std::path::Path::new(volume)
+            })
+            .and_then(|declared| declared.size.as_deref())
+            .and_then(|size| crate::grill::volume::parse_volume_size(size).ok())
+    };
+    let archives = command
+        .archives
+        .iter()
+        .map(|choice| crate::moves::RestoreArchive {
+            volume: choice.volume.clone(),
+            manifest: choice.manifest.clone(),
+            size_bytes: size_of(&choice.volume),
+        })
+        .collect();
+    let placed = placement.is_some();
+    Ok(RestoreSubject {
+        replica: Replica {
+            app,
+            ordinal: placement.map_or(0, |placement| placement.ordinal),
+        },
+        home,
+        placed: !stopped && placed,
+        stopped,
+        archives,
+    })
+}
+
+/// The nodes a restore could go to when the operator names none, best
+/// first: live members, not cordoned or retired, with the fewest
+/// placements, then by name.
+fn restore_candidates(
+    desired: &crate::council::types::DesiredState,
+    members: &[crate::meat::NodeId],
+) -> Vec<crate::meat::NodeId> {
+    let placements_on = |node: &crate::meat::NodeId| {
+        desired
+            .scheduling
+            .values()
+            .flatten()
+            .filter(|placement| &placement.node_id == node)
+            .count()
+    };
+    let mut candidates: Vec<_> = members
+        .iter()
+        .filter(|node| {
+            !desired.cordons.is_cordoned(&node.0)
+                && !desired
+                    .security_state
+                    .crl
+                    .retired_nodes
+                    .contains_key(&node.0)
+        })
+        .cloned()
+        .collect();
+    candidates.sort_by(|a, b| placements_on(a).cmp(&placements_on(b)).then(a.cmp(b)));
+    candidates.dedup();
+    candidates
+}
+
+/// `POST /v1/moves/restore` — restore an app's volumes from archives in an
+/// object store onto a node, as a cold move whose source is the archive
+/// (admin only, #2115). Refused while the app runs on a live node: stop it
+/// first.
+pub(super) async fn restore_request_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    State(state): State<ApiState>,
+    directory: Option<axum::Extension<LeaderDirectory>>,
+    capacity: Option<axum::Extension<crate::cluster::capacity::CapacityAdmission>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if let Err(response) = authorize_cluster_admin(&state, auth.as_deref()).await {
+        return response;
+    }
+    let command: crate::moves::RestoreCommand = match serde_json::from_str(&body) {
+        Ok(command) => command,
+        Err(error) => {
+            return refuse(StatusCode::BAD_REQUEST, format!("invalid restore: {error}"));
+        }
+    };
+    let Some(council) = &state.council else {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "restores need a cluster; this node is standalone",
+        );
+    };
+    if let Some(forwarded) = super::upgrade::forward_upgrade_to_leader(
+        &state,
+        council,
+        directory.as_deref(),
+        "/v1/moves/restore",
+        &headers,
+        &body,
+    )
+    .await
+    {
+        return forwarded;
+    }
+    let subject = match council
+        .read_desired(|desired| restore_subject(desired, &command))
+        .await
+    {
+        Ok(subject) => subject,
+        Err(reason) => return refuse(StatusCode::CONFLICT, reason),
+    };
+    // The plan's rule: never while the app runs, unless its home is dead,
+    // when the archive is the copy left (#2115).
+    if subject.placed
+        && let Some(home) = &subject.home
+        && is_member(&state, home).await
+    {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "app {} runs on {home}, which is alive; stop it first (`relish stop {} -n {}`), \
+                 so nothing writes to the volume the restore replaces",
+                subject.replica.app, command.app, command.namespace
+            ),
+        );
+    }
+    let fits = async |target: &crate::meat::NodeId| match &capacity {
+        Some(capacity) => capacity.move_fit(&subject.replica.app, target).await,
+        None => Ok(()),
+    };
+    let target = match &command.to {
+        Some(to) => {
+            let target = crate::meat::NodeId(to.clone());
+            if !is_member(&state, &target).await {
+                return refuse(
+                    StatusCode::CONFLICT,
+                    format!("node {target} isn't a live member of this cluster"),
+                );
+            }
+            if let Err(error) = fits(&target).await {
+                return refuse(StatusCode::CONFLICT, error.to_string());
+            }
+            target
+        }
+        None => {
+            let members: Vec<crate::meat::NodeId> = match &state.membership {
+                Some(membership) => membership
+                    .read()
+                    .await
+                    .iter()
+                    .map(|member| member.node_id.clone())
+                    .collect(),
+                None => Vec::new(),
+            };
+            let candidates = council
+                .read_desired(|desired| restore_candidates(desired, &members))
+                .await;
+            let mut chosen = None;
+            let mut unfit = Vec::new();
+            for candidate in candidates {
+                match fits(&candidate).await {
+                    Ok(()) => {
+                        chosen = Some(candidate);
+                        break;
+                    }
+                    Err(error) => unfit.push(error.to_string()),
+                }
+            }
+            match chosen {
+                Some(target) => target,
+                None => {
+                    return refuse(
+                        StatusCode::CONFLICT,
+                        format!(
+                            "no node can take app {}: {}; name one with --to",
+                            subject.replica.app,
+                            if unfit.is_empty() {
+                                "no live member is uncordoned".to_string()
+                            } else {
+                                unfit.join("; ")
+                            }
+                        ),
+                    );
+                }
+            }
+        }
+    };
+    let requested_by = auth
+        .as_deref()
+        .map_or_else(|| "operator".to_string(), |auth| auth.token_name.clone());
+    let change = MoveChange::Request {
+        replica: subject.replica.clone(),
+        // An app that never ran here has no home: the restore's source is
+        // its target, as for a restore in place.
+        source: subject.home.clone().unwrap_or_else(|| target.clone()),
+        target,
+        mode: crate::moves::MoveMode::Restore,
+        requested_by,
+        cause: MoveCause::Operator,
+        // A restore reads from the object store, not from a node.
+        transport: crate::moves::VolumeTransport::NodeCertificates,
+        at_unix_ms: now_unix_ms(),
+        council_id: format!("{:032x}", rand::random::<u128>()),
+        restore: Some(crate::moves::RestoreSource {
+            from: command.from.clone(),
+            archives: subject.archives,
+            failure: None,
+        }),
+    };
+    match council
+        .write(crate::council::RaftRequest::Move(Box::new(change)))
+        .await
+    {
+        Ok(crate::council::CouncilResponse::Refused { reason }) => {
+            refuse(StatusCode::CONFLICT, reason)
+        }
+        Ok(_) => {
+            let record = council
+                .read_desired(|desired| desired.moves.live_for(&subject.replica).cloned())
+                .await;
+            match record {
+                Some(record) => Json(record).into_response(),
+                None => refuse(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the restore was committed but isn't in flight any more; see `relish move status`",
+                ),
+            }
+        }
+        Err(error) => refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("could not record the restore: {error}"),
         ),
     }
 }
@@ -831,5 +1108,82 @@ mod tests {
             council.desired_state().await.moves.records.is_empty(),
             "nothing reached the council"
         );
+    }
+
+    /// #2115: `POST /v1/moves/restore` refuses while the app runs on a
+    /// live home, and once it's stopped records a restore whose archives
+    /// carry the size the spec gives each volume now. With no target named
+    /// and no live member to choose, it says so.
+    #[tokio::test]
+    async fn a_restore_is_refused_while_the_app_runs_and_recorded_once_it_is_stopped() {
+        let council = leader_council().await;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let router = super::super::router(
+            tx,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Arc::clone(&council)),
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            None,
+        );
+        let (status, body) = post(
+            &router,
+            "/v1/apply",
+            "[app.db]\nimage = 'db:v1'\n[[app.db.volumes]]\npath = '/data'\nsize = '1Gi'\n",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let db = AppId::new("db", "default");
+        let expected_log_id = council.desired_state().await.last_applied_log;
+        council
+            .write(RaftRequest::SchedulingDecisions {
+                expected_log_id,
+                decisions: vec![SchedulingDecision {
+                    app_id: db.clone(),
+                    placements: vec![Placement {
+                        node_id: NodeId::new("node-a"),
+                        resources: Resources::new(100, 0, 0),
+                        ordinal: 0,
+                    }],
+                }],
+            })
+            .await
+            .unwrap();
+        let command = r#"{"app":"db","namespace":"default","from":"file:///backups",
+            "archives":[{"volume":"/data","manifest":"default/db/node-a/data/manifests/1-x.json"}],
+            "to":"node-b"}"#;
+        let (status, body) = post(&router, "/v1/moves/restore", command).await;
+        assert_eq!(status, 409, "{body}");
+        assert!(body.contains("which is alive; stop it first"), "{body}");
+
+        council
+            .write(RaftRequest::AppStop { app_id: db.clone() })
+            .await
+            .unwrap();
+        let (status, body) = post(&router, "/v1/moves/restore", command).await;
+        assert_eq!(status, 200, "{body}");
+        let record: crate::moves::MoveRecord = serde_json::from_str(&body).unwrap();
+        assert_eq!(record.mode, crate::moves::MoveMode::Restore);
+        assert_eq!(record.source, NodeId::new("node-a"), "the old home");
+        assert_eq!(record.target, NodeId::new("node-b"));
+        let restore = record.restore.unwrap();
+        assert_eq!(restore.archives[0].size_bytes, Some(1 << 30));
+
+        let (status, body) = post(
+            &router,
+            "/v1/moves/restore",
+            r#"{"app":"db","namespace":"default","from":"file:///b","archives":[]}"#,
+        )
+        .await;
+        assert_eq!(status, 409, "{body}");
+        assert!(body.contains("no node can take app"), "{body}");
     }
 }

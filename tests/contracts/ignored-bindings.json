@@ -210,6 +210,42 @@
     "test": "grill::snapshot::tests::btrfs_restore_keeps_the_volume_quota"
   },
   {
+    "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_archive_round_trip_keeps_ownership",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_ownership"
+  },
+  {
+    "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_archive_round_trip_keeps_modes",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_modes"
+  },
+  {
+    "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_archive_round_trip_keeps_symlinks",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_symlinks"
+  },
+  {
+    "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_archive_round_trip_keeps_hardlinks",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_hardlinks"
+  },
+  {
+    "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_archive_round_trip_keeps_sparse_files",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_sparse_files"
+  },
+  {
+    "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_archive_round_trip_drops_xattrs_and_says_so",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_drops_xattrs_and_says_so"
+  },
+  {
     "source": "src/grill/snapshot.rs",
     "function": "btrfs_interrupted_snapshot_is_cleaned_up_on_restart",
     "binary": "reliaburger",
@@ -2788,5 +2824,17 @@
     "function": "a_restarted_agent_adopts_a_live_host_app_bound_to_its_namespace",
     "binary": "reliaburger::ebpf",
     "test": "a_restarted_agent_adopts_a_live_host_app_bound_to_its_namespace"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_restore_puts_an_archive_back_on_the_other_node_of_two",
+    "binary": "reliaburger::placement",
+    "test": "a_restore_puts_an_archive_back_on_the_other_node_of_two"
+  },
+  {
+    "source": "src/cluster/move_guard.rs",
+    "function": "btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes",
+    "binary": "reliaburger",
+    "test": "cluster::move_guard::tests::btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes"
   }
 ]

@@ -1681,13 +1681,21 @@ retain = 7                            # newest N kept per volume
 upload_url = "s3://backups/burger"    # optional; file:// and gs:// work too
 ```
 
-Snapshot archives upload as `.tar.gz` through `object_store`; credentials come
+Snapshot archives upload sealed (`.tar.gz.sealed`) through `object_store`; credentials come
 from each backend's standard environment variables. On non-Btrfs filesystems
 snapshots return a clear error (sized volumes fall back to loop-mounted ext4).
 A snapshot request may only name the app's own managed volumes and a custom
 name of 1–128 characters from `[A-Za-z0-9._-]` (no leading dot); anything else
 is a 400. A multi-volume snapshot shares one name, so `restore` and `delete` of
 that name take `--volume`. `retain` must be at least 1 when `interval_secs` is set.
+
+From 0.4.2 an archive comes back onto any node, Btrfs or not:
+`relish snapshot restore APP --from URL [--archive KEY] [--to NODE]` is a cold
+move whose source is the archive. Stop the app first (or its home is dead);
+the target unpacks the archive into private staging with the volume's size,
+activation switches it in, and the app starts there. `relish move status`
+follows it, and a failed archive is reported by its code (`corrupted`,
+`wrong_key`, `other_cluster`, ...).
 
 ### Apps
 

@@ -50,6 +50,10 @@ pub struct MoveOrder {
     /// Whether one of the volumes has a size the target must enforce.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sized: bool,
+    /// For a restore, the archives the target unpacks instead of pulling
+    /// the volumes from its peer (#2115).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<super::types::RestoreSource>,
 }
 
 /// The moves one node takes part in.
@@ -161,6 +165,20 @@ pub enum MoveReport {
         /// The node reporting.
         node: NodeId,
     },
+    /// The target of a restore couldn't unpack its archive, and never will
+    /// (#2115): the archive is missing, corrupted, truncated, sealed under
+    /// another key or by another cluster, or this node has no key to open
+    /// it. `code` is the archive reader's stable name for it.
+    RestoreFailed {
+        /// The move.
+        id: MoveId,
+        /// The node reporting.
+        node: NodeId,
+        /// The archive reader's code.
+        code: String,
+        /// Why, in words.
+        reason: String,
+    },
 }
 
 /// What a node posts to the leader's `POST /v1/moves/report`.
@@ -183,6 +201,7 @@ impl MoveReport {
             | MoveReport::Importing { id, .. }
             | MoveReport::Hashing { id, .. }
             | MoveReport::Refused { id, .. }
+            | MoveReport::RestoreFailed { id, .. }
             | MoveReport::Healthy { id, .. } => *id,
         }
     }
@@ -197,6 +216,7 @@ impl MoveReport {
             | MoveReport::Importing { node, .. }
             | MoveReport::Hashing { node, .. }
             | MoveReport::Refused { node, .. }
+            | MoveReport::RestoreFailed { node, .. }
             | MoveReport::Healthy { node, .. } => node,
         }
     }
@@ -491,6 +511,7 @@ mod tests {
             volumes: Vec::new(),
             peer: None,
             sized: false,
+            restore: None,
         }
     }
 

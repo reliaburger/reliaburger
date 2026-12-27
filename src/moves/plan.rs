@@ -254,6 +254,9 @@ pub struct Context<'a> {
     /// The pace of the source's hashing of the move's volumes, once this
     /// leader has heard the source report it.
     pub hashing: Option<HashingPace>,
+    /// Whether the app is stopped (`relish stop`), which a restore reads
+    /// (#2115).
+    pub app_stopped: bool,
 }
 
 /// The progress to commit for a move whose target is importing its volumes:
@@ -423,7 +426,30 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
             }
             Some(_) => {}
         }
-        if context.placed_on != Some(&record.source) {
+        let source_gone = matches!(context.source, NodeHealth::Down | NodeHealth::Retired);
+        if record.is_restore() {
+            // A restore replaces the volumes of an app nothing runs: it's
+            // stopped, or its only home is dead (#2115). Started again, or
+            // with its home back, the app may write to the copy being
+            // replaced, so the restore stops.
+            if let Some(node) = context
+                .placed_on
+                .filter(|node| !context.app_stopped && *node != &record.source)
+            {
+                return Some(cancel(format!(
+                    "{} was placed on {node} before the restore activated",
+                    record.replica
+                )));
+            }
+            if !context.app_stopped && !source_gone {
+                return Some(cancel(format!(
+                    "app {} isn't stopped and its home {} is {}; stop it and restore again",
+                    record.replica.app,
+                    record.source,
+                    context.source.describe()
+                )));
+            }
+        } else if context.placed_on != Some(&record.source) {
             return Some(cancel(format!(
                 "{} is no longer placed on {}: the app was stopped or scaled in",
                 record.replica, record.source
@@ -441,7 +467,10 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
             epoch: record.epoch,
             node: record.source.clone(),
         });
-        if matches!(context.source, NodeHealth::Down | NodeHealth::Retired) && !fenced {
+        // A restore reads nothing from its source, and a dead home is the
+        // case it exists for: the epoch activation hands the target keeps a
+        // returning home from running the replica (#2115).
+        if source_gone && !fenced && !record.is_restore() {
             return Some(cancel(format!(
                 "source {} is {} and never fenced the replica; ordinary failover takes it",
                 record.source,
@@ -459,6 +488,28 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
             });
             if let Some(reason) = refusal {
                 return Some(cancel(reason));
+            }
+            let failed = context.reports.iter().find_map(|report| match report {
+                MoveReport::RestoreFailed {
+                    id,
+                    node,
+                    code,
+                    reason,
+                } if *id == record.id && *node == record.target && record.is_restore() => {
+                    Some((code.clone(), reason.clone()))
+                }
+                _ => None,
+            });
+            if let Some((code, reason)) = failed {
+                return Some(MoveChange::RestoreFailed {
+                    id: record.id,
+                    reason: format!(
+                        "{} couldn't restore the archive ({code}): {reason}",
+                        record.target
+                    ),
+                    code,
+                    at_unix_ms: context.now_unix_ms,
+                });
             }
         }
         if let Some(pace) = too_slow(record, &context) {
@@ -568,11 +619,14 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
             node: record.target.clone(),
         })
         .then(|| advance(MovePhase::Prepared)),
-        MovePhase::Prepared => seen(MoveReport::Fenced {
+        // A restore whose home is dead has nothing to fence: the app's
+        // only copy there is what the archive replaces (#2115).
+        MovePhase::Prepared => (seen(MoveReport::Fenced {
             id: record.id,
             epoch: record.epoch,
             node: record.source.clone(),
-        })
+        }) || (record.is_restore()
+            && matches!(context.source, NodeHealth::Down | NodeHealth::Retired)))
         .then(|| advance(MovePhase::SourceFenced)),
         // A replica with no managed volume has no state to carry; one with
         // volumes waits for the target's durable, verified copy.
@@ -659,6 +713,26 @@ mod tests {
             sized_volumes: false,
             reason: None,
             stopped_in: None,
+            restore: None,
+        }
+    }
+
+    /// A restore of `web` from an archive, its home `a`, onto `b`.
+    fn restore(phase: MovePhase) -> MoveRecord {
+        MoveRecord {
+            mode: MoveMode::Restore,
+            carries_volumes: true,
+            volumes: vec!["/data".into()],
+            restore: Some(crate::moves::RestoreSource {
+                from: "file:///backups".into(),
+                archives: vec![crate::moves::RestoreArchive {
+                    volume: "/data".into(),
+                    manifest: "default/web/a/data/manifests/1-x.json".into(),
+                    size_bytes: None,
+                }],
+                failure: None,
+            }),
+            ..record(phase)
         }
     }
 
@@ -673,6 +747,7 @@ mod tests {
             now_unix_ms: now,
             import: None,
             hashing: None,
+            app_stopped: false,
         }
     }
 
@@ -690,13 +765,121 @@ mod tests {
     fn to(change: Option<MoveChange>) -> Option<MovePhase> {
         match change? {
             MoveChange::Advance { to, .. } => Some(to),
-            MoveChange::Cancel { .. } => Some(MovePhase::Cancelled),
+            MoveChange::Cancel { .. } | MoveChange::RestoreFailed { .. } => {
+                Some(MovePhase::Cancelled)
+            }
             MoveChange::RecoveryRequired { .. } => Some(MovePhase::RecoveryRequired),
             MoveChange::Resolve { .. } => Some(MovePhase::Released),
             MoveChange::Request { .. } | MoveChange::Progress { .. } | MoveChange::Alive { .. } => {
                 None
             }
         }
+    }
+
+    /// #2115: a restore of a stopped app waits for its live home to fence
+    /// the replica, as a cold move's source does, before the target
+    /// unpacks anything.
+    #[test]
+    fn a_restore_of_a_stopped_app_waits_for_its_live_home_to_fence() {
+        let none = BTreeSet::new();
+        let stopped = Context {
+            placed_on: None,
+            app_stopped: true,
+            ..context(&none, 2_000)
+        };
+        assert_eq!(to(next(&restore(MovePhase::Prepared), stopped)), None);
+        let fenced = BTreeSet::from([MoveReport::Fenced {
+            id: MoveId(1),
+            epoch: 4,
+            node: A.clone(),
+        }]);
+        let stopped = Context {
+            placed_on: None,
+            app_stopped: true,
+            ..context(&fenced, 2_000)
+        };
+        assert_eq!(
+            to(next(&restore(MovePhase::Prepared), stopped)),
+            Some(MovePhase::SourceFenced)
+        );
+    }
+
+    /// #2115: with its home dead, a restore goes on without the home's
+    /// fence, where a cold move would be cancelled: the archive is the copy
+    /// it needs, and activation's new epoch keeps the home from running the
+    /// replica if it comes back.
+    #[test]
+    fn a_restore_goes_on_without_a_dead_homes_fence() {
+        let none = BTreeSet::new();
+        let dead_home = Context {
+            source: NodeHealth::Down,
+            ..context(&none, 2_000)
+        };
+        assert_eq!(
+            to(next(&restore(MovePhase::Prepared), dead_home)),
+            Some(MovePhase::SourceFenced)
+        );
+        assert_eq!(
+            to(next(&record(MovePhase::Prepared), dead_home)),
+            Some(MovePhase::Cancelled),
+            "a cold move needs its source's fence"
+        );
+    }
+
+    /// #2115: a restore stops if the app runs again before activation: it
+    /// was started with its home alive, or placed somewhere else.
+    #[test]
+    fn a_restore_is_cancelled_when_the_app_runs_again_before_activation() {
+        let none = BTreeSet::new();
+        let started = context(&none, 2_000);
+        let change = next(&restore(MovePhase::Requested), started);
+        assert_eq!(to(change.clone()), Some(MovePhase::Cancelled));
+        assert!(
+            matches!(&change, Some(MoveChange::Cancel { reason, .. }) if reason.contains("isn't stopped")),
+            "{change:?}"
+        );
+        let elsewhere = Context {
+            placed_on: Some(&*B),
+            source: NodeHealth::Down,
+            ..context(&none, 2_000)
+        };
+        assert_eq!(
+            to(next(&restore(MovePhase::SourceFenced), elsewhere)),
+            Some(MovePhase::Cancelled)
+        );
+    }
+
+    /// #2115: a target that can't unpack the archive says why by the
+    /// reader's code, and the leader cancels the restore with that code.
+    #[test]
+    fn a_failed_archive_cancels_the_restore_with_its_code() {
+        let failed = BTreeSet::from([MoveReport::RestoreFailed {
+            id: MoveId(1),
+            node: B.clone(),
+            code: "corrupted".into(),
+            reason: "its bytes hash to 00".into(),
+        }]);
+        let stopped = Context {
+            placed_on: None,
+            app_stopped: true,
+            ..context(&failed, 2_000)
+        };
+        match next(&restore(MovePhase::SourceFenced), stopped) {
+            Some(MoveChange::RestoreFailed { code, reason, .. }) => {
+                assert_eq!(code, "corrupted");
+                assert!(reason.contains("(corrupted)"), "{reason}");
+            }
+            other => panic!("expected the restore to fail: {other:?}"),
+        }
+        let cold = MoveRecord {
+            carries_volumes: true,
+            ..record(MovePhase::SourceFenced)
+        };
+        assert_eq!(
+            to(next(&cold, context(&failed, 2_000))),
+            None,
+            "only a restore reads that report"
+        );
     }
 
     #[test]
@@ -773,6 +956,8 @@ mod tests {
                         max_unavailable: 1,
                         others_unavailable: 0,
                         step_held: false,
+                        replicas: Some(1),
+                        stopped: false,
                     };
                     moves.apply(&change, &unread).unwrap();
                 }

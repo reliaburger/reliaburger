@@ -55,7 +55,7 @@ fn now_unix_ms() -> u64 {
 
 /// One move the leader plans for: the record, the app's spec fingerprint,
 /// and where its replica is placed.
-type Planned = (MoveRecord, Option<String>, Option<NodeId>);
+type Planned = (MoveRecord, Option<String>, Option<NodeId>, bool);
 
 /// When this leader first saw each move in its current phase, and each node
 /// down.
@@ -348,12 +348,12 @@ impl Watch {
 
     fn retain(&mut self, live: &[Planned]) {
         self.imports
-            .retain(|id, _| live.iter().any(|(record, _, _)| record.id == *id));
+            .retain(|id, _| live.iter().any(|(record, _, _, _)| record.id == *id));
         self.hashes
-            .retain(|id, _| live.iter().any(|(record, _, _)| record.id == *id));
+            .retain(|id, _| live.iter().any(|(record, _, _, _)| record.id == *id));
         self.since.retain(|(id, phase), _| {
             live.iter()
-                .any(|(record, _, _)| record.id == *id && record.phase == *phase)
+                .any(|(record, _, _, _)| record.id == *id && record.phase == *phase)
         });
     }
 }
@@ -446,6 +446,15 @@ pub fn report_fits(report: &MoveReport, record: &MoveRecord) -> bool {
         MoveReport::Refused { node, reason, .. } => {
             (*node == record.source || *node == record.target) && reason.len() <= MAX_REFUSAL_BYTES
         }
+        // Only a restore's target unpacks an archive.
+        MoveReport::RestoreFailed {
+            node, code, reason, ..
+        } => {
+            record.is_restore()
+                && *node == record.target
+                && code.len() <= MAX_REFUSAL_BYTES
+                && reason.len() <= MAX_REFUSAL_BYTES
+        }
         MoveReport::Prepared { node, .. }
         | MoveReport::Started { node, .. }
         | MoveReport::Imported { node, .. }
@@ -490,12 +499,13 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
                                 .find(|placement| placement.ordinal == record.replica.ordinal)
                         })
                         .map(|placement| placement.node_id.clone());
-                    (record.clone(), fingerprint, placed_on)
+                    let stopped = desired.stopped_apps.contains(&record.replica.app);
+                    (record.clone(), fingerprint, placed_on, stopped)
                 })
                 .collect();
             let involved: BTreeSet<String> = live
                 .iter()
-                .flat_map(|(record, _, _)| [record.source.0.clone(), record.target.0.clone()])
+                .flat_map(|(record, _, _, _)| [record.source.0.clone(), record.target.0.clone()])
                 .collect();
             let cordoned: BTreeSet<String> = involved
                 .iter()
@@ -510,11 +520,14 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
             (live, cordoned, retired)
         })
         .await;
-    let records: Vec<MoveRecord> = live.iter().map(|(record, _, _)| record.clone()).collect();
+    let records: Vec<MoveRecord> = live
+        .iter()
+        .map(|(record, _, _, _)| record.clone())
+        .collect();
     clocks.retain(&live);
     let now = Instant::now();
     let mut health_of = std::collections::BTreeMap::new();
-    for (record, _, _) in &live {
+    for (record, _, _, _) in &live {
         for node in [&record.source, &record.target] {
             if health_of.contains_key(node) {
                 continue;
@@ -537,7 +550,7 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
         prune_reports(&mut reports, &records);
         clocks.observe_reports(&records, &reports, now);
         live.iter()
-            .filter_map(|(record, fingerprint, placed_on)| {
+            .filter_map(|(record, fingerprint, placed_on, stopped)| {
                 let waited_ms = clocks
                     .waited(record, now)
                     .as_millis()
@@ -555,6 +568,7 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
                         now_unix_ms: now_unix_ms(),
                         import: clocks.pace(record.id),
                         hashing: clocks.hashing(record.id, now),
+                        app_stopped: *stopped,
                     },
                 )
             })
@@ -590,6 +604,9 @@ fn describe(change: &crate::moves::MoveChange) -> String {
             format!("{id} is alive: its source's hashing kept to the floor, or has ended")
         }
         MoveChange::Cancel { id, reason, .. } => format!("{id} cancelled: {reason}"),
+        MoveChange::RestoreFailed {
+            id, code, reason, ..
+        } => format!("{id} cancelled, its archive failed ({code}): {reason}"),
         MoveChange::RecoveryRequired { id, reason, .. } => {
             format!("{id} needs recovery: {reason}")
         }
@@ -626,6 +643,7 @@ mod tests {
             sized_volumes: false,
             reason: None,
             stopped_in: None,
+            restore: None,
         }
     }
 
@@ -769,6 +787,7 @@ mod tests {
                 now_unix_ms: unix_ms,
                 import: clocks.pace(moving.id),
                 hashing: clocks.hashing(moving.id, now),
+                app_stopped: false,
             },
         )
     }
@@ -1215,6 +1234,8 @@ mod tests {
                 max_unavailable: 1,
                 others_unavailable: 0,
                 step_held: false,
+                replicas: Some(1),
+                stopped: false,
             };
             let mut moves = crate::moves::Moves::default();
             moves.records.insert(self.moving.id, self.moving.clone());

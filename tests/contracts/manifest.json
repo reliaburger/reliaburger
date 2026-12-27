@@ -4647,6 +4647,72 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_ownership",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_ownership",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_modes",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_modes",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_symlinks",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_symlinks",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_hardlinks",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_hardlinks",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_sparse_files",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_sparse_files",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_drops_xattrs_and_says_so",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_drops_xattrs_and_says_so",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-grill-snapshot-tests-btrfs_volumes_with_formerly_colliding_slugs_stay_separate",
           "binary": "reliaburger",
           "test": "grill::snapshot::tests::btrfs_volumes_with_formerly_colliding_slugs_stay_separate",
@@ -10772,6 +10838,47 @@
       "boundaries": [
         "At most one generation running, no stale replay and activation only after the source's fence are a unit property test (spike S12) over the real record, plans, node decisions and fence; the cluster test covers one move with nothing going wrong.",
         "Volume moves and a drain with --move-volumes are cluster-tested on the wired harness (plain directories, the test as the app writing to its volume); a real journaling app in runc across several Buns is a later harness."
+      ]
+    },
+    {
+      "id": "issue-2115-restore",
+      "issue": 2115,
+      "promise": "A restore puts an app's volumes back from archives in an object store onto any node, as a cold move whose source is the archive: it is refused while the app runs on a live home, the target unpacks each archive into private staging with the target's size applied, activation switches it in and moves the home, the app starts there on the archive's data, and the old home keeps its copy as a tombstone.",
+      "supported_paths": [
+        "Two-node ProcessGrill clusters wired as bun --cluster runs, restoring from a file:// store",
+        "Linux root targets whose volumes are a Btrfs subvolume with a quota, a loop-ext4 image or a plain directory"
+      ],
+      "refused_paths": [
+        "The council refuses a restore of an app with no managed volume, more than one replica, a daemon set or a host path, archives that don't name each volume once, an app running on a node other than its home, a retired or cordoned target, a rollout in flight, and a replica already moving or needing recovery; the API refuses while the app runs on a live home."
+      ],
+      "boundaries": [
+        "The archives are exported by the real snapshot export over a plain directory standing in for a Btrfs snapshot; group 1's Btrfs round trips cover the export of a real one.",
+        "Each archive reader failure is unit-tested by its code; the cluster test covers one restore with nothing going wrong."
+      ],
+      "cases": [
+        {
+          "id": "issue-2115-a_restore_puts_an_archive_back_on_the_other_node_of_two",
+          "binary": "reliaburger::placement",
+          "test": "a_restore_puts_an_archive_back_on_the_other_node_of_two",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        },
+        {
+          "id": "issue-2115-btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes",
+          "binary": "reliaburger",
+          "test": "cluster::move_guard::tests::btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/cluster/move_guard.rs"
+          ]
+        }
       ]
     },
     {

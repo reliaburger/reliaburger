@@ -5835,6 +5835,254 @@ pub async fn snapshot_list(
     Ok(())
 }
 
+/// One row of `relish snapshot list --from`: an archive in the object
+/// store, or a manifest there that can't be read, and why.
+///
+/// Every string here came from the bucket, which anyone with write access
+/// to it controls, and `list` reads manifests without a key, so nothing in
+/// a row is authenticated. In JSON each string travels as an `untrusted`
+/// object (origin `archive_manifest`), cleaned of control characters, as
+/// an agent reads a workload's logs.
+#[derive(Debug, serde::Serialize)]
+struct ArchiveListing {
+    /// The manifest's object key: what a restore names.
+    manifest: crate::relish::agent::untrusted::Untrusted,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node: Option<crate::relish::agent::untrusted::Untrusted>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    volume_path: Option<crate::relish::agent::untrusted::Untrusted>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot: Option<crate::relish::agent::untrusted::Untrusted>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cluster: Option<crate::relish::agent::untrusted::Untrusted>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    written_by: Option<crate::relish::agent::untrusted::Untrusted>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<ArchiveListingError>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct ArchiveListingError {
+    code: &'static str,
+    /// The reason, which can quote the manifest (a field name serde didn't
+    /// expect, say).
+    message: crate::relish::agent::untrusted::Untrusted,
+}
+
+fn from_bucket(text: &str) -> crate::relish::agent::untrusted::Untrusted {
+    use crate::relish::agent::untrusted::{Origin, Untrusted};
+    Untrusted::new(Origin::ArchiveManifest, [text])
+}
+
+/// An [`Untrusted`]'s cleaned text, for a table.
+fn cleaned(text: &crate::relish::agent::untrusted::Untrusted) -> String {
+    text.lines().join(" ")
+}
+
+/// List the archives an object store holds for `namespace/app`, from every
+/// node, newest first (#2115). Reads manifests only, so it needs no master
+/// key and no running cluster, as `relish council backups` doesn't.
+pub async fn snapshot_list_from(
+    app: &str,
+    namespace: &str,
+    from: &str,
+    output: OutputFormat,
+) -> Result<(), RelishError> {
+    let store = crate::grill::archive::ArchiveStore::from_url(from)
+        .map_err(|e| RelishError::Recovery(e.to_string()))?;
+    let listed = store
+        .list(namespace, app)
+        .await
+        .map_err(|e| RelishError::Recovery(cleaned(&from_bucket(&e.to_string()))))?;
+    let rows: Vec<ArchiveListing> = listed
+        .into_iter()
+        .map(|listed| match listed.manifest {
+            Ok(manifest) => ArchiveListing {
+                manifest: from_bucket(&listed.manifest_key),
+                created_at: rfc3339(
+                    manifest
+                        .created_at
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs(),
+                ),
+                node: Some(from_bucket(&manifest.node)),
+                volume_path: Some(from_bucket(&manifest.volume_path)),
+                snapshot: Some(from_bucket(&manifest.snapshot)),
+                archive_bytes: Some(manifest.archive_bytes),
+                cluster: Some(from_bucket(&manifest.cluster)),
+                written_by: Some(from_bucket(&manifest.written_by)),
+                error: None,
+            },
+            Err(e) => ArchiveListing {
+                manifest: from_bucket(&listed.manifest_key),
+                created_at: None,
+                node: None,
+                volume_path: None,
+                snapshot: None,
+                archive_bytes: None,
+                cluster: None,
+                written_by: None,
+                error: Some(ArchiveListingError {
+                    code: e.code(),
+                    message: from_bucket(&e.to_string()),
+                }),
+            },
+        })
+        .collect();
+    match output {
+        OutputFormat::Human => {}
+        OutputFormat::Json => {
+            let json = serde_json::to_string_pretty(&rows).map_err(RelishError::SerialiseJson)?;
+            println!("{json}");
+            return Ok(());
+        }
+        OutputFormat::Yaml => {
+            let yaml = yaml_serde::to_string(&rows).map_err(RelishError::SerialiseYaml)?;
+            print!("{yaml}");
+            return Ok(());
+        }
+    }
+    if rows.is_empty() {
+        println!("no archives for {namespace}/{app} at {from}");
+        return Ok(());
+    }
+    println!(
+        "{:<20} {:<12} {:<12} {:<16} {:>12}  MANIFEST",
+        "TAKEN (UTC)", "NODE", "VOLUME", "SNAPSHOT", "SIZE"
+    );
+    let text = |field: &Option<crate::relish::agent::untrusted::Untrusted>| {
+        field.as_ref().map_or("-".to_string(), cleaned)
+    };
+    for row in &rows {
+        match &row.error {
+            None => println!(
+                "{:<20} {:<12} {:<12} {:<16} {:>12}  {}",
+                row.created_at.as_deref().unwrap_or("-"),
+                text(&row.node),
+                text(&row.volume_path),
+                text(&row.snapshot),
+                row.archive_bytes.unwrap_or(0),
+                cleaned(&row.manifest),
+            ),
+            Some(error) => println!("unreadable: {}", cleaned(&error.message)),
+        }
+    }
+    Ok(())
+}
+
+/// Pick a restore's archives from what the store holds (#2115): the
+/// manifests `named` (each volume once), or with none named the newest
+/// readable archive of each volume. A named manifest that can't be read
+/// fails with the reader's code.
+pub fn choose_archives(
+    listed: Vec<crate::grill::archive::ListedArchive>,
+    named: &[String],
+) -> Result<Vec<crate::moves::RestoreChoice>, RelishError> {
+    let mut chosen: Vec<crate::moves::RestoreChoice> = Vec::new();
+    if named.is_empty() {
+        // `listed` is newest first, so the first of each volume wins.
+        for archive in listed {
+            if let Ok(manifest) = archive.manifest
+                && !chosen
+                    .iter()
+                    .any(|choice| choice.volume == manifest.volume_path)
+            {
+                chosen.push(crate::moves::RestoreChoice {
+                    volume: manifest.volume_path,
+                    manifest: archive.manifest_key,
+                });
+            }
+        }
+        if chosen.is_empty() {
+            return Err(RelishError::Recovery(
+                "the store holds no readable archive for the app; `relish snapshot list --from` \
+                 says why"
+                    .to_string(),
+            ));
+        }
+        return Ok(chosen);
+    }
+    let mut listed = listed;
+    for key in named {
+        let Some(position) = listed.iter().position(|archive| {
+            &archive.manifest_key == key || archive_key_of(archive) == Some(key)
+        }) else {
+            return Err(RelishError::InvalidArgument {
+                argument: "--archive".into(),
+                reason: format!(
+                    "the store holds no manifest {key} for this app; `relish snapshot list --from` \
+                     lists them"
+                ),
+            });
+        };
+        let archive = listed.swap_remove(position);
+        let manifest = archive.manifest.map_err(|error| {
+            RelishError::Recovery(format!("archive {key}: {}: {error}", error.code()))
+        })?;
+        if chosen
+            .iter()
+            .any(|choice| choice.volume == manifest.volume_path)
+        {
+            return Err(RelishError::InvalidArgument {
+                argument: "--archive".into(),
+                reason: format!(
+                    "two archives name volume {}; name one for each volume",
+                    manifest.volume_path
+                ),
+            });
+        }
+        chosen.push(crate::moves::RestoreChoice {
+            volume: manifest.volume_path,
+            manifest: archive.manifest_key,
+        });
+    }
+    Ok(chosen)
+}
+
+/// The archive key a listed manifest names, so `--archive` takes either.
+fn archive_key_of(archive: &crate::grill::archive::ListedArchive) -> Option<&String> {
+    archive
+        .manifest
+        .as_ref()
+        .ok()
+        .map(|manifest| &manifest.archive)
+}
+
+/// `relish snapshot restore APP --from URL [--archive KEY]... [--to NODE]`
+/// (#2115): restore the app's volumes from archives in an object store onto
+/// a node, as a cold move whose source is the archive. The app must be
+/// stopped, or its home dead. Prints the move; `relish move status` follows
+/// it.
+pub async fn snapshot_restore_from(
+    app: &str,
+    namespace: &str,
+    from: &str,
+    archives: &[String],
+    to: Option<&str>,
+    output: OutputFormat,
+) -> Result<(), RelishError> {
+    let store = crate::grill::archive::ArchiveStore::from_url(from)
+        .map_err(|e| RelishError::Recovery(format!("{}: {e}", e.code())))?;
+    let listed = store
+        .list(namespace, app)
+        .await
+        .map_err(|e| RelishError::Recovery(format!("{}: {e}", e.code())))?;
+    let command = crate::moves::RestoreCommand {
+        app: app.to_string(),
+        namespace: namespace.to_string(),
+        from: from.to_string(),
+        archives: choose_archives(listed, archives)?,
+        to: to.map(str::to_string),
+    };
+    let record = BunClient::default_local().restore_request(&command).await?;
+    print_output(&super::move_cmd::Shown(record), output)
+}
+
 /// Restore a snapshot over its live volume (stop the app first).
 /// `volume` picks between volumes that share the snapshot name.
 pub async fn snapshot_restore(
@@ -5918,6 +6166,77 @@ pub async fn snapshot_delete(
 
 #[cfg(test)]
 mod tests {
+
+    fn listed(key: &str, volume: &str) -> crate::grill::archive::ListedArchive {
+        let mut manifest = crate::grill::archive::manifest::tests::sample();
+        manifest.volume_path = volume.to_string();
+        crate::grill::archive::ListedArchive {
+            manifest_key: key.to_string(),
+            manifest: Ok(manifest),
+        }
+    }
+
+    /// #2115: with no `--archive`, a restore takes the newest readable
+    /// archive of each volume (the listing is newest first).
+    #[test]
+    fn a_restore_takes_the_newest_readable_archive_of_each_volume() {
+        let unreadable = crate::grill::archive::ListedArchive {
+            manifest_key: "m0".into(),
+            manifest: Err(crate::grill::archive::ArchiveError::ManifestMissing {
+                manifest: "m0".into(),
+            }),
+        };
+        let chosen = super::choose_archives(
+            vec![
+                unreadable,
+                listed("m1", "/data"),
+                listed("m2", "/logs"),
+                listed("m3", "/data"),
+            ],
+            &[],
+        )
+        .unwrap();
+        let picked: Vec<_> = chosen
+            .iter()
+            .map(|choice| (choice.volume.as_str(), choice.manifest.as_str()))
+            .collect();
+        assert_eq!(picked, [("/data", "m1"), ("/logs", "m2")]);
+        assert!(super::choose_archives(Vec::new(), &[]).is_err());
+    }
+
+    /// #2115: a named archive must be in the store and readable (its
+    /// reader's code says why not), and name each volume once.
+    #[test]
+    fn a_named_archive_must_be_listed_readable_and_once_per_volume() {
+        let chosen = super::choose_archives(
+            vec![listed("m1", "/data"), listed("m3", "/data")],
+            &["m3".into()],
+        )
+        .unwrap();
+        assert_eq!(chosen[0].manifest, "m3");
+        let missing = super::choose_archives(vec![listed("m1", "/data")], &["nope".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("no manifest nope"), "{missing}");
+        let twice = super::choose_archives(
+            vec![listed("m1", "/data"), listed("m3", "/data")],
+            &["m1".into(), "m3".into()],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(twice.contains("two archives name volume /data"), "{twice}");
+        let unreadable = crate::grill::archive::ListedArchive {
+            manifest_key: "m9".into(),
+            manifest: Err(crate::grill::archive::ArchiveError::Manifest {
+                manifest: "m9".into(),
+                problem: crate::grill::archive::ManifestProblem::BeforeSealing,
+            }),
+        };
+        let error = super::choose_archives(vec![unreadable], &["m9".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("manifest_unreadable"), "{error}");
+    }
 
     /// #1667: what `relish acme` prints, without keys or roots.
     #[test]

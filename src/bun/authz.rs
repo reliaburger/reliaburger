@@ -314,6 +314,7 @@ pub const ROUTE_MATRIX: &[Route] = &[
     // node's own, under its service identity.
     route(Get, "/v1/moves", AnyToken),
     gated(Post, "/v1/moves", Admin, Cluster(ADMIN)),
+    gated(Post, "/v1/moves/restore", Admin, Cluster(ADMIN)),
     gated(Post, "/v1/moves/{id}/cancel", Admin, Cluster(ADMIN)),
     gated(Post, "/v1/moves/{id}/resolve", Admin, Cluster(ADMIN)),
     route(Post, "/v1/moves/report", System),
