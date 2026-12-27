@@ -28,6 +28,7 @@ Not released yet: this is what the train carries.
 
 ### Changed
 
+- Bun logs a Raft log append that takes a second or more, `raft: appending 1 log entry took 12345 ms`, so a council write that times out with "outcome unknown" shows whether a slow fsync held it ([#3296](https://github.com/reliaburger/reliaburger/issues/3296)).
 - The timeline's drain start counts the replicas it found as `N replicas to move or wait`: it's written before the scheduler has said which of them no other node can take, and the `placement.drain_waiting` decision after it names those ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
 
 ### Fixed
