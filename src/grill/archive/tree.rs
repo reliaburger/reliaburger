@@ -511,6 +511,11 @@ mod tests {
             header.set_entry_type(*kind);
             header.set_size(data.len() as u64);
             header.set_mode(0o644);
+            // Owned by whoever runs the test, so a refusal is the entry's
+            // own and never a root run failing to read an empty uid.
+            header.set_uid(u64::from(nix::unistd::geteuid().as_raw()));
+            header.set_gid(u64::from(nix::unistd::getegid().as_raw()));
+            header.set_mtime(1_700_000_000);
             let name = &mut header.as_gnu_mut().unwrap().name;
             name[..path.len()].copy_from_slice(path.as_bytes());
             if let Some(target) = target {
@@ -608,10 +613,14 @@ mod tests {
         header.set_entry_type(tar::EntryType::Symlink);
         header.set_size(0);
         header.set_mode(0o777);
+        header.set_uid(u64::from(nix::unistd::geteuid().as_raw()));
+        header.set_gid(u64::from(nix::unistd::getegid().as_raw()));
         builder.append_link(&mut header, "escape", "/").unwrap();
         let mut header = tar::Header::new_gnu();
         header.set_size(1);
         header.set_mode(0o644);
+        header.set_uid(u64::from(nix::unistd::geteuid().as_raw()));
+        header.set_gid(u64::from(nix::unistd::getegid().as_raw()));
         builder
             .append_data(&mut header, "escape/planted", &b"x"[..])
             .unwrap();
