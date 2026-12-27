@@ -90,15 +90,30 @@ impl fmt::Display for Replica {
     }
 }
 
-/// What a move preserves. Only cold moves exist: the replica stops on the
-/// source and starts fresh on the target, carrying its managed volumes.
-/// Checkpoint and live moves are Later (#658, 0.4.6).
+/// What a move preserves. A cold move stops the replica on the source and
+/// starts it fresh on the target, carrying its managed volumes; a failover
+/// starts it on its standby from the standby's newest cut, with the source
+/// gone. Checkpoint and live moves are Later (#658, 0.4.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum MoveMode {
     /// Stop, carry managed data, start.
     #[default]
     Cold,
+    /// The source is dead (or an operator says it's off): start from the
+    /// standby's cut (#2114). Written only by the council's failover entry
+    /// ([`crate::standby::failover`]), already activated.
+    Failover,
+}
+
+impl MoveMode {
+    /// The word `relish move status` prints.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MoveMode::Cold => "cold",
+            MoveMode::Failover => "failover",
+        }
+    }
 }
 
 /// Where a move stands.
@@ -271,6 +286,53 @@ pub struct MoveRecord {
     /// The phase it was in when it was cancelled or needed recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_in: Option<MovePhase>,
+    /// What a failover started from, and what it lost: only for
+    /// [`MoveMode::Failover`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover: Option<FailoverFacts>,
+}
+
+/// What a failover started the replica from, and how much it lost (#2114):
+/// the promise the app's `max_loss` made, kept or not, in numbers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailoverFacts {
+    /// The standby's cut the target started from.
+    pub cut: crate::standby::StandbyCut,
+    /// The standby assignment's generation it was recorded for.
+    pub generation: u64,
+    /// Whether the leader decided it (the home dead and silent), or an
+    /// operator did (`relish volumes failover`).
+    pub automatic: bool,
+    /// The app's window when it failed over, in milliseconds.
+    pub max_loss_ms: u64,
+    /// How old the cut was when the failover activated, in milliseconds:
+    /// the writes the home took after the cut, up to this long's worth, are
+    /// on the old home's copy and not on the new one. Both ends are leader
+    /// wall clocks: the failover's leader's now, and the cut's time, which
+    /// the leader that recorded it clamped to its own clock. Two leaders'
+    /// clocks, kept close by NTP; it's an estimate shown to people, and no
+    /// decision rests on it. If the new home activated a newer cut than
+    /// this one (the named one pruned), it lost less: this is the bound.
+    pub cut_age_ms: u64,
+    /// The most the failover lost, in milliseconds: from the cut to the
+    /// home's last contact with the leader, both on the leader's clock
+    /// (the cut's time clamped to the leader that recorded it). The time
+    /// spent waiting for the home to be called dead isn't in it: nothing
+    /// was written then. Judged against `max_loss_ms`.
+    #[serde(default)]
+    pub loss_bound_ms: u64,
+    /// How long this leader had seen the home dead when it decided, in
+    /// milliseconds; `None` for an operator's failover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_dead_for_ms: Option<u64>,
+}
+
+impl FailoverFacts {
+    /// Whether the cut was older than the app's window: the failover lost
+    /// more than the app said it accepts.
+    pub fn over_window(&self) -> bool {
+        self.loss_bound_ms > self.max_loss_ms
+    }
 }
 
 impl MoveRecord {
@@ -317,6 +379,12 @@ pub enum MoveCause {
     Drain {
         /// The node being drained.
         node: String,
+    },
+    /// A failover of the replica onto its standby (#2114), decided by the
+    /// leader or asked for by `requested_by` with `relish volumes failover`.
+    Failover {
+        /// The leader decided it.
+        automatic: bool,
     },
 }
 
@@ -639,12 +707,82 @@ pub struct Moves {
     /// one's fence (#3099).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub council_id: Option<String>,
+    /// The epoch the latest failover of each replica handed it to its new
+    /// home at (#2114). The leader refuses a writer lease asked at an
+    /// earlier epoch as `FailedOver`, which kills the old home's copy at
+    /// once. Kept for good, unlike the move records, which go after
+    /// [`FINISHED_MOVES_KEPT`].
+    #[serde(
+        default,
+        with = "epoch_entries",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub failed_over: BTreeMap<Replica, u64>,
 }
 
 impl Moves {
     /// A replica's ownership epoch.
     pub fn epoch(&self, replica: &Replica) -> u64 {
         self.epochs.get(replica).copied().unwrap_or(0)
+    }
+
+    /// The epoch the latest failover of `replica` handed it on at, if one
+    /// has.
+    pub fn failed_over_at(&self, replica: &Replica) -> Option<u64> {
+        self.failed_over.get(replica).copied()
+    }
+
+    /// Record a failover of `replica` from `source` at its current epoch
+    /// `epoch` to `target`, already activated: the record starts at
+    /// [`MovePhase::ActivationAuthorised`], the replica moves to
+    /// `epoch + 1`, and [`Moves::failed_over_at`] says so. The caller has
+    /// checked the failover against the standby record and the placement;
+    /// this only writes it. Returns the move's id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_failover(
+        &mut self,
+        replica: &Replica,
+        source: &NodeId,
+        target: &NodeId,
+        epoch: u64,
+        spec_fingerprint: String,
+        volumes: Vec<String>,
+        sized_volumes: bool,
+        requested_by: &str,
+        facts: FailoverFacts,
+        at_unix_ms: u64,
+    ) -> MoveId {
+        self.last_id += 1;
+        let id = MoveId(self.last_id);
+        let automatic = facts.automatic;
+        self.records.insert(
+            id,
+            MoveRecord {
+                id,
+                replica: replica.clone(),
+                source: source.clone(),
+                target: target.clone(),
+                mode: MoveMode::Failover,
+                epoch,
+                spec_fingerprint,
+                phase: MovePhase::ActivationAuthorised,
+                carries_volumes: true,
+                volumes,
+                sized_volumes,
+                requested_by: requested_by.to_string(),
+                cause: MoveCause::Failover { automatic },
+                requested_at_unix_ms: at_unix_ms,
+                changed_at_unix_ms: at_unix_ms,
+                imported_bytes: 0,
+                reason: None,
+                stopped_in: None,
+                failover: Some(facts),
+            },
+        );
+        self.epochs.insert(replica.clone(), epoch + 1);
+        self.failed_over.insert(replica.clone(), epoch + 1);
+        self.forget_finished();
+        id
     }
 
     /// The moves in flight.
@@ -734,6 +872,7 @@ impl Moves {
                         imported_bytes: 0,
                         reason: None,
                         stopped_in: None,
+                        failover: None,
                     },
                 );
                 Ok(Applied::Recorded(id))
@@ -1032,8 +1171,12 @@ impl Moves {
                 )
             })
             .filter(|record| {
-                !(record.phase == MovePhase::Released
-                    && record.carries_volumes
+                // A failover's record stays while it's the replica's latest
+                // move, however it ended: its old home hears of it from
+                // this record, and keeps its diverged copy aside (#2114).
+                let kept_while_latest = record.mode == MoveMode::Failover
+                    || (record.phase == MovePhase::Released && record.carries_volumes);
+                !(kept_while_latest
                     && self
                         .latest_for(&record.replica)
                         .is_some_and(|latest| latest.id == record.id))
@@ -1044,6 +1187,28 @@ impl Moves {
         for id in finished.into_iter().take(excess) {
             self.records.remove(&id);
         }
+    }
+}
+
+/// An admission for changes that read none (every change but a
+/// request), for tests elsewhere in the crate.
+#[cfg(test)]
+pub(crate) fn tests_admission() -> Admission {
+    Admission {
+        placed_on: None,
+        spec_fingerprint: None,
+        managed_volumes: false,
+        volume_sharers: false,
+        volumes: Vec::new(),
+        sized_volumes: false,
+        host_paths: false,
+        daemon_set: false,
+        target_retired: false,
+        target_cordoned: false,
+        rollout_in_flight: false,
+        max_unavailable: 1,
+        others_unavailable: 0,
+        step_held: false,
     }
 }
 

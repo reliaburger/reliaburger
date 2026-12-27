@@ -41,6 +41,12 @@ pub struct StandbyOrder {
     /// The newest cut the leader has recorded for this generation: the next
     /// incremental send's parent, which neither side may prune.
     pub last_cut: Option<StandbyCut>,
+    /// A cut of an earlier generation both nodes hold, which the first send
+    /// of this one may go against instead of a full seed: after a failover,
+    /// the cut it activated, which the old home (now the standby) took
+    /// itself and the new home received ([`crate::standby::failover`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<StandbyCut>,
     /// The name of the app's newest whole cut of any generation, when this
     /// order's standby holds it: the copy a failover would use, which the
     /// standby's prune keeps whatever generation it's of.
@@ -113,6 +119,7 @@ pub fn node_view(state: &crate::council::types::DesiredState, node: &NodeId) -> 
                     .map(|volume| volume.path.display().to_string())
                     .collect(),
                 last_cut: record.last_cut.clone(),
+                base: record.base.clone(),
                 keep_cut,
                 held_back,
             })

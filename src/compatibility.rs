@@ -612,6 +612,18 @@ pub struct Compatibility {
 /// workload owner's record and a runc intent keep on disk. A 0.4.1 leader
 /// has no such route; a 0.4.1 owner reads no such flag and would run a
 /// protected workload unfenced. Both sit under this release's bump.
+/// An app with a standby only where its lease holds (#3284): the
+/// postcard-encoded `NodeCapabilityReport` gains `writer_lease` in
+/// `NodeCapabilities`, and the stored `UnplacedReason` gains
+/// `NoWriterLease`, in council state and in every answer that carries an
+/// `Unschedulable`. A 0.4.1 leader can't decode a 0.4.2 node's capability
+/// report, and a 0.4.1 `relish` can't read the new reason; both sit under
+/// this release's bump.
+/// A recovered council holds writer-lease grants (#3285): council state
+/// gains `recovered_council` (left out when empty), the Raft log gains
+/// `RaftRequest::RecoveryGrantHoldServed`, and `WriterRefusal` gains
+/// `RecoveryHold` in the renewal's answer. A 0.4.1 node can't apply the
+/// new entry or read the new refusal; both sit under this release's bump.
 /// A drain started again keeps its cordon mark (#3206): no field changes,
 /// but the state machine stores another value. After `DrainStart` on a
 /// node the same setter is already draining, the node's drain mark keeps
@@ -653,6 +665,17 @@ pub struct Compatibility {
 /// in the desired-apps answer, with its `seeding_for_secs` and
 /// `new_volume`, left out when unset. The release's bumps keep older nodes
 /// out; an older `relish` ignores the fields it doesn't know.
+/// Failover (#2114): `RaftRequest::Failover` (`FailoverChange`), the
+/// leader's entry that fails a replica over onto its standby; `MoveMode`
+/// gains `failover`, `MoveCause` gains `failover`, and `MoveRecord` keeps a
+/// failover's `FailoverFacts` (left out when unset); `Moves::failed_over`,
+/// defaulted and left out when empty; `StandbySpec::failover` (`"auto"`, the
+/// default and left out, or `"manual"`) in every stored spec (state). In
+/// the placement poll, `MoveOrder::failover_cut` and `StandbyOrder::base`,
+/// left out when unset (protocol); a new admin route,
+/// `POST /v1/volumes/failover`. On the new home's disk a failover's receipt
+/// beside the volume names `standby-cut:<cut>` where a move's names a
+/// manifest digest. All under this release's 66/82 bumps.
 /// The volume's identity (#2114, review of #3288):
 /// `StandbyRecord::last_whole_cut` and `StandbyCut::volume_ids`, both
 /// required, in council state and its Raft entries (state); `volume_ids` in

@@ -1938,6 +1938,7 @@ mod tests {
             imported_bytes: 0,
             reason: None,
             stopped_in: None,
+            failover: None,
         }
     }
 

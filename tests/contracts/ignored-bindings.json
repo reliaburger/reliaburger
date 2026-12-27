@@ -204,6 +204,24 @@
     "test": "grill::runc::tests::runc_container_that_ignores_its_stop_is_killed_before_its_lease_runs_out"
   },
   {
+    "source": "src/grill/runc.rs",
+    "function": "runc_container_under_a_writer_lease_dies_with_its_owner",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_container_under_a_writer_lease_dies_with_its_owner"
+  },
+  {
+    "source": "src/grill/runc.rs",
+    "function": "runc_container_keeps_its_fence_when_its_guardian_dies",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_container_keeps_its_fence_when_its_guardian_dies"
+  },
+  {
+    "source": "src/grill/runc.rs",
+    "function": "runc_container_dies_when_its_owners_cgroup_is_killed",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_container_dies_when_its_owners_cgroup_is_killed"
+  },
+  {
     "source": "src/grill/snapshot.rs",
     "function": "btrfs_snapshot_restore_recovers_corrupted_data",
     "binary": "reliaburger",
@@ -2836,6 +2854,12 @@
     "function": "btrfs_standby_seeds_then_sends_increments_and_survives_bad_streams",
     "binary": "reliaburger",
     "test": "standby::copy::tests::btrfs_standby_seeds_then_sends_increments_and_survives_bad_streams"
+  },
+  {
+    "source": "src/standby/activate.rs",
+    "function": "btrfs_failover_activates_the_received_cut_and_sends_back_against_it",
+    "binary": "reliaburger",
+    "test": "standby::activate::tests::btrfs_failover_activates_the_received_cut_and_sends_back_against_it"
   },
   {
     "source": "src/standby/copy.rs",

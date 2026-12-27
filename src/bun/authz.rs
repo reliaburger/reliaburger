@@ -387,6 +387,9 @@ pub const ROUTE_MATRIX: &[Route] = &[
     // removing one of an app's volumes destroys its data the way a delete
     // or a restore does, so it needs what they need.
     route(Get, "/v1/volumes", AnyToken),
+    // A failover by hand (#2114) moves an app's home on the operator's
+    // word that the old one is off, as a move does.
+    gated(Post, "/v1/volumes/failover", Admin, Cluster(ADMIN)),
     gated(
         Delete,
         "/v1/volumes/{namespace}/{app}",

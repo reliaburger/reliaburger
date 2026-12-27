@@ -37,6 +37,61 @@ pub struct StandbyEvidence {
     /// ([`super::StandbyRecord::new_volume_elsewhere`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_volume: Option<NewVolume>,
+    /// Why the leader would leave the app's failover to an operator if its
+    /// node died now (review of #3292), or `None` when it would fail it
+    /// over by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<String>,
+    /// The app's latest failover, when it couldn't make the copy live and
+    /// needs an operator: `relish move status` and `relish move resolve`
+    /// take its id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_stuck: Option<FailoverStuck>,
+}
+
+/// A failover that needs recovery: committed, and not started on its new
+/// home within the move's deadline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailoverStuck {
+    /// The move's id, as `relish move status` takes it.
+    pub move_id: String,
+    /// The node it failed over to.
+    pub target: String,
+    /// Why it needs recovery, in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// What `state` says about `app`'s failover that an operator should
+/// know: why the leader would leave it to them, and a failover that needs
+/// recovery. Reads the copy's age at `now_unix_ms`, since nothing here
+/// knows when the home was last heard from.
+pub fn failover_evidence(
+    state: &crate::council::types::DesiredState,
+    app: &AppId,
+    now_unix_ms: u64,
+) -> (Option<String>, Option<FailoverStuck>) {
+    let withheld = super::failover::candidates(state, false)
+        .into_iter()
+        .find(|change| &change.app == app)
+        .and_then(|change| super::failover::withheld(state, &change, now_unix_ms, Some(true)))
+        .map(|why| why.to_string());
+    let stuck = state
+        .moves
+        .records
+        .values()
+        .rev()
+        .find(|record| &record.replica.app == app)
+        .filter(|record| {
+            record.mode == crate::moves::MoveMode::Failover
+                && record.phase == crate::moves::MovePhase::RecoveryRequired
+        })
+        .map(|record| FailoverStuck {
+            move_id: record.id.to_string(),
+            target: record.target.0.clone(),
+            reason: record.reason.clone(),
+        });
+    (withheld, stuck)
 }
 
 /// An app started afresh elsewhere, whose standby keeps the old volume's
@@ -185,6 +240,8 @@ pub fn evidence(
             fits: true,
             seeding_for_secs: None,
             new_volume: None,
+            withheld: None,
+            failover_stuck: None,
         });
     };
     let state = record.state(now_unix_ms, max_loss.as_millis());
@@ -220,6 +277,8 @@ pub fn evidence(
             fits: record.fits,
             seeding_for_secs: None,
             new_volume,
+            withheld: None,
+            failover_stuck: None,
         });
     }
     Some(StandbyEvidence {
@@ -232,6 +291,8 @@ pub fn evidence(
         seeding_for_secs: (state == StandbyState::Seeding)
             .then(|| now_unix_ms.saturating_sub(record.assigned_at_unix_ms) / 1000),
         new_volume,
+        withheld: None,
+        failover_stuck: None,
     })
 }
 

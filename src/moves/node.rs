@@ -50,6 +50,12 @@ pub struct MoveOrder {
     /// Whether one of the volumes has a size the target must enforce.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sized: bool,
+    /// For a failover (#2114), the standby's cut the target makes its live
+    /// volume, in place of a copy pulled from the source. The source, if it
+    /// comes back, keeps its own copy aside for an operator, and fences the
+    /// replica even after the failover has ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_cut: Option<crate::standby::StandbyCut>,
 }
 
 /// The moves one node takes part in.
@@ -273,13 +279,19 @@ pub fn may_still_run(state: &str, exit_confirmed: bool, runtime_unknown: bool) -
 }
 
 /// The fences the node must write before anything else: each replica a
-/// move tells it to give up, at the move's epoch, where its fence is lower.
+/// move tells it to give up, at the move's epoch, where its fence is lower,
+/// and each a failover took from it, however that failover ended.
 pub fn fences_due(moves: &NodeMoves, fence: &MoveFence) -> Vec<(Replica, u64)> {
     let mut fence = fence.clone();
     moves
         .outgoing
         .iter()
-        .filter(|order| order.phase.source_told_to_stop() && !order.phase.is_finished())
+        // A failover's old home hears of it only once it's back, often after
+        // the failover has ended: it fences all the same (#2114).
+        .filter(|order| {
+            order.phase.source_told_to_stop()
+                && (!order.phase.is_finished() || order.failover_cut.is_some())
+        })
         .filter(|order| fence.retire(&order.replica, order.epoch))
         .map(|order| (order.replica.clone(), order.epoch))
         .collect()
@@ -491,6 +503,7 @@ mod tests {
             volumes: Vec::new(),
             peer: None,
             sized: false,
+            failover_cut: None,
         }
     }
 

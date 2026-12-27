@@ -80,6 +80,26 @@ pub const MARGIN: Duration = Duration::from_secs(20);
 pub const SILENCE_BEFORE_FAILOVER: Duration =
     Duration::from_secs(LEASE.as_secs() + MARGIN.as_secs());
 
+/// How long the leader of a recovered council holds every writer-lease
+/// grant, from its own takeover (#3285): one lease plus the margin, the same
+/// wait as a failover's. The lost council's grants aren't in the restored
+/// state, so a lease it gave the node it promoted may still run; once this
+/// has passed on the leader's clock, every such lease has run out on the
+/// holder's.
+pub const RECOVERY_GRANT_HOLD: Duration = SILENCE_BEFORE_FAILOVER;
+
+/// A council started by a recovery whose leader hasn't yet held writer
+/// grants for [`RECOVERY_GRANT_HOLD`] (#3285). Kept in council state
+/// (`DesiredState::recovered_council`) until a leader has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveredCouncil {
+    /// The recovery epoch the recovery started.
+    pub recovery_epoch: u64,
+    /// When the recovery ran, on the recovering node's wall clock. Shown to
+    /// people only: the hold counts on the leader's own clock.
+    pub at_unix_ms: u64,
+}
+
 /// How long gossip must call the home Dead before the leader fails an app
 /// over (the plan's question 2). At least the lease plus its margin, so the
 /// lease costs no downtime.
@@ -143,6 +163,27 @@ impl WriterLease {
     /// the owner stops it `stop_budget` early, so it's gone by expiry.
     pub fn allows(&self, epoch: u64, now_ns: u64, stop_budget: Duration) -> bool {
         self.epoch == epoch && now_ns.saturating_add(nanos(stop_budget)) < self.expires_ns
+    }
+}
+
+/// What a workload owner starts under: its lease, and the cgroup the
+/// kernel must empty if the owner dies (#3269). The cgroup is the
+/// container's for a runc launcher, whose own process is `runc run`, not
+/// the container; `None` lets the owner use its workload's own cgroup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeasedStart {
+    /// The lease.
+    pub lease: WriterLease,
+    /// The cgroup that holds every process of the workload, if any.
+    pub cgroup: Option<std::path::PathBuf>,
+}
+
+impl From<WriterLease> for LeasedStart {
+    fn from(lease: WriterLease) -> Self {
+        Self {
+            lease,
+            cgroup: None,
+        }
     }
 }
 
@@ -320,6 +361,18 @@ pub enum WriterRefusal {
         /// The epoch the failover handed the replica on at.
         current: u64,
     },
+    /// The council was recovered from a backup or with `--force`, and its
+    /// leader holds every grant until any lease the lost council granted
+    /// has run out (#3285). The replica stops when its own lease does, and
+    /// is granted again once the hold is over.
+    #[error(
+        "the council was recovered and grants no writer lease for {remaining_ms} ms more, \
+         until every lease the lost council granted has run out"
+    )]
+    RecoveryHold {
+        /// How long the hold has left, on the leader's clock.
+        remaining_ms: u64,
+    },
 }
 
 impl WriterRefusal {
@@ -365,8 +418,7 @@ pub struct PlacementView {
     /// Its app has a standby.
     pub protected: bool,
     /// The epoch the latest failover handed the replica to its home at,
-    /// if a failover has. Part (b) of group 4 records it; until then it's
-    /// always `None`.
+    /// if a failover has ([`crate::moves::Moves::failed_over_at`]).
     pub failed_over_at: Option<u64>,
 }
 
@@ -378,11 +430,9 @@ pub fn grant_decision(
     node: &NodeId,
     asked_epoch: u64,
 ) -> Result<(), WriterRefusal> {
-    if !view.protected {
-        return Err(WriterRefusal::NotProtected);
-    }
-    // Before the placement check: the old home of a failover isn't placed
-    // any more either, and its refusal is the one that must kill at once.
+    // First of all: the old home of a failover isn't placed any more, and
+    // its app may have dropped [standby] since, but its refusal is the one
+    // that must kill at once (review of #3292).
     if let Some(current) = view.failed_over_at
         && asked_epoch < current
     {
@@ -390,6 +440,9 @@ pub fn grant_decision(
             asked: asked_epoch,
             current,
         });
+    }
+    if !view.protected {
+        return Err(WriterRefusal::NotProtected);
     }
     if view.home.as_ref() != Some(node) {
         return Err(WriterRefusal::NotPlacedHere);
@@ -408,15 +461,26 @@ pub fn grant_decision(
 /// granted only to its placed home at its epoch, and never while its
 /// failover is committing. `now` is taken after the proof, and each grant
 /// is recorded at it.
+///
+/// `hold` is what's left of a recovered council's hold
+/// ([`WriterContacts::recovery_hold`]): while there is any, a replica that
+/// would be granted is refused with [`WriterRefusal::RecoveryHold`]
+/// instead, and nothing is recorded.
 pub fn answer_renewal(
     asked: &[(ReplicaGrant, PlacementView)],
     node: &NodeId,
     contacts: &mut WriterContacts,
     now: Instant,
+    hold: Option<Duration>,
 ) -> WriterRenewAnswer {
     let mut answer = WriterRenewAnswer::default();
     for (grant, view) in asked {
         let decided = grant_decision(view, node, grant.epoch).and_then(|()| {
+            if let Some(remaining) = hold {
+                return Err(WriterRefusal::RecoveryHold {
+                    remaining_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
+                });
+            }
             if contacts.record(&grant.replica, now) {
                 Ok(())
             } else {
@@ -437,20 +501,29 @@ pub fn answer_renewal(
 /// The leader's whole answer to a renewal, under the contacts lock.
 ///
 /// `read` reads where the council places each replica asked for, and runs
-/// while this holds `contacts`: a failover holds the same lock from
-/// [`WriterContacts::try_begin_failover`] to
-/// [`WriterContacts::finish_failover`], so the placement read here is
-/// either from before the failover began, and the grant it leads to resets
-/// the silence the failover waits for, or from after it was applied. A read
-/// before the lock could see the old placement, wait while a failover
-/// commits, and then grant the old home a minute past its failover.
+/// while this holds `contacts`. A failover takes the same lock only to start
+/// ([`WriterContacts::try_begin_failover`]) and to end
+/// ([`WriterContacts::finish_failover`]), never across its Raft write: in
+/// between, the replica is marked as committing, and [`WriterContacts::record`]
+/// refuses every renewal of it. So a renewal either reads and records before
+/// the failover starts, and its grant resets the silence the failover then
+/// finds too short, or it's refused while the failover commits, or it reads
+/// the placement after this node has applied the failover. A read before the
+/// lock could see the old placement, wait while a failover commits and ends,
+/// and then grant the old home a minute past its failover.
+///
+/// `recovered` is the council state's record of the recovery that started
+/// this council, if its hold isn't served yet (#3285). It may be read
+/// before the lock: a live council only ever clears it, so a stale read
+/// can only hold longer.
 pub async fn renew_locked<F, Fut>(
     contacts: &tokio::sync::Mutex<WriterContacts>,
     term: u64,
     node: &NodeId,
     asked: &[ReplicaGrant],
+    recovered: Option<&RecoveredCouncil>,
     read: F,
-) -> WriterRenewAnswer
+) -> Renewed
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Vec<PlacementView>>,
@@ -462,7 +535,31 @@ where
     // After the read: a grant is recorded no earlier than the placement it
     // rests on was known, which can only make the failover wait longer.
     let now = Instant::now();
-    answer_renewal(&paired, node, &mut contacts, now)
+    let hold = contacts.recovery_hold(recovered, now);
+    let answer = answer_renewal(&paired, node, &mut contacts, now, hold);
+    let hold_served = recovered
+        .filter(|_| hold.is_none() && !contacts.hold_write_sent)
+        .map(|recovered| recovered.recovery_epoch);
+    if hold_served.is_some() {
+        contacts.hold_write_sent = true;
+    }
+    Renewed {
+        answer,
+        hold_served,
+    }
+}
+
+/// The leader's answer to one renewal, and what it learned on the way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renewed {
+    /// What the node is told.
+    pub answer: WriterRenewAnswer,
+    /// The recovery epoch whose grant hold this leader has now served, if
+    /// council state still records one (#3285) and this term hasn't asked
+    /// yet: the handler writes `RecoveryGrantHoldServed` for it, so the
+    /// next leader doesn't hold again, and calls
+    /// [`WriterContacts::hold_write_failed`] if the write fails.
+    pub hold_served: Option<u64>,
 }
 
 /// Where the council places `replica`, and whether its app has a standby,
@@ -484,22 +581,14 @@ pub fn placement_view(
             .apps
             .get(&replica.app)
             .is_some_and(standby_protected),
-        // TODO(#2114): the failover's epoch, from its move record, once
-        // part (b) writes failovers.
-        failed_over_at: None,
+        failed_over_at: desired.moves.failed_over_at(replica),
     }
 }
 
 /// Whether an app's replicas run under a writer lease: whether it has a
-/// standby.
-///
-/// Nothing has one yet: group 3 of the 0.4.2 plan adds `[app.x.standby]`
-/// (#2114), and this becomes `spec.standby.is_some()` when it lands. Until
-/// then every lease path is built and tested, and no app takes it.
-// TODO(#2114): `spec.standby.is_some()` once group 3's spec is on the train.
+/// standby (`[app.x.standby]`, #2114).
 pub fn standby_protected(spec: &AppSpec) -> bool {
-    let _ = spec;
-    false
+    spec.standby.is_some()
 }
 
 /// Why an app with a standby can't run as declared, if it can't: its
@@ -524,6 +613,29 @@ pub fn unfenced_containers(spec: &AppSpec) -> Option<String> {
     })
 }
 
+/// Why an apply can't give `app` a standby, if it can't (#3284 review): a
+/// replica already placed on a node that reports it can't fence a writer
+/// (`writes_fenced` answers `Some(false)`; `None` is a node that hasn't
+/// reported, which isn't judged).
+pub fn standby_on_unfenced_node(
+    app: &crate::meat::types::AppId,
+    placements: &[crate::meat::types::Placement],
+    writes_fenced: impl Fn(&NodeId) -> Option<bool>,
+) -> Option<String> {
+    let unfenced = placements
+        .iter()
+        .find(|placement| writes_fenced(&placement.node_id) == Some(false))?;
+    let name = format!("{}/{}", app.namespace, app.name);
+    Some(format!(
+        "app {name} can't have a standby yet: its replica {ordinal} runs on {node}, which can't \
+         stop it if its workload owner dies (rootless runc has no cgroup to kill), so its \
+         writer lease wouldn't hold there; move it to a node that can fence its writer first: \
+         relish move {name} --replica {ordinal} --to NODE",
+        ordinal = unfenced.ordinal,
+        node = unfenced.node_id.0,
+    ))
+}
+
 /// The leader's memory of the writer leases it granted, this term, and of
 /// the failovers it is committing.
 ///
@@ -535,6 +647,9 @@ pub fn unfenced_containers(spec: &AppSpec) -> Option<String> {
 pub struct WriterContacts {
     granted: TermContacts<Replica, Instant>,
     committing: BTreeSet<Replica>,
+    /// This term's leader has asked for the write that records a served
+    /// recovery hold (#3285), so it doesn't ask on every renewal.
+    hold_write_sent: bool,
 }
 
 impl WriterContacts {
@@ -547,7 +662,9 @@ impl WriterContacts {
     /// counts silence from `now`. A failover in flight keeps refusing
     /// renewals until its outcome is known.
     pub fn observe_term(&mut self, term: u64, now: Instant) {
-        self.granted.observe_term(term, now);
+        if self.granted.observe_term(term, now) {
+            self.hold_write_sent = false;
+        }
     }
 
     /// Record that `replica` was granted at `now`, to the node the council
@@ -560,6 +677,30 @@ impl WriterContacts {
         }
         self.granted.record(replica.clone(), now);
         true
+    }
+
+    /// How much of a recovered council's grant hold is left at `now`, on
+    /// this leader's clock (#3285): [`RECOVERY_GRANT_HOLD`] from when this
+    /// leader took over, as a failover's silence counts. `None` when
+    /// `recovered` is (the council wasn't recovered, or a leader has served
+    /// the hold) or the hold has passed; the whole hold before any term.
+    pub fn recovery_hold(
+        &self,
+        recovered: Option<&RecoveredCouncil>,
+        now: Instant,
+    ) -> Option<Duration> {
+        recovered?;
+        let Some(since) = self.granted.leader_since() else {
+            return Some(RECOVERY_GRANT_HOLD);
+        };
+        let held = now.saturating_duration_since(since);
+        (held < RECOVERY_GRANT_HOLD).then(|| RECOVERY_GRANT_HOLD - held)
+    }
+
+    /// The write that records a served recovery hold failed: report the
+    /// hold as served again on the next renewal, so it's written again.
+    pub fn hold_write_failed(&mut self) {
+        self.hold_write_sent = false;
     }
 
     /// Whether a failover of `replica` is committing.
@@ -584,10 +725,12 @@ impl WriterContacts {
     /// The check and the refusal happen in one call, under the lock the
     /// renewal handler holds for its whole answer ([`renew_locked`]), so a
     /// grant can't land between the leader deciding the home is silent and
-    /// the leader starting to refuse it. Part (b) of group 4 must hold this
-    /// order: `try_begin_failover`, then write the failover and wait until
-    /// this node has applied it, then `finish_failover`. A renewal that
-    /// takes the lock after that reads the placement after the failover.
+    /// the leader starting to refuse it. The failover then lets the lock go,
+    /// writes the failover and waits until this node has applied it, and
+    /// only then calls [`finish_failover`](Self::finish_failover). Until
+    /// then every renewal is refused, whatever happens to the write: an
+    /// outcome the leader doesn't know (a timeout, a lost leadership) keeps
+    /// the refusal until [`PendingFailovers`] learns it.
     pub fn try_begin_failover(&mut self, replica: &Replica, now: Instant, bound: Duration) -> bool {
         if self.committing.contains(replica) || self.silence(replica, now) < bound {
             return false;
@@ -597,11 +740,150 @@ impl WriterContacts {
     }
 
     /// The failover of `replica` committed, and this node has applied it,
-    /// or it was refused, at `now`. Its silence counts from now: the new
-    /// home has been granted nothing yet.
+    /// or it is known never to commit, at `now`. Its silence counts from
+    /// now: the new home has been granted nothing yet. Never call this on
+    /// an outcome the leader doesn't know: [`PendingFailovers`] holds those.
     pub fn finish_failover(&mut self, replica: &Replica, now: Instant) {
         self.committing.remove(replica);
         self.granted.record(replica.clone(), now);
+    }
+}
+
+/// What a failover's Raft write came to, as the leader that proposed it saw
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailoverOutcome {
+    /// Committed, and applied on this node.
+    Applied,
+    /// The council refused it: nothing changed.
+    Refused,
+    /// The write timed out, or leadership moved while it waited: the entry
+    /// may still commit, or may never.
+    Unknown,
+}
+
+/// How long the leader waits, in the term it proposed a failover in, for
+/// one whose outcome it doesn't know before it proposes it again. The
+/// change is idempotent, and the replica has been refused renewals the
+/// whole time, so a second proposal is as safe as the first; it only
+/// covers a write that never reached the log.
+pub const RETRY_PENDING_AFTER: Duration = Duration::from_secs(30);
+
+/// One failover whose outcome the leader doesn't know yet.
+#[derive(Debug, Clone)]
+struct Pending<C> {
+    /// The Raft term the leader proposed it in.
+    term: u64,
+    /// When it was last proposed.
+    proposed: Instant,
+    /// The change, to propose again.
+    change: C,
+}
+
+/// The failovers this leader began and doesn't know the outcome of
+/// (review of #3263, B).
+///
+/// A failover's write can time out, or the leader can lose its leadership
+/// while it waits, and either way the entry may still commit. Until the
+/// leader knows, the replica stays marked as committing in
+/// [`WriterContacts`], and every renewal of it is refused: granting the old
+/// home a lease now could let it write beside a standby that the entry, once
+/// it commits, starts. The outcome is known once this node, proved leader
+/// (whose proof waits until its state machine has applied every entry
+/// committed before its term), finds the failover applied, or finds it not
+/// applied in a later term than the one it was proposed in: an entry from an
+/// earlier term that isn't applied by then never will be. A node that isn't
+/// leader answers no renewals, so its marks harm nothing while they wait.
+#[derive(Debug, Clone)]
+pub struct PendingFailovers<C> {
+    pending: BTreeMap<Replica, Pending<C>>,
+}
+
+impl<C> Default for PendingFailovers<C> {
+    fn default() -> Self {
+        Self {
+            pending: BTreeMap::new(),
+        }
+    }
+}
+
+impl<C: Clone> PendingFailovers<C> {
+    /// Whether a failover of `replica` waits for its outcome.
+    pub fn is_pending(&self, replica: &Replica) -> bool {
+        self.pending.contains_key(replica)
+    }
+
+    /// How many failovers wait for their outcome.
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Whether none does.
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Settle the write of `change`, a failover of `replica` proposed in
+    /// `term`: a known outcome ends the failover's refusals; an unknown one
+    /// keeps them, and waits.
+    pub fn settle(
+        &mut self,
+        contacts: &mut WriterContacts,
+        replica: &Replica,
+        change: C,
+        term: u64,
+        outcome: FailoverOutcome,
+        now: Instant,
+    ) {
+        match outcome {
+            FailoverOutcome::Applied | FailoverOutcome::Refused => {
+                self.pending.remove(replica);
+                contacts.finish_failover(replica, now);
+            }
+            FailoverOutcome::Unknown => {
+                // A retry of one already waiting keeps the term it was
+                // first proposed in: only a later term settles it.
+                let term = self.pending.get(replica).map_or(term, |held| held.term);
+                self.pending.insert(
+                    replica.clone(),
+                    Pending {
+                        term,
+                        proposed: now,
+                        change,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Learn what can be learnt, once this node has just proved it leads in
+    /// `term`. `applied` says whether a failover's change is in the state
+    /// this node has applied. Each failover found applied, or not applied in
+    /// a later term than its own, ends its refusals. Returns the ones of
+    /// this term proposed [`RETRY_PENDING_AFTER`] ago or longer, to propose
+    /// again.
+    pub fn resolve(
+        &mut self,
+        contacts: &mut WriterContacts,
+        term: u64,
+        applied: impl Fn(&C) -> bool,
+        now: Instant,
+    ) -> Vec<(Replica, C)> {
+        let mut retry = Vec::new();
+        let mut known = Vec::new();
+        for (replica, pending) in &mut self.pending {
+            if applied(&pending.change) || term > pending.term {
+                known.push(replica.clone());
+            } else if now.saturating_duration_since(pending.proposed) >= RETRY_PENDING_AFTER {
+                pending.proposed = now;
+                retry.push((replica.clone(), pending.change.clone()));
+            }
+        }
+        for replica in known {
+            self.pending.remove(&replica);
+            contacts.finish_failover(&replica, now);
+        }
+        retry
     }
 }
 
@@ -687,7 +969,9 @@ impl LeaseBook {
     /// epochs, as of boot-clock time `now_ns`.
     ///
     /// A replica placed at a newer epoch starts again with no lease; an
-    /// older epoch than the one held is a stale answer and changes nothing.
+    /// older epoch than the one held is taken as a stale answer and changes
+    /// nothing here. If the council really went back, the leader's next
+    /// refusal says so, and [`apply`](Self::apply) follows it.
     /// A replica no longer placed here, whose lease still runs, stays in
     /// the next renewal, unplaced: the placement poll can beat the renewal
     /// to the news of a failover, and the failover's refusal is what kills
@@ -766,12 +1050,25 @@ impl LeaseBook {
     /// Apply the leader's answer to a renewal Bun sent at `sent_ns`, and
     /// return what the workload owners must be told.
     ///
-    /// A refusal that says the replica is failing over, or has, revokes its
-    /// lease at once, placed here or just taken away: a home that wakes
-    /// from a frozen VM with time left on its own clock stops at its next
-    /// renewal, not when that time runs out (#3251). Any other refusal
-    /// leaves the running replica to the reconciler's graceful stop, which
-    /// the lease nobody renews still bounds.
+    /// Every refusal drops the book's lease, so nothing starts the replica
+    /// here again until a grant. A refusal that says the replica is
+    /// failing over, or has, also revokes the running one's lease at once,
+    /// placed here or just taken away: a home that wakes from a frozen VM
+    /// with time left on its own clock stops at its next renewal, not when
+    /// that time runs out (#3251). Any other refusal leaves the running
+    /// replica to the reconciler's graceful stop, which the lease nobody
+    /// renews still bounds. A refusal naming a lower epoch than the one
+    /// held means the council went back, and the book follows it.
+    ///
+    /// `not_protected` drops the lease too, on purpose. It means the app no
+    /// longer has a standby, so the reconciler's next pass takes the replica
+    /// out of the book and nothing needs a lease to start it again. The
+    /// instance that's running keeps the lease its owner holds, which nobody
+    /// renews now, so it stops when that runs out and Bun starts it again
+    /// without one: one restart, as declaring the standby cost one. In the
+    /// moment between the leader's spec changing and the node's poll, the
+    /// refusal is transient, and a restart then waits a poll for its
+    /// placement.
     pub fn apply(&self, answer: &WriterRenewAnswer, sent_ns: u64) -> Vec<LeasePush> {
         let mut pushes = Vec::new();
         for granted in &answer.granted {
@@ -783,8 +1080,24 @@ impl LeaseBook {
             }
         }
         for refused in &answer.refused {
-            if refused.refusal.revokes() && self.entries().contains_key(&refused.replica) {
-                self.revoke(&refused.replica);
+            let mut entries = self.entries();
+            let Some(entry) = entries.get_mut(&refused.replica) else {
+                continue;
+            };
+            // Any refusal ends the lease here: a restart mustn't start the
+            // replica again on a node the leader just said isn't its home.
+            // Only a failover's also kills the running one at once.
+            entry.lease = None;
+            // An epoch below the one held means the council went back
+            // (`relish council recover --force`, a restore): follow it, or
+            // the placement poll's lower epoch would look stale for ever.
+            if let WriterRefusal::EpochMoved { asked, current } = refused.refusal
+                && asked == entry.epoch
+                && current < asked
+            {
+                entry.epoch = current;
+            }
+            if refused.refusal.revokes() {
                 pushes.push(LeasePush::Revoke {
                     replica: refused.replica.clone(),
                 });
@@ -1184,6 +1497,7 @@ mod tests {
             &node("n1"),
             &mut contacts,
             now,
+            None,
         );
         assert_eq!(answer.granted, vec![asked(0, 1)]);
         assert_eq!(
@@ -1205,27 +1519,267 @@ mod tests {
         assert_eq!(contacts.silence(&replica(1), now), Duration::from_secs(30));
     }
 
-    /// A failover as part (b) must run it: the silence check and the
-    /// refusal start together, and the commit is applied before the lock
-    /// goes. `hold` keeps the lock that long first, so a renewal can queue.
+    fn recovered() -> Option<RecoveredCouncil> {
+        Some(RecoveredCouncil {
+            recovery_epoch: 3,
+            at_unix_ms: 1_800_000_000_000,
+        })
+    }
+
+    fn placed_home() -> PlacementView {
+        PlacementView {
+            home: Some(node("n1")),
+            epoch: 1,
+            protected: true,
+            failed_over_at: None,
+        }
+    }
+
+    /// #3285: a council recovered from a backup or with `--force` doesn't
+    /// know what the lost council granted, so its leader holds every grant
+    /// for one lease plus the margin from its own takeover. The refusal
+    /// says why and doesn't revoke; after the hold, the home is granted.
+    #[test]
+    fn a_recovered_council_holds_every_grant_until_a_lease_and_margin_have_passed() {
+        let start = Instant::now();
+        let mut contacts = WriterContacts::new();
+        contacts.observe_term(1, start);
+        let asked = ReplicaGrant {
+            replica: replica(0),
+            epoch: 1,
+        };
+        let early = start + Duration::from_secs(30);
+        let hold = contacts_hold(&contacts, recovered(), early);
+        let answer = answer_renewal(
+            &[(asked.clone(), placed_home())],
+            &node("n1"),
+            &mut contacts,
+            early,
+            hold,
+        );
+        assert!(answer.granted.is_empty());
+        let refusal = &answer.refused[0].refusal;
+        assert_eq!(
+            refusal,
+            &WriterRefusal::RecoveryHold {
+                remaining_ms: (RECOVERY_GRANT_HOLD - Duration::from_secs(30)).as_millis() as u64
+            }
+        );
+        assert!(!refusal.revokes());
+        assert!(refusal.to_string().contains("recovered"), "{refusal}");
+        // A held renewal isn't a grant: silence still runs from the takeover.
+        assert_eq!(
+            contacts.silence(&replica(0), early),
+            Duration::from_secs(30)
+        );
+
+        let just_before = start + RECOVERY_GRANT_HOLD - Duration::from_millis(1);
+        assert!(contacts_hold(&contacts, recovered(), just_before).is_some());
+        let served = start + RECOVERY_GRANT_HOLD;
+        assert_eq!(contacts_hold(&contacts, recovered(), served), None);
+        let answer = answer_renewal(
+            &[(asked.clone(), placed_home())],
+            &node("n1"),
+            &mut contacts,
+            served,
+            None,
+        );
+        assert_eq!(answer.granted, vec![asked]);
+    }
+
+    fn contacts_hold(
+        contacts: &WriterContacts,
+        recovered: Option<RecoveredCouncil>,
+        now: Instant,
+    ) -> Option<Duration> {
+        contacts.recovery_hold(recovered.as_ref(), now)
+    }
+
+    /// #3285: a new leader of a recovered council whose hold isn't served
+    /// yet holds again from its own takeover: it can't know how long its
+    /// predecessor held.
+    #[test]
+    fn a_new_leader_of_a_recovered_council_holds_from_its_own_takeover() {
+        let start = Instant::now();
+        let mut contacts = WriterContacts::new();
+        contacts.observe_term(1, start);
+        let takeover = start + Duration::from_secs(70);
+        contacts.observe_term(2, takeover);
+        assert_eq!(
+            contacts_hold(&contacts, recovered(), start + RECOVERY_GRANT_HOLD),
+            Some(Duration::from_secs(70))
+        );
+        assert_eq!(
+            contacts_hold(&contacts, recovered(), takeover + RECOVERY_GRANT_HOLD),
+            None
+        );
+        // Before any term, the whole hold is still ahead.
+        assert_eq!(
+            contacts_hold(&WriterContacts::new(), recovered(), start),
+            Some(RECOVERY_GRANT_HOLD)
+        );
+    }
+
+    /// #3285: a council that was never recovered, or whose hold was served,
+    /// grants at once after an ordinary leader change.
+    #[test]
+    fn a_normal_leader_change_holds_no_grant() {
+        let start = Instant::now();
+        let mut contacts = WriterContacts::new();
+        contacts.observe_term(1, start);
+        contacts.observe_term(2, start + Duration::from_secs(1));
+        assert_eq!(
+            contacts_hold(&contacts, None, start + Duration::from_secs(1)),
+            None
+        );
+        let asked = ReplicaGrant {
+            replica: replica(0),
+            epoch: 1,
+        };
+        let answer = answer_renewal(
+            &[(asked.clone(), placed_home())],
+            &node("n1"),
+            &mut contacts,
+            start + Duration::from_secs(1),
+            None,
+        );
+        assert_eq!(answer.granted, vec![asked]);
+    }
+
+    /// #3285: the hold refuses only what would have been granted. The old
+    /// home of a failover is still told so, and that still revokes.
+    #[test]
+    fn the_hold_never_hides_a_failover() {
+        let start = Instant::now();
+        let mut contacts = WriterContacts::new();
+        contacts.observe_term(1, start);
+        let failed_over = PlacementView {
+            home: Some(node("n2")),
+            epoch: 2,
+            protected: true,
+            failed_over_at: Some(2),
+        };
+        let answer = answer_renewal(
+            &[(
+                ReplicaGrant {
+                    replica: replica(0),
+                    epoch: 1,
+                },
+                failed_over,
+            )],
+            &node("n1"),
+            &mut contacts,
+            start,
+            Some(RECOVERY_GRANT_HOLD),
+        );
+        assert_eq!(
+            answer.refused[0].refusal,
+            WriterRefusal::FailedOver {
+                asked: 1,
+                current: 2
+            }
+        );
+    }
+
+    /// #3285: the renewal path tells the handler when a recovered council's
+    /// hold is over, so it can clear the record; never while it holds, and
+    /// never for a council that wasn't recovered.
+    #[tokio::test]
+    async fn the_renewal_says_when_the_recovery_hold_is_served() {
+        let contacts = tokio::sync::Mutex::new(WriterContacts::new());
+        let renewed = renew_locked(
+            &contacts,
+            1,
+            &node("n1"),
+            &asked_at_1(),
+            recovered().as_ref(),
+            || async { vec![placed_home()] },
+        )
+        .await;
+        assert!(renewed.answer.granted.is_empty());
+        assert_eq!(renewed.hold_served, None);
+
+        // The same term, its takeover a hold ago.
+        let takeover = Instant::now() - RECOVERY_GRANT_HOLD;
+        let contacts = tokio::sync::Mutex::new(WriterContacts::new());
+        contacts.lock().await.observe_term(1, takeover);
+        let renewed = renew_locked(
+            &contacts,
+            1,
+            &node("n1"),
+            &asked_at_1(),
+            recovered().as_ref(),
+            || async { vec![placed_home()] },
+        )
+        .await;
+        assert_eq!(renewed.answer.granted, asked_at_1());
+        assert_eq!(renewed.hold_served, Some(3));
+
+        let renewed = renew_locked(&contacts, 1, &node("n1"), &asked_at_1(), None, || async {
+            vec![placed_home()]
+        })
+        .await;
+        assert_eq!(renewed.hold_served, None);
+    }
+
+    /// #3293 review: the served hold is reported once per term, so the
+    /// handler writes it once rather than on every renewal until it
+    /// applies; a write that failed is reported again.
+    #[tokio::test]
+    async fn the_served_hold_is_reported_once_unless_its_write_failed() {
+        let takeover = Instant::now() - RECOVERY_GRANT_HOLD;
+        let contacts = tokio::sync::Mutex::new(WriterContacts::new());
+        contacts.lock().await.observe_term(1, takeover);
+        let (home, asked, recovered) = (node("n1"), asked_at_1(), recovered());
+        let renew = |term| {
+            renew_locked(
+                &contacts,
+                term,
+                &home,
+                &asked,
+                recovered.as_ref(),
+                || async { vec![placed_home()] },
+            )
+        };
+        assert_eq!(renew(1).await.hold_served, Some(3));
+        let again = renew(1).await;
+        assert_eq!(again.answer.granted, asked_at_1());
+        assert_eq!(again.hold_served, None);
+        contacts.lock().await.hold_write_failed();
+        assert_eq!(renew(1).await.hold_served, Some(3));
+        // A new term reports it again: the old term's write may be lost.
+        contacts.lock().await.observe_term(2, takeover);
+        assert_eq!(renew(2).await.hold_served, Some(3));
+    }
+
+    /// A failover as the leader runs it: the silence check and the refusal
+    /// start together under the lock, the lock goes while the write commits
+    /// (`write` long), and the failover ends under the lock once it's
+    /// applied (review of #3263, A).
     async fn fail_over(
         contacts: &tokio::sync::Mutex<WriterContacts>,
         placement: &std::sync::Mutex<PlacementView>,
         bound: Duration,
-        hold: Duration,
+        write: Duration,
     ) -> bool {
-        let mut contacts = contacts.lock().await;
-        if !contacts.try_begin_failover(&replica(0), Instant::now(), bound) {
+        if !contacts
+            .lock()
+            .await
+            .try_begin_failover(&replica(0), Instant::now(), bound)
+        {
             return false;
         }
-        tokio::time::sleep(hold).await;
+        tokio::time::sleep(write).await;
         *placement.lock().unwrap() = PlacementView {
             home: Some(node("n2")),
             epoch: 2,
             protected: true,
             failed_over_at: Some(2),
         };
-        contacts.finish_failover(&replica(0), Instant::now());
+        contacts
+            .lock()
+            .await
+            .finish_failover(&replica(0), Instant::now());
         true
     }
 
@@ -1259,7 +1813,7 @@ mod tests {
         tokio::time::sleep(bound * 2).await;
         let failover = std::cell::RefCell::new(None);
         let (for_failover, placement_for_failover) = (contacts.clone(), placement.clone());
-        let answer = renew_locked(&contacts, 1, &node("n1"), &asked_at_1(), || async {
+        let renewed = renew_locked(&contacts, 1, &node("n1"), &asked_at_1(), None, || async {
             // The failover starts while this read is in flight.
             let task = tokio::spawn(async move {
                 fail_over(
@@ -1276,7 +1830,7 @@ mod tests {
             vec![placement.lock().unwrap().clone()]
         })
         .await;
-        assert_eq!(answer.granted, asked_at_1());
+        assert_eq!(renewed.answer.granted, asked_at_1());
         let failed_over = failover.into_inner().unwrap().await.unwrap();
         assert!(
             !failed_over,
@@ -1284,11 +1838,12 @@ mod tests {
         );
     }
 
-    /// The other order: the failover holds the lock first, and the renewal
-    /// that queues behind it reads the placement after the failover, and is
-    /// told to stop.
+    /// The other order: the failover starts first and lets the lock go
+    /// while its write commits. A renewal in that window is refused as
+    /// failing over, which revokes, without the failover holding the lock;
+    /// one after it reads what the failover committed.
     #[tokio::test]
-    async fn a_renewal_queued_behind_a_failover_reads_what_it_committed() {
+    async fn a_renewal_during_a_failover_is_refused_and_after_it_reads_what_it_committed() {
         let contacts = std::sync::Arc::new(tokio::sync::Mutex::new(WriterContacts::new()));
         contacts.lock().await.observe_term(1, Instant::now());
         let placement = placed_on_n1();
@@ -1297,25 +1852,139 @@ mod tests {
         let failover = {
             let (contacts, placement) = (contacts.clone(), placement.clone());
             tokio::spawn(async move {
-                fail_over(&contacts, &placement, bound, Duration::from_millis(50)).await
+                fail_over(&contacts, &placement, bound, Duration::from_millis(200)).await
             })
         };
-        // Let the failover take the lock first; it holds it for 50 ms.
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert!(contacts.try_lock().is_err(), "the failover holds the lock");
-        let answer = renew_locked(&contacts, 1, &node("n1"), &asked_at_1(), || async {
+        // Let the failover start; its write takes 200 ms.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            contacts.try_lock().is_ok(),
+            "the failover holds the lock across its write"
+        );
+        let during = renew_locked(&contacts, 1, &node("n1"), &asked_at_1(), None, || async {
             vec![placement.lock().unwrap().clone()]
         })
-        .await;
+        .await
+        .answer;
+        assert!(during.granted.is_empty());
+        assert_eq!(during.refused[0].refusal, WriterRefusal::FailingOver);
+        assert!(during.refused[0].refusal.revokes());
         assert!(failover.await.unwrap());
-        assert!(answer.granted.is_empty());
+        let after = renew_locked(&contacts, 1, &node("n1"), &asked_at_1(), None, || async {
+            vec![placement.lock().unwrap().clone()]
+        })
+        .await
+        .answer;
+        assert!(after.granted.is_empty());
         assert_eq!(
-            answer.refused[0].refusal,
+            after.refused[0].refusal,
             WriterRefusal::FailedOver {
                 asked: 1,
                 current: 2
             }
         );
+    }
+
+    /// Review of #3263, B: a write whose outcome is unknown keeps the
+    /// replica's renewals refused. Proved leader in the same term, the
+    /// failover waits (and is proposed again after a while); applied, or
+    /// not applied in a later term, it ends.
+    #[test]
+    fn an_unknown_outcome_keeps_refusing_until_it_is_known() {
+        let start = Instant::now();
+        let mut contacts = WriterContacts::new();
+        contacts.observe_term(3, start);
+        let silent = start + SILENCE_BEFORE_FAILOVER;
+        let mut pending: PendingFailovers<&str> = PendingFailovers::default();
+        assert!(contacts.try_begin_failover(&replica(0), silent, SILENCE_BEFORE_FAILOVER));
+        pending.settle(
+            &mut contacts,
+            &replica(0),
+            "fail over",
+            3,
+            FailoverOutcome::Unknown,
+            silent,
+        );
+        assert!(pending.is_pending(&replica(0)));
+        assert!(contacts.failing_over(&replica(0)));
+        assert!(!contacts.record(&replica(0), silent));
+        // Same term, not applied yet: keep waiting, and refusing.
+        let soon = silent + Duration::from_secs(1);
+        assert!(
+            pending
+                .resolve(&mut contacts, 3, |_| false, soon)
+                .is_empty()
+        );
+        assert!(contacts.failing_over(&replica(0)));
+        // Same term, long after: propose it again, still refusing.
+        let later = silent + RETRY_PENDING_AFTER;
+        assert_eq!(
+            pending.resolve(&mut contacts, 3, |_| false, later),
+            vec![(replica(0), "fail over")]
+        );
+        assert!(contacts.failing_over(&replica(0)));
+        // A retry that times out too keeps the first term.
+        pending.settle(
+            &mut contacts,
+            &replica(0),
+            "fail over",
+            3,
+            FailoverOutcome::Unknown,
+            later,
+        );
+        // Leadership moved, and the term with it: not applied by now means
+        // never. The failover ends, and silence counts from here.
+        let lost = later + Duration::from_secs(2);
+        contacts.observe_term(4, lost);
+        assert!(
+            contacts.failing_over(&replica(0)),
+            "a new term ends nothing"
+        );
+        assert!(
+            pending
+                .resolve(&mut contacts, 4, |_| false, lost)
+                .is_empty()
+        );
+        assert!(!pending.is_pending(&replica(0)));
+        assert!(!contacts.failing_over(&replica(0)));
+        assert_eq!(contacts.silence(&replica(0), lost), Duration::ZERO);
+
+        // Applied, found in the same term: it ends.
+        assert!(contacts.try_begin_failover(
+            &replica(1),
+            lost + SILENCE_BEFORE_FAILOVER,
+            SILENCE_BEFORE_FAILOVER
+        ));
+        pending.settle(
+            &mut contacts,
+            &replica(1),
+            "fail over 1",
+            4,
+            FailoverOutcome::Unknown,
+            lost,
+        );
+        assert!(
+            pending
+                .resolve(&mut contacts, 4, |change| *change == "fail over 1", lost)
+                .is_empty()
+        );
+        assert!(!contacts.failing_over(&replica(1)));
+        assert!(pending.is_empty());
+    }
+
+    /// A known outcome, applied or refused, ends the refusals at once.
+    #[test]
+    fn a_known_outcome_ends_the_failover() {
+        let start = Instant::now();
+        for outcome in [FailoverOutcome::Applied, FailoverOutcome::Refused] {
+            let mut contacts = WriterContacts::new();
+            contacts.observe_term(1, start);
+            let mut pending: PendingFailovers<()> = PendingFailovers::default();
+            assert!(contacts.try_begin_failover(&replica(0), start, Duration::ZERO));
+            pending.settle(&mut contacts, &replica(0), (), 1, outcome, start);
+            assert!(!contacts.failing_over(&replica(0)), "{outcome:?}");
+            assert!(pending.is_empty());
+        }
     }
 
     #[test]
@@ -1432,7 +2101,109 @@ mod tests {
         );
         assert!(book.start_lease(&replica(1), 1).is_err());
         assert!(book.is_placed(&replica(1)));
-        assert!(book.start_lease(&replica(2), 1).is_ok());
+        // Not revoked, so not killed: the reconciler stops it with its
+        // grace. But the lease is gone, so a restart can't start it again
+        // on a node the leader just said isn't its home.
+        assert!(book.start_lease(&replica(2), 1).is_err());
+        assert!(book.is_placed(&replica(2)));
+        assert!(book.start_lease(&replica(3), 1).is_err());
+    }
+
+    /// `relish council recover --force`, or a restore from a backup, can
+    /// put a replica's epoch back. The placement poll's lower epoch looks
+    /// stale and changes nothing, but the leader's answer says the epoch it
+    /// holds is lower than the one asked: the book follows it, and the
+    /// next renewal leases the replica again.
+    #[test]
+    fn a_council_whose_epochs_went_back_is_followed_from_its_answer() {
+        let book = LeaseBook::default();
+        book.place(&BTreeMap::from([(replica(0), 5)]), 0);
+        book.grant(&replica(0), 5, 0);
+        book.place(&BTreeMap::from([(replica(0), 2)]), 0);
+        assert_eq!(
+            book.renewals(),
+            vec![ReplicaGrant {
+                replica: replica(0),
+                epoch: 5
+            }]
+        );
+        let went_back = WriterRenewAnswer {
+            granted: Vec::new(),
+            refused: vec![WriterRefused {
+                replica: replica(0),
+                refusal: WriterRefusal::EpochMoved {
+                    asked: 5,
+                    current: 2,
+                },
+            }],
+        };
+        assert!(book.apply(&went_back, 0).is_empty());
+        assert_eq!(
+            book.renewals(),
+            vec![ReplicaGrant {
+                replica: replica(0),
+                epoch: 2
+            }]
+        );
+        assert_eq!(book.grant(&replica(0), 2, 0), Some(at(2, 60 * SECOND)));
+        assert!(book.start_lease(&replica(0), SECOND).is_ok());
+        // A newer epoch than the one held is a move this node hasn't been
+        // placed at yet: the placement poll brings it, not the answer.
+        let ahead = WriterRenewAnswer {
+            granted: Vec::new(),
+            refused: vec![WriterRefused {
+                replica: replica(0),
+                refusal: WriterRefusal::EpochMoved {
+                    asked: 2,
+                    current: 3,
+                },
+            }],
+        };
+        book.apply(&ahead, 0);
+        assert_eq!(book.renewals()[0].epoch, 2);
+    }
+
+    /// The whole path after a council recovery, in the order a node sees
+    /// it: the placement poll brings the lower epoch first (ignored), the
+    /// leader's refusal names it (followed), the next poll repeats it
+    /// (now the same epoch), and the next renewal is granted.
+    #[test]
+    fn after_a_council_recovery_the_next_renewal_leases_the_replica() {
+        let book = LeaseBook::default();
+        book.place(&BTreeMap::from([(replica(0), 7)]), 0);
+        book.grant(&replica(0), 7, 0);
+        book.place(&BTreeMap::from([(replica(0), 3)]), SECOND);
+        assert_eq!(book.renewals()[0].epoch, 7);
+        let refused = WriterRenewAnswer {
+            granted: Vec::new(),
+            refused: vec![WriterRefused {
+                replica: replica(0),
+                refusal: WriterRefusal::EpochMoved {
+                    asked: 7,
+                    current: 3,
+                },
+            }],
+        };
+        assert!(book.apply(&refused, SECOND).is_empty());
+        book.place(&BTreeMap::from([(replica(0), 3)]), 2 * SECOND);
+        assert!(book.is_placed(&replica(0)));
+        let renewals = book.renewals();
+        assert_eq!(renewals[0].epoch, 3);
+        let granted = WriterRenewAnswer {
+            granted: renewals,
+            refused: Vec::new(),
+        };
+        assert_eq!(
+            book.apply(&granted, 3 * SECOND),
+            vec![LeasePush::Extend {
+                replica: replica(0),
+                lease: at(3, 63 * SECOND)
+            }]
+        );
+        assert_eq!(
+            book.start_lease(&replica(0), 4 * SECOND),
+            Ok(at(3, 63 * SECOND))
+        );
     }
 
     /// #3251 with the placement poll first: the poll takes the replica
@@ -1511,6 +2282,46 @@ mod tests {
         );
     }
 
+    /// #3284 review: an app already running on a node that can't fence
+    /// its writer (rootless runc) can't gain a standby by a later apply:
+    /// its next start there would be refused with its volume stuck on
+    /// that node. The refusal names the replica, the node and the move
+    /// that fixes it. A node that hasn't reported isn't judged.
+    #[test]
+    fn a_standby_is_refused_for_a_replica_on_a_node_that_cant_fence_it() {
+        let app = crate::meat::types::AppId::new("db", "shop");
+        let placement = |node: &str, ordinal| crate::meat::types::Placement {
+            node_id: NodeId::new(node),
+            resources: crate::meat::types::Resources::new(0, 0, 0),
+            ordinal,
+        };
+        let fences = |node: &str| match node {
+            "rootful" => Some(true),
+            "rootless" => Some(false),
+            _ => None,
+        };
+        let placements = [placement("rootful", 0), placement("rootless", 1)];
+        let refusal = standby_on_unfenced_node(&app, &placements, |node| fences(&node.0))
+            .expect("a replica on rootless runc is refused");
+        for words in [
+            "shop/db",
+            "replica 1",
+            "rootless",
+            "move it to a node that can fence its writer first",
+            "relish move shop/db --replica 1 --to NODE",
+        ] {
+            assert!(refusal.contains(words), "{words:?} not in {refusal}");
+        }
+        assert_eq!(
+            standby_on_unfenced_node(&app, &[placement("rootful", 0)], |node| fences(&node.0)),
+            None
+        );
+        assert_eq!(
+            standby_on_unfenced_node(&app, &[placement("unreported", 0)], |node| fences(&node.0)),
+            None
+        );
+    }
+
     #[test]
     fn an_app_with_a_standby_may_have_no_unfenced_containers() {
         let plain: AppSpec = toml::from_str("image = 'postgres:17'\n").unwrap();
@@ -1526,9 +2337,40 @@ mod tests {
         );
     }
 
+    /// Review of #3292: an app whose `[standby]` was dropped after a
+    /// failover still revokes its old home: the failover's refusal comes
+    /// before "not protected", which wouldn't kill a thawed old home.
     #[test]
-    fn no_app_is_protected_before_group_three_lands() {
-        let spec: AppSpec = toml::from_str("image = 'postgres:17'\n").unwrap();
-        assert!(!standby_protected(&spec));
+    fn a_failed_over_home_is_revoked_even_once_the_standby_is_dropped() {
+        let view = PlacementView {
+            home: Some(node("n2")),
+            epoch: 2,
+            protected: false,
+            failed_over_at: Some(2),
+        };
+        let refusal = grant_decision(&view, &node("n1"), 1).unwrap_err();
+        assert_eq!(
+            refusal,
+            WriterRefusal::FailedOver {
+                asked: 1,
+                current: 2
+            }
+        );
+        assert!(refusal.revokes());
+        assert_eq!(
+            grant_decision(&view, &node("n2"), 2),
+            Err(WriterRefusal::NotProtected)
+        );
+    }
+
+    #[test]
+    fn only_an_app_with_a_standby_is_protected() {
+        let plain: AppSpec = toml::from_str("image = 'postgres:17'\n").unwrap();
+        assert!(!standby_protected(&plain));
+        let protected: AppSpec = toml::from_str(
+            "image = 'postgres:17'\n[[volumes]]\npath = '/data'\n[standby]\nmax_loss = '5m'\n",
+        )
+        .unwrap();
+        assert!(standby_protected(&protected));
     }
 }

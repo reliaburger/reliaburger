@@ -683,6 +683,18 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "failover-needs-recovery",
+        severities: WARNING,
+        meaning: "an app failed over onto its standby, and the new home never started it: the failover holds the app until an operator resolves it",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "failover-withheld",
+        severities: WARNING,
+        meaning: "an app isn't running, and the leader won't fail it over by itself (failover = \"manual\", an old or unsettled copy, a cordoned node or a standby node that can't fence it)",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "volume-unprotected",
         severities: WARNING,
         meaning: "an app with one replica and a managed volume has no standby, and its node uploads no archives: the volume dies with the node",

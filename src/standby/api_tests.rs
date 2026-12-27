@@ -62,6 +62,16 @@ async fn node_api(
     node_name: &str,
     volumes_dir: std::path::PathBuf,
 ) -> std::net::SocketAddr {
+    node_api_with(council, node_name, volumes_dir, |router| router).await
+}
+
+/// [`node_api`] with more layers on its router.
+async fn node_api_with(
+    council: &Arc<CouncilNode>,
+    node_name: &str,
+    volumes_dir: std::path::PathBuf,
+    layers: impl FnOnce(axum::Router) -> axum::Router,
+) -> std::net::SocketAddr {
     let (tx, mut rx) = mpsc::channel::<crate::bun::agent::AgentCommand>(32);
     tokio::spawn(async move {
         while let Some(command) = rx.recv().await {
@@ -106,6 +116,7 @@ async fn node_api(
     .layer(axum::Extension(VolumeTransferPolicy {
         allow_insecure: true,
     }));
+    let router = layers(router);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -326,6 +337,484 @@ async fn the_leader_records_a_cut_only_from_the_standby_at_its_generation() {
     // An earlier cut, reported late, changes nothing.
     let (status, body) = report("api-standby-2", 1, 1).await;
     assert_eq!(status, 409, "{body}");
+}
+
+/// Record cut `g1-{sequence}` of `standby`'s generation 1 in the council.
+async fn record_cut(council: &CouncilNode, standby: &str, sequence: u64, taken_at: u64) {
+    let written = council
+        .write(RaftRequest::Standby(Box::new(StandbyChange::Cut {
+            app: db(),
+            generation: 1,
+            node: NodeId::new(standby),
+            cut: crate::standby::StandbyCut {
+                name: format!("g1-{sequence}"),
+                sequence,
+                taken_at_unix_ms: taken_at,
+                recorded_at_unix_ms: 0,
+                epoch: 0,
+                bytes: 42,
+                volume_ids: Default::default(),
+            },
+            at_unix_ms: taken_at + 100,
+        })))
+        .await
+        .unwrap();
+    assert!(
+        !matches!(
+            written,
+            crate::council::types::CouncilResponse::Refused { .. }
+        ),
+        "{written:?}"
+    );
+}
+
+/// #2114, by hand: `relish volumes failover` needs the operator's word, a
+/// standby holding a whole cut, and the right node; then one entry moves
+/// the app, and the old home's next renewal is refused as failed over.
+#[tokio::test]
+async fn a_failover_by_hand_needs_the_operators_word_and_a_whole_cut() {
+    use crate::mustard::state::NodeState;
+    let council = council_with_standby("fo-home-1", "fo-standby-1").await;
+    let dir = tempfile::tempdir().unwrap();
+    let roster = roster(&[
+        ("fo-home-1", NodeState::Dead),
+        ("fo-standby-1", NodeState::Alive),
+    ])
+    .await;
+    let leader = node_api_with(
+        &council,
+        "fo-leader-1",
+        dir.path().to_path_buf(),
+        |router| {
+            router
+                .layer(axum::Extension(roster))
+                .layer(axum::Extension(quick()))
+        },
+    )
+    .await;
+    let failover =
+        |body: serde_json::Value| post_json(format!("http://{leader}/v1/volumes/failover"), body);
+    let (status, body) = failover(serde_json::json!({
+        "app": "db", "namespace": "default"
+    }))
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("--yes"), "{body}");
+    // Still seeding: nothing to start from.
+    let (status, body) = failover(serde_json::json!({
+        "app": "db", "namespace": "default", "yes": true
+    }))
+    .await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("still seeding"), "{body}");
+
+    record_cut(&council, "fo-standby-1", 2, 1_000).await;
+    // The writer lease's wait still holds, counted from this leader's
+    // takeover: quick() makes it 200 ms.
+    council
+        .writer_contacts()
+        .lock()
+        .await
+        .observe_term(council.current_term(), std::time::Instant::now());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let (status, body) = failover(serde_json::json!({
+        "app": "db", "namespace": "default", "to": "fo-other-1", "yes": true
+    }))
+    .await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("fo-standby-1"), "{body}");
+
+    let (status, body) = failover(serde_json::json!({
+        "app": "db", "namespace": "default", "yes": true
+    }))
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let record: crate::moves::MoveRecord = serde_json::from_str(&body).unwrap();
+    assert_eq!(record.mode, crate::moves::MoveMode::Failover);
+    assert_eq!(record.target, NodeId::new("fo-standby-1"));
+    let facts = record.failover.unwrap();
+    assert_eq!(facts.cut.name, "g1-2");
+    assert!(!facts.automatic);
+
+    let desired = council.desired_state().await;
+    let replica = crate::moves::Replica {
+        app: db(),
+        ordinal: 0,
+    };
+    assert_eq!(desired.moves.epoch(&replica), 1);
+    assert_eq!(
+        desired.scheduling.get(&db()).unwrap()[0].node_id,
+        NodeId::new("fo-standby-1")
+    );
+    let standby = desired.standbys.get(&db()).unwrap();
+    assert_eq!(standby.node, Some(NodeId::new("fo-home-1")));
+    assert_eq!(standby.base.as_ref().unwrap().name, "g1-2");
+    // The failover ended: the contacts lock nothing for it any more, and
+    // the old home's renewal is refused, which kills its copy.
+    let contacts = council.writer_contacts().lock().await;
+    assert!(!contacts.failing_over(&replica));
+    drop(contacts);
+    assert!(council.pending_failovers().lock().await.is_empty());
+    let view = crate::moves::writer_lease::placement_view(&desired, &replica);
+    assert!(
+        crate::moves::writer_lease::grant_decision(&view, &NodeId::new("fo-home-1"), 0)
+            .unwrap_err()
+            .revokes()
+    );
+    // Again: nothing left to fail over from.
+    let (status, body) = failover(serde_json::json!({
+        "app": "db", "namespace": "default", "yes": true
+    }))
+    .await;
+    assert_eq!(status, 409, "{body}");
+}
+
+fn member(
+    name: &str,
+    state: crate::mustard::state::NodeState,
+) -> crate::mustard::membership::MembershipSnapshot {
+    crate::mustard::membership::MembershipSnapshot {
+        node_id: NodeId::new(name),
+        address: "127.0.0.1:1".parse().unwrap(),
+        state,
+        incarnation: 1,
+        is_council: false,
+        is_leader: false,
+        labels: Default::default(),
+        first_seen: std::time::Instant::now(),
+        resources: None,
+    }
+}
+
+/// #2114: the leader fails an app over by itself only once its home is
+/// dead and silent for the waits, its standby alive with a whole cut; and
+/// not one whose app says `failover = "manual"`.
+#[tokio::test]
+async fn the_leader_fails_over_a_dead_silent_home_onto_a_live_standby() {
+    use crate::mustard::state::NodeState;
+    let council = council_with_standby("lr-home-1", "lr-standby-1").await;
+    record_cut(&council, "lr-standby-1", 3, now_ms()).await;
+    let quick = crate::moves::writer_lease::FailoverTimings {
+        failover_after: std::time::Duration::ZERO,
+        lease: std::time::Duration::from_millis(100),
+        margin: std::time::Duration::from_millis(100),
+    };
+    let mut watch = crate::bun::failover::HomeWatch::default();
+    let replica = crate::moves::Replica {
+        app: db(),
+        ordinal: 0,
+    };
+    // Alive: nothing happens, however silent.
+    let alive = [
+        member("lr-home-1", NodeState::Alive),
+        member("lr-standby-1", NodeState::Alive),
+    ];
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    crate::bun::failover::leader_round(&council, &alive, &fences(), &quick, &mut watch).await;
+    assert_eq!(council.desired_state().await.moves.epoch(&replica), 0);
+    // Dead, but the standby is dead too.
+    let both_dead = [
+        member("lr-home-1", NodeState::Dead),
+        member("lr-standby-1", NodeState::Dead),
+    ];
+    crate::bun::failover::leader_round(&council, &both_dead, &fences(), &quick, &mut watch).await;
+    assert_eq!(council.desired_state().await.moves.epoch(&replica), 0);
+    // Dead, but it renewed just now.
+    council
+        .writer_contacts()
+        .lock()
+        .await
+        .record(&replica, std::time::Instant::now());
+    let home_dead = [
+        member("lr-home-1", NodeState::Dead),
+        member("lr-standby-1", NodeState::Alive),
+    ];
+    crate::bun::failover::leader_round(&council, &home_dead, &fences(), &quick, &mut watch).await;
+    assert_eq!(council.desired_state().await.moves.epoch(&replica), 0);
+    // Silent for the waits: it fails over.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    crate::bun::failover::leader_round(&council, &home_dead, &fences(), &quick, &mut watch).await;
+    let desired = council.desired_state().await;
+    assert_eq!(desired.moves.epoch(&replica), 1);
+    let record = desired.moves.latest_for(&replica).unwrap();
+    let facts = record.failover.as_ref().unwrap();
+    assert!(facts.automatic);
+    assert_eq!(facts.cut.name, "g1-3");
+    assert!(facts.home_dead_for_ms.is_some());
+    assert_eq!(record.requested_by, "leader");
+}
+
+#[tokio::test]
+async fn the_leader_leaves_a_manual_app_to_its_operator() {
+    use crate::mustard::state::NodeState;
+    let council = council_with_standby("lr-home-2", "lr-standby-2").await;
+    let spec: crate::config::app::AppSpec = toml::from_str(
+        "image = 'postgres:17'\n[[volumes]]\npath = '/data'\n[standby]\nmax_loss = '5m'\n\
+         failover = 'manual'\n",
+    )
+    .unwrap();
+    council
+        .write(RaftRequest::AppSpec {
+            app_id: db(),
+            spec: Box::new(spec),
+        })
+        .await
+        .unwrap();
+    record_cut(&council, "lr-standby-2", 3, now_ms()).await;
+    let quick = crate::moves::writer_lease::FailoverTimings {
+        failover_after: std::time::Duration::ZERO,
+        lease: std::time::Duration::ZERO,
+        margin: std::time::Duration::ZERO,
+    };
+    let home_dead = [
+        member("lr-home-2", NodeState::Dead),
+        member("lr-standby-2", NodeState::Alive),
+    ];
+    let mut watch = crate::bun::failover::HomeWatch::default();
+    crate::bun::failover::leader_round(&council, &home_dead, &fences(), &quick, &mut watch).await;
+    let replica = crate::moves::Replica {
+        app: db(),
+        ordinal: 0,
+    };
+    assert_eq!(council.desired_state().await.moves.epoch(&replica), 0);
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// The standby nodes the tests use, each reporting that it can stop an app
+/// whose workload owner dies (#3291).
+fn fences() -> std::collections::HashMap<NodeId, bool> {
+    [
+        "lr-standby-1",
+        "lr-standby-2",
+        "lr-standby-3",
+        "lr-standby-4",
+    ]
+    .into_iter()
+    .map(|node| (NodeId::new(node), true))
+    .collect()
+}
+
+fn quick() -> crate::moves::writer_lease::FailoverTimings {
+    crate::moves::writer_lease::FailoverTimings {
+        failover_after: std::time::Duration::ZERO,
+        lease: std::time::Duration::from_millis(100),
+        margin: std::time::Duration::from_millis(100),
+    }
+}
+
+/// A council whose app `db` on `home` has a standby on `standby` holding a
+/// cut taken `age_ms` ago, the home dead in gossip and silent past the
+/// quick waits: one leader round, and whether it failed over.
+async fn round_after_silence(
+    home: &str,
+    standby: &str,
+    age_ms: u64,
+    fences: std::collections::HashMap<NodeId, bool>,
+    before: impl AsyncFnOnce(&CouncilNode),
+) -> bool {
+    use crate::mustard::state::NodeState;
+    let council = council_with_standby(home, standby).await;
+    record_cut(&council, standby, 3, now_ms() - age_ms).await;
+    before(&council).await;
+    let mut watch = crate::bun::failover::HomeWatch::default();
+    let home_dead = [
+        member(home, NodeState::Dead),
+        member(standby, NodeState::Alive),
+    ];
+    crate::bun::failover::leader_round(&council, &home_dead, &fences, &quick(), &mut watch).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    crate::bun::failover::leader_round(&council, &home_dead, &fences, &quick(), &mut watch).await;
+    let replica = crate::moves::Replica {
+        app: db(),
+        ordinal: 0,
+    };
+    council.desired_state().await.moves.epoch(&replica) == 1
+}
+
+/// Review of #3292, item 2: a copy a week old when the home went silent is
+/// never the leader's to fail over onto; a fresh one is.
+#[tokio::test]
+async fn the_leader_leaves_a_week_old_copy_to_its_operator() {
+    let week = 7 * 24 * 3600 * 1000;
+    assert!(!round_after_silence("lr-home-3", "lr-standby-3", week, fences(), async |_| {}).await);
+    assert!(round_after_silence("lr-home-4", "lr-standby-4", 1_000, fences(), async |_| {}).await);
+}
+
+/// Review of #3292, item 4: a home someone cordoned is planned downtime,
+/// and waits.
+#[tokio::test]
+async fn the_leader_leaves_a_cordoned_home_alone() {
+    let cordoned = round_after_silence(
+        "lr-home-5",
+        "lr-standby-4",
+        1_000,
+        fences(),
+        async |council| {
+            let written = council
+                .write(RaftRequest::Cordon {
+                    node_id: "lr-home-5".into(),
+                    reason: crate::cluster::cordon::CordonReason::Operator,
+                    set_by: "operator".into(),
+                    set_at_unix_ms: 1,
+                })
+                .await
+                .unwrap();
+            assert!(
+                !matches!(
+                    written,
+                    crate::council::types::CouncilResponse::Refused { .. }
+                ),
+                "{written:?}"
+            );
+        },
+    )
+    .await;
+    assert!(!cordoned);
+}
+
+/// #3291: never onto a node that hasn't said it can stop the app if its
+/// workload owner dies.
+#[tokio::test]
+async fn the_leader_never_fails_over_onto_a_node_that_cannot_fence() {
+    let none = std::collections::HashMap::new();
+    assert!(!round_after_silence("lr-home-6", "lr-standby-4", 1_000, none, async |_| {}).await);
+    let refuses: std::collections::HashMap<NodeId, bool> =
+        [(NodeId::new("lr-standby-4"), false)].into();
+    assert!(!round_after_silence("lr-home-7", "lr-standby-4", 1_000, refuses, async |_| {}).await);
+}
+
+/// Gossip's roster as a node's API holds it.
+async fn roster(
+    members: &[(&str, crate::mustard::state::NodeState)],
+) -> crate::bun::api::KnownMembers {
+    let known = crate::bun::api::KnownMembers::default();
+    let roster = members
+        .iter()
+        .map(|(name, state)| crate::bun::api::RosterMember {
+            info: crate::bun::api::NodeMembershipInfo {
+                node_id: NodeId::new(*name),
+                address: "127.0.0.1:1".parse().unwrap(),
+                api_advertised: true,
+                jobs: None,
+            },
+            gossip_address: "127.0.0.1:2".parse().unwrap(),
+            state: *state,
+            incarnation: 1,
+            labels: Default::default(),
+        })
+        .collect();
+    known
+        .refresh(roster, &Default::default(), std::time::Instant::now())
+        .await;
+    known
+}
+
+/// Review of #3292, item 1 and M1: `--yes` skips only gossip's two
+/// minutes. The failover by hand waits out the old home's writer lease and
+/// its margin, says how long is left, and is refused unless this node's
+/// roster has the home dead or gone and the standby alive.
+#[tokio::test]
+async fn a_failover_by_hand_waits_out_the_lease_and_needs_the_home_dead() {
+    use crate::mustard::state::NodeState;
+    let council = council_with_standby("fo-home-2", "fo-standby-2").await;
+    record_cut(&council, "fo-standby-2", 2, now_ms()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ask = |leader: std::net::SocketAddr| {
+        post_json(
+            format!("http://{leader}/v1/volumes/failover"),
+            serde_json::json!({"app": "db", "namespace": "default", "yes": true}),
+        )
+    };
+    // No roster: refused.
+    let bare = node_api(&council, "fo-leader-2", dir.path().to_path_buf()).await;
+    let (status, body) = ask(bare).await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("roster"), "{body}");
+    // The home only suspect, or the standby not alive: refused.
+    for (home, standby, words) in [
+        (NodeState::Suspect, NodeState::Alive, "suspect"),
+        (NodeState::Alive, NodeState::Alive, "alive"),
+        (NodeState::Dead, NodeState::Suspect, "fo-standby-2"),
+    ] {
+        let roster = roster(&[("fo-home-2", home), ("fo-standby-2", standby)]).await;
+        let leader = node_api_with(
+            &council,
+            "fo-leader-2",
+            dir.path().to_path_buf(),
+            |router| router.layer(axum::Extension(roster)),
+        )
+        .await;
+        let (status, body) = ask(leader).await;
+        assert_eq!(status, 409, "{body}");
+        assert!(body.contains(words), "{words}: {body}");
+    }
+    // The home dead, inside the lease's window: refused, with the seconds
+    // left; after it, admitted.
+    let timings = crate::moves::writer_lease::FailoverTimings {
+        failover_after: std::time::Duration::from_secs(600),
+        lease: std::time::Duration::from_secs(2),
+        margin: std::time::Duration::from_secs(1),
+    };
+    let roster = roster(&[
+        ("fo-home-2", NodeState::Dead),
+        ("fo-standby-2", NodeState::Alive),
+    ])
+    .await;
+    let leader = node_api_with(
+        &council,
+        "fo-leader-2",
+        dir.path().to_path_buf(),
+        |router| {
+            router
+                .layer(axum::Extension(roster))
+                .layer(axum::Extension(timings))
+        },
+    )
+    .await;
+    council.writer_contacts().lock().await.record(
+        &crate::moves::Replica {
+            app: db(),
+            ordinal: 0,
+        },
+        std::time::Instant::now(),
+    );
+    let (status, body) = ask(leader).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("s more"), "{body}");
+    tokio::time::sleep(std::time::Duration::from_millis(3_200)).await;
+    let (status, body) = ask(leader).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+/// Review of #3292, M2: a home whose failed-over volume isn't live yet
+/// takes no cut: whatever is at the live path isn't the app's volume.
+#[tokio::test]
+async fn a_home_takes_no_cut_while_its_volume_is_not_live() {
+    let council = council_with_standby("nl-home-1", "nl-standby-1").await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = node_api(&council, "nl-home-1", dir.path().to_path_buf()).await;
+    record_orders(&council, "nl-home-1").await;
+    crate::moves::serving::record_not_live(
+        "nl-home-1",
+        std::collections::BTreeSet::from([("default".to_string(), "db".to_string())]),
+    );
+    let (status, body) = post_json(
+        format!("http://{home}/v1/standby/cut"),
+        serde_json::json!({
+            "app": { "name": "db", "namespace": "default" },
+            "generation": 1,
+        }),
+    )
+    .await;
+    crate::moves::serving::record_not_live("nl-home-1", Default::default());
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("isn't live"), "{body}");
 }
 
 /// #2114 done-when, on real Btrfs, through the nodes' real APIs: the
