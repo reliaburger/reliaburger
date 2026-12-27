@@ -4943,9 +4943,10 @@ fn node_share_spec(assignment: &NodeAssignment) -> AppSpec {
     spec.ordinals = Some(assignment.ordinals.clone());
     spec.owner = None;
     spec.provenance = None;
-    // The standby is the leader's and the home's to run (#2114): a node
-    // redeploys when its share changes, and declaring one restarts nothing.
-    spec.standby = None;
+    // A node starts a standby-protected replica under the writer lease
+    // (#2114), so its share says the app is protected; the window is the
+    // leader's, so changing it redeploys nothing.
+    spec.standby = crate::standby::StandbySpec::protection_marker(spec.standby.as_ref());
     spec
 }
 
@@ -5517,10 +5518,11 @@ async fn deploy_outcome(
 mod tests {
     use super::*;
 
-    /// #2114: a node's share of an app leaves the standby out, so declaring
-    /// one, or changing its window, redeploys nothing.
+    /// #2114: a node's share says the app is standby-protected (its replica
+    /// starts under the writer lease), so declaring or removing a standby
+    /// redeploys it once; changing the window redeploys nothing.
     #[test]
-    fn a_nodes_share_leaves_the_standby_out() {
+    fn a_nodes_share_says_the_app_is_protected_but_not_its_window() {
         let spec: AppSpec = toml::from_str(
             "image = 'postgres:17'\n[[volumes]]\npath = '/data'\n[standby]\nmax_loss = '5m'\n",
         )
@@ -5536,8 +5538,17 @@ mod tests {
                 held: false,
             })
         };
-        assert_eq!(share(&spec), share(&plain));
-        assert_eq!(share(&spec).standby, None);
+        assert_ne!(share(&spec), share(&plain));
+        assert_eq!(
+            share(&spec).standby,
+            crate::standby::StandbySpec::protection_marker(spec.standby.as_ref())
+        );
+        let mut wider = spec.clone();
+        wider.standby = Some(crate::standby::StandbySpec {
+            max_loss: "2h".parse().unwrap(),
+        });
+        assert_eq!(share(&spec), share(&wider));
+        assert_eq!(share(&plain).standby, None);
     }
     use crate::reporting::types::{ResourceUsage, StateReport};
     use std::collections::HashMap;
