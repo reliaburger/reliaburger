@@ -313,25 +313,40 @@ pub struct Transfer {
     pub attempt: u32,
     /// When the attempt's stage started, in milliseconds since the Unix
     /// epoch by the clock of the node doing it (the source while it hashes,
-    /// the target while it copies).
+    /// the target while it copies). Only ever compared for equality with a
+    /// start by the same node: clocks go back.
     pub started_at_unix_ms: u64,
+    /// When the source's hashing this stage builds on started, by the
+    /// source's clock: the hashing's own start, and for the copy the
+    /// hashing whose manifests it copies, when the leader knows it. A
+    /// hashing seen after the copy started again only if its start differs
+    /// from this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hashing_started_at_unix_ms: Option<u64>,
     /// When the leader last saw the counts grow, in milliseconds since the
     /// Unix epoch by the leader's clock.
     pub grew_at_unix_ms: u64,
 }
 
 impl Transfer {
-    /// Whether `next` is a new attempt: the copy started again (a later
+    /// Whether `next` is a new attempt: the copy started again (another
     /// start), the hashing did, or the source hashes again after a copy,
     /// which means the copy will start over. Its counts start from zero.
+    ///
+    /// A hashing seen after a copy is a new attempt only when it isn't the
+    /// hashing the copy was built on: a new leader whose first sight is the
+    /// source's finished hash, before the target's report has reached it,
+    /// sees the same copy, not a new one (#3175 review).
     pub fn restarted_by(&self, next: &Transfer) -> bool {
         match (self.stage, next.stage) {
             (TransferStage::Copying, TransferStage::Copying) => {
-                next.started_at_unix_ms > self.started_at_unix_ms
+                next.started_at_unix_ms != self.started_at_unix_ms
             }
-            (TransferStage::Copying, _) => true,
+            (TransferStage::Copying, _) => self
+                .hashing_started_at_unix_ms
+                .is_some_and(|built_on| built_on != next.started_at_unix_ms),
             (_, TransferStage::Copying) => false,
-            _ => next.started_at_unix_ms > self.started_at_unix_ms,
+            _ => next.started_at_unix_ms != self.started_at_unix_ms,
         }
     }
 
@@ -362,8 +377,15 @@ impl Transfer {
     }
 
     /// This note as the next one after `noted`: numbered as the attempt
-    /// it belongs to.
+    /// it belongs to, and for a copy whose hashing the leader didn't see,
+    /// built on the hashing `noted` names.
     pub fn numbered_after(mut self, noted: Option<&Transfer>) -> Transfer {
+        if self.stage == TransferStage::Copying && self.hashing_started_at_unix_ms.is_none() {
+            self.hashing_started_at_unix_ms = noted.and_then(|noted| match noted.stage {
+                TransferStage::Copying => noted.hashing_started_at_unix_ms,
+                TransferStage::Hashing | TransferStage::Hashed => Some(noted.started_at_unix_ms),
+            });
+        }
         self.attempt = match noted {
             None => 1,
             Some(noted) if noted.restarted_by(&self) => noted.attempt.saturating_add(1),
@@ -1399,6 +1421,7 @@ mod tests {
                 entries,
                 attempt: 1,
                 started_at_unix_ms: 1,
+                hashing_started_at_unix_ms: None,
                 grew_at_unix_ms: at,
             },
         };
@@ -1435,6 +1458,7 @@ mod tests {
                         entries: 400,
                         attempt: 1,
                         started_at_unix_ms: 1,
+                        hashing_started_at_unix_ms: None,
                         grew_at_unix_ms: 90,
                     },
                 },
@@ -1472,8 +1496,9 @@ mod tests {
 
     /// #3175: a copy that starts again is the next attempt: its note may
     /// count less, and clears what the last attempt had imported, so the
-    /// retry's own progress can be committed. Only the next number, and
-    /// only a later start, is taken; the last attempt's counts are no proof
+    /// retry's own progress can be committed. Only the next number is
+    /// taken, and any other start counts, an earlier one too (a clock can
+    /// go back across a restart); the last attempt's counts are no proof
     /// for this one.
     #[test]
     fn a_copy_that_starts_again_is_a_new_attempt_from_zero() {
@@ -1491,6 +1516,7 @@ mod tests {
                 entries: 0,
                 attempt,
                 started_at_unix_ms: started,
+                hashing_started_at_unix_ms: None,
                 grew_at_unix_ms: 50,
             },
         };
@@ -1507,7 +1533,6 @@ mod tests {
         assert_eq!(moves.records[&id].imported_bytes, 5 << 30);
         for (stale, why) in [
             (counted(3, 20, 1 << 20), "skips an attempt"),
-            (counted(2, 5, 1 << 20), "an earlier start"),
             (counted(1, 20, 1 << 20), "a retry under the same number"),
         ] {
             assert_eq!(

@@ -258,6 +258,7 @@ mod tests {
             entries: 340,
             attempt: 1,
             started_at_unix_ms: 1,
+            hashing_started_at_unix_ms: None,
             grew_at_unix_ms: 100_000,
         };
         assert_eq!(
@@ -282,6 +283,7 @@ mod tests {
                 entries,
                 attempt: 1,
                 started_at_unix_ms: 1,
+                hashing_started_at_unix_ms: None,
                 grew_at_unix_ms: 100_000,
             }));
             transfer_line(&record, 400_000).unwrap()
@@ -308,6 +310,7 @@ mod tests {
             entries: 2,
             attempt: 2,
             started_at_unix_ms: 1,
+            hashing_started_at_unix_ms: None,
             grew_at_unix_ms: 100_000,
         }));
         assert_eq!(
@@ -328,6 +331,7 @@ mod tests {
             entries: 1,
             attempt: 1,
             started_at_unix_ms: 1,
+            hashing_started_at_unix_ms: None,
             grew_at_unix_ms: 1,
         }));
         done.phase = MovePhase::StateReady;

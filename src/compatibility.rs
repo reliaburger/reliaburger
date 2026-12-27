@@ -625,8 +625,9 @@ pub struct Compatibility {
 /// relayed `GET /v1/nodes/{node}/drain` (protocol). Under the same bump.
 /// Transfer attempts (#3175): `MoveReport::Hashing` and `Importing` gain a
 /// required `started_at_unix_ms` (protocol); `MoveChange::Progress` gains
-/// `started_at_unix_ms` and `Transfer` gains `attempt` and
-/// `started_at_unix_ms` (state). Under the same bump.
+/// `started_at_unix_ms` and `Transfer` gains `attempt`,
+/// `started_at_unix_ms` and `hashing_started_at_unix_ms` (state). Under the
+/// same bump.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

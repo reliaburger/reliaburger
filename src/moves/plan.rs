@@ -303,20 +303,19 @@ fn progress_due(record: &MoveRecord, context: &Context<'_>) -> Option<MoveChange
                 entries,
                 started_at_unix_ms,
             } if *id == record.id && *node == record.target => {
-                furthest = furthest.max(Some((*started_at_unix_ms, *bytes, *entries)));
+                furthest = furthest.max(Some((*bytes, *entries, *started_at_unix_ms)));
             }
             _ => {}
         }
     }
     // Only the attempt the record's note names: what it has imported is
-    // the baseline, and a retry is noted (which clears it) before its
-    // progress counts (#3175).
-    let (started_at_unix_ms, bytes, entries) =
-        furthest.filter(|(started_at, bytes, entries)| {
-            let noted = record
-                .transfer
-                .filter(|noted| noted.stage == TransferStage::Copying)
-                .is_none_or(|noted| noted.started_at_unix_ms == *started_at);
+    // the baseline, and a copy is noted (a retry's note clears it) before
+    // its progress counts (#3175).
+    let (bytes, entries, started_at_unix_ms) =
+        furthest.filter(|(bytes, entries, started_at)| {
+            let noted = record.transfer.is_some_and(|noted| {
+                noted.stage == TransferStage::Copying && noted.started_at_unix_ms == *started_at
+            });
             noted
                 && *bytes >= record.imported_bytes
                 && *entries >= record.imported_entries
@@ -548,8 +547,8 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
             .filter(|noted| noted.attempt > MAX_TRANSFER_ATTEMPTS)
         {
             return Some(cancel(format!(
-                "the transfer of {}'s volumes started again {} times; a move allows {} \
-                 attempts (the last: {})",
+                "the transfer of {}'s volumes started again {} times, more than the {} \
+                 attempts a move allows; now {}",
                 record.replica,
                 noted.attempt - 1,
                 MAX_TRANSFER_ATTEMPTS,
@@ -859,12 +858,13 @@ mod tests {
             // the phase has waited at most a minute.
             let context = Context {
                 waited_ms: minute,
+                transfer: Some(seen(TransferStage::Copying, elapsed * (1 << 30), 0, now)),
                 ..context(&reports, now)
             };
             let current = moves.records[&MoveId(1)].clone();
             match next(&current, context) {
                 None => {}
-                Some(change @ MoveChange::Progress { .. }) => {
+                Some(change @ (MoveChange::Progress { .. } | MoveChange::Counted { .. })) => {
                     // Only a request reads its admission.
                     let unread = crate::moves::Admission {
                         placed_on: None,
@@ -921,6 +921,7 @@ mod tests {
             entries,
             attempt: 1,
             started_at_unix_ms: 1,
+            hashing_started_at_unix_ms: None,
             grew_at_unix_ms: grew_at,
         }
     }
@@ -1023,6 +1024,96 @@ mod tests {
         );
     }
 
+    /// #3175 review: no progress before the record notes the copy. Until
+    /// then the baseline may be another attempt's, which is how a retry
+    /// could look like no progress at all.
+    #[test]
+    fn no_progress_is_committed_before_the_copy_is_noted() {
+        let mut moving = carrying(MovePhase::SourceFenced);
+        let now = 1_000 + 2 * PROGRESS_COMMIT_MS;
+        let copying = importing(10 << 30);
+        assert_eq!(next(&moving, context(&copying, now)), None);
+        moving.transfer = Some(seen(TransferStage::Hashed, 1 << 30, 3, 1_000));
+        assert_eq!(next(&moving, context(&copying, now)), None);
+        moving.transfer = Some(seen(TransferStage::Copying, 1, 1, 1_000));
+        assert!(matches!(
+            next(&moving, context(&copying, now)),
+            Some(MoveChange::Progress { .. })
+        ));
+    }
+
+    /// #3175 review: a new leader's watch is empty. If the source's report
+    /// of its finished hash reaches it before the target's, it sees the
+    /// hash, not the copy. That's the copy the record already notes, not a
+    /// new attempt: no note, no attempt, the imported bytes kept.
+    #[test]
+    fn a_leader_change_mid_copy_doesnt_start_an_attempt() {
+        use crate::moves::TransferStage::{Copying, Hashed, Hashing};
+        let none = BTreeSet::new();
+        let mut moving = carrying(MovePhase::SourceFenced);
+        moving.transfer = Some(Transfer {
+            started_at_unix_ms: 7,
+            hashing_started_at_unix_ms: Some(7),
+            ..seen(Hashed, 9 << 30, 90, 50_000)
+        });
+        // The old leader saw the copy start; it didn't see the hash.
+        let copy = Transfer {
+            started_at_unix_ms: 3,
+            ..seen(Copying, 1 << 20, 1, 60_000)
+        };
+        let Some(MoveChange::Counted {
+            transfer: noted, ..
+        }) = next(
+            &moving,
+            Context {
+                transfer: Some(copy),
+                ..context(&none, 70_000)
+            },
+        )
+        else {
+            panic!("the copy is noted");
+        };
+        assert_eq!(
+            noted.hashing_started_at_unix_ms,
+            Some(7),
+            "built on that hash"
+        );
+        assert_eq!(noted.attempt, 1);
+        moving.transfer = Some(noted);
+        // A new leader sees the same hash first.
+        let new_leader = Transfer {
+            started_at_unix_ms: 7,
+            hashing_started_at_unix_ms: Some(7),
+            ..seen(Hashed, 9 << 30, 90, 200_000)
+        };
+        assert_eq!(
+            next(
+                &moving,
+                Context {
+                    transfer: Some(new_leader),
+                    ..context(&none, 300_000)
+                }
+            ),
+            None
+        );
+        // A hash that started again is a new attempt.
+        let again = Transfer {
+            started_at_unix_ms: 4,
+            hashing_started_at_unix_ms: Some(4),
+            ..seen(Hashing, 1 << 20, 1, 200_000)
+        };
+        let Some(MoveChange::Counted { transfer, .. }) = next(
+            &moving,
+            Context {
+                transfer: Some(again),
+                ..context(&none, 300_000)
+            },
+        ) else {
+            panic!("a hash that started again is noted");
+        };
+        assert_eq!(transfer.attempt, 2);
+    }
+
     /// #3175: each attempt that keeps to the floor renews the record's
     /// clock, so a transfer that keeps starting again would hold the
     /// replica stopped for ever. Past five attempts the move ends.
@@ -1045,9 +1136,9 @@ mod tests {
         };
         assert_eq!(
             reason,
-            "the transfer of default/web-0's volumes started again 5 times; a move allows 5 \
-             attempts (the last: the target is copying the volumes (attempt 6, from zero): 1.0 \
-             MiB and 2 entries written)"
+            "the transfer of default/web-0's volumes started again 5 times, more than the 5 \
+             attempts a move allows; now the target is copying the volumes (attempt 6, from \
+             zero): 1.0 MiB and 2 entries written"
         );
     }
 
@@ -1668,6 +1759,7 @@ mod tests {
     fn a_trickle_does_not_refresh_the_records_clock() {
         let mut moving = carrying(MovePhase::SourceFenced);
         moving.imported_bytes = 1 << 30;
+        moving.transfer = Some(seen(TransferStage::Copying, 1 << 30, 0, 1_000));
         let now = 1_000 + PROGRESS_COMMIT_MS;
         let share = import_floor_bytes(PROGRESS_COMMIT_MS);
         let trickle = importing((1 << 30) + share - 1);

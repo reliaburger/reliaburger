@@ -1137,6 +1137,7 @@ mod tests {
                 entries: 340,
                 attempt: 1,
                 started_at_unix_ms: 1,
+                hashing_started_at_unix_ms: None,
                 grew_at_unix_ms: 1,
             }),
         }];

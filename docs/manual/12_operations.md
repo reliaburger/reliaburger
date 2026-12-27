@@ -969,8 +969,8 @@ When the copy or the hashing fails and starts again (a network error, a
 node's Bun restarting), it starts from zero, and the line says so:
 `the target is copying the volumes (attempt 2, from zero): 1.0 GiB and 12
 entries written`. A move gets five attempts; the sixth cancels it with
-`the transfer of default/db-0's volumes started again 5 times; a move
-allows 5 attempts (the last: ...)`. Look at both nodes' logs for why each
+`the transfer of default/db-0's volumes started again 5 times, more than
+the 5 attempts a move allows; now ...`. Look at both nodes' logs for why each
 attempt failed.
 
 The counts are the leader's, written to the move's record every half minute

@@ -3933,15 +3933,12 @@ same to itself.
 
 The fix is to say which attempt a count belongs to. Every `Importing` and
 `Hashing` report now carries `started_at_unix_ms`, when its attempt began.
-A later start is a new attempt; the watch follows it from its own count,
-and a straggling report from the old attempt moves nothing:
+Another start is a new attempt, and the watch follows it from its own
+count:
 
 ```rust
 fn grew(&mut self, reported: Reported, now: Instant) -> bool {
-    if reported.started_at_unix_ms < self.started_at_unix_ms {
-        return false;
-    }
-    if reported.started_at_unix_ms > self.started_at_unix_ms {
+    if reported.started_at_unix_ms != self.started_at_unix_ms {
         *self = Self::starting(reported, now);
         return !reported.is_zero();
     }
@@ -3954,13 +3951,33 @@ here the compiler insists every field of the new value is set.
 
 Why a timestamp and not a counter? A counter lives in the node's memory,
 so a Bun restart takes it back to 1, which is exactly the case we're
-fixing. The wall clock survives the restart. We only ever compare a node's
-starts with its own (the target's with the target's, the source's with the
-source's), so clock skew between nodes doesn't come into it, and
-`attempt_started_now` bumps a value that would repeat within a millisecond.
-A clock that jumps backwards across a restart would make the new attempt
-look old; then the leader sees what it saw before this fix, and the stall
-clock decides.
+fixing. The wall clock survives the restart, and `attempt_started_now`
+bumps a value that would repeat within a millisecond.
+
+Our first version also *ordered* the starts: a later one was the new
+attempt, an earlier one a straggler to ignore. Review asked the obvious
+question. What if the clock went back? A node that boots before NTP has
+set its clock, or a step correction across the restart, and the retry
+starts "before" the attempt that died. The leader threw the retry's
+reports away as late, kept the dead attempt's, and cancelled a healthy copy
+as stalled: the very bug we'd set out to fix, behind one more condition.
+
+So the starts are never ordered now, only compared for equality, and the
+order comes from somewhere that can't go back: arrival. A node posts its
+reports one batch at a time, so the latest `Importing` to reach the leader
+is the target's current attempt. `take_reports` replaces a node's report
+when the new one names another start, and from there on the leader holds
+one attempt per node, whatever the clocks say.
+
+Review found a second hole in the same place. A new leader's watch starts
+empty and learns from whichever report arrives first. If the source's
+"hash done" beat the target's "copying", the watch said the move was at
+the hashed stage, and the record's note said copying, so the planner
+numbered the same copy as a new attempt and cleared its imported bytes.
+Now a copy's note remembers the start of the hashing it was built on, and
+a hashing seen after a copy counts as a restart only if its start differs.
+The test is the reviewer's scenario: a leader change mid-copy, the hash
+heard first, and no note at all.
 
 One case needed more thought. If the source's Bun restarts *during* the
 copy, it has lost its manifests and can't serve another chunk, so the
