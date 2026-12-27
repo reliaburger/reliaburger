@@ -86,11 +86,13 @@ pub struct ArchiveManifest {
 /// The bytes a manifest's authentication covers: the manifest as JSON with
 /// `authentication` empty. Field order is the struct's, so a reader that
 /// parsed it gets the same bytes back.
-pub fn canonical_bytes(manifest: &ArchiveManifest) -> Vec<u8> {
+///
+/// An error rather than empty bytes on failure, so a manifest can never be
+/// signed or checked over the empty string.
+pub fn canonical_bytes(manifest: &ArchiveManifest) -> Result<Vec<u8>, serde_json::Error> {
     let mut unsigned = manifest.clone();
     unsigned.authentication = String::new();
-    // Serialising plain strings, numbers and enums can't fail.
-    serde_json::to_vec(&unsigned).unwrap_or_default()
+    serde_json::to_vec(&unsigned)
 }
 
 /// Why a manifest can't be used.
@@ -177,6 +179,19 @@ pub(crate) mod tests {
             archive_bytes: 123,
             authentication: "00".repeat(32),
         }
+    }
+
+    #[test]
+    fn canonical_bytes_leave_out_the_authentication_and_nothing_else() {
+        let manifest = sample();
+        let mut other_tag = manifest.clone();
+        other_tag.authentication = "ff".repeat(32);
+        let canonical = canonical_bytes(&manifest).unwrap();
+        assert_eq!(canonical, canonical_bytes(&other_tag).unwrap());
+        assert!(!canonical.is_empty());
+        let mut other_owner = manifest.clone();
+        other_owner.volume.owner = None;
+        assert_ne!(canonical, canonical_bytes(&other_owner).unwrap());
     }
 
     #[test]

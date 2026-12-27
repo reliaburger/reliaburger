@@ -881,7 +881,10 @@ The manifest also records what a restore needs before it opens the archive:
 was last handed to. Its `authentication` is an HMAC of the rest under a key
 derived from the master key, and the archive's sealed header names the
 snapshot it holds, so a restore refuses a manifest someone edited or pointed
-at another app's or another snapshot's archive (`manifest_mismatch`).
+at another app's or another snapshot's archive (`manifest_mismatch`). It
+can't stop someone with write access to the bucket from deleting the newer
+manifests, though, so "the newest snapshot in the bucket" is only as
+trustworthy as the bucket's delete permissions.
 
 What the seal doesn't hide: manifests are plain JSON, so anyone who can read
 the bucket sees each archive's cluster id, node, namespace, app, volume
