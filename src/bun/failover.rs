@@ -101,7 +101,7 @@ impl HomeWatch {
 /// outcome, or why it didn't start.
 pub async fn commit(
     council: &CouncilNode,
-    change: FailoverChange,
+    mut change: FailoverChange,
     bound: Duration,
 ) -> Result<FailoverOutcome, String> {
     let replica = change.replica();
@@ -123,6 +123,15 @@ pub async fn commit(
             return Err(format!(
                 "a failover of {replica} is already being committed"
             ));
+        }
+        // When the home last heard from this leader, on its clock: what the
+        // failover loses is bounded by the writes before it.
+        let silence = contacts.silence(&replica, now);
+        if change.home_heard_unix_ms.is_none() {
+            change.home_heard_unix_ms = Some(
+                now_unix_ms()
+                    .saturating_sub(u64::try_from(silence.as_millis()).unwrap_or(u64::MAX)),
+            );
         }
         if !contacts.try_begin_failover(&replica, now, bound) {
             let left = bound.saturating_sub(contacts.silence(&replica, now));

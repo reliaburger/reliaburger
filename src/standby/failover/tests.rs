@@ -100,6 +100,7 @@ fn change() -> FailoverChange {
         automatic: true,
         requested_by: "leader".into(),
         home_dead_for_ms: Some(130_000),
+        home_heard_unix_ms: None,
         at_unix_ms: 1_120_000,
     }
 }
@@ -693,6 +694,7 @@ fn after_a_cancelled_move() -> DesiredState {
                 automatic: false,
                 max_loss_ms: 0,
                 cut_age_ms: 0,
+                loss_bound_ms: 0,
                 home_dead_for_ms: None,
             },
             1,
@@ -795,4 +797,59 @@ fn a_failover_that_never_starts_needs_recovery_and_stops_counting() {
     let stuck = stuck.unwrap();
     assert_eq!(stuck.target, "b");
     assert!(stuck.reason.unwrap().contains("hasn't said it started"));
+}
+
+/// Gate lanes' review: what a failover loses is the writes between the
+/// cut and the home's last contact with the leader, both on the leader's
+/// clock, not the cut's age at activation, which includes the two minutes
+/// spent waiting for the home to be called dead, when nothing was written.
+/// A 3-minute window kept is not flagged over it.
+#[test]
+fn the_loss_is_judged_up_to_the_homes_last_contact_not_the_activation() {
+    let mut state = current();
+    state
+        .apps
+        .get_mut(&db())
+        .unwrap()
+        .standby
+        .as_mut()
+        .unwrap()
+        .max_loss = "3m".parse().unwrap();
+    // The cut at 1 000 000; the home last heard from 60 s later; the
+    // failover four minutes after that.
+    let late = FailoverChange {
+        home_heard_unix_ms: Some(1_060_000),
+        at_unix_ms: 1_300_000,
+        ..change()
+    };
+    apply(&mut state, &late).unwrap();
+    let facts = state
+        .moves
+        .latest_for(&replica())
+        .unwrap()
+        .failover
+        .clone()
+        .unwrap();
+    assert_eq!(facts.loss_bound_ms, 60_000);
+    assert_eq!(facts.cut_age_ms, 300_000);
+    assert!(!facts.over_window());
+    // Without a last contact (a leader that never heard the home), the
+    // bound is the age at activation.
+    let mut state = current();
+    apply(
+        &mut state,
+        &FailoverChange {
+            home_heard_unix_ms: None,
+            ..change()
+        },
+    )
+    .unwrap();
+    let facts = state
+        .moves
+        .latest_for(&replica())
+        .unwrap()
+        .failover
+        .clone()
+        .unwrap();
+    assert_eq!(facts.loss_bound_ms, facts.cut_age_ms);
 }

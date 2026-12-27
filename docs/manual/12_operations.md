@@ -1194,13 +1194,18 @@ What it costs is in the timeline:
 ```text
 $ relish timeline --app db
 ... move m7 failed db-0 over from node-3 to node-2, decided by the leader: it
-    starts from cut g4-31, taken 2m10s before, so writes in those 2m10s are on
-    node-3's copy, kept aside, and not on node-2; the app's max_loss is 5m
+    starts from cut g4-31, taken 4m10s before; the writes node-3 took in the
+    1m50s between that cut and its last word to the leader are on its copy,
+    kept aside, and not on node-2; the app's max_loss is 5m
 ```
 
-That event is a warning, and critical when the copy was older than
-`max_loss`. Its details carry the same numbers (`lost_ms`, `max_loss_ms`,
-`cut`), and `relish move status -o json` has them under `failover`.
+What the failover lost is the writes between the cut and the home's last
+contact with the leader, both on the leader's clock: the two minutes spent
+waiting for gossip to call the home dead aren't in it, since nothing was
+written then. That event is a warning, and critical when the loss was more
+than `max_loss`. Its details carry the same numbers (`lost_ms`,
+`cut_age_ms`, `max_loss_ms`, `cut`), and `relish move status -o json` has
+them under `failover` (`loss_bound_ms`).
 
 **When the old home comes back** it never starts the app: the leader answers
 its lease renewal with "failed over", which kills the app at once if it's

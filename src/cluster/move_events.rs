@@ -303,14 +303,16 @@ fn failover_event(record: &MoveRecord) -> MoveEvent {
     let mut severity = EventSeverity::Warning;
     if let Some(facts) = &record.failover {
         let age = facts.cut_age_ms / 1000;
+        let lost = facts.loss_bound_ms / 1000;
         let window = facts.max_loss_ms / 1000;
         message.push_str(&format!(
-            ": it starts from cut {}, taken {} before, so writes in those {} are on {}'s copy, \
-             kept aside, and not on {}; the app's max_loss is {}",
+            ": it starts from cut {}, taken {} before; the writes {} took in the {} between \
+             that cut and its last word to the leader are on its copy, kept aside, and not on \
+             {}; the app's max_loss is {}",
             facts.cut.name,
             duration_words(age),
-            duration_words(age),
             record.source,
+            duration_words(lost),
             record.target,
             duration_words(window),
         ));
@@ -323,7 +325,8 @@ fn failover_event(record: &MoveRecord) -> MoveEvent {
             "cut_taken_at_unix_ms".to_string(),
             facts.cut.taken_at_unix_ms.to_string(),
         );
-        details.insert("lost_ms".to_string(), facts.cut_age_ms.to_string());
+        details.insert("lost_ms".to_string(), facts.loss_bound_ms.to_string());
+        details.insert("cut_age_ms".to_string(), facts.cut_age_ms.to_string());
         details.insert("max_loss_ms".to_string(), facts.max_loss_ms.to_string());
         if let Some(dead) = facts.home_dead_for_ms {
             details.insert("home_dead_for_ms".to_string(), dead.to_string());
@@ -584,7 +587,10 @@ mod tests {
             generation: 3,
             automatic: true,
             max_loss_ms: 300_000,
-            cut_age_ms: 130_000,
+            // Activated past the window, but the home stopped writing
+            // well inside it: the loss is judged up to its last contact.
+            cut_age_ms: 330_000,
+            loss_bound_ms: 130_000,
             home_dead_for_ms: Some(125_000),
         });
         let mut observer = leading();
@@ -598,7 +604,8 @@ mod tests {
             event.message
         );
         assert!(
-            event.message.contains("cut g3-7, taken 2m10s before"),
+            event.message.contains("cut g3-7, taken 5m30s before")
+                && event.message.contains("in the 2m10s between"),
             "{}",
             event.message
         );
@@ -618,7 +625,7 @@ mod tests {
         let mut late = failover.clone();
         late.id = MoveId(5);
         late.phase = MovePhase::ActivationAuthorised;
-        late.failover.as_mut().unwrap().cut_age_ms = 400_000;
+        late.failover.as_mut().unwrap().loss_bound_ms = 400_000;
         let events = leading().observe(&moves(&[late]));
         assert_eq!(events[0].severity, EventSeverity::Critical);
         assert!(

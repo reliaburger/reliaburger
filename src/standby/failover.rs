@@ -70,6 +70,11 @@ pub struct FailoverChange {
     /// automatic failover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_dead_for_ms: Option<u64>,
+    /// When the leader last heard from the home (its last lease renewal, or
+    /// the leader's takeover if it never renewed), on the leader's clock:
+    /// the writes a failover loses are those between the cut and this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_heard_unix_ms: Option<u64>,
     /// When, on the leader's clock.
     pub at_unix_ms: u64,
 }
@@ -389,6 +394,11 @@ pub fn apply(
         automatic: change.automatic,
         max_loss_ms,
         cut_age_ms: change.at_unix_ms.saturating_sub(cut.taken_at_unix_ms),
+        loss_bound_ms: change
+            .home_heard_unix_ms
+            .unwrap_or(change.at_unix_ms)
+            .min(change.at_unix_ms)
+            .saturating_sub(cut.taken_at_unix_ms),
         home_dead_for_ms: change.home_dead_for_ms,
     };
     state.moves.record_failover(
@@ -667,6 +677,7 @@ pub fn candidates(state: &DesiredState, automatic_only: bool) -> Vec<FailoverCha
                 automatic: true,
                 requested_by: "leader".to_string(),
                 home_dead_for_ms: None,
+                home_heard_unix_ms: None,
                 at_unix_ms: 0,
             },
         );
@@ -735,6 +746,7 @@ pub fn manual(
         automatic: false,
         requested_by: String::new(),
         home_dead_for_ms: None,
+        home_heard_unix_ms: None,
         at_unix_ms: 0,
     };
     admit(state, &change)?;

@@ -314,6 +314,13 @@ pub struct FailoverFacts {
     /// decision rests on it. If the new home activated a newer cut than
     /// this one (the named one pruned), it lost less: this is the bound.
     pub cut_age_ms: u64,
+    /// The most the failover lost, in milliseconds: from the cut to the
+    /// home's last contact with the leader, both on the leader's clock
+    /// (the cut's time clamped to the leader that recorded it). The time
+    /// spent waiting for the home to be called dead isn't in it: nothing
+    /// was written then. Judged against `max_loss_ms`.
+    #[serde(default)]
+    pub loss_bound_ms: u64,
     /// How long this leader had seen the home dead when it decided, in
     /// milliseconds; `None` for an operator's failover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -324,7 +331,7 @@ impl FailoverFacts {
     /// Whether the cut was older than the app's window: the failover lost
     /// more than the app said it accepts.
     pub fn over_window(&self) -> bool {
-        self.cut_age_ms > self.max_loss_ms
+        self.loss_bound_ms > self.max_loss_ms
     }
 }
 

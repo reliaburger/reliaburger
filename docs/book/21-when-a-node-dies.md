@@ -1553,6 +1553,15 @@ wasn't live yet could still answer a standby's "take a cut" with whatever
 was at the live path, so the cut handler now refuses until the switch is
 done.
 
+One more came from the gate's own lanes. The first version judged the loss
+by the cut's age when the failover *activated*, which includes the two
+minutes the leader waits before calling the home dead. Nothing is written
+in those two minutes, so any app with a window under about three and a half
+minutes would have every failover flagged as breaking its promise. The loss
+is now measured from the cut to the home's last contact with the leader
+(`FailoverFacts::loss_bound_ms`), both on the leader's clock, and the age at
+activation stays only for display.
+
 ### What the tests check
 
 - `a_failover_activates_the_standbys_cut_in_one_entry` and its refusals

@@ -342,14 +342,16 @@ pub fn render_failover(record: &crate::moves::MoveRecord) -> String {
     if let Some(facts) = &record.failover {
         let _ = write!(
             text,
-            "\nIt starts from cut {}, taken {} before: writes {} made after it are on {}'s copy, \
-             which it keeps aside, not on {}.",
+            "\nIt starts from cut {}, taken {} before: the writes {} made in the {} after it, up \
+             to its last word to the leader, are on its copy, which it keeps aside, not on {}.",
             facts.cut.name,
             crate::relish::apply_wait::human_duration(std::time::Duration::from_millis(
                 facts.cut_age_ms
             )),
             record.source,
-            record.source,
+            crate::relish::apply_wait::human_duration(std::time::Duration::from_millis(
+                facts.loss_bound_ms
+            )),
             record.target
         );
         if facts.over_window() {
