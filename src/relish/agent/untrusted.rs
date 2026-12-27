@@ -38,8 +38,8 @@ pub const MIN_LINE_BYTES_MAX: usize = 64;
 /// quoting one (`event_message`), a health check's answer (`probe_body`), a
 /// release's notes (`release_metadata`), a GitHub issue (`github_issue`), a
 /// lease's purpose (`lease_purpose`), a proposal's reason
-/// (`proposal_reason`), a fault's `--reason` (`fault_reason`) or a volume
-/// archive's manifest read from an object store (`archive_manifest`).
+/// (`proposal_reason`), a fault's `--reason` (`fault_reason`) or an archive
+/// manifest (`archive_manifest`).
 // A closed list, like the error codes: a new source of outside text is a
 // deliberate change to the contract. The variants have `//` comments, not
 // `///`: doc comments on them would make the schema a `oneOf` with a

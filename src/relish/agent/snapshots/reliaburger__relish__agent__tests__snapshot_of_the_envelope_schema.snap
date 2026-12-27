@@ -1,6 +1,5 @@
 ---
 source: src/relish/agent/mod.rs
-assertion_line: 1261
 expression: "schema_of::<Envelope<Value>>()"
 ---
 {
@@ -510,7 +509,7 @@ expression: "schema_of::<Envelope<Value>>()"
       "type": "object"
     },
     "Origin": {
-      "description": "Who wrote the text: an app's log lines (`workload_log`), a cluster event\nquoting one (`event_message`), a health check's answer (`probe_body`), a\nrelease's notes (`release_metadata`), a GitHub issue (`github_issue`), a\nlease's purpose (`lease_purpose`), a proposal's reason\n(`proposal_reason`), a fault's `--reason` (`fault_reason`) or a volume\narchive's manifest read from an object store (`archive_manifest`).",
+      "description": "Who wrote the text: an app's log lines (`workload_log`), a cluster event\nquoting one (`event_message`), a health check's answer (`probe_body`), a\nrelease's notes (`release_metadata`), a GitHub issue (`github_issue`), a\nlease's purpose (`lease_purpose`), a proposal's reason\n(`proposal_reason`), a fault's `--reason` (`fault_reason`) or an archive\nmanifest (`archive_manifest`).",
       "enum": [
         "workload_log",
         "event_message",

@@ -46,7 +46,7 @@ Reading the cluster:
 | `batch watch` | one summary per line (JSON Lines), once a second until the run ends |
 | `batch logs` | `run`, `index` and the task's kept `output`, an `untrusted` object |
 | `snapshot list`, `snapshot create` | the node's snapshot records |
-| `snapshot list --from` | one record per manifest, newest first: `manifest` (its key), `created_at`, `node`, `volume_path`, `snapshot`, `archive_bytes`, `cluster` and `written_by`, or `manifest` and an `error` with its `code` and `message` when it can't be read |
+| `snapshot list --from` | one record per manifest, newest first: `manifest` (its key), `created_at`, `node`, `volume_path`, `snapshot`, `archive_bytes`, `cluster` and `written_by`, or `manifest` and an `error` with its `code` and `message` when it can't be read. Every string came from the bucket unauthenticated, so each is an `untrusted` object with origin `archive_manifest` |
 | `upgrade check` | `running`, `latest`, each node's `platform`, a `verdict` (`up_to_date`, `available`, `needs_fresh_cluster`, `no_artefact_for_node`, `no_artefacts`), the `reason` behind a verdict that blocks, and the `command` to run when one is available |
 | `upgrade plan` | the `stages` in order, with `estimated_secs` |
 | `upgrade status` | `scope` (`cluster` or `node`) and the run record as the node keeps it, under `state` |

@@ -1270,6 +1270,21 @@ class Exports(Evidence):
         _, verdict = self.evaluate(self.snapshot(**{"export__rb-a-1_txt": "snap default/soak-writer/data/s2.tar.gz ok\n"}))
         self.assertEqual(self.failures(verdict), ["snapshot-missing"])
 
+    def test_a_node_that_never_uploads_an_archive_fails(self):
+        self.evaluate(self.snapshot(**{"export__rb-a-1_txt": "\n"}))
+        _, verdict = self.evaluate(self.snapshot(ts=NOW + 600, **{"export__rb-a-1_txt": "\n"}))
+        self.assertEqual(self.failures(verdict), [])
+        _, verdict = self.evaluate(self.snapshot(ts=NOW + checker.SNAPSHOT_NONE_AFTER + 1,
+                                                 **{"export__rb-a-1_txt": "\n"}))
+        self.assertEqual(self.failures(verdict), ["snapshot-none"])
+
+    def test_a_node_with_archives_is_never_snapshot_none(self):
+        one = "snap default/soak-writer/rb-a-1/data/archives/sha256-aa.tar.gz.sealed ok\n"
+        self.evaluate(self.snapshot(**{"export__rb-a-1_txt": one}))
+        _, verdict = self.evaluate(self.snapshot(ts=NOW + 2 * checker.SNAPSHOT_NONE_AFTER,
+                                                 **{"export__rb-a-1_txt": one}))
+        self.assertNotIn("snapshot-none", self.failures(verdict))
+
 
 class Registry(Evidence):
     """Pickle refuses tag reads without a leader; that's not the same as losing an image."""

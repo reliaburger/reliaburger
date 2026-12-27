@@ -641,7 +641,14 @@ def export_findings(state, node, text):
     return findings
 
 
-def snapshot_archive_findings(state, node, text):
+# A node with `upload_url` set must have an archive at the destination by
+# then: four of the full schedule's 900 s intervals. From 0.4.2 a node with
+# no master key snapshots but uploads nothing (#2115), quietly but for one
+# log line at start, so a soak that never sees an archive is failed by name.
+SNAPSHOT_NONE_AFTER = 3600
+
+
+def snapshot_archive_findings(state, node, text, now=None):
     findings = []
     groups = {}
     for line in text.splitlines():
@@ -658,6 +665,11 @@ def snapshot_archive_findings(state, node, text):
     for group, best in highest.items():
         if groups.get(group, 0) < min(best, retain):
             findings.append(finding("snapshot-missing", "fail", f"{group}: {groups.get(group, 0)} archives after {best}", node))
+    if now is not None and not highest:
+        first = state.setdefault("snapshot_first_report", {}).setdefault(node, now)
+        if now - first > SNAPSHOT_NONE_AFTER:
+            findings.append(finding("snapshot-none", "fail",
+                                    f"no archive at the destination {now - first} s after the first report", node))
     return findings
 
 
@@ -1308,7 +1320,7 @@ def evaluate(evidence, snapshot):
         text = read(snapshot, f"export-{node}.txt")
         if text is not None:
             findings += export_findings(state, node, text)
-            findings += snapshot_archive_findings(state, node, text)
+            findings += snapshot_archive_findings(state, node, text, now)
         turns = read_json(snapshot, f"turns-{node}.json")
         if turns is not None:
             findings += turn_findings(state, node, turns)
