@@ -6252,6 +6252,39 @@
           "sources": [
             "src/grill/runc.rs"
           ]
+        },
+        {
+          "id": "issue-3269-reliaburger-grill-runc-tests-runc_container_under_a_writer_lease_dies_with_its_owner",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_container_under_a_writer_lease_dies_with_its_owner",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-3269-reliaburger-grill-runc-tests-runc_container_keeps_its_fence_when_its_guardian_dies",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_container_keeps_its_fence_when_its_guardian_dies",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-3269-reliaburger-grill-runc-tests-runc_container_dies_when_its_owners_cgroup_is_killed",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_container_dies_when_its_owners_cgroup_is_killed",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
         }
       ]
     },

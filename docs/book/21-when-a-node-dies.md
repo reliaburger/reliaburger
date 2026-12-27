@@ -285,10 +285,79 @@ stop the workload before its lease ran out. So on Linux the owner arms a
 SIGKILL)`, in the forked gate just before `exec`: when the owner dies, the
 kernel kills the workload. It runs in the narrow window between `fork` and
 `exec`, so Rust makes us say `unsafe`: only async-signal-safe calls are
-allowed there, and the compiler can't check which calls those are. For a
-container the owner's child is `runc run`, not the container, so there the
-signal kills runc and the container outlives it. That's a gap the lease still
-rests on, next to the stop that must finish.
+allowed there, and the compiler can't check which calls those are.
+
+That covers a host process, and nothing else. For a container the owner's
+child is `runc run`, not the container: the signal kills runc, and the
+container's init, which runc reparents to whoever is left, carries on. A
+test showed it (#3269): SIGKILL the owner of a leased container with Bun
+gone, and ten seconds later the container's shell was still running.
+
+We looked at three ways to close it. The container's own init could watch
+the owner through a pidfd, but that means our code as PID 1 in every
+image, which may not even have a libc to run it. The container could join
+a PID namespace whose init dies with the owner, since the kernel kills a
+whole namespace when its init goes; but runc records the PIDs it sees, and
+from inside a namespace of its own it would record the wrong ones for every
+later `runc kill`. The third uses what already holds every process a
+container starts, whatever it forks: its cgroup.
+
+So the owner forks a *guardian* before it starts a leased workload. The two
+share a pipe, and only the owner holds the writing end:
+
+```rust
+let (guardian_end, owner_end) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?;
+match unsafe { nix::unistd::fork() }? {
+    nix::unistd::ForkResult::Child => {
+        drop(owner_end);
+        watch(guardian_end.as_raw_fd(), &kill_file, &oom_file)
+    }
+    nix::unistd::ForkResult::Parent { .. } => { /* keep owner_end */ }
+}
+```
+
+The guardian reads from the pipe and waits. However the owner dies, by a
+clean exit, a panic or SIGKILL, the kernel closes its descriptors, the read
+returns end of file, and the guardian writes `1` to the container's
+`cgroup.kill`, which SIGKILLs every process in the cgroup and below it.
+`watch` returns `!`, Rust's *never* type: the compiler knows the child
+branch never falls through into code that only the owner should run, and it
+can't, since `watch` ends with `_exit`. `O_CLOEXEC` keeps the writing end
+out of `runc` and everything it starts, or the container itself would hold
+the pipe open. The guardian moves to a session of its own, so a signal to
+the owner's process group doesn't reach it, closes every other descriptor
+it inherited, so the owner's lock goes when the owner does, and asks the
+OOM killer to take it last.
+
+When the workload goes the ordinary way, the owner's retirement kills every
+child it has before it publishes the workload as retired, the guardian
+included. A guardian can't outlive its generation and kill the next one's
+cgroup by mistake, which is the one thing a fence must never do to a
+healthy app.
+
+Review then asked who guards the guardian, and found three holes.
+
+The guardian is a process too, and the owner wasn't watching it. Now the
+owner, which is its parent, checks it on every turn of its loop, and forks
+a new one the moment it's gone. If it can't, it ends the lease, and the
+workload is killed rather than left to run unfenced.
+
+The guardian also sat next to the owner, in the cgroup of Bun's systemd
+unit. `KillMode=process` keeps the owners alive when Bun's unit stops, but
+`systemctl kill`, an operator's `cgroup.kill` or `memory.oom.group` kill a
+cgroup as a unit, owner and guardian together, and then the container runs
+to the end of its lease. So the owner moves each guardian into the root
+cgroup, which no unit's kill reaches, and refuses to start the workload if
+it can't. The test moves an owner into a cgroup of its own and kills that
+cgroup: the container dies with it.
+
+And the fence was silent when it couldn't work. On cgroup v1, or a kernel
+before 5.14, there is no `cgroup.kill`; the guardian's write would fail and
+it would exit, having fenced nothing. Now Bun checks the container's
+`cgroup.kill` once the container is running, and refuses it, saying why, if
+it's missing; the owner checks again on every turn. A rootless node gives
+its containers no cgroup at all, so it refuses an app with a standby up
+front (#3284 tracks giving it one).
 
 ### Bun: a book, and a gate
 

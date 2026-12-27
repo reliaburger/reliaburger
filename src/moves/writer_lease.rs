@@ -146,6 +146,27 @@ impl WriterLease {
     }
 }
 
+/// What a workload owner starts under: its lease, and the cgroup the
+/// kernel must empty if the owner dies (#3269). The cgroup is the
+/// container's for a runc launcher, whose own process is `runc run`, not
+/// the container; `None` lets the owner use its workload's own cgroup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeasedStart {
+    /// The lease.
+    pub lease: WriterLease,
+    /// The cgroup that holds every process of the workload, if any.
+    pub cgroup: Option<std::path::PathBuf>,
+}
+
+impl From<WriterLease> for LeasedStart {
+    fn from(lease: WriterLease) -> Self {
+        Self {
+            lease,
+            cgroup: None,
+        }
+    }
+}
+
 /// What the workload owner does about its lease now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnerVerdict {
