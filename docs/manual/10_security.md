@@ -1850,7 +1850,7 @@ its renewed certificate even over a connection that never goes idle. A
 new node joins with a single-use token and a certificate signing request, so
 its private key never leaves it. Every node needs the cluster's master key
 (`*-master.key` from `init`): it unwraps the CA keys and the secret keys, and
-seals council backups. Keep it safe and backed up.
+seals council backups and volume archives. Keep it safe and backed up.
 
 ### If the master key leaks
 

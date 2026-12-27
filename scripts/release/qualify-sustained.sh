@@ -1413,8 +1413,13 @@ GUEST
     cat "$export_retention"
     printf 'RETENTION\n'
     cat <<'GUEST'
-find /var/lib/reliaburger/soak-export/snapshots -name '*.tar.gz' -type f 2>/dev/null | while read -r file; do
-    if gzip -t "$file" 2>/dev/null; then state=ok; else state=bad; fi
+# Archives are sealed from 0.4.2 (#2115), so the guest can't unzip one
+# without the master key. Each is named by the SHA-256 of its bytes: whole
+# means it starts with the seal's magic and hashes to its own name.
+find /var/lib/reliaburger/soak-export/snapshots -name '*.tar.gz.sealed' -type f 2>/dev/null | while read -r file; do
+    want=${file##*/sha256-}; want=${want%.tar.gz.sealed}
+    if [ "$(head -c 8 "$file" 2>/dev/null)" = RBVOLARC ] \
+        && [ "$(sha256sum "$file" 2>/dev/null | cut -d' ' -f1)" = "$want" ]; then state=ok; else state=bad; fi
     echo "snap ${file#/var/lib/reliaburger/soak-export/snapshots/} $state"
 done
 GUEST

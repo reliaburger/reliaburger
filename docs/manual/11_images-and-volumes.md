@@ -849,10 +849,60 @@ The spool always leaves 5% of the volumes filesystem free, or 10 GiB on a
 filesystem larger than 200 GiB; an archive that would cut into that reserve
 fails and is retried on the next sweep. Objects land under
 `<prefix>/<namespace>/<app>/<node>/<volume>/`: the archive is
-`archives/sha256-<digest>.tar.gz`, and a JSON manifest in `manifests/` names
-the snapshot, its volume, node and creation time. Two nodes running the same
-app never overwrite each other's archives, and neither does reusing a
-snapshot name.
+`archives/sha256-<digest>.tar.gz.sealed`, and a JSON manifest in
+`manifests/` names the snapshot, its volume, node and creation time. Two
+nodes running the same app never overwrite each other's archives, and
+neither does reusing a snapshot name.
+
+### Sealed archives
+
+Every archive is sealed with keys derived from the cluster master key, the
+way council backups are, so a copy of the bucket alone doesn't give anyone
+your data. The seal also records the cluster that wrote it. A node with no
+`[security] master_key_path` still takes scheduled snapshots, but it uploads
+nothing, and logs `snapshot upload disabled` at start to say why.
+
+The same snapshot always seals to the same bytes, so an export retried after
+a power cut lands on the archive that's already there instead of adding
+another.
+
+An archive keeps file contents, owners and groups, modes (setuid, setgid and
+sticky bits included), modification times, symlinks (as links: the archive
+never reads what one points at), hardlinks (one file with several names, not
+several copies) and sparse files (holes stay holes). It leaves out extended
+attributes, and with them ACLs, as well as sockets, FIFOs and device nodes,
+which mean nothing without the process or the host that made them. Each
+manifest lists both under `keeps` and `drops`.
+
+The manifest also records what a restore needs before it opens the archive:
+`cluster` (the root CA fingerprint `relish` shows as the cluster id),
+`written_by` (the release), and under `volume` the `backend`, the
+`size_bytes` the volume was created with and the container user (`owner`) it
+was last handed to.
+
+To see what a destination holds for an app, ask it directly:
+
+```sh
+relish snapshot list db --from s3://backups/volumes
+```
+
+It lists the archives every node uploaded for the app, newest first, with
+the node, volume, snapshot and size, and the manifest key that names each
+one. It reads manifests only, so it needs no master key and no running
+cluster, the same as `relish council backups`. A manifest it can't read is
+listed as `unreadable`, with the reason, rather than left out.
+
+Restoring an archive onto a node is still to come in 0.4.2
+([#2115](https://github.com/reliaburger/reliaburger/issues/2115)); the reader
+it will use is in place. It checks an archive in order, and each problem
+fails with its own reason (and `code` in JSON output): a manifest it can't read, including one
+from 0.4.1 or earlier, whose archive isn't sealed (`manifest_unreadable`); an
+archive another cluster wrote (`other_cluster`); a missing archive
+(`archive_missing`); one shorter than its manifest says (`truncated`); one
+whose bytes don't match its digest or whose seal doesn't hold (`corrupted`);
+and one sealed under another master key (`wrong_key`). A restore that fails
+leaves nothing behind. Archives are the one format meant to cross releases
+before 1.0: the release after 0.4.2 will still restore 0.4.2's archives.
 
 A snapshot counts as exported only once its archive and manifest are stored
 and its receipt is written, so a power cut or a restart mid-upload just means

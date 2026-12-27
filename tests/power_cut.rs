@@ -1205,12 +1205,25 @@ async fn run_volume_writer(layout: &VolumeLayout) {
     }
 }
 
+/// What the fixture's archives are sealed with (#2115): fixed, so the
+/// check after the power cut opens what the sweeper sealed before it.
+fn archive_seal() -> reliaburger::grill::archive::ArchiveSeal {
+    reliaburger::grill::archive::ArchiveSeal {
+        master_key: [0x42; 32],
+        cluster: "sha256:power-cut-fixture".to_string(),
+    }
+}
+
 /// Run Bun's snapshot sweep over and over, acknowledging each export once
 /// the sweep has filed its receipt.
 async fn run_snapshot_sweeper(layout: &VolumeLayout) {
-    let uploader =
-        SnapshotUploader::from_url(&layout.destination_url(), NODE, Duration::from_secs(60))
-            .unwrap();
+    let uploader = SnapshotUploader::from_url(
+        &layout.destination_url(),
+        NODE,
+        Duration::from_secs(60),
+        archive_seal(),
+    )
+    .unwrap();
     let cancel = CancellationToken::new();
     let snapshots = SnapshotManager::new(&layout.volumes);
     let mut ledger = Ledger::open(&layout.ledgers.join("sweeper.ledger"));
@@ -1295,7 +1308,14 @@ fn volume_ledgers(layout: &VolumeLayout) -> (u64, Vec<AcknowledgedExport>, Vec<S
 /// order, so they must run from 0 without a gap.
 fn archived_records(path: &Path) -> u64 {
     let file = std::fs::File::open(path).unwrap();
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let seal = archive_seal();
+    let opened = reliaburger::grill::archive::seal::OpenReader::new(
+        file,
+        &seal.master_key,
+        Some(&seal.cluster),
+    )
+    .unwrap_or_else(|error| panic!("{} is torn: {error}", path.display()));
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(opened));
     let mut sequences = BTreeSet::new();
     for entry in archive.entries().unwrap() {
         let mut entry = entry.unwrap_or_else(|error| panic!("{} is torn: {error}", path.display()));
@@ -1429,9 +1449,13 @@ async fn verify_volumes(root: &Path, layout: &VolumeLayout) {
 
     // A snapshot still on disk keeps the receipt it was acknowledged with,
     // or it would ship again and pruning would hold it.
-    let uploader =
-        SnapshotUploader::from_url(&layout.destination_url(), NODE, Duration::from_secs(60))
-            .unwrap();
+    let uploader = SnapshotUploader::from_url(
+        &layout.destination_url(),
+        NODE,
+        Duration::from_secs(60),
+        archive_seal(),
+    )
+    .unwrap();
     let snapshots = SnapshotManager::new(&layout.volumes);
     let listed = snapshots
         .list(VOLUME_NAMESPACE, VOLUME_APP)
