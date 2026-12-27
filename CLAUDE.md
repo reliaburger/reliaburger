@@ -93,6 +93,7 @@ Fixes and hardening update the existing chapter for that subsystem; they don't g
 | 0.2.4 | `18-bending-without-forking.md` | "Bending Without Forking" |
 | 0.2.7 | `19-built-for-agents.md` | "Built for Humans and Their Agents" |
 | 0.4.1 | `20-moving-day.md` | "Moving Day" |
+| 0.4.2 | `21-when-a-node-dies.md` | "When a Node Dies" |
 | — | `16-appendix-rust.md` | "Appendix: Rust for C, Python, and Go Programmers" |
 
 ### 5. Keep the Line Busy

@@ -100,6 +100,40 @@ class FlakesRegisterTests(unittest.TestCase):
         flakes_register.closed_issues(rows, counting_state)
         self.assertEqual(sorted(asked), [10, 11])
 
+    def test_an_open_row_linking_an_issue_the_pull_request_closes_is_reported(self):
+        # The merge closes the issue, and the nightly check on main would
+        # fail the next day: the row changes on the branch first.
+        problems = flakes_register.closing(self.rows, {10, 99})
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("docs/flakes.md:7: `a::tracked`", problems[0])
+        self.assertIn("#10, which this pull request closes", problems[0])
+
+    def test_a_row_that_is_not_open_may_link_an_issue_the_pull_request_closes(self):
+        # `d::fixed` and `h::tracked_elsewhere` link #11 and aren't Open.
+        self.assertEqual(flakes_register.closing(self.rows, {11, 12}), [
+            "docs/flakes.md:9: `c::closed_tracker` is open but links #11, which this pull "
+            "request closes; say Fixed or link a successor before it merges"])
+
+    def test_issue_numbers_are_read_with_or_without_a_hash(self):
+        self.assertEqual(flakes_register.parse_issue_numbers(["10", "#11"]), {10, 11})
+        with self.assertRaises(ValueError):
+            flakes_register.parse_issue_numbers(["ten"])
+
+    def test_check_closing_exits_one_naming_the_row(self):
+        import contextlib, io, tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            register = Path(directory) / "flakes.md"
+            register.write_text(REGISTER)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+                failed = flakes_register.main(
+                    ["check-closing", "--register", str(register), "#10"])
+                passed = flakes_register.main(
+                    ["check-closing", "--register", str(register), "12"])
+                nothing = flakes_register.main(["check-closing", "--register", str(register)])
+        self.assertEqual((failed, passed, nothing), (1, 0, 0))
+        self.assertIn("`a::tracked`", stderr.getvalue())
+
     def test_an_escaped_pipe_stays_inside_its_cell(self):
         text = (f"| Test | First seen | Cause | Status |\n|---|---|---|---|\n"
                 f"| `x` | 1 Oct | `a \\| b` | Open ([#10]({ISSUE.format(10)})) |\n")
@@ -127,6 +161,14 @@ class RealRegisterTests(unittest.TestCase):
         self.assertIn("docs/flakes.md", workflow)
         ci = (REPO / ".github" / "workflows" / "ci.yml").read_text()
         self.assertNotIn("issues: read", ci)
+
+    def test_ci_refuses_a_pull_request_into_main_that_closes_an_open_rows_issue(self):
+        # In features.yml's `closing` job, which already runs on every pull
+        # request into main and reads what it closes; flakes.yml only runs
+        # when the register changes.
+        workflow = (REPO / ".github" / "workflows" / "features.yml").read_text()
+        self.assertIn("python3 scripts/ci/flakes_register.py check-closing $fixes", workflow)
+        self.assertIn("github.base_ref == 'main'", workflow)
 
 
 if __name__ == "__main__":
