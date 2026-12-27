@@ -606,6 +606,12 @@ pub struct Compatibility {
 /// `relish` or leader can't read a 0.4.1 Bun's answer, which has no
 /// `waiting` (a follower relays the leader's bytes unread); this bump keeps
 /// the two out of one cluster.
+/// The writer lease (#2114): a new node-to-leader request,
+/// `POST /v1/moves/writer-leases/renew` (`WriterRenewRequest` and
+/// `WriterRenewAnswer`), and a `writer_lease` flag in the `OciSpec` a
+/// workload owner's record and a runc intent keep on disk. A 0.4.1 leader
+/// has no such route; a 0.4.1 owner reads no such flag and would run a
+/// protected workload unfenced. Both sit under this release's bump.
 /// A drain started again keeps its cordon mark (#3206): no field changes,
 /// but the state machine stores another value. After `DrainStart` on a
 /// node the same setter is already draining, the node's drain mark keeps
@@ -616,6 +622,10 @@ pub struct Compatibility {
 /// `not_reporting_cordons`, defaulted and left out when empty, in `GET
 /// /v1/cluster/capacity`. An older `relish` ignores it and shows such a
 /// node uncordoned, as before; the bump above keeps old nodes out anyway.
+/// An app's replicas a drain can't replace (#3238): `DesiredAppEvidence`
+/// gains `drain_waiting`, defaulted and left out when empty, in `GET
+/// /v1/diagnostics/apps`. It denies unknown fields, so a 0.4.1 `relish` can't
+/// read a 0.4.2 answer for an app that has some; the bump above covers it.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

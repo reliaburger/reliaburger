@@ -58,6 +58,12 @@ pub struct OciSpec {
     /// that hands a managed volume to its container's user skips it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub initialiser: bool,
+    /// The app runs under a writer lease (#2114): its workload owner
+    /// starts it only with a lease, and stops it before the lease runs
+    /// out, Bun or no Bun. Set for an app with a standby
+    /// ([`crate::moves::writer_lease::standby_protected`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writer_lease: bool,
     pub root: OciRoot,
     pub process: OciProcess,
     pub mounts: Vec<OciMount>,
@@ -618,6 +624,7 @@ pub fn generate_oci_spec_with_decryptor(
         reusable_executor: false,
         host_process: spec.exec.is_some() || spec.script.is_some(),
         initialiser: false,
+        writer_lease: crate::moves::writer_lease::standby_protected(spec),
         root: OciRoot {
             // Process workloads (exec/script) use the host root filesystem.
             // Container workloads use the image reference (Apple Container)
@@ -1204,6 +1211,7 @@ pub fn generate_job_oci_spec(
         reusable_executor: false,
         host_process: spec.is_host(),
         initialiser: false,
+        writer_lease: false,
         root: OciRoot {
             path: if spec.is_host() {
                 HOST_ROOT.to_string()
@@ -1323,6 +1331,7 @@ pub fn generate_init_oci_spec(
         // app, so the mixed runtime routes it there too (#935).
         host_process,
         initialiser: true,
+        writer_lease: false,
         root: OciRoot {
             path: root,
             readonly: false,
@@ -1432,6 +1441,7 @@ pub fn generate_sidecar_oci_spec(
         // that hands a managed volume to its container's user leaves this
         // one alone.
         initialiser: true,
+        writer_lease: false,
         root: OciRoot {
             path: root,
             readonly: false,

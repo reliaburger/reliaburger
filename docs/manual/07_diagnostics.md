@@ -635,7 +635,7 @@ means, the numbers that decide it and the line of code that does (see
 | `volume-home-away` | critical | An app waits for the node holding its volume |
 | `replicas-unknown` | warning | An app's replicas are on a suspect or dead node: they may still run |
 | `unschedulable` | warning | Some of an app's replicas have no node |
-| `under-replicated` | warning | An app runs fewer replicas than it wants |
+| `under-replicated` | warning | An app runs fewer replicas than it wants; names the move when a cold move is carrying the missing replicas |
 | `rollout-failed` | warning | An app's spec failed to roll out on a node |
 | `rollout-waiting` | warning | A node out of the cluster holds a step of an app's rollout, so the rest of it waits |
 | `rollout-waiting-for-drain` | warning | A drain is moving an app's replicas off a node, so the rollout gives the node no step and completes once they've moved |
