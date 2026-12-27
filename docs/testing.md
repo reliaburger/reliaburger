@@ -936,10 +936,10 @@ trains merge queue" ruleset) meant up to 144 jobs; it built three from 24
 November 2026, after a group's jobs waited a median 633 job-minutes for runners
 against 276 running
 ([merge queue experiments](qualification/2026-11-24-merge-queue-experiments.md)),
-and builds five, grouped by `HEADGREEN`, since 28 December 2026
+and builds five, grouped by `HEADGREEN`, since 27 December 2026
 (`open_train.py` sets both). The same day the appliance image left the
 train's pull requests: its 60-to-90-minute runs, one per train PR, had held
-runners the queue was waiting for, for hours on 27 December. A train now
+runners the queue was waiting for, for hours that day. A train now
 builds it once per pushed state, a newer push cancelling the older run.
 Portable macOS (52 to 57 minutes with a warm cache, 35 to 47 once its lib tests
 built alone, and over 2 hours when its runners ran short) set every group's

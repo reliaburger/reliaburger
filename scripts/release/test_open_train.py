@@ -9,7 +9,7 @@ from open_train import (GhError, QUEUE_SETTINGS, RULESET, main, missing_queue_ru
 
 # The ruleset as `gh api repos/reliaburger/reliaburger/rulesets/25015244`
 # returned it on 24 November 2026, trimmed to the fields that matter, with the
-# merge queue's parameters as they've been since 28 December 2026.
+# merge queue's parameters as they've been since 27 December 2026.
 RULESET_GET = {
     "id": RULESET,
     "name": "release trains merge queue",
@@ -66,7 +66,7 @@ class RulesetTests(unittest.TestCase):
         self.assertIsNone(ruleset_with_train(RULESET_GET, "release-1-3-3"))
 
     def test_the_queue_builds_five_entries_and_lands_on_a_green_head(self):
-        # 28 December 2026, after the queue starved for runners on the 27th:
+        # 27 December 2026, after the queue starved for runners that day:
         # ALLGREEN rebuilt every entry behind a failed one.
         self.assertEqual(QUEUE_SETTINGS, {"grouping_strategy": "HEADGREEN", "max_entries_to_build": 5})
 

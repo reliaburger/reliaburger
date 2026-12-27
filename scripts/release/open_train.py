@@ -49,8 +49,8 @@ MILESTONE = re.compile(r"^\d+\.\d+\.\d+$")
 RULESET_FIELDS = ("name", "target", "enforcement", "conditions", "rules", "bypass_actors")
 # What `rules/branches/<train>` must list once the ruleset names the train.
 QUEUE_RULES = ("merge_queue", "required_status_checks")
-# The merge queue's parameters every train gets (maintainer, 28 December
-# 2026, after the queue starved for runners on the 27th): five groups
+# The merge queue's parameters every train gets (maintainer, 27 December
+# 2026, after the queue starved for runners that day): five groups
 # building at once, and HEADGREEN, so a green build lands the entries ahead
 # of it without rebuilding them all behind a failure.
 QUEUE_SETTINGS = {"grouping_strategy": "HEADGREEN", "max_entries_to_build": 5}

@@ -108,10 +108,10 @@ treats the three kinds of run differently ([which jobs run](testing.md#which-job
   their QEMU tests. A newer push to the same train cancels that run, so at
   most one appliance build per train is going and only the latest train
   state finishes; a push run never cancels a pull request's run or a
-  publish. PRs into a train built the image themselves until 28 December
+  publish. PRs into a train built the image themselves until 27 December
   2026, when the maintainer moved it to the push: each run holds a runner
-  for 60 to 90 minutes, and one per train PR starved the merge queue for
-  hours on 27 December. A break still shows up within one merge, and the
+  for 60 to 90 minutes, and one per train PR had starved the merge queue
+  for hours that day. A break still shows up within one merge, and the
   gate PR still blocks on its own run.
 - **The gate PR** into `main` gets the light set on each push, because the
   merge queue has just run everything on the same code
@@ -345,7 +345,7 @@ Build concurrency doesn't change the runner-minutes the queue uses, since each
 entry is built once, but 1 would land under one PR an hour against the 2.25
 an hour that week. The recommendation for the maintainer was
 `max_entries_to_build` 3 and `check_response_timeout_minutes` 360, keeping
-"only merge non-failing pull requests" (`ALLGREEN`). Since 28 December 2026
+"only merge non-failing pull requests" (`ALLGREEN`). Since 27 December 2026
 the ruleset builds 5 at once and groups by `HEADGREEN`, so a green entry
 lands the ones ahead of it without each needing its own green build, and
 `open_train.py` sets both on every train it opens.
