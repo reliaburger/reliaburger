@@ -144,7 +144,8 @@ pub fn refusal(spec: &AppSpec) -> Option<String> {
     // 6): an app with replicas usually replicates its own data.
     if spec.replicas == Replicas::DaemonSet {
         return Some(
-            "a standby copies one replica's volumes, and a daemon set runs one on every node"
+            "a standby copies one replica's volumes, and a daemon set runs one on every node; \
+             give it replicas = 1, or drop [standby]"
                 .to_string(),
         );
     }
@@ -172,7 +173,9 @@ pub fn refusal(spec: &AppSpec) -> Option<String> {
     }
     if !spec.volumes.iter().any(|volume| volume.source.is_none()) {
         return Some(
-            "the app has no managed volume, so there's nothing for a standby to copy".to_string(),
+            "the app has no managed volume, so there's nothing for a standby to copy; add a \
+             [[volumes]] entry without `source`, or drop [standby]"
+                .to_string(),
         );
     }
     None

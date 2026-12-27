@@ -175,17 +175,16 @@ async fn standby_refusal_on_leader(
     if wanted.is_empty() {
         return None;
     }
+    // Without the leader's reports there's nothing to judge by: the
+    // placement filter still keeps the app off nodes without Btrfs.
+    let rx = state.aggregated_rx.as_ref()?;
     // Copied out of the watch in one statement: never hold its borrow.
-    let snapshots: std::collections::BTreeMap<crate::meat::NodeId, bool> = state
-        .aggregated_rx
-        .as_ref()
-        .map_or_else(Default::default, |rx| {
-            rx.borrow()
-                .capabilities
-                .iter()
-                .map(|(node, report)| (node.clone(), report.capabilities.volume_snapshots))
-                .collect()
-        });
+    let snapshots: std::collections::BTreeMap<crate::meat::NodeId, bool> = rx
+        .borrow()
+        .capabilities
+        .iter()
+        .map(|(node, report)| (node.clone(), report.capabilities.volume_snapshots))
+        .collect();
     let homes: Vec<Option<crate::meat::NodeId>> = council
         .read_desired(|desired| {
             wanted
@@ -205,13 +204,27 @@ async fn standby_refusal_on_leader(
         .zip(&homes)
         .find_map(|((name, _), home)| {
             crate::standby::place::apply_refusal(name, &snapshots, home.as_ref())
+                .map(|refusal| (name, refusal))
         })
-        .map(|reason| {
-            (
+        .map(|(name, refusal)| match refusal {
+            crate::standby::place::ApplyRefusal::Refused(reason) => (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": reason })),
             )
-                .into_response()
+                .into_response(),
+            // A leader that has just taken over hasn't heard the nodes'
+            // capabilities yet: it can't say the cluster has no Btrfs.
+            crate::standby::place::ApplyRefusal::Unknown => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "app {name:?} has [standby], and this leader hasn't heard which nodes \
+                         have Btrfs volumes yet (it may have just taken over); nothing was \
+                         written, run it again in a few seconds"
+                    )
+                })),
+            )
+                .into_response(),
         })
 }
 

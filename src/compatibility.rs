@@ -615,10 +615,18 @@ pub struct Compatibility {
 /// Standby copies (#2114): `AppSpec::standby` (`[app.x.standby]` with
 /// `max_loss`), in every applied config the council stores (state); a
 /// node's share of the app leaves it out, so nodes never see it.
-/// `DesiredState::standbys` (no serde default), each app's
-/// `StandbyRecord`, and `RaftRequest::Standby`, the leader's entries that
-/// assign, cut, lose and clear a standby (state). An older node can't read
-/// the entry or the snapshot; the release's bumps already keep it out.
+/// `DesiredState::standbys` (no serde default): a cluster-wide
+/// `last_generation` and each app's `StandbyRecord` (home, ordinal and
+/// ownership epoch, node, generation, phase, last and base cut with their
+/// sequence, room), forgotten with the app or its `[standby]`; and
+/// `RaftRequest::Standby`, the leader's entries that assign, cut, lose and
+/// clear a standby (state). `UnplacedReason::NoVolumeSnapshots`, appended
+/// last, in the scheduler's stored reasons (state). An older node can't
+/// read the entry or the snapshot; the release's bumps already keep it out.
+/// Nodes never learn of a standby from the app spec, so declaring one
+/// restarts nothing: the home and the standby get it as a per-node order in
+/// the placement poll, as they get their moves, which the copy loop adds
+/// (and group 4's writer lease will ride beside).
 /// `NodeCapabilities::volume_snapshots`, in every capability report a node
 /// sends the leader (protocol): postcard has no field names, so a 0.4.1
 /// leader can't decode a 0.4.2 node's report, or the other way round.

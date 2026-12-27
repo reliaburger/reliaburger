@@ -291,7 +291,11 @@ pub fn unplaced_reason(
         .filter(|node| node_can_run(node, requirements))
         .collect();
     if capable.is_empty() {
-        return UnplacedReason::NoCapableNode;
+        return if snapshots_alone_refuse(&labelled_kind(requirements, cluster)) {
+            UnplacedReason::NoVolumeSnapshots
+        } else {
+            UnplacedReason::NoCapableNode
+        };
     }
     if !capable
         .iter()
@@ -300,6 +304,36 @@ pub fn unplaced_reason(
         return UnplacedReason::HostPortTaken;
     }
     UnplacedReason::NoRoom
+}
+
+/// The ready, labelled nodes that run the workload's kind, each with the
+/// requirements, for [`snapshots_alone_refuse`].
+fn labelled_kind<'a>(
+    requirements: &'a WorkloadRequirements,
+    cluster: &'a ClusterStateCache,
+) -> Vec<(&'a SchedulerNodeState, &'a WorkloadRequirements)> {
+    cluster
+        .nodes()
+        .filter(|node| node.ready && !node.cordoned)
+        .filter(|node| node.matches_labels(&requirements.labels))
+        .filter(|node| runs_its_kind(node, requirements))
+        .map(|node| (node, requirements))
+        .collect()
+}
+
+/// Whether the only capability these nodes lack is Btrfs volumes for a
+/// standby: one of them could run the workload without that requirement.
+fn snapshots_alone_refuse(nodes: &[(&SchedulerNodeState, &WorkloadRequirements)]) -> bool {
+    nodes.iter().any(|(node, requirements)| {
+        requirements.requires_volume_snapshots
+            && node_can_run(
+                node,
+                &WorkloadRequirements {
+                    requires_volume_snapshots: false,
+                    ..(*requirements).clone()
+                },
+            )
+    })
 }
 
 /// Why one named node can't take one more replica of a workload: the
@@ -327,9 +361,13 @@ pub enum NodeRefusal {
     /// It can't enforce or run something the workload needs.
     #[error(
         "it can't enforce the app's egress or DNS needs, run its host binary, call its secret \
-         providers, allow its runtime knobs or, for a standby, snapshot its volumes on Btrfs"
+         providers or allow its runtime knobs"
     )]
     NotCapable,
+    /// The app has a standby (#2114), and its volumes directory isn't on
+    /// Btrfs.
+    #[error("the app has [standby], and its volumes directory isn't on Btrfs")]
+    NoVolumeSnapshots,
     /// A host app there already holds the workload's host port.
     #[error("port {0} is already held there by a host app")]
     HostPortTaken(u16),
@@ -367,7 +405,11 @@ pub fn node_refusal(
         return Some(NodeRefusal::NoContainerRuntime);
     }
     if !node_can_run(node, requirements) {
-        return Some(NodeRefusal::NotCapable);
+        return Some(if snapshots_alone_refuse(&[(node, requirements)]) {
+            NodeRefusal::NoVolumeSnapshots
+        } else {
+            NodeRefusal::NotCapable
+        });
     }
     if let Some(port) = requirements
         .host_port
@@ -914,9 +956,19 @@ mod tests {
         cluster.set_node(node_state("n2", 2000, 4096, BTreeMap::new(), true));
         assert_eq!(
             unplaced_reason(&needs, &cluster),
-            UnplacedReason::NoCapableNode
+            UnplacedReason::NoVolumeSnapshots
         );
-        assert!(UnplacedReason::NoCapableNode.to_string().contains("Btrfs"));
+        assert!(
+            UnplacedReason::NoVolumeSnapshots
+                .to_string()
+                .contains("Btrfs")
+        );
+        assert!(!UnplacedReason::NoCapableNode.to_string().contains("Btrfs"));
+        let node = cluster.get_node(&NodeId::new("n2")).unwrap();
+        assert_eq!(
+            node_refusal(&needs, &cluster, node),
+            Some(NodeRefusal::NoVolumeSnapshots)
+        );
     }
 
     #[test]

@@ -83,14 +83,40 @@ current and the clock said stale. So `StandbyRecord::state(now, max_loss)`
 computes it on read, and every reader gets the verdict for the clock it
 holds.
 
-Each assignment also gets a **generation**. A new node, or a new home after a
-move, starts a new one, and every cut names the generation it was received
-for. This is the move record's epoch idea from Chapter 20 again: a slow
-node's report of a cut for an assignment that's since been replaced arrives,
-names generation 1, finds the record at generation 2, and changes nothing.
-The cut also records the replica's *ownership* epoch when the home took it,
-because the failover will want to know whether a cut came from the current
-owner's data or from before the replica last moved.
+Each assignment also gets a **generation**. A new node, a new home after a
+move, or a new ownership epoch starts a new one, and every cut names the
+generation it was received for. This is the move record's epoch idea from
+Chapter 20 again: a slow node's report of a cut for an assignment that's
+since been replaced arrives, names generation 1, finds the record at
+generation 2, and changes nothing.
+
+The first version counted generations per app, from 1. Review found the
+hole straight away: drop `[standby]` from the app and add it back (or
+delete the app and apply it again) and the new record starts at generation 1
+too, so a cut the old standby reported late lands on the new record as if
+it had received it. So the counter is cluster-wide now,
+`Standbys::last_generation`, like the move ids, and it never goes back. The
+same review moved the record into the app's lifetime: deleting the app, or
+applying it without `[standby]`, forgets the record in the same Raft entry,
+so there's no five-second window in which the old record still says
+"current".
+
+The record is also tied to the replica it copies: its ordinal, its home, and
+its *ownership* epoch from Chapter 20. The council admits an assignment, and
+every cut for it, only while desired state still places that ordinal on that
+home at that epoch. Any change of epoch re-seeds, even when the replica comes
+back to the same node (a cancelled move hands it back at a new epoch): the
+leader can't tell a volume that came back untouched from one that didn't,
+and a full send is the price of never building on a cut of someone else's
+data.
+
+And cuts are ordered by a sequence number, not by the clock. Each cut says
+when the home took it, which is where the copy's age comes from, but the
+home's clock is the home's. Order cuts by it and a home whose clock jumps a
+day ahead records one cut "from tomorrow" and every honest cut after it is
+refused as older. So the sequence orders them, and when the leader records a
+cut it clamps the time it was taken to its own clock: a home running fast
+can't make its copy look fresher than the moment the leader heard of it.
 
 ### Where the standby goes
 
@@ -132,7 +158,7 @@ The standby reserves nothing on its node. Reserving the app's CPU and memory
 there would double the cost of every protected app, which on a three-node
 cluster of small boxes is the difference between affording a standby and
 not. A node with room is merely *preferred*, so a failover is likely to fit,
-and when it wouldn't, `wtf` can say so before it matters.
+and the record keeps a `fits` flag, so `relish inspect` and `wtf` can say when it wouldn't before it matters.
 
 Moving a standby costs a full copy, so the leader is reluctant to. A node
 that misses a report keeps its standby. So does one that's cordoned: it's
@@ -140,3 +166,40 @@ taking no new work, but its copy is still good. Only a node gossip has
 called dead for two minutes (the same bound as the failover's, so a reboot
 never triggers a re-seed), or one that's retired, or whose labels or Btrfs
 volumes have gone, hands the standby on, and the record says why.
+
+One case needed more care than it looked. After a leader change, the new
+leader hears each node's state report and its capability report separately,
+and the state report can come first. The first version read a missing
+capability report as "no Btrfs", and replaced every standby in the cluster,
+with a full copy each, in exactly the seconds after the old leader died,
+which is when a failover would want them most. Now a candidate's Btrfs
+answer is an `Option<bool>`: `None` until its report arrives. Only
+`Some(false)` moves a standby off a node, and only `Some(true)` puts one on.
+The type makes the third state impossible to forget, which is most of what
+`Option` is for.
+
+### What the tests check
+
+The record's rules are a small state machine, so they're tested as one: every
+transition, every refusal, and a property test
+(`a_recorded_cut_always_belongs_to_the_records_generation`) that interleaves
+assignments, losses, clears and late or repeated cut reports at random and
+checks that a recorded cut is always one its own generation's node received,
+and that no generation is ever handed out twice.
+
+Placement has its own property test, `an_assigned_standby_always_meets_the_rules`:
+random clusters, changing for several rounds under one record, with nodes
+ready or not, on Btrfs or not (or not yet reported), cordoned, retired, dead
+or unlabelled. After every round the standby must meet the rules for
+staying, a new one must meet the rules for being chosen, it's never on its
+home, and a second round with nothing changed must write nothing. That last
+one found two real bugs in the first version: a lost standby's reason was
+rewritten a round later without its "why", and a standby being replaced was
+chosen with a different exclusion than its "lost" reason was written with,
+so the record flipped twice. Both cases are recorded in
+`proptest-regressions/standby/place.txt`, and proptest replays them before
+anything random on every run.
+
+`leader_round` itself runs against an in-memory council with real gossip
+snapshots and node reports (`src/bun/standby_tests.rs`), including the new
+leader that has no capability reports yet.

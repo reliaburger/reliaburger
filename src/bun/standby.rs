@@ -85,26 +85,87 @@ pub async fn run_standby_leader(
 ) {
     let mut interval = tokio::time::interval(ROUND_EVERY);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut dead = DeadWatch::default();
+    let mut memory = LeaderMemory::default();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = interval.tick() => {}
         }
+        // Leadership and "any standby at all" come first, so a follower,
+        // or a cluster without standbys, copies nothing. A background
+        // loop: a round followers answer late only skips a tick (#1393).
+        if !council.is_leader().await {
+            memory.clear();
+            continue;
+        }
+        let any = council
+            .read_desired(|desired| {
+                !desired.standbys.records.is_empty()
+                    || desired.apps.values().any(|spec| spec.standby.is_some())
+            })
+            .await;
+        if !any {
+            memory.clear();
+            continue;
+        }
         // Copy what's needed out of each borrow in one statement, one
         // borrow at a time (CLAUDE.md, #1273).
         let members: Vec<MembershipSnapshot> = membership_rx.borrow().clone();
         let reports: AggregatedState = reports_rx.borrow().clone();
-        leader_round(&council, &members, &reports, &mut dead).await;
+        leader_round(&council, &members, &reports, &mut memory).await;
     }
 }
 
-/// One app a round plans for: its spec (if it still exists), its home (if
-/// it's placed) and its standby record (if it has one).
+/// How long the leader waits before proposing a change the council
+/// refused again, unchanged: long enough not to fill the log and the
+/// diagnostics every round, short enough that a refusal caused by a passing
+/// state (a placement being written) clears soon.
+pub const REFUSED_QUIET: Duration = Duration::from_secs(60);
+
+/// What this leader keeps between rounds, in memory: how long it has seen
+/// nodes dead, and the changes the council refused lately.
+#[derive(Debug, Default)]
+pub struct LeaderMemory {
+    dead: DeadWatch,
+    refused: HashMap<AppId, (StandbyChange, Instant)>,
+}
+
+impl LeaderMemory {
+    /// Forget everything: this node stopped leading, or has nothing to do.
+    pub fn clear(&mut self) {
+        self.dead.clear();
+        self.refused.clear();
+    }
+
+    /// Whether `change` is one the council refused within
+    /// [`REFUSED_QUIET`], apart from its time.
+    fn refused_lately(&self, change: &StandbyChange, now: Instant) -> bool {
+        self.refused.get(change.app()).is_some_and(|(refused, at)| {
+            without_time(refused) == without_time(change)
+                && now.saturating_duration_since(*at) < REFUSED_QUIET
+        })
+    }
+}
+
+/// `change` with its time zeroed, to compare two proposals of it.
+fn without_time(change: &StandbyChange) -> StandbyChange {
+    let mut change = change.clone();
+    match &mut change {
+        StandbyChange::Assign { at_unix_ms, .. }
+        | StandbyChange::Cut { at_unix_ms, .. }
+        | StandbyChange::Lose { at_unix_ms, .. } => *at_unix_ms = 0,
+        StandbyChange::Clear { .. } => {}
+    }
+    change
+}
+
+/// One app a round plans for: its spec (if it still exists), where its
+/// replica is placed with its ordinal and ownership epoch (if it's
+/// placed), and its standby record (if it has one).
 type Planned = (
     AppId,
     Option<AppSpec>,
-    Option<NodeId>,
+    Option<(NodeId, u32, u64)>,
     Option<StandbyRecord>,
 );
 
@@ -116,19 +177,40 @@ struct Desired {
     held: BTreeMap<NodeId, usize>,
 }
 
+/// The nodes as candidates for a standby, once per round: each node with a
+/// fresh report, what its capability report says about its volumes (or
+/// `None` before one arrives), and whether it's cordoned. Room is per app.
+fn base_candidates(
+    cache: &crate::meat::cluster_state::ClusterStateCache,
+    reports: &AggregatedState,
+    cordoned: &BTreeSet<String>,
+) -> BTreeMap<NodeId, (Candidate, crate::meat::types::Resources)> {
+    cache
+        .nodes()
+        .map(|node| {
+            let candidate = Candidate {
+                node: node.node_id.clone(),
+                labels: node.labels.clone(),
+                ready: node.ready,
+                snapshots: reports
+                    .capabilities
+                    .get(&node.node_id)
+                    .map(|report| report.capabilities.volume_snapshots),
+                cordoned: cordoned.contains(&node.node_id.0),
+                fits: false,
+            };
+            (node.node_id.clone(), (candidate, node.available()))
+        })
+        .collect()
+}
+
 /// One round: plan each app's standby and write what changed.
 pub async fn leader_round(
     council: &CouncilNode,
     members: &[MembershipSnapshot],
     reports: &AggregatedState,
-    dead: &mut DeadWatch,
+    memory: &mut LeaderMemory,
 ) {
-    // A background loop: a round followers answer late only skips a tick
-    // (#1393).
-    if !council.is_leader().await {
-        dead.clear();
-        return;
-    }
     let names: Vec<String> = members
         .iter()
         .map(|member| member.node_id.0.clone())
@@ -150,7 +232,13 @@ pub async fn leader_round(
                         .scheduling
                         .get(&app)
                         .and_then(|placements| placements.first())
-                        .map(|placement| placement.node_id.clone());
+                        .map(|placement| {
+                            let epoch = desired.moves.epoch(&crate::moves::Replica {
+                                app: app.clone(),
+                                ordinal: placement.ordinal,
+                            });
+                            (placement.node_id.clone(), placement.ordinal, epoch)
+                        });
                     let record = desired.standbys.get(&app).cloned();
                     (app, spec, home, record)
                 })
@@ -180,10 +268,10 @@ pub async fn leader_round(
         })
         .await;
     if desired.apps.is_empty() {
-        dead.clear();
         return;
     }
     let cache = crate::cluster::orchestrate::build_cluster_cache(members, reports);
+    let base = base_candidates(&cache, reports, &desired.cordoned);
     let not_dead: BTreeSet<NodeId> = members
         .iter()
         .filter(|member| matches!(member.state, NodeState::Alive | NodeState::Suspect))
@@ -196,7 +284,7 @@ pub async fn leader_round(
         .collect();
     let mut view = ClusterView {
         candidates: BTreeMap::new(),
-        down: dead.down(&involved, &not_dead, Instant::now()),
+        down: memory.dead.down(&involved, &not_dead, Instant::now()),
         retired: desired.retired,
         held: desired.held,
     };
@@ -207,28 +295,21 @@ pub async fn leader_round(
             .as_ref()
             .map(crate::meat::admission::app_requests)
             .unwrap_or_default();
-        view.candidates = cache
-            .nodes()
-            .map(|node| {
-                (
-                    node.node_id.clone(),
-                    Candidate {
-                        node: node.node_id.clone(),
-                        labels: node.labels.clone(),
-                        ready: node.ready,
-                        snapshots: node.capabilities.volume_snapshots,
-                        cordoned: desired.cordoned.contains(&node.node_id.0),
-                        retired: false,
-                        fits: node.can_fit(&requests),
-                    },
-                )
+        view.candidates = base
+            .iter()
+            .map(|(node, (candidate, available))| {
+                let mut candidate = candidate.clone();
+                candidate.fits = available.fits(&requests);
+                (node.clone(), candidate)
             })
             .collect();
         let change = crate::standby::place::next(
             AppView {
                 app,
                 spec: spec.as_ref(),
-                home: home.as_ref(),
+                home: home
+                    .as_ref()
+                    .map(|(node, ordinal, epoch)| (node, *ordinal, *epoch)),
                 record: record.as_ref(),
             },
             &view,
@@ -243,19 +324,29 @@ pub async fn leader_round(
             changes.push(change);
         }
     }
+    let round_started = Instant::now();
     for change in changes {
+        if memory.refused_lately(&change, round_started) {
+            continue;
+        }
         let described = describe(&change);
         match council
             .write_within(
                 Duration::from_secs(3),
-                RaftRequest::Standby(Box::new(change)),
+                RaftRequest::Standby(Box::new(change.clone())),
             )
             .await
         {
             Ok(CouncilResponse::Refused { reason }) => {
                 crate::diag!("standby: refused {described}: {reason}");
+                memory
+                    .refused
+                    .insert(change.app().clone(), (change, round_started));
             }
-            Ok(_) => crate::diag!("standby: {described}"),
+            Ok(_) => {
+                memory.refused.remove(change.app());
+                crate::diag!("standby: {described}");
+            }
             Err(error) => {
                 crate::diag!("standby: could not write {described}: {error}");
                 return;
@@ -338,6 +429,10 @@ mod tests {
         let line = describe(&StandbyChange::Assign {
             app: AppId::new("db", "default"),
             home: NodeId("a".into()),
+            ordinal: 0,
+            epoch: 0,
+            fits: true,
+            base: None,
             node: NodeId("c".into()),
             reason: Some("b was retired".into()),
             at_unix_ms: 1,

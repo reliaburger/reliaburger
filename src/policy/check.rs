@@ -42,7 +42,7 @@ pub const MAX_MESSAGE_BYTES: usize = 512;
 pub const MAX_DEFAULT_BYTES: usize = 4096;
 
 /// App fields a `default` can never fill, and why.
-pub const UNFILLABLE_FIELDS: [(&str, &str); 14] = [
+pub const UNFILLABLE_FIELDS: [(&str, &str); 15] = [
     ("name", "is the app's table name, not a field"),
     (
         "namespace",
@@ -81,6 +81,11 @@ pub const UNFILLABLE_FIELDS: [(&str, &str); 14] = [
     (
         "restarted_at",
         "restarts every matching app, and only an approved restart proposal stamps it",
+    ),
+    (
+        "standby",
+        "puts a copy of every matching app's volumes on another node, which the apply path \
+         checks against the cluster before anything is written; declare [standby] on the app",
     ),
 ];
 

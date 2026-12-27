@@ -43,7 +43,6 @@ pub struct NodeCapabilities {
     /// The node's volumes directory is on Btrfs and Bun runs as root on
     /// Linux, so its managed volumes are subvolumes it can snapshot, send
     /// and receive: what a standby copy needs at both ends (#2114).
-    #[serde(default)]
     pub volume_snapshots: bool,
 }
 
