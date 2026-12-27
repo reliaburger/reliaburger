@@ -372,6 +372,9 @@ pub struct WiredNode {
     pub routing_table: Arc<RwLock<reliaburger::wrapper::routing::RoutingTable>>,
     pub membership_table: Arc<RwLock<Vec<NodeMembershipInfo>>>,
     pub token_store: Option<TokenStore>,
+    /// This node's event store, which its API streams from: a test records
+    /// an event here to watch it arrive on another node's stream (#3220).
+    pub event_store: Arc<RwLock<reliaburger::bun::events::EventStore>>,
     /// Whether this node's Raft metrics name itself as leader.
     pub thinks_leader: watch::Receiver<bool>,
     pub reconciler: JoinHandle<()>,
@@ -962,7 +965,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             None,
             None,
             api_port,
-            Some(event_store),
+            Some(Arc::clone(&event_store)),
             None,
             // The leader reads rollout progress from these (#692).
             Some(aggregated_rx.clone()),
@@ -1043,6 +1046,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         routing_table,
         membership_table,
         token_store,
+        event_store,
         thinks_leader,
         reconciler,
         shutdown: shutdown.clone(),

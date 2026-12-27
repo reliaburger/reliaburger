@@ -2712,6 +2712,12 @@
     "test": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss"
   },
   {
+    "source": "tests/cluster_failover.rs",
+    "function": "an_event_stream_on_a_follower_carries_every_survivors_events_after_a_leader_change",
+    "binary": "reliaburger::cluster_failover",
+    "test": "an_event_stream_on_a_follower_carries_every_survivors_events_after_a_leader_change"
+  },
+  {
     "source": "tests/process_recovery.rs",
     "function": "cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts",
     "binary": "reliaburger::process_recovery",
