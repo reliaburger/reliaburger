@@ -566,6 +566,31 @@ means through the nodes that run a replica. `inspect` adds a `Council:` line
 when the app runs on such a node. A council of three voters keeps its
 majority without any one of them.
 
+A volume app with a `[standby]` is judged by the leader's own failover
+rules. Its standby takes over when it holds a whole copy within the app's
+`max_loss`, the app doesn't say `failover = "manual"`, the standby isn't
+held back, the home isn't cordoned, draining, or held by an OS rollout or
+an upgrade, the standby is alive and can fence the app's writer, and the
+council keeps its majority to commit the failover. Then the line says when
+it comes back, and what it loses:
+
+```text
+  Node loss: if node-1 dies: it stops serving: every replica is there, and node-2, its standby, starts it about 2m later, once the leader fails it over, losing up to the last 5m of writes (the copy there is 1m 40s old now)
+```
+
+The two minutes are the leader's wait before it calls the node dead; the
+app's own start comes on top. Otherwise the replica waits for its node, and
+the line names every reason the standby doesn't take over, then the
+`relish volumes failover` that would start it by hand when there's a copy
+to start from:
+
+```text
+  Node loss: if node-1 dies: it stops serving: every replica is there, and its replica there waits for node-1 to come back: its standby doesn't take over, as the app says failover = "manual"; `relish volumes failover db` starts it on node-2 by hand, from its 1m 40s old copy
+```
+
+A standby still stops the app for those minutes, so it doesn't meet
+`survive_node_loss` below: that goal means it keeps serving.
+
 Say what you expect, and `wtf` checks it for you. Two goals go under
 `[placement]`, one line each:
 
@@ -610,7 +635,8 @@ already fails it.
 Apps without a goal raise nothing, because one replica may be exactly what
 you meant. They count towards the `resilience` OK row, `apps that keep
 serving whichever node dies: 4 of 6`, which names up to ten of the ones a
-single node would stop.
+single node would stop, and apart from them the ones that would stop only
+until their standby takes over.
 
 The answer is honest about what it can't see. If any member isn't alive or
 hasn't sent the leader a fresh report, or the council still places a replica
@@ -618,9 +644,9 @@ on a node gossip has already forgotten, the whole assessment is UNKNOWN and
 says which node: there's no way to say what losing a node does while
 another is already in doubt. It counts placed replicas, not healthy ones
 (the other checks report replicas that are placed but failing). It doesn't
-look at image copies (`registry-redundancy` does), and it doesn't yet know
-about standby copies of volumes, so today a volume app on a dead node always
-waits for it. The check needs an unscoped token, like `relish nodes`.
+look at image copies (`registry-redundancy` does), nor at volume archives
+in the object store, so a volume app without a standby waits for its node.
+The check needs an unscoped token, like `relish nodes`.
 
 The leader runs one assessment at a time. A question asked while one runs
 gets that one's answer, and one nobody waits for any more stops early, so
@@ -630,7 +656,10 @@ apps of three replicas it took 0.4 s on a debug build on our Mac Studio.
 `relish inspect -o json` carries the whole answer: `resilience` holds one
 entry per namespace with the app's name (its `losses`, each with `serving`,
 `replacement`, `data` and `council_keeps_quorum`, and its `goals`, each
-with its `verdict` and `caveat`), `resilience_error` says why the leader
+with its `verdict` and `caveat`; a standby's `replacement` is `fails_over`
+with `onto`, `after_secs` and `max_loss_secs`, or `waits_for_volume` with
+`no_failover` and `by_hand`, and its `data` is `standby_copy` with the
+copy's age), `resilience_error` says why the leader
 couldn't assess when it couldn't (and `resilience` is then `null`), and
 `council` has the voters, the ones answering and the majority. A standalone
 agent leaves all three out. `GET /v1/resilience` answers the same for

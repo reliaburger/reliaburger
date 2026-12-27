@@ -16,6 +16,14 @@
 //! whether the council keeps a majority. A goal declared under
 //! `[app.NAME.placement]` holds when, for every loss it covers, the app
 //! keeps serving and is restored.
+//!
+//! An app with a `[standby]` (#2114) whose home is lost is judged by the
+//! leader's own failover rules ([`crate::standby::failover`]): it comes back
+//! on its standby after about [`FAILOVER_AFTER`] and a start, losing up to
+//! its `max_loss`, when the standby holds a whole copy it may start from,
+//! the leader would fail it over by itself, and the council keeps its
+//! majority to commit it (#3305). Otherwise it waits for its home, and the
+//! outcome names every reason the standby doesn't take over.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
@@ -28,6 +36,9 @@ use crate::config::types::Replicas;
 use crate::council::types::DesiredState;
 use crate::meat::cluster_state::ClusterStateCache;
 use crate::meat::types::{AppId, NodeId, Placement};
+use crate::moves::writer_lease::FAILOVER_AFTER;
+use crate::standby::evidence::short_duration;
+use crate::standby::failover;
 
 /// What the leader knows about the cluster, for one assessment.
 pub struct ClusterView<'a> {
@@ -47,6 +58,9 @@ pub struct ClusterView<'a> {
     /// Whether everyone who asked has stopped waiting. It's checked before
     /// each app, so an answer nobody will read stops early.
     pub abandoned: &'a dyn Fn() -> bool,
+    /// Now, in milliseconds since the Unix epoch, on the leader's clock: a
+    /// standby copy's age is counted to here, as if the home died now.
+    pub now_unix_ms: u64,
 }
 
 /// The answer to "what happens if a node dies?", for every app the
@@ -145,6 +159,21 @@ impl AppAssessment {
                 .iter()
                 .filter(|outcome| matches!(outcome.loss, Loss::Node { .. }))
                 .all(|outcome| outcome.serving != Serving::Stops)
+    }
+
+    /// Whether whichever one node dies, it keeps serving or its standby
+    /// brings it back (#3305), so a stop is only for the failover's
+    /// minutes.
+    pub fn back_on_its_standby_after_any_node(&self) -> bool {
+        self.placed > 0
+            && self
+                .losses
+                .iter()
+                .filter(|outcome| matches!(outcome.loss, Loss::Node { .. }))
+                .all(|outcome| {
+                    outcome.serving != Serving::Stops
+                        || matches!(outcome.replacement, Replacement::FailsOver { .. })
+                })
     }
 }
 
@@ -246,9 +275,30 @@ impl LossOutcome {
             Replacement::QuotaBlocked { reason } => {
                 format!("but its namespace quota keeps out the replacements: {reason}")
             }
-            Replacement::WaitsForVolume { node } => format!(
-                "and its replica there waits for {node} to come back: the only copy of its volume is there"
-            ),
+            Replacement::FailsOver {
+                onto,
+                after_secs,
+                max_loss_secs,
+            } => {
+                let mut sentence = format!(
+                    "and {onto}, its standby, starts it about {} later, once the leader fails \
+                     it over, losing up to the last {} of writes",
+                    short_duration(*after_secs),
+                    short_duration(*max_loss_secs)
+                );
+                if let DataOutcome::StandbyCopy { copy_age_secs, .. } = &self.data {
+                    sentence.push_str(&format!(
+                        " (the copy there is {} old now)",
+                        short_duration(*copy_age_secs)
+                    ));
+                }
+                sentence
+            }
+            Replacement::WaitsForVolume {
+                node,
+                no_failover,
+                by_hand,
+            } => self.waits_for_volume(node, no_failover, by_hand.as_ref()),
             Replacement::NoQuorum => "but nothing can be rescheduled until the council has a \
                  majority again, and a minute after the leader goes each node routes only to \
                  the replicas on itself"
@@ -261,8 +311,52 @@ impl LossOutcome {
             }
         };
         let mut sentence = format!("if {} dies: {serving}, {replacement}", self.loss);
-        if self.council_keeps_quorum == Some(false) && self.replacement != Replacement::NoQuorum {
+        if self.council_keeps_quorum == Some(false)
+            && self.replacement != Replacement::NoQuorum
+            && !self.waits_without_quorum()
+        {
             sentence.push_str("; the council loses its majority");
+        }
+        sentence
+    }
+
+    /// Whether the replacement already names the lost majority, as a
+    /// reason a standby doesn't take over.
+    fn waits_without_quorum(&self) -> bool {
+        matches!(&self.replacement, Replacement::WaitsForVolume { no_failover, .. }
+            if no_failover.iter().any(|reason| reason == NO_MAJORITY))
+    }
+
+    /// `and its replica there waits for node-1 to come back: ...`, with why
+    /// its standby doesn't take over, if it has one, and who can.
+    fn waits_for_volume(
+        &self,
+        node: &str,
+        no_failover: &[String],
+        by_hand: Option<&HandFailover>,
+    ) -> String {
+        if no_failover.is_empty() {
+            return format!(
+                "and its replica there waits for {node} to come back: the only copy of its \
+                 volume is there"
+            );
+        }
+        let mut sentence = format!(
+            "and its replica there waits for {node} to come back: its standby doesn't take \
+             over, as {}",
+            no_failover.join("; ")
+        );
+        if let Some(hand) = by_hand {
+            sentence.push_str(&format!(
+                "; `{}` starts it on {} by hand",
+                hand.command, hand.onto
+            ));
+            if let DataOutcome::StandbyCopy { copy_age_secs, .. } = &self.data {
+                sentence.push_str(&format!(
+                    ", from its {} old copy",
+                    short_duration(*copy_age_secs)
+                ));
+            }
         }
         sentence
     }
@@ -312,6 +406,27 @@ pub enum Replacement {
     WaitsForVolume {
         /// The node it waits for.
         node: String,
+        /// Why its standby doesn't take over, every reason, when it has a
+        /// `[standby]` (#3305). Empty for an app without one.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        no_failover: Vec<String>,
+        /// The failover an operator can still run, when the standby holds a
+        /// copy to start from and the council could commit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by_hand: Option<HandFailover>,
+    },
+    /// The app has a standby, and the leader fails it over there by itself
+    /// once the home has been dead in gossip for `after_secs` (#3305). It
+    /// stops meanwhile, and starts on the standby from its last whole copy.
+    FailsOver {
+        /// The standby it starts on.
+        onto: String,
+        /// How long the leader waits before it fails over, in seconds; the
+        /// app's own start comes on top.
+        after_secs: u64,
+        /// The app's `max_loss`, in seconds: the most recent writes it can
+        /// lose.
+        max_loss_secs: u64,
     },
     /// The council loses its majority, so the leader can't commit any
     /// placement until enough voters are back.
@@ -333,16 +448,29 @@ pub enum Replacement {
 impl Replacement {
     /// Whether the app gets its full count back.
     pub fn restores(&self) -> bool {
-        matches!(self, Replacement::Restored { .. } | Replacement::NotNeeded)
+        matches!(
+            self,
+            Replacement::Restored { .. } | Replacement::NotNeeded | Replacement::FailsOver { .. }
+        )
     }
 }
 
+/// A failover onto a standby that only an operator would start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandFailover {
+    /// The standby it would start on.
+    pub onto: String,
+    /// The command that starts it, such as `relish volumes failover db`.
+    pub command: String,
+}
+
+/// The reason a standby doesn't take over when the loss takes the council's
+/// majority too.
+const NO_MAJORITY: &str = "the council loses its majority, so nobody can commit the failover";
+
 /// Whether a loss takes an app's only copy of its data with it.
 ///
-/// Standby copies (#2114) add a variant naming the standby and the age of
-/// its last complete copy; until then the only copy of a managed volume is
-/// the one on its node. Volume archives in the object store aren't read
-/// here yet either.
+/// Volume archives in the object store aren't read here yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DataOutcome {
@@ -352,6 +480,17 @@ pub enum DataOutcome {
     OnlyCopy {
         /// The node.
         node: String,
+    },
+    /// A managed volume's node is lost, and the app's standby (#2114) holds
+    /// a whole copy a failover may start from, on a node that's left.
+    StandbyCopy {
+        /// The lost node.
+        node: String,
+        /// The node that holds the copy.
+        standby: String,
+        /// How old the copy is now, in seconds: what starting from it would
+        /// lose, were the node to die now.
+        copy_age_secs: u64,
     },
 }
 
@@ -499,6 +638,7 @@ pub(crate) struct Inputs {
     pub dns_required: bool,
     pub voters: BTreeSet<String>,
     pub stale: Vec<String>,
+    pub now_unix_ms: u64,
 }
 
 /// One assessment at a time (#631): everyone who asks while one runs gets
@@ -576,6 +716,7 @@ pub(crate) async fn answer(
             voters: &inputs.voters,
             stale: inputs.stale,
             abandoned: &abandoned,
+            now_unix_ms: inputs.now_unix_ms,
         });
         run.finish(assessment);
     }))
@@ -822,11 +963,16 @@ impl Exposure<'_> {
             .find(|p| lost.contains(&p.node_id))
             .filter(|_| has_local_volume(self.spec))
             .map(|p| p.node_id.0.clone());
-        // TODO(#2114): read the app's standby record here, and report the
-        // standby and its copy's age instead of the only copy, once standby
-        // copies exist.
+        let view = passes.view;
         let data = match &data_home {
-            Some(node) => DataOutcome::OnlyCopy { node: node.clone() },
+            Some(node) => match self.standby_copy(view, node, &lost) {
+                Some((standby, copy_age_secs)) => DataOutcome::StandbyCopy {
+                    node: node.clone(),
+                    standby,
+                    copy_age_secs,
+                },
+                None => DataOutcome::OnlyCopy { node: node.clone() },
+            },
             None => DataOutcome::NotAtRisk,
         };
         let volume_home = data_home.filter(|_| has_managed_volume(self.spec));
@@ -834,7 +980,7 @@ impl Exposure<'_> {
         let replacement = if self.spec.replicas == Replicas::DaemonSet {
             Replacement::NotNeeded
         } else if let Some(node) = volume_home {
-            Replacement::WaitsForVolume { node }
+            self.failover(view, node, &lost, council_keeps_quorum)
         } else if council_keeps_quorum == Some(false) {
             Replacement::NoQuorum
         } else {
@@ -848,6 +994,94 @@ impl Exposure<'_> {
             data,
             council_keeps_quorum,
         }
+    }
+
+    /// The standby holding a whole copy of the volume on `home` that a
+    /// failover may start from, on a node `lost` leaves, and how old that
+    /// copy is now in seconds; `None` when there's none.
+    fn standby_copy(
+        &self,
+        view: &ClusterView<'_>,
+        home: &str,
+        lost: &BTreeSet<NodeId>,
+    ) -> Option<(String, u64)> {
+        self.spec.standby.as_ref()?;
+        let record = view.desired.standbys.get(self.app)?;
+        let replica = crate::moves::Replica {
+            app: self.app.clone(),
+            ordinal: record.ordinal,
+        };
+        let epoch = view.desired.moves.epoch(&replica);
+        let whole = failover::usable_for(view.desired, record, &NodeId::new(home), epoch)?;
+        if lost.contains(&whole.node) {
+            return None;
+        }
+        let age_ms = view.now_unix_ms.saturating_sub(whole.cut.taken_at_unix_ms);
+        Some((whole.node.0.clone(), age_ms / 1000))
+    }
+
+    /// What happens to the replica whose volume is on `home`, a lost node:
+    /// it fails over onto its standby when the leader's own rules would do
+    /// that by themselves ([`failover::manual`] finds the copy and checks
+    /// what the council checks, [`failover::withheld_all`] what the leader
+    /// holds back for), the standby is alive, and the council keeps a
+    /// majority to commit it. Otherwise it waits for `home`, with every
+    /// reason the standby doesn't take over.
+    fn failover(
+        &self,
+        view: &ClusterView<'_>,
+        home: String,
+        lost: &BTreeSet<NodeId>,
+        council_keeps_quorum: Option<bool>,
+    ) -> Replacement {
+        let waits =
+            |no_failover: Vec<String>, by_hand: Option<HandFailover>| Replacement::WaitsForVolume {
+                node: home.clone(),
+                no_failover,
+                by_hand,
+            };
+        let Some(standby) = &self.spec.standby else {
+            return waits(Vec::new(), None);
+        };
+        let change = match failover::manual(view.desired, self.app, None) {
+            Ok(change) => change,
+            Err(refusal) => return waits(vec![refusal.to_string()], None),
+        };
+        let fences = view
+            .cache
+            .get_node(&change.to)
+            .map(|node| node.capabilities.writer_lease);
+        let mut no_failover: Vec<String> =
+            failover::withheld_all(view.desired, &change, view.now_unix_ms, fences)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+        if lost.contains(&change.to) || !view.members.alive.contains(&change.to) {
+            no_failover.push(format!("{}, its standby, isn't alive in gossip", change.to));
+        }
+        let committable = council_keeps_quorum != Some(false);
+        if !committable {
+            no_failover.push(NO_MAJORITY.to_string());
+        }
+        if no_failover.is_empty() {
+            return Replacement::FailsOver {
+                onto: change.to.0,
+                after_secs: FAILOVER_AFTER.as_secs(),
+                max_loss_secs: standby.max_loss.as_millis() / 1000,
+            };
+        }
+        let by_hand = committable.then(|| HandFailover {
+            onto: change.to.0.clone(),
+            command: if self.app.namespace == "default" {
+                format!("relish volumes failover {}", self.app.name)
+            } else {
+                format!(
+                    "relish volumes failover {} -n {}",
+                    self.app.name, self.app.namespace
+                )
+            },
+        });
+        waits(no_failover, by_hand)
     }
 
     /// What the pass without `lost` did about the app.

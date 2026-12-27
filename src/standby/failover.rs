@@ -516,30 +516,54 @@ pub fn withheld(
     home_heard_unix_ms: u64,
     target_fences: Option<bool>,
 ) -> Option<Withheld> {
-    let spec = state.apps.get(&change.app)?;
-    let standby = spec.standby.as_ref()?;
+    withheld_all(state, change, home_heard_unix_ms, target_fences)
+        .into_iter()
+        .next()
+}
+
+/// Every reason [`withheld`] would give, in the order it checks them, not
+/// only the first: what the resilience assessment names when it says a
+/// standby wouldn't take over (#3305). Empty when the leader may fail
+/// `change` over by itself.
+pub fn withheld_all(
+    state: &DesiredState,
+    change: &FailoverChange,
+    home_heard_unix_ms: u64,
+    target_fences: Option<bool>,
+) -> Vec<Withheld> {
+    let mut reasons = Vec::new();
+    let Some(standby) = state
+        .apps
+        .get(&change.app)
+        .and_then(|spec| spec.standby.as_ref())
+    else {
+        return reasons;
+    };
     if standby.failover == super::spec::FailoverMode::Manual {
-        return Some(Withheld::Manual);
+        reasons.push(Withheld::Manual);
     }
-    let record = state.standbys.get(&change.app)?;
+    let Some(record) = state.standbys.get(&change.app) else {
+        return reasons;
+    };
     if record.held_back(&change.from, change.epoch) {
-        return Some(Withheld::HeldBack);
+        reasons.push(Withheld::HeldBack);
     }
     // Settled, or re-seeding only because a cancelled move handed the
     // replica back at a new epoch, onto the node that holds the copy.
-    let whole = record.last_whole_cut.as_ref()?;
+    let Some(whole) = record.last_whole_cut.as_ref() else {
+        return reasons;
+    };
     let replica = change.replica();
     let rebridged = record.node.as_ref() == Some(&whole.node)
         && bridged_by_cancels(&state.moves, &replica, whole.cut.epoch, change.epoch);
     if !record.settled() && !rebridged {
-        return Some(Withheld::NotSettled);
+        reasons.push(Withheld::NotSettled);
     }
-    let cut = &record.last_whole_cut.as_ref()?.cut;
-    let age_ms = home_heard_unix_ms.saturating_sub(cut.taken_at_unix_ms);
+    let age_ms = home_heard_unix_ms.saturating_sub(whole.cut.taken_at_unix_ms);
     let max_loss_ms = standby.max_loss.as_millis();
     let slack_ms = u64::try_from(FRESHNESS_SLACK.as_millis()).unwrap_or(u64::MAX);
     if age_ms > max_loss_ms.saturating_add(slack_ms) {
-        return Some(Withheld::CopyTooOld {
+        reasons.push(Withheld::CopyTooOld {
             age_ms,
             max_loss_ms,
         });
@@ -557,12 +581,12 @@ pub fn withheld(
         .into_iter()
         .any(|reason| state.cordons.holds(&change.from.0, reason))
     {
-        return Some(Withheld::HomeCordoned(change.from.0.clone()));
+        reasons.push(Withheld::HomeCordoned(change.from.0.clone()));
     }
     if target_fences != Some(true) {
-        return Some(Withheld::TargetCannotFence(change.to.0.clone()));
+        reasons.push(Withheld::TargetCannotFence(change.to.0.clone()));
     }
-    None
+    reasons
 }
 
 /// What the leader knows about one standby-protected app when it considers

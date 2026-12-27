@@ -1596,3 +1596,79 @@ activation stays only for display.
   runs it on real Btrfs: a seed and an increment, the failover's writable
   snapshot, a write on the new home, and the incremental send back to the
   old home against the base.
+
+## Asking before it happens
+
+Chapter 9's resilience assessment answers "what if node-3 dies?" for every
+app, and until now it gave node-3's PostgreSQL the gloomiest answer: it
+stops, and waits for node-3, the only copy of its volume is there. With a
+settled standby on node-2 that's wrong. The leader would fail it over two
+minutes later, and the gate's resilience lane duly recorded the prediction
+as pessimistic every time it pulled the plug (#3305).
+
+The fix could have been a second set of rules in the assessment: "has a
+whole cut, the cut is young enough, not manual, ...". We'd have had two
+copies of the failover policy, and the next review that tightened one
+would have left the other telling people their database comes back when
+it doesn't. So the assessment asks the leader's own functions. For the
+home it imagines losing, `standby::failover::manual` finds the copy a
+failover could start from and runs the council's own admission checks on
+it (the copy is of this replica's volume at this epoch, no move holds the
+replica, the standby isn't retired). Then `withheld_all` gives every reason
+the leader would leave it to an operator, and the assessment adds the two
+facts only it has to imagine: whether the standby is alive in gossip, and
+whether the loss leaves the council a majority to commit the entry.
+
+`withheld_all` is the leader's `withheld`, turned inside out. The leader
+needs only the first reason, to log; the assessment owes the reader all of
+them, since fixing the first and finding the second is a bad afternoon. So
+the checks now push onto a `Vec<Withheld>`, and `withheld` is one line on
+top:
+
+```rust
+withheld_all(state, change, home_heard_unix_ms, target_fences)
+    .into_iter()
+    .next()
+```
+
+`into_iter()` turns the vector into an iterator that owns its items, and
+`next()` hands back the first as an `Option`, `None` when the vector is
+empty: exactly the old signature, from the same checks, in the same order.
+The assessment passes "now" as the moment the home was last heard from, as
+if it died this second, so the copy's age is today's age.
+
+What comes back is a new `Replacement::FailsOver` with the standby, the
+leader's wait (`FAILOVER_AFTER`, two minutes) and the app's `max_loss`, and
+the sentence `relish inspect` prints:
+
+```text
+if node-3 dies: it stops serving: every replica is there, and node-2, its standby, starts it about 2m later, once the leader fails it over, losing up to the last 5m of writes (the copy there is 1m 40s old now)
+```
+
+It still says "stops serving", because it does, for two minutes and a
+start. So `survive_node_loss` isn't met by a standby, and we kept it that
+way on purpose: the goal means keeps serving, and a failover is a short
+outage, not none. `relish wtf`'s OK row names such an app apart ("would
+stop until its standby takes over"), so it doesn't sit in the same list as
+an app that's gone until someone carries node-3 back.
+
+When the standby wouldn't take over, the replica still waits for its home,
+and `WaitsForVolume` now carries `no_failover`, every reason, and
+`by_hand`, the `relish volumes failover` an operator could run when there's
+a copy and a majority to commit it. The data half changed too: a volume
+whose standby holds a usable copy on a node that's left is
+`DataOutcome::StandbyCopy`, with the copy's age, not `OnlyCopy`.
+
+The tests are one per case: a settled standby comes back
+(`a_settled_standby_brings_the_app_back_when_its_home_dies`); a standby
+still seeding, a copy past its window, a whole copy only an earlier standby
+holds, `failover = "manual"`, a held-back standby, a home down on purpose,
+a standby that can't fence, one gossip doesn't list alive, and a lost
+majority each leave it waiting and say so; and
+`every_reason_the_standby_doesnt_take_over_is_named` stacks three. Chapter
+9's property test grew a second half. Beside its stateless apps it now
+generates standby apps with every one of those knobs turned at random, and
+checks the assessment says "fails over" exactly when the leader's own
+`candidates`, `withheld` and `decide` would fail the app over, and names a
+reason whenever it says "waits". If the policy changes and the assessment
+doesn't follow, that's where it shows.

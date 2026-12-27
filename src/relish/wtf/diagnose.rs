@@ -4031,12 +4031,29 @@ fn check_resilience(inputs: &WtfInputs, report: &mut WtfReport) {
     if unmet > 0 {
         return;
     }
-    let stopping: Vec<String> = apps
+    // An app its standby brings back stops only for the failover's
+    // minutes, so it's named apart (#3305).
+    let (back, stopping): (Vec<String>, Vec<String>) = apps
         .iter()
         .filter(|app| !app.keeps_serving_after_any_node())
-        .map(|app| app.app.to_string())
-        .collect();
-    let serving = apps.len() - stopping.len();
+        .map(|app| {
+            (
+                app.app.to_string(),
+                app.back_on_its_standby_after_any_node(),
+            )
+        })
+        .fold(
+            Default::default(),
+            |(mut back, mut stopping), (name, comes_back)| {
+                if comes_back {
+                    back.push(name);
+                } else {
+                    stopping.push(name);
+                }
+                (back, stopping)
+            },
+        );
+    let serving = apps.len() - stopping.len() - back.len();
     let mut description = format!(
         "apps that keep serving whichever node dies: {serving} of {}",
         apps.len()
@@ -4054,6 +4071,22 @@ fn check_resilience(inputs: &WtfInputs, report: &mut WtfReport) {
             "; losing one node would stop {} (`relish inspect APP` says which node and \
              whether it comes back)",
             named.join(", ")
+        ));
+    }
+    if !back.is_empty() {
+        let mut named: Vec<String> = back.iter().take(RESILIENCE_APPS_NAMED).cloned().collect();
+        if back.len() > RESILIENCE_APPS_NAMED {
+            named.push(format!("{} more", back.len() - RESILIENCE_APPS_NAMED));
+        }
+        description.push_str(&format!(
+            "; {} would stop until {} take{} over",
+            named.join(", "),
+            if back.len() == 1 {
+                "its standby"
+            } else {
+                "their standbys"
+            },
+            if back.len() == 1 { "s" } else { "" },
         ));
     }
     let critical = assessment.council.critical_voters();
@@ -4090,6 +4123,12 @@ fn resilience_suggestion(app: &crate::cluster::resilience::AppAssessment) -> Str
         .any(|outcome| outcome.replacement == Replacement::NoQuorum)
     {
         remedies.push("three council voters");
+    }
+    if app.losses.iter().any(|outcome| {
+        matches!(&outcome.replacement, Replacement::WaitsForVolume { no_failover, .. }
+            if !no_failover.is_empty())
+    }) {
+        remedies.push("fixing what keeps its standby from taking over");
     }
     format!(
         "`relish inspect {}` shows what losing each node does; {} close the gap",
@@ -9293,6 +9332,69 @@ pub(super) mod tests {
 
         let healthy = diagnose(&healthy_inputs());
         assert!(!healthy.ok.iter().any(|ok| ok.id == "resilience"));
+    }
+
+    /// #3305: an app its standby brings back is told apart from one a
+    /// node's loss stops for good, and a goal unmet because the standby
+    /// won't take over points at why.
+    #[test]
+    fn the_resilience_row_says_which_apps_their_standby_brings_back() {
+        use crate::cluster::resilience::{DataOutcome, Goal, GoalAssessment, Replacement, Verdict};
+        let mut assessment = resilience_assessment();
+        for app in &mut assessment.apps {
+            app.goals.clear();
+        }
+        let db = &mut assessment.apps[2];
+        db.volume = true;
+        db.losses[0].replacement = Replacement::FailsOver {
+            onto: "node-3".into(),
+            after_secs: 120,
+            max_loss_secs: 300,
+        };
+        db.losses[0].data = DataOutcome::StandbyCopy {
+            node: "node-2".into(),
+            standby: "node-3".into(),
+            copy_age_secs: 100,
+        };
+        let mut inputs = healthy_inputs();
+        inputs.cluster.resilience = available(assessment.clone());
+        let report = diagnose(&inputs);
+        let ok = report.ok.iter().find(|ok| ok.id == "resilience").unwrap();
+        assert_eq!(
+            ok.description,
+            "apps that keep serving whichever node dies: 1 of 3; losing one node would stop \
+             default/web (`relish inspect APP` says which node and whether it comes back); \
+             default/db would stop until its standby takes over"
+        );
+
+        let db = &mut assessment.apps[2];
+        db.losses[0].replacement = Replacement::WaitsForVolume {
+            node: "node-2".into(),
+            no_failover: vec!["the app says failover = \"manual\"".into()],
+            by_hand: None,
+        };
+        db.goals = vec![GoalAssessment {
+            goal: Goal::SurviveNodeLoss,
+            verdict: Verdict::NotMet {
+                reasons: vec![db.losses[0].describe()],
+            },
+            caveat: None,
+        }];
+        inputs.cluster.resilience = available(assessment);
+        let report = diagnose(&inputs);
+        let finding = finding_on(&report, "resilience-goal-unmet", "app.db/default").unwrap();
+        assert!(
+            finding.details[0].contains("its standby doesn't take over, as the app says"),
+            "{:?}",
+            finding.details
+        );
+        assert!(
+            finding
+                .suggestion
+                .contains("what keeps its standby from taking over"),
+            "{}",
+            finding.suggestion
+        );
     }
 
     /// #631: an assessment the leader couldn't make is an UNKNOWN row with
