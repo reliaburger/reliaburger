@@ -351,6 +351,16 @@ pub(crate) const UNAUDITED_ROUTES: &[(RouteMethod, &str, &str)] = &[
     ),
     (
         Post,
+        "/v1/standby/report",
+        "node-to-node standby cut reports, written to Raft",
+    ),
+    (
+        Post,
+        "/v1/standby/cut",
+        "node-to-node standby cut, every half max_loss",
+    ),
+    (
+        Post,
         "/v1/addresses/renew",
         "node-to-node failover address renewal, once a second",
     ),

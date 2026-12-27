@@ -622,6 +622,14 @@ pub struct Compatibility {
 /// `NodeCapabilities::volume_snapshots`, in every capability report a node
 /// sends the leader (protocol): postcard has no field names, so a 0.4.1
 /// leader can't decode a 0.4.2 node's report, or the other way round.
+/// The standby copy (#2114): `NodeAssignments::standbys`, each node's
+/// `StandbyOrder`s in the placement poll (protocol), and three node-to-node
+/// endpoints, `POST /v1/standby/cut`, `GET /v1/standby/stream` (a framed
+/// `btrfs send` stream) and
+/// `POST /v1/standby/report`, which an older node answers 404. On a node's
+/// disk, `<volumes>/.standby-cuts/` and `<volumes>/.standby/` with each
+/// received cut's `*.receipt.json` (schema 1) are new node state; an older
+/// Bun ignores them.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

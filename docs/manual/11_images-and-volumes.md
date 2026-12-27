@@ -915,3 +915,22 @@ Some apps can't have a standby, and `relish apply` refuses them by name:
 - on a standalone node, which has no second node to hold the copy.
 
 An app with a standby is placed only on nodes with Btrfs volumes.
+
+Every half of `max_loss`, the standby node asks the app's node for a new
+copy. That node takes a read-only Btrfs snapshot of each managed volume (one
+after the other, so two volumes' copies aren't taken at the same instant),
+and sends each with `btrfs send`. The first copy is the whole volume; every
+later one sends only what changed since the last copy both nodes hold. The
+standby receives each stream into a directory of its own, checks its
+SHA-256, and writes a receipt; only then does the copy count,
+and the leader records when it was taken. A copy cut short, by a dropped
+connection or a power cut on either node, leaves the previous one as it
+was, and the next try starts again.
+
+The copies live outside `relish snapshot`'s snapshots, so the snapshot
+schedule's `retain` never prunes them: `<volumes>/.standby-cuts/` on the
+app's node, `<volumes>/.standby/` on the standby. Each side keeps the copy
+the leader last recorded and the newest two after it. A copy is app data,
+so a node sends one only to the standby the leader named, proven by its node
+certificate; a cluster without node certificates needs `[security]
+allow_insecure_volume_transfer = true` on every node, as a move does.

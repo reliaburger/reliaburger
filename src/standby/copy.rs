@@ -1,0 +1,1102 @@
+//! Where standby cuts live on disk, and the Btrfs work that takes, sends,
+//! receives and prunes them (#2114).
+//!
+//! On the **home**, a cut is a read-only snapshot of each of the app's
+//! managed volumes, under one name:
+//!
+//! ```text
+//! {volumes}/.standby-cuts/{namespace}/{app}/{volume-slug}/{cut}
+//! ```
+//!
+//! They live apart from `relish snapshot`'s snapshots (`.snapshots/`), so
+//! the snapshot loop's `retain` never sees them and can't prune the parent
+//! the next incremental send needs, and an operator's snapshot list doesn't
+//! fill with the copy's.
+//!
+//! On the **standby**, each volume of a cut is received into a directory of
+//! its own, and the cut counts only once a durable receipt names it
+//! ([`HeldReceipt`]):
+//!
+//! ```text
+//! {volumes}/.standby/{namespace}/{app}/{volume-slug}/{cut}/{cut}  received, read-only
+//! {volumes}/.standby/{namespace}/{app}/{cut}.receipt.json         the cut is whole
+//! ```
+//!
+//! `btrfs receive` makes the subvolume inside the directory it's given, and
+//! Btrfs won't move a read-only subvolume to another directory afterwards
+//! (renaming it would rewrite its `..`), so there's no staging to rename
+//! from: the receipt is the commit point instead. A crash at any step
+//! leaves the previous cut and its receipt alone. A half-received volume,
+//! or one received whole whose receipt never went down, is no cut: the
+//! next receive of that name clears its directory first, and the prune
+//! takes any other. A stream that names a subvolume other than the cut's
+//! lands in the cut's directory too, and goes with it.
+//!
+//! Cut names are `g{generation}-{taken_at_unix_ms}`: the assignment the cut
+//! was taken for, and when, so they sort in the order they were taken.
+
+use std::collections::BTreeSet;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
+
+use crate::grill::snapshot::volume_slug;
+
+/// The home's cuts, under the volumes directory.
+pub const CUTS_DIR: &str = ".standby-cuts";
+
+/// The standby's received cuts, under the volumes directory.
+pub const HELD_DIR: &str = ".standby";
+
+/// The receipt's format.
+pub const RECEIPT_SCHEMA: u32 = 1;
+
+/// Why a standby copy step failed.
+#[derive(Debug, thiserror::Error)]
+pub enum CopyError {
+    /// A name that isn't a cut's, a namespace or app that isn't plain, or a
+    /// volume the app doesn't have.
+    #[error("invalid standby request: {0}")]
+    Invalid(String),
+    /// The cut, its parent or a volume isn't here.
+    #[error("{0} isn't here")]
+    Missing(String),
+    /// A volume that isn't a Btrfs subvolume.
+    #[error("volume {0} isn't a Btrfs subvolume, so it can't be cut")]
+    NotBtrfs(String),
+    /// `btrfs` failed.
+    #[error("btrfs: {0}")]
+    Btrfs(String),
+    /// The stream was cut short, altered or padded.
+    #[error("the stream was refused: {0}")]
+    Stream(#[from] super::frame::FrameError),
+    /// Reading or writing failed.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// A cut's name for an assignment's `generation`, taken at `taken_at_unix_ms`.
+pub fn cut_name(generation: u64, taken_at_unix_ms: u64) -> String {
+    format!("g{generation}-{taken_at_unix_ms}")
+}
+
+/// The generation and time in a cut's name, or `None` when it isn't one.
+pub fn parse_cut_name(name: &str) -> Option<(u64, u64)> {
+    let (generation, taken) = name.strip_prefix('g')?.split_once('-')?;
+    let plain = |digits: &str| {
+        !digits.is_empty()
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && !(digits.len() > 1 && digits.starts_with('0'))
+    };
+    if !plain(generation) || !plain(taken) {
+        return None;
+    }
+    Some((generation.parse().ok()?, taken.parse().ok()?))
+}
+
+fn require_cut_name(name: &str) -> Result<(), CopyError> {
+    parse_cut_name(name)
+        .map(|_| ())
+        .ok_or_else(|| CopyError::Invalid(format!("{name:?} isn't a cut's name")))
+}
+
+/// A namespace or app name as one plain path component.
+fn require_plain(what: &str, name: &str) -> Result<(), CopyError> {
+    let plain = !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+    if plain {
+        Ok(())
+    } else {
+        Err(CopyError::Invalid(format!(
+            "{what} {name:?} isn't a plain name"
+        )))
+    }
+}
+
+/// Sort cut names in the order they were taken; names that aren't cuts'
+/// are left out.
+pub fn sorted_cuts(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut cuts: Vec<(u64, u64, String)> = names
+        .into_iter()
+        .filter_map(|name| {
+            let (generation, taken) = parse_cut_name(&name)?;
+            Some((generation, taken, name))
+        })
+        .collect();
+    cuts.sort();
+    cuts.into_iter().map(|(_, _, name)| name).collect()
+}
+
+/// Which of the home's cuts to delete: all but the one the leader
+/// recorded (the next send's parent, pinned) and the newest
+/// [`UNRECORDED_KEPT`] taken after it, which a standby may be receiving or
+/// about to report. With nothing recorded, only the newest are kept.
+pub fn home_prune(cuts: &[String], recorded: Option<&str>) -> Vec<String> {
+    let sorted = sorted_cuts(cuts.iter().cloned());
+    let pinned = recorded.and_then(parse_cut_name);
+    let newer: Vec<&String> = sorted
+        .iter()
+        .filter(|name| match (parse_cut_name(name), pinned) {
+            (Some(cut), Some(pinned)) => cut > pinned,
+            _ => true,
+        })
+        .collect();
+    let keep_newer: BTreeSet<&String> = newer.iter().rev().take(UNRECORDED_KEPT).copied().collect();
+    sorted
+        .iter()
+        .filter(|name| Some(name.as_str()) != recorded && !keep_newer.contains(name))
+        .cloned()
+        .collect()
+}
+
+/// How many cuts newer than the recorded one each side keeps.
+pub const UNRECORDED_KEPT: usize = 2;
+
+/// Which of the standby's whole cuts (those with receipts) to delete. The
+/// one the leader recorded stays, with the newest [`UNRECORDED_KEPT`]
+/// after it. Until the current generation has a recorded cut, the newest
+/// cut of any earlier generation stays too: it's this node's only copy
+/// while a re-seed runs.
+pub fn standby_prune(whole: &[String], recorded: Option<&str>, generation: u64) -> Vec<String> {
+    let sorted = sorted_cuts(whole.iter().cloned());
+    let mut keep: BTreeSet<String> = BTreeSet::new();
+    if let Some(recorded) = recorded {
+        keep.insert(recorded.to_string());
+    }
+    let pinned = recorded.and_then(parse_cut_name);
+    sorted
+        .iter()
+        .filter(|name| {
+            parse_cut_name(name)
+                .is_some_and(|cut| cut.0 == generation && pinned.is_none_or(|pinned| cut > pinned))
+        })
+        .rev()
+        .take(UNRECORDED_KEPT)
+        .for_each(|name| {
+            keep.insert(name.clone());
+        });
+    if recorded.is_none()
+        && let Some(older) = sorted
+            .iter()
+            .rev()
+            .find(|name| parse_cut_name(name).is_some_and(|cut| cut.0 < generation))
+    {
+        keep.insert(older.clone());
+    }
+    sorted
+        .into_iter()
+        .filter(|name| !keep.contains(name))
+        .collect()
+}
+
+/// Delete a subvolume, or a plain directory a test stands in for one.
+fn delete_subvolume(path: &Path) -> Result<(), CopyError> {
+    if !path.exists() {
+        return Ok(());
+    }
+    crate::grill::btrfs::run_btrfs(&crate::grill::snapshot::subvolume_delete_args(path))
+        .map_err(CopyError::Btrfs)
+}
+
+fn sync_dir(path: &Path) -> io::Result<()> {
+    std::fs::File::open(path)?.sync_all()
+}
+
+/// The names of the entries in `dir`, or none when it doesn't exist.
+fn entries(dir: &Path) -> io::Result<Vec<String>> {
+    match std::fs::read_dir(dir) {
+        Ok(read) => Ok(read
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// The home's cuts of its apps' volumes.
+#[derive(Debug, Clone)]
+pub struct HomeCuts {
+    volumes_dir: PathBuf,
+}
+
+impl HomeCuts {
+    /// The cuts under `volumes_dir`.
+    pub fn new(volumes_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            volumes_dir: volumes_dir.into(),
+        }
+    }
+
+    fn volume_dir(&self, namespace: &str, app: &str, volume: &str) -> PathBuf {
+        self.volumes_dir
+            .join(CUTS_DIR)
+            .join(namespace)
+            .join(app)
+            .join(volume_slug(volume))
+    }
+
+    /// Where `volume`'s copy in cut `name` is.
+    pub fn path(
+        &self,
+        namespace: &str,
+        app: &str,
+        volume: &str,
+        name: &str,
+    ) -> Result<PathBuf, CopyError> {
+        require_plain("namespace", namespace)?;
+        require_plain("app", app)?;
+        require_cut_name(name)?;
+        Ok(self.volume_dir(namespace, app, volume).join(name))
+    }
+
+    /// Take cut `name` of every volume in `volumes`, one after the other.
+    /// Each must be one of the app's managed volumes, provisioned as a Btrfs
+    /// subvolume. A cut that fails part-way leaves what it took for the
+    /// prune.
+    pub fn take(
+        &self,
+        namespace: &str,
+        app: &str,
+        volumes: &[String],
+        name: &str,
+    ) -> Result<(), CopyError> {
+        let manager = crate::grill::volume::VolumeManager::new(&self.volumes_dir);
+        for volume in volumes {
+            let live = crate::grill::volume::managed_host_path(
+                &self.volumes_dir,
+                namespace,
+                app,
+                Path::new(volume),
+            )
+            .map_err(|error| CopyError::Invalid(error.to_string()))?;
+            if std::fs::symlink_metadata(&live).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(CopyError::Invalid(format!("volume {volume} is a symlink")));
+            }
+            if manager.backend_of(&live) != Some(crate::grill::btrfs::VolumeBackend::BtrfsSubvolume)
+            {
+                return Err(CopyError::NotBtrfs(volume.clone()));
+            }
+            let dest = self.path(namespace, app, volume, name)?;
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            crate::grill::btrfs::run_btrfs(&crate::grill::snapshot::snapshot_create_args(
+                &live, &dest, true,
+            ))
+            .map_err(CopyError::Btrfs)?;
+        }
+        Ok(())
+    }
+
+    /// The cuts of `volume` here, in the order they were taken.
+    pub fn names(&self, namespace: &str, app: &str, volume: &str) -> io::Result<Vec<String>> {
+        Ok(sorted_cuts(entries(
+            &self.volume_dir(namespace, app, volume),
+        )?))
+    }
+
+    /// The argv of `btrfs send` for `volume`'s copy in cut `name`, against
+    /// `parent` when there is one: every path checked to exist first.
+    pub fn send_args(
+        &self,
+        namespace: &str,
+        app: &str,
+        volume: &str,
+        name: &str,
+        parent: Option<&str>,
+    ) -> Result<Vec<String>, CopyError> {
+        let cut = self.path(namespace, app, volume, name)?;
+        if !cut.is_dir() {
+            return Err(CopyError::Missing(format!("cut {name} of {volume}")));
+        }
+        let mut args = vec!["send".to_string()];
+        if let Some(parent) = parent {
+            let parent_path = self.path(namespace, app, volume, parent)?;
+            if !parent_path.is_dir() {
+                return Err(CopyError::Missing(format!(
+                    "parent cut {parent} of {volume}"
+                )));
+            }
+            args.push("-p".to_string());
+            args.push(parent_path.to_string_lossy().into_owned());
+        }
+        args.push(cut.to_string_lossy().into_owned());
+        Ok(args)
+    }
+
+    /// Delete every cut of the app's `volumes` that [`home_prune`] says to,
+    /// given the cut the leader recorded. Returns what it deleted.
+    pub fn prune(
+        &self,
+        namespace: &str,
+        app: &str,
+        volumes: &[String],
+        recorded: Option<&str>,
+    ) -> Result<Vec<PathBuf>, CopyError> {
+        let mut removed = Vec::new();
+        for volume in volumes {
+            let names = self.names(namespace, app, volume)?;
+            for name in home_prune(&names, recorded) {
+                let path = self.path(namespace, app, volume, &name)?;
+                delete_subvolume(&path)?;
+                removed.push(path);
+            }
+        }
+        Ok(removed)
+    }
+}
+
+/// What a standby wrote once every volume of a cut was received whole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeldReceipt {
+    /// [`RECEIPT_SCHEMA`].
+    pub schema: u32,
+    /// The cut's name.
+    pub name: String,
+    /// The assignment's generation it was received for.
+    pub generation: u64,
+    /// When the home took it, on the home's clock.
+    pub taken_at_unix_ms: u64,
+    /// The replica's ownership epoch on the home when it took it.
+    pub epoch: u64,
+    /// The home it came from.
+    pub home: String,
+    /// Each volume, its stream's SHA-256 (hex) and length.
+    pub volumes: Vec<ReceivedVolume>,
+}
+
+/// One volume of a received cut.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceivedVolume {
+    /// Its mount path.
+    pub volume: String,
+    /// The stream's SHA-256, hex.
+    pub sha256: String,
+    /// The stream's length.
+    pub bytes: u64,
+    /// The cut it was sent against, if it was incremental.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+}
+
+impl HeldReceipt {
+    /// The bytes received, across every volume.
+    pub fn bytes(&self) -> u64 {
+        self.volumes.iter().map(|volume| volume.bytes).sum()
+    }
+}
+
+/// The standby's received cuts.
+#[derive(Debug, Clone)]
+pub struct HeldCuts {
+    volumes_dir: PathBuf,
+}
+
+impl HeldCuts {
+    /// The cuts under `volumes_dir`.
+    pub fn new(volumes_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            volumes_dir: volumes_dir.into(),
+        }
+    }
+
+    fn app_dir(&self, namespace: &str, app: &str) -> Result<PathBuf, CopyError> {
+        require_plain("namespace", namespace)?;
+        require_plain("app", app)?;
+        Ok(self.volumes_dir.join(HELD_DIR).join(namespace).join(app))
+    }
+
+    fn volume_dir(&self, namespace: &str, app: &str, volume: &str) -> Result<PathBuf, CopyError> {
+        Ok(self.app_dir(namespace, app)?.join(volume_slug(volume)))
+    }
+
+    /// The directory `volume`'s copy in cut `name` is received into.
+    fn cut_dir(
+        &self,
+        namespace: &str,
+        app: &str,
+        volume: &str,
+        name: &str,
+    ) -> Result<PathBuf, CopyError> {
+        require_cut_name(name)?;
+        Ok(self.volume_dir(namespace, app, volume)?.join(name))
+    }
+
+    /// Where `volume`'s copy in cut `name` is, once received.
+    pub fn path(
+        &self,
+        namespace: &str,
+        app: &str,
+        volume: &str,
+        name: &str,
+    ) -> Result<PathBuf, CopyError> {
+        Ok(self.cut_dir(namespace, app, volume, name)?.join(name))
+    }
+
+    fn receipt_path(&self, namespace: &str, app: &str, name: &str) -> Result<PathBuf, CopyError> {
+        require_cut_name(name)?;
+        Ok(self
+            .app_dir(namespace, app)?
+            .join(format!("{name}.receipt.json")))
+    }
+
+    /// Delete `volume`'s copy in cut `name` and its directory, whatever a
+    /// receive left there.
+    fn clear_cut(
+        &self,
+        namespace: &str,
+        app: &str,
+        volume: &str,
+        name: &str,
+    ) -> Result<(), CopyError> {
+        let dir = self.cut_dir(namespace, app, volume, name)?;
+        for entry in entries(&dir)? {
+            let path = dir.join(entry);
+            if path.is_dir() {
+                delete_subvolume(&path)?;
+            } else {
+                std::fs::remove_file(&path)?;
+            }
+        }
+        if dir.exists() {
+            std::fs::remove_dir(&dir)?;
+        }
+        Ok(())
+    }
+
+    /// Receive `volume`'s copy in cut `name` from the framed `stream`, with
+    /// `btrfs receive`, into the cut's own directory. It's there once the
+    /// stream checks out and the subvolume of that name exists; anything
+    /// else clears the directory. A cut a receipt already names is never
+    /// received again.
+    pub fn receive(
+        &self,
+        namespace: &str,
+        app: &str,
+        volume: &str,
+        name: &str,
+        stream: impl Read,
+    ) -> Result<super::frame::Checked, CopyError> {
+        if self
+            .whole(namespace, app)?
+            .iter()
+            .any(|receipt| receipt.name == name)
+        {
+            return Err(CopyError::Invalid(format!(
+                "cut {name} of {volume} is already here"
+            )));
+        }
+        // What an earlier, interrupted receive of this cut left.
+        self.clear_cut(namespace, app, volume, name)?;
+        let dir = self.cut_dir(namespace, app, volume, name)?;
+        std::fs::create_dir_all(&dir)?;
+        let received = receive_into(&dir, stream).and_then(|checked| {
+            if self.path(namespace, app, volume, name)?.is_dir() {
+                Ok(checked)
+            } else {
+                Err(CopyError::Missing(format!(
+                    "the received subvolume {name} (the stream named another)"
+                )))
+            }
+        });
+        match received {
+            Ok(checked) => {
+                sync_dir(&dir)?;
+                if let Some(parent) = dir.parent() {
+                    sync_dir(parent)?;
+                }
+                Ok(checked)
+            }
+            Err(error) => {
+                let _ = self.clear_cut(namespace, app, volume, name);
+                Err(error)
+            }
+        }
+    }
+
+    /// Write cut `receipt`, durably: from here the cut counts.
+    pub fn write_receipt(
+        &self,
+        namespace: &str,
+        app: &str,
+        receipt: &HeldReceipt,
+    ) -> Result<(), CopyError> {
+        for volume in &receipt.volumes {
+            if !self
+                .path(namespace, app, &volume.volume, &receipt.name)?
+                .is_dir()
+            {
+                return Err(CopyError::Missing(format!(
+                    "cut {} of {}",
+                    receipt.name, volume.volume
+                )));
+            }
+        }
+        let path = self.receipt_path(namespace, app, &receipt.name)?;
+        let json = serde_json::to_vec_pretty(receipt).map_err(io::Error::other)?;
+        crate::sesame::identity::atomic_write(&path, &json)?;
+        Ok(())
+    }
+
+    /// Every whole cut of the app here: a receipt whose volumes are all in
+    /// place, in the order they were taken. An unreadable receipt is no cut.
+    pub fn whole(&self, namespace: &str, app: &str) -> Result<Vec<HeldReceipt>, CopyError> {
+        let dir = self.app_dir(namespace, app)?;
+        let mut receipts = Vec::new();
+        for name in entries(&dir)? {
+            let Some(cut) = name.strip_suffix(".receipt.json") else {
+                continue;
+            };
+            if parse_cut_name(cut).is_none() {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(dir.join(&name)) else {
+                continue;
+            };
+            let Ok(receipt) = serde_json::from_slice::<HeldReceipt>(&bytes) else {
+                continue;
+            };
+            let in_place = receipt.name == cut
+                && receipt.volumes.iter().all(|volume| {
+                    self.path(namespace, app, &volume.volume, cut)
+                        .is_ok_and(|path| path.is_dir())
+                });
+            if in_place {
+                receipts.push(receipt);
+            }
+        }
+        receipts.sort_by_key(|receipt| parse_cut_name(&receipt.name));
+        Ok(receipts)
+    }
+
+    /// Delete the cuts [`standby_prune`] says to, and every received volume
+    /// no whole cut names (a crash before its receipt).
+    /// Receipts go first, so a crash part-way leaves no receipt naming a
+    /// missing volume.
+    pub fn prune(
+        &self,
+        namespace: &str,
+        app: &str,
+        volumes: &[String],
+        recorded: Option<&str>,
+        generation: u64,
+    ) -> Result<Vec<PathBuf>, CopyError> {
+        let whole = self.whole(namespace, app)?;
+        let names: Vec<String> = whole.iter().map(|receipt| receipt.name.clone()).collect();
+        let drop: BTreeSet<String> = standby_prune(&names, recorded, generation)
+            .into_iter()
+            .collect();
+        let kept: BTreeSet<&String> = names.iter().filter(|name| !drop.contains(*name)).collect();
+        let mut removed = Vec::new();
+        for name in &drop {
+            let receipt = self.receipt_path(namespace, app, name)?;
+            std::fs::remove_file(&receipt)?;
+            removed.push(receipt);
+        }
+        if !drop.is_empty() {
+            sync_dir(&self.app_dir(namespace, app)?)?;
+        }
+        for volume in volumes {
+            let dir = self.volume_dir(namespace, app, volume)?;
+            for name in sorted_cuts(entries(&dir)?) {
+                if kept.contains(&name) {
+                    continue;
+                }
+                self.clear_cut(namespace, app, volume, &name)?;
+                removed.push(dir.join(&name));
+            }
+        }
+        Ok(removed)
+    }
+}
+
+/// Run `btrfs receive` into `dir`, feeding it the deframed `stream`, and
+/// check the stream once it ends. The receive is killed if the stream fails
+/// part-way.
+fn receive_into(dir: &Path, stream: impl Read) -> Result<super::frame::Checked, CopyError> {
+    let mut child = Command::new("btrfs")
+        .arg("receive")
+        .arg(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| CopyError::Btrfs(format!("failed to run btrfs receive: {error}")))?;
+    let mut deframer = super::frame::Deframer::new(stream);
+    let fed = match child.stdin.take() {
+        Some(mut stdin) => io::copy(&mut deframer, &mut stdin)
+            .and_then(|_| stdin.flush())
+            .map(|()| drop(stdin)),
+        None => Err(io::Error::other("btrfs receive has no stdin")),
+    };
+    let checked = fed
+        .map_err(CopyError::from)
+        .and_then(|()| Ok(deframer.finish()?));
+    if checked.is_err() {
+        let _ = child.kill();
+    }
+    let output = child.wait_with_output()?;
+    let checked = checked?;
+    if !output.status.success() {
+        return Err(CopyError::Btrfs(format!(
+            "btrfs receive failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(checked)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    #[test]
+    fn cut_names_read_back_and_refuse_anything_else() {
+        assert_eq!(cut_name(3, 1_700_000_000_000), "g3-1700000000000");
+        assert_eq!(
+            parse_cut_name("g3-1700000000000"),
+            Some((3, 1_700_000_000_000))
+        );
+        for bad in [
+            "", "g", "g-1", "g1-", "3-1", "g1-x", "g01-2", "g1-2/..", "../g1-2", "g1-2-3",
+        ] {
+            assert_eq!(parse_cut_name(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn cuts_sort_by_generation_then_time() {
+        assert_eq!(
+            sorted_cuts(names(&["g2-5", "g1-900", "junk", "g1-10", "g10-1"])),
+            names(&["g1-10", "g1-900", "g2-5", "g10-1"])
+        );
+    }
+
+    #[test]
+    fn the_home_keeps_the_recorded_parent_and_the_newest_after_it() {
+        let cuts = names(&["g1-1", "g1-2", "g1-3", "g1-4", "g1-5"]);
+        assert_eq!(home_prune(&cuts, Some("g1-2")), names(&["g1-1", "g1-3"]));
+        // The pinned parent survives however many newer cuts pile up.
+        assert!(!home_prune(&cuts, Some("g1-1")).contains(&"g1-1".to_string()));
+        // Nothing recorded: the newest two.
+        assert_eq!(home_prune(&cuts, None), names(&["g1-1", "g1-2", "g1-3"]));
+        // A recorded cut the home no longer has pins nothing else.
+        assert_eq!(
+            home_prune(&cuts, Some("g1-9")),
+            names(&["g1-1", "g1-2", "g1-3", "g1-4", "g1-5"])
+        );
+    }
+
+    #[test]
+    fn the_standby_keeps_the_recorded_cut_and_an_old_one_while_reseeding() {
+        let whole = names(&["g1-1", "g1-2", "g2-3", "g2-4", "g2-5"]);
+        assert_eq!(
+            standby_prune(&whole, Some("g2-4"), 2),
+            names(&["g1-1", "g1-2", "g2-3"])
+        );
+        // Generation 2 has nothing recorded yet: keep its newest two and
+        // generation 1's newest, the last good copy.
+        assert_eq!(standby_prune(&whole, None, 2), names(&["g1-1", "g2-3"]));
+        // A new generation with nothing received keeps the old copy.
+        assert_eq!(
+            standby_prune(&names(&["g1-1", "g1-2"]), None, 3),
+            names(&["g1-1"])
+        );
+    }
+
+    #[test]
+    fn paths_refuse_names_that_could_leave_their_directory() {
+        let cuts = HomeCuts::new("/v");
+        assert!(cuts.path("default", "db", "/data", "../x").is_err());
+        assert!(cuts.path("..", "db", "/data", "g1-1").is_err());
+        assert!(cuts.path("default", "a/b", "/data", "g1-1").is_err());
+        assert_eq!(
+            cuts.path("default", "db", "/var/lib/data", "g1-1").unwrap(),
+            PathBuf::from("/v/.standby-cuts/default/db/var%2Flib%2Fdata/g1-1")
+        );
+        let held = HeldCuts::new("/v");
+        assert_eq!(
+            held.path("default", "db", "/data", "g1-1").unwrap(),
+            PathBuf::from("/v/.standby/default/db/data/g1-1/g1-1")
+        );
+    }
+
+    #[test]
+    fn send_args_name_the_parent_only_when_it_is_here() {
+        let root = tempfile::tempdir().unwrap();
+        let cuts = HomeCuts::new(root.path());
+        let cut = cuts.path("default", "db", "/data", "g1-2").unwrap();
+        std::fs::create_dir_all(&cut).unwrap();
+        let args = cuts
+            .send_args("default", "db", "/data", "g1-2", None)
+            .unwrap();
+        assert_eq!(args, vec!["send".to_string(), cut.display().to_string()]);
+        assert!(matches!(
+            cuts.send_args("default", "db", "/data", "g1-2", Some("g1-1")),
+            Err(CopyError::Missing(_))
+        ));
+        let parent = cuts.path("default", "db", "/data", "g1-1").unwrap();
+        std::fs::create_dir_all(&parent).unwrap();
+        let args = cuts
+            .send_args("default", "db", "/data", "g1-2", Some("g1-1"))
+            .unwrap();
+        assert_eq!(args[1..3], ["-p".to_string(), parent.display().to_string()]);
+        assert!(matches!(
+            cuts.send_args("default", "db", "/data", "g1-3", None),
+            Err(CopyError::Missing(_))
+        ));
+    }
+
+    #[test]
+    fn a_receipt_counts_only_with_every_volume_in_place() {
+        let root = tempfile::tempdir().unwrap();
+        let held = HeldCuts::new(root.path());
+        let receipt = HeldReceipt {
+            schema: RECEIPT_SCHEMA,
+            name: "g1-5".into(),
+            generation: 1,
+            taken_at_unix_ms: 5,
+            epoch: 0,
+            home: "a".into(),
+            volumes: vec![ReceivedVolume {
+                volume: "/data".into(),
+                sha256: "00".into(),
+                bytes: 10,
+                parent: None,
+            }],
+        };
+        assert!(matches!(
+            held.write_receipt("default", "db", &receipt),
+            Err(CopyError::Missing(_))
+        ));
+        let path = held.path("default", "db", "/data", "g1-5").unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        held.write_receipt("default", "db", &receipt).unwrap();
+        assert_eq!(held.whole("default", "db").unwrap(), vec![receipt.clone()]);
+        std::fs::remove_dir(&path).unwrap();
+        assert!(held.whole("default", "db").unwrap().is_empty());
+    }
+
+    // -- Btrfs integration (Linux, root, RELIABURGER_BTRFS_TESTS=1) ------
+
+    /// A loop-mounted Btrfs filesystem in a temporary directory, unmounted
+    /// when dropped.
+    #[cfg(target_os = "linux")]
+    pub(crate) struct BtrfsMount {
+        _scratch: tempfile::TempDir,
+        pub(crate) mount: PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl BtrfsMount {
+        pub(crate) fn new() -> Self {
+            assert!(
+                std::env::var("RELIABURGER_BTRFS_TESTS").is_ok(),
+                "set RELIABURGER_BTRFS_TESTS=1 after provisioning Btrfs tools and root access"
+            );
+            let scratch = tempfile::tempdir().unwrap();
+            let image = scratch.path().join("btrfs.img");
+            let mount = scratch.path().join("mnt");
+            std::fs::create_dir_all(&mount).unwrap();
+            let run = |program: &str, args: &[&str]| {
+                let status = Command::new(program).args(args).status().unwrap();
+                assert!(status.success(), "{program} {args:?} failed");
+            };
+            run("truncate", &["-s", "1G", image.to_str().unwrap()]);
+            run("mkfs.btrfs", &["-q", image.to_str().unwrap()]);
+            run(
+                "mount",
+                &[
+                    "-o",
+                    "loop",
+                    image.to_str().unwrap(),
+                    mount.to_str().unwrap(),
+                ],
+            );
+            Self {
+                _scratch: scratch,
+                mount,
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for BtrfsMount {
+        fn drop(&mut self) {
+            let _ = Command::new("umount").arg(&self.mount).status();
+        }
+    }
+
+    /// `btrfs send` with `args`, framed whole.
+    #[cfg(target_os = "linux")]
+    fn send_framed(args: &[String]) -> Vec<u8> {
+        let output = Command::new("btrfs").args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "btrfs {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        crate::standby::frame::frame_all(&output.stdout[..]).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn receipt(
+        name: &str,
+        parent: Option<&str>,
+        checked: crate::standby::frame::Checked,
+    ) -> HeldReceipt {
+        let (generation, taken) = parse_cut_name(name).unwrap();
+        HeldReceipt {
+            schema: RECEIPT_SCHEMA,
+            name: name.to_string(),
+            generation,
+            taken_at_unix_ms: taken,
+            epoch: 0,
+            home: "home".into(),
+            volumes: vec![ReceivedVolume {
+                volume: "/data".into(),
+                sha256: hex::encode(checked.digest),
+                bytes: checked.bytes,
+                parent: parent.map(str::to_string),
+            }],
+        }
+    }
+
+    /// #2114 done-when, on real Btrfs between two filesystems: a full seed,
+    /// then incremental sends against the cut both sides hold, each
+    /// received whole and checked; a stream cut short or altered at any
+    /// point leaves the previous cut intact and usable; a volume received
+    /// without its receipt isn't a cut; and pruning never takes the pinned
+    /// parent on either side.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+    fn btrfs_standby_seeds_then_sends_increments_and_survives_bad_streams() {
+        let home_fs = BtrfsMount::new();
+        let standby_fs = BtrfsMount::new();
+        let live = crate::grill::volume::VolumeManager::new(&home_fs.mount)
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        let home = HomeCuts::new(&home_fs.mount);
+        let held = HeldCuts::new(&standby_fs.mount);
+        let volumes = vec!["/data".to_string()];
+        let big = vec![7u8; 4 << 20];
+        std::fs::write(live.join("table"), &big).unwrap();
+        std::fs::write(live.join("wal"), b"v1").unwrap();
+
+        // The seed: a full send.
+        home.take("default", "db", &volumes, "g1-1000").unwrap();
+        let full = send_framed(
+            &home
+                .send_args("default", "db", "/data", "g1-1000", None)
+                .unwrap(),
+        );
+        let checked = held
+            .receive("default", "db", "/data", "g1-1000", &full[..])
+            .unwrap();
+        held.write_receipt("default", "db", &receipt("g1-1000", None, checked))
+            .unwrap();
+        let seeded = held.path("default", "db", "/data", "g1-1000").unwrap();
+        assert_eq!(std::fs::read(seeded.join("wal")).unwrap(), b"v1");
+        assert_eq!(std::fs::read(seeded.join("table")).unwrap(), big);
+
+        // An increment carries only what changed.
+        std::fs::write(live.join("wal"), b"v2").unwrap();
+        home.take("default", "db", &volumes, "g1-2000").unwrap();
+        let increment = send_framed(
+            &home
+                .send_args("default", "db", "/data", "g1-2000", Some("g1-1000"))
+                .unwrap(),
+        );
+        assert!(
+            increment.len() * 10 < full.len(),
+            "an increment of {} bytes against a seed of {}",
+            increment.len(),
+            full.len()
+        );
+        let checked = held
+            .receive("default", "db", "/data", "g1-2000", &increment[..])
+            .unwrap();
+        held.write_receipt(
+            "default",
+            "db",
+            &receipt("g1-2000", Some("g1-1000"), checked),
+        )
+        .unwrap();
+        let current = held.path("default", "db", "/data", "g1-2000").unwrap();
+        assert_eq!(std::fs::read(current.join("wal")).unwrap(), b"v2");
+        assert_eq!(std::fs::read(current.join("table")).unwrap(), big);
+
+        // A stream cut short anywhere, or with one byte changed, is refused
+        // and leaves no trace but the cuts already whole.
+        std::fs::write(live.join("wal"), b"v3").unwrap();
+        home.take("default", "db", &volumes, "g1-3000").unwrap();
+        let next = send_framed(
+            &home
+                .send_args("default", "db", "/data", "g1-3000", Some("g1-2000"))
+                .unwrap(),
+        );
+        let mut altered = next.clone();
+        let middle = altered.len() / 2;
+        altered[middle] ^= 0x55;
+        for bad in [
+            &next[..next.len() / 2],
+            &next[..next.len() - 1],
+            &altered[..],
+        ] {
+            assert!(
+                held.receive("default", "db", "/data", "g1-3000", bad)
+                    .is_err()
+            );
+            assert!(
+                !held
+                    .path("default", "db", "/data", "g1-3000")
+                    .unwrap()
+                    .exists()
+            );
+            let whole: Vec<String> = held
+                .whole("default", "db")
+                .unwrap()
+                .into_iter()
+                .map(|receipt| receipt.name)
+                .collect();
+            assert_eq!(whole, vec!["g1-1000".to_string(), "g1-2000".to_string()]);
+            assert_eq!(std::fs::read(current.join("wal")).unwrap(), b"v2");
+        }
+
+        // Received but no receipt (a crash before it): not a cut, and the
+        // prune takes it.
+        held.receive("default", "db", "/data", "g1-3000", &next[..])
+            .unwrap();
+        assert_eq!(held.whole("default", "db").unwrap().len(), 2);
+        held.prune("default", "db", &volumes, Some("g1-2000"), 1)
+            .unwrap();
+        assert!(
+            !held
+                .path("default", "db", "/data", "g1-3000")
+                .unwrap()
+                .exists()
+        );
+        assert!(
+            !held
+                .path("default", "db", "/data", "g1-1000")
+                .unwrap()
+                .exists()
+        );
+        assert!(current.exists(), "the recorded cut survives the prune");
+
+        // The home keeps the recorded parent and the newest after it.
+        home.take("default", "db", &volumes, "g1-4000").unwrap();
+        home.take("default", "db", &volumes, "g1-5000").unwrap();
+        home.prune("default", "db", &volumes, Some("g1-2000"))
+            .unwrap();
+        assert_eq!(
+            home.names("default", "db", "/data").unwrap(),
+            vec![
+                "g1-2000".to_string(),
+                "g1-4000".to_string(),
+                "g1-5000".to_string()
+            ]
+        );
+        // And the next increment still goes against the pinned parent.
+        let again = send_framed(
+            &home
+                .send_args("default", "db", "/data", "g1-5000", Some("g1-2000"))
+                .unwrap(),
+        );
+        let checked = held
+            .receive("default", "db", "/data", "g1-5000", &again[..])
+            .unwrap();
+        held.write_receipt(
+            "default",
+            "db",
+            &receipt("g1-5000", Some("g1-2000"), checked),
+        )
+        .unwrap();
+        let newest = held.path("default", "db", "/data", "g1-5000").unwrap();
+        assert_eq!(std::fs::read(newest.join("wal")).unwrap(), b"v3");
+    }
+
+    /// #2114 done-when: under a steady write load, every cut the standby
+    /// receives is exactly the home's cut, file for file, so the copy's age
+    /// is the age of the cut and nothing older hides inside it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+    fn btrfs_standby_cuts_match_the_home_under_a_steady_write_load() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let home_fs = BtrfsMount::new();
+        let standby_fs = BtrfsMount::new();
+        let live = crate::grill::volume::VolumeManager::new(&home_fs.mount)
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        let home = HomeCuts::new(&home_fs.mount);
+        let held = HeldCuts::new(&standby_fs.mount);
+        let volumes = vec!["/data".to_string()];
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (stop, live) = (stop.clone(), live.clone());
+            std::thread::spawn(move || {
+                let mut sequence = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    sequence += 1;
+                    let file = live.join(format!("row-{}", sequence % 50));
+                    std::fs::write(&file, sequence.to_be_bytes().repeat(512)).unwrap();
+                }
+                sequence
+            })
+        };
+        let digest_of = |dir: &Path| -> std::collections::BTreeMap<String, Vec<u8>> {
+            let mut files = std::collections::BTreeMap::new();
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                files.insert(
+                    entry.file_name().into_string().unwrap(),
+                    std::fs::read(entry.path()).unwrap(),
+                );
+            }
+            files
+        };
+        let mut parent: Option<String> = None;
+        for round in 1..=6u64 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let name = cut_name(1, round * 1000);
+            home.take("default", "db", &volumes, &name).unwrap();
+            let framed = send_framed(
+                &home
+                    .send_args("default", "db", "/data", &name, parent.as_deref())
+                    .unwrap(),
+            );
+            let checked = held
+                .receive("default", "db", "/data", &name, &framed[..])
+                .unwrap();
+            held.write_receipt("default", "db", &receipt(&name, parent.as_deref(), checked))
+                .unwrap();
+            let sent = home.path("default", "db", "/data", &name).unwrap();
+            let got = held.path("default", "db", "/data", &name).unwrap();
+            assert_eq!(digest_of(&sent), digest_of(&got), "round {round}");
+            held.prune("default", "db", &volumes, Some(&name), 1)
+                .unwrap();
+            home.prune("default", "db", &volumes, Some(&name)).unwrap();
+            parent = Some(name);
+        }
+        stop.store(true, Ordering::Relaxed);
+        let written = writer.join().unwrap();
+        assert!(written > 6, "the writer wrote {written} rows");
+        assert_eq!(held.whole("default", "db").unwrap().len(), 1);
+    }
+}
