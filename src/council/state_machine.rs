@@ -3897,10 +3897,15 @@ impl StateMachineInner {
             }
             RaftRequest::Standby(change) => {
                 let admission = crate::standby::StandbyAdmission::of(&self.state, change);
-                if let Err(refusal) = self.state.standbys.apply(change, &admission) {
-                    return Some(CouncilResponse::Refused {
-                        reason: refusal.to_string(),
-                    });
+                match self.state.standbys.apply(change, &admission) {
+                    // A cut of a volume made again in place: the record
+                    // keeps the note, and the standby hears the refusal.
+                    Err(refusal) | Ok(crate::standby::StandbyApplied::HeldBack(refusal)) => {
+                        return Some(CouncilResponse::Refused {
+                            reason: refusal.to_string(),
+                        });
+                    }
+                    Ok(_) => {}
                 }
             }
             RaftRequest::Failover(change) => {

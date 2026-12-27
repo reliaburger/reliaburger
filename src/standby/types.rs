@@ -155,6 +155,18 @@ pub struct StandbyCut {
     pub volume_ids: BTreeMap<String, String>,
 }
 
+/// A volume made again in place on an app's home, which the council
+/// refused to copy over the last whole cut of the old one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewVolumeInPlace {
+    /// The node whose volume was made again.
+    pub node: NodeId,
+    /// The volume's mount path.
+    pub volume: String,
+    /// When the council refused the first cut of it, on the leader's clock.
+    pub at_unix_ms: u64,
+}
+
 /// The newest whole cut any standby of an app holds, and where: kept
 /// across a re-seed and a loss, so the copy a failover needs is never
 /// forgotten while a new standby seeds, or while none can.
@@ -191,6 +203,11 @@ pub struct StandbyRecord {
     /// The newest complete cut the leader has recorded for this generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_cut: Option<StandbyCut>,
+    /// Set when a cut was refused because the home's volume was made again
+    /// in place (a replaced disk, a wiped volumes directory): the copy of
+    /// the old one is kept, and no node copies until the operator drops
+    /// `[standby]` and applies it again. Never cleared but with the record.
+    pub new_volume_in_place: Option<NewVolumeInPlace>,
     /// The newest complete cut recorded for any generation, and the node
     /// holding it (review of #3288). Unlike `last_cut`, a new assignment or
     /// a loss keeps it: until a newer whole cut of the same volume is
@@ -253,6 +270,14 @@ impl StandbyRecord {
     /// or a move always arrives at a later epoch.
     pub fn new_volume_elsewhere(&self, home: &NodeId, epoch: u64) -> bool {
         &self.home != home && epoch <= self.epoch && self.last_whole_cut.is_some()
+    }
+
+    /// Whether the record is held where it is, its copy kept for the old
+    /// volume: the app runs on a new one, elsewhere or in place. Nothing
+    /// copies, and the leader changes nothing, until the operator drops
+    /// `[standby]`.
+    pub fn held_back(&self, home: &NodeId, epoch: u64) -> bool {
+        self.new_volume_in_place.is_some() || self.new_volume_elsewhere(home, epoch)
     }
 
     /// Whether the current generation's standby holds a recorded whole cut
@@ -436,6 +461,31 @@ pub enum StandbyRefusal {
         /// The mount path whose identity changed.
         volume: String,
     },
+    /// A cut that leaves out a volume the last whole cut has and the spec
+    /// still declares.
+    #[error("{app}'s cut {name} has no copy of {volume}, which its last whole cut has")]
+    MissingVolume {
+        /// The app.
+        app: String,
+        /// The cut.
+        name: String,
+        /// The mount path left out.
+        volume: String,
+    },
+    /// A cut for a standby held back since a volume was made again in
+    /// place.
+    #[error(
+        "{app}'s volume {volume} was made again on {node}, and its standby keeps the last copy \
+         of the old one; drop [standby] from the app and apply it again to copy the new volume"
+    )]
+    HeldBack {
+        /// The app.
+        app: String,
+        /// The node whose volume was made again.
+        node: String,
+        /// The volume.
+        volume: String,
+    },
     /// A cut no later in the sequence than the one recorded.
     #[error("{app}'s standby already holds cut {sequence} of its generation or a later one")]
     NotNewer {
@@ -460,6 +510,8 @@ pub struct StandbyAdmission {
     pub placed_on: Option<NodeId>,
     /// That replica's ownership epoch now.
     pub epoch: u64,
+    /// The mount paths of the app's managed volumes in its spec now.
+    pub volumes: Vec<String>,
 }
 
 impl StandbyAdmission {
@@ -495,6 +547,17 @@ impl StandbyAdmission {
                 .is_some_and(|spec| spec.standby.is_some()),
             placed_on,
             epoch,
+            volumes: state
+                .apps
+                .get(app)
+                .map(|spec| {
+                    spec.volumes
+                        .iter()
+                        .filter(|volume| volume.source.is_none())
+                        .map(|volume| volume.path.display().to_string())
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 }
@@ -508,6 +571,11 @@ pub enum StandbyApplied {
     Recorded,
     /// The record is gone.
     Cleared,
+    /// The cut wasn't recorded, and the record now says why: it's of a
+    /// volume made again in place ([`StandbyRecord::new_volume_in_place`]).
+    /// The council answers it as the refusal it carries, but keeps the
+    /// note, so the standby stops copying (follow-up to #3288).
+    HeldBack(StandbyRefusal),
 }
 
 /// Every app's standby.
@@ -619,6 +687,10 @@ impl Standbys {
                 self.room_for(app)?;
                 self.last_generation += 1;
                 let last_whole_cut = self.last_whole_cut(app);
+                let new_volume_in_place = self
+                    .records
+                    .get(app)
+                    .and_then(|record| record.new_volume_in_place.clone());
                 self.records.insert(
                     app.clone(),
                     StandbyRecord {
@@ -630,6 +702,7 @@ impl Standbys {
                         generation: self.last_generation,
                         phase: StandbyPhase::Seeding,
                         last_cut: None,
+                        new_volume_in_place,
                         last_whole_cut,
                         base: base.clone(),
                         fits: *fits,
@@ -674,6 +747,10 @@ impl Standbys {
                 // late lands nowhere.
                 self.last_generation += 1;
                 let last_whole_cut = self.last_whole_cut(app);
+                let new_volume_in_place = self
+                    .records
+                    .get(app)
+                    .and_then(|record| record.new_volume_in_place.clone());
                 self.records.insert(
                     app.clone(),
                     StandbyRecord {
@@ -685,6 +762,7 @@ impl Standbys {
                         generation: self.last_generation,
                         phase: StandbyPhase::Lost,
                         last_cut: None,
+                        new_volume_in_place,
                         last_whole_cut,
                         base: None,
                         fits: false,
@@ -740,6 +818,9 @@ impl Standbys {
                     "{app} failed over from {node} to {home}; {node} becomes its standby once it's \
                      back"
                 ))),
+                // An operator who failed a held-back app over chose the
+                // copy over the new volume: the new generation copies it.
+                new_volume_in_place: None,
                 // The cut it activated is the newest whole one of this
                 // volume, now the new home's.
                 last_whole_cut: self
@@ -778,6 +859,13 @@ impl Standbys {
             .records
             .get_mut(app)
             .ok_or_else(|| StandbyRefusal::NoRecord(app.to_string()))?;
+        if let Some(held) = &record.new_volume_in_place {
+            return Err(StandbyRefusal::HeldBack {
+                app: app.to_string(),
+                node: held.node.to_string(),
+                volume: held.volume.clone(),
+            });
+        }
         if record.generation != generation
             || record.node.as_ref() != Some(node)
             || record.phase == StandbyPhase::Lost
@@ -812,16 +900,32 @@ impl Standbys {
                 });
             }
         }
+        if let Some(whole) = &record.last_whole_cut
+            && let Some(volume) = missing_volume(&whole.cut, cut, &admission.volumes)
+        {
+            return Err(StandbyRefusal::MissingVolume {
+                app: app.to_string(),
+                name: cut.name.clone(),
+                volume,
+            });
+        }
         if let Some(volume) = record
             .last_whole_cut
             .as_ref()
             .and_then(|whole| other_volume(&whole.cut, cut))
         {
-            return Err(StandbyRefusal::OtherVolume {
+            let refusal = StandbyRefusal::OtherVolume {
                 app: app.to_string(),
                 name: cut.name.clone(),
+                volume: volume.clone(),
+            };
+            record.new_volume_in_place = Some(NewVolumeInPlace {
+                node: record.home.clone(),
                 volume,
+                at_unix_ms,
             });
+            record.changed_at_unix_ms = at_unix_ms;
+            return Ok(StandbyApplied::HeldBack(refusal));
         }
         let recorded = StandbyCut {
             taken_at_unix_ms: cut.taken_at_unix_ms.min(at_unix_ms),
@@ -857,6 +961,16 @@ fn other_volume(whole: &StandbyCut, cut: &StandbyCut) -> Option<String> {
                 .is_some_and(|whole_id| whole_id != *id)
         })
         .map(|(volume, _)| volume.clone())
+}
+
+/// A volume `whole` copied, which the spec still declares (`declared`), and
+/// that `cut` has no copy of: a cut missing a volume isn't the app's data.
+fn missing_volume(whole: &StandbyCut, cut: &StandbyCut, declared: &[String]) -> Option<String> {
+    whole
+        .volume_ids
+        .keys()
+        .find(|volume| declared.contains(volume) && !cut.volume_ids.contains_key(*volume))
+        .cloned()
 }
 
 /// `records` as a list: JSON object keys must be strings, and each record

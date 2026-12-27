@@ -410,21 +410,14 @@ impl VolumeManager {
 
     /// The volume's identity, from its provisioning record: a random id it
     /// was given when created, which a volume made again at the same path
-    /// doesn't share (#2114, review of #3288). A record from before ids is
-    /// given one now.
+    /// doesn't share (#2114, review of #3288).
     pub fn identity_of(&self, host_path: &Path) -> Result<String, VolumeError> {
-        let mut sidecar =
-            read_sidecar(host_path)?.ok_or_else(|| VolumeError::UnreadableRecord {
+        read_sidecar(host_path)?
+            .map(|sidecar| sidecar.identity)
+            .ok_or_else(|| VolumeError::UnreadableRecord {
                 path: Self::sidecar_path(host_path).display().to_string(),
                 reason: "the volume has no provisioning record".to_string(),
-            })?;
-        if let Some(identity) = &sidecar.identity {
-            return Ok(identity.clone());
-        }
-        let identity = new_volume_identity();
-        sidecar.identity = Some(identity.clone());
-        write_sidecar(host_path, &sidecar)?;
-        Ok(identity)
+            })
     }
 
     /// The recorded backend of a provisioned volume, if any.
@@ -462,7 +455,7 @@ impl VolumeManager {
                 quota_bytes,
                 size_bytes,
                 retiring: false,
-                identity: Some(new_volume_identity()),
+                identity: new_volume_identity(),
             },
         )
     }
@@ -773,10 +766,10 @@ struct VolumeSidecar {
     /// A random id given the volume when it's created (#2114, review of
     /// #3288): a volume made again at the same path, on a replaced disk or
     /// a wiped volumes directory, gets another, so a standby can tell it
-    /// from the one it copied. A restore in place keeps it. A record
-    /// written before ids is given one the first time it's asked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    identity: Option<String>,
+    /// from the one it copied. A restore in place keeps it. Required: a
+    /// record without one is from before 0.4.2's state, which a node
+    /// doesn't carry over.
+    identity: String,
 }
 
 /// A new volume identity: 128 random bits, in hex.
@@ -1012,7 +1005,7 @@ pub(crate) fn record_moved_volume(
             quota_bytes: size_bytes.filter(|_| backend == VolumeBackend::BtrfsSubvolume),
             size_bytes,
             retiring: false,
-            identity: Some(new_volume_identity()),
+            identity: new_volume_identity(),
         },
     )
 }
@@ -1028,10 +1021,10 @@ pub(crate) fn adopt_identity(host_path: &Path, identity: &str) -> Result<(), Vol
             reason: "the volume has no provisioning record".to_string(),
         });
     };
-    if sidecar.identity.as_deref() == Some(identity) {
+    if sidecar.identity == identity {
         return Ok(());
     }
-    sidecar.identity = Some(identity.to_string());
+    sidecar.identity = identity.to_string();
     write_sidecar(host_path, &sidecar)
 }
 
@@ -1598,8 +1591,7 @@ mod tests {
     use super::*;
 
     /// Review of #3288: a volume keeps its identity for its life, and one
-    /// made again at the same path (a wiped volumes directory) has another;
-    /// a record from before ids is given one, which then stays.
+    /// made again at the same path (a wiped volumes directory) has another.
     #[test]
     fn a_volume_made_again_at_the_same_path_has_another_identity() {
         let dir = tempfile::tempdir().unwrap();
@@ -1621,11 +1613,13 @@ mod tests {
             .unwrap();
         assert_ne!(manager.identity_of(&again).unwrap(), first);
 
-        let mut sidecar = read_sidecar(&again).unwrap().unwrap();
-        sidecar.identity = None;
-        write_sidecar(&again, &sidecar).unwrap();
-        let given = manager.identity_of(&again).unwrap();
-        assert_eq!(manager.identity_of(&again).unwrap(), given);
+        // A record from before identities isn't one this node reads.
+        std::fs::write(
+            VolumeManager::sidecar_path(&again),
+            br#"{"schema":1,"backend":"plain"}"#,
+        )
+        .unwrap();
+        assert!(manager.identity_of(&again).is_err());
     }
 
     /// #657 step 2 review, S2-2: a moved copy staged beside a volume and not

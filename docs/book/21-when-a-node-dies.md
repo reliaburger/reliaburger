@@ -1131,6 +1131,22 @@ identities differ from the last whole cut's at the same epoch, with
 `StandbyRefusal::OtherVolume`. A move's new epoch skips the check, since
 the move carried the data.
 
+A refusal alone left a loop, though: the standby kept asking for a full
+copy of the new volume every half window, and the council kept saying no.
+So a refused cut of a volume made again in place now changes the record as
+well, setting `new_volume_in_place`, and `Standbys::apply` returns
+`StandbyApplied::HeldBack(refusal)`, which the state machine answers as the
+refusal it carries. It's the one change that both refuses and records: the
+Raft entry is applied the same way on every replica, so the note is
+deterministic, and the standby still hears the reason. Each order now
+carries `held_back`, and a held-back order copies nothing until the
+operator drops `[standby]`, which clears the record. The order also names
+`keep_cut`, the last whole cut, when its standby holds it, so the prune
+never takes the copy a failover would use, whatever generation it's of. And
+a cut that leaves out a volume the last whole one has is refused outright,
+unless the app no longer declares it: a cut that's missing half a database
+isn't a copy of it.
+
 ### What the tests check
 
 - `a_stale_or_lost_standby_is_a_warning_and_a_current_one_is_ok` and
@@ -1374,7 +1390,9 @@ paused VM isn't off.
 - `after_a_failover_the_old_home_is_told_so_and_the_new_one_is_granted`
   runs the writer lease's grant decision on the result.
 - `the_leader_fails_over_the_longest_dead_first_a_few_at_a_time` is the
-  storm rule.
+  storm rule, and `a_held_back_standby_is_failed_over_only_by_an_operator`
+  keeps the leader away from a copy kept for a volume the app no longer
+  runs on.
 - `an_unknown_outcome_keeps_refusing_until_it_is_known` and
   `a_renewal_during_a_failover_is_refused_and_after_it_reads_what_it_committed`
   test the lock order and the pending outcomes directly.

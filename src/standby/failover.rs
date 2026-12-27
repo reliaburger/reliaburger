@@ -456,6 +456,13 @@ pub fn candidates(state: &DesiredState, automatic_only: bool) -> Vec<FailoverCha
             continue;
         };
         let epoch = state.moves.epoch(&replica);
+        // A record held back keeps the last copy of a volume the app no
+        // longer runs on: failing over onto it would throw away the new
+        // one. That's an operator's call (`relish volumes failover`), never
+        // the leader's.
+        if automatic_only && record.held_back(&home, epoch) {
+            continue;
+        }
         let Some(whole) = usable_for(record, &home, epoch) else {
             continue;
         };

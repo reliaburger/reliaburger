@@ -495,8 +495,9 @@ four about standby copies, each held for a minute (warning; see
 `images-and-volumes`): `standby_stale`, an app's copy older than its
 `max_loss`; `standby_seeding_slow`, a first copy still on its way an hour
 past `max_loss`; `standby_lost`, no node able to hold one; and
-`standby_new_volume`, an app started afresh on a new volume while its
-standby keeps the old one's last copy. Memory
+`standby_new_volume`, held for five minutes, an app on a new volume (started
+afresh elsewhere, or made again in place) while its standby keeps the old
+one's last copy. Memory
 counts what the kernel can't hand out: page cache it can drop counts as free.
 An idle node raises nothing: low CPU is spare capacity, not a fault.
 

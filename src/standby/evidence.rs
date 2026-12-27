@@ -47,6 +47,10 @@ pub struct NewVolume {
     pub old_home: String,
     /// The node the app runs on now, with a new volume.
     pub now_on: String,
+    /// The volume made again in place on `now_on`, when it's the same node
+    /// ([`super::StandbyRecord::new_volume_in_place`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_place_volume: Option<String>,
 }
 
 impl StandbyEvidence {
@@ -82,6 +86,18 @@ impl StandbyEvidence {
         let age = self
             .copy_age_secs
             .map(|secs| format!("copy {} old", short_duration(secs)));
+        if let Some(moved) = &self.new_volume
+            && let Some(volume) = &moved.in_place_volume
+        {
+            return format!(
+                "new volume in place at {}: {volume} was made again there, and the standby on \
+                 {} keeps the last copy of the old one, {}; nothing copies the new one (max_loss \
+                 {window})",
+                moved.now_on,
+                self.node.as_deref().unwrap_or("?"),
+                age.unwrap_or_else(|| "no copy".to_string()),
+            );
+        }
         if let Some(moved) = &self.new_volume {
             return format!(
                 "standby on {} keeps the last copy of the volume the app had on {}, {}; the app \
@@ -172,12 +188,20 @@ pub fn evidence(
         });
     };
     let state = record.state(now_unix_ms, max_loss.as_millis());
-    let new_volume = placed
-        .filter(|(node, epoch)| record.new_volume_elsewhere(node, *epoch))
-        .map(|(node, _)| NewVolume {
-            old_home: record.home.0.clone(),
-            now_on: node.0.clone(),
-        });
+    let new_volume = match &record.new_volume_in_place {
+        Some(held) => Some(NewVolume {
+            old_home: held.node.0.clone(),
+            now_on: held.node.0.clone(),
+            in_place_volume: Some(held.volume.clone()),
+        }),
+        None => placed
+            .filter(|(node, epoch)| record.new_volume_elsewhere(node, *epoch))
+            .map(|(node, _)| NewVolume {
+                old_home: record.home.0.clone(),
+                now_on: node.0.clone(),
+                in_place_volume: None,
+            }),
+    };
     if new_volume.is_some()
         && let Some((holder, cut)) = record.usable_cut()
     {
@@ -233,6 +257,7 @@ mod tests {
             has_standby: true,
             placed_on: Some(NodeId::new("a")),
             epoch: 0,
+            volumes: vec!["/data".to_string()],
         }
     }
 
@@ -368,7 +393,8 @@ mod tests {
             moved.new_volume,
             Some(NewVolume {
                 old_home: "a".into(),
-                now_on: "c".into()
+                now_on: "c".into(),
+                in_place_volume: None,
             })
         );
         assert_eq!(

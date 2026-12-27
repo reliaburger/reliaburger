@@ -1194,9 +1194,14 @@ asks for your confirmation on a terminal, and needs `--yes` otherwise. It
 needs an admin token. An agent shouldn't run it on its own: it's not
 read-only, and only a person can know the node is off.
 
-A failover is refused, by name, when the standby is still seeding, has been
-lost, holds a copy of an earlier placement (the app moved since), or is on a
-retired node; and while a move of the app is in flight.
+A failover is refused, by name, when no node holds a whole copy yet, when
+the copy is of an earlier placement (the app moved since), or is on a
+retired node; and while a move of the app is in flight. While a replacement
+standby seeds, the last whole copy, on the node that held it, is still
+used. The leader never fails over an app whose standby is held back (its
+volume was made again, in place or elsewhere, and the copy kept is the old
+volume's): that would throw the new volume away, so it's yours to decide
+with `relish volumes failover`.
 
 ## Sizing a node's disk
 

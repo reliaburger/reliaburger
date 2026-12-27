@@ -43,6 +43,7 @@ fn current() -> DesiredState {
         has_standby: true,
         placed_on: Some(node("a")),
         epoch: 0,
+        volumes: vec!["/data".to_string()],
     };
     state
         .standbys
@@ -522,4 +523,25 @@ fn a_failover_starts_from_the_last_whole_cut_while_a_new_standby_seeds() {
     let after = state.standbys.get(&db()).unwrap();
     assert_eq!(after.last_whole_cut.as_ref().unwrap().cut.name, "g1-2");
     assert!(usable_for(after, &node("b"), 1).is_none());
+}
+
+/// #3298: a record held back keeps the last copy of a volume the app no
+/// longer runs on. The leader never fails such an app over by itself:
+/// that would throw the new volume away. An operator may.
+#[test]
+fn a_held_back_standby_is_failed_over_only_by_an_operator() {
+    let mut state = current();
+    state
+        .standbys
+        .records
+        .get_mut(&db())
+        .unwrap()
+        .new_volume_in_place = Some(crate::standby::types::NewVolumeInPlace {
+        node: node("a"),
+        volume: "/data".into(),
+        at_unix_ms: 1,
+    });
+    assert!(candidates(&state, true).is_empty());
+    assert_eq!(candidates(&state, false).len(), 1);
+    assert!(manual(&state, &db(), None).is_ok());
 }
