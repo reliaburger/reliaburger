@@ -622,6 +622,8 @@ What the archive still drops, it says. Extended attributes, and the ACLs stored 
 
 `relish snapshot list --from s3://...` is the first user of all this: it lists the manifests every node uploaded for an app, newest first, without a master key, the way `relish council backups` lists council backups. A manifest it can't read shows up as unreadable with the reason, rather than disappearing from the list. Restoring one onto a node is the next piece of 0.4.2.
 
+The soak checks the sealed archives too, and its new `snapshot-none` check fails a node that has uploaded nothing for an hour, since a node without a master key now uploads nothing, quietly. Its first version held every node to it, and it would have failed every soak: the soak's guests kept their volumes on ext4, which refuses snapshots, so no soak had ever made an archive (every heavy check of the 0.4.0 fast tier listed none on the writer's node). Each guest now reports a line, `snapshots FS SCHEME VOLUMES`, its volumes' filesystem, where it uploads and how many managed volumes it holds, and only `btrfs file` with a volume is held to the check. A node that uploads to S3 is the rehearsal lane's to judge, since its archives never reach the directory the guest lists ([chapter 21](21-when-a-node-dies.md)).
+
 ## A thousand jobs, fifty envelopes
 
 The `/v1/batch` endpoint has returned 501 since Phase 8, with the batch scheduler and tracker sitting library-complete beside it. Wiring it forced the one design question this chapter had left open: *how does the leader tell another node to run something?*

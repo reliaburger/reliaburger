@@ -1278,6 +1278,21 @@ class Exports(Evidence):
                                                  **{"export__rb-a-1_txt": "\n"}))
         self.assertEqual(self.failures(verdict), ["snapshot-none"])
 
+    def test_only_a_node_that_can_snapshot_to_the_soaks_directory_is_held_to_snapshot_none(self):
+        # A node reports whether its volumes are on Btrfs, where it uploads
+        # and how many managed volumes it holds. ext4 refuses snapshots, an
+        # S3 upload never reaches the directory the guest lists (the
+        # rehearsal lane judges that store), and a node with no volume has
+        # nothing to snapshot.
+        late = NOW + checker.SNAPSHOT_NONE_AFTER + 1
+        for line, judged in (("snapshots ext4 file 1", False), ("snapshots btrfs s3 1", False),
+                             ("snapshots btrfs file 0", False), ("snapshots btrfs file 2", True)):
+            with self.subTest(line=line):
+                self.setUp()
+                self.evaluate(self.snapshot(**{"export__rb-a-1_txt": line + "\n"}))
+                _, verdict = self.evaluate(self.snapshot(ts=late, **{"export__rb-a-1_txt": line + "\n"}))
+                self.assertEqual("snapshot-none" in self.failures(verdict), judged)
+
     def test_a_node_with_archives_is_never_snapshot_none(self):
         one = "snap default/soak-writer/rb-a-1/data/archives/sha256-aa.tar.gz.sealed ok\n"
         self.evaluate(self.snapshot(**{"export__rb-a-1_txt": one}))

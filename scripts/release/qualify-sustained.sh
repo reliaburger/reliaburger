@@ -1413,6 +1413,31 @@ GUEST
     cat "$export_retention"
     printf 'RETENTION\n'
     cat <<'GUEST'
+# Whether this node can snapshot into the directory listed below: its
+# volumes' filesystem, its upload_url's scheme and how many managed volumes
+# it holds (sustained_check.py's snapshot-none applies only to `btrfs file N`
+# with N above 0).
+python3 - <<'SNAPSHOTS' 2>/dev/null || echo "snapshots unknown unknown 0"
+import os, subprocess, tomllib
+try:
+    with open("/etc/reliaburger/node.toml", "rb") as handle:
+        config = tomllib.load(handle)
+except (OSError, ValueError):
+    config = {}
+storage = config.get("storage") or {}
+volumes = storage.get("volumes") or "/var/lib/reliaburger/volumes"
+url = str((storage.get("snapshots") or {}).get("upload_url") or "")
+path = volumes
+while not os.path.exists(path) and path != "/":
+    path = os.path.dirname(path)
+kind = subprocess.run(["stat", "-f", "-c", "%T", path], capture_output=True, text=True).stdout.strip() or "unknown"
+count = 0
+for root, directories, files in os.walk(volumes):
+    count += sum(1 for name in files if name.endswith(".volume.json"))
+    if root.count(os.sep) - volumes.rstrip(os.sep).count(os.sep) >= 2:
+        directories[:] = []
+print("snapshots", kind, url.split("://", 1)[0] if "://" in url else "none", count)
+SNAPSHOTS
 # Archives are sealed from 0.4.2 (#2115), so the guest can't unzip one
 # without the master key. Each is named by the SHA-256 of its bytes: whole
 # means it starts with the seal's magic and hashes to its own name.
