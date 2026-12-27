@@ -632,6 +632,7 @@ means, the numbers that decide it and the line of code that does (see
 | `sidecar-crash-loop` | warning | An app runs, but a sidecar beside it is in backoff or restarting after 3 or more restarts |
 | `sidecar-down` | warning | An app runs, but a sidecar beside it is down short of a crash loop: `not-ready` (failing its own health check), or in backoff or restarting after fewer than 3 restarts |
 | `quota-blocked` | warning | A namespace quota keeps an app unplaced |
+| `volume-held-after-recovery` | critical | After a council recovery, a volume app isn't started on a home that doesn't hold its volume: `relish stop` it, then restore and apply it, or apply it to start it empty |
 | `volume-home-away` | critical | An app waits for the node holding its volume |
 | `replicas-unknown` | warning | An app's replicas are on a suspect or dead node: they may still run |
 | `unschedulable` | warning | Some of an app's replicas have no node |

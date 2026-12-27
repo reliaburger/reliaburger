@@ -89,6 +89,7 @@ fn desired_apps() {
         scheduled_replicas: 1,
         placements: [("node-2".to_string(), 1)].into(),
         service_port: Some(5432),
+        volume_held_on: Vec::new(),
         blocked: None,
         volume_home_away: None,
         unschedulable: None,

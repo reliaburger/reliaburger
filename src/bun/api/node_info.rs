@@ -548,6 +548,7 @@ pub(super) fn council_app_evidence(
                     },
                 ),
                 service_port: spec.port,
+                volume_held_on: crate::cluster::volume_hold::held_nodes(desired, app_id),
                 blocked: desired.quota_blocked.get(app_id).cloned(),
                 volume_home_away: live.and_then(|live| {
                     crate::cluster::orchestrate::volume_home_away(desired, app_id, spec, live)

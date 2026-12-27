@@ -209,6 +209,10 @@ pub struct NodeAssignment {
     /// placement, and follows a scale change only of the version it runs.
     #[serde(default)]
     pub held: bool,
+    /// A council recovery holds the app on this node (#3309): start it only
+    /// on managed volumes the node already has, never on new, empty ones.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub existing_volumes_only: bool,
 }
 
 /// An ingress route distributed to every node, including nodes without replicas.
@@ -4560,6 +4564,9 @@ fn spawn_placement_reconciler_with_io_timeout(
         // Placements already reported as waiting for their allocation, so
         // the wait is logged once rather than every poll.
         let mut awaiting: HashSet<(String, String)> = HashSet::new();
+        // Placements a council recovery holds until their volumes are here
+        // (#3309), logged once each for the same reason.
+        let mut awaiting_volumes: HashSet<(String, String)> = HashSet::new();
         let retirer = Retirer {
             node_name: &node_name,
             cmd_tx: &cmd_tx,
@@ -4714,6 +4721,40 @@ fn spawn_placement_reconciler_with_io_timeout(
                     continue;
                 }
                 awaiting.remove(&key);
+                // After a council recovery this node may be a new machine
+                // under an old name: start the app only on volumes it
+                // already has, never on new, empty ones (#3309).
+                if assignment.existing_volumes_only {
+                    let missing = match move_guard.volumes_dir(&links).await {
+                        Some(volumes_dir) => {
+                            let assignment = assignment.clone();
+                            tokio::task::spawn_blocking(move || {
+                                crate::cluster::volume_hold::missing_volumes(
+                                    &volumes_dir,
+                                    &assignment,
+                                )
+                            })
+                            .await
+                            .unwrap_or_else(|error| vec![error.to_string()])
+                        }
+                        None => vec!["this node's volumes directory".to_string()],
+                    };
+                    if !missing.is_empty() {
+                        if awaiting_volumes.insert(key.clone()) {
+                            crate::diag!(
+                                "orchestrator: {}/{} is placed here, but the council was \
+                                 recovered and this node doesn't hold its volume ({}); not \
+                                 starting it on an empty one. Restore it, or `relish stop` it \
+                                 and apply it again to start it empty",
+                                key.0,
+                                key.1,
+                                missing.join(", ")
+                            );
+                        }
+                        continue;
+                    }
+                }
+                awaiting_volumes.remove(&key);
 
                 if !backoff.may_attempt(&key, &fingerprint, std::time::Instant::now()) {
                     continue;
@@ -6174,6 +6215,7 @@ mod tests {
     fn assigned(name: &str, namespace: &str, toml: &str) -> NodeAssignment {
         NodeAssignment {
             held: false,
+            existing_volumes_only: false,
             name: name.into(),
             namespace: namespace.into(),
             ordinals: vec![0],
@@ -6280,6 +6322,7 @@ mod tests {
         let leader = ScriptedLeader::serve(NodeAssignments {
             apps: vec![NodeAssignment {
                 held: false,
+                existing_volumes_only: false,
                 name: "web".into(),
                 namespace: "default".into(),
                 ordinals: vec![0],
@@ -6345,6 +6388,7 @@ mod tests {
     async fn a_later_app_waits_for_the_fresher_answer_when_an_earlier_deploy_runs_long() {
         let app = |name: &str, image: &str| NodeAssignment {
             held: false,
+            existing_volumes_only: false,
             name: name.into(),
             namespace: "default".into(),
             ordinals: vec![0],
@@ -6417,6 +6461,7 @@ mod tests {
         let assignment = |ordinals: Vec<u32>| NodeAssignments {
             apps: vec![NodeAssignment {
                 held,
+                existing_volumes_only: false,
                 name: "web".into(),
                 namespace: "default".into(),
                 ordinals,
@@ -6674,6 +6719,7 @@ mod tests {
         let leader = ScriptedLeader::serve(NodeAssignments {
             apps: vec![NodeAssignment {
                 held: true,
+                existing_volumes_only: false,
                 name: "web".into(),
                 namespace: "default".into(),
                 ordinals: vec![0, 1],
@@ -7244,6 +7290,7 @@ mod tests {
         let spec = spec_from_toml("[app.web]\nimage = \"app:v1\"\ncommand = [\"sleep\", \"60\"]");
         let assignment = NodeAssignment {
             held: false,
+            existing_volumes_only: false,
             name: "web".into(),
             namespace: "default".into(),
             ordinals: vec![0],
@@ -7353,6 +7400,7 @@ mod tests {
             endpoint_generation: 7,
             apps: vec![NodeAssignment {
                 held: false,
+                existing_volumes_only: false,
                 name: "web".into(),
                 namespace: "default".into(),
                 ordinals: vec![0],
@@ -7465,6 +7513,7 @@ mod tests {
             endpoint_generation: 7,
             apps: vec![NodeAssignment {
                 held: false,
+                existing_volumes_only: false,
                 name: "web".into(),
                 namespace: "default".into(),
                 ordinals: vec![0],
@@ -7779,6 +7828,7 @@ mod tests {
         let assignments = NodeAssignments {
             apps: vec![NodeAssignment {
                 held: false,
+                existing_volumes_only: false,
                 name: "broken".into(),
                 namespace: "default".into(),
                 ordinals: vec![0],
@@ -7888,6 +7938,7 @@ command = ["false"]
         let assignments = NodeAssignments {
             apps: vec![NodeAssignment {
                 held: false,
+                existing_volumes_only: false,
                 name: "writer".into(),
                 namespace: "default".into(),
                 ordinals: vec![0],
@@ -8029,6 +8080,7 @@ image = "busybox:latest"
         let assignments = NodeAssignments {
             apps: vec![NodeAssignment {
                 held: false,
+                existing_volumes_only: false,
                 name: "interrupted".into(),
                 namespace: "rbtest-interrupted".into(),
                 ordinals: vec![0],
@@ -10914,6 +10966,7 @@ image = "web:v1"
             scheduled_replicas: 1,
             placements: BTreeMap::from([(kept.clone(), 1)]),
             service_port: None,
+            volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
             unschedulable: None,

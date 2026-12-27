@@ -750,7 +750,8 @@ impl MoveGuard {
         }
     }
 
-    async fn volumes_dir(&mut self, links: &VolumeLinks<'_>) -> Option<PathBuf> {
+    /// This node's volumes directory, asked of the agent once and kept.
+    pub(crate) async fn volumes_dir(&mut self, links: &VolumeLinks<'_>) -> Option<PathBuf> {
         if self.volumes_dir.is_none() {
             let (response, answer) = tokio::sync::oneshot::channel();
             let asked = links
@@ -2231,6 +2232,7 @@ mod tests {
                 ordinals,
                 spec,
                 held: false,
+                existing_volumes_only: false,
             }],
             moves: NodeMoves {
                 outgoing: phase

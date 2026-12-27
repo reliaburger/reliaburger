@@ -628,6 +628,14 @@ pub struct Compatibility {
 /// `MoveOrder` gains `restore` and `MoveReport` gains `RestoreFailed`
 /// (protocol). All under this release's bump.
 ///
+/// Holding a volume app after a council recovery (#3309):
+/// `DesiredState::volume_holds` (state), which entering a recovery epoch
+/// fills and `AppStop` and `AppDelete` empty for their app;
+/// `NodeAssignment::existing_volumes_only` on `GET /v1/placements/{node}`
+/// (protocol), which a 0.4.1 node would ignore and start the app empty;
+/// and `DesiredAppEvidence::volume_held_on` in `GET /v1/diagnostics/apps`,
+/// which denies unknown fields. All under this release's bump.
+///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with

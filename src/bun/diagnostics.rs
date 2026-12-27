@@ -516,6 +516,13 @@ pub struct DesiredAppEvidence {
     /// start it elsewhere on an empty volume (#423). `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_home_away: Option<String>,
+    /// The nodes a council recovery holds the app on (#3309): each starts
+    /// it only on a volume it already has, so a home that came back on an
+    /// empty disk leaves it unstarted until the operator restores it, or
+    /// stops and applies it to start it empty. Empty when it isn't held,
+    /// and for a stopped app.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volume_held_on: Vec<String>,
     /// The scheduler placed only some of the app's replicas: how many, out
     /// of how many, and why the rest have no node (#702). `None` when every
     /// replica is placed.

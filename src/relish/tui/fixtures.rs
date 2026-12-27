@@ -84,6 +84,7 @@ impl TestScenario {
                 scheduled_replicas: 2,
                 placements: BTreeMap::new(),
                 service_port: None,
+                volume_held_on: Vec::new(),
                 blocked: None,
                 volume_home_away: None,
                 unschedulable: None,

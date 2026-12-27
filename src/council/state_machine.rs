@@ -1461,6 +1461,10 @@ impl StateMachineInner {
                     });
                 }
                 self.state.stopped_apps.insert(app_id.clone());
+                // A stop is the operator taking charge of the app, so it
+                // lifts a recovery's hold: the next apply starts it on
+                // whatever volume its node has, restored or empty (#3309).
+                self.state.volume_holds.retain(|(held, _)| held != app_id);
             }
             RaftRequest::AppDelete { app_id } => {
                 // A live lease's apps leave only through its cleanup, which
@@ -4325,6 +4329,7 @@ impl StateMachineInner {
         self.state.apps.remove(app_id);
         self.state.declared_apps.remove(app_id);
         self.state.stopped_apps.remove(app_id);
+        self.state.volume_holds.retain(|(held, _)| held != app_id);
         self.state.rollouts.remove(app_id);
         self.state.scheduling.remove(app_id);
         self.state.last_placed_nodes.remove(app_id);
@@ -16903,6 +16908,60 @@ mod tests {
         }
         assert_eq!(node_of(&inner, &app_id, 0), "b");
         assert!(!inner.state.stopped_apps.contains(&app_id));
+    }
+
+    /// #3309: `relish stop` is how the operator lifts a recovery's hold on
+    /// a volume app, so the apply after it starts the app, on a restored
+    /// volume or an empty one.
+    #[test]
+    fn a_stop_lifts_a_recovery_hold_and_the_next_apply_starts_the_app() {
+        use crate::cluster::volume_hold::{held_nodes, tests as hold};
+        let mut inner = StateMachineInner {
+            state: hold::backed_up_council(),
+            ..Default::default()
+        };
+        inner.state.enter_recovery_epoch(0);
+        let db = AppId::new("db", "default");
+        assert_eq!(held_nodes(&inner.state, &db), vec!["node-01"]);
+        // An apply on its own (GitOps re-applying, say) keeps the hold.
+        assert!(
+            inner
+                .apply_request(&RaftRequest::AppSpec {
+                    app_id: db.clone(),
+                    spec: Box::new(hold::spec(hold::VOLUME_APP)),
+                })
+                .is_none()
+        );
+        assert_eq!(held_nodes(&inner.state, &db), vec!["node-01"]);
+
+        inner.apply_request(&RaftRequest::AppStop { app_id: db.clone() });
+        inner.apply_request(&RaftRequest::AppSpec {
+            app_id: db.clone(),
+            spec: Box::new(hold::spec(hold::VOLUME_APP)),
+        });
+        assert!(inner.state.volume_holds.is_empty());
+        let mut desired = inner.state.clone();
+        hold::placed(&mut desired, &db, "node-01");
+        let assignment = hold::assignment_for(&desired, "db", "node-01");
+        assert!(!assignment.existing_volumes_only);
+        let volumes = tempfile::tempdir().unwrap();
+        assert!(
+            crate::cluster::volume_hold::missing_volumes(volumes.path(), &assignment).is_empty()
+        );
+    }
+
+    #[test]
+    fn deleting_an_app_drops_its_recovery_hold() {
+        use crate::cluster::volume_hold::tests as hold;
+        let mut inner = StateMachineInner {
+            state: hold::backed_up_council(),
+            ..Default::default()
+        };
+        inner.state.enter_recovery_epoch(0);
+        inner.apply_request(&RaftRequest::AppDelete {
+            app_id: AppId::new("db", "default"),
+        });
+        assert!(inner.state.volume_holds.is_empty());
     }
 
     /// #3265 review: a restore source with credentials, a query or a
