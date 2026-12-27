@@ -62,7 +62,8 @@ pub struct VolumeRow {
 impl VolumeRow {
     /// Whether no app claims it: orphaned, or part-way through removal.
     /// `relish volumes --orphaned` and `relish wtf` show these. A move's
-    /// tombstone isn't one: its move, not an app, decides when it goes.
+    /// tombstone isn't one: its move, not an app, decides when it goes
+    /// (`relish wtf` warns about one whose move didn't complete, #3189).
     pub fn is_unclaimed(&self) -> bool {
         matches!(self.state, VolumeState::Orphaned | VolumeState::Removing)
     }
@@ -124,7 +125,12 @@ pub fn classify(nodes: Vec<NodeVolumes>, desired: &[DesiredAppEvidence]) -> Vec<
                     ),
                     (VolumeOwnership::Unclaimed(why), None) => (
                         VolumeState::Orphaned,
-                        why.describe(&volume.namespace, &volume.app, &volume.path),
+                        match crate::moves::tombstones::MoveOrphanName::parse(&volume.path) {
+                            Some(orphan) => {
+                                move_orphan_note(&orphan, &why, &volume.namespace, &volume.app)
+                            }
+                            None => why.describe(&volume.namespace, &volume.app, &volume.path),
+                        },
                     ),
                 };
                 VolumeRow {
@@ -164,6 +170,30 @@ fn tombstone_note(tombstone: &crate::moves::tombstones::TombstoneName) -> String
         volume = tombstone.volume,
         id = tombstone.id
     )
+}
+
+/// Why a copy a move left on its target is there (#3189). Its name is one
+/// no app declares, so "no longer declares it" would be true and beside the
+/// point; that its app was deleted is still worth saying.
+fn move_orphan_note(
+    orphan: &crate::moves::tombstones::MoveOrphanName,
+    why: &crate::bun::volume_retirement::Unclaimed,
+    namespace: &str,
+    app: &str,
+) -> String {
+    let note = format!(
+        "the copy of {volume} that move {id} was bringing to this node, set aside when no \
+         move owed it any more; nothing removes it by itself. It may be incomplete (an import \
+         can stop part-way), so check it before you rely on it",
+        volume = orphan.volume,
+        id = orphan.id
+    );
+    match why {
+        crate::bun::volume_retirement::Unclaimed::AppDeleted => {
+            format!("{note}; {}", why.describe(namespace, app, &orphan.volume))
+        }
+        _ => note,
+    }
 }
 
 /// Every node's volumes, through the entry node's relay. A standalone node
@@ -658,6 +688,58 @@ mod tests {
     /// The old copy a move left on its source is never declared by name,
     /// so it used to read as orphaned, "no longer declares", with a
     /// suggestion to delete it. It's the move's safety copy, which the node
+    /// #3189: a copy a move left half-moved on its target stays until
+    /// someone removes it, so it's orphaned, and its line names the move
+    /// and says it may be incomplete, not that the app dropped the volume.
+    #[test]
+    fn a_copy_a_move_left_behind_is_orphaned_and_names_its_move() {
+        let rows = classify(
+            vec![NodeVolumes {
+                node: "node-2".into(),
+                volumes: vec![
+                    volume("prod", "db", "/data", 3 << 30),
+                    volume("prod", "db", "/data.move-orphan-m4", 1 << 30),
+                    volume("prod", "gone", "/data.move-orphan-m7", 1),
+                ],
+            }],
+            &[desired("db", &["/data"], "node-2")],
+        );
+        let orphan = &rows[1];
+        assert_eq!(orphan.state, VolumeState::Orphaned);
+        assert!(
+            orphan.is_unclaimed(),
+            "`wtf` and `--orphaned` still take it"
+        );
+        assert_eq!(
+            orphan.reason,
+            "the copy of /data that move m4 was bringing to this node, set aside when no move \
+             owed it any more; nothing removes it by itself. It may be incomplete (an import \
+             can stop part-way), so check it before you rely on it"
+        );
+        let deleted = &rows[2];
+        assert_eq!(deleted.state, VolumeState::Orphaned);
+        assert!(
+            deleted
+                .reason
+                .starts_with("the copy of /data that move m7 was bringing")
+                && deleted.reason.ends_with("; prod/gone was deleted"),
+            "{}",
+            deleted.reason
+        );
+        // A removal that started still reads as one.
+        let rows = classify(
+            vec![NodeVolumes {
+                node: "node-2".into(),
+                volumes: vec![ManagedVolumeRecord {
+                    retiring: true,
+                    ..volume("prod", "db", "/data.move-orphan-m4", 1)
+                }],
+            }],
+            &[desired("db", &["/data"], "node-2")],
+        );
+        assert_eq!(rows[0].state, VolumeState::Removing);
+    }
+
     /// removes once the move is safely done: it shows as a tombstone naming
     /// the move, and `--orphaned` (and so `relish wtf`) leaves it out.
     #[test]

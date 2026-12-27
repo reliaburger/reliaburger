@@ -23,6 +23,8 @@ Not released yet: this is what the train carries.
 
 - `relish drain status -o json` and `GET /v1/nodes/{node}/drain` gain `waiting`: the replicas the drain would move that no other node can take, each with its `app`, `ordinal`, the scheduler's `reason` and, when labels are the reason, the app's `required` labels ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
 - `relish wtf` reports a drain with a waiting replica as the `drain-waiting` finding, and the timeline records it once per wait as the `placement.drain_waiting` decision ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
+- `relish wtf` warns about a move's tombstone whose move didn't complete, as the `move-tombstone-kept` finding: the move was released or needs recovery, so the node keeps the old copy until you remove it, and it may be the replica's last good one. The finding names the move, the volume, its node and size, and the command that removes it once the replica runs healthy. A draining node's `drain-move-released` or `drain-move-unfinished` already covers its tombstone, so that one isn't reported twice. `wtf` reads the cluster's list of moves, so it can't warn about a tombstone whose move has left the list ([#3189](https://github.com/reliaburger/reliaburger/issues/3189)).
+- `relish volumes` gives a copy a move left half-moved on its target (`<volume>.move-orphan-<id>`) a reason that names the move and says the copy may be incomplete, where it said the app no longer declares the path; it's still `orphaned`, and `relish wtf`'s `volume-orphaned` warning carries the same reason ([#3189](https://github.com/reliaburger/reliaburger/issues/3189)).
 
 ### Changed
 

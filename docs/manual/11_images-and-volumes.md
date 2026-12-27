@@ -657,8 +657,16 @@ volume next time. A volume named like `/data.move-tombstone-m4-e2` is a
 replica" in [Operations](12_operations.md)). The node removes it a day after
 the move completed, and keeps it while the move didn't complete, since it may
 be the only good copy; its line names the move, for `relish move status m4`.
-It isn't orphaned, so `--orphaned` and `relish wtf` leave it out, but you may
-remove it sooner. Remove one with:
+It isn't orphaned, so `--orphaned` leaves it out, and `relish wtf` says
+nothing while its move completed or is still finishing. Once the move was
+released or needs recovery, nothing removes the tombstone but you, and
+`relish wtf` warns with `move-tombstone-kept`, naming the move: keep it until
+the replica runs healthy. A tombstone whose move completed you may remove
+sooner than its day. A volume named
+like `/data.move-orphan-m4` is the other thing a move can leave: a copy it
+was bringing to this node and never switched in. It's `orphaned`, its line
+names the move, and it may be incomplete, so check it before you rely on it.
+Remove a volume with:
 
 ```sh
 relish volumes delete old /data -n prod --node node-1
