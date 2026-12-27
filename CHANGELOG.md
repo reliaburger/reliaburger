@@ -31,6 +31,7 @@ Not released yet: this is what the train carries.
 ### Fixed
 
 - A drain no longer lists a replica that no other node can take as moving until its deadline. `relish drain` and `relish drain status` list it as waiting with the scheduler's reason, the replica keeps running, and it moves once another node can take it; `relish uncordon NODE` cancels the drain. An OS rollout doesn't reboot a node while such a replica waits ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
+- A node that has just started or joined a cluster no longer answers 404 through its ingress for a host whose routes haven't reached it yet. Until the cluster's first routes arrive, a host it has no route for gets 503 with `Retry-After: 1`, so a client retries or tries another node instead of hearing that the app doesn't exist ([#3213](https://github.com/reliaburger/reliaburger/issues/3213)).
 - `relish drain NODE --force` on a node you're already draining, or any second `relish drain` of it, no longer adds a second "cordoned by a drain" line to the timeline. The node's cordon keeps the time the drain first set it, in `relish nodes` and `relish wtf` ([#3206](https://github.com/reliaburger/reliaburger/issues/3206)).
 
 ### Known issues

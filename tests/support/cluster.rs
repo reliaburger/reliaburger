@@ -367,6 +367,9 @@ pub struct WiredNode {
     pub mayo: Option<Arc<RwLock<reliaburger::mayo::store::MayoStore>>>,
     /// This node's agent command channel.
     pub cmd_tx: mpsc::Sender<AgentCommand>,
+    /// The routing table the node's agent keeps, which a test can serve
+    /// ingress from, as Bun's Wrapper does.
+    pub routing_table: Arc<RwLock<reliaburger::wrapper::routing::RoutingTable>>,
     pub membership_table: Arc<RwLock<Vec<NodeMembershipInfo>>>,
     pub token_store: Option<TokenStore>,
     /// Whether this node's Raft metrics name itself as leader.
@@ -726,6 +729,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
     let event_store = Arc::new(RwLock::new(events));
     agent.set_event_store(Arc::clone(&event_store));
     let deploy_history = agent.deploy_history_handle();
+    let routing_table = agent.routing_table_handle();
     let agent_task = reliaburger::bun::readiness::spawn_owned(
         "agent",
         true,
@@ -1036,6 +1040,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         rollup_store,
         mayo,
         cmd_tx,
+        routing_table,
         membership_table,
         token_store,
         thinks_leader,

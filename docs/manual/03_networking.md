@@ -439,6 +439,16 @@ If the council has had no leader for 60 seconds, a node routes only to
 instances it runs itself and answers 503 for a route with none ([When the
 council has no leader](#when-the-council-has-no-leader)).
 
+A node that has just started, or just joined the cluster, serves ingress
+before the cluster's routes reach it, which usually takes a second or two.
+Until they do, a host it has no route for gets 503 with `Retry-After: 1`,
+not 404: the app may well exist, and this node hasn't heard of it yet. A
+client or load balancer that retries, or tries another node, gets through.
+Hosts served by apps on the node itself answer as soon as those apps are up.
+Once the first routes arrive, a host no app serves gets 404 as usual. A
+standalone node (no cluster) has all its routes from the start and never
+waits.
+
 The ingress reads up to the first MiB of a request body before it contacts
 your app. A body that ends within that MiB is held whole, so the ingress can
 retry another instance if the first one can't be reached, and it picks that
