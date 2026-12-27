@@ -1633,6 +1633,16 @@ decision after it says which. If the pass has already sorted them, as when a
 drain starts again, it says `1 replica to move, 1 replica with no node to
 move to`.
 
+`relish apps` reads the same shortfall from `desired.unschedulable`, and at
+first printed it the way it prints any short app: `pin-web (namespace
+default) is unschedulable: placed 0 of 2 replicas`, while both replicas ran
+and served on the draining node (#3238). The words were true of the
+replacements and read as an outage. So the desired-apps evidence carries the
+drain's waiting replicas, computed by the same `waiting_for_a_node`, and when
+they make up the whole shortfall and at least as many replicas run, the line
+says `waits on a drain: its replacements can't be placed (0 of 2)`, with the
+labels. An app with nothing running is still unschedulable: then it is down.
+
 "The first time" is per replica, not per reason. If the scheduler's verdict
 changes while the replica waits (no room, then no label), that's the same
 wait and nothing more is said. A replica that starts moving and then waits
@@ -3120,6 +3130,19 @@ a way to lose or leak the very data the move exists to keep:
   catches any new way to ask for a move that forgets to say), and the
   source checks again. Development clusters opt in with
   `[security] allow_insecure_volume_transfer`.
+- **And who is answering?** The target was the mirror image of that
+  check, and a later review found it missing. It dialled the source with
+  the node's shared client, which checks only that the server's leaf was
+  signed by the cluster CA. Any node of the cluster, answering at the
+  source's address (or at an address a poisoned gossip entry put there),
+  could have fed the target a volume. Now `start_import` asks
+  `ClusterHttp::client_bound_to(source)` for a client whose verifier also
+  wants the source's node-id in the leaf (the PKI3 binding the Raft
+  transport already uses), and a test stands up a server with another
+  node's certificate at the source's address and checks that no request
+  ever reaches it (#3273). The bound client is built per import rather
+  than kept: it's for one node, and an import is rare enough that a fresh
+  TLS configuration costs nothing worth saving.
 - **A file can carry more than its bytes.** A setuid binary copied from a
   peer would run as its owner on this node, so the import clears the
   setuid and setgid bits.
@@ -3587,6 +3610,35 @@ seconds in all for a few kilobytes. The tour ends the step with `relish
 delete till`, so the next step's lost node has nothing on it that waits for
 its disk. Delete keeps the volume, as it always does, and `relish wtf`
 names it as a volume no app claims.
+
+### What `wtf` said about a move
+
+The 0.4.1 Wyse lab ran a cold move of a sized volume and asked `relish wtf`
+halfway through. It warned `app mv-sized runs 0 of 1 replicas`. True: a cold
+move stops the replica before it copies the volume. But nothing in the
+finding said so, and an operator who hadn't started the move would read an
+outage (#3214).
+
+`wtf` didn't know about moves at all. It now reads `GET /v1/moves` beside
+everything else it collects, the same list `relish move status` prints, and
+the `under-replicated` check asks whether moves in flight explain the
+shortfall. "In flight" means the source has been told to stop the replica
+(`source_told_to_stop`) and the move hasn't ended (`is_finished`): a move
+still `requested` leaves the replica running, so it explains nothing. When
+they cover the whole of it, the title names the first one and what it's
+doing, and the next step points at the move:
+
+```text
+app mv-sized/default runs 0 of 1 replicas: move m2 is copying its volume to wyse-2 (`relish move status m2`)
+```
+
+Covering the whole shortfall is the same rule the forced-drain cause learned
+from review: a move doesn't excuse a second replica that's crash-looping. We
+kept it a warning rather than an OK row. The app really is short, and a
+move that stops making progress is cancelled or held for recovery by the
+leader within its deadline, after which the plain warning is the right one. The moves are
+context, not a check of their own, so a credential that can't read them
+leaves the finding as it was and adds no UNKNOWN row.
 
 ### Loose ends from the review
 

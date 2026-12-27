@@ -123,6 +123,7 @@ mod status;
 mod status_snapshot;
 mod trace;
 mod volumes;
+mod writer_leases;
 
 use app_stop::{PendingStops, StopPurpose};
 pub use commands::{
@@ -1518,8 +1519,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .0,
             dns_faults_tx: tokio::sync::watch::channel(crate::onion::dns::DnsFaultState::default())
                 .0,
+            // Until the cluster's first view lands, a host this node has no
+            // route for may still be served elsewhere: answer 503, not 404
+            // (#3213).
             routing_table: std::sync::Arc::new(tokio::sync::RwLock::new(
-                crate::wrapper::routing::RoutingTable::new(),
+                crate::wrapper::routing::RoutingTable::awaiting_cluster_view(),
             )),
             ingress_configs: std::collections::HashMap::new(),
             cluster_ingress_configs: std::collections::HashMap::new(),
