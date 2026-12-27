@@ -928,8 +928,8 @@ relish move status
 ```
 
 A restore is a cold move whose source is an archive rather than a node, so
-`relish move status`, `relish drain status` and the timeline show it the way
-they show a move, with `archive` where a move names its source. The target
+`relish move status` and the timeline show it the way they show a move, with
+`archive` where a move names its source. The target
 downloads each volume's archive, checks it against its manifest's digest, and
 unpacks it into private staging beside the volume, made the way that node
 makes a volume: a Btrfs subvolume or a loop-mounted image gets the `size` the
