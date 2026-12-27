@@ -2535,4 +2535,7 @@ async fn a_workload_started_without_a_lease_refuses_one() {
         "{error}"
     );
     grill.kill(&id).await.unwrap();
+    // Its owner retires before the directory goes, or it writes into a
+    // removed one.
+    stopped(&grill, &id).await;
 }
