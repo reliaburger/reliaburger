@@ -71,7 +71,7 @@ pub enum CopyError {
     #[error("btrfs: {0}")]
     Btrfs(String),
     /// The stream was cut short, altered or padded.
-    #[error("the stream was refused: {0}")]
+    #[error(transparent)]
     Stream(#[from] super::frame::FrameError),
     /// Reading or writing failed.
     #[error(transparent)]

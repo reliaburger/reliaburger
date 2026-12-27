@@ -148,6 +148,11 @@ impl StandbyWorker {
         io_timeout: Duration,
     ) {
         super::node::record(links.node_name, orders);
+        // A node with no standby to serve or hold has nothing to do, and
+        // nothing to ask its agent.
+        if orders.is_empty() && self.copies.is_empty() && self.unreported.is_empty() {
+            return;
+        }
         let Some(volumes_dir) = self.volumes_dir(links).await else {
             return;
         };
