@@ -6265,6 +6265,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-grill-runc-tests-runc_a_setuid_binary_or_device_node_in_a_managed_volume_gives_nothing",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_a_setuid_binary_or_device_node_in_a_managed_volume_gives_nothing",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-grill-runc-tests-runc_capability_knobs_work_only_where_the_container_owns_the_check",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_capability_knobs_work_only_where_the_container_owns_the_check",
@@ -7181,6 +7192,17 @@
           "sources": [
             "tests/cluster_failover.rs"
           ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-cluster_failover-an_event_stream_on_a_follower_carries_every_survivors_events_after_a_leader_change",
+          "binary": "reliaburger::cluster_failover",
+          "test": "an_event_stream_on_a_follower_carries_every_survivors_events_after_a_leader_change",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs"
+          ]
         }
       ]
     },
@@ -7388,6 +7410,17 @@
           "id": "legacy-ci-reliaburger-owned_rootless-rootless_short_job_has_network_before_its_first_instruction",
           "binary": "reliaburger::owned_rootless",
           "test": "rootless_short_job_has_network_before_its_first_instruction",
+          "requires": [
+            "rootless-linux"
+          ],
+          "sources": [
+            "tests/owned_rootless.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-owned_rootless-rootless_managed_volume_mount_is_nosuid_and_nodev",
+          "binary": "reliaburger::owned_rootless",
+          "test": "rootless_managed_volume_mount_is_nosuid_and_nodev",
           "requires": [
             "rootless-linux"
           ],

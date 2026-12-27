@@ -175,6 +175,12 @@
   },
   {
     "source": "src/grill/runc.rs",
+    "function": "runc_a_setuid_binary_or_device_node_in_a_managed_volume_gives_nothing",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_a_setuid_binary_or_device_node_in_a_managed_volume_gives_nothing"
+  },
+  {
+    "source": "src/grill/runc.rs",
     "function": "runc_capability_knobs_work_only_where_the_container_owns_the_check",
     "binary": "reliaburger",
     "test": "grill::runc::tests::runc_capability_knobs_work_only_where_the_container_owns_the_check"
@@ -1633,6 +1639,12 @@
   },
   {
     "source": "tests/owned_rootless.rs",
+    "function": "rootless_managed_volume_mount_is_nosuid_and_nodev",
+    "binary": "reliaburger::owned_rootless",
+    "test": "rootless_managed_volume_mount_is_nosuid_and_nodev"
+  },
+  {
+    "source": "tests/owned_rootless.rs",
     "function": "rootless_port_and_launcher_survive_recovery_and_helper_replacement",
     "binary": "reliaburger::owned_rootless",
     "test": "rootless_port_and_launcher_survive_recovery_and_helper_replacement"
@@ -2746,6 +2758,12 @@
     "function": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss",
     "binary": "reliaburger::cluster_failover",
     "test": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "an_event_stream_on_a_follower_carries_every_survivors_events_after_a_leader_change",
+    "binary": "reliaburger::cluster_failover",
+    "test": "an_event_stream_on_a_follower_carries_every_survivors_events_after_a_leader_change"
   },
   {
     "source": "tests/process_recovery.rs",

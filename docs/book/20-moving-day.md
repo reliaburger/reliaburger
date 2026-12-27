@@ -3107,6 +3107,19 @@ a way to lose or leak the very data the move exists to keep:
   catches any new way to ask for a move that forgets to say), and the
   source checks again. Development clusters opt in with
   `[security] allow_insecure_volume_transfer`.
+- **And who is answering?** The target was the mirror image of that
+  check, and a later review found it missing. It dialled the source with
+  the node's shared client, which checks only that the server's leaf was
+  signed by the cluster CA. Any node of the cluster, answering at the
+  source's address (or at an address a poisoned gossip entry put there),
+  could have fed the target a volume. Now `start_import` asks
+  `ClusterHttp::client_bound_to(source)` for a client whose verifier also
+  wants the source's node-id in the leaf (the PKI3 binding the Raft
+  transport already uses), and a test stands up a server with another
+  node's certificate at the source's address and checks that no request
+  ever reaches it (#3273). The bound client is built per import rather
+  than kept: it's for one node, and an import is rare enough that a fresh
+  TLS configuration costs nothing worth saving.
 - **A file can carry more than its bytes.** A setuid binary copied from a
   peer would run as its owner on this node, so the import clears the
   setuid and setgid bits.
