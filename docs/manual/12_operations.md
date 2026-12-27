@@ -952,6 +952,25 @@ volume's size. Each has to keep making progress:
   target's disk. The ten minutes the copy is measured over never include the
   hashing.
 
+While the volumes are carried, `relish move status m4` says which stage the
+move is in and how far it has got, and `relish drain status` says the same
+on the move's line:
+
+```text
+m4 default/db-0: node-1 -> node-3, in progress; the source still owns it
+  phase:        source-fenced
+  epoch:        3
+  requested by: alice
+  transfer:     the source is hashing the volumes: 5.0 GiB and 340 entries read; last grew 20s ago
+  unresolved:   waiting for node-3 to copy the volumes from node-1
+```
+
+The counts are the leader's, written to the move's record every half minute
+while they grow, so they can be that far behind. "Last grew" is the one to
+watch: a figure that keeps climbing is a move at work, and one that hasn't
+grown for minutes is the stall the leader ends at ten. `-o json` has the
+same in the record's `transfer`.
+
 A stall at any other point of the transfer (the target never asked for the
 volume, or stopped writing altogether) reads `it stayed source-fenced within
 10 minutes`. In every case the replica starts again on its source, and you

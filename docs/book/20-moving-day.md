@@ -3860,6 +3860,67 @@ stays under the floor by both counts and is still cancelled at its first
 whole window. A unit test on the import checks that every entry in a
 manifest is exactly one step that made an entry.
 
+**Saying what the leader knows (#3178).** The hashing fix gave the leader a
+good picture of a move: the source's bytes and entries, whether its
+manifests were built, when the counts last grew. It kept all of it in the
+watch, in its own memory. `relish move status` reads the council's record,
+and the record had one number about the transfer, `imported_bytes`, which
+moves only when the leader commits proof of pace. So for the hours a large
+volume hashed, the status said "waiting for activation" and showed nothing
+imported. You'd have been right to think it was stuck.
+
+There were two ways to fix it. The leader could answer `GET /v1/moves` from
+its watch, which costs no writes but needs the request forwarded to the
+leader, loses the story at every change of leader, and leaves `relish drain
+status` (computed from the council's state on whichever node you ask) as
+blind as before. Or the record could carry the numbers. We took the record,
+and the price is one Raft entry per moving replica every half minute.
+
+The note is its own struct and its own change:
+
+```rust
+pub enum TransferStage {
+    Hashing,
+    Hashed,
+    Copying,
+}
+
+pub struct Transfer {
+    pub stage: TransferStage,
+    pub bytes: u64,
+    pub entries: u64,
+    pub grew_at_unix_ms: u64,
+}
+```
+
+`TransferStage` derives `PartialOrd` and `Ord`, which for an enum orders the
+variants as they're written. That's the whole rule for "a note never goes
+back a stage": `next.stage > self.stage`. Rust doesn't let you compare two
+enums with `<` at all until you derive or write that trait, unlike C, where
+an enum is an integer whether you meant it to be or not.
+
+`MoveChange::Counted` carries a `Transfer`, and here's the part that took
+some thought: it doesn't move the record's clock. `Progress` and `Alive`
+move `changed_at`, and the cap on a move's time before activation reads it.
+They're only sent on proof that the transfer kept to the floor. A note is
+sent whenever the counts grew at all, so if it moved the clock, a trickle
+that grows a byte every five minutes would keep its move alive past the cap,
+which is the very hole the floor closed. Two changes that each touch one
+field keep the two meanings apart.
+
+The planner sends a note at once for a stage the record hasn't noted, and
+then only when the counts have grown and their growth is half a minute
+newer than the note. It checks last, after every cancel and every commit
+of proof, so a note never holds up a decision by a round. And the council
+takes one only if it follows the record's (`Transfer::followed_by`), so
+what people read only grows, whichever leader wrote it.
+
+`relish move status` prints it with how long ago the counts last grew,
+which is the number to watch: it's the stall clock, seen from outside.
+`Shown`, the type that prints one move, became `Shown(record, now)`, with
+`#[serde(skip)]` on the second field, so the JSON is still the record alone
+and the test can pass a fixed "now" instead of reading the clock.
+
 ### Moves in the timeline
 
 `relish move status` tells you where a move stands. It can't tell you, an

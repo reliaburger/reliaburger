@@ -26,6 +26,7 @@ Not released yet: this is what the train carries.
 
 ### Changed
 
+- `relish move status` says how far a cold move's volumes are while the source hashes them and while the target copies them: the stage, the bytes and entries, and how long ago they last grew, instead of "waiting for activation". `relish drain status` adds the same to a cold move's line, and `GET /v1/moves` has it as each record's `transfer` ([#3178](https://github.com/reliaburger/reliaburger/issues/3178)).
 - The timeline's drain start counts the replicas it found as `N replicas to move or wait`: it's written before the scheduler has said which of them no other node can take, and the `placement.drain_waiting` decision after it names those ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
 
 ### Fixed

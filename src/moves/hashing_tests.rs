@@ -434,7 +434,13 @@ async fn a_source_reports_its_hashing_while_the_target_waits() {
     .expect("the source never reported its hashing");
     assert!(hashing.0 < total && !hashing.2, "{hashing:?}");
     cluster.round().await;
-    assert_eq!(cluster.the_move().await.phase, MovePhase::SourceFenced);
+    let moving = cluster.the_move().await;
+    assert_eq!(moving.phase, MovePhase::SourceFenced);
+    // #3178: the leader notes the hashing in the record, so `relish move
+    // status` can say how far it is.
+    let noted = moving.transfer.expect("the leader notes the hashing");
+    assert_eq!(noted.stage, crate::moves::TransferStage::Hashing);
+    assert!(noted.bytes > 0 && noted.bytes < total, "{noted:?}");
     assert!(
         cluster
             .council

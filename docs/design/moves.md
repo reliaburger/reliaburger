@@ -360,7 +360,27 @@ that starts `d` minutes of the floor behind, and a copy at `r` times the
 floor is first committed `d × r / (r − 1)` minutes after it. Past thirty,
 the cap cancels the move: with the ten minutes a stall allows before the
 first byte, that is a copy under about one and a half times the floor.
-Until that first commit, `relish move status` shows no imported bytes.
+(`relish move status` doesn't wait for that commit to show the copy: the
+note below has it.)
+
+What people read is a separate note (#3178). The leader's decisions read
+its own watch, and the record's `imported_bytes` moves only on proof of
+pace, so neither said anything while a source hashed: `relish move status`
+read "waiting for activation" for hours. Now the leader writes
+`MoveChange::Counted` with a `Transfer`: the stage (`hashing`, `hashed`,
+`copying`), the bytes and entries, and when its watch last saw them grow.
+It writes one at once for a stage the record hasn't noted, then whenever
+the counts have grown and their growth is `TRANSFER_NOTE_MS` (half a
+minute) newer than the note, and after every decision, so a note never
+holds one up. The council takes a note only while the move is
+`source-fenced` at its epoch, and only one that follows the record's
+(`Transfer::followed_by`: a later stage, or the same stage further on), so
+what people read never goes back. A note doesn't move `changed_at`: only
+`Progress` and `Alive`, which carry proof of pace, may, or a note would
+keep a stalled move alive past the cap. The record over a leader's answer
+from its watch: it costs a Raft entry per moving replica every half minute,
+and in return every node can answer `GET /v1/moves` and the drain status,
+and a new leader doesn't start the story again.
 
 Each node checks, before the source stops anything, that it can carry the
 move (`MoveGuard::vet`, before `admit` in every pass): a source serves only

@@ -472,6 +472,7 @@ mod tests {
             changed_at_unix_ms: 242_500,
             imported_bytes: 0,
             imported_entries: 0,
+            transfer: None,
             reason: None,
             stopped_in: None,
         }

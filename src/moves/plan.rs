@@ -19,7 +19,7 @@
 use std::collections::BTreeSet;
 
 use super::node::MoveReport;
-use super::types::{MoveChange, MovePhase, MoveRecord};
+use super::types::{MoveChange, MovePhase, MoveRecord, Transfer};
 use crate::meat::NodeId;
 use crate::units::format_bytes;
 
@@ -34,6 +34,12 @@ pub const PREPARE_DEADLINE_MS: u64 = 10 * 60 * 1000;
 /// sit before activation) sees an import that keeps copying as alive, not
 /// stuck (#657 step 2 review round 2, R2S-1).
 pub const PROGRESS_COMMIT_MS: u64 = 5 * 60 * 1000;
+
+/// How much newer than the record's note a transfer's growth must be for
+/// the leader to note it again ([`MoveChange::Counted`]), in milliseconds:
+/// often enough that `relish move status` reads as live, rare enough that
+/// a drain of many replicas writes a handful of entries a minute (#3178).
+pub const TRANSFER_NOTE_MS: u64 = 30 * 1000;
 
 /// How much newer than the record's clock the end of a source's hashing
 /// must be for the leader to commit it ([`MoveChange::Alive`]), in
@@ -263,6 +269,9 @@ pub struct Context<'a> {
     /// The pace of the source's hashing of the move's volumes, once this
     /// leader has heard the source report it.
     pub hashing: Option<HashingPace>,
+    /// How far the move's volumes have got as this leader sees it: the
+    /// copy once it has started, the hashing before it.
+    pub transfer: Option<Transfer>,
 }
 
 /// The progress to commit for a move whose target is importing its volumes:
@@ -388,6 +397,35 @@ fn alive_due(record: &MoveRecord, context: &Context<'_>) -> Option<MoveChange> {
         id: record.id,
         epoch: record.epoch,
         at_unix_ms,
+    })
+}
+
+/// How far the transfer is, to note in the record for people (#3178): at
+/// once for a stage the record hasn't noted, and then when the counts have
+/// grown and their growth is [`TRANSFER_NOTE_MS`] newer than the note. Not
+/// once the copy is in: the move advances then.
+fn transfer_due(record: &MoveRecord, context: &Context<'_>) -> Option<MoveChange> {
+    if record.phase != MovePhase::SourceFenced || !record.carries_volumes {
+        return None;
+    }
+    let imported = context.reports.contains(&MoveReport::Imported {
+        id: record.id,
+        epoch: record.epoch,
+        node: record.target.clone(),
+    });
+    let seen = context.transfer.as_ref().filter(|_| !imported)?;
+    let due = match &record.transfer {
+        None => true,
+        Some(noted) if noted.stage != seen.stage => noted.followed_by(seen),
+        Some(noted) => {
+            noted.followed_by(seen)
+                && seen.grew_at_unix_ms >= noted.grew_at_unix_ms.saturating_add(TRANSFER_NOTE_MS)
+        }
+    };
+    due.then_some(MoveChange::Counted {
+        id: record.id,
+        epoch: record.epoch,
+        transfer: *seen,
     })
 }
 
@@ -535,6 +573,7 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
         {
             return Some(alive);
         }
+
         // A leader that keeps changing restarts `waited` each time; the
         // record's age, with a margin for skew, bounds it.
         let record_age = context
@@ -557,6 +596,10 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
                 "{why} within {} minutes",
                 PREPARE_DEADLINE_MS / 60_000
             )));
+        }
+        // Last: a note for people never holds up a decision.
+        if let Some(counted) = transfer_due(record, &context) {
+            return Some(counted);
         }
     } else {
         // After activation the replica is the target's. If a stop or a
@@ -655,7 +698,7 @@ mod tests {
     use super::*;
     use crate::meat::NodeId;
     use crate::meat::types::AppId;
-    use crate::moves::types::{MoveId, MoveMode, Replica};
+    use crate::moves::types::{MoveId, MoveMode, Replica, TransferStage};
 
     fn record(phase: MovePhase) -> MoveRecord {
         MoveRecord {
@@ -678,6 +721,7 @@ mod tests {
             changed_at_unix_ms: 1_000,
             imported_bytes: 0,
             imported_entries: 0,
+            transfer: None,
             sized_volumes: false,
             reason: None,
             stopped_in: None,
@@ -695,6 +739,7 @@ mod tests {
             now_unix_ms: now,
             import: None,
             hashing: None,
+            transfer: None,
         }
     }
 
@@ -715,9 +760,10 @@ mod tests {
             MoveChange::Cancel { .. } => Some(MovePhase::Cancelled),
             MoveChange::RecoveryRequired { .. } => Some(MovePhase::RecoveryRequired),
             MoveChange::Resolve { .. } => Some(MovePhase::Released),
-            MoveChange::Request { .. } | MoveChange::Progress { .. } | MoveChange::Alive { .. } => {
-                None
-            }
+            MoveChange::Request { .. }
+            | MoveChange::Progress { .. }
+            | MoveChange::Alive { .. }
+            | MoveChange::Counted { .. } => None,
         }
     }
 
@@ -826,6 +872,80 @@ mod tests {
         moving.carries_volumes = true;
         moving.volumes = vec!["/data".into()];
         moving
+    }
+
+    fn seen(stage: TransferStage, bytes: u64, entries: u64, grew_at: u64) -> Transfer {
+        Transfer {
+            stage,
+            bytes,
+            entries,
+            grew_at_unix_ms: grew_at,
+        }
+    }
+
+    /// #3178: the leader notes how far a move's transfer is in the record,
+    /// so `relish move status` can say: at once for a stage it hasn't
+    /// noted, then when the counts grew and the growth is half a minute
+    /// newer than the note. Never once the copy is in.
+    #[test]
+    fn the_leader_notes_the_transfer_at_once_and_then_every_half_minute() {
+        use crate::moves::TransferStage::{Copying, Hashed, Hashing};
+        let mut moving = carrying(MovePhase::SourceFenced);
+        let none = BTreeSet::new();
+        let sees = |transfer: Transfer| Context {
+            transfer: Some(transfer),
+            ..context(&none, 200_000)
+        };
+        let noted = |change: Option<MoveChange>| match change {
+            Some(MoveChange::Counted { transfer, .. }) => Some(transfer),
+            other => panic!("{other:?}"),
+        };
+        let first = seen(Hashing, 1 << 30, 10, 100_000);
+        assert_eq!(noted(next(&moving, sees(first))), Some(first));
+        moving.transfer = Some(first);
+        assert_eq!(
+            next(&moving, sees(seen(Hashing, 2 << 30, 20, 129_999))),
+            None,
+            "grown, but under half a minute after the note"
+        );
+        assert_eq!(
+            next(&moving, sees(seen(Hashing, 1 << 30, 10, 190_000))),
+            None,
+            "not grown"
+        );
+        let later = seen(Hashing, 2 << 30, 20, 130_000);
+        assert_eq!(noted(next(&moving, sees(later))), Some(later));
+        moving.transfer = Some(later);
+        let built = seen(Hashed, 2 << 30, 20, 131_000);
+        assert_eq!(
+            noted(next(&moving, sees(built))),
+            Some(built),
+            "a new stage at once"
+        );
+        moving.transfer = Some(built);
+        let in_copy = seen(Copying, 4096, 1, 140_000);
+        let imported = BTreeSet::from([MoveReport::Imported {
+            id: MoveId(1),
+            epoch: 4,
+            node: B.clone(),
+        }]);
+        assert_eq!(
+            to(next(
+                &moving,
+                Context {
+                    transfer: Some(in_copy),
+                    ..context(&imported, 200_000)
+                }
+            )),
+            Some(MovePhase::StateReady),
+            "a copy that's in advances instead"
+        );
+        let bare = record(MovePhase::SourceFenced);
+        assert_eq!(
+            to(next(&bare, sees(seen(Hashing, 1, 1, 100_000)))),
+            Some(MovePhase::StateReady),
+            "a move with no volume has nothing to note"
+        );
     }
 
     /// #3138: a few bytes every few minutes used to keep a move alive for

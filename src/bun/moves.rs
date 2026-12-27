@@ -26,6 +26,7 @@ use crate::meat::NodeId;
 use crate::moves::node::MoveReport;
 use crate::moves::plan::{self, Course, HashingPace, ImportPace, NodeHealth};
 use crate::moves::{MoveId, MovePhase, MoveRecord};
+use crate::moves::{Transfer, TransferStage};
 use crate::mustard::membership::MembershipSnapshot;
 use crate::mustard::state::NodeState;
 
@@ -307,6 +308,26 @@ impl Watch {
         })
     }
 
+    /// How far the volumes of `id` have got as this leader has followed
+    /// them (#3178): the copy once a byte or entry of it is in, the hashing
+    /// before that, with when the counts last grew, at `now`, which is
+    /// `now_unix_ms` by the wall clock. `None` before the leader has heard
+    /// of either.
+    pub fn transfer(&self, id: MoveId, now: Instant, now_unix_ms: u64) -> Option<Transfer> {
+        let (stage, pace) = match (self.imports.get(&id), self.hashes.get(&id)) {
+            (Some(import), _) => (TransferStage::Copying, import),
+            (None, Some(hashing)) if hashing.done => (TransferStage::Hashed, &hashing.pace),
+            (None, Some(hashing)) => (TransferStage::Hashing, &hashing.pace),
+            (None, None) => return None,
+        };
+        Some(Transfer {
+            stage,
+            bytes: pace.seen.bytes,
+            entries: pace.seen.entries,
+            grew_at_unix_ms: now_unix_ms.saturating_sub(ms_since(pace.grew_at, now)),
+        })
+    }
+
     /// Take in what the targets say they have imported and the sources say
     /// they have hashed. Only a move whose volumes are copying listens: a
     /// node that kept reporting growth in any other phase would otherwise
@@ -549,6 +570,7 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
         }
     }
     let health = |node: &NodeId| health_of.get(node).copied().unwrap_or(NodeHealth::Up);
+    let unix_now = now_unix_ms();
     let changes: Vec<_> = {
         let mut reports = council.move_reports().lock().await;
         prune_reports(&mut reports, &records);
@@ -569,9 +591,10 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
                         source: health(&record.source),
                         target: health(&record.target),
                         waited_ms,
-                        now_unix_ms: now_unix_ms(),
+                        now_unix_ms: unix_now,
                         import: clocks.pace(record.id),
                         hashing: clocks.hashing(record.id, now),
+                        transfer: clocks.transfer(record.id, now, unix_now),
                     },
                 )
             })
@@ -608,6 +631,10 @@ fn describe(change: &crate::moves::MoveChange) -> String {
         MoveChange::Alive { id, .. } => {
             format!("{id} is alive: its source's hashing kept to the floor, or has ended")
         }
+        MoveChange::Counted { id, transfer, .. } => format!(
+            "{id}: {:?}, {} bytes and {} entries",
+            transfer.stage, transfer.bytes, transfer.entries
+        ),
         MoveChange::Cancel { id, reason, .. } => format!("{id} cancelled: {reason}"),
         MoveChange::RecoveryRequired { id, reason, .. } => {
             format!("{id} needs recovery: {reason}")
@@ -643,6 +670,7 @@ mod tests {
             changed_at_unix_ms: 1,
             imported_bytes: 0,
             imported_entries: 0,
+            transfer: None,
             sized_volumes: false,
             reason: None,
             stopped_in: None,
@@ -794,6 +822,9 @@ mod tests {
                 now_unix_ms: unix_ms,
                 import: clocks.pace(moving.id),
                 hashing: clocks.hashing(moving.id, now),
+                // What the leader notes for people has its own tests; these
+                // are about the pace, and would see a note every round.
+                transfer: None,
             },
         )
     }
@@ -1779,6 +1810,46 @@ mod tests {
             proptest::prop_assert!(reason.contains("under the floor of 64 KiB or one entry a second"), "{}", reason);
             proptest::prop_assert_eq!(record.changed_at_unix_ms, 1);
         }
+    }
+
+    /// #3178: what the leader notes for people comes from its watch: the
+    /// hashing, its end, then the copy, each with when it last grew.
+    #[test]
+    fn the_watch_says_how_far_the_transfer_is_and_when_it_last_grew() {
+        let mut clocks = Watch::default();
+        let start = Instant::now();
+        let phase = MovePhase::SourceFenced;
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let unix = |secs: u64| 1_000_000 + secs * 1000;
+        assert_eq!(clocks.transfer(MoveId(1), at(0), unix(0)), None);
+        clocks.hashed(MoveId(1), phase, 1 << 30, 10, false, at(0));
+        clocks.hashed(MoveId(1), phase, 1 << 30, 10, false, at(20));
+        let noted = |clocks: &Watch, secs| clocks.transfer(MoveId(1), at(secs), unix(secs));
+        assert_eq!(
+            noted(&clocks, 30),
+            Some(Transfer {
+                stage: TransferStage::Hashing,
+                bytes: 1 << 30,
+                entries: 10,
+                grew_at_unix_ms: unix(0),
+            }),
+            "it last grew at its first sight"
+        );
+        clocks.hashed(MoveId(1), phase, 2 << 30, 20, true, at(40));
+        assert_eq!(
+            noted(&clocks, 45).map(|transfer| (transfer.stage, transfer.grew_at_unix_ms)),
+            Some((TransferStage::Hashed, unix(40)))
+        );
+        clocks.progressed(MoveId(1), phase, 0, 3, at(50));
+        assert_eq!(
+            noted(&clocks, 50),
+            Some(Transfer {
+                stage: TransferStage::Copying,
+                bytes: 0,
+                entries: 3,
+                grew_at_unix_ms: unix(50),
+            })
+        );
     }
 
     #[test]

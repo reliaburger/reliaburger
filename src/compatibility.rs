@@ -620,6 +620,9 @@ pub struct Compatibility {
 /// `entries` (protocol), and `MoveChange::Progress` a required `entries`
 /// and `MoveRecord` `imported_entries` (state). All under this release's
 /// bump.
+/// A transfer note for people (#3178): `MoveChange::Counted` and
+/// `MoveRecord::transfer` (state), and `ColdMoveWorkload::transfer` in the
+/// relayed `GET /v1/nodes/{node}/drain` (protocol). Under the same bump.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
