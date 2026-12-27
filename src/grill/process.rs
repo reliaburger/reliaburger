@@ -800,6 +800,16 @@ impl super::Grill for ProcessGrill {
         if let Err(problem) = check {
             return Err(refused(problem));
         }
+        // Without a durable owner nothing outlives Bun to enforce a writer
+        // lease (#2114), so an app with a standby can't run here.
+        if spec.writer_lease && self.control.is_none() {
+            return Err(GrillError::StartFailed {
+                instance: instance.clone(),
+                reason: "an app with a standby needs a workload owner to enforce its writer \
+                         lease, and this runtime has none"
+                    .into(),
+            });
+        }
         if let Some(control) = &self.control {
             return control.prepare(instance, spec).await.map_err(|error| {
                 GrillError::StartFailed {
@@ -1045,6 +1055,40 @@ impl super::Grill for ProcessGrill {
         entry.log_stem = log_stem;
         entry.state = ContainerState::Running;
         Ok(())
+    }
+
+    async fn renew_writer_lease(
+        &self,
+        instance: &InstanceId,
+        lease: crate::moves::writer_lease::WriterLease,
+    ) -> Result<u64, GrillError> {
+        let failure = |reason: String| GrillError::WriterLease {
+            instance: instance.clone(),
+            reason,
+        };
+        let control = self
+            .control
+            .as_ref()
+            .ok_or_else(|| failure("this runtime has no workload owner".into()))?;
+        control
+            .renew_writer_lease(instance, lease)
+            .await
+            .map_err(|error| failure(error.to_string()))
+    }
+
+    async fn revoke_writer_lease(&self, instance: &InstanceId) -> Result<(), GrillError> {
+        let failure = |reason: String| GrillError::WriterLease {
+            instance: instance.clone(),
+            reason,
+        };
+        let control = self
+            .control
+            .as_ref()
+            .ok_or_else(|| failure("this runtime has no workload owner".into()))?;
+        control
+            .revoke_writer_lease(instance)
+            .await
+            .map_err(|error| failure(error.to_string()))
     }
 
     async fn stop(&self, instance: &InstanceId) -> Result<(), GrillError> {
@@ -1782,6 +1826,7 @@ pub(crate) mod tests {
             reusable_executor: false,
             host_process: true,
             initialiser: false,
+            writer_lease: false,
             port_mapping: None,
             stop: None,
             root: OciRoot {

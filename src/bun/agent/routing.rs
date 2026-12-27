@@ -741,6 +741,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         crate::onion::service_map::ServiceMap::from_snapshot(&entries)
             .map_err(|error| BunError::ClusterPublication(error.to_string()))?;
         if self.cluster_catalog == catalog && self.cluster_ingress_configs == cluster_ingress {
+            // An empty cluster's first catalogue changes nothing, but it is
+            // still the first view: a miss is a real 404 from now on (#3213).
+            if self.cluster_catalog_generation.is_none() {
+                self.routing_table.write().await.cluster_view_loaded();
+            }
             // Even an identical catalogue can advance after an intermediate
             // publication. Delayed replies must not regress that confirmation.
             self.cluster_catalog_generation = Some(generation);

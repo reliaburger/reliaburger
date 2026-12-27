@@ -186,6 +186,18 @@
     "test": "grill::runc::tests::runc_sysctl_and_device_knobs_take_effect_inside_the_container"
   },
   {
+    "source": "src/grill/runc.rs",
+    "function": "runc_container_under_a_writer_lease_stops_before_it_runs_out_without_bun",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_container_under_a_writer_lease_stops_before_it_runs_out_without_bun"
+  },
+  {
+    "source": "src/grill/runc.rs",
+    "function": "runc_container_that_ignores_its_stop_is_killed_before_its_lease_runs_out",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_container_that_ignores_its_stop_is_killed_before_its_lease_runs_out"
+  },
+  {
     "source": "src/grill/snapshot.rs",
     "function": "btrfs_snapshot_restore_recovers_corrupted_data",
     "binary": "reliaburger",
@@ -1978,6 +1990,12 @@
     "function": "ingress_reaches_nodes_without_local_replicas",
     "binary": "reliaburger::placement",
     "test": "ingress_reaches_nodes_without_local_replicas"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_joining_node_answers_503_not_404_until_its_routes_arrive",
+    "binary": "reliaburger::placement",
+    "test": "a_joining_node_answers_503_not_404_until_its_routes_arrive"
   },
   {
     "source": "tests/placement.rs",

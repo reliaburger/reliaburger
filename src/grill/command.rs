@@ -126,6 +126,21 @@ impl OwnedCommands {
         arguments: &[String],
         environment: &BTreeMap<String, String>,
     ) -> Result<CommandId, CommandError> {
+        self.prepare_leased(program, arguments, environment, false)
+            .await
+    }
+
+    /// [`prepare`](Self::prepare), for a command whose owner must run it
+    /// under a writer lease when `writer_lease` (#2114): a runc launcher of
+    /// a standby-protected workload. Its owner then refuses to start it
+    /// without a lease, whoever starts it.
+    pub async fn prepare_leased(
+        &self,
+        program: &Path,
+        arguments: &[String],
+        environment: &BTreeMap<String, String>,
+        writer_lease: bool,
+    ) -> Result<CommandId, CommandError> {
         let program = program
             .to_str()
             .filter(|value| !value.is_empty())
@@ -149,6 +164,7 @@ impl OwnedCommands {
             reusable_executor: false,
             host_process: false,
             initialiser: false,
+            writer_lease,
             root: OciRoot {
                 path: "/".into(),
                 readonly: false,
@@ -217,8 +233,32 @@ impl OwnedCommands {
 
     /// Activate the prepared generation through its independent owner.
     pub async fn start(&self, id: &CommandId) -> Result<(), CommandError> {
-        self.control.start(&id.0).await?;
+        self.start_leased(id, None).await
+    }
+
+    /// Activate the prepared generation under a writer lease that runs out
+    /// as `writer_lease` says, when it's `Some` (#2114).
+    pub async fn start_leased(
+        &self,
+        id: &CommandId,
+        writer_lease: Option<crate::moves::writer_lease::WriterLease>,
+    ) -> Result<(), CommandError> {
+        self.control.start_leased(&id.0, writer_lease).await?;
         Ok(())
+    }
+
+    /// Extend a running command's writer lease (#2114).
+    pub async fn renew_writer_lease(
+        &self,
+        id: &CommandId,
+        lease: crate::moves::writer_lease::WriterLease,
+    ) -> Result<u64, CommandError> {
+        Ok(self.control.renew_writer_lease(&id.0, lease).await?)
+    }
+
+    /// End a running command's writer lease now (#2114).
+    pub async fn revoke_writer_lease(&self, id: &CommandId) -> Result<(), CommandError> {
+        Ok(self.control.revoke_writer_lease(&id.0).await?)
     }
 
     /// Cancel an attempt that was prepared but whose owner never started,

@@ -48,13 +48,13 @@ pub(super) async fn authorise_node(
                 Ok(identity) if identity == node_id => Ok(()),
                 _ => Err(refuse(
                     StatusCode::FORBIDDEN,
-                    "address renewal does not match the TLS identity",
+                    "a node's request does not match its TLS node certificate",
                 )),
             }
         }
         None if state.cluster_http.scheme() == "https" => Err(refuse(
             StatusCode::FORBIDDEN,
-            "address renewals require a TLS node certificate",
+            "node-to-leader requests require a TLS node certificate",
         )),
         None => Ok(()),
     }
