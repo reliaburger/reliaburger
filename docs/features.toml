@@ -739,7 +739,7 @@ status = "planned"
 milestone = "0.4.2"
 summary = "`[app.x.standby] max_loss = \"5m\"`: a second node keeps a copy of a one-replica app's managed volumes, no older than the window the app states, and the app fails over onto it when its node dies."
 restrictions = "In progress on the 0.4.2 train: the leader places and records the standby, and nothing is copied yet. Btrfs volumes only, one replica, no host paths; asynchronous copies, so a failover loses up to `max_loss`. The failure-domain preference waits for #631."
-issues = [2114]
+issues = [2114, 631]
 docs = ["docs/manual/11_images-and-volumes.md#standby-copies"]
 evidence = "Not shipped. On the 0.4.2 train the spec, its refusals, the council record and the leader's placement are unit- and property-tested, with `make test-cluster` and `make test-linux` passing; nothing copies or fails over yet."
 
