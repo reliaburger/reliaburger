@@ -41,32 +41,12 @@ pub(super) async fn reconnect_logs(
                 {
                     return;
                 }
-                loop {
-                    tokio::select! {
-                        _ = cancel.cancelled() => return,
-                        frame = socket.next() => match frame {
-                            Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
-                                if tx.send(log_stream_item(&app, &text)).await.is_err() {
-                                    return;
-                                }
-                            }
-                            Some(Ok(_)) => {}
-                            Some(Err(error)) => {
-                                let _ = tx.send(StreamItem::StreamDown {
-                                    what: StreamKind::Logs,
-                                    error: error.to_string(),
-                                }).await;
-                                break;
-                            }
-                            None => {
-                                let _ = tx.send(StreamItem::StreamDown {
-                                    what: StreamKind::Logs,
-                                    error: "connection closed".to_string(),
-                                }).await;
-                                break;
-                            }
-                        }
-                    }
+                let follow = SocketFollow {
+                    keep_alive: FOLLOW_KEEP_ALIVE,
+                    idle: FOLLOW_IDLE,
+                };
+                if !read_logs(&follow, &mut socket, &app, &tx, &cancel).await {
+                    return;
                 }
             }
             Err(error) => {
@@ -86,6 +66,24 @@ pub(super) async fn reconnect_logs(
             return;
         }
     }
+}
+
+/// Pass one log socket's lines to `tx`; see [`SocketFollow::read`].
+async fn read_logs<S>(
+    follow: &SocketFollow,
+    socket: &mut tokio_tungstenite::WebSocketStream<S>,
+    app: &str,
+    tx: &mpsc::Sender<StreamItem>,
+    cancel: &CancellationToken,
+) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    follow
+        .read(socket, StreamKind::Logs, tx, cancel, |text| {
+            log_stream_item(app, text)
+        })
+        .await
 }
 
 /// Turn one WebSocket text frame into what the reducer shows.
@@ -126,11 +124,11 @@ pub(super) async fn reconnect_events(
                 {
                     return;
                 }
-                let follow = EventFollow {
+                let follow = SocketFollow {
                     keep_alive: FOLLOW_KEEP_ALIVE,
                     idle: FOLLOW_IDLE,
                 };
-                if !follow.read(&mut socket, &tx, &cancel).await {
+                if !read_events(&follow, &mut socket, &tx, &cancel).await {
                     return;
                 }
             }
@@ -153,30 +151,38 @@ pub(super) async fn reconnect_events(
     }
 }
 
-/// How the TUI reads one event WebSocket.
-struct EventFollow {
+/// How the TUI reads one of its WebSockets.
+struct SocketFollow {
     /// How often to ping the node.
     keep_alive: std::time::Duration,
     /// How long the socket may stay silent before it counts as dead.
     idle: std::time::Duration,
 }
 
-impl EventFollow {
-    /// Pass the socket's events to `tx` until it ends, which is reported as
-    /// a [`StreamItem::StreamDown`]. `false` when the caller should stop
-    /// altogether: cancelled, or nobody's listening.
+impl SocketFollow {
+    /// Pass what `on_text` makes of each text frame to `tx` until the socket
+    /// ends, which is reported as a [`StreamItem::StreamDown`] of `kind`.
+    /// `false` when the caller should stop altogether: cancelled, or
+    /// nobody's listening.
     async fn read<S>(
         &self,
         socket: &mut tokio_tungstenite::WebSocketStream<S>,
+        kind: StreamKind,
         tx: &mpsc::Sender<StreamItem>,
         cancel: &CancellationToken,
+        mut on_text: impl FnMut(&str) -> StreamItem,
     ) -> bool
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        // The node's WebSocket sends nothing while the cluster is quiet, so
-        // the TUI pings it: a live node answers with a pong, and anything
-        // that arrives, pong or event, resets the bound.
+        let down = |error: String| async move {
+            tx.send(StreamItem::StreamDown { what: kind, error })
+                .await
+                .is_ok()
+        };
+        // The node's WebSockets send nothing while nothing happens, so the
+        // TUI pings: a live node answers with a pong, and anything that
+        // arrives, pong or text, resets the bound.
         let mut ping = tokio::time::interval_at(
             tokio::time::Instant::now() + self.keep_alive,
             self.keep_alive,
@@ -191,48 +197,54 @@ impl EventFollow {
                             "silent for {}s, not even a pong; reconnecting",
                             self.idle.as_secs_f64()
                         );
-                        return down(tx, error).await;
+                        return down(error).await;
                     }
                     let ping = tokio_tungstenite::tungstenite::Message::Ping(Vec::new().into());
                     if let Err(error) = futures_util::SinkExt::send(socket, ping).await {
-                        return down(tx, error.to_string()).await;
+                        return down(error.to_string()).await;
                     }
                 }
                 frame = socket.next() => match frame.inspect(|_| heard = tokio::time::Instant::now()) {
-                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(json))) => {
-                        match serde_json::from_str::<ClusterEvent>(&json) {
-                            Ok(event) => {
-                                if tx.send(StreamItem::Event(event)).await.is_err() {
-                                    return false;
-                                }
-                            }
-                            Err(error) => {
-                                let _ = tx.send(StreamItem::StreamDown {
-                                    what: StreamKind::Events,
-                                    error: error.to_string(),
-                                }).await;
-                            }
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                        if tx.send(on_text(&text)).await.is_err() {
+                            return false;
                         }
                     }
                     Some(Ok(_)) => {}
-                    Some(Err(error)) => {
-                        return down(tx, error.to_string()).await;
-                    }
-                    None => return down(tx, "connection closed".to_string()).await,
+                    Some(Err(error)) => return down(error.to_string()).await,
+                    None => return down("connection closed".to_string()).await,
                 }
             }
         }
     }
 }
 
-/// Report the event stream down; `false` when nobody's listening.
-async fn down(tx: &mpsc::Sender<StreamItem>, error: String) -> bool {
-    tx.send(StreamItem::StreamDown {
-        what: StreamKind::Events,
-        error,
-    })
-    .await
-    .is_ok()
+/// Pass one event socket's events to `tx`; see [`SocketFollow::read`]. A
+/// frame that isn't an event is reported, and the socket kept.
+async fn read_events<S>(
+    follow: &SocketFollow,
+    socket: &mut tokio_tungstenite::WebSocketStream<S>,
+    tx: &mpsc::Sender<StreamItem>,
+    cancel: &CancellationToken,
+) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    follow
+        .read(
+            socket,
+            StreamKind::Events,
+            tx,
+            cancel,
+            |json| match serde_json::from_str::<ClusterEvent>(json) {
+                Ok(event) => StreamItem::Event(event),
+                Err(error) => StreamItem::StreamDown {
+                    what: StreamKind::Events,
+                    error: error.to_string(),
+                },
+            },
+        )
+        .await
 }
 
 #[cfg(test)]
@@ -288,7 +300,7 @@ mod tests {
         socket
     }
 
-    const TEST_FOLLOW: EventFollow = EventFollow {
+    const TEST_FOLLOW: SocketFollow = SocketFollow {
         keep_alive: std::time::Duration::from_millis(100),
         idle: std::time::Duration::from_millis(400),
     };
@@ -310,7 +322,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let carry_on = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            TEST_FOLLOW.read(&mut socket, &tx, &cancel),
+            read_events(&TEST_FOLLOW, &mut socket, &tx, &cancel),
         )
         .await
         .expect("a silent socket must be given up");
@@ -338,7 +350,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let cancel = CancellationToken::new();
         let started = tokio::time::Instant::now();
-        TEST_FOLLOW.read(&mut socket, &tx, &cancel).await;
+        read_events(&TEST_FOLLOW, &mut socket, &tx, &cancel).await;
         assert!(
             started.elapsed() >= std::time::Duration::from_millis(1400),
             "gave up a live socket after {:?}",
@@ -349,6 +361,34 @@ mod tests {
                 assert!(!error.contains("silent"), "{error}")
             }
             other => panic!("expected the close reported, got {other:?}"),
+        }
+    }
+
+    /// #3220: the log view had the same hole as the events view. A log
+    /// socket silent past its bound is reported down, so the TUI reconnects.
+    #[tokio::test]
+    async fn a_silent_log_socket_is_reported_down() {
+        let address = websocket_server(|socket| async move {
+            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            drop(socket);
+        })
+        .await;
+        let mut socket = connect(address).await;
+        let (tx, mut rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let carry_on = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            read_logs(&TEST_FOLLOW, &mut socket, "web", &tx, &cancel),
+        )
+        .await
+        .expect("a silent log socket must be given up");
+        assert!(carry_on, "the TUI should reconnect, not stop");
+        match rx.try_recv() {
+            Ok(StreamItem::StreamDown {
+                what: StreamKind::Logs,
+                error,
+            }) => assert!(error.contains("silent"), "{error}"),
+            other => panic!("expected the log stream reported down, got {other:?}"),
         }
     }
 }

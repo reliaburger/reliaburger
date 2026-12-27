@@ -4291,11 +4291,16 @@ soak's own controller used to wait 600.
 
 `relish tui` had the same hole one level up. Its events view reads
 `/v1/ws/events`, a WebSocket, and the server sends nothing on it while the
-cluster is quiet, so silence proved nothing. WebSockets have their own
+cluster is quiet, so silence proved nothing. Its logs view, on
+`/v1/ws/logs`, had it too. WebSockets have their own
 keep-alive, though: a ping frame, which the other side must answer with a
 pong. axum answers pings for us as long as the session keeps reading, and it
 does. So the TUI pings every `FOLLOW_KEEP_ALIVE` and treats `FOLLOW_IDLE`
-without any frame, pongs included, as a dead socket. Both constants now live
+without any frame, pongs included, as a dead socket. One `SocketFollow::read`
+does it for both views; each passes a closure that turns a text frame into
+what its view shows (`impl FnMut(&str) -> StreamItem`, a parameter that
+takes any closure of that shape, which the compiler specialises per caller,
+like a generic, rather than calling through a pointer). Both constants now live
 in `bun::events`, beside the events they're about, so the server and the TUI
 can't drift apart.
 
