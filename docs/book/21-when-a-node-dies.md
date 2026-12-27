@@ -315,6 +315,27 @@ The leader's plan (`moves::plan::next`) changes in three places:
    home is up". So the leader now holds a running app's restore for up to
    two minutes (`RESTORE_HOME_GRACE_MS`, which a test keeps above the
    leader's `DOWN_AFTER`) before it believes the home is really back.
+
+   The clean-machine drill then timed it. Each restore from a dead home sat
+   in `requested` for 30.4 seconds before its target took it, while the
+   download, the check and the unpack together took two to four. The
+   homes had been dead for minutes. But the leader's clock for "dead for
+   30 seconds" only started when a move first named the node, so every
+   restore from a new dead home waited the whole delay again (#3310). The
+   fix moves the clock to where it belongs: every node, leader or not,
+   notes once a round which members gossip calls dead or left
+   (`Watch::watch_members`), and a node's 30 seconds start when gossip
+   first gave it up. A node gossip has never listed, as a recovered
+   council's lost machines aren't, counts from the node's first look at
+   its members. In Rust that's `self.watching_since.get_or_insert(now)`:
+   `Option::get_or_insert` fills an empty `Option` and leaves a full one
+   alone, so the first round sets it and later ones can't move it. The
+   clocks also outlive a change of leader now, since they're the node's
+   view of gossip, not of its lead. The drill's restore now leaves
+   `requested` in under two seconds: one pass of the target's reconcile
+   loop (every two seconds) and one leader round (every second). A
+   restore requested within 30 seconds of the home's death still waits
+   out the rest, as it should: that's the guard against a gossip blip.
 3. **A failed archive cancels with its code.** The target reports
    `RestoreFailed { code, reason }`, and the leader cancels the restore with
    `MoveChange::RestoreFailed`, which records the reader's code on the

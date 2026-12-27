@@ -10853,7 +10853,7 @@
       ],
       "boundaries": [
         "The archives are exported by the real snapshot export over a plain directory standing in for a Btrfs snapshot; group 1's Btrfs round trips cover the export of a real one.",
-        "Each archive reader failure is unit-tested by its code; the cluster test covers one restore with nothing going wrong."
+        "Each archive reader failure is unit-tested by its code; the cluster tests cover one restore with nothing going wrong, and one onto a node that joined after the home died a while before, which the target must take within seconds (#3310)."
       ],
       "cases": [
         {
@@ -10866,6 +10866,19 @@
           "sources": [
             "tests/placement.rs",
             "tests/support/cluster.rs"
+          ]
+        },
+        {
+          "id": "issue-3310-a_restore_from_a_home_dead_a_while_is_taken_by_a_fresh_node_within_seconds",
+          "binary": "reliaburger::placement",
+          "test": "a_restore_from_a_home_dead_a_while_is_taken_by_a_fresh_node_within_seconds",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs",
+            "src/bun/moves.rs"
           ]
         },
         {

@@ -1812,6 +1812,191 @@ async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
     }
 }
 
+/// #3310: the clean-machine drill's restores sat in `requested` for about
+/// 30 s before their target said it was ready, while the download, check
+/// and unpack took 2 to 4 s. The leader calls a node down once gossip has
+/// called it dead for 30 s, and it started that clock when a move first
+/// named the node, not when gossip first called it dead: so the first
+/// restore from a home that died long ago still waited the whole 30 s.
+///
+/// A volume app's home dies; a while later a fresh node joins, and the
+/// operator restores the app onto it, saying the home is powered off. The
+/// target takes the restore (`prepared`) within a few seconds, and the
+/// restore completes on the archive's data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_restore_from_a_home_dead_a_while_is_taken_by_a_fresh_node_within_seconds() {
+    use reliaburger::moves::MovePhase;
+
+    let root = CancellationToken::new();
+    let ports = reserve_port_block_lease(4 * PORTS_PER_NODE);
+    let base = ports.base;
+    // Placements on a lost node stay put for the whole test: only the
+    // restore takes db off its dead home.
+    let setup = |zone: &str| NodeSetup {
+        labels: [("zone".to_string(), zone.to_string())].into(),
+        stale_node_grace: Some(Duration::from_secs(600)),
+        ..NodeSetup::default()
+    };
+    let home_token = root.child_token();
+    let n1 = start_node_with("f1", base, vec![], &root, None, setup("a")).await;
+    let n2 = start_node_with("f2", base + 4, vec![local(base)], &root, None, setup("a")).await;
+    // db is pinned to zone b, so f3 is its home.
+    let n3 = start_node_with(
+        "f3",
+        base + 8,
+        vec![local(base)],
+        &home_token,
+        None,
+        setup("b"),
+    )
+    .await;
+    let ready = wait_until(Duration::from_secs(30), || {
+        [&n1, &n2, &n3].iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let seal = std::sync::Arc::new(reliaburger::grill::archive::ArchiveSeal::new(
+        [7; 32],
+        "sha256:restore-pickup-test".into(),
+    ));
+    for node in ["f1", "f2", "f3", "f4"] {
+        reliaburger::moves::restore::set_archive_seal(node, Some(seal.clone()));
+    }
+    let db = r#"
+        [app.db]
+        image = "db:v1"
+        command = ["sleep", "600"]
+        [app.db.placement]
+        required = ["zone=b"]
+        [[app.db.volumes]]
+        path = "/data"
+    "#;
+    let home = apply_until_live(&n1, &[&n1, &n2, &n3], db, "db").await;
+    assert_eq!(home, ["f3"], "db is pinned to zone b");
+    let volume = volume_on("f3", "db");
+    let provisioned = wait_until(Duration::from_secs(45), || volume.is_dir()).await;
+    assert!(provisioned, "f3 never provisioned db's volume");
+    let store = tempfile::tempdir().unwrap();
+    let manifest = export_archive(
+        store.path(),
+        "f3",
+        &seal,
+        &[("rows", b"from the archive\n")],
+    )
+    .await;
+
+    // The home loses power. The council keeps its two other voters.
+    let started = std::time::Instant::now();
+    home_token.cancel();
+    if let Some(council) = &n3.handle.council {
+        council.shutdown().await.ok();
+    }
+    drop(n3);
+    for observer in [&n1, &n2] {
+        assert!(
+            wait_until_api_view_drops(observer, "f3", Duration::from_secs(60)).await,
+            "{} still lists f3 as live",
+            observer.name
+        );
+    }
+    let dead_at = tokio::time::Instant::now();
+    eprintln!(
+        "gossip gave f3 up {:.1} s after it lost power",
+        started.elapsed().as_secs_f64()
+    );
+    // A fresh machine joins in zone b, and the operator restores well over
+    // the leader's down delay after gossip gave the home up.
+    let n4 = start_node_with("f4", base + 12, vec![local(base)], &root, None, setup("b")).await;
+    let joined = wait_until(Duration::from_secs(30), || {
+        peer_state(&n1, "f4") == Some(reliaburger::mustard::state::NodeState::Alive)
+    })
+    .await;
+    assert!(joined, "f4 never joined");
+    tokio::time::sleep_until(
+        dead_at + reliaburger::bun::moves::DOWN_AFTER + Duration::from_secs(5),
+    )
+    .await;
+
+    let command = reliaburger::moves::RestoreCommand {
+        app: "db".into(),
+        namespace: "default".into(),
+        from: format!("file://{}", store.path().display()),
+        archives: vec![reliaburger::moves::RestoreChoice {
+            volume: "/data".into(),
+            manifest,
+        }],
+        to: Some("f4".into()),
+        node_is_off: Some("f3".into()),
+    };
+    let mut record = None;
+    for _ in 0..40 {
+        match n1.client.restore_request(&command).await {
+            Ok(accepted) => {
+                record = Some(accepted);
+                break;
+            }
+            // The new node's API address reaches the API's view a moment
+            // after gossip calls it alive.
+            Err(error) => eprintln!("restore not accepted yet: {error}"),
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let record = record.expect("restore accepted");
+    let requested = tokio::time::Instant::now();
+    let mut seen: Vec<(MovePhase, Duration)> = vec![(MovePhase::Requested, Duration::ZERO)];
+    let deadline = requested + Duration::from_secs(120);
+    loop {
+        let listing = n1.client.moves().await.expect("move listing");
+        let restored = listing.moves.iter().find(|m| m.id == record.id).cloned();
+        let phase = restored.as_ref().map(|m| m.phase);
+        if let Some(phase) = phase
+            && seen.last().map(|(last, _)| *last) != Some(phase)
+        {
+            seen.push((phase, requested.elapsed()));
+            eprintln!(
+                "restore: {phase} at +{:.1} s",
+                requested.elapsed().as_secs_f64()
+            );
+        }
+        if phase == Some(MovePhase::Completed) {
+            break;
+        }
+        assert!(
+            !matches!(
+                phase,
+                Some(MovePhase::Cancelled | MovePhase::RecoveryRequired | MovePhase::Released)
+            ),
+            "the restore failed: {restored:?}"
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the restore never completed: {restored:?}; phases {seen:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let prepared = seen
+        .iter()
+        .find(|(phase, _)| *phase != MovePhase::Requested)
+        .map(|(_, at)| *at)
+        .expect("the restore left requested");
+    assert!(
+        prepared < Duration::from_secs(6),
+        "the fresh target took {prepared:?} to take the restore; phases {seen:?}"
+    );
+    assert_eq!(
+        std::fs::read(volume_on("f4", "db").join("rows")).unwrap(),
+        b"from the archive\n"
+    );
+    root.cancel();
+    for n in [&n1, &n2, &n4] {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
 /// #657's exit test: drain a node running a journaling volume app with
 /// `--move-volumes`, and every write the app acknowledged is on the node it
 /// moved to, whole. The app appends one journal entry at a time to its

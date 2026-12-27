@@ -976,7 +976,10 @@ relish snapshot restore db --from s3://backups/volumes --to node-2 --node-is-off
 ```
 
 `--node-is-off` must name the app's home, and is refused for a node gossip
-still sees. The record keeps the statement (`restore.home_off`), and the
+still sees. The leader goes on once gossip has called the home dead for 30
+seconds, so a restore you start sooner than that after the home died waits
+out the rest in `requested`; after that, the target takes it within a couple
+of seconds. The record keeps the statement (`restore.home_off`), and the
 audit trail and the timeline name it. The restore then goes on without the
 home's fence and releases the dead home without a decommission; if the node
 comes back, it finds the app's home elsewhere and stops it. Either way, the
