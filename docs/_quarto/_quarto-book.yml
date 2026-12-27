@@ -32,6 +32,7 @@ book:
     - book/18-bending-without-forking.md
     - book/19-built-for-agents.md
     - book/20-moving-day.md
+    - book/21-when-a-node-dies.md
     - book/16-appendix-rust.md
 
 format:

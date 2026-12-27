@@ -9,8 +9,8 @@ fault windows:
   lets it, which is once every node trusts the new CA and holds a leaf
   from it;
 - the Workload CA, which can only be finalised once every leaf the old CA
-  signed has expired, an hour later (a final does that; a fast tier ends
-  first);
+  signed has expired, an hour later (a final does that; a fast tier
+  usually ends first, and finalises only while a read can still follow);
 - the workload JWT signing key (`relish identity rotate-signing-key`). The
   old key keeps verifying for 75 minutes, then the JWKS drops it and its
   tokens are refused (docs/manual/10_security.md, "Rotating the workload
@@ -79,6 +79,11 @@ BACKDATE = 300
 ISSUED_MARGIN = 30
 # The JWT overlap's edges: a node picks a rotation up within 5 s.
 JWT_GRACE = 30
+# A read this long after a finalise must no longer name the retiring CA:
+# the workloads have had time to pick the new bundle up. The harness only
+# finalises while a read that late can still follow (ROTATION_READ_AFTER in
+# sustained/features/rotation.sh, #3228).
+SETTLE_AFTER_FINALISE = 60
 # After a finalise, the mTLS pair is watched this much longer.
 SPAN_AFTER = 600
 # The fewest mTLS exchanges a rotation's span must show.
@@ -211,7 +216,7 @@ def take_nodecert(state, fields):
         if old:
             found.append(fail("node-ca", f"{node}'s API certificate {fields.get('serial')}, issued after the Node "
                                          f"CA rotation, comes from the retiring CA", node))
-    if "finalised" in ca and fields["at"] > ca["finalised"] + 60:
+    if "finalised" in ca and fields["at"] > ca["finalised"] + SETTLE_AFTER_FINALISE:
         moved = state.setdefault("node_moved", {})
         if old:
             bump(state, "node_after_on_old")
@@ -244,7 +249,7 @@ def take_workloadcert(state, fields):
         # Before the finalise, ca.pem holds the old Workload CA, the new one
         # and the root.
         bump(state, "workload_two_ca_bundles")
-    if "finalised" in ca and fields["at"] > ca["finalised"] + 60:
+    if "finalised" in ca and fields["at"] > ca["finalised"] + SETTLE_AFTER_FINALISE:
         if old or ca.get("old") in bundle:
             bump(state, "workload_after_on_old")
             found.append(fail("workload-ca", f"{where}: {'its certificate' if old else 'its ca.pem'} still "
