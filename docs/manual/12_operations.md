@@ -1476,15 +1476,37 @@ else, and only from that:
   jobs, tokens and the rest of the desired state;
 - the volumes' sealed archives (`[storage.snapshots] upload_url`), which hold
   the data;
-- the cluster's keys: the master key, which opens both, and one node's
-  identity, so that the first new machine can start as a member of the old
-  cluster. For a cluster `relish setup` built, both are in the bootstrap
-  directory its report told you to back up (the first node's identity is
-  under `identity/`). For one you built with `relish init`, keep the master
-  key file and node 1's `/etc/reliaburger/identity` directory off the
-  cluster, with the root CA backup. Without a node identity there's no way
-  yet to start the old cluster on new machines: a new one can only join a
-  running member.
+- the cluster's keys: the master key, which opens both, and the root CA
+  backup with its passphrase or age identity, kept apart from each other.
+  For a cluster `relish setup` built, the master key and the root backup are
+  in the bootstrap directory its report told you to back up, and the age
+  identity that opens the backup is under `~/.reliaburger/root-backup-keys/`.
+  For one you built with `relish init`, keep the master key file and the root
+  backup off the cluster.
+
+A new machine needs a node identity to start, and on a running cluster it
+gets one from a member with a join token. With every machine gone there's
+no member to ask, so you sign a *recovery identity* yourself, on your own
+machine, from the root CA backup:
+
+```sh
+relish council recovery-identity --root-backup root-ca-backup.age \
+  --node-id node-01 --out recovery-node-01.pem
+```
+
+It asks for the backup's passphrase (or takes `--passphrase-file`, or
+`--identity` for a backup sealed to an age key), and never talks to a
+cluster. The file it writes is a certificate the root signed for one node,
+and its key, valid for 24 hours (`--ttl`, up to `7d`). It isn't a node
+identity: no running cluster accepts it, because only the Node CA signs
+nodes, and the only command that takes it is `relish council recover
+--recovery-identity`. Recovery checks the restored cluster's root signed it,
+gives the machine a node certificate from the restored Node CA with a key
+made on the machine, revokes the recovery identity so it can't be used again,
+revokes the certificate any old machine of the same name held, and records
+the use in the node's audit log as `council.recovery-identity-used`, which
+`relish audit` and `relish timeline` show. Treat the file like a key while it
+lives, and delete it once the machine has recovered.
 
 Losing every node loses what changed after the newest backup and the newest
 archive. The council comes back as the newest backup has it, and each volume
@@ -1499,25 +1521,36 @@ nodes were `node-01`, `node-02` and `node-03`.
 1. Install the same release on three new machines, with the master key at
    the path the old `node.toml` names, the old configuration with each new
    machine's address, and the credentials the store needs in Bun's
-   environment. Put node 1's identity on the first machine, which keeps the
-   name `node-01`. Don't start Bun yet.
+   environment. Don't start Bun yet.
 
-2. On the first machine, see what the backups hold, and recover the newest
-   one into its empty data directory:
+2. On your own machine, sign a recovery identity for the first machine. Here
+   it keeps the name `node-01`; a new name works too. Copy the file to that
+   machine.
+
+   ```sh
+   relish council recovery-identity --root-backup root-ca-backup.age \
+     --node-id node-01 --out recovery-node-01.pem
+   ```
+
+3. On the first machine, see what the backups hold, and recover the newest
+   one into its empty data directory with the recovery identity, which
+   writes the node's identity where `node.toml` looks for it:
 
    ```sh
    relish council backups --from s3://backups/council
    relish council recover --data-dir /var/lib/reliaburger/data \
-     --from s3://backups/council --master-key /etc/reliaburger/master.key
+     --from s3://backups/council --master-key /etc/reliaburger/master.key \
+     --recovery-identity recovery-node-01.pem --identity-dir /etc/reliaburger/identity
+   rm recovery-node-01.pem
    ```
 
    The old voters don't answer, so it doesn't need `--force`.
 
-3. Start Bun on it. It comes up as a one-voter council on a new recovery
+4. Start Bun on it. It comes up as a one-voter council on a new recovery
    epoch, with the old apps, tokens and join tokens. Your old administrator
    token works again.
 
-4. Enrol the other machines under new names, with a join token each, as a
+5. Enrol the other machines under new names, with a join token each, as a
    new node joins any cluster (`docs/linux-servers.md`, §4):
 
    ```sh
@@ -1525,7 +1558,7 @@ nodes were `node-01`, `node-02` and `node-03`.
    relish join-token create --node-id node-05 --ttl 15m
    ```
 
-5. `relish apps` now shows every volume app waiting for its old home. See
+6. `relish apps` now shows every volume app waiting for its old home. See
    what the store holds for each, and restore it onto a new node, saying the
    old home is gone:
 
@@ -1539,7 +1572,7 @@ nodes were `node-01`, `node-02` and `node-03`.
    the council knows, so once the restore completes it starts on the new node,
    on the archive's data. Check the data before you send traffic to it.
 
-6. Retire the old nodes that won't come back, so nothing waits for them:
+7. Retire the old nodes that won't come back, so nothing waits for them:
 
    ```sh
    relish decommission-node node-02 --workloads-stopped --reason "machine lost"

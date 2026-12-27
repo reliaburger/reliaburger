@@ -1983,6 +1983,12 @@ fn print_standalone_council(
 /// on `api_port`, whether it still serves a council, and refuses if one does
 /// or if the state names no voters (#694). It also refuses a data directory
 /// another recovery has already fenced. `force` overrides both.
+///
+/// With `recovery_identity`, a new machine with no node identity becomes a
+/// member: the recovery identity (#3308) is checked against the restored
+/// root and exchanged for a node identity from the restored Node CA, written
+/// into the identity directory, and the use goes into the node's audit log.
+#[allow(clippy::too_many_arguments)]
 pub async fn council_recover(
     data_dir: &std::path::Path,
     from: Option<&str>,
@@ -1990,6 +1996,7 @@ pub async fn council_recover(
     master_key_path: Option<&std::path::Path>,
     api_port: u16,
     force: bool,
+    recovery_identity: Option<RecoveryIdentityUse<'_>>,
     output: OutputFormat,
 ) -> Result<(), RelishError> {
     use crate::council::recovery::{
@@ -2020,6 +2027,11 @@ pub async fn council_recover(
                 .map_err(|e| RelishError::Recovery(format!("load master key: {e}")))
         })
         .transpose()?;
+    // Read and check the recovery identity before anything is downloaded.
+    // BLOCKING-OK: relish CLI, one small local file and a directory listing, nothing else on its runtime
+    let recovery = recovery_identity
+        .map(|recovery| prepare_recovery_identity(data_dir, recovery, master_key.is_some()))
+        .transpose()?;
 
     let source = match from {
         Some(url) => RecoverySource::BackupUrl {
@@ -2029,7 +2041,7 @@ pub async fn council_recover(
         None => RecoverySource::NodeDataDir(data_dir.to_path_buf()),
     };
 
-    let state = load_recovery_state(&source, master_key.as_ref())
+    let mut state = load_recovery_state(&source, master_key.as_ref())
         .await
         .map_err(|e| RelishError::Recovery(e.to_string()))?;
     let app_count = state.apps.len();
@@ -2050,8 +2062,29 @@ pub async fn council_recover(
             .map_err(|refusal| RelishError::Recovery(refusal.to_string()))?;
     }
 
+    // Exchange the recovery identity against the restored state before the
+    // state is written, so the state that's installed is the one that
+    // records the new leaf and the spent recovery identity.
+    let recovered = match (&recovery, master_key.as_ref()) {
+        (Some(prepared), Some(master_key)) => Some(
+            crate::sesame::recovery_identity::exchange(
+                &mut state.security_state,
+                &prepared.identity,
+                master_key,
+                std::time::SystemTime::now(),
+            )
+            .map_err(|e| RelishError::Recovery(e.to_string()))?,
+        ),
+        _ => None,
+    };
     let claim = recover_data_dir(data_dir, state, force)
         .map_err(|e| RelishError::Recovery(e.to_string()))?;
+    let node_identity = match (recovery, recovered) {
+        (Some(prepared), Some(recovered)) => {
+            Some(install_recovered_identity(data_dir, &prepared, &recovered, &claim).await?)
+        }
+        _ => None,
+    };
     print_output(
         &RecoveryReport {
             restored_apps: app_count,
@@ -2060,9 +2093,191 @@ pub async fn council_recover(
             recovery_epoch: claim.epoch,
             recovery_id: claim.id.map(|id| id.to_string()),
             data_dir: data_dir.to_path_buf(),
+            node_identity,
         },
         output,
     )
+}
+
+/// A recovery identity file for `relish council recover`, and where the
+/// node identity it's exchanged for goes.
+#[derive(Debug, Clone, Copy)]
+pub struct RecoveryIdentityUse<'a> {
+    /// The file `relish council recovery-identity` wrote.
+    pub file: &'a Path,
+    /// The node's identity directory; `identity/` under the data directory
+    /// when `None`.
+    pub identity_dir: Option<&'a Path>,
+}
+
+/// A recovery identity read and checked, with the directory its node
+/// identity goes into.
+struct PreparedRecoveryIdentity {
+    identity: crate::sesame::recovery_identity::RecoveryIdentity,
+    identity_dir: PathBuf,
+}
+
+/// Read the recovery identity and check the machine can take it: there's a
+/// master key to unwrap the Node CA with, and no identity in the way.
+fn prepare_recovery_identity(
+    data_dir: &Path,
+    recovery: RecoveryIdentityUse<'_>,
+    have_master_key: bool,
+) -> Result<PreparedRecoveryIdentity, RelishError> {
+    use crate::sesame::{identity_store, recovery_identity::RecoveryIdentity};
+    if !have_master_key {
+        return Err(RelishError::Recovery(
+            "a recovery identity needs the master key: pass --master-key".into(),
+        ));
+    }
+    let text = fs::read_to_string(recovery.file).map_err(|e| {
+        RelishError::Recovery(format!(
+            "read the recovery identity {}: {e}",
+            recovery.file.display()
+        ))
+    })?;
+    let identity = RecoveryIdentity::from_pem(&text)
+        .map_err(|e| RelishError::Recovery(format!("{}: {e}", recovery.file.display())))?;
+    let identity_dir = recovery
+        .identity_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| identity_store::identity_dir(data_dir));
+    match identity_store::load(&identity_dir) {
+        Ok(None) => {}
+        Ok(Some(existing)) => {
+            return Err(RelishError::Recovery(format!(
+                "{} already holds node {}'s identity: a recovery identity is for a machine with \
+                 none. Recover without --recovery-identity, or remove that directory first",
+                identity_dir.display(),
+                existing.node_id
+            )));
+        }
+        Err(error) => {
+            return Err(RelishError::Recovery(format!(
+                "{} holds part of an identity ({error}): remove it first",
+                identity_dir.display()
+            )));
+        }
+    }
+    Ok(PreparedRecoveryIdentity {
+        identity,
+        identity_dir,
+    })
+}
+
+/// Write the node identity a recovery identity was exchanged for, and
+/// record the exchange in the node's audit log, which `relish audit` and
+/// `relish timeline` read once Bun starts.
+async fn install_recovered_identity(
+    data_dir: &Path,
+    prepared: &PreparedRecoveryIdentity,
+    recovered: &crate::sesame::recovery_identity::RecoveredNode,
+    claim: &crate::council::types::RecoveryClaim,
+) -> Result<RecoveredIdentityReport, RelishError> {
+    // BLOCKING-OK: relish CLI, a handful of small files written once, nothing else on its runtime
+    crate::sesame::identity_store::save(&prepared.identity_dir, &recovered.identity).map_err(
+        |e| {
+            RelishError::Recovery(format!(
+                "the council was recovered, but the node identity couldn't be written to {}: \
+                 {e}. Remove that directory and run the recovery again",
+                prepared.identity_dir.display()
+            ))
+        },
+    )?;
+    let identity = &recovered.identity;
+    let recovery = &prepared.identity;
+    let mut details = std::collections::BTreeMap::from([
+        ("recovery_serial".to_string(), recovery.serial.0.to_string()),
+        ("recovery_fingerprint".to_string(), recovery.fingerprint()),
+        ("node_serial".to_string(), identity.serial.0.to_string()),
+        (
+            "root_fingerprint".to_string(),
+            crate::sesame::identity_store::root_ca_fingerprint(&identity.root_ca_der),
+        ),
+        ("recovery_epoch".to_string(), claim.epoch.to_string()),
+    ]);
+    if let Some(id) = claim.id {
+        details.insert("recovery_id".to_string(), id.to_string());
+    }
+    if let Some(replaced) = recovered.replaced_serial {
+        details.insert("replaced_serial".to_string(), replaced.0.to_string());
+    }
+    let replaced = recovered
+        .replaced_serial
+        .map(|serial| {
+            format!(
+                "; the certificate {} held before (serial {serial}) is revoked",
+                identity.node_id
+            )
+        })
+        .unwrap_or_default();
+    let event = crate::bun::events::AuditEvent {
+        timestamp: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_secs())
+            .unwrap_or_default(),
+        kind: crate::bun::events::EventKind::Identity,
+        severity: crate::bun::events::EventSeverity::Warning,
+        action: RECOVERY_IDENTITY_AUDIT_ACTION.to_string(),
+        principal: format!("recovery-identity:{}", recovery.serial.0),
+        principal_kind: crate::sesame::types::PrincipalKind::Human,
+        app: None,
+        namespace: None,
+        node: Some(identity.node_id.clone()),
+        source_address: None,
+        details,
+        message: format!(
+            "{} recovered the council on epoch {} with a recovery identity the root CA signed \
+             (serial {}){replaced}",
+            identity.node_id, claim.epoch, recovery.serial
+        ),
+    };
+    // No bound: this log may belong to a survivor whose `[storage]
+    // audit_max_bytes` is larger than the default, and opening it with a
+    // smaller bound would trim its history. Bun applies its own on start.
+    // BLOCKING-OK: relish CLI, opens one directory once, nothing else on its runtime
+    let audited = match crate::bun::audit::AuditLog::open(
+        data_dir.join(crate::bun::audit::AUDIT_DIRECTORY),
+        crate::bun::audit::AuditLimits::from_total(u64::MAX),
+    ) {
+        Ok(log) => log.submit(event).written().await,
+        Err(error) => {
+            eprintln!("warning: couldn't open the audit log: {error}");
+            false
+        }
+    };
+    if !audited {
+        eprintln!(
+            "warning: the recovery identity's use isn't in this node's audit log; the \
+             recovered cluster's revocation list still records it"
+        );
+    }
+    Ok(RecoveredIdentityReport {
+        node: identity.node_id.clone(),
+        serial: identity.serial.0,
+        identity_dir: prepared.identity_dir.clone(),
+        recovery_serial: recovery.serial.0,
+        replaced_serial: recovered.replaced_serial.map(|serial| serial.0),
+        audited,
+    })
+}
+
+/// The audit action a recovery identity's use is recorded under.
+pub const RECOVERY_IDENTITY_AUDIT_ACTION: &str = "council.recovery-identity-used";
+
+/// The node identity `council recover --recovery-identity` wrote.
+#[derive(Debug, serde::Serialize)]
+pub struct RecoveredIdentityReport {
+    pub node: String,
+    pub serial: u64,
+    pub identity_dir: PathBuf,
+    /// The recovery identity's serial, now revoked.
+    pub recovery_serial: u64,
+    /// The serial of the leaf an earlier machine of this name held, now
+    /// revoked.
+    pub replaced_serial: Option<u64>,
+    /// Whether the use reached the node's audit log.
+    pub audited: bool,
 }
 
 /// What `relish council recover` restored.
@@ -2074,6 +2289,9 @@ pub struct RecoveryReport {
     pub recovery_epoch: u64,
     pub recovery_id: Option<String>,
     pub data_dir: PathBuf,
+    /// The node identity a recovery identity was exchanged for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_identity: Option<RecoveredIdentityReport>,
 }
 
 impl std::fmt::Display for RecoveryReport {
@@ -2092,6 +2310,20 @@ impl std::fmt::Display for RecoveryReport {
             self.recovery_id.as_deref().unwrap_or("-")
         )?;
         writeln!(f, "  Data directory:  {}", self.data_dir.display())?;
+        if let Some(identity) = &self.node_identity {
+            writeln!(
+                f,
+                "  Node identity:   {} (serial {}) in {}",
+                identity.node,
+                identity.serial,
+                identity.identity_dir.display()
+            )?;
+            writeln!(
+                f,
+                "  Recovery identity serial {} is now revoked; delete its file.",
+                identity.recovery_serial
+            )?;
+        }
         writeln!(f)?;
         writeln!(
             f,
@@ -9155,6 +9387,7 @@ mod json_shapes {
                 recovery_epoch: 1,
                 recovery_id: Some("r-1".to_string()),
                 data_dir: PathBuf::from("/var/lib/reliaburger"),
+                node_identity: None,
             })
         );
         insta::assert_snapshot!(

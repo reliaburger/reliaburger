@@ -265,6 +265,125 @@ fn open_backup(file: &Path, key: &BackupKey) -> Result<RootBackup, RelishError> 
     Ok(RootBackup::open(&sealed, &opener)?)
 }
 
+/// `relish council recovery-identity`: sign a recovery identity for one node
+/// with the root key, on the operator's machine (#3308).
+///
+/// It opens the backup here, as `ca verify` does, and never talks to a
+/// cluster: the cluster it's for is gone. The file it writes is owner-only
+/// and refuses to overwrite anything. Only `relish council recover
+/// --recovery-identity` accepts it.
+pub fn council_recovery_identity(
+    root_backup: &Path,
+    key: &BackupKey,
+    node_id: &str,
+    lifetime: std::time::Duration,
+    out: &Path,
+    output: OutputFormat,
+) -> Result<(), RelishError> {
+    let minted = mint_recovery_identity(root_backup, key, node_id, lifetime, out)?;
+    print_output(&minted, output)
+}
+
+/// What `relish council recovery-identity` wrote.
+#[derive(Debug, serde::Serialize)]
+pub struct MintedRecoveryIdentity {
+    /// The file holding the certificate and its key.
+    pub path: PathBuf,
+    /// The node it recovers.
+    pub node: String,
+    /// The certificate's serial, which the recovered cluster revokes once
+    /// it's used.
+    pub serial: String,
+    /// The certificate's `sha256:` fingerprint.
+    pub fingerprint: String,
+    /// The cluster the root belongs to.
+    pub cluster: String,
+    /// The root's fingerprint: the recovered cluster's must match.
+    pub root_fingerprint: String,
+    /// When it stops working, Unix seconds.
+    pub expires_at: i64,
+}
+
+impl std::fmt::Display for MintedRecoveryIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(
+            f,
+            "wrote a recovery identity for {} to {}",
+            self.node,
+            self.path.display()
+        )?;
+        writeln!(f, "  cluster:      {}", self.cluster)?;
+        writeln!(f, "  root:         {}", self.root_fingerprint)?;
+        writeln!(f, "  serial:       {}", self.serial)?;
+        writeln!(f, "  expires:      {}", format_expiry(self.expires_at))?;
+        writeln!(f)?;
+        writeln!(
+            f,
+            "Copy it to the first new machine and pass it to `relish council recover"
+        )?;
+        writeln!(
+            f,
+            "--recovery-identity`, then delete it. No running cluster accepts it."
+        )
+    }
+}
+
+fn mint_recovery_identity(
+    root_backup: &Path,
+    key: &BackupKey,
+    node_id: &str,
+    lifetime: std::time::Duration,
+    out: &Path,
+) -> Result<MintedRecoveryIdentity, RelishError> {
+    use crate::sesame::recovery_identity;
+    // Refuse before the passphrase is asked for.
+    if out.exists() {
+        return Err(RelishError::FileExists {
+            path: out.display().to_string(),
+        });
+    }
+    let backup = open_backup(root_backup, key)?;
+    backup.verify(&backup.fingerprint, SystemTime::now())?;
+    let identity = recovery_identity::mint(&backup, node_id, lifetime)
+        .map_err(|e| RelishError::Recovery(e.to_string()))?;
+    write_new_private_file(out, identity.to_pem().as_bytes())?;
+    let expires_at = x509_parser::parse_x509_certificate(&identity.certificate_der)
+        .map(|(_, certificate)| certificate.validity().not_after.timestamp())
+        .unwrap_or_default();
+    Ok(MintedRecoveryIdentity {
+        path: out.to_path_buf(),
+        node: identity.node_id.clone(),
+        serial: identity.serial.0.to_string(),
+        fingerprint: identity.fingerprint(),
+        cluster: backup.cluster.clone(),
+        root_fingerprint: backup.fingerprint.clone(),
+        expires_at,
+    })
+}
+
+/// Create `path` owner-only and write `contents`, refusing one that exists.
+fn write_new_private_file(path: &Path, contents: &[u8]) -> Result<(), RelishError> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            RelishError::FileExists {
+                path: path.display().to_string(),
+            }
+        } else {
+            RelishError::Io(error)
+        }
+    })?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 /// `relish ca rotate --role ROLE --root-backup FILE`: rotate an intermediate
 /// CA (F04 R4).
 ///
@@ -688,6 +807,86 @@ mod tests {
             file.target,
             BackupTarget::Passphrase(PassphraseSource::File(_))
         ));
+    }
+
+    fn mint_into(cluster: &Initialised, key: &BackupKey) -> Result<PathBuf, RelishError> {
+        let out = cluster.operator.path().join("recovery-node-01.pem");
+        mint_recovery_identity(
+            &cluster.backup,
+            key,
+            "node-01",
+            crate::sesame::recovery_identity::DEFAULT_LIFETIME,
+            &out,
+        )?;
+        Ok(out)
+    }
+
+    #[test]
+    fn recovery_identity_is_written_owner_only_and_reads_back() {
+        let cluster = init_cluster("recovery-mint");
+        let out = mint_into(&cluster, &by_passphrase(&cluster.passphrase)).unwrap();
+        let identity = crate::sesame::recovery_identity::RecoveryIdentity::from_pem(
+            &fs::read_to_string(&out).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(identity.node_id, "node-01");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let again = mint_into(&cluster, &by_passphrase(&cluster.passphrase)).unwrap_err();
+        assert!(matches!(again, RelishError::FileExists { .. }), "{again}");
+    }
+
+    #[test]
+    fn recovery_identity_refuses_the_wrong_passphrase() {
+        let cluster = init_cluster("recovery-wrong");
+        let wrong = passphrase_file(cluster.node.path(), "not the passphrase at all");
+        let err = mint_into(&cluster, &by_passphrase(&wrong)).unwrap_err();
+        assert!(
+            matches!(err, RelishError::RootBackup(RootBackupError::OpenFailed(_))),
+            "{err}"
+        );
+        assert!(
+            !cluster
+                .operator
+                .path()
+                .join("recovery-node-01.pem")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn recovery_identity_refuses_a_recipient_backup_without_its_identity() {
+        let cluster = init_cluster("recovery-missing");
+        let (operator, identity_path) = identity_file(cluster.operator.path());
+        let rewrapped = cluster.operator.path().join("rewrapped.age");
+        ca_backup(
+            &cluster.backup,
+            &by_passphrase(&cluster.passphrase),
+            &rewrapped,
+            &BackupTarget::Recipient(operator.to_public().to_string()),
+            OutputFormat::Human,
+        )
+        .unwrap();
+        let missing = Initialised {
+            backup: rewrapped,
+            ..cluster
+        };
+        let err = mint_into(&missing, &by_passphrase(&missing.passphrase)).unwrap_err();
+        assert!(
+            matches!(err, RelishError::RootBackup(RootBackupError::NeedsIdentity)),
+            "{err}"
+        );
+        let opened = BackupKey {
+            passphrase: PassphraseSource::File(missing.passphrase.clone()),
+            identity: Some(identity_path),
+        };
+        mint_into(&missing, &opened).unwrap();
     }
 
     #[test]

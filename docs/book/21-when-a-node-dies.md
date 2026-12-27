@@ -507,18 +507,102 @@ refuses to start. It needs a node identity, a certificate the cluster's CA
 signed, and a brand-new machine has none.
 
 On a running cluster a new machine gets one with a join token, from a member.
-With no member left, there's nobody to ask. The root CA backup can't help
-directly either: nothing in `relish` signs a node certificate offline. What
-does work is the identity of a node that existed. A quickstart keeps node 1's
-in its bootstrap directory, the one the setup report tells you to back up, so
-the first new machine takes node 1's name and identity, recovers the council,
-and starts as node 1 come back. The other two join it with join tokens under
+With no member left, there's nobody to ask. When the drill was written, the
+root CA backup couldn't help directly either: nothing in `relish` signed a
+node certificate offline. What did work was the identity of a node that
+existed. A quickstart keeps node 1's in its bootstrap directory, the one the
+setup report tells you to back up, so the first new machine took node 1's
+name and identity, recovered the council, and started as node 1 come back. The other two join it with join tokens under
 new names, exactly as they'd join any cluster.
 
-That's a fact about the system worth stating rather than discovering under
-pressure, so the manual's new "Restoring onto a clean machine" section lists
-the three things to keep, and says that a cluster built with `relish init`
-must keep node 1's identity directory off the cluster too.
+That works, and it's a trap. The quickstart keeps that directory, but a
+cluster built with `relish init` keeps it nowhere unless you think of it, and
+you find out you didn't on the worst day. Issue #3308 asked for a way that
+doesn't depend on keeping anything a node had.
+
+### A certificate only recovery accepts
+
+What the operator does keep is the root CA backup, and the root signs
+everything else. So the obvious answer is to sign a node certificate offline
+with it. The obvious answer is also dangerous. A node certificate the root
+vouches for is accepted by anything that trusts the root, and an operator
+who mints one for `node-02` while `node-02` is actually alive (wrong cluster,
+wrong day, a partial loss mistaken for a total one) has just made a second
+`node-02`.
+
+So we asked what a live cluster checks, and built something that fails every
+one of those checks on purpose:
+
+- Every node verifier anchors on the Node CAs, not the root (PKI2, from
+  "Locking It Down"), so it accepts only certificates a Node CA signed
+  directly. The root signs the recovery identity itself, with no Node CA in
+  between.
+- `relish`'s own verifier does trust the root, because it has to talk to
+  whichever node it's pointed at. It recognises a node by the
+  `spiffe://reliaburger/node/NAME` URI in the certificate. The recovery
+  identity names its node as `urn:reliaburger:recovery-identity:NAME`
+  instead, so `relish` doesn't take it for a node either.
+- It carries no DNS name and no IP address, so nothing that checks a
+  hostname accepts it as a server. And it says `CA:FALSE`, so it can't sign.
+
+`relish council recovery-identity` runs on the operator's machine, where the
+backup lives, and never talks to a cluster. The heart of it is a handful of
+certificate parameters:
+
+```rust
+params.is_ca = IsCa::ExplicitNoCa;
+params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+params.serial_number = Some(RcgenSerial::from_slice(&serial.0.to_be_bytes()));
+let uri = format!("{RECOVERY_URI_PREFIX}{node_id}")
+    .try_into()
+    .map_err(|e: rcgen::Error| RecoveryIdentityError::SignFailed(e.to_string()))?;
+params.subject_alt_names = vec![SanType::URI(uri)];
+```
+
+That `|e: rcgen::Error|` is worth a second look. `try_into` returns whatever
+error the conversion defines, and Rust works out which conversion you mean
+from where the result goes: here, into `SanType::URI` two lines later. But
+the compiler checks the closure first, and calling `e.to_string()` on a value
+whose type it doesn't know yet is an error ("type annotations needed"). Naming
+the argument's type settles it. In Go you'd never meet this, because the
+error is always `error`; in Rust every conversion brings its own.
+
+The one command that accepts the file is `relish council recover
+--recovery-identity`. It already runs offline on the new machine with the
+master key, so it has everything it needs to turn the recovery identity into
+a real node identity on the spot. `exchange`, in
+`src/sesame/recovery_identity.rs`, checks that a root in the restored state
+signed it, that it's inside its 24 hours, that the state doesn't already
+record it as used, and that nobody decommissioned the name. Then it unwraps
+the Node CA with the master key, signs a leaf for a key it makes there and
+then, and changes the restored state the way a join would: the next serial,
+the node's leaf record. Before recover writes the state, `exchange` also
+revokes two certificates: whatever leaf an old machine of the same name held,
+and the recovery identity itself.
+
+That second revocation is the cluster's durable record that someone spent a
+recovery identity. We thought about a new field in the security state, and a
+revocation list entry does the job without one: the council replicates it,
+every later backup holds it, and a recovery from such a backup refuses the
+same file as `AlreadyUsed`. Recovery serials are random numbers between 2^62
+and 2^63, far above anything the council's counter will reach, so the entry
+can't revoke a real certificate by accident. The record people read is an
+audit entry, `council.recovery-identity-used`, which recover writes straight
+into the node's audit log before Bun starts, so `relish audit` and `relish
+timeline` show it from the recovered node's first minute.
+
+What it doesn't do is stop someone with the backup and its passphrase from
+minting. Nothing can: the root key signs anything it's asked to. The design
+is about the file that gets copied around on a bad day, not the key. If that
+file leaks, its holder can't talk to any node, can't fool `relish`, and has a
+day at most before it's useless; to use it at all they'd also need the master
+key and the bucket.
+
+So the manual's "Restoring onto a clean machine" now asks you to keep three
+things: the bucket, the master key, and the root backup with whatever opens
+it. The drill throws node 1's identity away with the VMs, mints a recovery
+identity on the Mac instead, and checks the recovered node's audit log for
+the use.
 
 Taking node 1's name has a consequence the drill also shows. The recovered
 council still thinks node 1 is the home of whatever volume app ran there, and

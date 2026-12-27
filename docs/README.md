@@ -77,6 +77,8 @@ availability starts at three. Lose a node and the scheduler moves its
 workloads to the survivors. Lose the whole
 council and `relish council recover` rebuilds it from a backup, fencing off the
 old voters if they return (writes after that backup are lost); `relish council status` shows every node's view.
+Lose every machine and `relish council recovery-identity` signs, offline from
+the root CA backup, the one-off identity that lets a new machine recover it.
 A bare-metal or `setup --ssh` cluster's saved context lists every node, so
 when node 1 is down `relish` falls over to another and says on stderr which
 one it used.
