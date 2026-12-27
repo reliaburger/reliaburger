@@ -913,6 +913,17 @@ command prints the move as the council recorded it, and `relish move status`
 follows it through its phases, leading with the outcome: where it goes from
 and to, the phase, and what it's waiting for.
 
+While a move carries a replica, the app runs one replica short, and `relish
+wtf` says so. Its `under-replicated` warning names the move and what it's
+doing, so it doesn't read as an outage:
+
+```text
+WARNING [under-replicated] app mv-sized/default runs 0 of 1 replicas: move m2 is copying its volume to node-3 (`relish move status m2`) (app.mv-sized/default)
+```
+
+It names the move only when moves in flight cover the whole shortfall. A
+second replica that's down for its own reasons keeps the plain warning.
+
 A move never lets two copies run at once. The source writes a fence to its
 own disk before it stops the replica, and tells the leader only once its
 runtime no longer lists any instance of it, stopping ones included. The target
@@ -992,7 +1003,11 @@ a subvolume with the same quota), and refuses a sized volume it can't
 enforce (a node without root), before anything stops. A moved
 file never keeps its setuid or setgid bits; sockets and FIFOs stay behind
 (the app makes them again), and extended attributes, ACLs and modification
-times aren't carried yet. Without node certificates a cluster can't tell
+times aren't carried yet. With node certificates the two ends check each
+other: the source serves the volume only to the node whose certificate says
+it's the target, and the target takes it only from the node whose
+certificate says it's the source, not from any other node the cluster CA
+signed, whatever answers at the source's address. Without node certificates a cluster can't tell
 which node asks for a volume, so there the council refuses to start a volume
 move, and a source refuses to serve one. On a development cluster you can
 opt in with `[security] allow_insecure_volume_transfer = true` on every node

@@ -1993,6 +1993,12 @@
   },
   {
     "source": "tests/placement.rs",
+    "function": "a_joining_node_answers_503_not_404_until_its_routes_arrive",
+    "binary": "reliaburger::placement",
+    "test": "a_joining_node_answers_503_not_404_until_its_routes_arrive"
+  },
+  {
+    "source": "tests/placement.rs",
     "function": "concurrent_node_kills_and_leader_change_preserve_reserved_capacity",
     "binary": "reliaburger::placement",
     "test": "concurrent_node_kills_and_leader_change_preserve_reserved_capacity"
@@ -2704,6 +2710,12 @@
     "function": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss",
     "binary": "reliaburger::cluster_failover",
     "test": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "an_event_stream_on_a_follower_carries_every_survivors_events_after_a_leader_change",
+    "binary": "reliaburger::cluster_failover",
+    "test": "an_event_stream_on_a_follower_carries_every_survivors_events_after_a_leader_change"
   },
   {
     "source": "tests/process_recovery.rs",

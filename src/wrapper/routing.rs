@@ -263,6 +263,17 @@ impl CertificateModes {
     }
 }
 
+/// Why [`RoutingTable::lookup`] found no route, which decides what the
+/// client is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteMiss {
+    /// The table holds every route: no app serves this host and path (404).
+    NoRoute,
+    /// This node hasn't had the cluster's routes yet, so the app may exist
+    /// (503 with `Retry-After`, #3213).
+    AwaitingClusterView,
+}
+
 /// The routing table: hostname → sorted list of path routes.
 ///
 /// Path routes are sorted by path length descending (longest prefix
@@ -274,6 +285,10 @@ impl CertificateModes {
 /// resolver already holds, and publishes the new modes to it.
 pub struct RoutingTable {
     routes: HashMap<String, Vec<PathRoute>>,
+    /// Whether this is a cluster node's table that hasn't had the cluster's
+    /// routes yet (#3213). Until then a miss isn't evidence that no app
+    /// serves the host, only that this node hasn't heard of it.
+    awaiting_cluster_view: bool,
     certificate_modes: Arc<CertificateModes>,
     /// Body-limit clamps already reported, as (namespace, app, host,
     /// requested bytes), so a rebuild doesn't report them again.
@@ -281,12 +296,40 @@ pub struct RoutingTable {
 }
 
 impl RoutingTable {
-    /// Create an empty routing table.
+    /// Create an empty routing table that holds every route it will get: a
+    /// standalone node's, or a cluster view built to [`replace`](Self::replace)
+    /// another table.
     pub fn new() -> Self {
         Self {
             routes: HashMap::new(),
+            awaiting_cluster_view: false,
             certificate_modes: Arc::new(CertificateModes::new()),
             reported_body_clamps: HashSet::new(),
+        }
+    }
+
+    /// An empty table for a cluster node that hasn't had the cluster's
+    /// routes yet: a miss answers [`RouteMiss::AwaitingClusterView`] until
+    /// the first view replaces it (#3213).
+    pub fn awaiting_cluster_view() -> Self {
+        Self {
+            awaiting_cluster_view: true,
+            ..Self::new()
+        }
+    }
+
+    /// Record that the cluster's first view has landed, when it brought no
+    /// change to the table (an empty cluster's first catalogue).
+    pub fn cluster_view_loaded(&mut self) {
+        self.awaiting_cluster_view = false;
+    }
+
+    /// What a request this table has no route for should be told.
+    pub fn miss(&self) -> RouteMiss {
+        if self.awaiting_cluster_view {
+            RouteMiss::AwaitingClusterView
+        } else {
+            RouteMiss::NoRoute
         }
     }
 
@@ -301,9 +344,14 @@ impl RoutingTable {
     ///
     /// Each route keeps its round-robin position from this table, so a quiet
     /// route doesn't restart at its first backend on every replacement.
+    ///
+    /// The table also takes `other`'s [`miss`](Self::miss): a cluster view
+    /// built with [`new`](Self::new) ends the wait for the first one, and
+    /// [`awaiting_cluster_view`](Self::awaiting_cluster_view) withdraws it.
     pub fn replace(&mut self, mut other: RoutingTable) {
         other.inherit_round_robin(self);
         self.routes = other.routes;
+        self.awaiting_cluster_view = other.awaiting_cluster_view;
         self.publish_certificate_modes();
     }
 
@@ -371,6 +419,7 @@ impl RoutingTable {
     ) -> Result<(), RoutingError> {
         let previous = RoutingTable {
             routes: std::mem::take(&mut self.routes),
+            awaiting_cluster_view: self.awaiting_cluster_view,
             certificate_modes: Arc::new(CertificateModes::new()),
             reported_body_clamps: HashSet::new(),
         };
@@ -1211,6 +1260,45 @@ mod tests {
         );
 
         (map, configs)
+    }
+
+    /// #3213: a node that has just joined has no routes from the cluster
+    /// yet, so a miss there doesn't mean no app serves the host.
+    #[test]
+    fn a_cluster_node_misses_as_awaiting_until_its_first_view_lands() {
+        let (map, configs) = setup_map_and_configs();
+        let mut table = RoutingTable::awaiting_cluster_view();
+        assert_eq!(table.miss(), RouteMiss::AwaitingClusterView);
+
+        // A local rebuild, before the cluster's routes arrive, still knows
+        // only this node's own apps.
+        table.rebuild(&map, &configs).unwrap();
+        assert!(table.lookup("myapp.com", "/").is_some());
+        assert_eq!(table.miss(), RouteMiss::AwaitingClusterView);
+
+        // The first cluster view replaces the table: a miss is now a real one.
+        let mut view = RoutingTable::new();
+        view.rebuild(&map, &configs).unwrap();
+        table.replace(view);
+        assert_eq!(table.miss(), RouteMiss::NoRoute);
+
+        // Withdrawing the view puts the node back to waiting.
+        table.replace(RoutingTable::awaiting_cluster_view());
+        assert_eq!(table.miss(), RouteMiss::AwaitingClusterView);
+    }
+
+    /// An empty first view is still a view: the node is no longer waiting.
+    #[test]
+    fn an_empty_first_view_ends_the_wait() {
+        let mut table = RoutingTable::awaiting_cluster_view();
+        table.cluster_view_loaded();
+        assert_eq!(table.miss(), RouteMiss::NoRoute);
+    }
+
+    /// A standalone node's table holds every route it will ever have.
+    #[test]
+    fn a_standalone_table_misses_as_no_route() {
+        assert_eq!(RoutingTable::new().miss(), RouteMiss::NoRoute);
     }
 
     #[test]
