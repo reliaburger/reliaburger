@@ -50,6 +50,7 @@ pub fn activate(
     app: &str,
     volumes: &[(String, Option<u64>)],
     cut: &StandbyCut,
+    home: &str,
     id: MoveId,
     epoch: u64,
 ) -> Result<String, String> {
@@ -78,7 +79,7 @@ pub fn activate(
         .map_err(|error| error.to_string())?;
     let receipt = match &started {
         Some(name) => whole.into_iter().find(|receipt| &receipt.name == name),
-        None => choose(&whole, cut),
+        None => choose(&whole, cut, home),
     };
     // The cut may be gone once every volume was made live from it: the
     // switch below finishes from the staged copies alone.
@@ -129,8 +130,9 @@ pub fn activate(
 }
 
 /// The whole cut to activate for `named`: itself, if it's here; otherwise
-/// the newest here that's no older and copies the same volumes.
-fn choose(whole: &[HeldReceipt], named: &StandbyCut) -> Option<HeldReceipt> {
+/// the newest here that's no older, taken on the same home at the same
+/// epoch, and copies the same volumes.
+fn choose(whole: &[HeldReceipt], named: &StandbyCut, home: &str) -> Option<HeldReceipt> {
     if let Some(receipt) = whole.iter().find(|receipt| receipt.name == named.name) {
         return Some(receipt.clone());
     }
@@ -138,6 +140,7 @@ fn choose(whole: &[HeldReceipt], named: &StandbyCut) -> Option<HeldReceipt> {
     whole
         .iter()
         .filter(|receipt| super::copy::parse_cut_name(&receipt.name).is_some_and(|at| at >= floor))
+        .filter(|receipt| receipt.epoch == named.epoch && receipt.home == home)
         .filter(|receipt| {
             receipt.volumes.iter().all(|volume| {
                 named
@@ -304,7 +307,16 @@ mod tests {
     }
 
     fn run(root: &Path) -> Result<String, String> {
-        activate(root, "default", "db", &data(), &named(CUT), MoveId(9), 3)
+        activate(
+            root,
+            "default",
+            "db",
+            &data(),
+            &named(CUT),
+            "home",
+            MoveId(9),
+            3,
+        )
     }
 
     /// #2114: the new home starts the app on the standby's cut, and the
@@ -355,6 +367,25 @@ mod tests {
             std::fs::read(live(root.path()).join("table")).unwrap(),
             b"newer, same volume"
         );
+
+        // One of another epoch or another home is another volume too.
+        let elsewhere = tempfile::tempdir().unwrap();
+        held(elsewhere.path(), "g5-1", "vol-a", b"newer, same volume");
+        let mut receipt = HeldCuts::new(elsewhere.path())
+            .whole("default", "db")
+            .unwrap()
+            .remove(0);
+        receipt.home = "another".into();
+        HeldCuts::new(elsewhere.path())
+            .write_receipt("default", "db", &receipt)
+            .unwrap();
+        assert!(run(elsewhere.path()).is_err());
+        receipt.home = "home".into();
+        receipt.epoch = 4;
+        HeldCuts::new(elsewhere.path())
+            .write_receipt("default", "db", &receipt)
+            .unwrap();
+        assert!(run(elsewhere.path()).is_err());
 
         let other = tempfile::tempdir().unwrap();
         held(other.path(), "g4-1", "vol-a", b"older");
@@ -535,6 +566,7 @@ mod tests {
             "db",
             &sized,
             &recorded,
+            "home",
             MoveId(7),
             1,
         )
@@ -558,6 +590,7 @@ mod tests {
             "db",
             &sized,
             &recorded,
+            "home",
             MoveId(7),
             1,
         )

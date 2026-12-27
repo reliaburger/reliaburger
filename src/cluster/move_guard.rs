@@ -460,6 +460,7 @@ impl MoveGuard {
             .chain(&assignments.moves.outgoing)
             .any(|order| !order.volumes.is_empty());
         if !carrying {
+            crate::moves::serving::record_not_live(links.node_name, Default::default());
             return;
         }
         let Some(volumes_dir) = self.volumes_dir(links).await else {
@@ -472,6 +473,18 @@ impl MoveGuard {
             .iter()
             .filter(|order| !order.volumes.is_empty())
             .cloned()
+            .collect();
+        // Every app whose moved volume this pass hasn't made live, until it
+        // has: the standby cut handler takes no cut of it meanwhile.
+        let mut not_live: std::collections::BTreeSet<(String, String)> = incoming
+            .iter()
+            .filter(|order| order.phase.past_activation())
+            .map(|order| {
+                (
+                    order.replica.app.namespace.clone(),
+                    order.replica.app.name.clone(),
+                )
+            })
             .collect();
         for order in &incoming {
             match order.phase {
@@ -504,6 +517,12 @@ impl MoveGuard {
                 phase if phase.past_activation() && order.failover_cut.is_some() => {
                     let sizes = volume_sizes(assignments, order);
                     let activated = activate_failover(&volumes_dir, order, sizes).await;
+                    if activated.is_ok() {
+                        not_live.remove(&(
+                            order.replica.app.namespace.clone(),
+                            order.replica.app.name.clone(),
+                        ));
+                    }
                     if let Err(reason) = activated {
                         crate::diag!(
                             "moves: {} can't start here yet: the standby's cut it failed over \
@@ -515,6 +534,12 @@ impl MoveGuard {
                 }
                 phase if phase.past_activation() => {
                     let switched = switch_in(&volumes_dir, order).await;
+                    if switched.is_ok() {
+                        not_live.remove(&(
+                            order.replica.app.namespace.clone(),
+                            order.replica.app.name.clone(),
+                        ));
+                    }
                     if let Err(reason) = switched {
                         crate::diag!(
                             "moves: {} can't start here yet: its moved volume isn't in place ({reason})",
@@ -526,6 +551,7 @@ impl MoveGuard {
                 _ => {}
             }
         }
+        crate::moves::serving::record_not_live(links.node_name, not_live);
         let live: std::collections::BTreeSet<_> = incoming.iter().map(|order| order.id).collect();
         self.imported.retain(|id| live.contains(id));
         // An import whose move this node no longer hears of stops too.
@@ -1018,6 +1044,11 @@ async fn activate_failover(
             &order.replica.app.name,
             &sizes,
             &cut,
+            &order
+                .peer
+                .as_ref()
+                .map(|peer| peer.0.clone())
+                .unwrap_or_default(),
             order.id,
             order.epoch + 1,
         )
