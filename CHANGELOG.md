@@ -48,6 +48,7 @@ Not released yet: this is what the train carries.
 - A rollout no longer fails with `cannot restore workload ownership: ... record replaced too often while reading` on a node that is also running jobs. Reading the node's launches gave up after a job executor replaced its route record eight times during one read; it now keeps reading for up to two seconds, and a failed read of the node's launches is asked again for up to five seconds before the rollout gives up ([#3270](https://github.com/reliaburger/reliaburger/issues/3270)).
 - A stop of an instance that has already stopped no longer runs its `pre_stop` command again. A retried retirement, and the node's shutdown before an OS rollout's reboot, logged `pre_stop could not run: ... runtime exec admission is sealed` for the drain's last replica ([#3216](https://github.com/reliaburger/reliaburger/issues/3216)).
 - `relish apps` no longer calls an app unschedulable while its replicas run on a draining node and only their replacements can't be placed. It says `waits on a drain: its replacements can't be placed (0 of 2)` with the scheduler's reason and the app's required labels; an app with no replica running is still unschedulable ([#3238](https://github.com/reliaburger/reliaburger/issues/3238)).
+- `relish os resume --skip-drain NODE` skips the drain that stalled and no later one. A node whose update then failed, retried with a plain `relish os resume`, used to skip its next drain too and reboot with what still ran on it ([#3197](https://github.com/reliaburger/reliaburger/issues/3197)).
 
 ### Known issues
 
