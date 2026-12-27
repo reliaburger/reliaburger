@@ -77,6 +77,10 @@ pub struct Watch {
     last_seen_up: HashMap<NodeId, Instant>,
     /// When this node first looked at a roster that listed anyone.
     watching_since: Option<Instant>,
+    /// Whether gossip's roster feeds this watch ([`Watch::on_gossip`]).
+    /// The leader-only model and the tests that leave it out time a node
+    /// from the first move that names it.
+    on_gossip: bool,
     down_after: Duration,
 }
 
@@ -189,6 +193,7 @@ impl Watch {
             down_since: HashMap::new(),
             last_seen_up: HashMap::new(),
             watching_since: None,
+            on_gossip: false,
             down_after,
         }
     }
@@ -229,6 +234,17 @@ impl Watch {
             .retain(|node, seen| listed(node) || now.saturating_duration_since(*seen) < down_after);
     }
 
+    /// The move loop's watch, which [`Watch::watch_members`] feeds from
+    /// gossip's roster every round. Until it has seen a roster it calls no
+    /// node down: a Bun whose gossip stayed silent would otherwise call
+    /// every node down once a move had named it for [`DOWN_AFTER`].
+    pub fn on_gossip() -> Self {
+        Self {
+            on_gossip: true,
+            ..Self::default()
+        }
+    }
+
     /// Whether `node` has been dead or gone (not in `not_dead`) for at
     /// least [`DOWN_AFTER`] in this node's view of gossip.
     pub(crate) fn down(&mut self, node: &NodeId, not_dead: &[NodeId], now: Instant) -> bool {
@@ -244,8 +260,10 @@ impl Watch {
                 .last_seen_up
                 .get(node)
                 .map_or(watching, |seen| (*seen).max(watching)),
-            // Not watching gossip (a model of the leader alone): from the
-            // first time a move named it.
+            // No roster seen yet: gossip hasn't said anything about it.
+            (None, None) if self.on_gossip => return false,
+            // A model of the leader alone, with no gossip: from the first
+            // time a move named it.
             (None, None) => *self.down_since.entry(node.clone()).or_insert(now),
         };
         now.saturating_duration_since(since) >= self.down_after
@@ -428,7 +446,7 @@ pub async fn run_move_leader(
 ) {
     let mut interval = tokio::time::interval(ROUND_EVERY);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut clocks = Watch::default();
+    let mut clocks = Watch::on_gossip();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
@@ -800,7 +818,7 @@ mod tests {
     /// ago used to wait the whole delay.
     #[test]
     fn a_node_gossip_called_dead_before_any_move_named_it_is_down_on_time() {
-        let mut clocks = Watch::default();
+        let mut clocks = Watch::on_gossip();
         let start = Instant::now();
         let b = NodeId("b".into());
         clocks.watch_members(&with_self(&[("b", NodeState::Alive)]), start);
@@ -818,7 +836,7 @@ mod tests {
     /// down members, sometimes at once).
     #[test]
     fn a_node_seen_alive_and_then_gone_from_the_roster_is_timed_from_its_last_sighting() {
-        let mut clocks = Watch::default();
+        let mut clocks = Watch::on_gossip();
         let start = Instant::now();
         let b = NodeId("b".into());
         let alive = with_self(&[("b", NodeState::Alive)]);
@@ -837,7 +855,7 @@ mod tests {
     /// has been gone for as long as this Bun has watched gossip.
     #[test]
     fn a_node_never_seen_alive_is_down_once_this_node_has_watched_for_the_delay() {
-        let mut clocks = Watch::default();
+        let mut clocks = Watch::on_gossip();
         let start = Instant::now();
         let gone = NodeId("gone".into());
         clocks.watch_members(&with_self(&[]), start);
@@ -848,11 +866,31 @@ mod tests {
         assert!(clocks.down(&gone, &[], start + DOWN_AFTER));
     }
 
+    /// #3311 re-check: the move loop's watch calls nobody down before it
+    /// has seen a roster, however long that takes and however often a move
+    /// names a node: otherwise a Bun whose gossip stayed silent for 30 s
+    /// would call every node down.
+    #[test]
+    fn a_watch_on_gossip_with_no_roster_yet_never_calls_a_node_down() {
+        let mut clocks = Watch::on_gossip();
+        let start = Instant::now();
+        let b = NodeId("b".into());
+        assert!(!clocks.down(&b, &[], start));
+        clocks.watch_members(&[], start + DOWN_AFTER);
+        assert!(!clocks.down(&b, &[], start + DOWN_AFTER * 2));
+        assert!(!clocks.down(&b, &[], start + DOWN_AFTER * 10));
+        // Once it has a roster, the node counts from then.
+        let first = start + DOWN_AFTER * 10;
+        clocks.watch_members(&with_self(&[]), first);
+        assert!(!clocks.down(&b, &[], first + DOWN_AFTER / 2));
+        assert!(clocks.down(&b, &[], first + DOWN_AFTER));
+    }
+
     /// Gossip's roster is empty until it starts: watching starts with the
     /// first roster that lists anyone.
     #[test]
     fn watching_starts_at_the_first_roster_that_lists_anyone() {
-        let mut clocks = Watch::default();
+        let mut clocks = Watch::on_gossip();
         let start = Instant::now();
         let gone = NodeId("gone".into());
         clocks.watch_members(&[], start);
@@ -865,7 +903,7 @@ mod tests {
     /// A briefly empty roster forgets nobody.
     #[test]
     fn an_empty_roster_forgets_no_sighting() {
-        let mut clocks = Watch::default();
+        let mut clocks = Watch::on_gossip();
         let start = Instant::now();
         let b = NodeId("b".into());
         clocks.watch_members(&with_self(&[("b", NodeState::Alive)]), start);
@@ -879,7 +917,7 @@ mod tests {
     /// leadership: they survive a step down and come back with the lead.
     #[test]
     fn stepping_down_keeps_the_membership_clocks() {
-        let mut clocks = Watch::default();
+        let mut clocks = Watch::on_gossip();
         let start = Instant::now();
         let b = NodeId("b".into());
         clocks.watch_members(&with_self(&[("b", NodeState::Dead)]), start);
@@ -890,7 +928,7 @@ mod tests {
     /// A node that came back and died again is timed from its second death.
     #[test]
     fn a_node_that_comes_back_is_timed_again_from_its_next_death() {
-        let mut clocks = Watch::default();
+        let mut clocks = Watch::on_gossip();
         let start = Instant::now();
         let b = NodeId("b".into());
         clocks.watch_members(&with_self(&[("b", NodeState::Dead)]), start);

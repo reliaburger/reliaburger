@@ -343,7 +343,8 @@ The leader's plan (`moves::plan::next`) changes in three places:
    to remember a death. Only a node this Bun never saw alive, as a
    recovered council's lost machines aren't, counts from the Bun's first
    look at a roster that lists anyone. An empty roster, before gossip
-   starts, starts nothing. The clocks also outlive a change of leader,
+   starts, starts nothing, and until the loop has seen a roster it calls no
+   node down at all (`Watch::on_gossip`). The clocks also outlive a change of leader,
    since they're the Bun's view of gossip, not of its lead.
 
    Two cluster tests pin the difference down. In the first, a restore is
