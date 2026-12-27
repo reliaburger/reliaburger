@@ -296,8 +296,8 @@ pub enum UnplacedReason {
     EveryNodeCordoned,
     /// The app has a standby, and no ready node with the labels can stop it
     /// when its workload owner dies, as its writer lease needs: they all
-    /// run rootless runc, Apple Container or host processes on macOS
-    /// (#3284).
+    /// run rootless runc, Apple Container or host processes outside a
+    /// cgroup of their own (#3284).
     NoWriterLease,
 }
 

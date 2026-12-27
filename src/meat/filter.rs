@@ -1034,6 +1034,26 @@ mod tests {
         );
     }
 
+    /// #3284 review: a rootful node that's merely not ready doesn't turn
+    /// "no node can fence it" into a vaguer reason: with only rootless
+    /// nodes ready, the reason is still the writer lease.
+    #[test]
+    fn a_not_ready_rootful_node_leaves_the_reason_with_the_writer_lease() {
+        let mut cluster = ClusterStateCache::new();
+        let mut rootful = node_state("rootful", 4000, 8192, BTreeMap::new(), false);
+        rootful.capabilities.writer_lease = true;
+        cluster.set_node(rootful);
+        cluster.set_node(node_state("rootless", 4000, 8192, BTreeMap::new(), true));
+        let requirements = WorkloadRequirements {
+            requires_writer_lease: true,
+            ..WorkloadRequirements::default()
+        };
+        assert_eq!(
+            unplaced_reason(&requirements, &cluster),
+            UnplacedReason::NoWriterLease
+        );
+    }
+
     /// #1120: a provider named only in a sidecar's env is still one the
     /// node must run.
     #[test]

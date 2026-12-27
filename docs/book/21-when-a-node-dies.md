@@ -548,9 +548,15 @@ fn enforces_writer_lease(&self) -> bool {
 That's a *default method* on the `Grill` trait. A trait in Rust is close to
 a Go interface, but it can carry code: every runtime gets this body for free
 and overrides it only if it can do better. Rootful runc answers
-`!self.rootless`; the process runtime answers `cfg!(target_os = "linux")`,
-a compile-time constant that's `true` only in a Linux build, since macOS has
-no parent-death signal; Apple Container keeps the default. The mixed
+`!self.rootless`. The process runtime first answered `cfg!(target_os =
+"linux")`, a compile-time constant that's `true` only in a Linux build, on
+the strength of the parent-death signal. Review caught what that misses:
+the signal reaches only the owner's direct child, so a shell script's
+children or a forking server's workers outlive the owner, and the kernel
+clears it when the child `exec`s a set-uid binary. So the process runtime
+now answers `self.places_host_processes()`: true only where each host app
+runs in a cgroup of its own (an owned runtime, Bun as root, cgroup v2), the
+same cgroup the guardian empties. Apple Container keeps the default. The mixed
 runtime, which runs containers and host processes side by side, answers
 `true` only if both of its halves do, because the scheduler judges a node,
 not an app's kind.
@@ -563,3 +569,11 @@ workload owner dies`. That's what `relish wtf` and `relish inspect` print
 for the app, and `relish move` to a rootless node refuses and says why. A node that gets the app anyway, from a standalone `relish apply`
 or a leader working from an old report, refuses it at admission, before it
 allocates a port.
+
+One case the filter can't catch: an app already running on a rootless node
+that gains a standby in a later apply. The scheduler would see its
+placement no longer fits, but a replica with a managed volume can't just
+start somewhere else, and its next start on the old node would be refused.
+So the leader refuses that apply, naming the replica, its node and the
+`relish move` that fixes it. It judges against the capability reports it
+holds; a node that hasn't reported isn't judged.

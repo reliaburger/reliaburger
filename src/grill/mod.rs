@@ -768,9 +768,12 @@ pub trait Grill: Send + Sync {
     /// workload owner enforces the app's writer lease (#2114), and the app
     /// dies with its owner, so an owner the OOM killer took can't leave it
     /// writing past its lease. Rootful runc's guardian kills the
-    /// container's cgroup (#3269), and a host process on Linux has a
-    /// parent-death signal. The default declines: rootless runc has no
-    /// cgroup to kill, and Apple Container has no workload owner.
+    /// container's cgroup (#3269), and an owned host process on rootful
+    /// cgroup v2 Linux runs in a cgroup the guardian empties the same way.
+    /// The default declines: rootless runc has no cgroup to kill, Apple
+    /// Container has no workload owner, and a host process outside a
+    /// cgroup of its own has only the parent-death signal, which misses its
+    /// children.
     fn enforces_writer_lease(&self) -> bool {
         false
     }

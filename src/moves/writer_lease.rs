@@ -524,6 +524,29 @@ pub fn unfenced_containers(spec: &AppSpec) -> Option<String> {
     })
 }
 
+/// Why an apply can't give `app` a standby, if it can't (#3284 review): a
+/// replica already placed on a node that reports it can't fence a writer
+/// (`writes_fenced` answers `Some(false)`; `None` is a node that hasn't
+/// reported, which isn't judged).
+pub fn standby_on_unfenced_node(
+    app: &crate::meat::types::AppId,
+    placements: &[crate::meat::types::Placement],
+    writes_fenced: impl Fn(&NodeId) -> Option<bool>,
+) -> Option<String> {
+    let unfenced = placements
+        .iter()
+        .find(|placement| writes_fenced(&placement.node_id) == Some(false))?;
+    let name = format!("{}/{}", app.namespace, app.name);
+    Some(format!(
+        "app {name} can't have a standby yet: its replica {ordinal} runs on {node}, which can't \
+         stop it if its workload owner dies (rootless runc has no cgroup to kill), so its \
+         writer lease wouldn't hold there; move it to a node that can fence its writer first: \
+         relish move {name} --replica {ordinal} --to NODE",
+        ordinal = unfenced.ordinal,
+        node = unfenced.node_id.0,
+    ))
+}
+
 /// The leader's memory of the writer leases it granted, this term, and of
 /// the failovers it is committing.
 ///
@@ -1508,6 +1531,46 @@ mod tests {
                 current: 2
             }
             .revokes()
+        );
+    }
+
+    /// #3284 review: an app already running on a node that can't fence
+    /// its writer (rootless runc) can't gain a standby by a later apply:
+    /// its next start there would be refused with its volume stuck on
+    /// that node. The refusal names the replica, the node and the move
+    /// that fixes it. A node that hasn't reported isn't judged.
+    #[test]
+    fn a_standby_is_refused_for_a_replica_on_a_node_that_cant_fence_it() {
+        let app = crate::meat::types::AppId::new("db", "shop");
+        let placement = |node: &str, ordinal| crate::meat::types::Placement {
+            node_id: NodeId::new(node),
+            resources: crate::meat::types::Resources::new(0, 0, 0),
+            ordinal,
+        };
+        let fences = |node: &str| match node {
+            "rootful" => Some(true),
+            "rootless" => Some(false),
+            _ => None,
+        };
+        let placements = [placement("rootful", 0), placement("rootless", 1)];
+        let refusal = standby_on_unfenced_node(&app, &placements, |node| fences(&node.0))
+            .expect("a replica on rootless runc is refused");
+        for words in [
+            "shop/db",
+            "replica 1",
+            "rootless",
+            "move it to a node that can fence its writer first",
+            "relish move shop/db --replica 1 --to NODE",
+        ] {
+            assert!(refusal.contains(words), "{words:?} not in {refusal}");
+        }
+        assert_eq!(
+            standby_on_unfenced_node(&app, &[placement("rootful", 0)], |node| fences(&node.0)),
+            None
+        );
+        assert_eq!(
+            standby_on_unfenced_node(&app, &[placement("unreported", 0)], |node| fences(&node.0)),
+            None
         );
     }
 

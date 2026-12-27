@@ -136,6 +136,54 @@ async fn acme_refusal_on_leader(
     )))
 }
 
+/// Refuse an apply that gives a running app a standby while a replica of
+/// it is placed on a node that can't fence its writer (#3284): its next
+/// start there would be refused, with its volume stuck on that node. Judged
+/// against the capability reports the leader holds; a node with none isn't
+/// judged.
+async fn standby_refusal_on_leader(
+    state: &ApiState,
+    council: &crate::council::CouncilNode,
+    config: &Config,
+) -> Option<Response> {
+    let protected: Vec<crate::meat::AppId> = config
+        .app
+        .iter()
+        .filter(|(_, spec)| crate::moves::writer_lease::standby_protected(spec))
+        .map(|(name, spec)| {
+            crate::meat::AppId::new(name, spec.namespace.as_deref().unwrap_or("default"))
+        })
+        .collect();
+    if protected.is_empty() {
+        return None;
+    }
+    let fenced: std::collections::HashMap<crate::meat::NodeId, bool> = state
+        .aggregated_rx
+        .as_ref()?
+        .borrow()
+        .capabilities
+        .iter()
+        .map(|(node, report)| (node.clone(), report.capabilities.writer_lease))
+        .collect();
+    let placements = council
+        .read_desired(|desired| {
+            protected
+                .iter()
+                .map(|app| {
+                    let placed = desired.scheduling.get(app).cloned().unwrap_or_default();
+                    (app.clone(), placed)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await;
+    placements.iter().find_map(|(app, placed)| {
+        crate::moves::writer_lease::standby_on_unfenced_node(app, placed, |node| {
+            fenced.get(node).copied()
+        })
+        .map(|refusal| (StatusCode::CONFLICT, refusal).into_response())
+    })
+}
+
 pub(super) async fn apply_handler(
     watch: Option<axum::Extension<crate::sesame::auth::CredentialWatch>>,
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
@@ -925,6 +973,9 @@ pub(super) async fn cluster_apply(
     }
 
     if let Some(refusal) = acme_refusal_on_leader(&council, &config).await {
+        return refusal;
+    }
+    if let Some(refusal) = standby_refusal_on_leader(&state, &council, &config).await {
         return refusal;
     }
 

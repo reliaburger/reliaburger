@@ -757,10 +757,14 @@ impl super::Grill for ProcessGrill {
             .unwrap_or_default()
     }
 
-    /// A leased host process dies with its owner through Linux's
-    /// parent-death signal (#2114). macOS has none (#3284).
+    /// A leased host process dies with its owner only where it runs in a
+    /// cgroup of its own, which the owner's guardian empties (#3269): an
+    /// owned runtime on rootful cgroup v2 Linux. The parent-death signal
+    /// alone reaches only the owner's direct child, not a script's children
+    /// or a server's workers, and a set-uid binary's `exec` clears it
+    /// (#3284). macOS has neither.
     fn enforces_writer_lease(&self) -> bool {
-        cfg!(target_os = "linux")
+        self.places_host_processes()
     }
 
     /// The owned execution gate joins the spec's cgroup before it runs the
@@ -2017,17 +2021,18 @@ pub(crate) mod tests {
         }
     }
 
-    /// #3284: a leased host process dies with its owner through Linux's
-    /// parent-death signal. macOS has none, so a host process there can't
-    /// run an app with a standby.
+    /// #3284 review: the parent-death signal reaches only the owner's
+    /// direct child, so a script's children or a forking server's workers
+    /// would outlive an owner the OOM killer took. A host process enforces
+    /// a writer lease only where it runs in a cgroup of its own, which the
+    /// owner's guardian empties (#3269): an owned runtime on rootful cgroup
+    /// v2 Linux. A runtime with no owners, as here, can't, on any OS.
     #[test]
-    fn host_processes_enforce_a_writer_lease_only_on_linux() {
+    fn host_processes_enforce_a_writer_lease_only_in_a_cgroup_of_their_own() {
         let grill = ProcessGrill::new();
-        assert_eq!(grill.enforces_writer_lease(), cfg!(target_os = "linux"));
-        assert_eq!(
-            crate::grill::AnyGrill::Process(grill).enforces_writer_lease(),
-            cfg!(target_os = "linux")
-        );
+        assert!(!grill.places_host_processes());
+        assert!(!grill.enforces_writer_lease());
+        assert!(!crate::grill::AnyGrill::Process(grill).enforces_writer_lease());
     }
 
     #[tokio::test]
