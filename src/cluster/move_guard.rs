@@ -338,6 +338,7 @@ impl MoveGuard {
                 node: NodeId(node_name.to_string()),
                 bytes: progress.bytes.load(Ordering::Relaxed),
                 entries: progress.entries.load(Ordering::Relaxed),
+                started_at_unix_ms: progress.started_at_unix_ms,
             });
         }
         // A source says how far its hashing is, once a target has asked
@@ -346,15 +347,15 @@ impl MoveGuard {
         // (#3138).
         for order in &assignments.moves.outgoing {
             if order.phase == MovePhase::SourceFenced
-                && let Some((bytes, entries, done)) =
-                    crate::moves::serving::hashing(node_name, order.id)
+                && let Some(counts) = crate::moves::serving::hashing(node_name, order.id)
             {
                 reports.push(MoveReport::Hashing {
                     id: order.id,
                     node: NodeId(node_name.to_string()),
-                    bytes,
-                    entries,
-                    done,
+                    bytes: counts.bytes,
+                    entries: counts.entries,
+                    done: counts.done,
+                    started_at_unix_ms: counts.started_at_unix_ms,
                 });
             }
         }
@@ -372,6 +373,9 @@ struct ImportProgress {
     bytes: AtomicU64,
     /// Files, directories and links made (#3176).
     entries: AtomicU64,
+    /// When this attempt started, in milliseconds since the Unix epoch: a
+    /// retry starts from zero under a later one (#3175).
+    started_at_unix_ms: u64,
 }
 
 /// Why an import didn't finish.
@@ -747,7 +751,10 @@ impl MoveGuard {
         let id = order.id;
         let order = order.clone();
         let volumes_dir = volumes_dir.to_path_buf();
-        let progress = Arc::new(ImportProgress::default());
+        let progress = Arc::new(ImportProgress {
+            started_at_unix_ms: crate::moves::serving::attempt_started_now(),
+            ..ImportProgress::default()
+        });
         let counted = progress.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();

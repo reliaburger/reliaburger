@@ -1135,6 +1135,8 @@ mod tests {
                 stage: crate::moves::TransferStage::Hashing,
                 bytes: 5 << 30,
                 entries: 340,
+                attempt: 1,
+                started_at_unix_ms: 1,
                 grew_at_unix_ms: 1,
             }),
         }];

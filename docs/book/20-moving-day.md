@@ -3921,6 +3921,74 @@ which is the number to watch: it's the stall clock, seen from outside.
 `#[serde(skip)]` on the second field, so the JSON is still the record alone
 and the test can pass a fixed "now" instead of reading the clock.
 
+**Starting again isn't going back (#3175).** The leader keeps a high-water
+mark of each transfer and calls only a higher count growth. That's right
+for repeated reports, and wrong the moment a node starts over. An import
+that fails at 40 GiB (a chunk that failed its digest, a source that didn't
+answer for a minute) clears its staging and starts from zero. The leader
+saw zero, then 1 GiB, then 2 GiB, all below its mark of 40, and called
+none of it growth. Ten minutes later it cancelled a retry that was copying
+at full speed. A source whose Bun restarted three hours into a hash did the
+same to itself.
+
+The fix is to say which attempt a count belongs to. Every `Importing` and
+`Hashing` report now carries `started_at_unix_ms`, when its attempt began.
+A later start is a new attempt; the watch follows it from its own count,
+and a straggling report from the old attempt moves nothing:
+
+```rust
+fn grew(&mut self, reported: Reported, now: Instant) -> bool {
+    if reported.started_at_unix_ms < self.started_at_unix_ms {
+        return false;
+    }
+    if reported.started_at_unix_ms > self.started_at_unix_ms {
+        *self = Self::starting(reported, now);
+        return !reported.is_zero();
+    }
+    ...
+```
+
+`*self = ...` replaces the whole struct behind the `&mut self` reference in
+one assignment. In C you'd `memset` and refill the fields, or forget one;
+here the compiler insists every field of the new value is set.
+
+Why a timestamp and not a counter? A counter lives in the node's memory,
+so a Bun restart takes it back to 1, which is exactly the case we're
+fixing. The wall clock survives the restart. We only ever compare a node's
+starts with its own (the target's with the target's, the source's with the
+source's), so clock skew between nodes doesn't come into it, and
+`attempt_started_now` bumps a value that would repeat within a millisecond.
+A clock that jumps backwards across a restart would make the new attempt
+look old; then the leader sees what it saw before this fix, and the stall
+clock decides.
+
+One case needed more thought. If the source's Bun restarts *during* the
+copy, it has lost its manifests and can't serve another chunk, so the
+target's import fails, starts again, and waits while the source hashes from
+zero. The leader was watching a copy, and a copy can't grow for the hours
+that takes. So a new hashing attempt after the copy has begun drops the
+copy from the watch, and the leader follows the hashing again, by the
+hashing's rules.
+
+The record's note numbers the attempts, so `relish move status` says
+`(attempt 2, from zero)` instead of showing a count that seems to fall. A
+note of a new copy attempt clears `imported_bytes`, because the last
+attempt's bytes are no proof for this one, and `Progress` carries its
+attempt's start so the council refuses one for an attempt the note doesn't
+name.
+
+That leaves a node that fails the same way every time. Each attempt that
+keeps to the floor renews the record's clock, so a link that drops at the
+same gigabyte every time would hold the replica stopped for ever, honestly
+copying. We cap it: five attempts, and the sixth cancels the move with the
+last attempt in the reason. Five is room for a Bun restart on each node and
+a flaky link or two; past that, a human should look.
+
+The issue's own case is the test that matters: an import reaches 5 GiB,
+fails, and a retry copies 100 MiB a minute. Under the old watch it's
+cancelled at minute sixteen, ten minutes after the old attempt last grew
+and still 3.9 GiB short of its mark. Under the new one it runs to the end.
+
 ### Moves in the timeline
 
 `relish move status` tells you where a move stands. It can't tell you, an

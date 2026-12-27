@@ -347,12 +347,36 @@ replay for a target that asks twice. And the leader would still need a new
 report to tell hashing from copying. With the source reporting, the manifest
 and its checks are byte for byte what they were.
 
-Known limits. An import that fails and
-starts again counts from zero, while the leader remembers the furthest
-count, so nothing grows until the new attempt passes the old one
-([#3175](https://github.com/reliaburger/reliaburger/issues/3175)). The
-hashing has the same limit: a hashing that failed, or a source whose Bun
-restarted, hashes again from zero. And the record's commit rule still
+An import that fails starts again from zero (the target clears its
+staging), and so does a hashing that failed or whose source's Bun
+restarted. Each report therefore carries `started_at_unix_ms`, when its
+attempt started by the reporting node's clock (#3175;
+`serving::attempt_started_now`, which never hands out the same value twice
+in one process). The leader keeps only the latest attempt's furthest report
+(`prune_reports`), and its watch follows an attempt with a later start from
+its own count: a new mark, and growth if it has done anything, not a count
+that went back. A late report of an earlier attempt moves nothing. Before,
+the leader kept the furthest count of any attempt, so a retry late in a
+large volume grew nothing until it passed the old count, and the stall
+deadline cancelled it while it copied at full speed. A hashing that starts
+again after the copy has begun means the copy starts over too (the source
+has no manifests to serve chunks from until it has hashed again), so the
+watch drops the copy and follows the hashing again. Only one node's clock
+is ever compared with itself: the target's starts with the target's, the
+source's with the source's.
+
+The record's note (below) numbers the attempts: `Transfer::attempt`, from
+1, goes up when the note's stage starts again (`Transfer::restarted_by`),
+and the council takes only the next number. A note of a new copy attempt
+clears `imported_bytes` and `imported_entries`, which belong to the last
+attempt, and `Progress` carries its attempt's start, so the council refuses
+one for an attempt the note doesn't name. Each attempt that keeps to the
+floor renews the record's clock, so a node that fails the same way every
+time would otherwise hold the replica stopped for ever: past
+`MAX_TRANSFER_ATTEMPTS` (five) the leader cancels the move, naming the
+last attempt.
+
+Known limits. The record's commit rule still
 measures from the record's last change, which is now the end of the
 hashing (or the last stretch a leader measured, when no leader saw it end),
 not the first byte. A target that writes its first byte `d` minutes after

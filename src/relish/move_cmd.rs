@@ -256,6 +256,8 @@ mod tests {
             stage: TransferStage::Hashing,
             bytes: 5 << 30,
             entries: 340,
+            attempt: 1,
+            started_at_unix_ms: 1,
             grew_at_unix_ms: 100_000,
         };
         assert_eq!(
@@ -278,6 +280,8 @@ mod tests {
                 stage,
                 bytes,
                 entries,
+                attempt: 1,
+                started_at_unix_ms: 1,
                 grew_at_unix_ms: 100_000,
             }));
             transfer_line(&record, 400_000).unwrap()
@@ -294,6 +298,25 @@ mod tests {
         );
     }
 
+    /// #3175: a transfer that started again says so, rather than seeming
+    /// to go back.
+    #[test]
+    fn a_transfer_that_started_again_says_which_attempt() {
+        let record = fenced(Some(Transfer {
+            stage: TransferStage::Copying,
+            bytes: 1 << 20,
+            entries: 2,
+            attempt: 2,
+            started_at_unix_ms: 1,
+            grew_at_unix_ms: 100_000,
+        }));
+        assert_eq!(
+            transfer_line(&record, 100_000).unwrap(),
+            "the target is copying the volumes (attempt 2, from zero): 1.0 MiB and 2 entries \
+             written; last grew 0s ago"
+        );
+    }
+
     /// Before the leader has heard of either stage, and once the move has
     /// left source-fenced, there's no transfer line.
     #[test]
@@ -303,6 +326,8 @@ mod tests {
             stage: TransferStage::Copying,
             bytes: 1,
             entries: 1,
+            attempt: 1,
+            started_at_unix_ms: 1,
             grew_at_unix_ms: 1,
         }));
         done.phase = MovePhase::StateReady;

@@ -965,6 +965,14 @@ m4 default/db-0: node-1 -> node-3, in progress; the source still owns it
   unresolved:   waiting for node-3 to copy the volumes from node-1
 ```
 
+When the copy or the hashing fails and starts again (a network error, a
+node's Bun restarting), it starts from zero, and the line says so:
+`the target is copying the volumes (attempt 2, from zero): 1.0 GiB and 12
+entries written`. A move gets five attempts; the sixth cancels it with
+`the transfer of default/db-0's volumes started again 5 times; a move
+allows 5 attempts (the last: ...)`. Look at both nodes' logs for why each
+attempt failed.
+
 The counts are the leader's, written to the move's record every half minute
 while they grow, so they can be that far behind. "Last grew" is the one to
 watch: a figure that keeps climbing is a move at work, and one that hasn't

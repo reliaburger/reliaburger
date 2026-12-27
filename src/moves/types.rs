@@ -307,22 +307,69 @@ pub struct Transfer {
     pub bytes: u64,
     /// Files, directories and links described or made.
     pub entries: u64,
+    /// Which attempt this is, from 1: the transfer starts again when the
+    /// target's copy or the source's hashing fails and starts over, or a
+    /// node's Bun restarts (#3175).
+    pub attempt: u32,
+    /// When the attempt's stage started, in milliseconds since the Unix
+    /// epoch by the clock of the node doing it (the source while it hashes,
+    /// the target while it copies).
+    pub started_at_unix_ms: u64,
     /// When the leader last saw the counts grow, in milliseconds since the
     /// Unix epoch by the leader's clock.
     pub grew_at_unix_ms: u64,
 }
 
 impl Transfer {
-    /// Whether `next` may replace this note: a later stage, or the same
-    /// stage further on. A note never goes back, so what people read only
-    /// grows.
-    pub fn followed_by(&self, next: &Transfer) -> bool {
-        if next.stage != self.stage {
-            return next.stage > self.stage;
+    /// Whether `next` is a new attempt: the copy started again (a later
+    /// start), the hashing did, or the source hashes again after a copy,
+    /// which means the copy will start over. Its counts start from zero.
+    pub fn restarted_by(&self, next: &Transfer) -> bool {
+        match (self.stage, next.stage) {
+            (TransferStage::Copying, TransferStage::Copying) => {
+                next.started_at_unix_ms > self.started_at_unix_ms
+            }
+            (TransferStage::Copying, _) => true,
+            (_, TransferStage::Copying) => false,
+            _ => next.started_at_unix_ms > self.started_at_unix_ms,
         }
-        next.bytes >= self.bytes
-            && next.entries >= self.entries
-            && (next.bytes, next.entries) != (self.bytes, self.entries)
+    }
+
+    /// Whether `next` may replace this note: a new attempt numbered one
+    /// more, or the same attempt further on (a later stage, or the same
+    /// stage with more counted). Within an attempt a note never goes back,
+    /// so what people read only grows, and a new attempt says so.
+    pub fn followed_by(&self, next: &Transfer) -> bool {
+        if self.restarted_by(next) {
+            return next.attempt == self.attempt.saturating_add(1);
+        }
+        if next.attempt != self.attempt {
+            return false;
+        }
+        match (self.stage, next.stage) {
+            (TransferStage::Hashing | TransferStage::Hashed, TransferStage::Copying) => true,
+            (TransferStage::Hashing, TransferStage::Hashed) => {
+                next.started_at_unix_ms == self.started_at_unix_ms
+            }
+            (old, new) if old == new => {
+                next.started_at_unix_ms == self.started_at_unix_ms
+                    && next.bytes >= self.bytes
+                    && next.entries >= self.entries
+                    && (next.bytes, next.entries) != (self.bytes, self.entries)
+            }
+            _ => false,
+        }
+    }
+
+    /// This note as the next one after `noted`: numbered as the attempt
+    /// it belongs to.
+    pub fn numbered_after(mut self, noted: Option<&Transfer>) -> Transfer {
+        self.attempt = match noted {
+            None => 1,
+            Some(noted) if noted.restarted_by(&self) => noted.attempt.saturating_add(1),
+            Some(noted) => noted.attempt,
+        };
+        self
     }
 
     /// The transfer in words: `the source is hashing the volumes: 5.0 GiB
@@ -334,16 +381,21 @@ impl Transfer {
             1 => "1 entry".to_string(),
             count => format!("{count} entries"),
         };
+        let again = if self.attempt > 1 {
+            format!(" (attempt {}, from zero)", self.attempt)
+        } else {
+            String::new()
+        };
         match self.stage {
             TransferStage::Hashing => {
-                format!("the source is hashing the volumes: {bytes} and {entries} read")
+                format!("the source is hashing the volumes{again}: {bytes} and {entries} read")
             }
             TransferStage::Hashed => format!(
-                "the source has hashed the volumes ({bytes} in {entries}); the copy hasn't \
-                 started"
+                "the source has hashed the volumes{again} ({bytes} in {entries}); the copy \
+                 hasn't started"
             ),
             TransferStage::Copying => {
-                format!("the target is copying the volumes: {bytes} and {entries} written")
+                format!("the target is copying the volumes{again}: {bytes} and {entries} written")
             }
         }
     }
@@ -453,6 +505,10 @@ pub enum MoveChange {
         bytes: u64,
         /// Files, directories and links the target has made.
         entries: u64,
+        /// When the import attempt started, by the target's clock: counts
+        /// of an attempt the record's note doesn't name are refused
+        /// (#3175).
+        started_at_unix_ms: u64,
         /// When.
         at_unix_ms: u64,
     },
@@ -848,13 +904,22 @@ impl Moves {
                 epoch,
                 bytes,
                 entries,
+                started_at_unix_ms,
                 at_unix_ms,
             } => {
                 let record = self.records.get_mut(id).ok_or(MoveRefusal::NoMove(*id))?;
                 let further = *bytes >= record.imported_bytes
                     && *entries >= record.imported_entries
                     && (*bytes, *entries) != (record.imported_bytes, record.imported_entries);
-                if record.epoch != *epoch || record.phase != MovePhase::SourceFenced || !further {
+                let noted_attempt = record
+                    .transfer
+                    .filter(|noted| noted.stage == TransferStage::Copying)
+                    .is_none_or(|noted| noted.started_at_unix_ms == *started_at_unix_ms);
+                if record.epoch != *epoch
+                    || record.phase != MovePhase::SourceFenced
+                    || !further
+                    || !noted_attempt
+                {
                     return Ok(Applied::Unchanged);
                 }
                 record.imported_bytes = *bytes;
@@ -868,12 +933,20 @@ impl Moves {
                 transfer,
             } => {
                 let record = self.records.get_mut(id).ok_or(MoveRefusal::NoMove(*id))?;
-                let follows = record
-                    .transfer
-                    .as_ref()
-                    .is_none_or(|noted| noted.followed_by(transfer));
+                let follows = match &record.transfer {
+                    None => transfer.attempt == 1,
+                    Some(noted) => noted.followed_by(transfer),
+                };
                 if record.epoch != *epoch || record.phase != MovePhase::SourceFenced || !follows {
                     return Ok(Applied::Unchanged);
+                }
+                // A copy that starts again counts from zero, so what the
+                // last attempt had imported is no proof for this one.
+                if record.transfer.is_some_and(|noted| {
+                    noted.stage == TransferStage::Copying && noted.restarted_by(transfer)
+                }) {
+                    record.imported_bytes = 0;
+                    record.imported_entries = 0;
                 }
                 record.transfer = Some(*transfer);
                 Ok(Applied::Recorded(*id))
@@ -1273,6 +1346,7 @@ mod tests {
             bytes,
             entries: 0,
             at_unix_ms: at,
+            started_at_unix_ms: 1,
         };
         assert_eq!(
             moves.apply(&progress(10, 50), &admission()),
@@ -1299,6 +1373,7 @@ mod tests {
             bytes: 99,
             entries: 0,
             at_unix_ms: 99,
+            started_at_unix_ms: 1,
         };
         assert_eq!(
             moves.apply(&stale_epoch, &admission()),
@@ -1322,6 +1397,8 @@ mod tests {
                 stage,
                 bytes,
                 entries,
+                attempt: 1,
+                started_at_unix_ms: 1,
                 grew_at_unix_ms: at,
             },
         };
@@ -1356,6 +1433,8 @@ mod tests {
                         stage: TransferStage::Hashing,
                         bytes: 6 << 30,
                         entries: 400,
+                        attempt: 1,
+                        started_at_unix_ms: 1,
                         grew_at_unix_ms: 90,
                     },
                 },
@@ -1391,6 +1470,69 @@ mod tests {
         );
     }
 
+    /// #3175: a copy that starts again is the next attempt: its note may
+    /// count less, and clears what the last attempt had imported, so the
+    /// retry's own progress can be committed. Only the next number, and
+    /// only a later start, is taken; the last attempt's counts are no proof
+    /// for this one.
+    #[test]
+    fn a_copy_that_starts_again_is_a_new_attempt_from_zero() {
+        let mut moves = Moves::default();
+        moves.apply(&request(0, "b"), &admission()).unwrap();
+        let id = MoveId(1);
+        advance(&mut moves, id, MovePhase::Prepared).unwrap();
+        advance(&mut moves, id, MovePhase::SourceFenced).unwrap();
+        let counted = |attempt, started, bytes| MoveChange::Counted {
+            id,
+            epoch: 0,
+            transfer: Transfer {
+                stage: TransferStage::Copying,
+                bytes,
+                entries: 0,
+                attempt,
+                started_at_unix_ms: started,
+                grew_at_unix_ms: 50,
+            },
+        };
+        let progress = |started, bytes| MoveChange::Progress {
+            id,
+            epoch: 0,
+            bytes,
+            entries: 0,
+            started_at_unix_ms: started,
+            at_unix_ms: 60,
+        };
+        moves.apply(&counted(1, 10, 5 << 30), &admission()).unwrap();
+        moves.apply(&progress(10, 5 << 30), &admission()).unwrap();
+        assert_eq!(moves.records[&id].imported_bytes, 5 << 30);
+        for (stale, why) in [
+            (counted(3, 20, 1 << 20), "skips an attempt"),
+            (counted(2, 5, 1 << 20), "an earlier start"),
+            (counted(1, 20, 1 << 20), "a retry under the same number"),
+        ] {
+            assert_eq!(
+                moves.apply(&stale, &admission()),
+                Ok(Applied::Unchanged),
+                "{why}"
+            );
+        }
+        assert_eq!(
+            moves.apply(&counted(2, 20, 1 << 20), &admission()),
+            Ok(Applied::Recorded(id))
+        );
+        assert_eq!(moves.records[&id].imported_bytes, 0, "cleared");
+        assert_eq!(
+            moves.apply(&progress(10, 6 << 30), &admission()),
+            Ok(Applied::Unchanged),
+            "the last attempt's progress"
+        );
+        assert_eq!(
+            moves.apply(&progress(20, 1 << 30), &admission()),
+            Ok(Applied::Recorded(id))
+        );
+        assert_eq!(moves.records[&id].imported_bytes, 1 << 30);
+    }
+
     /// #3176: a run of empty files adds entries and no bytes. That's
     /// progress, and the record keeps both counts; a count that went back
     /// isn't.
@@ -1407,6 +1549,7 @@ mod tests {
             bytes,
             entries,
             at_unix_ms: at,
+            started_at_unix_ms: 1,
         };
         moves.apply(&progress(10, 5, 50), &admission()).unwrap();
         assert_eq!(
@@ -1450,6 +1593,7 @@ mod tests {
                     bytes: 10,
                     entries: 0,
                     at_unix_ms: 40,
+                    started_at_unix_ms: 1,
                 },
                 &admission(),
             )

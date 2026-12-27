@@ -567,10 +567,12 @@ async fn manifests_or_progress(
         Ok(Ok(manifests)) => Json(manifests.as_ref()).into_response(),
         Ok(Err(reason)) => refuse(StatusCode::CONFLICT, reason),
         Err(_) => {
-            let (bytes, entries, _) = job.progress().counts();
+            let counts = job.progress().counts();
             (
                 StatusCode::ACCEPTED,
-                Json(serde_json::json!({ "hashing": { "bytes": bytes, "entries": entries } })),
+                Json(serde_json::json!({
+                    "hashing": { "bytes": counts.bytes, "entries": counts.entries }
+                })),
             )
                 .into_response()
         }

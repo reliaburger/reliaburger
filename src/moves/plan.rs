@@ -19,7 +19,7 @@
 use std::collections::BTreeSet;
 
 use super::node::MoveReport;
-use super::types::{MoveChange, MovePhase, MoveRecord, Transfer};
+use super::types::{MoveChange, MovePhase, MoveRecord, Transfer, TransferStage};
 use crate::meat::NodeId;
 use crate::units::format_bytes;
 
@@ -34,6 +34,13 @@ pub const PREPARE_DEADLINE_MS: u64 = 10 * 60 * 1000;
 /// sit before activation) sees an import that keeps copying as alive, not
 /// stuck (#657 step 2 review round 2, R2S-1).
 pub const PROGRESS_COMMIT_MS: u64 = 5 * 60 * 1000;
+
+/// The most attempts a move's transfer may take (#3175). A copy or a
+/// hashing that fails starts again from zero, and each attempt that keeps
+/// to the floor renews the record's clock, so without a cap a node that
+/// fails the same way every time would hold the replica stopped for ever.
+/// Five is room for a Bun restart on each node and a flaky link or two.
+pub const MAX_TRANSFER_ATTEMPTS: u32 = 5;
 
 /// How much newer than the record's note a transfer's growth must be for
 /// the leader to note it again ([`MoveChange::Counted`]), in milliseconds:
@@ -283,7 +290,7 @@ fn progress_due(record: &MoveRecord, context: &Context<'_>) -> Option<MoveChange
     if record.phase != MovePhase::SourceFenced || !record.carries_volumes {
         return None;
     }
-    let mut furthest: Option<(u64, u64)> = None;
+    let mut furthest: Option<(u64, u64, u64)> = None;
     for report in context.reports {
         match report {
             MoveReport::Imported { id, node, .. } if *id == record.id && *node == record.target => {
@@ -294,17 +301,27 @@ fn progress_due(record: &MoveRecord, context: &Context<'_>) -> Option<MoveChange
                 node,
                 bytes,
                 entries,
+                started_at_unix_ms,
             } if *id == record.id && *node == record.target => {
-                furthest = furthest.max(Some((*bytes, *entries)));
+                furthest = furthest.max(Some((*started_at_unix_ms, *bytes, *entries)));
             }
             _ => {}
         }
     }
-    let (bytes, entries) = furthest.filter(|(bytes, entries)| {
-        *bytes >= record.imported_bytes
-            && *entries >= record.imported_entries
-            && (*bytes, *entries) != (record.imported_bytes, record.imported_entries)
-    })?;
+    // Only the attempt the record's note names: what it has imported is
+    // the baseline, and a retry is noted (which clears it) before its
+    // progress counts (#3175).
+    let (started_at_unix_ms, bytes, entries) =
+        furthest.filter(|(started_at, bytes, entries)| {
+            let noted = record
+                .transfer
+                .filter(|noted| noted.stage == TransferStage::Copying)
+                .is_none_or(|noted| noted.started_at_unix_ms == *started_at);
+            noted
+                && *bytes >= record.imported_bytes
+                && *entries >= record.imported_entries
+                && (*bytes, *entries) != (record.imported_bytes, record.imported_entries)
+        })?;
     let unchanged_ms = context
         .now_unix_ms
         .saturating_sub(record.changed_at_unix_ms);
@@ -318,6 +335,7 @@ fn progress_due(record: &MoveRecord, context: &Context<'_>) -> Option<MoveChange
             epoch: record.epoch,
             bytes,
             entries,
+            started_at_unix_ms,
             at_unix_ms: context.now_unix_ms,
         },
     )
@@ -401,9 +419,10 @@ fn alive_due(record: &MoveRecord, context: &Context<'_>) -> Option<MoveChange> {
 }
 
 /// How far the transfer is, to note in the record for people (#3178): at
-/// once for a stage the record hasn't noted, and then when the counts have
-/// grown and their growth is [`TRANSFER_NOTE_MS`] newer than the note. Not
-/// once the copy is in: the move advances then.
+/// once for a stage or an attempt the record hasn't noted, and then when
+/// the counts have grown and their growth is [`TRANSFER_NOTE_MS`] newer
+/// than the note. Not once the copy is in: the move advances then. The
+/// note's attempt is numbered against the record's (#3175).
 fn transfer_due(record: &MoveRecord, context: &Context<'_>) -> Option<MoveChange> {
     if record.phase != MovePhase::SourceFenced || !record.carries_volumes {
         return None;
@@ -413,10 +432,16 @@ fn transfer_due(record: &MoveRecord, context: &Context<'_>) -> Option<MoveChange
         epoch: record.epoch,
         node: record.target.clone(),
     });
-    let seen = context.transfer.as_ref().filter(|_| !imported)?;
+    let seen = context
+        .transfer
+        .filter(|_| !imported)?
+        .numbered_after(record.transfer.as_ref());
+    let seen = &seen;
     let due = match &record.transfer {
         None => true,
-        Some(noted) if noted.stage != seen.stage => noted.followed_by(seen),
+        Some(noted) if noted.stage != seen.stage || noted.attempt != seen.attempt => {
+            noted.followed_by(seen)
+        }
         Some(noted) => {
             noted.followed_by(seen)
                 && seen.grew_at_unix_ms >= noted.grew_at_unix_ms.saturating_add(TRANSFER_NOTE_MS)
@@ -517,6 +542,19 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
             if let Some(reason) = refusal {
                 return Some(cancel(reason));
             }
+        }
+        if let Some(noted) = record
+            .transfer
+            .filter(|noted| noted.attempt > MAX_TRANSFER_ATTEMPTS)
+        {
+            return Some(cancel(format!(
+                "the transfer of {}'s volumes started again {} times; a move allows {} \
+                 attempts (the last: {})",
+                record.replica,
+                noted.attempt - 1,
+                MAX_TRANSFER_ATTEMPTS,
+                noted.describe()
+            )));
         }
         if let Some(pace) = too_slow(record, &context) {
             return Some(cancel(format!(
@@ -698,7 +736,7 @@ mod tests {
     use super::*;
     use crate::meat::NodeId;
     use crate::meat::types::AppId;
-    use crate::moves::types::{MoveId, MoveMode, Replica, TransferStage};
+    use crate::moves::types::{MoveId, MoveMode, Replica};
 
     fn record(phase: MovePhase) -> MoveRecord {
         MoveRecord {
@@ -815,6 +853,7 @@ mod tests {
                 node: NodeId("b".into()),
                 bytes: elapsed * (1 << 30),
                 entries: 0,
+                started_at_unix_ms: 1,
             }]);
             // The leader's own clock restarts on every bit of progress, so
             // the phase has waited at most a minute.
@@ -864,6 +903,7 @@ mod tests {
             node: NodeId("b".into()),
             bytes,
             entries: 0,
+            started_at_unix_ms: 1,
         }])
     }
 
@@ -879,6 +919,8 @@ mod tests {
             stage,
             bytes,
             entries,
+            attempt: 1,
+            started_at_unix_ms: 1,
             grew_at_unix_ms: grew_at,
         }
     }
@@ -946,6 +988,96 @@ mod tests {
             Some(MovePhase::StateReady),
             "a move with no volume has nothing to note"
         );
+    }
+
+    /// #3175: a copy that started again is noted at once as the next
+    /// attempt, though it has counted less than the last.
+    #[test]
+    fn a_copy_that_starts_again_is_noted_as_the_next_attempt() {
+        use crate::moves::TransferStage::Copying;
+        let mut moving = carrying(MovePhase::SourceFenced);
+        moving.transfer = Some(Transfer {
+            started_at_unix_ms: 10,
+            ..seen(Copying, 5 << 30, 40, 100_000)
+        });
+        let none = BTreeSet::new();
+        let retry = Transfer {
+            started_at_unix_ms: 20,
+            ..seen(Copying, 1 << 20, 2, 101_000)
+        };
+        let Some(MoveChange::Counted { transfer, .. }) = next(
+            &moving,
+            Context {
+                transfer: Some(retry),
+                ..context(&none, 200_000)
+            },
+        ) else {
+            panic!("a retry is noted at once");
+        };
+        assert_eq!(
+            transfer,
+            Transfer {
+                attempt: 2,
+                ..retry
+            }
+        );
+    }
+
+    /// #3175: each attempt that keeps to the floor renews the record's
+    /// clock, so a transfer that keeps starting again would hold the
+    /// replica stopped for ever. Past five attempts the move ends.
+    #[test]
+    fn a_transfer_that_keeps_starting_again_is_cancelled_after_five_attempts() {
+        use crate::moves::TransferStage::Copying;
+        let none = BTreeSet::new();
+        let mut moving = carrying(MovePhase::SourceFenced);
+        moving.transfer = Some(Transfer {
+            attempt: MAX_TRANSFER_ATTEMPTS,
+            ..seen(Copying, 1 << 20, 2, 100_000)
+        });
+        assert_eq!(to(next(&moving, context(&none, 200_000))), None);
+        moving.transfer = Some(Transfer {
+            attempt: MAX_TRANSFER_ATTEMPTS + 1,
+            ..seen(Copying, 1 << 20, 2, 100_000)
+        });
+        let Some(MoveChange::Cancel { reason, .. }) = next(&moving, context(&none, 200_000)) else {
+            panic!("the sixth attempt ends the move");
+        };
+        assert_eq!(
+            reason,
+            "the transfer of default/web-0's volumes started again 5 times; a move allows 5 \
+             attempts (the last: the target is copying the volumes (attempt 6, from zero): 1.0 \
+             MiB and 2 entries written)"
+        );
+    }
+
+    /// #3175: a retry's bytes are no progress until the record's note names
+    /// its attempt; the note clears what the last attempt had imported.
+    #[test]
+    fn progress_counts_only_the_attempt_the_record_notes() {
+        let mut moving = carrying(MovePhase::SourceFenced);
+        moving.transfer = Some(seen(TransferStage::Copying, 5 << 30, 0, 1_000));
+        let now = 1_000 + 2 * PROGRESS_COMMIT_MS;
+        let retry = BTreeSet::from([MoveReport::Importing {
+            id: MoveId(1),
+            node: B.clone(),
+            bytes: 10 << 30,
+            entries: 0,
+            started_at_unix_ms: 2,
+        }]);
+        assert_eq!(next(&moving, context(&retry, now)), None);
+        moving.transfer = Some(Transfer {
+            started_at_unix_ms: 2,
+            attempt: 2,
+            ..seen(TransferStage::Copying, 1 << 20, 0, 1_000)
+        });
+        assert!(matches!(
+            next(&moving, context(&retry, now)),
+            Some(MoveChange::Progress {
+                started_at_unix_ms: 2,
+                ..
+            })
+        ));
     }
 
     /// #3138: a few bytes every few minutes used to keep a move alive for
@@ -1561,6 +1693,7 @@ mod tests {
                 bytes: (1 << 30) + share,
                 entries: 0,
                 at_unix_ms: now,
+                started_at_unix_ms: 1,
             })
         );
     }
@@ -1576,6 +1709,7 @@ mod tests {
             node: NodeId("b".into()),
             bytes: 100,
             entries: 0,
+            started_at_unix_ms: 1,
         }]);
         assert_eq!(next(&moving, context(&stalled, now)), None);
         let done = BTreeSet::from([
@@ -1584,6 +1718,7 @@ mod tests {
                 node: NodeId("b".into()),
                 bytes: 200,
                 entries: 0,
+                started_at_unix_ms: 1,
             },
             MoveReport::Imported {
                 id: MoveId(1),
