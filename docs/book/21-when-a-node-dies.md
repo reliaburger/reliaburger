@@ -491,9 +491,22 @@ can't know how long its predecessor held. That's the same trade as the
 silence rule, waiting longer and never less. The write names the recovery
 epoch it's for, so one left over from an older recovery clears nothing.
 
-The cost is that every app with a standby stops for a while after a
-recovery. A recovery is rare and already an outage, so that's an easy price
-for never having two writers.
+Each leader asks for that write once: `WriterContacts` remembers it asked,
+and forgets on a new term or when the write fails, so a busy cluster
+doesn't send one per renewal until the first commits.
+
+The cost is that every app with a standby stops for a while after any
+recovery, even one where nothing failed over: for the hold, then for its
+own start. A recovery is rare and already an outage, so that's an easy
+price for never having two writers.
+
+The hold has one assumption, and review found where it breaks: it assumes
+the lost council has stopped. `recover --force` on one side of a partition
+leaves the old majority alive on the other, still renewing the node it
+promoted. Waiting doesn't help there, because those leases never run out.
+What would help is for every renewal to carry the council's recovery epoch,
+so a node that has heard from the newer council ignores the older one
+(#3294). Until that lands, the manual says to stop the old voters first.
 
 ### The model runs the product
 

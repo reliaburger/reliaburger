@@ -513,11 +513,15 @@ where
     let now = Instant::now();
     let hold = contacts.recovery_hold(recovered, now);
     let answer = answer_renewal(&paired, node, &mut contacts, now, hold);
+    let hold_served = recovered
+        .filter(|_| hold.is_none() && !contacts.hold_write_sent)
+        .map(|recovered| recovered.recovery_epoch);
+    if hold_served.is_some() {
+        contacts.hold_write_sent = true;
+    }
     Renewed {
         answer,
-        hold_served: recovered
-            .filter(|_| hold.is_none())
-            .map(|recovered| recovered.recovery_epoch),
+        hold_served,
     }
 }
 
@@ -527,9 +531,10 @@ pub struct Renewed {
     /// What the node is told.
     pub answer: WriterRenewAnswer,
     /// The recovery epoch whose grant hold this leader has now served, if
-    /// council state still records one (#3285): the handler writes
-    /// `RecoveryGrantHoldServed` for it, so the next leader doesn't hold
-    /// again.
+    /// council state still records one (#3285) and this term hasn't asked
+    /// yet: the handler writes `RecoveryGrantHoldServed` for it, so the
+    /// next leader doesn't hold again, and calls
+    /// [`WriterContacts::hold_write_failed`] if the write fails.
     pub hold_served: Option<u64>,
 }
 
@@ -603,6 +608,9 @@ pub fn unfenced_containers(spec: &AppSpec) -> Option<String> {
 pub struct WriterContacts {
     granted: TermContacts<Replica, Instant>,
     committing: BTreeSet<Replica>,
+    /// This term's leader has asked for the write that records a served
+    /// recovery hold (#3285), so it doesn't ask on every renewal.
+    hold_write_sent: bool,
 }
 
 impl WriterContacts {
@@ -615,7 +623,9 @@ impl WriterContacts {
     /// counts silence from `now`. A failover in flight keeps refusing
     /// renewals until its outcome is known.
     pub fn observe_term(&mut self, term: u64, now: Instant) {
-        self.granted.observe_term(term, now);
+        if self.granted.observe_term(term, now) {
+            self.hold_write_sent = false;
+        }
     }
 
     /// Record that `replica` was granted at `now`, to the node the council
@@ -646,6 +656,12 @@ impl WriterContacts {
         };
         let held = now.saturating_duration_since(since);
         (held < RECOVERY_GRANT_HOLD).then(|| RECOVERY_GRANT_HOLD - held)
+    }
+
+    /// The write that records a served recovery hold failed: report the
+    /// hold as served again on the next renewal, so it's written again.
+    pub fn hold_write_failed(&mut self) {
+        self.hold_write_sent = false;
     }
 
     /// Whether a failover of `replica` is committing.
@@ -1493,6 +1509,36 @@ mod tests {
         })
         .await;
         assert_eq!(renewed.hold_served, None);
+    }
+
+    /// #3293 review: the served hold is reported once per term, so the
+    /// handler writes it once rather than on every renewal until it
+    /// applies; a write that failed is reported again.
+    #[tokio::test]
+    async fn the_served_hold_is_reported_once_unless_its_write_failed() {
+        let takeover = Instant::now() - RECOVERY_GRANT_HOLD;
+        let contacts = tokio::sync::Mutex::new(WriterContacts::new());
+        contacts.lock().await.observe_term(1, takeover);
+        let (home, asked, recovered) = (node("n1"), asked_at_1(), recovered());
+        let renew = |term| {
+            renew_locked(
+                &contacts,
+                term,
+                &home,
+                &asked,
+                recovered.as_ref(),
+                || async { vec![placed_home()] },
+            )
+        };
+        assert_eq!(renew(1).await.hold_served, Some(3));
+        let again = renew(1).await;
+        assert_eq!(again.answer.granted, asked_at_1());
+        assert_eq!(again.hold_served, None);
+        contacts.lock().await.hold_write_failed();
+        assert_eq!(renew(1).await.hold_served, Some(3));
+        // A new term reports it again: the old term's write may be lost.
+        contacts.lock().await.observe_term(2, takeover);
+        assert_eq!(renew(2).await.hold_served, Some(3));
     }
 
     /// A failover as part (b) must run it: the silence check and the

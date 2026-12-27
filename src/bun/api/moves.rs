@@ -758,13 +758,15 @@ pub(super) async fn writer_lease_renew_handler(
     .await;
     if let Some(recovery_epoch) = renewed.hold_served {
         // Served: record it, so the next leader doesn't hold again. Off
-        // the answer's path; a write that's lost only means the next
-        // leader holds once more.
+        // the answer's path, and once per term; a failed write is asked
+        // for again, and one that's lost only means the next leader holds
+        // once more.
         let council = std::sync::Arc::clone(council);
         tokio::spawn(async move {
             let request = crate::council::RaftRequest::RecoveryGrantHoldServed { recovery_epoch };
             if let Err(error) = council.write(request).await {
                 crate::diag!("writer lease: recording the served recovery hold failed: {error}");
+                council.writer_contacts().lock().await.hold_write_failed();
             }
         });
     }

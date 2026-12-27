@@ -1529,6 +1529,20 @@ The whole council is gone, and one worker survives with backups turned on
    until the hold is over. The app comes back on the restored state's node, with the data that node
    holds, which may be older than the standby's.
 
+   **Every council recovery stops every app with a standby**, even when
+   nothing failed over: for the 80-second hold, plus the time each app
+   takes to start again once its lease is granted. Plan the recovery as an
+   outage of those apps.
+
+   **Before `recover --force`, stop the old voters**, or cut them off from
+   the workers. The hold assumes the lost council is really gone. An old
+   majority that's only partitioned still has a quorum on its side and goes
+   on renewing the lease of any node it promoted, for as long as the
+   partition lasts. Once the hold is over, the recovered council grants the
+   old home too, and both write. Making each node refuse a council older
+   than one it has already heard from is
+   [#3294](https://github.com/reliaburger/reliaburger/issues/3294).
+
 4. Before an old voter comes back, stop it and wipe its replaced council
    state, so it rejoins as a fresh member (next section). It never heard of
    the recovery, so it isn't fenced yet, hence `--force`.
