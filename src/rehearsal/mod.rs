@@ -521,6 +521,28 @@ pub fn finished_record(
     record
 }
 
+/// Check a copy's `restore_from` by the rules a restore's source keeps
+/// (`crate::moves::restore::check_source`): a `file://`, `s3://` or `gs://`
+/// store with no user, password, query or fragment, so no credential is
+/// ever stored in the council, and bounded keys and count.
+pub fn check_restore_from(restore_from: &RestoreFrom) -> Result<(), String> {
+    crate::moves::restore::check_source(&crate::moves::RestoreSource {
+        from: restore_from.from.clone(),
+        archives: restore_from
+            .archives
+            .iter()
+            .map(|archive| crate::moves::RestoreArchive {
+                volume: archive.volume.clone(),
+                manifest: archive.manifest.clone(),
+                size_bytes: None,
+            })
+            .collect(),
+        failure: None,
+        home_off: None,
+        app_stopped: false,
+    })
+}
+
 /// `text`, cut at a character boundary to [`REASON_BYTES_MAX`].
 pub fn clip(text: &str) -> String {
     if text.len() <= REASON_BYTES_MAX {

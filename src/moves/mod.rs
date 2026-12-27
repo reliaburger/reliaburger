@@ -112,7 +112,16 @@ pub fn node_view(
                     placement.ordinal == record.replica.ordinal && &placement.node_id == node
                 })
             });
-        let switch_owed = record.carries_volumes && record.phase.past_activation() && placed_here;
+        // A stopped app's restore places nothing: its home becomes the
+        // target, which switches the restored copy in all the same, before
+        // the operator starts the app there (#3265 review).
+        let home_here = record.is_restore()
+            && state
+                .last_placed_nodes
+                .get(&record.replica.app)
+                .is_some_and(|homes| homes.contains(node));
+        let switch_owed =
+            record.carries_volumes && record.phase.past_activation() && (placed_here || home_here);
         let staging_to_clear = record.carries_volumes && record.phase == MovePhase::Cancelled;
         if &record.target == node && (live || switch_owed || staging_to_clear) {
             moves.incoming.push(order(&record.source));

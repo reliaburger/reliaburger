@@ -384,6 +384,21 @@ fn entries(count: u64) -> String {
     }
 }
 
+/// How long a leader holds a running app's restore whose home gossip has
+/// lost but this leader doesn't yet call down, before it cancels: past the
+/// leader's own `DOWN_AFTER`, so a request made just after the home died
+/// isn't cancelled as "home is up" (#3265 review).
+pub const RESTORE_HOME_GRACE_MS: u64 = 2 * 60 * 1000;
+
+/// Whether the operator stated `record`'s home is powered off.
+fn home_stated_off(record: &MoveRecord) -> bool {
+    record
+        .restore
+        .as_ref()
+        .and_then(|restore| restore.home_off.as_deref())
+        == Some(record.source.0.as_str())
+}
+
 /// The change that takes `record` one step further, if there is one.
 pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
     let advance = |to: MovePhase| MoveChange::Advance {
@@ -441,7 +456,14 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
                     record.replica
                 )));
             }
+            // The API admits a running app's restore once gossip can't
+            // see its home, and this leader calls a node down only after
+            // its own [`RESTORE_HOME_GRACE_MS`]-bounded watch: hold while
+            // the two catch up rather than cancel (#3265 review).
             if !context.app_stopped && !source_gone {
+                if waited <= RESTORE_HOME_GRACE_MS {
+                    return None;
+                }
                 return Some(cancel(format!(
                     "app {} isn't stopped and its home {} is {}; stop it and restore again",
                     record.replica.app,
@@ -470,6 +492,20 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
         // A restore reads nothing from its source, and a dead home is the
         // case it exists for: the epoch activation hands the target keeps a
         // returning home from running the replica (#2115).
+        // A restore goes on without its home's fence only on the
+        // operator's word that the home is powered off: gossip can't tell a
+        // dead node from a cut-off one still running the app (#3265
+        // review).
+        if source_gone && !fenced && record.is_restore() && !home_stated_off(record) {
+            return Some(cancel(format!(
+                "home {} is {} and never fenced the replica; if it's powered off, restore \
+                 again with {} {}",
+                record.source,
+                context.source.describe(),
+                crate::moves::restore::node_is_off_flag(),
+                record.source
+            )));
+        }
         if source_gone && !fenced && !record.is_restore() {
             return Some(cancel(format!(
                 "source {} is {} and never fenced the replica; ordinary failover takes it",
@@ -503,10 +539,16 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
             if let Some((code, reason)) = failed {
                 return Some(MoveChange::RestoreFailed {
                     id: record.id,
-                    reason: format!(
-                        "{} couldn't restore the archive ({code}): {reason}",
-                        record.target
-                    ),
+                    reason: match crate::moves::restore::hint(&code) {
+                        Some(hint) => format!(
+                            "{} couldn't restore the archive ({code}): {reason}; {hint}",
+                            record.target
+                        ),
+                        None => format!(
+                            "{} couldn't restore the archive ({code}): {reason}",
+                            record.target
+                        ),
+                    },
                     code,
                     at_unix_ms: context.now_unix_ms,
                 });
@@ -592,6 +634,33 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
         // After activation the replica is the target's. If a stop or a
         // scale-in has since taken it away, the target retires it the
         // ordinary way, and there's nothing left to wait for.
+        // A stopped app's restore places nothing: it is done once the
+        // target says the restored copy is at the live path (#3265 review).
+        if record.is_restore()
+            && context.placed_on.is_none()
+            && record.phase == MovePhase::ActivationAuthorised
+            && !seen(MoveReport::Switched {
+                id: record.id,
+                node: record.target.clone(),
+            })
+        {
+            return if matches!(context.target, NodeHealth::Down | NodeHealth::Retired) {
+                Some(release(format!(
+                    "target {} is {} before it switched the restored copy in",
+                    record.target,
+                    context.target.describe()
+                )))
+            } else if waited > START_DEADLINE_MS {
+                Some(hold(format!(
+                    "{} hasn't said the restored copy of {} is in place within {} minutes",
+                    record.target,
+                    record.replica,
+                    START_DEADLINE_MS / 60_000
+                )))
+            } else {
+                None
+            };
+        }
         if context.placed_on != Some(&record.target) {
             return match record.phase {
                 MovePhase::RecoveryRequired => Some(release(format!(
@@ -626,6 +695,7 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
             epoch: record.epoch,
             node: record.source.clone(),
         }) || (record.is_restore()
+            && home_stated_off(record)
             && matches!(context.source, NodeHealth::Down | NodeHealth::Retired)))
         .then(|| advance(MovePhase::SourceFenced)),
         // A replica with no managed volume has no state to carry; one with
@@ -731,6 +801,8 @@ mod tests {
                     size_bytes: None,
                 }],
                 failure: None,
+                home_off: None,
+                app_stopped: false,
             }),
             ..record(phase)
         }
@@ -804,20 +876,45 @@ mod tests {
         );
     }
 
-    /// #2115: with its home dead, a restore goes on without the home's
-    /// fence, where a cold move would be cancelled: the archive is the copy
-    /// it needs, and activation's new epoch keeps the home from running the
-    /// replica if it comes back.
+    /// A restore whose operator stated its home `a` is powered off.
+    fn restore_home_off(phase: MovePhase) -> MoveRecord {
+        let mut record = restore(phase);
+        if let Some(restore) = record.restore.as_mut() {
+            restore.home_off = Some("a".into());
+        }
+        record
+    }
+
+    /// #3265 review: with its home down and the operator's word that it's
+    /// powered off, a restore goes on without the home's fence, where a
+    /// cold move would be cancelled. Without that word, gossip's "down"
+    /// might be a cut-off node still running the app, so the restore is
+    /// cancelled and the reason names the flag.
     #[test]
-    fn a_restore_goes_on_without_a_dead_homes_fence() {
+    fn a_restore_goes_on_without_a_dead_homes_fence_only_on_the_operators_word() {
         let none = BTreeSet::new();
         let dead_home = Context {
             source: NodeHealth::Down,
             ..context(&none, 2_000)
         };
         assert_eq!(
-            to(next(&restore(MovePhase::Prepared), dead_home)),
+            to(next(&restore_home_off(MovePhase::Prepared), dead_home)),
             Some(MovePhase::SourceFenced)
+        );
+        let unstated = next(&restore(MovePhase::Prepared), dead_home);
+        assert!(
+            matches!(&unstated, Some(MoveChange::Cancel { reason, .. })
+                if reason.contains("--node-is-off a")),
+            "{unstated:?}"
+        );
+        let mut elsewhere = restore(MovePhase::Prepared);
+        if let Some(restore) = elsewhere.restore.as_mut() {
+            restore.home_off = Some("c".into());
+        }
+        assert_eq!(
+            to(next(&elsewhere, dead_home)),
+            Some(MovePhase::Cancelled),
+            "a statement about another node says nothing about the home"
         );
         assert_eq!(
             to(next(&record(MovePhase::Prepared), dead_home)),
@@ -826,26 +923,88 @@ mod tests {
         );
     }
 
-    /// #2115: a restore stops if the app runs again before activation: it
-    /// was started with its home alive, or placed somewhere else.
+    /// #3265 review: the API admits a running app's restore once gossip
+    /// can't see its home, a few seconds after it died, while this leader
+    /// still calls the home up until its own down delay passes. The
+    /// restore holds through that, and is cancelled only if the home is
+    /// still up after the grace.
     #[test]
-    fn a_restore_is_cancelled_when_the_app_runs_again_before_activation() {
+    fn a_restore_requested_just_after_its_home_died_holds_until_the_leader_sees_it_down() {
         let none = BTreeSet::new();
-        let started = context(&none, 2_000);
-        let change = next(&restore(MovePhase::Requested), started);
-        assert_eq!(to(change.clone()), Some(MovePhase::Cancelled));
+        let five_seconds_in = Context {
+            waited_ms: 5_000,
+            ..context(&none, 6_000)
+        };
+        assert_eq!(
+            next(&restore_home_off(MovePhase::Requested), five_seconds_in),
+            None
+        );
+        assert!(RESTORE_HOME_GRACE_MS > crate::bun::moves::DOWN_AFTER.as_millis() as u64);
+        let later = Context {
+            waited_ms: RESTORE_HOME_GRACE_MS + 1,
+            ..context(&none, RESTORE_HOME_GRACE_MS + 10_000)
+        };
+        let change = next(&restore_home_off(MovePhase::Requested), later);
         assert!(
             matches!(&change, Some(MoveChange::Cancel { reason, .. }) if reason.contains("isn't stopped")),
             "{change:?}"
         );
+    }
+
+    /// #2115: a restore stops if the app is placed somewhere else before
+    /// activation.
+    #[test]
+    fn a_restore_is_cancelled_when_the_app_is_placed_elsewhere_before_activation() {
+        let none = BTreeSet::new();
         let elsewhere = Context {
             placed_on: Some(&*B),
             source: NodeHealth::Down,
             ..context(&none, 2_000)
         };
         assert_eq!(
-            to(next(&restore(MovePhase::SourceFenced), elsewhere)),
+            to(next(&restore_home_off(MovePhase::SourceFenced), elsewhere)),
             Some(MovePhase::Cancelled)
+        );
+    }
+
+    /// #3265 review: a stopped app's restore places nothing at activation,
+    /// so it waits for the target to say the restored copy is at the live
+    /// path, then completes; the app stays stopped.
+    #[test]
+    fn a_stopped_apps_restore_completes_once_the_target_switched_the_copy_in() {
+        let none = BTreeSet::new();
+        let unplaced = Context {
+            placed_on: None,
+            app_stopped: true,
+            ..context(&none, 2_000)
+        };
+        assert_eq!(
+            next(&restore(MovePhase::ActivationAuthorised), unplaced),
+            None,
+            "not before the switch"
+        );
+        let switched = BTreeSet::from([MoveReport::Switched {
+            id: MoveId(1),
+            node: B.clone(),
+        }]);
+        let unplaced = Context {
+            placed_on: None,
+            app_stopped: true,
+            ..context(&switched, 2_000)
+        };
+        assert_eq!(
+            to(next(&restore(MovePhase::ActivationAuthorised), unplaced)),
+            Some(MovePhase::Active)
+        );
+        let late = Context {
+            placed_on: None,
+            app_stopped: true,
+            waited_ms: START_DEADLINE_MS + 1,
+            ..context(&none, START_DEADLINE_MS + 10_000)
+        };
+        assert_eq!(
+            to(next(&restore(MovePhase::ActivationAuthorised), late)),
+            Some(MovePhase::RecoveryRequired)
         );
     }
 
@@ -868,6 +1027,7 @@ mod tests {
             Some(MoveChange::RestoreFailed { code, reason, .. }) => {
                 assert_eq!(code, "corrupted");
                 assert!(reason.contains("(corrupted)"), "{reason}");
+                assert!(reason.contains("older) archive with --archive"), "{reason}");
             }
             other => panic!("expected the restore to fail: {other:?}"),
         }

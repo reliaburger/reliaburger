@@ -257,6 +257,56 @@ fn restore_subject(
     })
 }
 
+/// Why a restore can't go ahead on what gossip says of the app's home and
+/// the operator's statement about it, if it can't (#3265 review). Gossip
+/// can't tell a dead home from a cut-off one that still runs the app and
+/// takes writes, so going on without the home's fence needs the operator's
+/// word that the home is powered off (`--node-is-off`), naming the home; a
+/// home gossip still sees isn't off, and a running app on a live home must
+/// be stopped first.
+fn restore_statement_problem(
+    app: &crate::meat::types::AppId,
+    home: Option<&crate::meat::NodeId>,
+    home_seen: bool,
+    placed: bool,
+    node_is_off: Option<&str>,
+) -> Option<String> {
+    let flag = crate::moves::restore::node_is_off_flag();
+    if let Some(named) = node_is_off {
+        let Some(home) = home else {
+            return Some(format!(
+                "{flag} names {named}, but app {app} has no home in this cluster"
+            ));
+        };
+        if home.0 != named {
+            return Some(format!(
+                "{flag} names {named}, but app {app}'s home is {home}"
+            ));
+        }
+        if home_seen {
+            return Some(format!(
+                "{named} is a live member of the cluster, so it isn't powered off"
+            ));
+        }
+        return None;
+    }
+    let home = home?;
+    if !home_seen {
+        return Some(format!(
+            "app {app}'s home {home} can't be seen by gossip, but a node cut off from the \
+             cluster may still run the app and take writes; if {home} is powered off, say so \
+             with {flag} {home}"
+        ));
+    }
+    placed.then(|| {
+        format!(
+            "app {app} runs on {home}, which is alive; stop it first (`relish stop {} -n {}`), \
+             so nothing writes to the volume the restore replaces",
+            app.name, app.namespace
+        )
+    })
+}
+
 /// The nodes a restore could go to when the operator names none, best
 /// first: live members, not cordoned or retired, with the fewest
 /// placements, then by name.
@@ -310,6 +360,29 @@ pub(super) async fn restore_request_handler(
             return refuse(StatusCode::BAD_REQUEST, format!("invalid restore: {error}"));
         }
     };
+    // Checked before anything is stored, or forwarded: the council's
+    // moves are readable by any token.
+    let source = crate::moves::RestoreSource {
+        from: command.from.clone(),
+        archives: command
+            .archives
+            .iter()
+            .map(|choice| crate::moves::RestoreArchive {
+                volume: choice.volume.clone(),
+                manifest: choice.manifest.clone(),
+                size_bytes: None,
+            })
+            .collect(),
+        failure: None,
+        home_off: command.node_is_off.clone(),
+        app_stopped: false,
+    };
+    if let Err(reason) = crate::moves::restore::check_source(&source) {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            format!("invalid restore: {reason}"),
+        );
+    }
     let Some(council) = &state.council else {
         return refuse(
             StatusCode::BAD_REQUEST,
@@ -335,20 +408,18 @@ pub(super) async fn restore_request_handler(
         Ok(subject) => subject,
         Err(reason) => return refuse(StatusCode::CONFLICT, reason),
     };
-    // The plan's rule: never while the app runs, unless its home is dead,
-    // when the archive is the copy left (#2115).
-    if subject.placed
-        && let Some(home) = &subject.home
-        && is_member(&state, home).await
-    {
-        return refuse(
-            StatusCode::CONFLICT,
-            format!(
-                "app {} runs on {home}, which is alive; stop it first (`relish stop {} -n {}`), \
-                 so nothing writes to the volume the restore replaces",
-                subject.replica.app, command.app, command.namespace
-            ),
-        );
+    let home_seen = match &subject.home {
+        Some(home) => is_member(&state, home).await,
+        None => true,
+    };
+    if let Some(problem) = restore_statement_problem(
+        &subject.replica.app,
+        subject.home.as_ref(),
+        home_seen,
+        subject.placed,
+        command.node_is_off.as_deref(),
+    ) {
+        return refuse(StatusCode::CONFLICT, problem);
     }
     let fits = async |target: &crate::meat::NodeId| match &capacity {
         Some(capacity) => capacity.move_fit(&subject.replica.app, target).await,
@@ -423,16 +494,26 @@ pub(super) async fn restore_request_handler(
         mode: crate::moves::MoveMode::Restore,
         requested_by,
         cause: MoveCause::Operator,
-        // A restore reads from the object store, not from a node.
+        // Unread for a restore: its admission takes no node transport,
+        // since nothing is pulled from a node.
         transport: crate::moves::VolumeTransport::NodeCertificates,
         at_unix_ms: now_unix_ms(),
         council_id: format!("{:032x}", rand::random::<u128>()),
-        restore: Some(crate::moves::RestoreSource {
+        restore: Some(Box::new(crate::moves::RestoreSource {
             from: command.from.clone(),
             archives: subject.archives,
             failure: None,
-        }),
+            home_off: command.node_is_off.clone(),
+            app_stopped: subject.stopped,
+        })),
     };
+    if let Some(off) = &command.node_is_off {
+        crate::bun::audit::annotate(crate::bun::audit::AuditNote {
+            app: Some(command.app.clone()),
+            namespace: Some(command.namespace.clone()),
+            details: std::collections::BTreeMap::from([("node_is_off".to_string(), off.clone())]),
+        });
+    }
     match council
         .write(crate::council::RaftRequest::Move(Box::new(change)))
         .await
@@ -1183,7 +1264,55 @@ mod tests {
             r#"{"app":"db","namespace":"default","from":"file:///b","archives":[]}"#,
         )
         .await;
-        assert_eq!(status, 409, "{body}");
-        assert!(body.contains("no node can take app"), "{body}");
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("1 to 32 archives"), "{body}");
+        for from in [
+            "s3://AKIA:secret@backups/rb",
+            "s3://backups/rb?X-Amz-Signature=deadbeef",
+            "http://backups/rb",
+        ] {
+            let command = format!(
+                r#"{{"app":"db","namespace":"default","from":"{from}",
+                "archives":[{{"volume":"/data","manifest":"m.json"}}]}}"#
+            );
+            let (status, body) = post(&router, "/v1/moves/restore", &command).await;
+            assert_eq!(status, 400, "{from}: {body}");
+        }
+        let records = council.desired_state().await.moves.records.len();
+        assert_eq!(records, 1, "nothing invalid reached the council");
+    }
+
+    /// #3265 review: whenever gossip can't see the app's home, a restore
+    /// needs `--node-is-off` naming that home; one naming another node, or
+    /// a home gossip still sees, is refused; a running app on a live home
+    /// must be stopped first.
+    #[test]
+    fn a_restore_needs_the_operators_word_whenever_gossip_cant_see_the_home() {
+        let app = AppId::new("db", "default");
+        let home = NodeId::new("node-a");
+        let problem = |seen, placed, off: Option<&str>| {
+            super::restore_statement_problem(&app, Some(&home), seen, placed, off)
+        };
+        for placed in [true, false] {
+            let refused = problem(false, placed, None).unwrap();
+            assert!(refused.contains("--node-is-off node-a"), "{refused}");
+            assert_eq!(problem(false, placed, Some("node-a")), None);
+            let wrong = problem(false, placed, Some("node-c")).unwrap();
+            assert!(wrong.contains("names node-c, but"), "{wrong}");
+            let alive = problem(true, placed, Some("node-a")).unwrap();
+            assert!(alive.contains("isn't powered off"), "{alive}");
+        }
+        let running = problem(true, true, None).unwrap();
+        assert!(running.contains("stop it first"), "{running}");
+        assert_eq!(
+            problem(true, false, None),
+            None,
+            "a stopped app on a live home"
+        );
+        assert_eq!(
+            super::restore_statement_problem(&app, None, true, false, None),
+            None,
+            "an app that never ran here"
+        );
     }
 }

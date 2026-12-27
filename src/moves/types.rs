@@ -120,6 +120,15 @@ pub struct RestoreSource {
     /// (`corrupted`, `wrong_key`, ...), once it has failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// The node the operator stated is powered off: the app's home, whose
+    /// fence the restore then goes on without (`--node-is-off`, #3265
+    /// review). Gossip alone can't tell a dead node from a cut-off one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_off: Option<String>,
+    /// Whether the app was stopped when the restore was requested. A
+    /// stopped app stays stopped after its restore; the operator starts it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app_stopped: bool,
 }
 
 /// One volume of a restore, and the archive it comes back from.
@@ -357,6 +366,10 @@ pub struct RestoreCommand {
     /// fits on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
+    /// The operator's statement that the app's home is powered off
+    /// (`--node-is-off NODE`): needed whenever gossip can't see the home.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_is_off: Option<String>,
 }
 
 /// One volume's archive in a [`RestoreCommand`].
@@ -434,9 +447,9 @@ pub enum MoveChange {
         #[serde(default)]
         council_id: String,
         /// For a restore (`mode` is [`MoveMode::Restore`]), where its data
-        /// comes from (#2115).
+        /// comes from (#2115). Boxed: the other changes are small.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        restore: Option<RestoreSource>,
+        restore: Option<Box<RestoreSource>>,
     },
     /// Note that the target's import of the move's volumes has reached
     /// `bytes` (#657 step 2 review round 2, R2S-1). Applies only while the
@@ -752,6 +765,32 @@ pub enum MoveRefusal {
         /// Where it's placed.
         node: String,
     },
+    /// A restore whose source the council won't store (#3265 review).
+    #[error("{0}")]
+    InvalidSource(String),
+    /// A restore of a running app with no statement that its home is off.
+    #[error(
+        "app {app} is placed on {node}, which may still run it; a restore goes on without \
+         {node}'s fence only on your word that it's powered off ({flag} {node})"
+    )]
+    NeedsNodeIsOff {
+        /// The app.
+        app: String,
+        /// Its home.
+        node: String,
+        /// The flag that states it.
+        flag: String,
+    },
+    /// A statement that names a node other than the app's home.
+    #[error("{flag} names {named}, but the app's home is {home}")]
+    WrongNodeIsOff {
+        /// The node named.
+        named: String,
+        /// The home.
+        home: String,
+        /// The flag.
+        flag: String,
+    },
     /// A restore request with no archive to restore from, or archives on a
     /// cold move (#2115).
     #[error("a restore names its archives, and only a restore does")]
@@ -880,7 +919,10 @@ impl Moves {
                         imported_bytes: 0,
                         reason: None,
                         stopped_in: None,
-                        restore: restore.clone(),
+                        restore: restore.as_deref().map(|restore| RestoreSource {
+                            app_stopped: admission.stopped,
+                            ..restore.clone()
+                        }),
                     },
                 );
                 Ok(Applied::Recorded(id))
@@ -1132,6 +1174,19 @@ impl Moves {
             .spec_fingerprint
             .clone()
             .ok_or_else(|| MoveRefusal::NoApp(app.clone()))?;
+        crate::moves::restore::check_source(restore).map_err(MoveRefusal::InvalidSource)?;
+        let flag = crate::moves::restore::node_is_off_flag;
+        if let Some(named) = restore
+            .home_off
+            .as_ref()
+            .filter(|named| *named != &source.0)
+        {
+            return Err(MoveRefusal::WrongNodeIsOff {
+                named: named.clone(),
+                home: source.to_string(),
+                flag: flag(),
+            });
+        }
         if admission.daemon_set {
             return Err(MoveRefusal::DaemonSet(app));
         }
@@ -1169,6 +1224,15 @@ impl Moves {
             return Err(MoveRefusal::AppRunning {
                 app,
                 node: node.to_string(),
+            });
+        }
+        // A running app's restore never waits for its home's fence, so it
+        // needs the operator's word that the home is off.
+        if !admission.stopped && admission.placed_on.is_some() && restore.home_off.is_none() {
+            return Err(MoveRefusal::NeedsNodeIsOff {
+                app,
+                node: source.to_string(),
+                flag: flag(),
             });
         }
         if admission.target_retired {

@@ -187,7 +187,7 @@ pub async fn rehearse(
                 other => other,
             },
         )?;
-    let archives = chosen
+    let archives: Vec<RehearsedArchive> = chosen
         .into_iter()
         .map(|choice| RehearsedArchive {
             taken_at_unix_ms: taken.get(&choice.manifest).copied().unwrap_or_default(),
@@ -195,6 +195,26 @@ pub async fn rehearse(
             manifest: choice.manifest,
         })
         .collect();
+    let source = crate::config::app::RestoreFrom {
+        from: options.from.clone(),
+        namespace: options.namespace.clone(),
+        app: options.app.clone(),
+        archives: archives
+            .iter()
+            .map(
+                |archive: &RehearsedArchive| crate::config::app::RestoreFromArchive {
+                    volume: archive.volume.clone(),
+                    manifest: archive.manifest.clone(),
+                },
+            )
+            .collect(),
+    };
+    crate::rehearsal::check_restore_from(&source).map_err(|reason| {
+        RelishError::InvalidArgument {
+            argument: "--from".into(),
+            reason,
+        }
+    })?;
     let start = RehearsalStart {
         id: format!("{:016x}", rand::random::<u64>()),
         app: options.app.clone(),

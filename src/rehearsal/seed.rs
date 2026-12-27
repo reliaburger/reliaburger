@@ -98,6 +98,15 @@ pub async fn fill_volumes(
             retry: false,
         });
     };
+    // The same rules a restore's source keeps (#3265's review), checked
+    // again here: the council checked them, but this is what opens it.
+    if let Err(reason) = super::check_restore_from(restore_from) {
+        return Err(SeedFailure {
+            code: crate::moves::restore::INVALID_SOURCE.to_string(),
+            reason,
+            retry: false,
+        });
+    }
     let store =
         ArchiveStore::from_url(&restore_from.from).map_err(|error| SeedFailure::archive(&error))?;
     let mut filled = 0;
@@ -115,6 +124,7 @@ pub async fn fill_volumes(
             });
         };
         empty(&path).await?;
+        let room = room_for(&volumes_dir, &path).await?;
         let expect = ArchiveVolume {
             namespace: restore_from.namespace.clone(),
             app: restore_from.app.clone(),
@@ -126,6 +136,7 @@ pub async fn fill_volumes(
                 &seal,
                 &path,
                 &expect,
+                room,
                 Arc::new(std::sync::atomic::AtomicU64::new(0)),
             )
             .await
@@ -146,6 +157,32 @@ pub async fn fill_volumes(
         filled += 1;
     }
     Ok(filled)
+}
+
+/// The room a copy's volume at `path` has, as a restore's staging does
+/// (#3265's review): the volumes filesystem's free space for the download
+/// and, unless the volume is a loop image allocated in full, the files; and
+/// the volume's own size. The reader refuses an archive that won't fit
+/// (`volume_too_small`, `no_space`) before it downloads anything.
+async fn room_for(
+    volumes_dir: &Path,
+    path: &Path,
+) -> Result<crate::grill::archive::Room, SeedFailure> {
+    let (volumes_dir, path) = (volumes_dir.to_path_buf(), path.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        let recorded = crate::grill::volume::recorded_volume(&path)
+            .map_err(|error| SeedFailure::io(error.to_string()))?;
+        let (backend, volume_size) =
+            recorded.unwrap_or((crate::grill::btrfs::VolumeBackend::Plain, None));
+        Ok(crate::grill::archive::Room {
+            free_bytes: crate::cluster::move_guard::free_bytes(&volumes_dir)
+                .map_err(SeedFailure::io)?,
+            volume_size,
+            unpacks_here: backend != crate::grill::btrfs::VolumeBackend::LoopMount,
+        })
+    })
+    .await
+    .map_err(|error| SeedFailure::io(error.to_string()))?
 }
 
 /// Empty `path`, keeping it: it's a subvolume, a mount point or a plain
@@ -498,6 +535,34 @@ mod tests {
             assert_eq!(backend, Some(expected));
             assert_eq!(bytes, b"from the archive", "{expected:?}");
             assert!(!still_there, "{expected:?}: retirement left the volume");
+        }
+    }
+
+    /// #3265's review: a copy opens only a store a restore could, so a
+    /// URL with credentials in it, or another scheme, fails before
+    /// anything is opened, as `invalid_source`.
+    #[tokio::test]
+    async fn a_copy_refuses_a_store_a_restore_would_refuse() {
+        let store = tempfile::tempdir().unwrap();
+        let volumes = tempfile::tempdir().unwrap();
+        let mut spec = copy_spec(store.path(), "default/db/n1/data/manifests/1.json");
+        provision(volumes.path(), &spec);
+        for from in [
+            "https://bucket.example/volumes",
+            "s3://key:secret@bucket/volumes",
+            "s3://bucket/volumes?X-Amz-Signature=abc",
+        ] {
+            spec.restore_from.as_mut().unwrap().from = from.to_string();
+            let failure = fill_volumes(
+                volumes.path().to_path_buf(),
+                Some(seal()),
+                NAMESPACE,
+                "db",
+                spec.restore_from.as_ref().unwrap(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(failure.code, "invalid_source", "{from}: {failure}");
         }
     }
 

@@ -474,9 +474,7 @@ fn validate_restore_from(
     app: &super::app::AppSpec,
     restore_from: &super::app::RestoreFrom,
 ) -> Result<(), String> {
-    if restore_from.from.is_empty() || restore_from.from.len() > 512 {
-        return Err("names the store it restores from, in at most 512 bytes".to_string());
-    }
+    crate::rehearsal::check_restore_from(restore_from)?;
     if !valid_workload_label(&restore_from.app) || !valid_workload_label(&restore_from.namespace) {
         return Err("names the app its archives were taken of".to_string());
     }

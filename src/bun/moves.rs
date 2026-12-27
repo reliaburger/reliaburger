@@ -452,9 +452,10 @@ pub fn report_fits(report: &MoveReport, record: &MoveRecord) -> bool {
         } => {
             record.is_restore()
                 && *node == record.target
-                && code.len() <= MAX_REFUSAL_BYTES
+                && crate::moves::restore::known_code(code)
                 && reason.len() <= MAX_REFUSAL_BYTES
         }
+        MoveReport::Switched { node, .. } => record.is_restore() && *node == record.target,
         MoveReport::Prepared { node, .. }
         | MoveReport::Started { node, .. }
         | MoveReport::Imported { node, .. }

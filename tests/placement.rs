@@ -1658,8 +1658,10 @@ async fn export_archive(
 /// #2115 (0.4.2 group 2): restore a volume app from a `file://` store onto
 /// the other node of two. The restore refuses while the app runs on its
 /// live home; once it's stopped, the target unpacks the archive into the
-/// move's staging, activation switches it in, the app starts there on the
-/// archive's data, and the old home keeps its copy as a tombstone.
+/// move's staging, activation switches it in and makes the target the
+/// app's home, the app stays stopped until it's applied again and then
+/// starts there on the archive's data, and the old home keeps its copy as
+/// a tombstone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
 async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
@@ -1713,6 +1715,7 @@ async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
             manifest,
         }],
         to: Some(target.into()),
+        node_is_off: None,
     };
     let refused = n1.client.restore_request(&command).await;
     assert!(
@@ -1726,6 +1729,15 @@ async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
         .await
         .expect("stop did not hang")
         .expect("stop succeeded");
+    let mut stopped = false;
+    for _ in 0..120 {
+        if nodes_with_live(&nodes, "db").await.is_empty() {
+            stopped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(stopped, "db never stopped");
     let record = n1
         .client
         .restore_request(&command)
@@ -1739,7 +1751,11 @@ async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
         let listing = n1.client.moves().await.expect("move listing");
         let restored = listing.moves.iter().find(|m| m.id == record.id).cloned();
         let phase = restored.as_ref().map(|m| m.phase);
-        if phase == Some(reliaburger::moves::MovePhase::Completed) && live == [target.to_string()] {
+        assert!(
+            live.is_empty(),
+            "the stopped app started during its restore: {live:?}"
+        );
+        if phase == Some(reliaburger::moves::MovePhase::Completed) {
             break;
         }
         assert!(
@@ -1773,6 +1789,19 @@ async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
         tombstones.len(),
         1,
         "the old home keeps its copy: {tombstones:?}"
+    );
+    // The app stays stopped after its restore (#3265 review); applying it
+    // again starts it on its new home, on the archive's data.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        nodes_with_live(&nodes, "db").await.is_empty(),
+        "still stopped"
+    );
+    let started = apply_until_live(&n1, &nodes, db, "db").await;
+    assert_eq!(started, [target.to_string()]);
+    assert_eq!(
+        std::fs::read(volume_on(target, "db").join("rows")).unwrap(),
+        b"from the archive\n"
     );
 
     shutdown.cancel();

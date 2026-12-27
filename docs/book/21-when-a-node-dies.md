@@ -291,13 +291,30 @@ The leader's plan (`moves::plan::next`) changes in three places:
    its replica leaves its source. A restore is cancelled if the app is
    started again while its home is alive, or placed on some other node:
    either way something could be writing to the copy we're about to replace.
-2. **A dead home needn't fence.** A cold move whose source dies before it
-   fenced the replica is cancelled, because the source holds the only copy.
-   For a restore, a dead home is the whole point. The leader takes the move
-   past `Prepared` without the home's `Fenced` report, and the epoch that
-   activation hands the target keeps the home from running the replica if it
-   ever comes back. A live home (an app you stopped) still fences first, as
-   a cold move's source does, so its runtime has really let go of the volume.
+2. **A dead home needn't fence, on your word.** A cold move whose source
+   dies before it fenced the replica is cancelled, because the source holds
+   the only copy. For a restore, a dead home is the whole point, and that's
+   exactly where the opening of this chapter bites: "dead" to gossip only
+   means gossip can't see the node. A home behind a broken switch looks the
+   same, and it keeps running PostgreSQL for the clients on its side. These
+   apps have no writer lease (that's for standby-protected apps), so nothing
+   would stop it. Our first version took gossip's word, and the review
+   caught it. Now the leader goes on without the home's `Fenced` report only
+   when the operator has said the home is powered off:
+   `relish snapshot restore db ... --node-is-off node-1`. The statement must
+   name the home, the API refuses it for a node gossip still sees, and the
+   record keeps it, as do the audit trail and the timeline, so the
+   post-mortem knows whose word let the restore go on. A live home (an app
+   you stopped) still fences first, as a cold move's source does, so its
+   runtime has really let go of the volume.
+
+   The API and the leader also have to agree on when a node is dead. The
+   API asks gossip, which loses a node in seconds; the leader's move loop
+   calls a node down only after watching it for 30 seconds of its own. A
+   restore requested in between was admitted and then cancelled with "its
+   home is up". So the leader now holds a running app's restore for up to
+   two minutes (`RESTORE_HOME_GRACE_MS`, which a test keeps above the
+   leader's `DOWN_AFTER`) before it believes the home is really back.
 3. **A failed archive cancels with its code.** The target reports
    `RestoreFailed { code, reason }`, and the leader cancels the restore with
    `MoveChange::RestoreFailed`, which records the reader's code on the
@@ -305,16 +322,22 @@ The leader's plan (`moves::plan::next`) changes in three places:
    say, and an agent can tell a missing key from a corrupted archive without
    parsing English.
 
-Everything after activation is the cold move's code, untouched: the target
-switches the staged copy in before the replica can start, reports `Started`
-and then `Healthy`, and the old home renames its copy to a tombstone.
+Everything after activation for a running app is the cold move's code,
+untouched: the target switches the staged copy in before the replica can
+start, reports `Started` and then `Healthy`, and the old home renames its
+copy to a tombstone.
 
-One more thing activation does for a restore: it starts the app. A restore
-of a stopped app has no placement to move, so activation removes the app
-from the stopped set and places the replica on the target. You stopped the
-app only so nothing would write to the old copy; once the new copy is in
-place, there's no reason to keep it down, and a restore that ends "healthy on
-node-2" is a much better promise than one that ends "go and start it".
+A stopped app is different. Our first version un-stopped it at activation,
+reasoning that you only stopped it to protect the old copy. The review
+pushed back, and it was right: a restore that quietly starts a database
+you stopped is a surprise, and surprises during a recovery are how a bad
+day gets worse. So a restore leaves the app in the run state it had.
+Activation makes the target the stopped app's home (its
+`last_placed_nodes`) and places nothing. With nothing to start, the target
+has nothing that would report `Started`, so it reports `Switched` once the
+restored copy is at the live path, and the restore completes on that. The
+completion message, `relish move status` and the manual all say the same
+thing: apply the app again to start it, and it starts on its new home.
 
 ### Unpacking into a volume that already exists
 
@@ -334,10 +357,20 @@ import:
 
 1. Make the staging (`prepare_move_staging`) and empty it. An earlier attempt
    that crashed before its receipt left nothing worth keeping.
-2. Download the archive beside the staging, check its length and digest,
+2. Check before trusting anything: the store URL (no credentials, no
+   presigned query, since the move's record is readable by any token), then
+   the archive's header and the manifest's authentication, from a ranged
+   read of at most a few hundred bytes. Only then do the manifest's sizes
+   mean anything, so only then does the target check the archive fits: its
+   files in the volume's size (`volume_too_small`), the spool and the files
+   in the free space (`no_space`). A full disk doesn't empty itself, so
+   neither is retried. The review caught both orders the other way round: a
+   tampered manifest's `archive_bytes` used to size the download before its
+   tag was checked.
+3. Download the archive beside the staging, check its length and digest,
    then unpack it, counting bytes as it goes, so the leader's stall deadline
    sees a large restore making progress rather than a stuck one.
-3. Sync every file and directory, then write the receipt, durably.
+4. Sync every file and directory, then write the receipt, durably.
 
 The receipt is the commit point. Without one, the staging is nothing, and the
 next pass starts again. With one, the restore is done here, and activation
@@ -418,11 +451,16 @@ the same choice for the same reason.
 ### Testing it
 
 The plan's unit tests (`moves::plan`) drive each new rule: a stopped app's
-restore waits for its live home to fence; a dead home's doesn't, where a cold
-move is cancelled; an app started again cancels it; a failed archive cancels
-it with the reader's code. The council's tests check that the admission
-refuses a running app and a restore missing a volume, and that activation
-places the replica on the target, un-stops the app and bumps its epoch.
+restore waits for its live home to fence; a dead home's goes on only with the
+statement that it's off, naming it, where a cold move is cancelled; a restore
+requested five seconds after the home died holds instead of being cancelled;
+a stopped app's restore completes once the target says it switched; a failed
+archive cancels it with the reader's code and a hint. The council's tests
+check that the admission refuses a running app without the statement, a
+statement naming another node, a source URL with credentials or a query, and
+a restore missing a volume, and that activation moves a stopped app's home
+while it stays stopped. The API's tests check the same rules against what
+gossip says of the home.
 
 `cluster::move_guard`'s tests run the target half against a real exported
 archive in a `file://` store: a staging half-filled by a crash is emptied and
@@ -433,10 +471,11 @@ or `manifest_missing`, and leaves nothing that could be switched in.
 
 `make test-cluster` runs the whole thing on two in-process nodes: the restore
 is refused while the app runs, then the app is stopped, the restore unpacks
-the archive onto the other node, the app starts there on the archive's data,
-and the old home keeps its copy as a tombstone. `make test-linux` runs the
-target half as root onto a Btrfs subvolume with a quota, a loop-ext4 image
-and a plain directory.
+the archive onto the other node and completes with the app still stopped,
+applying the app starts it there on the archive's data, and the old home keeps
+its copy as a tombstone. `make test-linux` runs the target half as root onto
+a Btrfs subvolume with a quota, a loop-ext4 image and a plain directory, and
+checks that a cancelled restore's staging goes on each.
 
 ## Rehearsals: a restore you throw away
 

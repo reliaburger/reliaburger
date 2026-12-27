@@ -100,6 +100,13 @@ impl std::fmt::Display for Shown {
         if let Some(restore) = &record.restore {
             writeln!(f, "  restore from: {}", restore.from)?;
             writeln!(f, "  old home:     {}", record.source)?;
+            if let Some(off) = &restore.home_off {
+                writeln!(
+                    f,
+                    "  stated off:   {off} ({})",
+                    crate::moves::restore::node_is_off_flag()
+                )?;
+            }
             for archive in &restore.archives {
                 writeln!(f, "  archive:      {} {}", archive.volume, archive.manifest)?;
             }
@@ -143,13 +150,16 @@ fn from_label(record: &MoveRecord) -> String {
 
 /// The outcome in words, which `relish move status` leads with.
 pub fn outcome(record: &MoveRecord) -> &'static str {
-    if record.is_restore() {
+    if let Some(restore) = &record.restore {
         return match record.phase {
+            MovePhase::Completed if restore.app_stopped => {
+                "restored; the app stays stopped on its new home: apply it again (`relish apply`) to start it"
+            }
             MovePhase::Completed => "restored",
             MovePhase::Cancelled => "cancelled; the app's volumes are as they were",
             MovePhase::RecoveryRequired => "needs recovery",
             MovePhase::Released => "released; ordinary scheduling places the replica",
-            phase if phase.activated() => "the restored copy is the app's; starting it",
+            phase if phase.activated() => "the restored copy is the app's; finishing",
             _ => "in progress; nothing has changed yet",
         };
     }

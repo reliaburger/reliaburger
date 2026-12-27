@@ -122,6 +122,9 @@ pub(super) async fn rehearsal_start_handler(
             })
             .collect(),
     };
+    if let Err(reason) = crate::rehearsal::check_restore_from(&restore_from) {
+        return refuse(StatusCode::BAD_REQUEST, reason);
+    }
     let egress = if start.allow_egress {
         Egress::AsTheApp
     } else {
