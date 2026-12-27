@@ -39,8 +39,9 @@ pub const ROUND_EVERY: Duration = Duration::from_secs(1);
 /// long in this node's own view of gossip, timed from when gossip first
 /// called the node dead (#3310). That rides out a gossip blip, and a node
 /// that has only just started and whose view of the members hasn't settled
-/// yet, without cancelling or releasing every move at once. Thirty seconds is a few suspicion
-/// timeouts: long next to a blip, short next to the ten-minute deadlines.
+/// yet, without cancelling or releasing every move at once. Thirty seconds
+/// is a few suspicion timeouts: long next to a blip, short next to the
+/// ten-minute deadlines.
 pub const DOWN_AFTER: Duration = Duration::from_secs(30);
 
 /// The most reports the leader keeps. Every report names a move that holds
@@ -210,7 +211,7 @@ impl Watch {
     }
 
     /// Whether `node` has been dead or gone (not in `not_dead`) for at
-    /// least [`DOWN_AFTER`] in this leader's view.
+    /// least [`DOWN_AFTER`] in this node's view of gossip.
     pub(crate) fn down(&mut self, node: &NodeId, not_dead: &[NodeId], now: Instant) -> bool {
         if not_dead.contains(node) {
             self.down_since.remove(node);
