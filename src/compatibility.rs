@@ -623,10 +623,13 @@ pub struct Compatibility {
 /// clear a standby (state). `UnplacedReason::NoVolumeSnapshots`, appended
 /// last, in the scheduler's stored reasons (state). An older node can't
 /// read the entry or the snapshot; the release's bumps already keep it out.
-/// Nodes never learn of a standby from the app spec, so declaring one
-/// restarts nothing: the home and the standby get it as a per-node order in
-/// the placement poll, as they get their moves, which the copy loop adds
-/// (and group 4's writer lease will ride beside).
+/// A node's share of the app carries only that it's standby-protected (the
+/// window normalised, `StandbySpec::protection_marker`), and so does its
+/// rollout fingerprint: a protected replica starts under the writer lease
+/// (#3263), so declaring or removing `[standby]` rolls each replica once.
+/// The window and everything else about the copy reach the home and the
+/// standby as a per-node order in the placement poll, as their moves do
+/// (the copy loop adds it), so changing them restarts nothing.
 /// `NodeCapabilities::volume_snapshots`, in every capability report a node
 /// sends the leader (protocol): postcard has no field names, so a 0.4.1
 /// leader can't decode a 0.4.2 node's report, or the other way round.

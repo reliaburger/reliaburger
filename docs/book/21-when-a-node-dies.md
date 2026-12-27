@@ -47,6 +47,17 @@ value as a `String` and hands it to our `TryFrom<String>`, which here parses
 ever holds a window we can't keep. Once the type exists, its rules can't be
 skipped.
 
+Declaring a standby restarts the app once, and that took a decision. The
+copy needs nothing from the running replica, and the first version left
+`[standby]` out of what a node receives, so declaring one restarted
+nothing. But the writer lease from earlier in this chapter is enforced by
+the workload owner, and an owner only takes a lease for a workload it
+*started* leased: a replica already running when the standby was declared
+would run unfenced. So a node's share of the app now says "this app is
+standby-protected", with the window normalised away, and that's part of the
+version a rollout compares. Adding or removing a standby rolls each replica
+once; moving `max_loss` from five minutes to ten rolls nothing.
+
 Some apps can't have a standby at all, and the spec alone says which. A
 standby copies one replica's volumes, so an app with three replicas, a daemon
 set or an autoscaler is refused; apps with replicas usually replicate their

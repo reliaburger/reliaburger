@@ -888,7 +888,10 @@ from `1m` to `24h`, written like the other durations (`"90s"`, `"5m"`,
 `"1h"`). The copy is asynchronous. There's no synchronous replication, so a
 failover loses whatever was written since the last complete copy, and the
 promise is that this is bounded, stated in advance, and visible when it's at
-risk. Declaring a standby, or changing its window, restarts nothing.
+risk. Declaring a standby, or removing it, restarts the app once, because
+a standby-protected app runs under a lease that keeps its node from writing
+after a failover, and it has to start that way; changing `max_loss`
+restarts nothing.
 
 This build keeps the copy: the leader picks the standby node and records it
 in the council, and the standby pulls each copy from the app's node, as

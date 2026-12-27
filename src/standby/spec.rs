@@ -40,6 +40,19 @@ pub struct StandbySpec {
 }
 
 impl StandbySpec {
+    /// What a node's share of the app, and the app's rollout version, keep
+    /// of its standby: that it has one, with the window normalised to
+    /// [`MAX_MAX_LOSS`]. A replica of a standby-protected app is started
+    /// under the writer lease, and the process owner takes a lease only for
+    /// a workload started leased (#2114, group 4's #3263), so declaring or
+    /// removing a standby rolls each replica once. The window is the
+    /// leader's and the copy loop's, so changing it restarts nothing.
+    pub fn protection_marker(standby: Option<&StandbySpec>) -> Option<StandbySpec> {
+        standby.map(|_| StandbySpec {
+            max_loss: MaxLoss(MAX_MAX_LOSS),
+        })
+    }
+
     /// How often the home node takes a cut and sends it: half the window,
     /// so a copy that's one interval late is still inside it.
     pub fn copy_interval(&self) -> Duration {
@@ -231,6 +244,22 @@ mod tests {
                 .to_string();
         assert!(error.contains("unknown field"), "{error}");
         assert!(toml::from_str::<AppSpec>(&format!("{DB}[standby]\n")).is_err());
+    }
+
+    #[test]
+    fn the_protection_marker_keeps_that_there_is_a_standby_not_its_window() {
+        let five = StandbySpec {
+            max_loss: "5m".parse().unwrap(),
+        };
+        let hour = StandbySpec {
+            max_loss: "1h".parse().unwrap(),
+        };
+        assert_eq!(
+            StandbySpec::protection_marker(Some(&five)),
+            StandbySpec::protection_marker(Some(&hour))
+        );
+        assert!(StandbySpec::protection_marker(Some(&five)).is_some());
+        assert_eq!(StandbySpec::protection_marker(None), None);
     }
 
     #[test]
