@@ -272,4 +272,156 @@ mod tests {
         assert!(error.contains("isn't on this node"), "{error}");
         assert!(!live(root.path()).exists());
     }
+
+    /// #2114 on real Btrfs, end to end between two filesystems: node-3 (the
+    /// home) seeds node-2 and sends it an increment; the failover makes
+    /// node-2's received cut its live volume, which takes writes while the
+    /// cut stays as it was; and node-2, the new home, brings node-3 back up
+    /// to date as its standby with an incremental send against that cut,
+    /// which node-3 receives against the cut it took itself.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+    fn btrfs_failover_activates_the_received_cut_and_sends_back_against_it() {
+        use crate::standby::copy::tests::BtrfsMount;
+        use crate::standby::copy::{HeldReceipt, HomeCuts, RECEIPT_SCHEMA, ReceivedVolume};
+
+        let send = |args: &[String]| -> Vec<u8> {
+            let output = std::process::Command::new("btrfs")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "btrfs {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            crate::standby::frame::frame_all(&output.stdout[..]).unwrap()
+        };
+        let receipt =
+            |name: &str, parent: Option<&str>, checked: crate::standby::frame::Checked| {
+                let (generation, sequence) = crate::standby::copy::parse_cut_name(name).unwrap();
+                HeldReceipt {
+                    schema: RECEIPT_SCHEMA,
+                    name: name.to_string(),
+                    generation,
+                    sequence,
+                    taken_at_unix_ms: sequence * 1000,
+                    epoch: 0,
+                    home: "home".into(),
+                    volumes: vec![ReceivedVolume {
+                        volume: "/data".into(),
+                        sha256: hex::encode(checked.digest),
+                        bytes: checked.bytes,
+                        parent: parent.map(str::to_string),
+                    }],
+                }
+            };
+        let old_home = BtrfsMount::new();
+        let new_home = BtrfsMount::new();
+        let volumes = vec!["/data".to_string()];
+        let live = crate::grill::volume::VolumeManager::new(&old_home.mount)
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        let big = vec![3u8; 4 << 20];
+        std::fs::write(live.join("table"), &big).unwrap();
+        std::fs::write(live.join("wal"), b"v1").unwrap();
+        let old_cuts = HomeCuts::new(&old_home.mount);
+        let held_on_new = HeldCuts::new(&new_home.mount);
+        old_cuts.take("default", "db", &volumes, "g1-1").unwrap();
+        let seed = send(
+            &old_cuts
+                .send_args("default", "db", "/data", "g1-1", None)
+                .unwrap(),
+        );
+        let checked = held_on_new
+            .receive("default", "db", "/data", "g1-1", &seed[..])
+            .unwrap();
+        held_on_new
+            .write_receipt("default", "db", &receipt("g1-1", None, checked))
+            .unwrap();
+        std::fs::write(live.join("wal"), b"v2").unwrap();
+        old_cuts.take("default", "db", &volumes, "g1-2").unwrap();
+        let increment = send(
+            &old_cuts
+                .send_args("default", "db", "/data", "g1-2", Some("g1-1"))
+                .unwrap(),
+        );
+        let checked = held_on_new
+            .receive("default", "db", "/data", "g1-2", &increment[..])
+            .unwrap();
+        held_on_new
+            .write_receipt("default", "db", &receipt("g1-2", Some("g1-1"), checked))
+            .unwrap();
+        // Writes the old home took after its last cut: the failover loses them.
+        std::fs::write(live.join("wal"), b"v3, lost").unwrap();
+
+        // The failover: g1-2 becomes node-2's live volume.
+        let sized = vec![("/data".to_string(), None)];
+        activate(
+            &new_home.mount,
+            "default",
+            "db",
+            &sized,
+            "g1-2",
+            MoveId(7),
+            1,
+        )
+        .unwrap();
+        let new_live = live_of(&new_home.mount);
+        assert_eq!(std::fs::read(new_live.join("wal")).unwrap(), b"v2");
+        assert_eq!(std::fs::read(new_live.join("table")).unwrap(), big);
+        std::fs::write(new_live.join("wal"), b"v4 on the new home").unwrap();
+        let cut = held_on_new.path("default", "db", "/data", "g1-2").unwrap();
+        assert_eq!(std::fs::read(cut.join("wal")).unwrap(), b"v2");
+        // Again, as the next pass runs it: nothing changes.
+        activate(
+            &new_home.mount,
+            "default",
+            "db",
+            &sized,
+            "g1-2",
+            MoveId(7),
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(new_live.join("wal")).unwrap(),
+            b"v4 on the new home"
+        );
+
+        // node-2 is the home of generation 2 now; node-3 its standby, with
+        // g1-2 the base both hold.
+        let new_cuts = HomeCuts::new(&new_home.mount);
+        new_cuts.take("default", "db", &volumes, "g2-1").unwrap();
+        let back = send(
+            &new_cuts
+                .send_args_against("default", "db", "/data", "g2-1", &cut)
+                .unwrap(),
+        );
+        assert!(
+            back.len() * 10 < seed.len(),
+            "the send back of {} bytes against the base, a seed of {}",
+            back.len(),
+            seed.len()
+        );
+        let held_on_old = HeldCuts::new(&old_home.mount);
+        let checked = held_on_old
+            .receive("default", "db", "/data", "g2-1", &back[..])
+            .unwrap();
+        held_on_old
+            .write_receipt("default", "db", &receipt("g2-1", Some("g1-2"), checked))
+            .unwrap();
+        let copy = held_on_old.path("default", "db", "/data", "g2-1").unwrap();
+        assert_eq!(
+            std::fs::read(copy.join("wal")).unwrap(),
+            b"v4 on the new home"
+        );
+        assert_eq!(std::fs::read(copy.join("table")).unwrap(), big);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn live_of(root: &Path) -> PathBuf {
+        live(root)
+    }
 }

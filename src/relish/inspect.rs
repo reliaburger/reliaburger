@@ -364,6 +364,9 @@ pub fn render(inspection: &Inspection) -> String {
                         "  Waiting:   for {home}, which holds its volume and is out of the cluster"
                     );
                 }
+                if let Some(standby) = &app.standby {
+                    let _ = writeln!(out, "  Standby:   {}", standby.describe());
+                }
                 for replicas in &unseen {
                     let _ = writeln!(out, "  Unknown:   {}", replicas.describe());
                 }
@@ -487,6 +490,7 @@ mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
         }
     }
 
@@ -797,6 +801,42 @@ mod tests {
         assert!(
             output.contains(
                 "  Waiting:   for node-2, which holds its volume and is out of the cluster\n"
+            ),
+            "{output}"
+        );
+    }
+
+    /// #2114: an app with a standby says where its copy is and how old,
+    /// against the window it states.
+    #[test]
+    fn a_standby_app_says_where_its_copy_is_and_how_old() {
+        let inspection = Inspection {
+            name: "hello".to_string(),
+            unreachable: BTreeMap::new(),
+            desired: Ok(vec![DesiredAppEvidence {
+                standby: Some(crate::standby::evidence::StandbyEvidence {
+                    node: Some("node-2".to_string()),
+                    state: crate::standby::StandbyState::Current,
+                    max_loss_secs: 300,
+                    copy_age_secs: Some(130),
+                    reason: None,
+                    fits: false,
+                    seeding_for_secs: None,
+                    new_volume: None,
+                }),
+                ..desired(1, &[("node-1", 1)])
+            }]),
+            nodes: vec![NodeReport {
+                node: "node-1".to_string(),
+                answer: NodeAnswer::Answered(Vec::new()),
+            }],
+        };
+
+        let output = render(&inspection);
+        assert!(
+            output.contains(
+                "  Standby:   standby on node-2, copy 2m 10s old (max_loss 5m); the app wouldn't \
+                 fit there today\n"
             ),
             "{output}"
         );

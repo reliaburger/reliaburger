@@ -61,6 +61,7 @@ struct LocalEvidenceSet {
     export_holds: Evidence<Vec<ExportHoldObservation>>,
     image_collection: Evidence<Vec<ImageCollectionObservation>>,
     move_fence: Evidence<Vec<MoveFenceObservation>>,
+    archiving_nodes: Evidence<Vec<String>>,
     cpu_throttling: Evidence<Vec<CpuThrottleObservation>>,
     latency: Evidence<Vec<LatencyObservation>>,
     certificates: Evidence<Vec<CertificateObservation>>,
@@ -341,6 +342,7 @@ pub async fn collect_with_latency(
             image_collection: local.image_collection,
             orphan_volumes,
             move_fence: local.move_fence,
+            archiving_nodes: local.archiving_nodes,
             certificates: local.certificates,
             registry,
             tokens,
@@ -1039,6 +1041,11 @@ fn collect_replicas(
                 health,
                 never_ready,
                 cpu_autoscale: desired.cpu_autoscale,
+                standby: desired.standby.clone(),
+                unprotected_volume: !desired.stopped
+                    && desired.desired_replicas == 1
+                    && !desired.managed_volumes.is_empty()
+                    && desired.standby.is_none(),
             }
         })
         .collect();
@@ -1148,6 +1155,7 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
     let mut export_holds = EvidenceBuilder::default();
     let mut image_collection = EvidenceBuilder::default();
     let mut move_fence = EvidenceBuilder::default();
+    let mut archiving_nodes = EvidenceBuilder::default();
     let mut cpu = EvidenceBuilder::default();
     let mut latency = EvidenceBuilder::default();
     let mut certificates = EvidenceBuilder::default();
@@ -1160,6 +1168,7 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
                 export_holds.unavailable(reason.clone());
                 image_collection.unavailable(reason.clone());
                 move_fence.unavailable(reason.clone());
+                archiving_nodes.unavailable(reason.clone());
                 cpu.unavailable(reason.clone());
                 latency.unavailable(reason.clone());
                 certificates.unavailable(reason);
@@ -1211,6 +1220,9 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
                     since: fence.since,
                 }),
         );
+        if snapshot.archives_volumes {
+            archiving_nodes.values.push(node.node_id.clone());
+        }
         append_diagnostic_source(&snapshot.cpu_throttling, &node.node_id, &mut cpu, |item| {
             CpuThrottleObservation {
                 app: item.app.clone(),
@@ -1257,6 +1269,7 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
         export_holds: export_holds.finish(observed_at),
         image_collection: image_collection.finish(observed_at),
         move_fence: move_fence.finish(observed_at),
+        archiving_nodes: archiving_nodes.finish(observed_at),
         cpu_throttling: cpu.finish(observed_at),
         latency: latency.finish(observed_at),
         certificates: certificates.finish(observed_at),
@@ -1982,6 +1995,7 @@ mod tests {
                 rollout_failed: None,
                 rollout_waiting_on: Vec::new(),
                 cpu_autoscale: None,
+                standby: None,
             }]),
             Ok(Vec::new()),
             None,
@@ -2077,6 +2091,7 @@ mod tests {
                 problem: crate::moves::fence::FenceProblem::StaleCouncil,
                 since: 6,
             }),
+            archives_volumes: false,
         };
         let collected = vec![NodeCollection {
             node_id: "node-1".to_string(),
@@ -2520,6 +2535,7 @@ mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             owner: None,
+            standby: None,
         };
 
         let evidence = collect_orphan_volumes(&Ok(vec![db]), &collected, 10);
@@ -2656,6 +2672,7 @@ mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
         }]);
         let mut inputs = healthy_inputs();
         inputs.applications.restarts = collect_restarts(&collected, NOW);
@@ -2940,6 +2957,7 @@ mod tests {
                 "cpu_throttling":{"state":"unsupported","reason":"fixture"},
                 "certificates":{"state":"unsupported","reason":"fixture"},
                 "backup":{"state":"unsupported","reason":"fixture"},
+                "archives_volumes":false,
             });
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();

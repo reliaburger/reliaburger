@@ -125,10 +125,15 @@ impl MoveObserver {
         let mut next = BTreeMap::new();
         for record in moves.records.values() {
             let before = seen.get(&record.id).copied();
-            if before.is_none() {
+            let mut said_activated = before.is_some_and(|before| before.said_activated);
+            if before.is_none() && record.mode == crate::moves::MoveMode::Failover {
+                // A failover is requested and activated in one entry: one
+                // event says both, with what it lost.
+                said_activated = true;
+                events.push(failover_event(record));
+            } else if before.is_none() {
                 events.push(requested_event(record));
             }
-            let mut said_activated = before.is_some_and(|before| before.said_activated);
             if !said_activated && record.phase.past_activation() {
                 said_activated = true;
                 events.push(activated_event(record));
@@ -279,6 +284,57 @@ fn requested_event(record: &MoveRecord) -> MoveEvent {
             capped(record.volumes.clone()).join(", "),
         );
     }
+    event
+}
+
+/// A failover (#2114): who decided it, where the replica went, the cut it
+/// started from, how old that was, and the window the app stated, so the
+/// timeline says how much was lost and whether the promise held.
+fn failover_event(record: &MoveRecord) -> MoveEvent {
+    let mut message = format!(
+        "move {} failed {} over from {} to {}, decided by {}",
+        record.id,
+        replica_name(&record.replica),
+        record.source,
+        record.target,
+        asked_by(record),
+    );
+    let mut details = BTreeMap::new();
+    let mut severity = EventSeverity::Warning;
+    if let Some(facts) = &record.failover {
+        let age = facts.cut_age_ms / 1000;
+        let window = facts.max_loss_ms / 1000;
+        message.push_str(&format!(
+            ": it starts from cut {}, taken {} before, so writes in those {} are on {}'s copy, \
+             kept aside, and not on {}; the app's max_loss is {}",
+            facts.cut.name,
+            duration_words(age),
+            duration_words(age),
+            record.source,
+            record.target,
+            duration_words(window),
+        ));
+        if facts.over_window() {
+            message.push_str(", and the loss is past it");
+            severity = EventSeverity::Critical;
+        }
+        details.insert("cut".to_string(), facts.cut.name.clone());
+        details.insert(
+            "cut_taken_at_unix_ms".to_string(),
+            facts.cut.taken_at_unix_ms.to_string(),
+        );
+        details.insert("lost_ms".to_string(), facts.cut_age_ms.to_string());
+        details.insert("max_loss_ms".to_string(), facts.max_loss_ms.to_string());
+        if let Some(dead) = facts.home_dead_for_ms {
+            details.insert("home_dead_for_ms".to_string(), dead.to_string());
+        }
+    }
+    let mut event = life_event("failed_over", record, severity, message);
+    event.details.extend(details);
+    event.details.insert(
+        "phase".to_string(),
+        MovePhase::ActivationAuthorised.as_str().to_string(),
+    );
     event
 }
 
@@ -505,6 +561,70 @@ mod tests {
             .iter()
             .map(|event| event.details[CHANGE_KEY].as_str())
             .collect()
+    }
+
+    /// #2114: a failover is one event, a warning, that says the cut it
+    /// started from, what that lost and the window; past the window it's
+    /// critical. It then completes like any move.
+    #[test]
+    fn a_failover_is_one_event_that_says_what_it_lost() {
+        let mut failover = record(4, MovePhase::ActivationAuthorised);
+        failover.mode = MoveMode::Failover;
+        failover.cause = MoveCause::Failover { automatic: true };
+        failover.failover = Some(crate::moves::types::FailoverFacts {
+            cut: crate::standby::StandbyCut {
+                name: "g3-7".into(),
+                sequence: 7,
+                taken_at_unix_ms: 1_000,
+                recorded_at_unix_ms: 1_500,
+                epoch: 0,
+                bytes: 1,
+            },
+            generation: 3,
+            automatic: true,
+            max_loss_ms: 300_000,
+            cut_age_ms: 130_000,
+            home_dead_for_ms: Some(125_000),
+        });
+        let mut observer = leading();
+        let events = observer.observe(&moves(std::slice::from_ref(&failover)));
+        assert_eq!(changes(&events), vec!["failed_over"]);
+        let event = &events[0];
+        assert_eq!(event.severity, EventSeverity::Warning);
+        assert!(
+            event.message.contains("decided by the leader"),
+            "{}",
+            event.message
+        );
+        assert!(
+            event.message.contains("cut g3-7, taken 2m10s before"),
+            "{}",
+            event.message
+        );
+        assert!(
+            event.message.contains("max_loss is 5m"),
+            "{}",
+            event.message
+        );
+        assert_eq!(event.details["lost_ms"], "130000");
+        assert_eq!(event.details["cut"], "g3-7");
+        failover.phase = MovePhase::Completed;
+        assert_eq!(
+            changes(&observer.observe(&moves(std::slice::from_ref(&failover)))),
+            vec!["completed"]
+        );
+
+        let mut late = failover.clone();
+        late.id = MoveId(5);
+        late.phase = MovePhase::ActivationAuthorised;
+        late.failover.as_mut().unwrap().cut_age_ms = 400_000;
+        let events = leading().observe(&moves(&[late]));
+        assert_eq!(events[0].severity, EventSeverity::Critical);
+        assert!(
+            events[0].message.contains("past it"),
+            "{}",
+            events[0].message
+        );
     }
 
     /// A new leader finds moves its predecessor already recorded. It seeds

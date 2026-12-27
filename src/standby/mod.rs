@@ -26,11 +26,14 @@
 //! - [`failover`]: the council's failover entry and the leader's decision.
 //! - [`activate`]: the new home's side of a failover, making the cut the
 //!   live volume.
+//! - [`evidence`]: what `relish inspect` and `relish wtf` show of it.
 
 pub mod activate;
 pub mod copy;
+pub mod evidence;
 pub mod failover;
 pub mod frame;
+pub mod gauge;
 pub mod node;
 pub mod place;
 pub mod send;

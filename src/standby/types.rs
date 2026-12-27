@@ -63,6 +63,18 @@ pub const MAX_STANDBYS: usize = 4096;
 /// The longest reason a record keeps.
 pub const MAX_REASON_BYTES: usize = 512;
 
+/// How long a first copy may take beyond the app's `max_loss` before
+/// `relish wtf` and the `standby_seeding_slow` alert call it slow. A first
+/// copy sends the whole volume, which on a 1 Gb/s link is about 7 minutes
+/// per 50 GB, so the window alone would flag every large volume.
+pub const SEED_ALLOWANCE_SECS: u64 = 60 * 60;
+
+/// How long a standby may seed its first copy, for an app whose window is
+/// `max_loss_ms`, before it counts as slow.
+pub fn seed_deadline_ms(max_loss_ms: u64) -> u64 {
+    max_loss_ms.saturating_add(SEED_ALLOWANCE_SECS * 1000)
+}
+
 /// What the council stores about where a standby stands. `Stale` is a
 /// [`StandbyState`], computed from a `Current` record's age.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -201,6 +213,17 @@ impl StandbyRecord {
                 _ => StandbyState::Stale,
             },
         }
+    }
+
+    /// Whether the replica now on `home` at `epoch` runs on a volume that
+    /// isn't the one this record copies (review of #3288): it's on another
+    /// node, and no move carried it there, since a move hands the replica a
+    /// new epoch. That happens only when an operator writes the home off
+    /// (decommissions it, or changes the app's labels so it no longer
+    /// matches) and the scheduler starts the replica afresh. The standby
+    /// then holds the last copy of the old volume, which nothing else does.
+    pub fn new_volume_elsewhere(&self, home: &NodeId, epoch: u64) -> bool {
+        &self.home != home && epoch <= self.epoch && self.phase == StandbyPhase::Current
     }
 
     /// The cut a failover could start the app from, and the node holding

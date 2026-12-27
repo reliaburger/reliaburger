@@ -297,6 +297,14 @@ pub struct ReplicaObservation {
     /// (#2880). `None` when nothing scales the app on CPU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_autoscale: Option<crate::bun::diagnostics::CpuAutoscaleEvidence>,
+    /// The app's standby copy (#2114), as the leader read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standby: Option<crate::standby::evidence::StandbyEvidence>,
+    /// The app runs one replica with a managed volume and has no standby
+    /// (#2114): its data is on one node only, unless that node uploads
+    /// archives.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unprotected_volume: bool,
 }
 
 /// One sidecar as its node reports it (#1315).
@@ -604,6 +612,9 @@ pub struct ClusterEvidence {
     pub orphan_volumes: Evidence<Vec<OrphanVolumeObservation>>,
     /// Nodes whose move fence keeps their placement reconciler from acting.
     pub move_fence: Evidence<Vec<MoveFenceObservation>>,
+    /// The nodes whose snapshot schedule uploads volume archives (#2114),
+    /// from each node that answered.
+    pub archiving_nodes: Evidence<Vec<String>>,
     /// Safe public certificate metadata.
     pub certificates: Evidence<Vec<CertificateObservation>>,
     /// Per-node Pickle readiness and redundancy evidence.

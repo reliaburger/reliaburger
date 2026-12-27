@@ -1263,6 +1263,7 @@ mod tests {
             rollout_waiting_on: Vec::new(),
             owner: None,
             cpu_autoscale: None,
+            standby: None,
         };
         Evidence {
             desired,

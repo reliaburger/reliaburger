@@ -475,5 +475,72 @@ pub fn candidates(state: &DesiredState, automatic_only: bool) -> Vec<FailoverCha
     found.into_values().collect()
 }
 
+/// What `relish volumes failover` sends to `POST /v1/volumes/failover`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailoverCommand {
+    /// The app.
+    pub app: String,
+    /// Its namespace.
+    pub namespace: String,
+    /// The node to start it on: its standby, which must hold a whole cut.
+    /// Left out, the standby.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// The operator's word that the home is off, and not paused: a failover
+    /// by hand doesn't wait out the writer lease (#2114).
+    #[serde(default)]
+    pub yes: bool,
+}
+
+/// The failover an operator asks for with `relish volumes failover`: `app`
+/// onto `to` (its standby when `None`), checked as the council will check
+/// it. Who and when are the caller's to fill in.
+pub fn manual(
+    state: &DesiredState,
+    app: &AppId,
+    to: Option<&NodeId>,
+) -> Result<FailoverChange, FailoverRefusal> {
+    if !state
+        .apps
+        .get(app)
+        .is_some_and(|spec| spec.standby.is_some())
+    {
+        return Err(FailoverRefusal::NoStandby(app.to_string()));
+    }
+    let record = state.standbys.get(app);
+    let ordinal = record.map_or(0, |record| record.ordinal);
+    let replica = Replica {
+        app: app.clone(),
+        ordinal,
+    };
+    let epoch = state.moves.epoch(&replica);
+    let Some(from) = placed_on(state, &replica) else {
+        return Err(FailoverRefusal::NotPlaced {
+            replica: replica.to_string(),
+            named: "its home".to_string(),
+            epoch,
+            actual: "nowhere".to_string(),
+            actual_epoch: epoch,
+        });
+    };
+    let usable = record.and_then(|record| usable_for(record, &from, epoch));
+    let (node, cut) = usable.ok_or_else(|| no_usable_cut(app, record, &from, epoch))?;
+    let change = FailoverChange {
+        app: app.clone(),
+        ordinal,
+        from,
+        epoch,
+        to: to.cloned().unwrap_or_else(|| node.clone()),
+        generation: record.map_or(0, |record| record.generation),
+        cut: cut.name.clone(),
+        automatic: false,
+        requested_by: String::new(),
+        home_dead_for_ms: None,
+        at_unix_ms: 0,
+    };
+    admit(state, &change)?;
+    Ok(change)
+}
+
 #[cfg(test)]
 mod tests;

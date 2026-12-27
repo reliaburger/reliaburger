@@ -452,3 +452,43 @@ fn a_failover_is_in_flight_until_it_ends_and_is_kept_while_latest() {
     }
     assert!(state.moves.records.contains_key(&id));
 }
+
+/// Review of #3288's pin: a replica that appears on another node at no
+/// later epoch is a new volume, and the record keeps the old copy. A
+/// failover is a new home at a new epoch, rewritten in the same entry, so
+/// it's never mistaken for one, before or after the hand-over.
+#[test]
+fn a_failover_is_not_a_new_volume_elsewhere() {
+    let state = current();
+    let before = state.standbys.get(&db()).unwrap();
+    assert!(!before.new_volume_elsewhere(&node("b"), 1));
+    assert!(before.new_volume_elsewhere(&node("b"), 0));
+    let mut state = state;
+    apply(&mut state, &change()).unwrap();
+    let after = state.standbys.get(&db()).unwrap();
+    assert!(!after.new_volume_elsewhere(&node("b"), 1));
+}
+
+/// `relish volumes failover` names the app, and the node when it wants to
+/// be sure: only the standby holding the cut will do.
+#[test]
+fn an_operators_failover_goes_to_the_standby_holding_the_cut() {
+    let state = current();
+    let change = manual(&state, &db(), None).unwrap();
+    assert_eq!((&change.from, &change.to), (&node("a"), &node("b")));
+    assert_eq!(change.cut, "g1-2");
+    assert!(!change.automatic);
+    assert!(manual(&state, &db(), Some(&node("b"))).is_ok());
+    let error = manual(&state, &db(), Some(&node("c"))).unwrap_err();
+    assert!(error.to_string().contains("holds cut g1-2"), "{error}");
+    let mut seeding = current();
+    seeding.standbys.records.get_mut(&db()).unwrap().phase = StandbyPhase::Seeding;
+    assert!(matches!(
+        manual(&seeding, &db(), None),
+        Err(FailoverRefusal::NoUsableCut { .. })
+    ));
+    assert!(matches!(
+        manual(&state, &AppId::new("web", "default"), None),
+        Err(FailoverRefusal::NoStandby(_))
+    ));
+}

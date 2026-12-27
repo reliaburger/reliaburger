@@ -362,6 +362,15 @@ pub fn next(app: AppView<'_>, cluster: &ClusterView, now_unix_ms: u64) -> Option
         }
         return replace(Some(format!("the app now runs on {node}, its standby")));
     }
+    if record.new_volume_elsewhere(home, epoch) {
+        // The replica was started afresh on another node, with a new
+        // volume (its home was written off): the standby holds the last
+        // copy of the old one, which nothing else does. Re-seeding from the
+        // new volume would prune it within an interval, so the record stays
+        // as it is until the operator says otherwise (drops `[standby]`)
+        // or a failover uses it. `relish inspect` and `wtf` say so.
+        return None;
+    }
     if let Some(why) = cannot_keep(node, spec, cluster) {
         return replace(Some(why));
     }
@@ -850,18 +859,66 @@ mod tests {
         assert_eq!(settle(&spec, "a", &view, &mut standbys, 2), None);
     }
 
+    /// A move carries the volume and hands the replica a new epoch.
     #[test]
     fn a_moved_replica_reseeds_the_same_standby_from_its_new_home() {
         let spec = spec("");
         let mut standbys = Standbys::default();
         settle(&spec, "a", &three(), &mut standbys, 1).unwrap();
-        settle(&spec, "c", &three(), &mut standbys, 2).unwrap();
+        record_cut(&mut standbys, "a", 0);
+        settle_at(&spec, "c", 1, &three(), &mut standbys, 2).unwrap();
         let record = standbys.get(&db()).unwrap();
         assert_eq!(
             (record.home.clone(), record.node.clone(), record.generation),
             (node("c"), Some(node("b")), 2)
         );
         assert_eq!(record.phase, StandbyPhase::Seeding);
+    }
+
+    /// The leader records cut 1 of generation 1 on b, for replica 0 on
+    /// `home` at `epoch`.
+    fn record_cut(standbys: &mut Standbys, home: &str, epoch: u64) {
+        standbys
+            .apply(
+                &StandbyChange::Cut {
+                    app: db(),
+                    generation: 1,
+                    node: node("b"),
+                    cut: StandbyCut {
+                        name: "g1-1".into(),
+                        sequence: 1,
+                        taken_at_unix_ms: 1,
+                        recorded_at_unix_ms: 0,
+                        epoch,
+                        bytes: 1,
+                    },
+                    at_unix_ms: 1,
+                },
+                &StandbyAdmission {
+                    has_standby: true,
+                    placed_on: Some(node(home)),
+                    epoch,
+                },
+            )
+            .unwrap();
+    }
+
+    /// Review of #3288, check 5: an operator who writes the home off
+    /// (decommissions it) lets the scheduler start the replica afresh on
+    /// another node at the same epoch, with an empty volume. The standby
+    /// doesn't re-seed from it: that would prune the last copy of the data
+    /// within an interval. The record stays, its copy pinned.
+    #[test]
+    fn a_replica_started_afresh_elsewhere_never_reseeds_over_the_last_copy() {
+        let spec = spec("");
+        let mut standbys = Standbys::default();
+        settle(&spec, "a", &three(), &mut standbys, 1).unwrap();
+        record_cut(&mut standbys, "a", 0);
+        let before = standbys.get(&db()).unwrap().clone();
+        let mut view = three();
+        view.retired.insert(node("a"));
+        assert_eq!(settle(&spec, "c", &view, &mut standbys, 2), None);
+        assert_eq!(standbys.get(&db()), Some(&before));
     }
 
     #[test]

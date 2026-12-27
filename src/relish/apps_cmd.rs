@@ -460,7 +460,7 @@ pub fn render_apps(rows: &[AppRow], desired: &[DesiredAppEvidence]) -> String {
             age_cell(row.age_seconds)
         );
     }
-    let notes: Vec<String> = rows
+    let mut notes: Vec<String> = rows
         .iter()
         .filter_map(|row| {
             row.reason
@@ -468,6 +468,22 @@ pub fn render_apps(rows: &[AppRow], desired: &[DesiredAppEvidence]) -> String {
                 .map(|why| format!("{} (namespace {}) {why}", row.app, row.namespace))
         })
         .collect();
+    // #2114: a standby copy past its window, or no standby at all.
+    notes.extend(rows.iter().filter_map(|row| {
+        let standby = desired
+            .iter()
+            .find(|app| app.app == row.app && app.namespace == row.namespace)?
+            .standby
+            .as_ref()?;
+        standby.needs_attention().then(|| {
+            format!(
+                "{} (namespace {}) {}",
+                row.app,
+                row.namespace,
+                standby.describe()
+            )
+        })
+    }));
     if !notes.is_empty() {
         out.push('\n');
         for note in notes {
@@ -574,7 +590,14 @@ pub fn render_instances(
         .iter()
         .filter_map(|row| row.instance.reason.as_ref().map(|reason| (row, reason)))
         .collect();
-    if !blocked.is_empty()
+    // #2114: a standby copy older than its window, or none at all.
+    let standbys: Vec<_> = desired
+        .iter()
+        .filter_map(|app| app.standby.as_ref().map(|standby| (app, standby)))
+        .filter(|(_, standby)| standby.needs_attention())
+        .collect();
+    if !standbys.is_empty()
+        || !blocked.is_empty()
         || !waiting.is_empty()
         || !failed.is_empty()
         || !short.is_empty()
@@ -629,6 +652,15 @@ pub fn render_instances(
             output,
             "{} (namespace {}) is unknown: {why}",
             app.app, app.namespace
+        );
+    }
+    for (app, standby) in standbys {
+        let _ = writeln!(
+            output,
+            "{} (namespace {}) {}",
+            app.app,
+            app.namespace,
+            standby.describe()
         );
     }
     output
@@ -725,6 +757,7 @@ mod tests {
             managed_volumes: Vec::new(),
             stopped: false,
             cpu_autoscale: None,
+            standby: None,
         }
     }
 
@@ -1161,6 +1194,46 @@ mod tests {
             "no instances\n\n\
              db (namespace prod) waits for node-2, which holds its volume and is out of the \
              cluster\n"
+        );
+    }
+
+    /// #2114: a standby copy past its window, or no standby at all, is a
+    /// note under both tables; a current one isn't.
+    #[test]
+    fn a_stale_or_lost_standby_is_a_note_and_a_current_one_is_not() {
+        let with = |state, age| DesiredAppEvidence {
+            standby: Some(crate::standby::evidence::StandbyEvidence {
+                node: Some("node-2".to_string()),
+                state,
+                max_loss_secs: 300,
+                copy_age_secs: age,
+                reason: None,
+                fits: true,
+                seeding_for_secs: None,
+                new_volume: None,
+            }),
+            ..evidence("db", 1)
+        };
+        let stale = with(crate::standby::StandbyState::Stale, Some(400));
+        let output = render_instances(&[], std::slice::from_ref(&stale), &Instances::default());
+        assert!(
+            output.contains(
+                "db (namespace prod) standby on node-2, copy 6m 40s old, older than its window \
+                 (max_loss 5m)"
+            ),
+            "{output}"
+        );
+        let rows = rollup(std::slice::from_ref(&stale), &Instances::default());
+        assert!(render_apps(&rows, &[stale]).contains("older than its window"));
+        let current = with(crate::standby::StandbyState::Current, Some(10));
+        let output = render_instances(&[], &[current], &Instances::default());
+        assert_eq!(output, "no instances\n"); // Review of #3288: a slow first copy is a note too.
+        let mut slow = with(crate::standby::StandbyState::Seeding, None);
+        slow.standby.as_mut().unwrap().seeding_for_secs = Some(300 + 3601);
+        let output = render_instances(&[], &[slow], &Instances::default());
+        assert!(
+            output.contains("seeding its first copy for 1h 5m 1s"),
+            "{output}"
         );
     }
 

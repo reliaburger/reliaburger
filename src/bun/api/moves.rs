@@ -182,6 +182,99 @@ pub(super) async fn move_request_handler(
     }
 }
 
+/// `POST /v1/volumes/failover` — fail a standby-protected app over onto its
+/// standby now, on the operator's word that its home is off (admin only,
+/// #2114). It skips the leader's waits (gossip's two minutes and the
+/// writer lease's eighty seconds), so it's refused while gossip still sees
+/// the home, and needs `yes`.
+pub(super) async fn volumes_failover_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    State(state): State<ApiState>,
+    directory: Option<axum::Extension<LeaderDirectory>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if let Err(response) = authorize_cluster_admin(&state, auth.as_deref()).await {
+        return response;
+    }
+    let command: crate::standby::failover::FailoverCommand = match serde_json::from_str(&body) {
+        Ok(command) => command,
+        Err(error) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                format!("invalid failover: {error}"),
+            );
+        }
+    };
+    if !command.yes {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "a failover by hand doesn't wait for the old home's writer lease to run out: confirm              with --yes that the home is powered off, not paused or cut off, or the app may run              on two nodes at once",
+        );
+    }
+    let Some(council) = &state.council else {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "failover needs a cluster; this node is standalone",
+        );
+    };
+    if let Some(forwarded) = super::upgrade::forward_upgrade_to_leader(
+        &state,
+        council,
+        directory.as_deref(),
+        "/v1/volumes/failover",
+        &headers,
+        &body,
+    )
+    .await
+    {
+        return forwarded;
+    }
+    let app = crate::meat::types::AppId::new(&command.app, &command.namespace);
+    let to = command.to.clone().map(crate::meat::NodeId);
+    let planned = council
+        .read_desired(|desired| crate::standby::failover::manual(desired, &app, to.as_ref()))
+        .await;
+    let mut change = match planned {
+        Ok(change) => change,
+        Err(refusal) => return refuse(StatusCode::CONFLICT, refusal.to_string()),
+    };
+    if is_member(&state, &change.from).await && state.membership.is_some() {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "gossip still sees {} alive: a failover now would leave the app running on two                  nodes. Power it off first, or move the app with `relish move`",
+                change.from
+            ),
+        );
+    }
+    change.requested_by = auth
+        .as_deref()
+        .map_or_else(|| "operator".to_string(), |auth| auth.token_name.clone());
+    change.at_unix_ms = now_unix_ms();
+    let replica = change.replica();
+    match crate::bun::failover::commit(council, change, std::time::Duration::ZERO).await {
+        Ok(crate::moves::writer_lease::FailoverOutcome::Applied) => {
+            let record = council
+                .read_desired(|desired| desired.moves.latest_for(&replica).cloned())
+                .await;
+            match record {
+                Some(record) => Json(record).into_response(),
+                None => refuse(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the failover was committed but has no record; see `relish move status`",
+                ),
+            }
+        }
+        Ok(_) => refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the failover was proposed but its outcome isn't known yet; it may still commit. \
+             See `relish move status`, and don't ask again until it says",
+        ),
+        Err(reason) => refuse(StatusCode::CONFLICT, reason),
+    }
+}
+
 /// `GET /v1/moves` — every move in flight and the last ones that ended,
 /// newest first.
 pub(super) async fn moves_handler(State(state): State<ApiState>) -> Response {

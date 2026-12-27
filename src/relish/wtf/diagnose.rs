@@ -83,6 +83,8 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
     check_orphaned_workloads(inputs, &mut report);
     check_services(inputs, &mut report);
     check_replicas(inputs, &mut report);
+    check_standbys(inputs, &mut report);
+    check_volume_protection(inputs, &mut report);
     check_health(inputs, &mut report);
     check_rollouts(inputs, &mut report);
     check_deploys(inputs, &mut report);
@@ -205,6 +207,12 @@ fn record_cluster_unknowns(evidence: &ClusterEvidence, report: &mut WtfReport) {
         report,
     );
     record_unknown("move_fence", &evidence.move_fence, "cluster", report);
+    record_unknown(
+        "archiving_nodes",
+        &evidence.archiving_nodes,
+        "cluster",
+        report,
+    );
     record_unknown("certificates", &evidence.certificates, "cluster", report);
     record_unknown("registry", &evidence.registry, "cluster", report);
     record_unknown("tokens", &evidence.tokens, "cluster", report);
@@ -2336,6 +2344,203 @@ fn sustained_throttling(instances: &[&CpuThrottleObservation], now_minute: u64) 
 /// burst raises nothing and an episode clears within five minutes of
 /// ending. It's a warning at most. While a CPU autoscaler on the app is
 /// below its max, scaling is the answer, and it's an OK row that says so.
+/// #2114: each app's standby copy against the window it stated. A copy
+/// older than `max_loss` means a failover now would lose more than the app
+/// accepted; no standby at all means its node's death loses the volume.
+fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(apps) = inputs.applications.replicas.value() else {
+        return;
+    };
+    let (mut current, mut seeding) = (0, 0);
+    for app in apps
+        .iter()
+        .filter(|app| app_matches(inputs.app.as_deref(), &app.app))
+    {
+        let Some(standby) = &app.standby else {
+            continue;
+        };
+        let warn = |id: &str, title: String, details: Vec<String>, suggestion: String| WtfFinding {
+            id: id.to_string(),
+            title,
+            details,
+            suggestion,
+            correlated_events: Vec::new(),
+            affected_resource: app_resource(&app.app, &app.namespace),
+            cause: None,
+            strands: Vec::new(),
+        };
+        let window = crate::standby::evidence::short_duration(standby.max_loss_secs);
+        if let Some(moved) = &standby.new_volume {
+            report.warnings.push(warn(
+                "standby-new-volume",
+                format!(
+                    "app {}/{} runs on {} with a new volume; its standby keeps the last copy of \
+                     the one it had on {}",
+                    app.app, app.namespace, moved.now_on, moved.old_home
+                ),
+                vec![standby.describe()],
+                format!(
+                    "the app was started afresh after {} was written off; the copy on {} is \
+                     kept until you drop `[standby]` from the app (which deletes it) and \
+                     apply it again to protect the new volume",
+                    moved.old_home,
+                    standby.node.as_deref().unwrap_or("the standby node")
+                ),
+            ));
+            continue;
+        }
+        match standby.state {
+            crate::standby::StandbyState::Stale => {
+                let age = standby
+                    .copy_age_secs
+                    .map_or_else(|| "?".to_string(), crate::standby::evidence::short_duration);
+                report.warnings.push(warn(
+                    "standby-stale",
+                    format!(
+                        "app {}/{}'s standby copy is {age} old, past its max_loss of {window}",
+                        app.app, app.namespace
+                    ),
+                    vec![format!(
+                        "if its node died now, the app would lose {age} of writes; {}",
+                        standby.describe()
+                    )],
+                    format!(
+                        "check that {} is up and reachable from the app's node; `relish \
+                         timeline {}` and its node's log (`relish logs` on it, lines starting \
+                         `standby:`) say why the copies stopped",
+                        standby.node.as_deref().unwrap_or("the standby node"),
+                        app.app
+                    ),
+                ));
+            }
+            crate::standby::StandbyState::Lost => {
+                report.warnings.push(warn(
+                    "standby-lost",
+                    format!(
+                        "app {}/{} has [standby], but no node holds a copy",
+                        app.app, app.namespace
+                    ),
+                    vec![
+                        standby
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| "no node can hold it".to_string()),
+                    ],
+                    "give the cluster another ready node with the app's required labels and \
+                     its `[storage] volumes` on Btrfs, or uncordon one"
+                        .to_string(),
+                ));
+            }
+            crate::standby::StandbyState::Seeding if standby.seeding_slow() => {
+                let took = standby
+                    .seeding_for_secs
+                    .map_or_else(|| "?".to_string(), crate::standby::evidence::short_duration);
+                report.warnings.push(warn(
+                    "standby-seeding-slow",
+                    format!(
+                        "app {}/{}'s standby has been seeding its first copy for {took}",
+                        app.app, app.namespace
+                    ),
+                    vec![format!(
+                        "a first copy may take its max_loss of {window} and an hour more; until \
+                         it lands, the app's node's death loses the volume; {}",
+                        standby.describe()
+                    )],
+                    format!(
+                        "check that {} is up and reachable from the app's node, and its node's \
+                         log (`relish logs` on it, lines starting `standby:`); a large volume on \
+                         a slow link may just need longer",
+                        standby.node.as_deref().unwrap_or("the standby node")
+                    ),
+                ));
+            }
+            crate::standby::StandbyState::Seeding => seeding += 1,
+            crate::standby::StandbyState::Current => current += 1,
+        }
+    }
+    let mut held = Vec::new();
+    if current > 0 {
+        held.push(format!(
+            "{current} standby {} within {} window",
+            if current == 1 {
+                "copy is"
+            } else {
+                "copies are"
+            },
+            if current == 1 { "its" } else { "their" }
+        ));
+    }
+    if seeding > 0 {
+        held.push(format!(
+            "{seeding} {} seeding {} first copy",
+            if seeding == 1 {
+                "standby is"
+            } else {
+                "standbys are"
+            },
+            if seeding == 1 { "its" } else { "their" }
+        ));
+    }
+    if !held.is_empty() {
+        report.ok.push(WtfOk {
+            id: "standby".to_string(),
+            description: held.join("; "),
+        });
+    }
+}
+
+/// #2114, the whitepaper's promise since 0.1.0: an app with one replica and
+/// a managed volume, no standby, on a node whose snapshot schedule uploads
+/// no archives, loses its data with its node. Only judged where the node's
+/// own answer says so: a node that didn't answer is no evidence.
+fn check_volume_protection(inputs: &WtfInputs, report: &mut WtfReport) {
+    let (Some(apps), Some(archiving)) = (
+        inputs.applications.replicas.value(),
+        inputs.cluster.archiving_nodes.value(),
+    ) else {
+        return;
+    };
+    // The nodes whose diagnostics answered: each reports its disks.
+    let answered: std::collections::BTreeSet<&str> = inputs
+        .cluster
+        .disks
+        .value()
+        .map(|disks| disks.iter().map(|disk| disk.node_id.as_str()).collect())
+        .unwrap_or_default();
+    for app in apps
+        .iter()
+        .filter(|app| app.unprotected_volume && app_matches(inputs.app.as_deref(), &app.app))
+    {
+        let Some(home) = app.placed.keys().next() else {
+            continue;
+        };
+        if !answered.contains(home.as_str()) || archiving.iter().any(|node| node == home) {
+            continue;
+        }
+        report.warnings.push(WtfFinding {
+            id: "volume-unprotected".to_string(),
+            title: format!(
+                "app {}/{} keeps its only copy of its volume on {home}",
+                app.app, app.namespace
+            ),
+            details: vec![format!(
+                "it runs one replica, has no [standby], and {home}'s snapshot schedule uploads no \
+                 archives: if {home} dies, the volume goes with it"
+            )],
+            suggestion: format!(
+                "give it a standby (`[app.{}.standby] max_loss = \"5m\"`, on nodes with Btrfs \
+                 volumes), or upload archives from {home} (`[storage.snapshots] interval_secs` \
+                 and `upload_url`)",
+                app.app
+            ),
+            correlated_events: Vec::new(),
+            affected_resource: app_resource(&app.app, &app.namespace),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+}
+
 fn check_cpu_throttling(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(observations) = inputs.applications.cpu_throttling.value() else {
         return;
@@ -4568,6 +4773,7 @@ pub(super) mod tests {
                 image_collection: available(Vec::new()),
                 orphan_volumes: available(Vec::new()),
                 move_fence: available(Vec::new()),
+                archiving_nodes: available(vec!["node-1".to_string()]),
                 certificates: available(vec![CertificateObservation {
                     certificate_kind: "node".to_string(),
                     identity: "node-1".to_string(),
@@ -4648,6 +4854,8 @@ pub(super) mod tests {
                     never_ready: Vec::new(),
                     launch_failures: Vec::new(),
                     cpu_autoscale: None,
+                    standby: None,
+                    unprotected_volume: false,
                 }]),
                 alerts: available(Vec::new()),
                 cpu_throttling: available(Vec::new()),
@@ -4678,6 +4886,7 @@ pub(super) mod tests {
                 image_collection: gone(),
                 orphan_volumes: gone(),
                 move_fence: gone(),
+                archiving_nodes: gone(),
                 certificates: gone(),
                 registry: gone(),
                 tokens: gone(),
@@ -4904,6 +5113,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: Some(crate::bun::diagnostics::CpuAutoscaleEvidence { replicas, max }),
+            standby: None,
+            unprotected_volume: false,
         }
     }
 
@@ -7525,8 +7736,180 @@ pub(super) mod tests {
             health,
             never_ready,
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
         inputs
+    }
+
+    /// `db`, one replica on node-1, changed by `change`.
+    fn db_with(change: impl FnOnce(&mut ReplicaObservation)) -> WtfInputs {
+        let mut inputs = db_with_health(Vec::new(), Vec::new());
+        let mut db = inputs.applications.replicas.value().unwrap()[0].clone();
+        db.running = BTreeMap::from([("node-1".to_string(), 1)]);
+        change(&mut db);
+        inputs.applications.replicas = available(vec![db]);
+        inputs
+    }
+
+    fn standby(
+        state: crate::standby::StandbyState,
+        age: Option<u64>,
+    ) -> crate::standby::evidence::StandbyEvidence {
+        crate::standby::evidence::StandbyEvidence {
+            node: Some("node-2".to_string()),
+            state,
+            max_loss_secs: 300,
+            copy_age_secs: age,
+            reason: Some("no other node is ready".to_string()),
+            fits: true,
+            seeding_for_secs: None,
+            new_volume: None,
+        }
+    }
+
+    /// #2114: a copy past its window is a warning that says how much a
+    /// failover would lose; no standby at all is one too; a current copy is
+    /// fine.
+    #[test]
+    fn a_stale_or_lost_standby_is_a_warning_and_a_current_one_is_ok() {
+        use crate::standby::StandbyState;
+        let report = diagnose(&db_with(|db| {
+            db.standby = Some(standby(StandbyState::Stale, Some(420)));
+        }));
+        let stale = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-stale")
+            .expect("a standby-stale warning");
+        assert!(stale.title.contains("7m old"), "{}", stale.title);
+        assert!(stale.title.contains("max_loss of 5m"), "{}", stale.title);
+
+        let report = diagnose(&db_with(|db| {
+            db.standby = Some(standby(StandbyState::Lost, None));
+        }));
+        let lost = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-lost")
+            .expect("a standby-lost warning");
+        assert_eq!(lost.details, vec!["no other node is ready".to_string()]);
+
+        let report = diagnose(&db_with(|db| {
+            db.standby = Some(standby(StandbyState::Current, Some(10)));
+        }));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .all(|finding| !finding.id.starts_with("standby")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(report.ok.iter().any(|ok| ok.id == "standby"));
+    }
+
+    /// Review of #3288: a first copy is fine until its window and an hour
+    /// more have passed, then a warning; the OK line tells seeding from
+    /// within the window.
+    #[test]
+    fn a_first_copy_is_fine_until_an_hour_past_its_window() {
+        use crate::standby::StandbyState;
+        let seeding_for = |secs| {
+            diagnose(&db_with(|db| {
+                let mut seeding = standby(StandbyState::Seeding, None);
+                seeding.seeding_for_secs = Some(secs);
+                db.standby = Some(seeding);
+            }))
+        };
+        let early = seeding_for(300 + 3600);
+        assert!(
+            early
+                .warnings
+                .iter()
+                .all(|finding| !finding.id.starts_with("standby"))
+        );
+        let ok = early.ok.iter().find(|ok| ok.id == "standby").unwrap();
+        assert_eq!(ok.description, "1 standby is seeding its first copy");
+        let late = seeding_for(300 + 3601);
+        let slow = late
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-seeding-slow")
+            .expect("a standby-seeding-slow warning");
+        assert!(slow.title.contains("for 1h 5m 1s"), "{}", slow.title);
+
+        let current = diagnose(&db_with(|db| {
+            db.standby = Some(standby(StandbyState::Current, Some(10)));
+        }));
+        let ok = current.ok.iter().find(|ok| ok.id == "standby").unwrap();
+        assert_eq!(ok.description, "1 standby copy is within its window");
+    }
+
+    /// Review of #3288, check 5: an app started afresh on another node is a
+    /// warning that names both nodes, not a stale copy.
+    #[test]
+    fn an_app_started_afresh_elsewhere_names_the_kept_copy() {
+        use crate::standby::StandbyState;
+        let report = diagnose(&db_with(|db| {
+            let mut kept = standby(StandbyState::Stale, Some(900));
+            kept.new_volume = Some(crate::standby::evidence::NewVolume {
+                old_home: "node-1".into(),
+                now_on: "node-3".into(),
+            });
+            db.standby = Some(kept);
+        }));
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-new-volume")
+            .expect("a standby-new-volume warning");
+        assert!(
+            finding.title.contains("runs on node-3"),
+            "{}",
+            finding.title
+        );
+        assert!(finding.title.contains("on node-1"), "{}", finding.title);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .all(|finding| finding.id != "standby-stale")
+        );
+    }
+
+    /// #2114, the whitepaper's promise: one replica, a managed volume, no
+    /// standby and no archives from its node is a warning; archives from
+    /// the node, or a node that didn't answer, aren't.
+    #[test]
+    fn an_unprotected_volume_app_is_a_warning_unless_its_node_archives() {
+        let warned = |inputs: &WtfInputs| {
+            diagnose(inputs)
+                .warnings
+                .iter()
+                .any(|finding| finding.id == "volume-unprotected")
+        };
+        let mut inputs = db_with(|db| db.unprotected_volume = true);
+        inputs.cluster.archiving_nodes = available(Vec::new());
+        assert!(warned(&inputs));
+        let finding = diagnose(&inputs)
+            .warnings
+            .into_iter()
+            .find(|finding| finding.id == "volume-unprotected")
+            .unwrap();
+        assert!(
+            finding.suggestion.contains("standby"),
+            "{}",
+            finding.suggestion
+        );
+        inputs.cluster.archiving_nodes = available(vec!["node-1".to_string()]);
+        assert!(!warned(&inputs));
+        inputs.cluster.archiving_nodes = Evidence::Unavailable {
+            reason: "node-1 didn't answer".to_string(),
+        };
+        assert!(!warned(&inputs));
+        let protected = db_with(|db| db.unprotected_volume = false);
+        assert!(!warned(&protected));
     }
 
     fn observed(
@@ -7652,6 +8035,8 @@ pub(super) mod tests {
             health: Vec::new(),
             never_ready: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -7711,6 +8096,8 @@ pub(super) mod tests {
             health: Vec::new(),
             never_ready: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -7761,6 +8148,8 @@ pub(super) mod tests {
             health: Vec::new(),
             never_ready: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -7807,6 +8196,8 @@ pub(super) mod tests {
                 reason: "binary not found: /opt/ghost/server".to_string(),
             }],
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -7863,6 +8254,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -7901,6 +8294,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
         let report = diagnose(&inputs);
         let finding = report
@@ -7937,6 +8332,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
         let report = diagnose(&inputs);
         let finding = report
@@ -7994,6 +8391,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
         inputs
     }
@@ -8099,6 +8498,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -8167,6 +8568,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
         inputs
     }
@@ -8314,6 +8717,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -8382,6 +8787,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -8437,6 +8844,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -8485,6 +8894,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -8535,6 +8946,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -8575,6 +8988,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
 
         let report = diagnose(&inputs);
@@ -8626,6 +9041,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
         let report = diagnose(&inputs);
         assert!(report.critical.is_empty(), "{:?}", report.critical);
@@ -8654,6 +9071,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }]);
         let report = diagnose(&inputs);
         assert!(report.warnings.is_empty());
@@ -9367,6 +9786,8 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
         }
     }
 

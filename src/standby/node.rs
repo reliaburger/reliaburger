@@ -30,6 +30,9 @@ pub struct StandbyOrder {
     pub generation: u64,
     /// How often a cut is due: half the app's `max_loss`, in milliseconds.
     pub interval_ms: u64,
+    /// The app's `max_loss`, in milliseconds: the home reports its copy's
+    /// age against it.
+    pub max_loss_ms: u64,
     /// The replica's ownership epoch now (#657): the home names it in each
     /// cut it takes.
     pub epoch: u64,
@@ -91,6 +94,7 @@ pub fn node_view(state: &crate::council::types::DesiredState, node: &NodeId) -> 
                 generation: record.generation,
                 interval_ms: u64::try_from(standby_spec.copy_interval().as_millis())
                     .unwrap_or(u64::MAX),
+                max_loss_ms: standby_spec.max_loss.as_millis(),
                 epoch,
                 volumes: spec
                     .volumes
@@ -103,6 +107,75 @@ pub fn node_view(state: &crate::council::types::DesiredState, node: &NodeId) -> 
             })
         })
         .collect()
+}
+
+/// What the leader says about the cluster's standbys besides a node's
+/// orders (review of #3288): which copies must stay wherever they are, and
+/// what the standbys this node is the home of look like, lost ones
+/// included, for its gauges.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandbyStanding {
+    /// Every app with `[standby]` whose standby holds no recorded whole
+    /// cut of its current generation: one being placed or seeded, or lost.
+    /// A node keeps any cuts it received of these, even when it's in no
+    /// order of them, since they may be the only copy left. A node deletes
+    /// the received cuts of an app in none of its orders only when the app
+    /// isn't listed here: the app is gone, has no `[standby]`, or another
+    /// node holds a recorded whole cut of the current generation.
+    pub unsettled: Vec<AppId>,
+    /// Every standby this node is the home of, lost ones too.
+    pub homes: Vec<HomeStandby>,
+}
+
+/// One standby, as its home writes it into its metrics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeStandby {
+    /// The app.
+    pub app: AppId,
+    /// Where it stands.
+    pub phase: StandbyPhase,
+    /// The app's `max_loss`, in milliseconds.
+    pub max_loss_ms: u64,
+    /// When this generation was assigned, or the standby lost, on the
+    /// leader's clock.
+    pub assigned_at_unix_ms: u64,
+    /// When the home took the newest recorded cut, clamped to the leader's
+    /// clock, if one is recorded.
+    pub taken_at_unix_ms: Option<u64>,
+}
+
+/// What the leader tells `node` about the cluster's standbys besides its
+/// orders, from desired state.
+pub fn standing(state: &crate::council::types::DesiredState, node: &NodeId) -> StandbyStanding {
+    let unsettled = state
+        .apps
+        .iter()
+        .filter(|(_, spec)| spec.standby.is_some())
+        .filter(|(app, _)| {
+            state
+                .standbys
+                .get(app)
+                .is_none_or(|record| record.usable_cut().is_none())
+        })
+        .map(|(app, _)| app.clone())
+        .collect();
+    let homes = state
+        .standbys
+        .records
+        .values()
+        .filter(|record| &record.home == node)
+        .filter_map(|record| {
+            let standby = state.apps.get(&record.app)?.standby.as_ref()?;
+            Some(HomeStandby {
+                app: record.app.clone(),
+                phase: record.phase,
+                max_loss_ms: standby.max_loss.as_millis(),
+                assigned_at_unix_ms: record.assigned_at_unix_ms,
+                taken_at_unix_ms: record.last_cut.as_ref().map(|cut| cut.taken_at_unix_ms),
+            })
+        })
+        .collect();
+    StandbyStanding { unsettled, homes }
 }
 
 static ORDERS: LazyLock<Mutex<BTreeMap<String, Vec<StandbyOrder>>>> =
@@ -218,6 +291,93 @@ mod tests {
         // The home's clock on the cut plays no part.
         order.last_cut.as_mut().unwrap().taken_at_unix_ms = u64::MAX;
         assert!(order.due(Some(Duration::from_millis(150_000))));
+    }
+
+    /// Review of #3288: an app is unsettled from its `[standby]` until a
+    /// whole cut of the current generation is recorded, and again when the
+    /// leader replaces the standby or loses it; the home sees its own
+    /// standbys, lost ones included, and nobody else's.
+    #[test]
+    fn copies_stay_until_another_node_holds_a_recorded_whole_cut() {
+        let mut state = state_with_standby();
+        let a = NodeId::new("a");
+        let on_a = StandbyAdmission {
+            has_standby: true,
+            placed_on: Some(a.clone()),
+            epoch: 0,
+        };
+        assert_eq!(standing(&state, &NodeId::new("c")).unsettled, vec![db()]);
+        state
+            .standbys
+            .apply(
+                &StandbyChange::Cut {
+                    app: db(),
+                    generation: 1,
+                    node: NodeId::new("b"),
+                    cut: StandbyCut {
+                        name: "g1-1".into(),
+                        sequence: 1,
+                        recorded_at_unix_ms: 0,
+                        taken_at_unix_ms: 7,
+                        epoch: 0,
+                        bytes: 1,
+                    },
+                    at_unix_ms: 9,
+                },
+                &on_a,
+            )
+            .unwrap();
+        let settled = standing(&state, &a);
+        assert!(settled.unsettled.is_empty());
+        assert_eq!(settled.homes.len(), 1);
+        assert_eq!(settled.homes[0].taken_at_unix_ms, Some(7));
+        assert_eq!(settled.homes[0].max_loss_ms, 300_000);
+        assert!(standing(&state, &NodeId::new("b")).homes.is_empty());
+
+        // Replaced: c seeds a new generation, and b's copy is all there is.
+        state
+            .standbys
+            .apply(
+                &StandbyChange::Assign {
+                    app: db(),
+                    home: a.clone(),
+                    ordinal: 0,
+                    epoch: 0,
+                    node: NodeId::new("c"),
+                    fits: true,
+                    base: None,
+                    reason: Some("b has been dead for 2m".into()),
+                    at_unix_ms: 20,
+                },
+                &on_a,
+            )
+            .unwrap();
+        assert_eq!(standing(&state, &NodeId::new("b")).unsettled, vec![db()]);
+
+        // Lost: no node at all.
+        state
+            .standbys
+            .apply(
+                &StandbyChange::Lose {
+                    app: db(),
+                    home: a.clone(),
+                    ordinal: 0,
+                    epoch: 0,
+                    reason: "no other node is ready".into(),
+                    at_unix_ms: 30,
+                },
+                &on_a,
+            )
+            .unwrap();
+        let lost = standing(&state, &a);
+        assert_eq!(lost.unsettled, vec![db()]);
+        assert_eq!(lost.homes[0].phase, StandbyPhase::Lost);
+        assert_eq!(lost.homes[0].assigned_at_unix_ms, 30);
+
+        // No [standby] any more, or no app: nothing to keep.
+        state.apps.get_mut(&db()).unwrap().standby = None;
+        assert!(standing(&state, &a).unsettled.is_empty());
+        assert!(standing(&state, &a).homes.is_empty());
     }
 
     #[test]

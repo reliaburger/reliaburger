@@ -2511,6 +2511,13 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     standby_reports.clone(),
                     shutdown.clone(),
                 ));
+                // Failover (#2114): and the failover's.
+                tokio::spawn(reliaburger::bun::failover::run_failover_leader(
+                    Arc::clone(council),
+                    membership_rx.clone(),
+                    reliaburger::moves::writer_lease::FailoverTimings::default(),
+                    shutdown.clone(),
+                ));
             }
             address_link = Some(reliaburger::bun::addresses::HttpLeaderLink::new(
                 cluster_http.clone().with_bearer(service_token.clone()),
@@ -3271,6 +3278,10 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     // turn holds every caller, so this is the loop's health.
                     samples.extend(collection_loop_meter.samples());
 
+                    // How old each standby copy this node is the home of
+                    // is (#2114), for the `standby_stale` rule.
+                    samples.extend(reliaburger::standby::gauge::samples(&collection_node));
+
                     // The leader's withdrawal ledger (zero on followers).
                     for (name, value) in
                         reliaburger::cluster::orchestrate::withdrawal_ledger_gauge().samples()
@@ -4015,6 +4026,8 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 .as_ref()
                 .map(reliaburger::grill::ImageStore::status)
                 .unwrap_or_default(),
+            archives_volumes: config.storage.snapshots.interval_secs > 0
+                && config.storage.snapshots.upload_url.is_some(),
         },
         test_policy: config.testing.clone(),
         token_lifetime: config.security.token_lifetime(),

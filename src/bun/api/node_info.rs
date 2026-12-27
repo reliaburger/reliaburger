@@ -353,6 +353,7 @@ pub(super) async fn diagnostics_handler(
         image_collection,
         move_fence: crate::moves::fence::problem(&state.static_capabilities.node_id)
             .map(|(problem, since)| crate::bun::diagnostics::MoveFenceEvidence { problem, since }),
+        archives_volumes: state.static_capabilities.diagnostics.archives_volumes,
     })
 }
 
@@ -572,6 +573,23 @@ pub(super) fn council_app_evidence(
                 cpu_autoscale: crate::bun::diagnostics::CpuAutoscaleEvidence::for_spec(
                     spec,
                     override_replicas,
+                ),
+                standby: crate::standby::evidence::evidence(
+                    &desired.standbys,
+                    app_id,
+                    spec,
+                    desired
+                        .scheduling
+                        .get(app_id)
+                        .and_then(|placements| placements.first())
+                        .map(|placement| {
+                            let epoch = desired.moves.epoch(&crate::moves::Replica {
+                                app: app_id.clone(),
+                                ordinal: placement.ordinal,
+                            });
+                            (&placement.node_id, epoch)
+                        }),
+                    now_unix_secs.saturating_mul(1000),
                 ),
             }
         })
