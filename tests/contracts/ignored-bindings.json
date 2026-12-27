@@ -2794,5 +2794,23 @@
     "function": "a_restarted_agent_adopts_a_live_host_app_bound_to_its_namespace",
     "binary": "reliaburger::ebpf",
     "test": "a_restarted_agent_adopts_a_live_host_app_bound_to_its_namespace"
+  },
+  {
+    "source": "src/standby/copy.rs",
+    "function": "btrfs_standby_seeds_then_sends_increments_and_survives_bad_streams",
+    "binary": "reliaburger",
+    "test": "standby::copy::tests::btrfs_standby_seeds_then_sends_increments_and_survives_bad_streams"
+  },
+  {
+    "source": "src/standby/copy.rs",
+    "function": "btrfs_standby_cuts_match_the_home_under_a_steady_write_load",
+    "binary": "reliaburger",
+    "test": "standby::copy::tests::btrfs_standby_cuts_match_the_home_under_a_steady_write_load"
+  },
+  {
+    "source": "src/standby/api_tests.rs",
+    "function": "btrfs_standby_copies_a_seed_and_an_increment_over_the_api",
+    "binary": "reliaburger",
+    "test": "standby::api_tests::btrfs_standby_copies_a_seed_and_an_increment_over_the_api"
   }
 ]

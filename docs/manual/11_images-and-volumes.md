@@ -863,3 +863,110 @@ at the archive's key that isn't that archive (cut short, or zeroed by a
 before trusting it; S3 and GCS store objects whole, so there it checks the
 size. A multipart upload cut off by a power cut leaves its parts on S3 until
 a lifecycle rule aborts incomplete uploads, so give the bucket one.
+
+## Standby copies
+
+A managed volume lives on one node, so when that node dies, its app waits for
+it to come back. A standby is 0.4.2's answer for an app with one replica: a
+second node keeps a recent copy of the app's managed volumes, and the app
+states how old that copy may get.
+
+```toml
+[app.db]
+image = "postgres:17"
+
+[[app.db.volumes]]
+path = "/var/lib/postgresql/data"
+size = "10Gi"
+
+[app.db.standby]
+max_loss = "5m"          # the data-loss window this app accepts
+```
+
+`max_loss` is the most recent data the app accepts to lose if its node dies:
+from `1m` to `24h`, written like the other durations (`"90s"`, `"5m"`,
+`"1h"`). The copy is asynchronous. There's no synchronous replication, so a
+failover loses whatever was written since the last complete copy, and the
+promise is that this is bounded, stated in advance, and visible when it's at
+risk. Declaring a standby, or removing it, restarts the app once, because
+a standby-protected app runs under a lease that keeps its node from writing
+after a failover, and it has to start that way; changing `max_loss`
+restarts nothing.
+
+This build keeps the copy: the leader picks the standby node and records it
+in the council, and the standby pulls each copy from the app's node, as
+below. Failing over onto it is still being built on the 0.4.2 train.
+
+The leader picks the standby node: another node that's ready, carries every
+`placement.required` label of the app, has reported its volumes directory on
+Btrfs and isn't cordoned or retired. It prefers one with room for the app
+today, then the one holding the fewest standbys; it doesn't yet prefer
+another failure domain, which waits for the app to be able to name one
+(`spread_across`, #631). It reserves nothing on that node, so on a small
+cluster a standby costs disk, not CPU or memory; the record says whether the
+app would fit there today. A standby stays on its node while that node can
+hold it: a node that reboots, or whose reports a new leader hasn't had yet,
+keeps it. One that gossip has called dead for two minutes, or that's
+retired, or reports its labels or Btrfs volumes gone, hands the standby to
+another node, which starts again from a full copy. So does a move of the
+app, or any change of who owns its replica. When the app lands on its own
+standby, its old home becomes the standby if it can. When no node can hold
+one, the standby is `lost`, with the reason.
+
+Some apps can't have a standby, and `relish apply` refuses them by name:
+
+- an app with more than one replica, an autoscaled app or a daemon set. A
+  standby copies one replica's volumes; apps with replicas usually replicate
+  their own data;
+- an app with a host-path volume (`source`), whose data stays on its node,
+  or with no managed volume at all;
+- on a cluster where no node has its `[storage] volumes` directory on Btrfs,
+  or for an app that already runs on a node without one. Only Btrfs gives a
+  consistent copy of a volume that's being written, and every appliance node
+  has it. Move such an app to a Btrfs node first (`relish move`). A leader
+  that has just taken over and hasn't heard the nodes' capabilities yet
+  answers 503: apply again in a few seconds;
+- on a standalone node, which has no second node to hold the copy.
+
+A policy `default` can't add `[standby]`: declare it on the app. An app with
+a standby is placed only on nodes with Btrfs volumes, and when none can take
+it, `relish apps` says so.
+
+Every half of `max_loss`, counted on the standby's own clock from its last
+complete copy, the standby node asks the app's node for a new copy. That
+node takes a read-only Btrfs snapshot of each managed volume and sends each
+with `btrfs send`. The first copy is the whole volume; every later one sends
+only what changed since the last copy both nodes hold. The standby receives
+each stream into a directory of its own, with `btrfs receive --chroot`
+confined to it, checks its SHA-256, flushes it to disk, and only then writes
+a receipt: from that moment the copy counts, and the leader records it. A
+copy cut short, by a dropped connection or a power cut on either node,
+leaves the previous one as it was; the next try, after 30 seconds, gets the
+same snapshot again if it's recent, rather than a new one.
+
+The volumes of an app are snapshotted one after the other, not at one
+instant. For an app with one managed volume that doesn't matter: the copy is
+the volume as a power cut would have left it, which a database is built to
+recover from. For a database with its data and its write-ahead log on two
+volumes, the two copies can be a moment apart, and it may refuse to start
+from them; keep them on one volume. `relish apply` says so for every
+standby app with more than one managed volume.
+
+The copies live outside `relish snapshot`'s snapshots, so the snapshot
+schedule's `retain` never prunes them: `<volumes>/.standby-cuts/` on the
+app's node, `<volumes>/.standby/` on the standby (only root can read the
+latter: a copy holds whatever the volume holds, setuid files, device nodes
+and file capabilities included). Each side keeps the copy the leader last
+recorded and the newest two after it. That last recorded copy costs the app's
+node disk as the volume changes: Btrfs keeps every block it still shares with
+the copy, so a standby that stays alive but can't copy (cut off from the
+app's node) lets that grow toward the volume's own size, until it reconnects
+or the leader replaces it. Neither node takes or receives a copy while its
+volumes filesystem has less than 5% free (at most 10 GiB kept free).
+
+A copy is app data, so a node sends one only to the standby the leader
+named, proven by its node certificate, and the standby only takes one from
+the app's node, proven the same way; a cluster without node certificates
+needs `[security] allow_insecure_volume_transfer = true` on every node, as a
+move does. Each volume sent is recorded in the audit log as
+`standby.volume_sent`.

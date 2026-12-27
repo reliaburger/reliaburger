@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 18426f43953bb2f526b66998029e2f37b30d7e655f1cdbdb6a9c036771e12c17 # shrinks to rounds = [(0, [(false, false, false, false, false, false), (false, false, false, false, false, false), (false, false, false, false, false, false), (false, false, false, false, false, false), (true, true, false, false, false, true)]), (0, [(false, false, false, false, false, false), (false, false, false, false, false, false), (false, false, false, false, false, false), (false, false, false, false, false, false), (false, false, false, false, false, false)])]
+cc 4fcd703da9bc4d0dc90a8de4bcd745c95931951b2ddf4e53d7f0fd2f3259daf0 # shrinks to rounds = [(0, [(false, false, false, false, false, false), (false, false, false, false, false, false), (false, false, false, false, false, false), (true, true, false, false, false, true), (false, false, false, false, false, false)]), (0, [(false, false, false, false, false, false), (false, false, false, false, false, false), (false, false, false, false, false, false), (true, false, false, false, false, false), (false, false, false, false, false, false)])]
+cc 4d27f5edcf7db5d8ea3cd47dc4da51f47588c183175fdc70c4545026a852d771 # shrinks to rounds = [(3, [(true, true, false, false, false, true), (false, false, false, false, false, false), (false, false, false, false, false, false), (false, false, false, false, false, false), (false, false, false, false, false, false)]), (1, [(false, true, false, false, false, true), (false, false, false, false, false, false), (false, false, false, false, false, false), (false, false, false, false, false, false), (false, false, false, false, false, false)])]

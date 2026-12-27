@@ -282,6 +282,8 @@ pub struct NodeAssignments {
     /// council it has.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub move_generation: String,
+    /// The standbys this node takes part in, as home or standby (#2114).
+    pub standbys: Vec<crate::standby::node::StandbyOrder>,
 }
 
 /// How the leader's scheduling loop is configured.
@@ -4071,8 +4073,8 @@ fn build_endpoint_catalog(
 /// current commitments — real numbers since the reporting wiring).
 ///
 /// Nodes without a report yet are omitted: scheduling against unknown
-/// capacity is guessing.
-fn build_cluster_cache(
+/// capacity is guessing. The standby loop (#2114) builds the same view.
+pub(crate) fn build_cluster_cache(
     members: &[MembershipSnapshot],
     reports: &AggregatedState,
 ) -> ClusterStateCache {
@@ -4520,6 +4522,9 @@ fn spawn_placement_reconciler_with_io_timeout(
                 _ = tokio::time::sleep(RECONCILE_INTERVAL) => {}
             }
         };
+        // The node's standby copies (#2114): what it pulls as a standby, and
+        // prunes as either side.
+        let mut standby_worker = crate::standby::worker::StandbyWorker::default();
         // The node's move fence (#657), read before the first pass acts:
         // a replica the node gave up must never start again on a poll.
         let mut move_guard = loop {
@@ -4646,6 +4651,11 @@ fn spawn_placement_reconciler_with_io_timeout(
             // in at activation (or leave the replica out), label the old copy
             // as a source (#657, step 2).
             move_guard.carry_volumes(&links, &mut assignments).await;
+            // Pull the standby cuts that are due, report the whole ones and
+            // prune what the record no longer needs (#2114).
+            standby_worker
+                .pass(&links, &assignments.standbys, &leader_url, io_timeout)
+                .await;
 
             // Placements already gone from this node retire before anything
             // deploys: that costs no availability, and a deploy may take
@@ -4943,6 +4953,10 @@ fn node_share_spec(assignment: &NodeAssignment) -> AppSpec {
     spec.ordinals = Some(assignment.ordinals.clone());
     spec.owner = None;
     spec.provenance = None;
+    // A node starts a standby-protected replica under the writer lease
+    // (#2114), so its share says the app is protected; the window is the
+    // leader's, so changing it redeploys nothing.
+    spec.standby = crate::standby::StandbySpec::protection_marker(spec.standby.as_ref());
     spec
 }
 
@@ -5513,6 +5527,39 @@ async fn deploy_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2114: a node's share says the app is standby-protected (its replica
+    /// starts under the writer lease), so declaring or removing a standby
+    /// redeploys it once; changing the window redeploys nothing.
+    #[test]
+    fn a_nodes_share_says_the_app_is_protected_but_not_its_window() {
+        let spec: AppSpec = toml::from_str(
+            "image = 'postgres:17'\n[[volumes]]\npath = '/data'\n[standby]\nmax_loss = '5m'\n",
+        )
+        .unwrap();
+        let mut plain = spec.clone();
+        plain.standby = None;
+        let share = |spec: &AppSpec| {
+            node_share_spec(&NodeAssignment {
+                name: "db".into(),
+                namespace: "default".into(),
+                ordinals: vec![0],
+                spec: spec.clone(),
+                held: false,
+            })
+        };
+        assert_ne!(share(&spec), share(&plain));
+        assert_eq!(
+            share(&spec).standby,
+            crate::standby::StandbySpec::protection_marker(spec.standby.as_ref())
+        );
+        let mut wider = spec.clone();
+        wider.standby = Some(crate::standby::StandbySpec {
+            max_loss: "2h".parse().unwrap(),
+        });
+        assert_eq!(share(&spec), share(&wider));
+        assert_eq!(share(&plain).standby, None);
+    }
     use crate::reporting::types::{ResourceUsage, StateReport};
     use std::collections::HashMap;
     use std::time::{Instant, SystemTime};
@@ -8957,6 +9004,7 @@ image = "web:v1"
                 secret_providers: Default::default(),
                 runtime_knobs: Default::default(),
                 shared_network: false,
+                volume_snapshots: false,
             },
             egress_enforcement: Vec::new(),
             egress_degraded: false,

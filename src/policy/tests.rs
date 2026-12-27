@@ -838,6 +838,12 @@ fn every_kind_of_bad_default_is_refused_at_commit() {
             "[policy.rule.default]\nreplicas = 3\n",
             |e| matches!(e, PolicyError::DefaultField { name, .. } if name == "replicas"),
         ),
+        // #2114: a standby is checked against the cluster when it's
+        // applied, before a default would fill it in.
+        (
+            "[policy.rule.default]\nstandby = { max_loss = '5m' }\n",
+            |e| matches!(e, PolicyError::DefaultField { name, .. } if name == "standby"),
+        ),
         // A default never grants what the caller's token gates.
         (
             "[policy.rule.default]\nexec = '/bin/sh'\n",

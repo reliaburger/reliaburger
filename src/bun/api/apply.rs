@@ -112,6 +112,19 @@ fn acme_refusal_standalone(state: &ApiState, config: &Config) -> Option<Response
     )))
 }
 
+/// Refuse `[standby]` on a standalone node (#2114): there's no second node
+/// to hold the copy.
+fn standby_refusal_standalone(state: &ApiState, config: &Config) -> Option<Response> {
+    if state.council.is_some() {
+        return None;
+    }
+    let (name, _) = config.app.iter().find(|(_, spec)| spec.standby.is_some())?;
+    Some(acme_refused(format!(
+        "app {name:?} has [standby], which needs a cluster: a standalone node has no \
+         second node to hold the copy"
+    )))
+}
+
 /// Refuse a `tls = "acme"` route when the cluster has no ACME settings
 /// (#1667): no contact means no account, so the route could never get a
 /// certificate. Asked on the leader, after a follower forwards the apply,
@@ -134,6 +147,85 @@ async fn acme_refusal_on_leader(
          in node.toml on the council nodes and restart them, or run `relish acme --set \
          node.toml`. Use tls = \"cluster\" meanwhile"
     )))
+}
+
+/// Refuse an app's `[standby]` the cluster can't give it (#2114, decided
+/// question 5): no node has its volumes on Btrfs, or the app already runs
+/// on a node that hasn't. Asked on the leader, which holds the nodes'
+/// capability reports.
+async fn standby_refusal_on_leader(
+    state: &ApiState,
+    council: &crate::council::CouncilNode,
+    config: &Config,
+) -> Option<Response> {
+    let wanted: Vec<(&String, crate::meat::types::AppId)> = config
+        .app
+        .iter()
+        .filter(|(_, spec)| spec.standby.is_some())
+        .map(|(name, spec)| {
+            (
+                name,
+                crate::meat::types::AppId::new(
+                    name,
+                    spec.namespace.as_deref().unwrap_or("default"),
+                ),
+            )
+        })
+        .collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    // Without the leader's reports there's nothing to judge by: the
+    // placement filter still keeps the app off nodes without Btrfs.
+    let rx = state.aggregated_rx.as_ref()?;
+    // Copied out of the watch in one statement: never hold its borrow.
+    let snapshots: std::collections::BTreeMap<crate::meat::NodeId, bool> = rx
+        .borrow()
+        .capabilities
+        .iter()
+        .map(|(node, report)| (node.clone(), report.capabilities.volume_snapshots))
+        .collect();
+    let homes: Vec<Option<crate::meat::NodeId>> = council
+        .read_desired(|desired| {
+            wanted
+                .iter()
+                .map(|(_, app)| {
+                    desired
+                        .scheduling
+                        .get(app)
+                        .and_then(|placements| placements.first())
+                        .map(|placement| placement.node_id.clone())
+                })
+                .collect()
+        })
+        .await;
+    wanted
+        .iter()
+        .zip(&homes)
+        .find_map(|((name, _), home)| {
+            crate::standby::place::apply_refusal(name, &snapshots, home.as_ref())
+                .map(|refusal| (name, refusal))
+        })
+        .map(|(name, refusal)| match refusal {
+            crate::standby::place::ApplyRefusal::Refused(reason) => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": reason })),
+            )
+                .into_response(),
+            // A leader that has just taken over hasn't heard the nodes'
+            // capabilities yet: it can't say the cluster has no Btrfs.
+            crate::standby::place::ApplyRefusal::Unknown => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "app {name:?} has [standby], and this leader hasn't heard which nodes \
+                         have Btrfs volumes yet (it may have just taken over); nothing was \
+                         written, run it again in a few seconds"
+                    )
+                })),
+            )
+                .into_response(),
+        })
 }
 
 pub(super) async fn apply_handler(
@@ -198,6 +290,9 @@ pub(super) async fn apply_handler(
             .into_response();
     }
 
+    if let Some(refusal) = standby_refusal_standalone(&state, &config) {
+        return refusal;
+    }
     if let Some(refusal) = acme_refusal_standalone(&state, &config) {
         return refusal;
     }
@@ -639,6 +734,7 @@ pub(super) async fn apply_handler(
     let notes: Vec<String> = host_path_notes(&config)
         .into_iter()
         .chain(runtime_knob_notes(&config))
+        .chain(standby_notes(&config))
         .chain(bindings.iter().map(ToString::to_string))
         .collect();
     let (agent_event_tx, mut agent_event_rx) = mpsc::channel::<ApplyEvent>(32 + notes.len());
@@ -722,6 +818,31 @@ pub(super) fn credential_ended_apply_event() -> axum::body::Bytes {
 
 /// One progress line per host-path `source` in `config`: the API can't see
 /// any node's `[storage] allowed_host_paths`, so it says what the node needs.
+/// A note for each app with `[standby]` and more than one managed volume
+/// (#2114): each copy cuts its volumes one after the other, so they aren't
+/// one point in time together.
+pub(crate) fn standby_notes(config: &Config) -> Vec<String> {
+    config
+        .app
+        .iter()
+        .filter(|(_, spec)| spec.standby.is_some())
+        .filter_map(|(name, spec)| {
+            let managed = spec
+                .volumes
+                .iter()
+                .filter(|volume| volume.source.is_none())
+                .count();
+            (managed > 1).then(|| {
+                format!(
+                    "app.{name}: its standby cuts its {managed} managed volumes one after the \
+                     other, not at one instant; a database with its data and its WAL on \
+                     separate volumes may not start cleanly from a copy, so keep them on one"
+                )
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn host_path_notes(config: &Config) -> Vec<String> {
     config
         .app
@@ -925,6 +1046,9 @@ pub(super) async fn cluster_apply(
     }
 
     if let Some(refusal) = acme_refusal_on_leader(&council, &config).await {
+        return refusal;
+    }
+    if let Some(refusal) = standby_refusal_on_leader(&state, &council, &config).await {
         return refusal;
     }
 
@@ -1132,6 +1256,7 @@ pub(super) async fn cluster_apply(
             .chain(policy_warnings)
             .chain(host_path_notes(&config))
             .chain(runtime_knob_notes(&config))
+            .chain(standby_notes(&config))
         {
             let _ = event_tx.send(ApplyEvent::Progress { message }).await;
         }
