@@ -1812,50 +1812,79 @@ async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
     }
 }
 
-/// #3310: the clean-machine drill's restores sat in `requested` for about
-/// 30 s before their target said it was ready, while the download, check
-/// and unpack took 2 to 4 s. The leader calls a node down once gossip has
-/// called it dead for 30 s, and it started that clock when a move first
-/// named the node, not when gossip first called it dead: so the first
-/// restore from a home that died long ago still waited the whole 30 s.
-///
-/// A volume app's home dies; a while later a fresh node joins, and the
-/// operator restores the app onto it, saying the home is powered off. The
-/// target takes the restore (`prepared`) within a few seconds, and the
-/// restore completes on the archive's data.
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
-async fn a_restore_from_a_home_dead_a_while_is_taken_by_a_fresh_node_within_seconds() {
-    use reliaburger::moves::MovePhase;
+/// Three nodes for #3310's restore tests: `db` pinned to zone b, so on f3,
+/// with an archive of its volume in a `file://` store. f1 and f2 have
+/// tokens of their own, so a test can restart them.
+struct RestoreSetup {
+    _ports: PortBlockReservation,
+    base: u16,
+    root: CancellationToken,
+    tokens: [CancellationToken; 3],
+    nodes: [Option<Node>; 3],
+    /// When the nodes started: their move loops watch gossip from then.
+    started: tokio::time::Instant,
+    store: tempfile::TempDir,
+    manifest: String,
+}
 
-    let root = CancellationToken::new();
-    let ports = reserve_port_block_lease(4 * PORTS_PER_NODE);
-    let base = ports.base;
-    // Placements on a lost node stay put for the whole test: only the
-    // restore takes db off its dead home.
-    let setup = |zone: &str| NodeSetup {
+/// A #3310 node: placements on a lost node stay put for the whole test, so
+/// only the restore takes db off its dead home.
+fn restore_node_setup(zone: &str, keep_data_dir: bool) -> NodeSetup {
+    NodeSetup {
         labels: [("zone".to_string(), zone.to_string())].into(),
         stale_node_grace: Some(Duration::from_secs(600)),
+        keep_data_dir,
         ..NodeSetup::default()
+    }
+}
+
+const RESTORE_NODES: [(&str, &str); 3] = [("f1", "a"), ("f2", "a"), ("f3", "b")];
+
+async fn start_restore_node(setup: &RestoreSetup, index: usize, keep_data_dir: bool) -> Node {
+    let (name, zone) = RESTORE_NODES[index];
+    let port = setup.base + 4 * index as u16;
+    let seeds = if index == 0 {
+        vec![]
+    } else {
+        vec![local(setup.base)]
     };
-    let home_token = root.child_token();
-    let n1 = start_node_with("f1", base, vec![], &root, None, setup("a")).await;
-    let n2 = start_node_with("f2", base + 4, vec![local(base)], &root, None, setup("a")).await;
-    // db is pinned to zone b, so f3 is its home.
-    let n3 = start_node_with(
-        "f3",
-        base + 8,
-        vec![local(base)],
-        &home_token,
+    start_node_with(
+        name,
+        port,
+        seeds,
+        &setup.tokens[index],
         None,
-        setup("b"),
+        restore_node_setup(zone, keep_data_dir),
     )
-    .await;
-    let ready = wait_until(Duration::from_secs(30), || {
-        [&n1, &n2, &n3].iter().any(|n| *n.thinks_leader.borrow())
+    .await
+}
+
+async fn wait_for_a_leader(nodes: &[&Node]) {
+    let ready = wait_until(Duration::from_secs(60), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
     })
     .await;
     assert!(ready, "no leader elected");
+}
+
+async fn restore_setup() -> RestoreSetup {
+    let root = CancellationToken::new();
+    let ports = reserve_port_block_lease(4 * PORTS_PER_NODE);
+    let mut setup = RestoreSetup {
+        base: ports.base,
+        _ports: ports,
+        tokens: [root.child_token(), root.child_token(), root.child_token()],
+        root,
+        nodes: [None, None, None],
+        started: tokio::time::Instant::now(),
+        store: tempfile::tempdir().unwrap(),
+        manifest: String::new(),
+    };
+    for index in 0..3 {
+        setup.nodes[index] = Some(start_restore_node(&setup, index, false).await);
+    }
+    let live: Vec<&Node> = setup.nodes.iter().flatten().collect();
+    wait_for_a_leader(&live).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     let seal = std::sync::Arc::new(reliaburger::grill::archive::ArchiveSeal::new(
         [7; 32],
@@ -1873,66 +1902,87 @@ async fn a_restore_from_a_home_dead_a_while_is_taken_by_a_fresh_node_within_seco
         [[app.db.volumes]]
         path = "/data"
     "#;
-    let home = apply_until_live(&n1, &[&n1, &n2, &n3], db, "db").await;
+    let home = apply_until_live(live[0], &live, db, "db").await;
     assert_eq!(home, ["f3"], "db is pinned to zone b");
     let volume = volume_on("f3", "db");
     let provisioned = wait_until(Duration::from_secs(45), || volume.is_dir()).await;
     assert!(provisioned, "f3 never provisioned db's volume");
-    let store = tempfile::tempdir().unwrap();
-    let manifest = export_archive(
-        store.path(),
+    setup.manifest = export_archive(
+        setup.store.path(),
         "f3",
         &seal,
         &[("rows", b"from the archive\n")],
     )
     .await;
+    setup
+}
 
-    // The home loses power. The council keeps its two other voters.
-    let started = std::time::Instant::now();
-    home_token.cancel();
-    if let Some(council) = &n3.handle.council {
+/// Stop `index`'s Bun, as a power cut or `systemctl stop` would.
+async fn stop_restore_node(setup: &mut RestoreSetup, index: usize) {
+    let node = setup.nodes[index].take().unwrap();
+    setup.tokens[index].cancel();
+    if let Some(council) = &node.handle.council {
         council.shutdown().await.ok();
     }
-    drop(n3);
-    for observer in [&n1, &n2] {
+    drop(node);
+}
+
+/// f3, db's home, loses power; when f1's API stopped listing it.
+async fn power_off_the_home(setup: &mut RestoreSetup) -> tokio::time::Instant {
+    stop_restore_node(setup, 2).await;
+    for observer in setup.nodes.iter().flatten() {
         assert!(
             wait_until_api_view_drops(observer, "f3", Duration::from_secs(60)).await,
             "{} still lists f3 as live",
             observer.name
         );
     }
-    let dead_at = tokio::time::Instant::now();
-    eprintln!(
-        "gossip gave f3 up {:.1} s after it lost power",
-        started.elapsed().as_secs_f64()
-    );
-    // A fresh machine joins in zone b, and the operator restores well over
-    // the leader's down delay after gossip gave the home up.
-    let n4 = start_node_with("f4", base + 12, vec![local(base)], &root, None, setup("b")).await;
+    tokio::time::Instant::now()
+}
+
+/// A fresh machine, f4, joins in zone b.
+async fn start_the_fresh_target(setup: &RestoreSetup) -> Node {
+    let n4 = start_node_with(
+        "f4",
+        setup.base + 12,
+        vec![local(setup.base)],
+        &setup.root,
+        None,
+        restore_node_setup("b", false),
+    )
+    .await;
+    let observer = setup.nodes[0].as_ref().unwrap();
     let joined = wait_until(Duration::from_secs(30), || {
-        peer_state(&n1, "f4") == Some(reliaburger::mustard::state::NodeState::Alive)
+        peer_state(observer, "f4") == Some(reliaburger::mustard::state::NodeState::Alive)
     })
     .await;
     assert!(joined, "f4 never joined");
-    tokio::time::sleep_until(
-        dead_at + reliaburger::bun::moves::DOWN_AFTER + Duration::from_secs(5),
-    )
-    .await;
+    n4
+}
 
+/// Restore db onto f4 through f1, saying f3 is powered off, and follow it
+/// to completion: when it was requested, and when it was first seen
+/// prepared.
+async fn restore_onto_the_fresh_target(
+    setup: &RestoreSetup,
+) -> (tokio::time::Instant, tokio::time::Instant) {
+    use reliaburger::moves::MovePhase;
+
+    let client = &setup.nodes[0].as_ref().unwrap().client;
     let command = reliaburger::moves::RestoreCommand {
         app: "db".into(),
         namespace: "default".into(),
-        from: format!("file://{}", store.path().display()),
+        from: format!("file://{}", setup.store.path().display()),
         archives: vec![reliaburger::moves::RestoreChoice {
             volume: "/data".into(),
-            manifest,
+            manifest: setup.manifest.clone(),
         }],
         to: Some("f4".into()),
         node_is_off: Some("f3".into()),
     };
     let mut record = None;
     for _ in 0..40 {
-        match n1.client.restore_request(&command).await {
+        match client.restore_request(&command).await {
             Ok(accepted) => {
                 record = Some(accepted);
                 break;
@@ -1945,16 +1995,18 @@ async fn a_restore_from_a_home_dead_a_while_is_taken_by_a_fresh_node_within_seco
     }
     let record = record.expect("restore accepted");
     let requested = tokio::time::Instant::now();
-    let mut seen: Vec<(MovePhase, Duration)> = vec![(MovePhase::Requested, Duration::ZERO)];
-    let deadline = requested + Duration::from_secs(120);
+    let mut prepared = None;
+    let mut last = MovePhase::Requested;
+    let deadline = requested + Duration::from_secs(150);
     loop {
-        let listing = n1.client.moves().await.expect("move listing");
+        let listing = client.moves().await.expect("move listing");
         let restored = listing.moves.iter().find(|m| m.id == record.id).cloned();
         let phase = restored.as_ref().map(|m| m.phase);
         if let Some(phase) = phase
-            && seen.last().map(|(last, _)| *last) != Some(phase)
+            && phase != last
         {
-            seen.push((phase, requested.elapsed()));
+            last = phase;
+            prepared.get_or_insert(tokio::time::Instant::now());
             eprintln!(
                 "restore: {phase} at +{:.1} s",
                 requested.elapsed().as_secs_f64()
@@ -1972,29 +2024,100 @@ async fn a_restore_from_a_home_dead_a_while_is_taken_by_a_fresh_node_within_seco
         );
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the restore never completed: {restored:?}; phases {seen:?}"
+            "the restore never completed: {restored:?}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let prepared = seen
-        .iter()
-        .find(|(phase, _)| *phase != MovePhase::Requested)
-        .map(|(_, at)| *at)
-        .expect("the restore left requested");
-    assert!(
-        prepared < Duration::from_secs(6),
-        "the fresh target took {prepared:?} to take the restore; phases {seen:?}"
-    );
     assert_eq!(
         std::fs::read(volume_on("f4", "db").join("rows")).unwrap(),
         b"from the archive\n"
     );
-    root.cancel();
-    for n in [&n1, &n2, &n4] {
+    (requested, prepared.expect("the restore left requested"))
+}
+
+async fn tear_down_restore_setup(setup: RestoreSetup, n4: Node) {
+    setup.root.cancel();
+    for n in setup.nodes.iter().flatten().chain([&n4]) {
         if let Some(c) = &n.handle.council {
             c.shutdown().await.ok();
         }
     }
+}
+
+/// #3310 review: the leader calls a home down once gossip has called it
+/// dead for 30 s, whatever the move. A restore requested five seconds after
+/// the home died, on a cluster whose Buns have run for longer than that,
+/// waits out the rest; it's never taken on the strength of one fresh Dead
+/// verdict (the first fix of #3310 did that, because its move loop read
+/// only the live members and never saw a node go Dead).
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_restore_requested_soon_after_its_home_died_waits_out_the_down_delay() {
+    let down_after = reliaburger::bun::moves::DOWN_AFTER;
+    let mut setup = restore_setup().await;
+    tokio::time::sleep_until(setup.started + down_after + Duration::from_secs(5)).await;
+    let dead_at = power_off_the_home(&mut setup).await;
+    let n4 = start_the_fresh_target(&setup).await;
+    tokio::time::sleep_until(dead_at + Duration::from_secs(5)).await;
+    let (requested, prepared) = restore_onto_the_fresh_target(&setup).await;
+    eprintln!(
+        "requested {:.1} s and prepared {:.1} s after f3 died",
+        (requested - dead_at).as_secs_f64(),
+        (prepared - dead_at).as_secs_f64()
+    );
+    // f1's API drops a member once its gossip calls it dead; the leader's
+    // own gossip may have called it so a moment before.
+    assert!(
+        prepared - dead_at >= down_after - Duration::from_secs(5),
+        "taken {:?} after the home died, inside the down delay",
+        prepared - dead_at
+    );
+    assert!(
+        prepared - dead_at <= down_after + Duration::from_secs(10),
+        "taken {:?} after the home died",
+        prepared - dead_at
+    );
+    tear_down_restore_setup(setup, n4).await;
+}
+
+/// #3310: the clean-machine drill's restores sat in `requested` for about
+/// 30 s before their target said it was ready, while the download, check
+/// and unpack took 2 to 4 s. The homes were machines the recovered cluster
+/// never saw, and the leader started its 30 s down clock when a move first
+/// named them. Now a node a Bun's gossip never listed counts as gone from
+/// that Bun's first look at its members.
+///
+/// db's home dies, and the two other nodes restart, so neither Bun ever saw
+/// the home alive, as a recovered council's nodes don't. Once they have
+/// watched gossip for the down delay, a fresh node joins and the operator
+/// restores db onto it: the target takes it within a few seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_restore_from_a_home_this_cluster_never_saw_alive_is_taken_within_seconds() {
+    let mut setup = restore_setup().await;
+    power_off_the_home(&mut setup).await;
+    for index in [0, 1] {
+        stop_restore_node(&mut setup, index).await;
+        setup.tokens[index] = setup.root.child_token();
+    }
+    for index in [0, 1] {
+        setup.nodes[index] = Some(start_restore_node(&setup, index, true).await);
+    }
+    let restarted = tokio::time::Instant::now();
+    let live: Vec<&Node> = setup.nodes.iter().flatten().collect();
+    wait_for_a_leader(&live).await;
+    let n4 = start_the_fresh_target(&setup).await;
+    tokio::time::sleep_until(
+        restarted + reliaburger::bun::moves::DOWN_AFTER + Duration::from_secs(3),
+    )
+    .await;
+    let (requested, prepared) = restore_onto_the_fresh_target(&setup).await;
+    assert!(
+        prepared - requested < Duration::from_secs(6),
+        "the fresh target took {:?} to take the restore",
+        prepared - requested
+    );
+    tear_down_restore_setup(setup, n4).await;
 }
 
 /// #657's exit test: drain a node running a journaling volume app with
