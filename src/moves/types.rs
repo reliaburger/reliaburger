@@ -265,6 +265,10 @@ pub struct MoveRecord {
     /// last time the leader committed its progress.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub imported_bytes: u64,
+    /// How many files, directories and links the target had made by then
+    /// (#3176).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub imported_entries: u64,
     /// Why it was cancelled or needs recovery, in words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -364,10 +368,10 @@ pub enum MoveChange {
         council_id: String,
     },
     /// Note that the target's import of the move's volumes has reached
-    /// `bytes` (#657 step 2 review round 2, R2S-1). Applies only while the
-    /// move at `epoch` is `SourceFenced`, and only to more bytes than the
-    /// record holds; it moves `changed_at`, so a clock read from the record
-    /// sees a copy that keeps going as alive.
+    /// `bytes` and `entries` (#657 step 2 review round 2, R2S-1; #3176).
+    /// Applies only while the move at `epoch` is `SourceFenced`, and only
+    /// to counts further than the record holds; it moves `changed_at`, so
+    /// a clock read from the record sees a copy that keeps going as alive.
     Progress {
         /// The move.
         id: MoveId,
@@ -375,6 +379,8 @@ pub enum MoveChange {
         epoch: u64,
         /// Bytes the target has written.
         bytes: u64,
+        /// Files, directories and links the target has made.
+        entries: u64,
         /// When.
         at_unix_ms: u64,
     },
@@ -732,6 +738,7 @@ impl Moves {
                         requested_at_unix_ms: *at_unix_ms,
                         changed_at_unix_ms: *at_unix_ms,
                         imported_bytes: 0,
+                        imported_entries: 0,
                         reason: None,
                         stopped_in: None,
                     },
@@ -753,16 +760,18 @@ impl Moves {
                 id,
                 epoch,
                 bytes,
+                entries,
                 at_unix_ms,
             } => {
                 let record = self.records.get_mut(id).ok_or(MoveRefusal::NoMove(*id))?;
-                if record.epoch != *epoch
-                    || record.phase != MovePhase::SourceFenced
-                    || *bytes <= record.imported_bytes
-                {
+                let further = *bytes >= record.imported_bytes
+                    && *entries >= record.imported_entries
+                    && (*bytes, *entries) != (record.imported_bytes, record.imported_entries);
+                if record.epoch != *epoch || record.phase != MovePhase::SourceFenced || !further {
                     return Ok(Applied::Unchanged);
                 }
                 record.imported_bytes = *bytes;
+                record.imported_entries = *entries;
                 record.changed_at_unix_ms = record.changed_at_unix_ms.max(*at_unix_ms);
                 Ok(Applied::Recorded(*id))
             }
@@ -1159,6 +1168,7 @@ mod tests {
             id,
             epoch: 0,
             bytes,
+            entries: 0,
             at_unix_ms: at,
         };
         assert_eq!(
@@ -1184,11 +1194,43 @@ mod tests {
             id,
             epoch: 9,
             bytes: 99,
+            entries: 0,
             at_unix_ms: 99,
         };
         assert_eq!(
             moves.apply(&stale_epoch, &admission()),
             Ok(Applied::Unchanged)
+        );
+    }
+
+    /// #3176: a run of empty files adds entries and no bytes. That's
+    /// progress, and the record keeps both counts; a count that went back
+    /// isn't.
+    #[test]
+    fn progress_in_entries_alone_moves_the_record() {
+        let mut moves = Moves::default();
+        moves.apply(&request(0, "b"), &admission()).unwrap();
+        let id = MoveId(1);
+        advance(&mut moves, id, MovePhase::Prepared).unwrap();
+        advance(&mut moves, id, MovePhase::SourceFenced).unwrap();
+        let progress = |bytes, entries, at| MoveChange::Progress {
+            id,
+            epoch: 0,
+            bytes,
+            entries,
+            at_unix_ms: at,
+        };
+        moves.apply(&progress(10, 5, 50), &admission()).unwrap();
+        assert_eq!(
+            moves.apply(&progress(10, 900, 60), &admission()),
+            Ok(Applied::Recorded(id))
+        );
+        assert_eq!(moves.records[&id].imported_entries, 900);
+        assert_eq!(moves.records[&id].changed_at_unix_ms, 60);
+        assert_eq!(
+            moves.apply(&progress(20, 800, 70), &admission()),
+            Ok(Applied::Unchanged),
+            "fewer entries than the record holds"
         );
     }
 
@@ -1218,6 +1260,7 @@ mod tests {
                     id,
                     epoch: 0,
                     bytes: 10,
+                    entries: 0,
                     at_unix_ms: 40,
                 },
                 &admission(),

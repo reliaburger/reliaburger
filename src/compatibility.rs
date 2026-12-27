@@ -616,6 +616,10 @@ pub struct Compatibility {
 /// `not_reporting_cordons`, defaulted and left out when empty, in `GET
 /// /v1/cluster/capacity`. An older `relish` ignores it and shows such a
 /// node uncordoned, as before; the bump above keeps old nodes out anyway.
+/// A copy's entries (#3176): `MoveReport::Importing` gains a required
+/// `entries` (protocol), and `MoveChange::Progress` a required `entries`
+/// and `MoveRecord` `imported_entries` (state). All under this release's
+/// bump.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

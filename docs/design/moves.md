@@ -183,17 +183,18 @@ outlast any fixed deadline, as the second can.
 Each stage has two limits, and neither is the volume's size. The first is a
 stall. The source reports `Hashing` with the bytes it has read and the
 entries (files, directories and links) it has described; the target reports
-`Importing` with the bytes it has written. Any growth of either starts the
-leader's clock for the phase again, so only `PREPARE_DEADLINE_MS` with no
-growth at all cancels the move. `Importing` with zero bytes is no growth and
-starts no clock: it only says the target is waiting for the manifests (#3138
+`Importing` with the bytes it has written and the entries it has made
+(#3176). Any growth of any of them starts the leader's clock for the phase
+again, so only `PREPARE_DEADLINE_MS` with no growth at all cancels the move.
+`Importing` with zero bytes and zero entries is no growth and starts no
+clock: it only says the target is waiting for the manifests (#3138
 review, F1; before it, the clock ran through the whole hashing, and no
 volume that took more than ten minutes to hash could move).
 
 The second is a floor on the pace (#3138). Growth alone isn't progress: a
 few bytes every few minutes would restart the stall clock for ever, with the
 replica stopped behind its fence. So the leader also measures. It marks the
-count at the import's first byte (or, for a leader that takes over, at its
+count at the import's first byte or entry (or, for a leader that takes over, at its
 first sight of an import under way), and at each growth it looks at the
 stretch from the mark to that growth (`ImportPace`, judged by
 `ImportPace::course`):
@@ -213,14 +214,20 @@ megabyte after 17 minutes of hashing would read as a megabyte in 17 minutes,
 and a slow link that works would be cancelled for the minutes it couldn't
 start in.
 
+Each entry counts for a second's worth of bytes (`ENTRY_BYTES`), so the
+floor is 64 KiB or one entry a second, or any mix. The copy syncs every file
+it makes, so copying a volume of many empty or tiny files (a maildir, a
+`node_modules` tree) is all creates and syncs and hardly any bytes; bytes
+alone would call a healthy disk slow, and a long run of empty files would
+grow nothing at all (#3176). The target counts an entry once it is made and,
+for a file, synced: the import's `Step`s that made one
+(`Step::made_an_entry`).
+
 The hashing is held to the same floor (`HashingPace`), from the leader's
 first sight of a `Hashing` report. A hash that trickles is the same hole as a
 copy that does, and a source that can't read its volume at the floor can't
-feed a copy at the floor either. One thing differs: each entry counts for a
-second's worth of bytes (`HASHING_ENTRY_BYTES`), so the floor is 64 KiB or
-one entry a second, or any mix. Hashing a volume of many tiny files is all
-opens and seeks and hardly any bytes, and bytes alone would call a healthy
-disk slow. The hashing stops mattering at the copy's first byte, or when the
+feed a copy at the floor either. Hashing a volume of many tiny files is all
+opens and seeks, so its entries count the same way. The hashing stops mattering at the copy's first byte, or when the
 source says its manifests are built (`done`): from then on a `Hashing` report
 moves no clock, so a source that kept reporting growth couldn't hold a
 stalled copy's deadline off.
@@ -340,12 +347,7 @@ replay for a target that asks twice. And the leader would still need a new
 report to tell hashing from copying. With the source reporting, the manifest
 and its checks are byte for byte what they were.
 
-Known limits. The import's count is bytes fetched, so a healthy volume whose
-files average under about a kibibyte could fall below the floor on a disk
-that syncs slowly, and a long run of empty files grows nothing at all (the
-stall clock's limit, older than the floor)
-([#3176](https://github.com/reliaburger/reliaburger/issues/3176)); the
-hashing counts entries too, and doesn't share it. An import that fails and
+Known limits. An import that fails and
 starts again counts from zero, while the leader remembers the furthest
 count, so nothing grows until the new attempt passes the old one
 ([#3175](https://github.com/reliaburger/reliaburger/issues/3175)). The

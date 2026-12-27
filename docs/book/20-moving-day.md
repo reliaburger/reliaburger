@@ -3222,7 +3222,8 @@ health deadlines too. Now only a move whose volumes are copying listens.
 What we left alone: the count is bytes, so a healthy volume of files under
 about a kibibyte each could fall below the floor on a disk that syncs
 slowly. Counting files as well as bytes would fix it, and would add a
-second number to argue about; we wrote the limit down instead.
+second number to argue about; we wrote the limit down instead. (Not for
+long: "Progress you can see" below adds the second number.)
 
 The review of the floor found that both clocks started in the wrong place.
 Before the target can write a byte, the source has to hash the whole volume:
@@ -3791,6 +3792,73 @@ an import that has really stopped is cancelled. (The hashing before the
 copy needed the same, as the second loose end above tells.) The fit check also
 reserves the replicas already moving to a target, so two moves can't both
 claim the same last gigabyte.
+
+### Progress you can see
+
+Three issues filed during the floor's review had the same shape: the leader
+measured a cold move's transfer well enough to judge it, and still read it
+wrong, or kept what it knew to itself.
+
+**Files are progress too (#3176).** Picture a maildir: half a million
+messages, most of them a few hundred bytes. The target fsyncs every file it
+makes, and an eMMC card or a busy disk manages a few dozen syncs a second.
+That's a perfectly healthy copy at maybe 10 KiB a second, and the floor
+called it a trickle. Worse, a run of empty files adds no bytes at all, so
+the old stall clock saw nothing grow and cancelled the move at minute ten.
+
+The hashing had already met this problem and solved it by counting entries,
+each worth a second of the floor. So the copy now counts them the same way.
+`Importing` carries `entries` beside `bytes`, `ImportPace` grows the same
+two fields the hashing's pace has, and both stages call one function:
+
+```rust
+pub const ENTRY_BYTES: u64 = IMPORT_FLOOR_BYTES_PER_SECOND;
+
+fn worth(gained_bytes: u64, gained_entries: u64) -> u64 {
+    gained_bytes.saturating_add(gained_entries.saturating_mul(ENTRY_BYTES))
+}
+```
+
+`HASHING_ENTRY_BYTES` lost its first word in the process: a constant named
+after one stage and used by both is a small lie waiting to be believed.
+`MoveChange::Progress` and the record carry the entries too, because a
+commit has to prove the copy kept to the floor since the record last
+changed, and a copy of empty files can only prove it with files.
+
+Where does the target get the count? The import already calls back after
+every durable step, so a cancelled move can stop it there (and the crash
+tests can stop it anywhere). We didn't add a second callback. `Step` learned
+to say whether it made an entry:
+
+```rust
+impl Step {
+    pub fn made_an_entry(self) -> bool {
+        match self {
+            Step::Dir | Step::FileSynced | Step::Link => true,
+            Step::DirsSynced | Step::ReceiptWritten | Step::ReceiptDurable => false,
+        }
+    }
+}
+```
+
+The `match` names every variant instead of ending in `_ => false`. That
+costs two lines, and buys something real: add a seventh step and this
+function stops compiling until someone decides whether it counts. With a
+wildcard it would quietly count as "no", and the copy would undercount
+without a test noticing.
+
+The counts live in a small struct of two `AtomicU64`s that the import's
+blocking thread adds to and the node's reports read. An atomic is the right
+size of tool here: one writer, readers that want a recent number rather than
+a consistent snapshot, so `Ordering::Relaxed` (no ordering promised with
+other memory, only that the number itself isn't torn) is enough.
+
+The tests drive the leader's watch with a maildir that copies ten empty
+files a second for a hundred minutes (never cancelled, committed to the
+record all the way), and with tiny files at one every two seconds, which
+stays under the floor by both counts and is still cancelled at its first
+whole window. A unit test on the import checks that every entry in a
+manifest is exactly one step that made an entry.
 
 ### Moves in the timeline
 

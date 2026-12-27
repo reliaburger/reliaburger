@@ -52,10 +52,9 @@ pub const HASHED_COMMIT_MS: u64 = 60 * 1000;
 /// and the slowest eMMC writes megabytes a second. It is low on purpose,
 /// because the copy syncs every file, and a volume of many small files
 /// moves few bytes a second on a healthy node. At the floor, a gibibyte
-/// takes about four and a half hours.
-// TODO(#3176): the copy counts bytes alone, so a healthy volume of tiny
-// files on a disk that syncs slowly can fall under the floor; count its
-// files too, as the hashing counts entries.
+/// takes about four and a half hours. Each file, directory or link counts
+/// for [`ENTRY_BYTES`] too, so a volume of many tiny files on a disk that
+/// syncs slowly keeps to the floor by its entries (#3176).
 pub const IMPORT_FLOOR_BYTES_PER_SECOND: u64 = 64 * 1024;
 
 /// The shortest stretch the leader judges an import's pace over, in
@@ -70,8 +69,8 @@ pub fn import_floor_bytes(over_ms: u64) -> u64 {
 }
 
 /// An import's pace as this leader has measured it: what the target had
-/// written the last time its count grew, and how much of that came in
-/// since the leader's last mark. The leader marks at the import's first
+/// written and made the last time its counts grew, and how much of that
+/// came in since the leader's last mark. The leader marks at the import's first
 /// byte (or at its own first sight of an import already under way), and
 /// again each time a stretch turns out [`Course::OnCourse`].
 ///
@@ -86,8 +85,12 @@ pub fn import_floor_bytes(over_ms: u64) -> u64 {
 pub struct ImportPace {
     /// Bytes the target had written at its last growth.
     pub bytes: u64,
-    /// How many of them it wrote since the mark.
+    /// Files, directories and links it had made by then.
+    pub entries: u64,
+    /// How many bytes it wrote since the mark.
     pub gained_bytes: u64,
+    /// How many entries it made since the mark.
+    pub gained_entries: u64,
     /// From the mark to the last growth, in milliseconds.
     pub over_ms: u64,
 }
@@ -104,17 +107,23 @@ pub enum Course {
 }
 
 /// What one entry (a file, a directory or a link) counts for when the
-/// source's hashing is held to the floor, in bytes: a second's worth, so a
-/// source that describes one entry a second keeps to the floor whatever
-/// the files hold. Hashing a volume of many tiny files is all opens and
-/// seeks and hardly any bytes; counting bytes alone would call a healthy
-/// disk slow.
-pub const HASHING_ENTRY_BYTES: u64 = IMPORT_FLOOR_BYTES_PER_SECOND;
+/// source's hashing or the target's copy is held to the floor, in bytes: a
+/// second's worth, so a node that describes or makes one entry a second
+/// keeps to the floor whatever the files hold. Hashing a volume of many
+/// tiny files is all opens and seeks and hardly any bytes, and copying one
+/// is all creates and syncs (#3176); counting bytes alone would call a
+/// healthy disk slow.
+pub const ENTRY_BYTES: u64 = IMPORT_FLOOR_BYTES_PER_SECOND;
+
+/// What `gained_bytes` and `gained_entries` count for against the floor.
+fn worth(gained_bytes: u64, gained_entries: u64) -> u64 {
+    gained_bytes.saturating_add(gained_entries.saturating_mul(ENTRY_BYTES))
+}
 
 /// Judge a stretch of `over_ms` in which `gained_bytes` arrived and
-/// `gained_entries` were described. An import gains no entries.
+/// `gained_entries` were described or made.
 pub fn course_over(gained_bytes: u64, gained_entries: u64, over_ms: u64) -> Course {
-    let gained = gained_bytes.saturating_add(gained_entries.saturating_mul(HASHING_ENTRY_BYTES));
+    let gained = worth(gained_bytes, gained_entries);
     if over_ms < IMPORT_WINDOW_MS {
         Course::Measuring
     } else if gained >= import_floor_bytes(over_ms) {
@@ -127,14 +136,14 @@ pub fn course_over(gained_bytes: u64, gained_entries: u64, over_ms: u64) -> Cour
 impl ImportPace {
     /// Judge the stretch.
     pub fn course(self) -> Course {
-        course_over(self.gained_bytes, 0, self.over_ms)
+        course_over(self.gained_bytes, self.gained_entries, self.over_ms)
     }
 }
 
 /// The pace of a source's hashing as this leader has measured it, from its
 /// first sight of the hashing: the counts at their last growth, and what
 /// was gained since the leader's last mark. Judged like an import, with
-/// each entry counting for [`HASHING_ENTRY_BYTES`].
+/// each entry counting for [`ENTRY_BYTES`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HashingPace {
     /// Bytes the source had read at the last growth.
@@ -258,14 +267,14 @@ pub struct Context<'a> {
 
 /// The progress to commit for a move whose target is importing its volumes:
 /// the record unchanged for [`PROGRESS_COMMIT_MS`], and enough more bytes
-/// than it holds to have kept to the floor since. A trickle is never
-/// committed, so it never moves the record's clock (#3138). Not once the
-/// copy is in: the move advances then.
+/// and entries than it holds to have kept to the floor since. A trickle is
+/// never committed, so it never moves the record's clock (#3138). Not once
+/// the copy is in: the move advances then.
 fn progress_due(record: &MoveRecord, context: &Context<'_>) -> Option<MoveChange> {
     if record.phase != MovePhase::SourceFenced || !record.carries_volumes {
         return None;
     }
-    let mut bytes = None;
+    let mut furthest: Option<(u64, u64)> = None;
     for report in context.reports {
         match report {
             MoveReport::Imported { id, node, .. } if *id == record.id && *node == record.target => {
@@ -274,25 +283,35 @@ fn progress_due(record: &MoveRecord, context: &Context<'_>) -> Option<MoveChange
             MoveReport::Importing {
                 id,
                 node,
-                bytes: written,
+                bytes,
+                entries,
             } if *id == record.id && *node == record.target => {
-                bytes = bytes.max(Some(*written));
+                furthest = furthest.max(Some((*bytes, *entries)));
             }
             _ => {}
         }
     }
-    let bytes = bytes.filter(|bytes| *bytes > record.imported_bytes)?;
+    let (bytes, entries) = furthest.filter(|(bytes, entries)| {
+        *bytes >= record.imported_bytes
+            && *entries >= record.imported_entries
+            && (*bytes, *entries) != (record.imported_bytes, record.imported_entries)
+    })?;
     let unchanged_ms = context
         .now_unix_ms
         .saturating_sub(record.changed_at_unix_ms);
-    (unchanged_ms >= PROGRESS_COMMIT_MS
-        && bytes - record.imported_bytes >= import_floor_bytes(unchanged_ms))
-    .then_some(MoveChange::Progress {
-        id: record.id,
-        epoch: record.epoch,
-        bytes,
-        at_unix_ms: context.now_unix_ms,
-    })
+    let gained = worth(
+        bytes - record.imported_bytes,
+        entries - record.imported_entries,
+    );
+    (unchanged_ms >= PROGRESS_COMMIT_MS && gained >= import_floor_bytes(unchanged_ms)).then_some(
+        MoveChange::Progress {
+            id: record.id,
+            epoch: record.epoch,
+            bytes,
+            entries,
+            at_unix_ms: context.now_unix_ms,
+        },
+    )
 }
 
 /// The pace of a running import that is under the floor: the move's
@@ -463,13 +482,15 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
         }
         if let Some(pace) = too_slow(record, &context) {
             return Some(cancel(format!(
-                "target {} wrote only {} of {}'s volumes in {} minutes ({} so far), under the \
-                 floor of {} KiB a second",
+                "target {} wrote only {} and {} of {}'s volumes in {} minutes ({} and {} so \
+                 far), under the floor of {} KiB or one entry a second",
                 record.target,
                 format_bytes(pace.gained_bytes),
+                entries(pace.gained_entries),
                 record.replica,
                 pace.over_ms / 60_000,
                 format_bytes(pace.bytes),
+                entries(pace.entries),
                 IMPORT_FLOOR_BYTES_PER_SECOND / 1024
             )));
         }
@@ -656,6 +677,7 @@ mod tests {
             requested_at_unix_ms: 1_000,
             changed_at_unix_ms: 1_000,
             imported_bytes: 0,
+            imported_entries: 0,
             sized_volumes: false,
             reason: None,
             stopped_in: None,
@@ -746,6 +768,7 @@ mod tests {
                 id: MoveId(1),
                 node: NodeId("b".into()),
                 bytes: elapsed * (1 << 30),
+                entries: 0,
             }]);
             // The leader's own clock restarts on every bit of progress, so
             // the phase has waited at most a minute.
@@ -794,6 +817,7 @@ mod tests {
             id: MoveId(1),
             node: NodeId("b".into()),
             bytes,
+            entries: 0,
         }])
     }
 
@@ -814,6 +838,8 @@ mod tests {
             // Any growth restarts the stall clock, so that one never fires.
             waited_ms: 1_000,
             import: Some(ImportPace {
+                entries: 0,
+                gained_entries: 0,
                 bytes: (5 << 30) + 4096,
                 gained_bytes: 4096,
                 over_ms: 11 * 60_000,
@@ -827,14 +853,16 @@ mod tests {
         };
         assert_eq!(
             reason,
-            "target b wrote only 4.0 KiB of default/web-0's volumes in 11 minutes (5.0 GiB so \
-             far), under the floor of 64 KiB a second"
+            "target b wrote only 4.0 KiB and 0 entries of default/web-0's volumes in 11 minutes \
+             (5.0 GiB and 0 entries so far), under the floor of 64 KiB or one entry a second"
         );
     }
 
     #[test]
     fn an_import_is_judged_only_over_a_whole_window_and_only_below_the_floor() {
         let pace = |gained_bytes, over_ms| ImportPace {
+            entries: 0,
+            gained_entries: 0,
             bytes: gained_bytes,
             gained_bytes,
             over_ms,
@@ -872,6 +900,8 @@ mod tests {
             let paced = Context {
                 waited_ms: 1_000,
                 import: Some(ImportPace {
+                    entries: 0,
+                    gained_entries: 0,
                     bytes: 1 << 30,
                     gained_bytes,
                     over_ms,
@@ -893,6 +923,8 @@ mod tests {
     #[test]
     fn a_slow_pace_cancels_only_a_running_import() {
         let slow = Some(ImportPace {
+            entries: 0,
+            gained_entries: 0,
             bytes: 10,
             gained_bytes: 10,
             over_ms: 2 * IMPORT_WINDOW_MS,
@@ -997,7 +1029,7 @@ mod tests {
         );
         // They add up.
         assert_eq!(
-            hashing_pace(HASHING_ENTRY_BYTES, 599, IMPORT_WINDOW_MS).course(),
+            hashing_pace(ENTRY_BYTES, 599, IMPORT_WINDOW_MS).course(),
             Course::OnCourse
         );
         assert_eq!(
@@ -1048,6 +1080,8 @@ mod tests {
             waited_ms: 1_000,
             hashing: Some(slow),
             import: Some(ImportPace {
+                entries: 0,
+                gained_entries: 0,
                 bytes: 1 << 20,
                 gained_bytes: 0,
                 over_ms: 0,
@@ -1144,6 +1178,8 @@ mod tests {
             reason(Context {
                 hashing: Some(measuring),
                 import: Some(ImportPace {
+                    entries: 0,
+                    gained_entries: 0,
                     bytes: 4096,
                     gained_bytes: 0,
                     over_ms: 0,
@@ -1230,6 +1266,8 @@ mod tests {
             waited_ms: 1_000,
             hashing: Some(kept(Some(0))),
             import: Some(ImportPace {
+                entries: 0,
+                gained_entries: 0,
                 bytes: 1 << 20,
                 gained_bytes: 0,
                 over_ms: 0,
@@ -1334,6 +1372,8 @@ mod tests {
             waited_ms: 1_000,
             hashing: Some(ended(Some(0))),
             import: Some(ImportPace {
+                entries: 0,
+                gained_entries: 0,
                 bytes: 1 << 20,
                 gained_bytes: 0,
                 over_ms: 0,
@@ -1399,6 +1439,7 @@ mod tests {
                 id: MoveId(1),
                 epoch: 4,
                 bytes: (1 << 30) + share,
+                entries: 0,
                 at_unix_ms: now,
             })
         );
@@ -1414,6 +1455,7 @@ mod tests {
             id: MoveId(1),
             node: NodeId("b".into()),
             bytes: 100,
+            entries: 0,
         }]);
         assert_eq!(next(&moving, context(&stalled, now)), None);
         let done = BTreeSet::from([
@@ -1421,6 +1463,7 @@ mod tests {
                 id: MoveId(1),
                 node: NodeId("b".into()),
                 bytes: 200,
+                entries: 0,
             },
             MoveReport::Imported {
                 id: MoveId(1),

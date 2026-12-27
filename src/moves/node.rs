@@ -120,11 +120,13 @@ pub enum MoveReport {
         done: bool,
     },
     /// The target is importing the replica's managed volumes and has
-    /// written `bytes` so far: the leader's stall deadline runs from the
-    /// last growth, so a large volume isn't cancelled while it copies, and
-    /// it measures the import's pace from the count, starting at the first
-    /// byte. Zero bytes means the target is still waiting for the source's
-    /// manifests.
+    /// written `bytes` and finished `entries` so far: the leader's stall
+    /// deadline runs from the last growth of either, so a large volume
+    /// isn't cancelled while it copies, and it measures the import's pace
+    /// from the counts, starting at the first byte or entry. Each entry
+    /// counts as the hashing's do (#3176): a volume of empty or tiny files
+    /// moves few bytes, and syncs every file. Zero of both means the target
+    /// is still waiting for the source's manifests.
     Importing {
         /// The move.
         id: MoveId,
@@ -132,6 +134,8 @@ pub enum MoveReport {
         node: NodeId,
         /// Bytes written so far.
         bytes: u64,
+        /// Files, directories and links made (and synced) so far.
+        entries: u64,
     },
     /// The target holds a durable, verified copy of the replica's managed
     /// volumes for the move at `epoch` (its import receipt is on disk).

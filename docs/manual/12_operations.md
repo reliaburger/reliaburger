@@ -942,12 +942,15 @@ volume's size. Each has to keep making progress:
   hashed only 4.0 KiB and 1 entry of default/db-0's volumes in 11 minutes
   (5.0 GiB and 341 entries so far), under the floor of 64 KiB or one entry a
   second; the copy to node-3 hadn't started`. Look at the source's disk.
-- **Copying.** From its first byte, the target must write at least 64 KiB a
-  second, averaged over ten minutes or more. Under that, the reason is
-  `target node-3 wrote only 4.0 KiB of default/db-0's volumes in 11 minutes
-  (5.0 GiB so far), under the floor of 64 KiB a second`. Look at the network
-  between the two nodes and at the target's disk. The ten minutes the copy
-  is measured over never include the hashing.
+- **Copying.** From its first byte or file, the target must write at least
+  64 KiB or make one entry a second, averaged over ten minutes or more. Each
+  file, directory or link counts, so a volume of many empty or tiny files (a
+  maildir, say) keeps going on its files. Under that, the reason is `target
+  node-3 wrote only 4.0 KiB and 2 entries of default/db-0's volumes in 11
+  minutes (5.0 GiB and 341 entries so far), under the floor of 64 KiB or one
+  entry a second`. Look at the network between the two nodes and at the
+  target's disk. The ten minutes the copy is measured over never include the
+  hashing.
 
 A stall at any other point of the transfer (the target never asked for the
 volume, or stopped writing altogether) reads `it stayed source-fenced within

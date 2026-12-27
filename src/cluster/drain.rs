@@ -1936,6 +1936,7 @@ mod tests {
             requested_at_unix_ms: 200_000,
             changed_at_unix_ms: 250_000,
             imported_bytes: 0,
+            imported_entries: 0,
             reason: None,
             stopped_in: None,
         }

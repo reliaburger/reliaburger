@@ -83,8 +83,8 @@ struct HashWatch {
     finished_at: Option<Instant>,
 }
 
-/// How far a node says it is: an import's bytes written (it counts no
-/// entries), or a hashing's bytes read and entries described.
+/// How far a node says it is: an import's bytes written and entries made,
+/// or a hashing's bytes read and entries described.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Count {
     bytes: u64,
@@ -201,20 +201,28 @@ impl Watch {
         now.saturating_duration_since(started)
     }
 
-    /// The import of `id` has reached `bytes`: if that's further than
-    /// before, its phase's clock starts again, so the stall deadline
-    /// measures a stall, not the size of the volume. Its pace is measured
-    /// too: from its first byte (or this leader's first sight of an import
-    /// already under way), and again from each stretch that kept to the
-    /// floor ([`ImportPace::course`]).
+    /// The import of `id` has reached `bytes` written and `entries` made:
+    /// if that's further than before, its phase's clock starts again, so
+    /// the stall deadline measures a stall, not the size of the volume. Its
+    /// pace is measured too: from its first byte or entry (or this leader's
+    /// first sight of an import already under way), and again from each
+    /// stretch that kept to the floor ([`ImportPace::course`]).
     ///
-    /// Zero bytes is no import yet: the target waits for the source's
-    /// manifests, and neither clock starts on that (#3138 review, F1).
-    pub fn progressed(&mut self, id: MoveId, phase: MovePhase, bytes: u64, now: Instant) {
-        if bytes == 0 {
+    /// Nothing written or made is no import yet: the target waits for the
+    /// source's manifests, and neither clock starts on that (#3138 review,
+    /// F1).
+    pub fn progressed(
+        &mut self,
+        id: MoveId,
+        phase: MovePhase,
+        bytes: u64,
+        entries: u64,
+        now: Instant,
+    ) {
+        if bytes == 0 && entries == 0 {
             return;
         }
-        let count = Count { bytes, entries: 0 };
+        let count = Count { bytes, entries };
         let grew = match self.imports.get_mut(&id) {
             Some(import) => import.grew(count, now),
             None => {
@@ -227,12 +235,14 @@ impl Watch {
         }
     }
 
-    /// The pace of `id`'s import, once the target has reported a byte of
-    /// one.
+    /// The pace of `id`'s import, once the target has reported a byte or
+    /// an entry of one.
     pub fn pace(&self, id: MoveId) -> Option<ImportPace> {
         self.imports.get(&id).map(|import| ImportPace {
             bytes: import.seen.bytes,
+            entries: import.seen.entries,
             gained_bytes: import.gained().bytes,
+            gained_entries: import.gained().entries,
             over_ms: import.over_ms(),
         })
     }
@@ -317,10 +327,12 @@ impl Watch {
             })
         };
         for report in reports {
-            if let MoveReport::Importing { id, bytes, .. } = report
+            if let MoveReport::Importing {
+                id, bytes, entries, ..
+            } = report
                 && let Some(record) = copying(id)
             {
-                self.progressed(*id, record.phase, *bytes, now);
+                self.progressed(*id, record.phase, *bytes, *entries, now);
             }
         }
         for report in reports {
@@ -393,13 +405,16 @@ pub fn prune_reports(reports: &mut BTreeSet<MoveReport>, live: &[MoveRecord]) {
             .any(|record| record.id == report.id() && report_fits(report, record))
     });
     // Only the furthest progress of an import, and of a hashing, matters.
-    let mut furthest: HashMap<MoveId, u64> = HashMap::new();
+    let mut furthest: HashMap<MoveId, (u64, u64)> = HashMap::new();
     let mut furthest_hashed: HashMap<MoveId, (bool, u64, u64)> = HashMap::new();
     for report in reports.iter() {
         match report {
-            MoveReport::Importing { id, bytes, .. } => {
-                let best = furthest.entry(*id).or_insert(*bytes);
-                *best = (*best).max(*bytes);
+            MoveReport::Importing {
+                id, bytes, entries, ..
+            } => {
+                let key = (*bytes, *entries);
+                let best = furthest.entry(*id).or_insert(key);
+                *best = (*best).max(key);
             }
             MoveReport::Hashing {
                 id,
@@ -416,7 +431,9 @@ pub fn prune_reports(reports: &mut BTreeSet<MoveReport>, live: &[MoveRecord]) {
         }
     }
     reports.retain(|report| match report {
-        MoveReport::Importing { id, bytes, .. } => furthest.get(id) == Some(bytes),
+        MoveReport::Importing {
+            id, bytes, entries, ..
+        } => furthest.get(id) == Some(&(*bytes, *entries)),
         MoveReport::Hashing {
             id,
             bytes,
@@ -585,7 +602,9 @@ fn describe(change: &crate::moves::MoveChange) -> String {
             replica, target, ..
         } => format!("move {replica} to {target}"),
         MoveChange::Advance { id, to, .. } => format!("{id} is {to}"),
-        MoveChange::Progress { id, bytes, .. } => format!("{id} imported {bytes} bytes so far"),
+        MoveChange::Progress {
+            id, bytes, entries, ..
+        } => format!("{id} imported {bytes} bytes and {entries} entries so far"),
         MoveChange::Alive { id, .. } => {
             format!("{id} is alive: its source's hashing kept to the floor, or has ended")
         }
@@ -623,6 +642,7 @@ mod tests {
             requested_at_unix_ms: 1,
             changed_at_unix_ms: 1,
             imported_bytes: 0,
+            imported_entries: 0,
             sized_volumes: false,
             reason: None,
             stopped_in: None,
@@ -702,14 +722,14 @@ mod tests {
         moving.phase = MovePhase::SourceFenced;
         clocks.waited(&moving, start);
         let later = start + Duration::from_secs(300);
-        clocks.progressed(MoveId(1), MovePhase::SourceFenced, 1 << 30, later);
+        clocks.progressed(MoveId(1), MovePhase::SourceFenced, 1 << 30, 0, later);
         assert_eq!(
             clocks.waited(&moving, later),
             Duration::ZERO,
             "progress restarts it"
         );
         let stalled = later + Duration::from_secs(60);
-        clocks.progressed(MoveId(1), MovePhase::SourceFenced, 1 << 30, stalled);
+        clocks.progressed(MoveId(1), MovePhase::SourceFenced, 1 << 30, 0, stalled);
         assert_eq!(
             clocks.waited(&moving, stalled),
             Duration::from_secs(60),
@@ -726,10 +746,15 @@ mod tests {
     }
 
     fn importing(bytes: u64) -> BTreeSet<MoveReport> {
+        importing_counts(bytes, 0)
+    }
+
+    fn importing_counts(bytes: u64, entries: u64) -> BTreeSet<MoveReport> {
         BTreeSet::from([MoveReport::Importing {
             id: MoveId(1),
             node: NodeId("b".into()),
             bytes,
+            entries,
         }])
     }
 
@@ -788,6 +813,7 @@ mod tests {
                 id: MoveId(1),
                 node: NodeId("b".into()),
                 bytes: 0,
+                entries: 0,
             },
         ])
     }
@@ -827,6 +853,7 @@ mod tests {
                 id: MoveId(1),
                 node: NodeId("b".into()),
                 bytes,
+                entries: 0,
             });
             let now = start + MINUTE * minute as u32;
             match round_with(&mut clocks, &moving, &reports, now, 1 + minute * 60_000) {
@@ -851,15 +878,17 @@ mod tests {
     fn the_floors_first_stretch_starts_at_the_first_byte_not_at_first_sight() {
         let mut clocks = Watch::default();
         let start = Instant::now();
-        clocks.progressed(MoveId(1), MovePhase::SourceFenced, 0, start);
+        clocks.progressed(MoveId(1), MovePhase::SourceFenced, 0, 0, start);
         assert_eq!(clocks.pace(MoveId(1)), None, "nothing to measure yet");
         let first = start + MINUTE * 17;
-        clocks.progressed(MoveId(1), MovePhase::SourceFenced, 1 << 20, first);
+        clocks.progressed(MoveId(1), MovePhase::SourceFenced, 1 << 20, 0, first);
         assert_eq!(
             clocks.pace(MoveId(1)),
             Some(ImportPace {
                 bytes: 1 << 20,
+                entries: 0,
                 gained_bytes: 0,
+                gained_entries: 0,
                 over_ms: 0
             })
         );
@@ -870,6 +899,7 @@ mod tests {
             MoveId(1),
             MovePhase::SourceFenced,
             (1 << 20) + 60 * 100 * 1024,
+            0,
             later,
         );
         let pace = clocks.pace(MoveId(1)).unwrap();
@@ -898,6 +928,7 @@ mod tests {
                 id: MoveId(1),
                 node: NodeId("b".into()),
                 bytes: (minute - 9) * 60 * 100 * 1024,
+                entries: 0,
             });
             let now = start + MINUTE * minute as u32;
             let change = round_with(&mut clocks, &moving, &reports, now, 2);
@@ -1108,6 +1139,7 @@ mod tests {
             id: MoveId(1),
             node: NodeId("b".into()),
             bytes: 4096,
+            entries: 0,
         });
         clocks.observe_reports(std::slice::from_ref(&moving), &both, much_later);
         assert_eq!(
@@ -1300,6 +1332,7 @@ mod tests {
                 id: MoveId(1),
                 node: NodeId("b".into()),
                 bytes: (minute - 40) * 60 * 100 * 1024,
+                entries: 0,
             });
             followed.round(minute * 60, &reports);
             assert_eq!(followed.cancelled, None, "minute {minute}");
@@ -1497,22 +1530,38 @@ mod tests {
         steps: u64,
         mut gain: impl FnMut(u64) -> u64,
     ) -> (MoveRecord, Option<(u64, String)>) {
+        drive_counts(step_secs, steps, |step| (gain(step), 0))
+    }
+
+    /// The same, gaining `gain(step)` bytes and entries in each step.
+    fn drive_counts(
+        step_secs: u64,
+        steps: u64,
+        mut gain: impl FnMut(u64) -> (u64, u64),
+    ) -> (MoveRecord, Option<(u64, String)>) {
         use crate::moves::MoveChange;
         let mut clocks = Watch::default();
         let start = Instant::now();
         let mut moving = importing_record();
-        let mut bytes = 0;
+        let (mut bytes, mut entries) = (0, 0);
         assert_eq!(round(&mut clocks, &moving, bytes, start, 1), None);
         for step in 1..=steps {
-            bytes += gain(step);
+            let (more_bytes, more_entries) = gain(step);
+            bytes += more_bytes;
+            entries += more_entries;
             let now = start + Duration::from_secs(step * step_secs);
             let unix_ms = 1 + step * step_secs * 1000;
-            match round(&mut clocks, &moving, bytes, now, unix_ms) {
+            let reports = importing_counts(bytes, entries);
+            match round_with(&mut clocks, &moving, &reports, now, unix_ms) {
                 None => {}
                 Some(MoveChange::Progress {
-                    bytes, at_unix_ms, ..
+                    bytes,
+                    entries,
+                    at_unix_ms,
+                    ..
                 }) => {
                     moving.imported_bytes = bytes;
+                    moving.imported_entries = entries;
                     moving.changed_at_unix_ms = at_unix_ms;
                 }
                 Some(MoveChange::Cancel { reason, .. }) => return (moving, Some((step, reason))),
@@ -1533,13 +1582,39 @@ mod tests {
         assert_eq!(step, 3, "ten minutes after the first bytes, at step 1");
         assert_eq!(
             reason,
-            "target b wrote only 14 B of default/web-0's volumes in 10 minutes (21 B so far), \
-             under the floor of 64 KiB a second"
+            "target b wrote only 14 B and 0 entries of default/web-0's volumes in 10 minutes \
+             (21 B and 0 entries so far), under the floor of 64 KiB or one entry a second"
         );
         assert_eq!(record.imported_bytes, 0);
         assert_eq!(
             record.changed_at_unix_ms, 1,
             "the record's clock never moved"
+        );
+    }
+
+    /// #3176: a maildir of empty files moves no bytes at all. On a disk
+    /// that syncs ten files a second it's a healthy copy: never cancelled,
+    /// and committed to the record, which keeps the entries.
+    #[test]
+    fn a_volume_of_empty_files_is_on_course_by_its_entries() {
+        let (record, cancelled) = drive_counts(30, 200, |_| (0, 300));
+        assert_eq!(cancelled, None);
+        assert!(record.imported_entries > 50_000, "{record:?}");
+        assert!(record.changed_at_unix_ms > 90 * 60_000, "{record:?}");
+    }
+
+    /// #3176: tiny files, a few bytes each, at a file every two seconds
+    /// stay under the floor by bytes and entries alike, and still end.
+    #[test]
+    fn tiny_files_under_the_floor_by_both_counts_still_end() {
+        let (_, cancelled) = drive_counts(30, 100, |_| (15 * 100, 15));
+        let (step, reason) = cancelled.expect("a trickle of files must be cancelled");
+        assert_eq!(step, 21, "a whole window after the first entries");
+        assert_eq!(
+            reason,
+            "target b wrote only 29.3 KiB and 300 entries of default/web-0's volumes in 10 \
+             minutes (30.8 KiB and 315 entries so far), under the floor of 64 KiB or one entry \
+             a second"
         );
     }
 
@@ -1604,12 +1679,14 @@ mod tests {
         let moving = importing_record();
         let window = Duration::from_millis(plan::IMPORT_WINDOW_MS);
         // The old leader saw 40 GiB arrive; this one starts at 40 GiB.
-        clocks.progressed(MoveId(1), MovePhase::SourceFenced, 40 << 30, start);
+        clocks.progressed(MoveId(1), MovePhase::SourceFenced, 40 << 30, 0, start);
         assert_eq!(
             clocks.pace(MoveId(1)),
             Some(ImportPace {
                 bytes: 40 << 30,
+                entries: 0,
                 gained_bytes: 0,
+                gained_entries: 0,
                 over_ms: 0
             }),
             "what came before its watch isn't its gain"
@@ -1699,7 +1776,7 @@ mod tests {
             let (record, cancelled) = drive(step_secs, gains.len() as u64, |step| gains[step as usize - 1]);
             let (step, reason) = cancelled.expect("a trickle must be cancelled");
             proptest::prop_assert_eq!(step, window_steps + 1);
-            proptest::prop_assert!(reason.contains("under the floor of 64 KiB a second"), "{}", reason);
+            proptest::prop_assert!(reason.contains("under the floor of 64 KiB or one entry a second"), "{}", reason);
             proptest::prop_assert_eq!(record.changed_at_unix_ms, 1);
         }
     }
@@ -1710,6 +1787,7 @@ mod tests {
             id: MoveId(1),
             node: NodeId("b".into()),
             bytes,
+            entries: 0,
         };
         let mut reports = BTreeSet::from([report(10), report(30), report(20)]);
         prune_reports(&mut reports, &[record(1)]);
