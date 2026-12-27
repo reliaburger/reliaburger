@@ -80,6 +80,26 @@ pub const MARGIN: Duration = Duration::from_secs(20);
 pub const SILENCE_BEFORE_FAILOVER: Duration =
     Duration::from_secs(LEASE.as_secs() + MARGIN.as_secs());
 
+/// How long the leader of a recovered council holds every writer-lease
+/// grant, from its own takeover (#3285): one lease plus the margin, the same
+/// wait as a failover's. The lost council's grants aren't in the restored
+/// state, so a lease it gave the node it promoted may still run; once this
+/// has passed on the leader's clock, every such lease has run out on the
+/// holder's.
+pub const RECOVERY_GRANT_HOLD: Duration = SILENCE_BEFORE_FAILOVER;
+
+/// A council started by a recovery whose leader hasn't yet held writer
+/// grants for [`RECOVERY_GRANT_HOLD`] (#3285). Kept in council state
+/// (`DesiredState::recovered_council`) until a leader has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveredCouncil {
+    /// The recovery epoch the recovery started.
+    pub recovery_epoch: u64,
+    /// When the recovery ran, on the recovering node's wall clock. Shown to
+    /// people only: the hold counts on the leader's own clock.
+    pub at_unix_ms: u64,
+}
+
 /// How long gossip must call the home Dead before the leader fails an app
 /// over (the plan's question 2). At least the lease plus its margin, so the
 /// lease costs no downtime.
@@ -341,6 +361,18 @@ pub enum WriterRefusal {
         /// The epoch the failover handed the replica on at.
         current: u64,
     },
+    /// The council was recovered from a backup or with `--force`, and its
+    /// leader holds every grant until any lease the lost council granted
+    /// has run out (#3285). The replica stops when its own lease does, and
+    /// is granted again once the hold is over.
+    #[error(
+        "the council was recovered and grants no writer lease for {remaining_ms} ms more, \
+         until every lease the lost council granted has run out"
+    )]
+    RecoveryHold {
+        /// How long the hold has left, on the leader's clock.
+        remaining_ms: u64,
+    },
 }
 
 impl WriterRefusal {
@@ -428,15 +460,26 @@ pub fn grant_decision(
 /// granted only to its placed home at its epoch, and never while its
 /// failover is committing. `now` is taken after the proof, and each grant
 /// is recorded at it.
+///
+/// `hold` is what's left of a recovered council's hold
+/// ([`WriterContacts::recovery_hold`]): while there is any, a replica that
+/// would be granted is refused with [`WriterRefusal::RecoveryHold`]
+/// instead, and nothing is recorded.
 pub fn answer_renewal(
     asked: &[(ReplicaGrant, PlacementView)],
     node: &NodeId,
     contacts: &mut WriterContacts,
     now: Instant,
+    hold: Option<Duration>,
 ) -> WriterRenewAnswer {
     let mut answer = WriterRenewAnswer::default();
     for (grant, view) in asked {
         let decided = grant_decision(view, node, grant.epoch).and_then(|()| {
+            if let Some(remaining) = hold {
+                return Err(WriterRefusal::RecoveryHold {
+                    remaining_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
+                });
+            }
             if contacts.record(&grant.replica, now) {
                 Ok(())
             } else {
@@ -467,13 +510,19 @@ pub fn answer_renewal(
 /// the placement after this node has applied the failover. A read before the
 /// lock could see the old placement, wait while a failover commits and ends,
 /// and then grant the old home a minute past its failover.
+///
+/// `recovered` is the council state's record of the recovery that started
+/// this council, if its hold isn't served yet (#3285). It may be read
+/// before the lock: a live council only ever clears it, so a stale read
+/// can only hold longer.
 pub async fn renew_locked<F, Fut>(
     contacts: &tokio::sync::Mutex<WriterContacts>,
     term: u64,
     node: &NodeId,
     asked: &[ReplicaGrant],
+    recovered: Option<&RecoveredCouncil>,
     read: F,
-) -> WriterRenewAnswer
+) -> Renewed
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Vec<PlacementView>>,
@@ -485,7 +534,31 @@ where
     // After the read: a grant is recorded no earlier than the placement it
     // rests on was known, which can only make the failover wait longer.
     let now = Instant::now();
-    answer_renewal(&paired, node, &mut contacts, now)
+    let hold = contacts.recovery_hold(recovered, now);
+    let answer = answer_renewal(&paired, node, &mut contacts, now, hold);
+    let hold_served = recovered
+        .filter(|_| hold.is_none() && !contacts.hold_write_sent)
+        .map(|recovered| recovered.recovery_epoch);
+    if hold_served.is_some() {
+        contacts.hold_write_sent = true;
+    }
+    Renewed {
+        answer,
+        hold_served,
+    }
+}
+
+/// The leader's answer to one renewal, and what it learned on the way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renewed {
+    /// What the node is told.
+    pub answer: WriterRenewAnswer,
+    /// The recovery epoch whose grant hold this leader has now served, if
+    /// council state still records one (#3285) and this term hasn't asked
+    /// yet: the handler writes `RecoveryGrantHoldServed` for it, so the
+    /// next leader doesn't hold again, and calls
+    /// [`WriterContacts::hold_write_failed`] if the write fails.
+    pub hold_served: Option<u64>,
 }
 
 /// Where the council places `replica`, and whether its app has a standby,
@@ -573,6 +646,9 @@ pub fn standby_on_unfenced_node(
 pub struct WriterContacts {
     granted: TermContacts<Replica, Instant>,
     committing: BTreeSet<Replica>,
+    /// This term's leader has asked for the write that records a served
+    /// recovery hold (#3285), so it doesn't ask on every renewal.
+    hold_write_sent: bool,
 }
 
 impl WriterContacts {
@@ -585,7 +661,9 @@ impl WriterContacts {
     /// counts silence from `now`. A failover in flight keeps refusing
     /// renewals until its outcome is known.
     pub fn observe_term(&mut self, term: u64, now: Instant) {
-        self.granted.observe_term(term, now);
+        if self.granted.observe_term(term, now) {
+            self.hold_write_sent = false;
+        }
     }
 
     /// Record that `replica` was granted at `now`, to the node the council
@@ -598,6 +676,30 @@ impl WriterContacts {
         }
         self.granted.record(replica.clone(), now);
         true
+    }
+
+    /// How much of a recovered council's grant hold is left at `now`, on
+    /// this leader's clock (#3285): [`RECOVERY_GRANT_HOLD`] from when this
+    /// leader took over, as a failover's silence counts. `None` when
+    /// `recovered` is (the council wasn't recovered, or a leader has served
+    /// the hold) or the hold has passed; the whole hold before any term.
+    pub fn recovery_hold(
+        &self,
+        recovered: Option<&RecoveredCouncil>,
+        now: Instant,
+    ) -> Option<Duration> {
+        recovered?;
+        let Some(since) = self.granted.leader_since() else {
+            return Some(RECOVERY_GRANT_HOLD);
+        };
+        let held = now.saturating_duration_since(since);
+        (held < RECOVERY_GRANT_HOLD).then(|| RECOVERY_GRANT_HOLD - held)
+    }
+
+    /// The write that records a served recovery hold failed: report the
+    /// hold as served again on the next renewal, so it's written again.
+    pub fn hold_write_failed(&mut self) {
+        self.hold_write_sent = false;
     }
 
     /// Whether a failover of `replica` is committing.
@@ -1394,6 +1496,7 @@ mod tests {
             &node("n1"),
             &mut contacts,
             now,
+            None,
         );
         assert_eq!(answer.granted, vec![asked(0, 1)]);
         assert_eq!(
@@ -1413,6 +1516,239 @@ mod tests {
         assert_eq!(contacts.silence(&replica(0), now), Duration::ZERO);
         // A refused replica's silence still runs from the takeover.
         assert_eq!(contacts.silence(&replica(1), now), Duration::from_secs(30));
+    }
+
+    fn recovered() -> Option<RecoveredCouncil> {
+        Some(RecoveredCouncil {
+            recovery_epoch: 3,
+            at_unix_ms: 1_800_000_000_000,
+        })
+    }
+
+    fn placed_home() -> PlacementView {
+        PlacementView {
+            home: Some(node("n1")),
+            epoch: 1,
+            protected: true,
+            failed_over_at: None,
+        }
+    }
+
+    /// #3285: a council recovered from a backup or with `--force` doesn't
+    /// know what the lost council granted, so its leader holds every grant
+    /// for one lease plus the margin from its own takeover. The refusal
+    /// says why and doesn't revoke; after the hold, the home is granted.
+    #[test]
+    fn a_recovered_council_holds_every_grant_until_a_lease_and_margin_have_passed() {
+        let start = Instant::now();
+        let mut contacts = WriterContacts::new();
+        contacts.observe_term(1, start);
+        let asked = ReplicaGrant {
+            replica: replica(0),
+            epoch: 1,
+        };
+        let early = start + Duration::from_secs(30);
+        let hold = contacts_hold(&contacts, recovered(), early);
+        let answer = answer_renewal(
+            &[(asked.clone(), placed_home())],
+            &node("n1"),
+            &mut contacts,
+            early,
+            hold,
+        );
+        assert!(answer.granted.is_empty());
+        let refusal = &answer.refused[0].refusal;
+        assert_eq!(
+            refusal,
+            &WriterRefusal::RecoveryHold {
+                remaining_ms: (RECOVERY_GRANT_HOLD - Duration::from_secs(30)).as_millis() as u64
+            }
+        );
+        assert!(!refusal.revokes());
+        assert!(refusal.to_string().contains("recovered"), "{refusal}");
+        // A held renewal isn't a grant: silence still runs from the takeover.
+        assert_eq!(
+            contacts.silence(&replica(0), early),
+            Duration::from_secs(30)
+        );
+
+        let just_before = start + RECOVERY_GRANT_HOLD - Duration::from_millis(1);
+        assert!(contacts_hold(&contacts, recovered(), just_before).is_some());
+        let served = start + RECOVERY_GRANT_HOLD;
+        assert_eq!(contacts_hold(&contacts, recovered(), served), None);
+        let answer = answer_renewal(
+            &[(asked.clone(), placed_home())],
+            &node("n1"),
+            &mut contacts,
+            served,
+            None,
+        );
+        assert_eq!(answer.granted, vec![asked]);
+    }
+
+    fn contacts_hold(
+        contacts: &WriterContacts,
+        recovered: Option<RecoveredCouncil>,
+        now: Instant,
+    ) -> Option<Duration> {
+        contacts.recovery_hold(recovered.as_ref(), now)
+    }
+
+    /// #3285: a new leader of a recovered council whose hold isn't served
+    /// yet holds again from its own takeover: it can't know how long its
+    /// predecessor held.
+    #[test]
+    fn a_new_leader_of_a_recovered_council_holds_from_its_own_takeover() {
+        let start = Instant::now();
+        let mut contacts = WriterContacts::new();
+        contacts.observe_term(1, start);
+        let takeover = start + Duration::from_secs(70);
+        contacts.observe_term(2, takeover);
+        assert_eq!(
+            contacts_hold(&contacts, recovered(), start + RECOVERY_GRANT_HOLD),
+            Some(Duration::from_secs(70))
+        );
+        assert_eq!(
+            contacts_hold(&contacts, recovered(), takeover + RECOVERY_GRANT_HOLD),
+            None
+        );
+        // Before any term, the whole hold is still ahead.
+        assert_eq!(
+            contacts_hold(&WriterContacts::new(), recovered(), start),
+            Some(RECOVERY_GRANT_HOLD)
+        );
+    }
+
+    /// #3285: a council that was never recovered, or whose hold was served,
+    /// grants at once after an ordinary leader change.
+    #[test]
+    fn a_normal_leader_change_holds_no_grant() {
+        let start = Instant::now();
+        let mut contacts = WriterContacts::new();
+        contacts.observe_term(1, start);
+        contacts.observe_term(2, start + Duration::from_secs(1));
+        assert_eq!(
+            contacts_hold(&contacts, None, start + Duration::from_secs(1)),
+            None
+        );
+        let asked = ReplicaGrant {
+            replica: replica(0),
+            epoch: 1,
+        };
+        let answer = answer_renewal(
+            &[(asked.clone(), placed_home())],
+            &node("n1"),
+            &mut contacts,
+            start + Duration::from_secs(1),
+            None,
+        );
+        assert_eq!(answer.granted, vec![asked]);
+    }
+
+    /// #3285: the hold refuses only what would have been granted. The old
+    /// home of a failover is still told so, and that still revokes.
+    #[test]
+    fn the_hold_never_hides_a_failover() {
+        let start = Instant::now();
+        let mut contacts = WriterContacts::new();
+        contacts.observe_term(1, start);
+        let failed_over = PlacementView {
+            home: Some(node("n2")),
+            epoch: 2,
+            protected: true,
+            failed_over_at: Some(2),
+        };
+        let answer = answer_renewal(
+            &[(
+                ReplicaGrant {
+                    replica: replica(0),
+                    epoch: 1,
+                },
+                failed_over,
+            )],
+            &node("n1"),
+            &mut contacts,
+            start,
+            Some(RECOVERY_GRANT_HOLD),
+        );
+        assert_eq!(
+            answer.refused[0].refusal,
+            WriterRefusal::FailedOver {
+                asked: 1,
+                current: 2
+            }
+        );
+    }
+
+    /// #3285: the renewal path tells the handler when a recovered council's
+    /// hold is over, so it can clear the record; never while it holds, and
+    /// never for a council that wasn't recovered.
+    #[tokio::test]
+    async fn the_renewal_says_when_the_recovery_hold_is_served() {
+        let contacts = tokio::sync::Mutex::new(WriterContacts::new());
+        let renewed = renew_locked(
+            &contacts,
+            1,
+            &node("n1"),
+            &asked_at_1(),
+            recovered().as_ref(),
+            || async { vec![placed_home()] },
+        )
+        .await;
+        assert!(renewed.answer.granted.is_empty());
+        assert_eq!(renewed.hold_served, None);
+
+        // The same term, its takeover a hold ago.
+        let takeover = Instant::now() - RECOVERY_GRANT_HOLD;
+        let contacts = tokio::sync::Mutex::new(WriterContacts::new());
+        contacts.lock().await.observe_term(1, takeover);
+        let renewed = renew_locked(
+            &contacts,
+            1,
+            &node("n1"),
+            &asked_at_1(),
+            recovered().as_ref(),
+            || async { vec![placed_home()] },
+        )
+        .await;
+        assert_eq!(renewed.answer.granted, asked_at_1());
+        assert_eq!(renewed.hold_served, Some(3));
+
+        let renewed = renew_locked(&contacts, 1, &node("n1"), &asked_at_1(), None, || async {
+            vec![placed_home()]
+        })
+        .await;
+        assert_eq!(renewed.hold_served, None);
+    }
+
+    /// #3293 review: the served hold is reported once per term, so the
+    /// handler writes it once rather than on every renewal until it
+    /// applies; a write that failed is reported again.
+    #[tokio::test]
+    async fn the_served_hold_is_reported_once_unless_its_write_failed() {
+        let takeover = Instant::now() - RECOVERY_GRANT_HOLD;
+        let contacts = tokio::sync::Mutex::new(WriterContacts::new());
+        contacts.lock().await.observe_term(1, takeover);
+        let (home, asked, recovered) = (node("n1"), asked_at_1(), recovered());
+        let renew = |term| {
+            renew_locked(
+                &contacts,
+                term,
+                &home,
+                &asked,
+                recovered.as_ref(),
+                || async { vec![placed_home()] },
+            )
+        };
+        assert_eq!(renew(1).await.hold_served, Some(3));
+        let again = renew(1).await;
+        assert_eq!(again.answer.granted, asked_at_1());
+        assert_eq!(again.hold_served, None);
+        contacts.lock().await.hold_write_failed();
+        assert_eq!(renew(1).await.hold_served, Some(3));
+        // A new term reports it again: the old term's write may be lost.
+        contacts.lock().await.observe_term(2, takeover);
+        assert_eq!(renew(2).await.hold_served, Some(3));
     }
 
     /// A failover as the leader runs it: the silence check and the refusal
@@ -1476,7 +1812,7 @@ mod tests {
         tokio::time::sleep(bound * 2).await;
         let failover = std::cell::RefCell::new(None);
         let (for_failover, placement_for_failover) = (contacts.clone(), placement.clone());
-        let answer = renew_locked(&contacts, 1, &node("n1"), &asked_at_1(), || async {
+        let renewed = renew_locked(&contacts, 1, &node("n1"), &asked_at_1(), None, || async {
             // The failover starts while this read is in flight.
             let task = tokio::spawn(async move {
                 fail_over(
@@ -1493,7 +1829,7 @@ mod tests {
             vec![placement.lock().unwrap().clone()]
         })
         .await;
-        assert_eq!(answer.granted, asked_at_1());
+        assert_eq!(renewed.answer.granted, asked_at_1());
         let failed_over = failover.into_inner().unwrap().await.unwrap();
         assert!(
             !failed_over,
@@ -1524,18 +1860,20 @@ mod tests {
             contacts.try_lock().is_ok(),
             "the failover holds the lock across its write"
         );
-        let during = renew_locked(&contacts, 1, &node("n1"), &asked_at_1(), || async {
+        let during = renew_locked(&contacts, 1, &node("n1"), &asked_at_1(), None, || async {
             vec![placement.lock().unwrap().clone()]
         })
-        .await;
+        .await
+        .answer;
         assert!(during.granted.is_empty());
         assert_eq!(during.refused[0].refusal, WriterRefusal::FailingOver);
         assert!(during.refused[0].refusal.revokes());
         assert!(failover.await.unwrap());
-        let after = renew_locked(&contacts, 1, &node("n1"), &asked_at_1(), || async {
+        let after = renew_locked(&contacts, 1, &node("n1"), &asked_at_1(), None, || async {
             vec![placement.lock().unwrap().clone()]
         })
-        .await;
+        .await
+        .answer;
         assert!(after.granted.is_empty());
         assert_eq!(
             after.refused[0].refusal,

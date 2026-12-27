@@ -619,6 +619,11 @@ pub struct Compatibility {
 /// `Unschedulable`. A 0.4.1 leader can't decode a 0.4.2 node's capability
 /// report, and a 0.4.1 `relish` can't read the new reason; both sit under
 /// this release's bump.
+/// A recovered council holds writer-lease grants (#3285): council state
+/// gains `recovered_council` (left out when empty), the Raft log gains
+/// `RaftRequest::RecoveryGrantHoldServed`, and `WriterRefusal` gains
+/// `RecoveryHold` in the renewal's answer. A 0.4.1 node can't apply the
+/// new entry or read the new refusal; both sit under this release's bump.
 /// A drain started again keeps its cordon mark (#3206): no field changes,
 /// but the state machine stores another value. After `DrainStart` on a
 /// node the same setter is already draining, the node's drain mark keeps

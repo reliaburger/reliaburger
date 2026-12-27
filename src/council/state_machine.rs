@@ -2391,6 +2391,15 @@ impl StateMachineInner {
             RaftRequest::CouncilSize { voters } => {
                 self.state.council_size = Some(*voters);
             }
+            RaftRequest::RecoveryGrantHoldServed { recovery_epoch } => {
+                if self
+                    .state
+                    .recovered_council
+                    .is_some_and(|recovered| recovered.recovery_epoch == *recovery_epoch)
+                {
+                    self.state.recovered_council = None;
+                }
+            }
             RaftRequest::OsRolloutClear { rollout_id } => {
                 if let Some(active) = self.state.os_rollout.take() {
                     if active.rollout_id == *rollout_id {
@@ -16501,6 +16510,28 @@ mod tests {
     /// A fixed state serialises to the same snapshot bytes, whatever the
     /// in-memory layout of `DesiredState` (#2435): sharing its collections
     /// behind `Arc` must not change the snapshot format.
+    /// #3285: every recovery records itself, so its leader holds writer
+    /// grants; the leader's note that it served the hold clears only that
+    /// recovery's record, and an ordinary state carries none.
+    #[test]
+    fn a_recovery_is_held_until_its_leader_says_the_hold_is_served() {
+        assert_eq!(DesiredState::default().recovered_council, None);
+        let mut state = DesiredState::default();
+        state.enter_recovery_epoch(4);
+        let recovered = state.recovered_council.expect("a recovery is recorded");
+        assert_eq!(recovered.recovery_epoch, 5);
+        assert!(recovered.at_unix_ms > 0);
+
+        let mut inner = StateMachineInner {
+            state,
+            ..StateMachineInner::default()
+        };
+        inner.apply_request(&RaftRequest::RecoveryGrantHoldServed { recovery_epoch: 4 });
+        assert_eq!(inner.state.recovered_council, Some(recovered));
+        inner.apply_request(&RaftRequest::RecoveryGrantHoldServed { recovery_epoch: 5 });
+        assert_eq!(inner.state.recovered_council, None);
+    }
+
     #[test]
     fn a_fixed_state_serialises_to_the_same_snapshot_bytes() {
         let mut inner = StateMachineInner::default();
