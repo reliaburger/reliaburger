@@ -283,7 +283,6 @@ pub struct NodeAssignments {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub move_generation: String,
     /// The standbys this node takes part in, as home or standby (#2114).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub standbys: Vec<crate::standby::node::StandbyOrder>,
 }
 

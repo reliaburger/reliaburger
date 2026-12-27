@@ -92,6 +92,40 @@ async fn served_order(
     Ok((order, volumes_dir))
 }
 
+/// One cut per app, and one stream per app and volume, at a time on this
+/// node: a standby that retries while its last ask still runs gets a
+/// `409` instead of a second snapshot or a second `btrfs send`.
+struct InFlight(String);
+
+static IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+impl InFlight {
+    /// Claim `key`, or `None` while another request holds it.
+    // A `std::sync::Mutex` held for one set insert, never across an
+    // `.await`.
+    fn claim(key: String) -> Option<Self> {
+        let mut held = IN_FLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // No guard is built for a refused claim: it would drop at once,
+        // take the lock held here, and release the claim it lost to.
+        if !held.insert(key.clone()) {
+            return None;
+        }
+        Some(Self(key))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
 /// `POST /v1/standby/cut` — take a cut for the standby.
 pub(super) async fn standby_cut_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
@@ -132,12 +166,33 @@ pub(super) async fn standby_cut_handler(
                 == Some(generation)
         })
         .map(|cut| cut.sequence);
+    let Some(_busy) = InFlight::claim(format!("cut {} {}", order.home, order.app)) else {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!("a cut of {} is being taken already", order.app),
+        );
+    };
+    let interval_ms = order.interval_ms;
     let taken = tokio::task::spawn_blocking(move || {
+        use crate::standby::copy::{CopyError, cut_name, floor_refusal_at, parse_cut_name};
+        // A standby retrying a copy gets the cut it failed to receive,
+        // while it's within an interval, rather than another every time.
+        let not_before = now_unix_ms().saturating_sub(interval_ms);
+        if let Some(taken) =
+            cuts.reusable(&namespace, &app, &volumes, generation, recorded, not_before)
+        {
+            let sequence = parse_cut_name(&taken.name).map_or(0, |(_, sequence)| sequence);
+            return Ok((taken.name, sequence, taken.taken_at_unix_ms));
+        }
+        if let Some(full) = floor_refusal_at(cuts.root())? {
+            return Err(CopyError::Full(full));
+        }
         let sequence = cuts.next_sequence(&namespace, &app, &volumes, generation, recorded)?;
-        let name = crate::standby::copy::cut_name(generation, sequence);
+        let name = cut_name(generation, sequence);
         let taken_at_unix_ms = now_unix_ms();
         cuts.take(&namespace, &app, &volumes, &name)?;
-        Ok::<_, crate::standby::copy::CopyError>((name, sequence, taken_at_unix_ms))
+        cuts.mark_taken(&namespace, &app, &name, taken_at_unix_ms)?;
+        Ok::<_, CopyError>((name, sequence, taken_at_unix_ms))
     })
     .await;
     match taken {
@@ -212,13 +267,36 @@ pub(super) async fn standby_stream_handler(
         parent.map(String::as_str),
     ) {
         Ok(args) => args,
+        // The parent, as opposed to the cut: the standby sends for it whole.
+        Err(error @ crate::standby::copy::CopyError::MissingParent(_)) => {
+            let mut response = refuse(StatusCode::NOT_FOUND, error.to_string());
+            response.headers_mut().insert(
+                crate::standby::worker::MISSING_HEADER,
+                axum::http::HeaderValue::from_static("parent"),
+            );
+            return response;
+        }
         Err(error @ crate::standby::copy::CopyError::Missing(_)) => {
             return refuse(StatusCode::NOT_FOUND, error.to_string());
         }
         Err(error) => return refuse(StatusCode::BAD_REQUEST, error.to_string()),
     };
+    let Some(busy) = InFlight::claim(format!("stream {} {} {volume}", order.home, order.app))
+    else {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!("{volume} of {} is being sent already", order.app),
+        );
+    };
     match crate::standby::send::framed_send(&args) {
-        Ok(stream) => axum::body::Body::from_stream(stream).into_response(),
+        // The claim lasts as long as the body: it's dropped with the stream.
+        Ok(stream) => {
+            axum::body::Body::from_stream(futures_util::StreamExt::map(stream, move |piece| {
+                let _held = &busy;
+                piece
+            }))
+            .into_response()
+        }
         Err(error) => refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     }
 }
@@ -273,5 +351,22 @@ pub(super) async fn standby_report_handler(
         }
         Ok(_) => Json(serde_json::json!({ "status": "recorded" })).into_response(),
         Err(error) => refuse(StatusCode::SERVICE_UNAVAILABLE, error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InFlight;
+
+    /// Review of #3268: one cut per app, and one stream per app and volume,
+    /// at a time: a second ask while the first runs is refused, and the
+    /// claim goes with the request.
+    #[test]
+    fn a_second_cut_or_stream_waits_for_the_first() {
+        let first = InFlight::claim("test cut a default/db".to_string()).unwrap();
+        assert!(InFlight::claim("test cut a default/db".to_string()).is_none());
+        assert!(InFlight::claim("test cut a default/web".to_string()).is_some());
+        drop(first);
+        assert!(InFlight::claim("test cut a default/db".to_string()).is_some());
     }
 }

@@ -540,3 +540,28 @@ and adds the trailer once the process has exited cleanly. The response body
 *is* that stream, so the home never holds more than a chunk either, and
 `kill_on_drop(true)` means a standby that hangs up mid-send takes the
 `btrfs send` with it.
+
+### What the review found
+
+The copy loop passed every test we'd written for it, and review still found
+two ways it could fail for good. The prune, which runs every minute, deleted
+every received volume no receipt named. A cut being received has no receipt
+yet, so any copy longer than a minute, which is every first copy of a real
+database, was deleted under its own feet and started again, for ever. Now a
+standby never prunes an app it's copying. And the receipt went down before
+the data did: `btrfs receive` writes through the page cache like anything
+else, so a power cut just after the receipt could leave a cut that said it
+was whole and wasn't. Now each received volume is `syncfs`-ed before the
+receipt is written. Neither showed up in a test, because no test ran a copy
+long enough or cut the power at the right instant; both are the kind of bug
+a reader of the code finds faster than a test does.
+
+Three smaller things changed with them. The receive runs with `--chroot`
+confined to its cut's directory, because the stream comes from another node
+and can name paths. The standby dials the home over TLS bound to the home's
+own node certificate, not just any node the cluster CA signed. And a failed
+incremental send falls back to a full one only when what's missing is the
+parent (the home's `404` says so in a header, or `btrfs receive` says it
+can't find it), never on any error: a full send of a large volume is too
+expensive a way to retry a dropped connection.
+

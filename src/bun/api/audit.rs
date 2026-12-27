@@ -232,6 +232,9 @@ pub(crate) const AUDITED_ROUTES: &[AuditedRoute] = &[
     // it hands someone every tenant's logs. The files that follow would only
     // add a record each.
     audited(Get, "/v1/logs/archive", "logs.exported", Operation),
+    // A standby copy hands a whole volume to another node (#2114): every
+    // stream is recorded, once a volume per cut.
+    audited(Get, "/v1/standby/stream", "standby.volume_sent", Operation),
     audited(Post, "/v1/identity/sign", "identity.signed", Identity),
 ];
 
