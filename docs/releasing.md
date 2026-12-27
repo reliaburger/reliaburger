@@ -3077,7 +3077,9 @@ the real `curl … | sh` install against it on every host we advertise.
    `soak-standby` are the lane's, held to the core's limits.
 
    The `failover` feature (#2114) is the "Standby failover" fault kind. On
-   odd cycles its slot reads the ledger's last line on `soak-standby`'s
+   odd cycles (cycles 1, 5, … on the compressed schedule, whose ten-minute
+   cycles can't take a slot of up to half an hour every other time) its
+   slot reads the ledger's last line on `soak-standby`'s
    home, powers the home off in a fault window, waits up to 360 s for the
    app on another node, sums up the new home's ledger, finds the
    failover's record in `relish move status`, powers the old home on and
@@ -3091,7 +3093,7 @@ the real `curl … | sh` install against it on every host we advertise.
    home kept aside (`*.move-tombstone-m*`) holds a line written after its
    failover was decided. Every check also counts the failovers the
    cluster recorded, the core's own power-offs' too. A final owes 4
-   (`feature:failover:failover`), a fast tier 2.
+   (`feature:failover:failover`), a fast tier 1.
 
    The `rehearsal` feature (#632) runs `soak-vault`, a sequence file on a
    managed volume pinned to node 1, whose snapshots node 1 uploads to the
@@ -3114,13 +3116,13 @@ the real `curl … | sh` install against it on every host we advertise.
    every five seconds until the node is back, each app's serving instances
    on the other nodes and whether there's a leader. The losses are the
    failover lane's, or, without it, the lane's own power-off of a node the
-   seed picks, for 210 s on odd cycles. An optimistic answer fails (an app
+   seed picks, for 210 s on the same cycles. An optimistic answer fails (an app
    predicted to keep serving that had no instance in two reads in a row, a
    replacement predicted that hadn't come after 180 s, quorum predicted and
    no leader); a pessimistic one is recorded, since the assessment doesn't
    know standby copies yet and calls `soak-standby` stopped every time. It
    also applies `soak-spread` (two replicas, `survive_node_loss = true`).
-   A final owes 4 losses (`feature:resilience:loss`), a fast tier 2.
+   A final owes 4 losses (`feature:resilience:loss`), a fast tier 1.
 
    Either tier also fails on a slow agent loop. Every settle and heavy check
    reads each node's `bun_agent_loop_turn_seconds` histogram from

@@ -21,6 +21,19 @@ NODE_LOSS_BTRFS_NODES='1 3'
 
 node_loss_helper() { python3 "$repository/scripts/release/node_loss.py" "$@"; }
 
+# node_loss_cycle INDEX: whether cycle INDEX loses a node (the failover
+# lane's slot, or the resilience lane's without it): every odd cycle of the
+# full schedule, and cycles 1, 5, ... of the compressed one, whose ten-minute
+# cycles can't fit a slot of up to half an hour every other time
+# (node_loss.losses_owed).
+node_loss_cycle() {
+    if [ "${schedule:-full}" = compressed ]; then
+        [ $(( $1 % 4 )) -eq 1 ]
+    else
+        [ $(( $1 % 2 )) -eq 1 ]
+    fi
+}
+
 # node_loss_active NAME: whether this run has the feature NAME (not skipped
 # or dropped).
 node_loss_active() { [[ " ${soak_features[*]-} " == *" $1 "* ]]; }

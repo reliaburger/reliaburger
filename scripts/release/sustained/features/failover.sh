@@ -5,7 +5,8 @@
 # failover" fault kind; soak_features/failover.py says what the checker
 # proves). Sourcing this file defines functions and does nothing else.
 #
-# On odd cycles the slot powers off the home of soak-standby (the standby
+# On odd cycles (cycles 1, 5, ... on the compressed schedule,
+# node_loss_cycle) the slot powers off the home of soak-standby (the standby
 # lane's app, sustained/node-loss.sh), inside a fault window the soak
 # settles, as the core's power-off slot does:
 #
@@ -81,7 +82,7 @@ print(json.dumps(found))' "${vm[node]}" "$since_ms"
 feature_failover_cycle() {
     local index=$1 home_index to started cut_at tail pre_seq pre_t serving=null rejoined=null move=null ledger='' tombstones=''
     local boots='{}' node deadline standby directory
-    [ $(( index % 2 )) -eq 1 ] || return 0
+    node_loss_cycle "$index" || return 0
     directory=$evidence/failover
     mkdir -p "$directory" || return 1
     started=$(date +%s)
@@ -174,11 +175,11 @@ print(json.dumps(sections))' "$tombstones")"
 }
 
 feature_failover_budget() {
-    if [ $(( $1 % 2 )) -eq 1 ]; then echo $(( failover_serve_wait + 600 + failover_rejoin_wait + 480 )); else echo 30; fi
+    if node_loss_cycle "$1"; then echo $(( failover_serve_wait + 600 + failover_rejoin_wait + 480 )); else echo 30; fi
 }
 
 feature_failover_plan() {
-    [ $(( $1 % 2 )) -ne 1 ] || echo feature:failover:failover
+    ! node_loss_cycle "$1" || echo feature:failover:failover
 }
 
 # At every settle and heavy check: the cluster's failover records and the

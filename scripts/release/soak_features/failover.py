@@ -3,7 +3,7 @@ failover" fault kind): power off the home of a standby-protected volume app
 and see it serve again from the standby, having lost no more than its
 window, with never two writers, and the old home back as the standby.
 
-sustained/features/failover.sh, on odd cycles, reads soak-standby's ledger
+sustained/features/failover.sh, on odd cycles (1, 5, ... compressed), reads soak-standby's ledger
 (sustained/node-loss.sh) on its home, powers the home off, waits until the
 app is ready on another node, sums the new home's ledger up, finds the
 failover's move record, powers the old home back on and waits until it's
@@ -257,14 +257,8 @@ def findings(state, snapshot, now, fault_window):
 
 
 def failovers_owed(metadata):
-    """One a cycle on odd cycles (failover.sh)."""
-    if metadata.get("tier") == "final":
-        cycles = 8
-    elif metadata.get("schedule") == "compressed":
-        cycles = 4
-    else:
-        cycles = max(int(metadata.get("duration_target") or 0) // 3600, 1)
-    return max(cycles // 2, 1)
+    """The cycles with a node loss (node_loss.losses_owed)."""
+    return node_loss.losses_owed(metadata)
 
 
 def required(metadata):

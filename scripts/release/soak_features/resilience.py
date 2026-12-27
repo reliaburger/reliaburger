@@ -3,8 +3,8 @@ and group 8): what `GET /v1/resilience` said losing a node would do, against
 what losing it did.
 
 The soak loses a node in the failover lane's slot (the standby app's home,
-odd cycles) or, without that lane, in this lane's own slot (a node chosen
-by the run's seed, odd cycles, powered off for NODE_LOSS_HOLD). Just before
+odd cycles, 1, 5, ... compressed) or, without that lane, in this lane's own slot (a node chosen
+by the run's seed, on the same cycles, powered off for NODE_LOSS_HOLD). Just before
 the power goes, sustained/node-loss.sh asks the leader for the assessment,
 while every node is up (once one is suspect the whole assessment is
 "unknown", by design); then every five seconds until the node is back it
@@ -36,6 +36,7 @@ New in 0.4.2's gate, so on probation; a candidate without `/v1/resilience`
 """
 import json
 
+import node_loss
 import sustained_check
 
 PROBATION = True
@@ -162,14 +163,8 @@ def wtf_findings(state, entries, now, fault_window):
 
 
 def losses_owed(metadata):
-    """One a cycle on odd cycles (failover.sh, or resilience.sh alone)."""
-    if metadata.get("tier") == "final":
-        cycles = 8
-    elif metadata.get("schedule") == "compressed":
-        cycles = 4
-    else:
-        cycles = max(int(metadata.get("duration_target") or 0) // 3600, 1)
-    return max(cycles // 2, 1)
+    """The cycles with a node loss (node_loss.losses_owed)."""
+    return node_loss.losses_owed(metadata)
 
 
 def required(metadata):

@@ -62,6 +62,19 @@ END {
 """
 
 
+def losses_owed(metadata):
+    """The node losses a run owes (node_loss_cycle in sustained/node-loss.sh):
+    one on every odd cycle of the full schedule, and on cycles 1, 5, ... of
+    the compressed one, whose ten-minute cycles a failover slot of up to half
+    an hour would otherwise push back every other cycle (maintainer, 27
+    December 2026)."""
+    if metadata.get("tier") == "final":
+        return 4
+    if metadata.get("schedule") == "compressed":
+        return 1
+    return max(max(int(metadata.get("duration_target") or 0) // 3600, 1) // 2, 1)
+
+
 def parse_summary(text):
     """LEDGER_SUMMARY's output as {"runs": [...], "lines", "torn", "gaps",
     "dups", "bad"}, or None when it holds no LINES line (nothing answered)."""

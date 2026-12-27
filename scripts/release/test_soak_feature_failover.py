@@ -146,17 +146,18 @@ class Moves(unittest.TestCase):
 
 
 class Gates(unittest.TestCase):
-    def test_the_lane_is_on_probation_and_owes_half_the_cycles(self):
+    def test_the_lane_is_on_probation_and_owes_the_odd_cycles_of_a_final_and_one_compressed(self):
         self.assertTrue(failover.PROBATION)
         self.assertEqual(failover.required({"tier": "final"}), {"feature:failover:failover": 4})
-        self.assertEqual(failover.required({"schedule": "compressed"}), {"feature:failover:failover": 2})
+        self.assertEqual(failover.required({"schedule": "compressed"}), {"feature:failover:failover": 1})
 
     def test_rows(self):
         metadata = {"schedule": "compressed"}
-        self.assertEqual([row["verdict"] for row in failover.gates({"slots_ok": 2}, metadata, 0)], ["PASS", "PASS"])
-        self.assertEqual([row["verdict"] for row in failover.gates({"slots_ok": 2, "writer_problems": 1}, metadata, 0)],
+        self.assertEqual([row["verdict"] for row in failover.gates({"slots_ok": 1}, metadata, 0)], ["PASS", "PASS"])
+        self.assertEqual([row["verdict"] for row in failover.gates({"slots_ok": 1, "writer_problems": 1}, metadata, 0)],
                          ["PASS", "FAIL"])
-        self.assertEqual([row["verdict"] for row in failover.gates({"slots_ok": 1}, metadata, 0)], ["FAIL", "PASS"])
+        self.assertEqual([row["verdict"] for row in failover.gates({"slots_ok": 3}, {"tier": "final"}, 0)],
+                         ["FAIL", "PASS"])
 
 
 # A stand-in cluster for feature_failover_cycle: soak-standby on node 1 with
@@ -234,6 +235,11 @@ class Cycle(unittest.TestCase):
 
     def test_even_cycles_do_nothing(self):
         self.assertEqual(self.cycle(index=2), ("", []))
+
+    def test_the_compressed_schedule_loses_a_node_on_cycles_1_and_5_only(self):
+        self.assertEqual(self.cycle(index=3, stubs="schedule=compressed;"), ("", []))
+        stdout, [record] = self.cycle(index=5, stubs="schedule=compressed;")
+        self.assertIn("power off 1", stdout)
 
     def test_the_hooks_are_valid_bash(self):
         result = subprocess.run(["bash", "-n", str(HOOKS)], capture_output=True, text=True)

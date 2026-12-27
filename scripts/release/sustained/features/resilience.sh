@@ -7,9 +7,10 @@
 #
 # The lane compares what `GET /v1/resilience` predicts for losing a node
 # with what losing it does. The failover lane's slot loses soak-standby's
-# home on odd cycles, and calls node_loss_begin, node_loss_sample and
+# home on its node-loss cycles (node_loss_cycle: odd ones, or 1, 5, ...
+# compressed), and calls node_loss_begin, node_loss_sample and
 # node_loss_end (sustained/node-loss.sh) around it. Without the failover
-# lane, this lane's own slot does the same on odd cycles with a node the
+# lane, this lane's own slot does the same on those cycles with a node the
 # run's seed picks, powered off for resilience_hold seconds. Each loss is a
 # line in $evidence/resilience/losses.jsonl.
 #
@@ -58,7 +59,7 @@ feature_resilience_applied() {
 
 feature_resilience_cycle() {
     local index=$1 node deadline
-    [ $(( index % 2 )) -eq 1 ] || return 0
+    node_loss_cycle "$index" || return 0
     # The failover lane's slot makes this cycle's loss.
     ! node_loss_active failover || return 0
     node=$(random_between resilience-node 1 3)
@@ -84,11 +85,11 @@ feature_resilience_cycle() {
 }
 
 feature_resilience_budget() {
-    if [ $(( $1 % 2 )) -eq 1 ] && ! node_loss_active failover; then echo $(( resilience_hold + 600 + 480 + 60 )); else echo 30; fi
+    if node_loss_cycle "$1" && ! node_loss_active failover; then echo $(( resilience_hold + 600 + 480 + 60 )); else echo 30; fi
 }
 
 feature_resilience_plan() {
-    [ $(( $1 % 2 )) -ne 1 ] || echo feature:resilience:loss
+    ! node_loss_cycle "$1" || echo feature:resilience:loss
 }
 
 feature_resilience_collect() {

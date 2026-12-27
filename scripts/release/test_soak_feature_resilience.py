@@ -109,16 +109,16 @@ class Losses(unittest.TestCase):
 
 
 class Gates(unittest.TestCase):
-    def test_the_lane_is_on_probation_and_owes_a_loss_every_other_cycle(self):
+    def test_the_lane_is_on_probation_and_owes_a_loss_on_each_node_loss_cycle(self):
         self.assertTrue(resilience.PROBATION)
         self.assertEqual(resilience.required({"tier": "final"}), {"feature:resilience:loss": 4})
-        self.assertEqual(resilience.required({"schedule": "compressed"}), {"feature:resilience:loss": 2})
+        self.assertEqual(resilience.required({"schedule": "compressed"}), {"feature:resilience:loss": 1})
 
     def test_rows(self):
         metadata = {"schedule": "compressed"}
-        self.assertEqual(resilience.gates({"losses": 2, "pessimistic": 3}, metadata, 0)[0]["verdict"], "PASS")
-        self.assertEqual(resilience.gates({"losses": 2, "optimistic": 1}, metadata, 0)[0]["verdict"], "FAIL")
-        self.assertEqual(resilience.gates({"losses": 1, "unknown": 1}, metadata, 0)[0]["verdict"], "FAIL")
+        self.assertEqual(resilience.gates({"losses": 1, "pessimistic": 3}, metadata, 0)[0]["verdict"], "PASS")
+        self.assertEqual(resilience.gates({"losses": 1, "optimistic": 1}, metadata, 0)[0]["verdict"], "FAIL")
+        self.assertEqual(resilience.gates({"unknown": 1}, metadata, 0)[0]["verdict"], "FAIL")
 
     def test_soak_spreads_unmet_goal_is_counted_outside_fault_windows(self):
         state = {}
