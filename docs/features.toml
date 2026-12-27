@@ -721,7 +721,7 @@ summary = "Instant copy-on-write snapshots of managed volumes, on a schedule, up
 restrictions = "Btrfs only; other filesystems refuse snapshot commands. Test volumes have no snapshots."
 issues = []
 docs = ["docs/manual/11_images-and-volumes.md#snapshots"]
-evidence = "The soak schedules snapshots and uploads them to a directory (V02 fast tier, Configuration deviations). Power cuts: the uploader passed 20 of 20 on Btrfs (23 November 2026); since 0.3.4 an archive at its key that isn't the archive is replaced, never counted."
+evidence = "The soak schedules snapshots and uploads them to a directory (V02 fast tier, Configuration deviations), but its guests kept volumes on ext4, which refuses snapshots, so no soak before 0.4.2 made an archive. From 0.4.2 nodes 1 and 3 keep volumes on Btrfs (scripts/release/sustained/node-loss.sh), and the rehearsal lane (scripts/release/soak_features/rehearsal.py, on probation) restores the newest sealed archive of soak-vault from S3 into a leased namespace every fourth cycle and checks it passes, cleans up and starts from a recovery point at most two intervals and five minutes old; no gate has run it yet. Power cuts: the uploader passed 20 of 20 on Btrfs (23 November 2026); since 0.3.4 an archive at its key that isn't the archive is replaced, never counted."
 
 [[group.feature]]
 name = "Moving volumes between nodes"

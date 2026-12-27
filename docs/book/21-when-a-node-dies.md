@@ -528,3 +528,89 @@ And the lease fences one container: the app's own. An init container or a
 sidecar mounts the same volumes, and nothing leases it, so `relish apply`
 refuses either on an app with a standby. The app's main container is its
 only writer.
+
+## Proving it in the soak
+
+Unit tests, a model and a cluster test prove the pieces. The release gate
+has to prove the promise: that over hours of other faults, an app whose home
+loses power comes back, loses no more than its window, and never has two
+writers. Four soak lanes do that, one per piece of this chapter: the copy
+(`standby`), the failover (`failover`), the archive you rehearse
+(`rehearsal`) and the assessment that says what a node's death would cost
+(`resilience`). They join the soak the way every lane since 0.4.0 has, as a
+feature with its own hooks and checks
+([chapter 15](15-ready-for-production.md)), and they start on probation: a
+failure is recorded, and the release doesn't fail on it until a fast pass
+has measured what the bounds should be.
+
+### A ledger that names its writer
+
+"Never two writers" is easy to say and hard to check from outside. A
+writer the lease failed to stop doesn't announce itself. It writes to its
+own copy, on a node the cluster has written off, and nobody reads that copy
+until somebody needs the data.
+
+So the soak's app keeps evidence in its own data. `soak-standby` is a
+BusyBox loop that appends one line a second to its volume and syncs it:
+
+```text
+SEQ BOOT RUN EPOCH
+```
+
+`SEQ` counts up with no gap. `BOOT` is `/proc/sys/kernel/random/boot_id`,
+which a container shares with its host, so it names the node without any help
+from the product. `RUN` is a nonce the writer draws each time it starts, and
+`EPOCH` is the node's clock. On start, the writer drops a torn last line (a
+line cut short by the power going, which is why a line must have four fields
+and a ten-digit time) and carries on from the last whole one.
+
+From that file, three questions have plain answers. Did anything get lost
+that shouldn't have? Every line written before the failover's cut was taken
+must be on the new home. How much was lost? The time the power went, minus
+the last line the old home wrote that the new home holds. Were there two
+writers? A run that writes again after another run started, or two runs
+whose times overlap, can't happen with one. The old home's copy, which the
+failover keeps aside as `*.move-tombstone-m<ID>-e<EPOCH>`, answers the same
+question from the other side: nothing in it may be newer than the moment the
+leader decided the failover.
+
+The harness never moves the whole file. An awk program sums it up where it
+lives, one `RUN` line per writer with its first and last line and times, and
+the checker reads that. The awk program had its own lesson for us: an
+`exit` inside a rule still runs the `END` block, and an `END` that sets its
+own exit status throws away the verdict. The rehearsal's validation had
+exactly that bug, and its test, which runs the real command over a broken
+file, caught it.
+
+### What the record says, and what the ledger says
+
+The failover's record carries `cut_age_ms`, which the product reads as "the
+writes in this window are on the old home's copy". The ledger shows it's an
+upper bound, and a loose one. The age is measured when the failover
+activates, so it includes the two minutes the leader waited for the home to
+be declared dead, and nothing was written in those two minutes. With a
+two-minute `max_loss`, every automatic failover's record says it lost more
+than the window, and its event goes out as critical, while the ledger shows a
+minute or less lost. The lane judges the loss from the ledger, checks the
+record's age is never smaller than it, and counts the records that call
+themselves over the window, so the gap shows in every gate record until the
+product measures the loss from the last write it could have taken.
+
+### Lanes that wait for their feature
+
+The lanes landed before every feature they test. Each one checks at setup
+that the candidate has its feature: the standby lane's apply fails on
+`[app.x.standby]`, the failover lane asks `relish volumes failover --help`,
+the rehearsal lane `relish snapshot rehearse --help`, and the resilience lane
+gets a 404 from `/v1/resilience`. A lane on probation whose setup fails is
+dropped for the run, with the reason in the record, and its inventory shows
+as `MISSING (probation)`. So the same harness runs against any candidate,
+and judges only what it has.
+
+One more thing the lanes needed: Btrfs. A standby copy is an incremental
+Btrfs send, and so is a snapshot, but the quickstart's Lima guests keep their
+volumes on ext4. The lanes give nodes 1 and 3 a Btrfs filesystem in a loop
+file, mounted from `/etc/fstab` before Bun starts at every boot
+(`x-systemd.required-by=reliaburger.service`, so Bun can't start on the bare
+directory underneath and find every volume empty), and node 2 keeps ext4 so
+the soak's original writer still covers loop volumes.
