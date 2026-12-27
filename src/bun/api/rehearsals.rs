@@ -141,6 +141,7 @@ pub(super) async fn rehearsal_start_handler(
         Err(refusal) => return refuse(StatusCode::CONFLICT, refusal.to_string()),
     };
     let now = now_unix_ms();
+    let lease_expires_at_unix_ms = now.saturating_add(start.ttl_seconds.saturating_mul(1_000));
     let record = crate::rehearsal::RehearsalRecord {
         id: start.id.clone(),
         namespace: start.namespace.clone(),
@@ -149,6 +150,9 @@ pub(super) async fn rehearsal_start_handler(
         scratch_namespace: scratch_namespace.clone(),
         node: None,
         requested_by: auth.token_name.clone(),
+        owner_id: auth.principal_id.clone(),
+        lease_expires_at_unix_ms,
+        copy_digest: crate::rehearsal::copy_digest(&copy),
         started_at_unix_ms: now,
         finished_at_unix_ms: None,
         from: start.from.clone(),
@@ -169,7 +173,7 @@ pub(super) async fn rehearsal_start_handler(
         auth.token_name.clone(),
         scratch_namespace,
         now,
-        now.saturating_add(start.ttl_seconds.saturating_mul(1_000)),
+        lease_expires_at_unix_ms,
         crate::testkit::lease::LeaseScope::Applications,
     ) {
         Ok(lease) => lease,
@@ -183,29 +187,67 @@ pub(super) async fn rehearsal_start_handler(
     {
         return response;
     }
-    match council
-        .write(crate::council::RaftRequest::Rehearsal(Box::new(
-            record.clone(),
-        )))
-        .await
+    // The council writes the copy itself, under the lease, so it runs as
+    // built: the record holds its digest, and the council admits no other
+    // spec for it (#632 review).
+    let copy_app = crate::meat::types::AppId::new(&start.app, &record.scratch_namespace);
+    for (step, request) in [
+        crate::council::RaftRequest::Rehearsal(Box::new(record.clone())),
+        crate::council::RaftRequest::TestLeaseAppSpec {
+            lease_id: lease.lease_id.clone(),
+            observed_at_unix_ms: now_unix_ms(),
+            app_id: copy_app.clone(),
+            spec: Box::new(copy.clone()),
+        },
+    ]
+    .into_iter()
+    .enumerate()
     {
-        Ok(crate::council::CouncilResponse::Refused { reason }) => {
-            // The lease owns nothing yet; its expiry or this release ends it.
-            let _ = crate::testkit::lease::cleanup_cluster_lease(
-                council,
-                &lease.lease_id,
-                Some(auth.principal_id.as_str()),
-            )
-            .await;
-            return refuse(StatusCode::CONFLICT, reason);
-        }
-        Ok(_) => {}
-        Err(error) => {
-            return refuse(
+        let refusal = match council.write(request).await {
+            Ok(crate::council::CouncilResponse::Refused { reason }) => {
+                (StatusCode::CONFLICT, reason)
+            }
+            Ok(_) => continue,
+            Err(error) => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                format!("could not record the rehearsal: {error}"),
+                format!("could not start the rehearsal: {error}"),
+            ),
+        };
+        // Whatever the lease owns goes with it; its expiry ends it if this
+        // cleanup can't.
+        let _ = crate::testkit::lease::cleanup_cluster_lease(
+            council,
+            &lease.lease_id,
+            Some(auth.principal_id.as_str()),
+        )
+        .await;
+        if step > 0 {
+            // The rehearsal was recorded: end it, so it doesn't read as
+            // running until its lease would have expired.
+            let lease_gone = !council
+                .read_desired(|desired| desired.test_leases.contains_key(&lease.lease_id))
+                .await;
+            let ended = crate::rehearsal::finished_record(
+                &record,
+                crate::rehearsal::RehearsalFinish {
+                    app: record.app.clone(),
+                    namespace: record.namespace.clone(),
+                    node: None,
+                    outcome: Outcome::Failed {
+                        code: crate::rehearsal::codes::START_FAILED.to_string(),
+                        reason: format!("the council couldn't write the copy: {}", refusal.1),
+                    },
+                    timings: Default::default(),
+                    cleanup_note: None,
+                },
+                now_unix_ms(),
+                lease_gone,
             );
+            let _ = council
+                .write(crate::council::RaftRequest::Rehearsal(Box::new(ended)))
+                .await;
         }
+        return refuse(refusal.0, refusal.1);
     }
     record_caller_action(
         &state,
@@ -238,7 +280,6 @@ pub(super) async fn rehearsal_start_handler(
         copy_name: start.app.clone(),
         record,
         lease,
-        copy,
     })
     .into_response()
 }
@@ -318,11 +359,11 @@ pub(super) async fn rehearsal_finish_handler(
             format!("no rehearsal {id} of {app_id}"),
         );
     };
-    let caller = auth.as_deref().map(|auth| auth.token_name.as_str());
+    let caller = auth.as_deref().map(|auth| auth.principal_id.as_str());
     let admin = auth
         .as_deref()
         .is_some_and(|auth| auth.role == crate::sesame::types::ApiRole::Admin);
-    if caller != Some(running.requested_by.as_str()) && !admin {
+    if caller != Some(running.owner_id.as_str()) && !admin {
         return refuse(
             StatusCode::FORBIDDEN,
             format!(
@@ -418,6 +459,7 @@ pub(super) async fn rehearsals_handler(
         })
         .into_response();
     };
+    let now = now_unix_ms();
     let mut rehearsals: Vec<_> = council
         .read_desired(|desired| {
             desired
@@ -425,7 +467,7 @@ pub(super) async fn rehearsals_handler(
                 .by_app
                 .values()
                 .flatten()
-                .map(|record| record.as_seen(&desired.test_leases))
+                .map(|record| record.as_seen(&desired.test_leases, now))
                 .collect()
         })
         .await;

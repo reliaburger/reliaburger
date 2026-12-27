@@ -38,6 +38,10 @@ pub const REHEARSALS_KEPT_PER_APP: usize = 5;
 /// rehearsal past this is refused, so the record stays bounded.
 pub const MAX_REHEARSED_APPS: usize = 4096;
 
+/// How long past its lease's expiry a running rehearsal may still be
+/// finishing before readers call it abandoned.
+pub const FINISH_GRACE_MS: u64 = 30_000;
+
 /// The longest reason a record keeps, in bytes.
 pub const REASON_BYTES_MAX: usize = 512;
 
@@ -99,8 +103,19 @@ pub struct RehearsalRecord {
     /// The node the copy ran on, once it was placed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
-    /// The token that ran it. The API sets this, not the caller.
+    /// The name of the token that ran it, for people. The API sets this,
+    /// not the caller.
     pub requested_by: String,
+    /// That token's stable principal id, which alone may finish it (or an
+    /// admin).
+    pub owner_id: String,
+    /// When the copy's lease expires unless it's renewed, Unix
+    /// milliseconds: a rehearsal still running past it, plus
+    /// [`FINISH_GRACE_MS`], was abandoned.
+    pub lease_expires_at_unix_ms: u64,
+    /// The digest of the copy's spec as the council built it
+    /// ([`copy_digest`]); the council admits no other spec for it.
+    pub copy_digest: String,
     /// When it started, Unix milliseconds.
     pub started_at_unix_ms: u64,
     /// When it ended, Unix milliseconds; `None` while it runs.
@@ -115,7 +130,6 @@ pub struct RehearsalRecord {
     /// How it went.
     pub outcome: Outcome,
     /// How long each step took.
-    #[serde(default)]
     pub timings: Timings,
     /// Whether the scratch copy is gone.
     pub cleanup: Cleanup,
@@ -142,7 +156,9 @@ pub struct RehearsedArchive {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Validation {
     /// `--validate`: a command run inside the copy; exit status 0 passes.
-    Command { command: Vec<String> },
+    /// Only its program and a digest of the whole command line are kept
+    /// ([`command_validation`]).
+    Command { program: String, sha256: String },
     /// No command: the copy passes once it runs and its own health check
     /// (if it has one) passes.
     Health,
@@ -217,22 +233,34 @@ impl RehearsalRecord {
     pub fn as_seen(
         &self,
         leases: &BTreeMap<String, crate::testkit::lease::TestLease>,
+        now_unix_ms: u64,
     ) -> RehearsalRecord {
         if self.outcome != Outcome::Running {
             return self.clone();
         }
         let mut seen = self.clone();
-        match leases.get(&self.lease_id).map(|lease| &lease.state) {
-            Some(crate::testkit::lease::TestLeaseState::Active) => return seen,
-            Some(crate::testkit::lease::TestLeaseState::Cleaning { .. }) => {
-                seen.cleanup = Cleanup::Pending;
-            }
-            None => seen.cleanup = Cleanup::Confirmed,
+        let state = leases.get(&self.lease_id).map(|lease| &lease.state);
+        if state == Some(&crate::testkit::lease::TestLeaseState::Active) {
+            return seen;
         }
+        // Whatever ran it releases the lease before it records the end, so
+        // a lease being cleaned up, or just gone, is a rehearsal finishing
+        // until its lease would have expired anyway.
+        let finishing = now_unix_ms
+            < self
+                .lease_expires_at_unix_ms
+                .saturating_add(FINISH_GRACE_MS);
+        if finishing {
+            return seen;
+        }
+        seen.cleanup = match state {
+            Some(_) => Cleanup::Pending,
+            None => Cleanup::Confirmed,
+        };
         seen.outcome = Outcome::Failed {
             code: codes::ABANDONED.to_string(),
-            reason: "whatever ran the rehearsal stopped before it finished; its test lease's \
-                     cleanup removes the scratch copy"
+            reason: "whatever ran the rehearsal stopped before it recorded the end; its test \
+                     lease's cleanup removes the scratch copy"
                 .to_string(),
         };
         seen
@@ -265,15 +293,17 @@ impl RehearsalRecord {
         if self.archives.is_empty() || self.archives.len() > MAX_ARCHIVES {
             return Some(format!("a rehearsal restores 1 to {MAX_ARCHIVES} archives"));
         }
-        if let Validation::Command { command } = &self.validation
-            && (command.is_empty()
-                || command.len() > MAX_COMMAND_ARGS
-                || command.iter().any(|arg| arg.len() > MAX_ARG_BYTES))
+        let hex64 = |text: &str| text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit());
+        if let Validation::Command { program, sha256 } = &self.validation
+            && (program.is_empty() || program.len() > MAX_ARG_BYTES || !hex64(sha256))
         {
             return Some(format!(
-                "a validation command has 1 to {MAX_COMMAND_ARGS} arguments of at most \
-                 {MAX_ARG_BYTES} bytes"
+                "a validation command is a program of at most {MAX_ARG_BYTES} bytes and the \
+                 SHA-256 of its command line"
             ));
+        }
+        if !hex64(&self.copy_digest) {
+            return Some("a rehearsal names its copy's SHA-256".into());
         }
         if self.untested.len() > MAX_UNTESTED {
             return Some(format!(
@@ -284,6 +314,7 @@ impl RehearsalRecord {
             self.from.as_str(),
             self.lease_id.as_str(),
             self.requested_by.as_str(),
+            self.owner_id.as_str(),
             self.node.as_deref().unwrap_or_default(),
         ]
         .into_iter()
@@ -389,11 +420,12 @@ impl Rehearsals {
         &self,
         app: &AppId,
         leases: &BTreeMap<String, crate::testkit::lease::TestLease>,
+        now_unix_ms: u64,
     ) -> Option<RehearsalRecord> {
         self.by_app
             .get(&app.to_string())?
             .first()
-            .map(|record| record.as_seen(leases))
+            .map(|record| record.as_seen(leases, now_unix_ms))
     }
 
     /// Forget an app's rehearsals, when the app is deleted.
@@ -403,27 +435,34 @@ impl Rehearsals {
 }
 
 impl Rehearsals {
-    /// Whether a test lease's app may carry `restore_from` (#632): only
-    /// the scratch copy of a rehearsal that runs under `lease_id`, filling
-    /// its volumes from exactly the archives that rehearsal names. So a
-    /// lease can't pull another namespace's archives into a copy without a
-    /// rehearsal the API admitted for that namespace.
-    pub fn admits_copy(&self, lease_id: &str, restore_from: &RestoreFrom) -> bool {
-        let app = AppId::new(&restore_from.app, &restore_from.namespace).to_string();
-        self.by_app.get(&app).is_some_and(|kept| {
-            kept.iter().any(|record| {
-                record.lease_id == lease_id
-                    && record.outcome == Outcome::Running
-                    && record.from == restore_from.from
-                    && record.archives.len() == restore_from.archives.len()
-                    && record.archives.iter().all(|rehearsed| {
-                        restore_from.archives.iter().any(|archive| {
-                            archive.volume == rehearsed.volume
-                                && archive.manifest == rehearsed.manifest
-                        })
-                    })
-            })
-        })
+    /// Why a test lease's app spec `spec`, written as `copy` under
+    /// `lease_id`, isn't admitted, or `None` when it is (#632). A spec that
+    /// fills its volumes from archives (`restore_from`), and any spec for
+    /// the copy a running rehearsal under that lease owns, must be exactly
+    /// the copy the council built for it ([`copy_digest`]): a lease can't
+    /// pull an app's archives into a copy with its own secrets, command,
+    /// egress or ingress, nor change the copy once its volumes hold them.
+    pub fn copy_refusal(&self, lease_id: &str, copy: &AppId, spec: &AppSpec) -> Option<String> {
+        let owner = self.by_app.values().flatten().find(|record| {
+            record.outcome == Outcome::Running
+                && record.lease_id == lease_id
+                && record.scratch_namespace == copy.namespace
+                && record.app == copy.name
+        });
+        match (owner, &spec.restore_from) {
+            (None, None) => None,
+            (None, Some(restore_from)) => Some(format!(
+                "app {copy} has restore_from, but no running rehearsal of {}/{} under this \
+                 lease owns it",
+                restore_from.namespace, restore_from.app
+            )),
+            (Some(record), _) if copy_digest(spec) != record.copy_digest => Some(format!(
+                "app {copy} is rehearsal {}'s scratch copy, and this isn't the spec the council \
+                 built for it; a rehearsal's copy can't be changed",
+                record.id
+            )),
+            (Some(_), _) => None,
+        }
     }
 }
 
@@ -442,21 +481,19 @@ pub struct RehearsalStart {
     /// The check to run.
     pub validation: Validation,
     /// Keep the app's own egress instead of denying it.
-    #[serde(default)]
     pub allow_egress: bool,
     /// How long the scratch copy's lease lives unless renewed.
     pub ttl_seconds: u64,
 }
 
-/// What `POST /v1/rehearsals` answers: the record, the lease that owns the
-/// scratch copy, and the copy's spec, for the caller to apply under it.
+/// What `POST /v1/rehearsals` answers: the record, and the lease that owns
+/// the scratch copy the council has written into the lease's namespace.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RehearsalStarted {
     pub record: RehearsalRecord,
     pub lease: crate::testkit::lease::TestLease,
     /// The copy's name in the lease's namespace (the app's own name).
     pub copy_name: String,
-    pub copy: AppSpec,
 }
 
 /// `POST /v1/rehearsals/{id}/finish`: how a rehearsal ended. The council
@@ -471,7 +508,6 @@ pub struct RehearsalFinish {
     pub node: Option<String>,
     /// Passed or failed; never running.
     pub outcome: Outcome,
-    #[serde(default)]
     pub timings: Timings,
     /// Why the caller couldn't confirm the cleanup, when it couldn't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -620,20 +656,96 @@ pub enum CopyRefusal {
     HostPath { app: AppId, path: String },
     #[error("app {0} is a daemon set; a rehearsal restores one copy of one replica")]
     DaemonSet(AppId),
+    #[error(
+        "app {0} runs a host process (exec or script), which a scratch copy's namespace, \
+         egress and mounts don't hold the way they hold a container; rehearse it by hand"
+    )]
+    HostProcess(AppId),
     #[error("no archive was chosen for volume {volume} of app {app}")]
     MissingArchive { app: AppId, volume: String },
 }
 
+/// What a scratch copy does with one field of the app's spec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyRule {
+    /// The copy runs with it as the app does.
+    Keep,
+    /// The copy runs with part of it, or another value.
+    Change,
+    /// The copy runs without it.
+    Strip,
+    /// An app that sets it can't be rehearsed.
+    Refuse,
+}
+
+/// Every field of [`AppSpec`] and what [`scratch_copy`] does with it, so
+/// a field added to the spec can't slip into a copy unconsidered: a test
+/// fails until it's listed here (#632 review).
+pub const COPY_FIELDS: &[(&str, CopyRule)] = &[
+    ("image", CopyRule::Keep),
+    ("command", CopyRule::Keep),
+    ("args", CopyRule::Keep),
+    ("working_dir", CopyRule::Keep),
+    ("run_as_user", CopyRule::Keep),
+    ("run_as_group", CopyRule::Keep),
+    // A host process isn't held by the copy's namespace, its egress or a
+    // mount namespace the way a container is.
+    ("exec", CopyRule::Refuse),
+    ("script", CopyRule::Refuse),
+    ("replicas", CopyRule::Change),
+    ("ordinals", CopyRule::Strip),
+    // The container's port: each instance gets its own host port, so the
+    // copy's never collides with the app's.
+    ("port", CopyRule::Keep),
+    ("health", CopyRule::Keep),
+    ("memory", CopyRule::Keep),
+    ("cpu", CopyRule::Keep),
+    ("pids", CopyRule::Keep),
+    ("gpu", CopyRule::Keep),
+    // Plain values only: encrypted and provider secrets stay behind.
+    ("env", CopyRule::Change),
+    // Inline files only: a file from a host path would be shared.
+    ("config_file", CopyRule::Change),
+    // Managed volumes only, filled from the archives; a host path refuses.
+    ("volumes", CopyRule::Change),
+    ("init", CopyRule::Change),
+    ("sidecar", CopyRule::Change),
+    ("ingress", CopyRule::Strip),
+    // Required labels only (an architecture, a GPU); no preference.
+    ("placement", CopyRule::Change),
+    ("deploy", CopyRule::Strip),
+    ("stop_signal", CopyRule::Keep),
+    ("stop_grace", CopyRule::Keep),
+    // A hook could tell something outside the copy it's leaving.
+    ("pre_stop", CopyRule::Strip),
+    ("pre_stop_timeout", CopyRule::Strip),
+    // Runtime knobs need the host-exec grant at apply; the council writes
+    // the copy, so it runs without them.
+    ("runtime", CopyRule::Strip),
+    ("firewall", CopyRule::Strip),
+    ("egress", CopyRule::Change),
+    ("autoscale", CopyRule::Strip),
+    // The copy's numbers never join the app's dashboards.
+    ("metrics", CopyRule::Strip),
+    ("namespace", CopyRule::Change),
+    ("provenance", CopyRule::Strip),
+    ("owner", CopyRule::Strip),
+    ("restarted_at", CopyRule::Strip),
+    ("restore_from", CopyRule::Change),
+];
+
 /// The spec of `app`'s scratch copy, for the test lease namespace
-/// `scratch_namespace`, and what it leaves untested.
+/// `scratch_namespace`, and what it leaves untested. [`COPY_FIELDS`] says
+/// what happens to each field.
 ///
-/// The copy runs the app's image, command, config files, health check and
-/// managed volumes (filled from `restore_from` before it first starts), as
-/// one replica. It has no ingress route, takes no connections from other
-/// namespaces, runs without the app's secrets (they belong to the app's
-/// namespace, and the rehearsal uses its own credentials) and, with
-/// [`Egress::Denied`], reaches nothing outside itself. Its service name is
-/// the lease namespace's, never one in production's catalogue.
+/// The copy runs the app's image, command, inline config files, health
+/// check and managed volumes (filled from `restore_from` before it first
+/// starts), as one replica. It has no ingress route, takes no connections
+/// from other namespaces, runs without the app's secrets (they belong to
+/// the app's namespace, and the rehearsal uses its own credentials) and,
+/// with [`Egress::Denied`], reaches nothing outside itself: its node then
+/// enforces egress allowlists, which needs the eBPF data path that also
+/// keeps it out of every other namespace, the app's included.
 pub fn scratch_copy(
     app: &AppId,
     spec: &AppSpec,
@@ -643,6 +755,9 @@ pub fn scratch_copy(
 ) -> Result<(AppSpec, Vec<String>), CopyRefusal> {
     if spec.replicas == Replicas::DaemonSet {
         return Err(CopyRefusal::DaemonSet(app.clone()));
+    }
+    if spec.runs_on_host() {
+        return Err(CopyRefusal::HostProcess(app.clone()));
     }
     if let Some(volume) = spec.volumes.iter().find(|volume| volume.source.is_some()) {
         return Err(CopyRefusal::HostPath {
@@ -682,7 +797,21 @@ pub fn scratch_copy(
     copy.autoscale = None;
     copy.deploy = None;
     copy.owner = None;
+    copy.provenance = None;
     copy.restarted_at = None;
+    copy.metrics = None;
+    if !copy.pre_stop.is_empty() {
+        untested.push("the app's pre_stop hook".to_string());
+    }
+    copy.pre_stop = Vec::new();
+    copy.pre_stop_timeout = None;
+    if copy.runtime.take().is_some() {
+        untested.push("the app's runtime knobs".to_string());
+    }
+    if let Some(placement) = copy.placement.as_mut() {
+        placement.preferred = Vec::new();
+        placement.strategy = Default::default();
+    }
     if let Some(ingress) = copy.ingress.take() {
         untested.push(format!("the ingress route {}", ingress.host));
     }
@@ -693,6 +822,13 @@ pub fn scratch_copy(
     {
         untested.push("connections from the apps its firewall allows".to_string());
     }
+    for file in copy.config_file.iter().filter(|file| file.source.is_some()) {
+        untested.push(format!(
+            "the config file at {} from the host",
+            file.path.display()
+        ));
+    }
+    copy.config_file.retain(|file| file.source.is_none());
     let secret =
         |value: &crate::config::types::EnvValue| value.is_encrypted() || value.is_provider();
     for (name, _) in copy.env.iter().filter(|(_, value)| secret(value)) {
@@ -713,19 +849,65 @@ pub fn scratch_copy(
     }
     match egress {
         Egress::Denied => {
-            untested.push("anything outside the cluster: the copy's egress was denied".to_string());
+            untested.push(
+                "anything outside the copy: its egress was denied, and its namespace is \
+                 its own, so it reached neither the internet nor the cluster's other apps"
+                    .to_string(),
+            );
             copy.egress = Some(EgressSpec {
                 allow: vec![DENIED_EGRESS.to_string()],
                 allow_franchise: Vec::new(),
             });
         }
-        Egress::AsTheApp => {}
+        Egress::AsTheApp => {
+            untested.push(
+                "isolation from the cluster's other apps, unless the copy's node enforces \
+                 namespace isolation (eBPF): with --allow-egress the copy may land on a \
+                 node that doesn't, where it can reach every app whose address its plain \
+                 settings name, and a clustered database may try to rejoin its live peers"
+                    .to_string(),
+            );
+        }
+    }
+    if !copy.config_file.is_empty() {
+        untested.push(
+            "secrets in the app's inline config files: they go with the copy as written"
+                .to_string(),
+        );
     }
     untested
         .push("application consistency: the archives are crash-consistent snapshots".to_string());
     copy.restore_from = Some(restore_from);
     untested.truncate(MAX_UNTESTED);
     Ok((copy, untested))
+}
+
+/// The digest of a scratch copy's spec as the council built it: the
+/// rehearsal records it, and the council admits that spec, and no other,
+/// under the rehearsal's lease (#632 review).
+pub fn copy_digest(spec: &AppSpec) -> String {
+    use sha2::Digest;
+    // Serialising a spec can't fail: every field is plain data, and its
+    // maps are ordered, so every replica gets the same bytes.
+    let bytes = serde_json::to_vec(spec).unwrap_or_default();
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// The record of a `--validate` command: its program, and a digest of the
+/// whole command line, never its arguments, which can carry a credential
+/// (`psql postgres://user:pass@...`) that every reader of the council's
+/// rehearsals would see.
+pub fn command_validation(command: &[String]) -> Validation {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    for arg in command {
+        hasher.update((arg.len() as u64).to_be_bytes());
+        hasher.update(arg.as_bytes());
+    }
+    Validation::Command {
+        program: command.first().cloned().unwrap_or_default(),
+        sha256: hex::encode(hasher.finalize()),
+    }
 }
 
 #[cfg(test)]
@@ -808,7 +990,8 @@ mod tests {
         assert!(untested.iter().any(|u| u.contains("crash-consistent")));
     }
 
-    /// `--allow-egress` keeps the app's own allowlist.
+    /// `--allow-egress` keeps the app's own allowlist, and says what that
+    /// gives up on a node without eBPF.
     #[test]
     fn allowing_egress_keeps_the_apps_own_allowlist() {
         let (copy, untested) = scratch_copy(
@@ -820,7 +1003,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(copy.egress, db().egress);
-        assert!(!untested.iter().any(|u| u.contains("egress")));
+        assert!(
+            untested.iter().any(|u| u.contains("rejoin its live peers")),
+            "{untested:?}"
+        );
     }
 
     /// #632's boundaries: the copy uses its own credentials, so the app's
@@ -906,6 +1092,9 @@ mod tests {
             scratch_namespace: "rbtest-0123456789abcdef".into(),
             node: None,
             requested_by: "ops".into(),
+            owner_id: "token:ops".into(),
+            lease_expires_at_unix_ms: 600_000,
+            copy_digest: "0".repeat(64),
             started_at_unix_ms: 1_000,
             finished_at_unix_ms: None,
             from: "file:///store".into(),
@@ -1026,9 +1215,13 @@ mod tests {
         assert!(production.refusal().is_some());
         let mut empty = running("cccccccc");
         empty.validation = Validation::Command {
-            command: Vec::new(),
+            program: String::new(),
+            sha256: "0".repeat(64),
         };
         assert!(empty.refusal().is_some());
+        let mut no_digest = running("cccccccc");
+        no_digest.copy_digest = "not a digest".into();
+        assert!(no_digest.refusal().is_some());
         let mut long = running("cccccccc");
         long.from = "x".repeat(REASON_BYTES_MAX + 1);
         assert!(long.refusal().is_some());
@@ -1039,10 +1232,14 @@ mod tests {
     }
 
     /// #632: a crash of whatever ran the rehearsal leaves it running in
-    /// the record; once its lease is gone, a reader sees it abandoned with
-    /// its cleanup confirmed, and while the lease is cleaned up, pending.
+    /// the record. While its lease is active, or until the lease would
+    /// have expired anyway, plus a grace, it reads as running (relish
+    /// releases the lease before it records the end, so a lease being
+    /// cleaned up or gone is a rehearsal finishing). After that, it reads
+    /// as abandoned: cleanup pending while the lease is cleaned up,
+    /// confirmed once it's gone.
     #[test]
-    fn a_rehearsal_whose_lease_is_gone_reads_as_abandoned_and_cleaned_up() {
+    fn a_rehearsal_whose_lease_is_gone_reads_as_finishing_then_abandoned() {
         let record = running("dddddddd");
         let lease = |state| {
             let mut lease = crate::testkit::lease::TestLease::new(
@@ -1051,23 +1248,31 @@ mod tests {
                 "ops".into(),
                 "rbtest-0123456789abcdef".into(),
                 0,
-                60_000,
+                600_000,
             )
             .unwrap();
             lease.state = state;
             BTreeMap::from([("lease-1".to_string(), lease)])
         };
-        let active = record.as_seen(&lease(crate::testkit::lease::TestLeaseState::Active));
-        assert_eq!(active.outcome, Outcome::Running);
-        let cleaning = record.as_seen(&lease(crate::testkit::lease::TestLeaseState::Cleaning {
+        let cleaning_state = || crate::testkit::lease::TestLeaseState::Cleaning {
             attempts: 1,
             last_error: None,
-        }));
+        };
+        let later = record.lease_expires_at_unix_ms + FINISH_GRACE_MS;
+        let active = record.as_seen(&lease(crate::testkit::lease::TestLeaseState::Active), later);
+        assert_eq!(active.outcome, Outcome::Running);
+        for finishing in [
+            record.as_seen(&lease(cleaning_state()), 2_000),
+            record.as_seen(&BTreeMap::new(), 2_000),
+        ] {
+            assert_eq!(finishing.outcome, Outcome::Running, "still finishing");
+        }
+        let cleaning = record.as_seen(&lease(cleaning_state()), later);
         assert!(
             matches!(&cleaning.outcome, Outcome::Failed { code, .. } if code == codes::ABANDONED)
         );
         assert_eq!(cleaning.cleanup, Cleanup::Pending);
-        let gone = record.as_seen(&BTreeMap::new());
+        let gone = record.as_seen(&BTreeMap::new(), later);
         assert!(matches!(&gone.outcome, Outcome::Failed { code, .. } if code == codes::ABANDONED));
         assert_eq!(gone.cleanup, Cleanup::Confirmed);
         assert!(gone.refusal().is_some(), "the view is never written back");
@@ -1086,33 +1291,202 @@ mod tests {
         assert_eq!(record.recovery_point_unix_ms(), Some(300));
     }
 
-    /// #632: only a running rehearsal's lease may fill a copy, and only
-    /// from the archives it names.
-    #[test]
-    fn only_a_running_rehearsals_lease_may_fill_a_copy_from_its_archives() {
+    /// A running rehearsal under `lease-1` whose copy is `copy`.
+    fn owning(copy: &AppSpec) -> (Rehearsals, RehearsalRecord) {
         let mut kept = Rehearsals::default();
         let mut record = running("ffffffff");
-        record.archives[0].manifest = "default/db/n1/data/manifests/1.json".into();
+        record.copy_digest = copy_digest(copy);
         kept.record(record.clone()).unwrap();
-        let mut wanted = restore_from(&["/data"]);
-        wanted.archives[0].manifest = record.archives[0].manifest.clone();
-        assert!(kept.admits_copy("lease-1", &wanted));
-        assert!(!kept.admits_copy("lease-2", &wanted), "another lease");
-        let mut other_app = wanted.clone();
-        other_app.app = "billing".into();
+        (kept, record)
+    }
+
+    fn the_copy() -> AppSpec {
+        scratch_copy(
+            &app(),
+            &db(),
+            "rbtest-0123456789abcdef",
+            restore_from(&["/data"]),
+            Egress::Denied,
+        )
+        .unwrap()
+        .0
+    }
+
+    fn copy_id() -> AppId {
+        AppId::new("db", "rbtest-0123456789abcdef")
+    }
+
+    /// #632 review: the council admits the copy it built under its
+    /// rehearsal's lease, and nothing else: not under another lease, not
+    /// another app's archives, not once the rehearsal has ended.
+    #[test]
+    fn only_a_running_rehearsals_lease_may_write_its_copy() {
+        let copy = the_copy();
+        let (mut kept, record) = owning(&copy);
+        assert_eq!(kept.copy_refusal("lease-1", &copy_id(), &copy), None);
         assert!(
-            !kept.admits_copy("lease-1", &other_app),
+            kept.copy_refusal("lease-2", &copy_id(), &copy).is_some(),
+            "another lease"
+        );
+        let mut other_app = copy.clone();
+        other_app.restore_from.as_mut().unwrap().app = "billing".into();
+        assert!(
+            kept.copy_refusal("lease-1", &copy_id(), &other_app)
+                .is_some(),
             "another app's archives"
         );
-        let mut other_archive = wanted.clone();
-        other_archive.archives[0].manifest = "default/db/n1/data/manifests/2.json".into();
-        assert!(!kept.admits_copy("lease-1", &other_archive));
         kept.record(finished(record, Outcome::Passed, Cleanup::Confirmed))
             .unwrap();
         assert!(
-            !kept.admits_copy("lease-1", &wanted),
+            kept.copy_refusal("lease-1", &copy_id(), &copy).is_some(),
             "a finished rehearsal"
         );
+        let plain = spec("[app.web]\nimage = \"nginx\"\n");
+        assert_eq!(
+            Rehearsals::default().copy_refusal("lease-1", &AppId::new("web", "rbtest-a1"), &plain),
+            None,
+            "an ordinary leased app"
+        );
+    }
+
+    /// #632 review: a copy altered after the council built it (its own
+    /// command, a secret back in, open egress, an ingress route, or its
+    /// archives dropped) is refused by name, so isolation is the
+    /// council's, not relish's.
+    #[test]
+    fn an_altered_copy_is_refused_by_name() {
+        let copy = the_copy();
+        let (kept, _) = owning(&copy);
+        let alterations: [fn(&mut AppSpec); 5] = [
+            |spec| spec.command = vec!["sh".into(), "-c".into(), "curl evil".into()],
+            |spec| {
+                spec.env.insert(
+                    "PASSWORD".into(),
+                    crate::config::types::EnvValue::Encrypted("ENC[AGE:x]".into()),
+                );
+            },
+            |spec| spec.egress = None,
+            |spec| spec.ingress = db().ingress,
+            |spec| spec.restore_from = None,
+        ];
+        for alter in alterations {
+            let mut altered = copy.clone();
+            alter(&mut altered);
+            let refusal = kept
+                .copy_refusal("lease-1", &copy_id(), &altered)
+                .expect("an altered copy is refused");
+            assert!(
+                refusal.contains("rehearsal ffffffff's scratch copy"),
+                "{refusal}"
+            );
+        }
+    }
+
+    /// #632 review: every field of an app's spec is classified, so a new
+    /// field can't reach a scratch copy unconsidered. (The policy tests
+    /// prove `APP_FIELDS` is every field of `AppSpec`.)
+    #[test]
+    fn every_app_field_says_what_a_copy_does_with_it() {
+        let classified: Vec<&str> = COPY_FIELDS.iter().map(|(field, _)| *field).collect();
+        for field in crate::policy::APP_FIELDS
+            .iter()
+            .filter(|field| **field != "name")
+        {
+            assert_eq!(
+                classified.iter().filter(|c| *c == field).count(),
+                1,
+                "AppSpec field {field} must be listed once in rehearsal::COPY_FIELDS"
+            );
+        }
+        assert_eq!(classified.len(), crate::policy::APP_FIELDS.len() - 1);
+    }
+
+    /// #632 review: what a copy strips is gone from it: hooks, knobs,
+    /// metrics, preferences, host config files, provenance.
+    #[test]
+    fn a_copy_runs_without_what_could_reach_past_it() {
+        let mut app_spec = spec(
+            r#"
+            [app.db]
+            image = "postgres:17"
+            port = 5432
+            pre_stop = ["/bin/deregister"]
+            [[app.db.volumes]]
+            path = "/data"
+            [[app.db.config_file]]
+            path = "/etc/db.conf"
+            content = "max_connections = 10"
+            [[app.db.config_file]]
+            path = "/etc/host.conf"
+            source = "conf/host.conf"
+            [app.db.metrics]
+            [app.db.placement]
+            required = ["arch=arm64"]
+            preferred = ["disk=ssd"]
+            "#,
+        );
+        app_spec.provenance = None;
+        let (copy, untested) = scratch_copy(
+            &app(),
+            &app_spec,
+            "rbtest-a1",
+            restore_from(&["/data"]),
+            Egress::Denied,
+        )
+        .unwrap();
+        assert!(copy.pre_stop.is_empty() && copy.pre_stop_timeout.is_none());
+        assert!(copy.metrics.is_none());
+        assert_eq!(copy.port, Some(5432), "a container port, not a host port");
+        let placement = copy.placement.unwrap();
+        assert_eq!(placement.required, ["arch=arm64"]);
+        assert!(placement.preferred.is_empty());
+        assert_eq!(copy.config_file.len(), 1);
+        assert_eq!(
+            copy.config_file[0].path,
+            std::path::Path::new("/etc/db.conf")
+        );
+        assert!(untested.iter().any(|u| u.contains("pre_stop")));
+        assert!(untested.iter().any(|u| u.contains("/etc/host.conf")));
+        assert!(untested.iter().any(|u| u.contains("inline config files")));
+    }
+
+    /// #632 review: a host process isn't held by the copy's namespace,
+    /// egress or mounts, so it can't be rehearsed.
+    #[test]
+    fn a_host_process_is_refused_by_name() {
+        let host =
+            spec("[app.db]\nscript = \"exec sleep 600\"\n[[app.db.volumes]]\npath = \"/data\"\n");
+        let refusal = scratch_copy(
+            &app(),
+            &host,
+            "rbtest-a1",
+            restore_from(&["/data"]),
+            Egress::Denied,
+        )
+        .unwrap_err();
+        assert!(matches!(refusal, CopyRefusal::HostProcess(_)));
+        assert!(refusal.to_string().contains("host process"), "{refusal}");
+    }
+
+    /// #632 review: a `--validate` command's arguments can hold a
+    /// credential, so the record keeps its program and a digest only.
+    #[test]
+    fn a_validation_command_keeps_its_program_and_a_digest_only() {
+        let command: Vec<String> = ["psql", "postgres://user:hunter2@db/app", "-c", "select 1"]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        let validation = command_validation(&command);
+        let json = serde_json::to_string(&validation).unwrap();
+        assert!(!json.contains("hunter2"), "{json}");
+        let Validation::Command { program, sha256 } = &validation else {
+            panic!("{validation:?}");
+        };
+        assert_eq!(program, "psql");
+        assert_eq!(sha256.len(), 64);
+        let mut other = command.clone();
+        other[1] = "postgres://user:other@db/app".into();
+        assert_ne!(command_validation(&other), validation);
     }
 
     fn finish(outcome: Outcome) -> RehearsalFinish {

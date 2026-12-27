@@ -507,12 +507,22 @@ removes every volume, and only then forgets the lease. "The lease is gone"
 already means "everything it owned is confirmed gone". That's exactly the
 cleanup evidence #632 asks for, and we didn't have to build it.
 
-So a rehearsal is three requests. `POST /v1/rehearsals` asks the leader to
-start one: it checks that the caller may deploy the app, builds the scratch
-copy's spec from the app's spec in desired state, creates a lease for it and
-records the rehearsal as running. `relish` applies the copy under the lease,
-like any `relish test` case applies its apps. And `POST
-/v1/rehearsals/{id}/finish` records how it went once the lease is released.
+So a rehearsal is two requests and a wait. `POST /v1/rehearsals` asks the
+leader to start one: it checks that the caller may deploy the app, builds
+the scratch copy's spec from the app's spec in desired state, creates a
+lease for it, records the rehearsal as running and writes the copy into the
+lease's namespace. `relish` waits for the copy, runs the check and releases
+the lease, and `POST /v1/rehearsals/{id}/finish` records how it went.
+
+Our first version had `relish` apply the copy, like any `relish test` case
+applies its apps. The review caught what that meant: isolation was
+`relish`'s promise, not the council's. A client could apply the copy with
+its own command, its secrets back in and its egress open, and still get the
+archives unpacked into it. So now the council writes the copy itself, and
+the rehearsal's record keeps a SHA-256 of the spec it wrote
+(`copy_digest`, over the spec's JSON, which is the same bytes on every
+replica because every map in a spec is a `BTreeMap`). Any later write of
+that app under the lease has to match it.
 
 The copy is the app with everything that could reach production taken out.
 `scratch_copy` in `src/rehearsal/mod.rs` is a pure function, so its tests
@@ -546,7 +556,17 @@ egress allowlist holds one entry, `127.0.0.1:9`, the copy's own loopback:
 Reliaburger has no "deny everything" allowlist, but an allowlist that names
 only yourself is one. (The node's DNS responder stays reachable, as it does
 for every allowlist, so the app can still resolve names. It just can't
-connect to what they point at.)
+connect to what they point at.) An allowlist only runs on a node with the
+eBPF data path, and that same data path keeps every namespace from every
+other, so the copy can't reach the live app's database or queue inside the
+cluster either. `--allow-egress` gives that up on nodes without eBPF, and the
+report says so.
+
+The `--validate` command gets the same suspicion. A check like `psql
+postgres://user:password@db/app` carries a credential, and the council's
+rehearsals are readable by every token that may read the app. So the record
+keeps the program and a SHA-256 of the command line, and the command itself
+never leaves `relish`.
 
 ### Filling a volume that the lease owns
 
@@ -561,9 +581,16 @@ starting the container.
 and that field is dangerous: on an ordinary app it would mean "fill my volume
 from this archive", which is a restore without any of restore's safety. The
 council refuses it on any app outside a test lease. Inside one it accepts it
-only for the copy of a rehearsal that's running under *that* lease and names
-*those* archives (`Rehearsals::admits_copy`), so a lease can't be used to pull
-another namespace's data into a copy its owner controls.
+only for the copy a rehearsal running under *that* lease owns, byte for byte
+the copy the council built (`Rehearsals::copy_refusal`), so a lease can't be
+used to pull another namespace's data into a copy its owner controls.
+
+Which fields does a copy keep? Every field of `AppSpec` is listed in
+`rehearsal::COPY_FIELDS` with what the copy does with it (keep, change,
+strip, or refuse the rehearsal), and a test fails when a field isn't
+listed. That's the only way to be sure the next field someone adds to a spec
+(a standby, say) gets thought about before it reaches a scratch copy, rather
+than copied over because `spec.clone()` copies everything.
 
 Unpacking uses the reader from group 1 (`restore_into_staging`), so every
 check and every failure code is the restore's: `wrong_key`, `corrupted`,

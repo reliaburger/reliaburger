@@ -2011,8 +2011,9 @@ async fn a_rehearsal_restores_an_archive_into_a_scratch_copy_and_removes_it() {
     assert_eq!(listed[0].id, failed.id, "newest first");
 
     // Whatever ran a rehearsal dies after the council started it: nobody
-    // finishes it, its short lease expires and is cleaned up, and it then
-    // reads as abandoned with its cleanup confirmed.
+    // finishes it, its short lease expires and is cleaned up, and once the
+    // finishing grace has passed it reads as abandoned with its cleanup
+    // confirmed.
     let started = n1
         .client
         .rehearsal_start(&reliaburger::rehearsal::RehearsalStart {
@@ -2027,7 +2028,7 @@ async fn a_rehearsal_restores_an_archive_into_a_scratch_copy_and_removes_it() {
         })
         .await
         .expect("the rehearsal started");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     let abandoned = loop {
         let seen = n1.client.rehearsals().await.ok().and_then(|listing| {
             listing

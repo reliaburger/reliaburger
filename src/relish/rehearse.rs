@@ -222,20 +222,19 @@ pub async fn rehearse(
         from: options.from.clone(),
         archives,
         validation: match &options.validate {
-            Some(command) => Validation::Command {
-                command: command.clone(),
-            },
+            Some(command) => crate::rehearsal::command_validation(command),
             None => Validation::Health,
         },
         allow_egress: options.allow_egress,
         ttl_seconds: (options.timeout + LEASE_MARGIN).as_secs().min(3_600),
     };
+    let asked = Instant::now();
     let started = client.rehearsal_start(&start).await?;
     let lease_id = started.lease.lease_id.clone();
     let scratch = started.record.scratch_namespace.clone();
 
     let ran = tokio::select! {
-        ran = run_copy(client, options, &started) => ran,
+        ran = run_copy(client, options, &started, asked) => ran,
         _ = tokio::signal::ctrl_c() => Ran {
             outcome: failed(codes::CANCELLED, "interrupted before it finished"),
             node: None,
@@ -267,31 +266,17 @@ fn elapsed_ms(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Apply the copy, wait for it, and run its check.
+/// Wait for the copy the council wrote, then run its check. `asked` is
+/// when the rehearsal was asked for.
 async fn run_copy(
     client: &BunClient,
     options: &RehearseOptions,
     started: &crate::rehearsal::RehearsalStarted,
+    asked: Instant,
 ) -> Ran {
     let mut timings = Timings::default();
     let scratch = &started.record.scratch_namespace;
     let copy = &started.copy_name;
-    let mut config = crate::config::Config::default();
-    config.app.insert(copy.clone(), started.copy.clone());
-    let asked = Instant::now();
-    if let Err(error) = client
-        .apply_with_lease(&config, &started.lease.lease_id)
-        .await
-    {
-        return Ran {
-            outcome: failed(
-                codes::START_FAILED,
-                format!("applying the copy failed: {error}"),
-            ),
-            node: None,
-            timings,
-        };
-    }
     let deadline = asked + options.timeout;
     let mut restored: Option<Instant> = None;
     let mut unschedulable_since: Option<Instant> = None;
@@ -385,9 +370,11 @@ async fn run_copy(
     };
 
     let checked = Instant::now();
-    let outcome = match &started.record.validation {
-        Validation::Health => Outcome::Passed,
-        Validation::Command { command } => {
+    // The record keeps only the program and a digest; the command itself
+    // is this process's own.
+    let outcome = match &options.validate {
+        None => Outcome::Passed,
+        Some(command) => {
             let remaining = deadline
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_secs(30));
@@ -490,7 +477,12 @@ impl std::fmt::Display for Report {
         }
         let check = match &record.validation {
             Validation::Health => "the copy runs and passes its health check".to_string(),
-            Validation::Command { command } => command.join(" "),
+            Validation::Command { program, sha256 } => {
+                format!(
+                    "{program} ... (command line sha256:{})",
+                    &sha256[..12.min(sha256.len())]
+                )
+            }
         };
         writeln!(f, "  Check:     {check}")?;
         writeln!(

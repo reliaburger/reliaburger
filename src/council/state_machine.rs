@@ -3258,18 +3258,11 @@ impl StateMachineInner {
                         reason: "app namespace does not match its lease".to_string(),
                     });
                 }
-                // A copy filled from archives belongs to a rehearsal the
-                // API admitted for the archives' app (#632).
-                if let Some(restore_from) = &spec.restore_from
-                    && !self.state.rehearsals.admits_copy(lease_id, restore_from)
-                {
-                    return Some(CouncilResponse::Refused {
-                        reason: format!(
-                            "app {app_id} has restore_from, but no running rehearsal of {}/{} \
-                             under this lease names those archives",
-                            restore_from.namespace, restore_from.app
-                        ),
-                    });
+                // A copy filled from archives is exactly the one the
+                // council built for a running rehearsal under this lease
+                // (#632).
+                if let Some(reason) = self.state.rehearsals.copy_refusal(lease_id, app_id, spec) {
+                    return Some(CouncilResponse::Refused { reason });
                 }
                 if let Err(error) = crate::testkit::lease::authorise_image_references(
                     spec.image_references(),
@@ -4357,6 +4350,27 @@ impl StateMachineInner {
                 return Err(format!(
                     "rehearsal {} names no live test lease for {}",
                     record.id, record.scratch_namespace
+                ));
+            }
+            // One at a time per app: a second copy would double the load on
+            // the same archives for nothing. One whose lease is gone was
+            // abandoned and doesn't count.
+            let leases = &self.state.test_leases;
+            if let Some(other) = self
+                .state
+                .rehearsals
+                .by_app
+                .get(&app.to_string())
+                .into_iter()
+                .flatten()
+                .find(|other| {
+                    other.outcome == crate::rehearsal::Outcome::Running
+                        && leases.contains_key(&other.lease_id)
+                })
+            {
+                return Err(format!(
+                    "app {app} is already being rehearsed (rehearsal {}); wait for it to end",
+                    other.id
                 ));
             }
         }
@@ -13779,6 +13793,9 @@ mod tests {
             scratch_namespace: format!("rbtest-{lease}"),
             node: None,
             requested_by: "ci".into(),
+            owner_id: "token:ci".into(),
+            lease_expires_at_unix_ms: 100,
+            copy_digest: crate::rehearsal::copy_digest(&copy_spec()),
             started_at_unix_ms: 20,
             finished_at_unix_ms: None,
             from: "file:///store".into(),
@@ -13876,6 +13893,26 @@ mod tests {
         assert!(
             inner.apply_request(&copy()).is_none(),
             "the rehearsal's copy"
+        );
+        let mut altered = copy_spec();
+        altered.command = vec!["sh".into()];
+        let refused = inner.apply_request(&RaftRequest::TestLeaseAppSpec {
+            lease_id: "run1".into(),
+            observed_at_unix_ms: 20,
+            app_id: AppId::new("db", "rbtest-run1"),
+            spec: Box::new(altered),
+        });
+        assert!(
+            matches!(&refused, Some(CouncilResponse::Refused { reason }) if reason.contains("scratch copy")),
+            "an altered copy: {refused:?}"
+        );
+        inner.apply_request(&RaftRequest::TestLeaseCreate(test_lease("run3", 100)));
+        let mut second = rehearsal_record("run3");
+        second.id = "0e0e0e0e".into();
+        let twice = inner.apply_request(&RaftRequest::Rehearsal(Box::new(second)));
+        assert!(
+            matches!(&twice, Some(CouncilResponse::Refused { reason }) if reason.contains("already being rehearsed")),
+            "a second running rehearsal of one app: {twice:?}"
         );
         let mut ended = rehearsal_record("run1");
         ended.outcome = crate::rehearsal::Outcome::Passed;
