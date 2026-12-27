@@ -1497,16 +1497,26 @@ relish council recovery-identity --root-backup root-ca-backup.age \
 It asks for the backup's passphrase (or takes `--passphrase-file`, or
 `--identity` for a backup sealed to an age key), and never talks to a
 cluster. The file it writes is a certificate the root signed for one node,
-and its key, valid for 24 hours (`--ttl`, up to `7d`). It isn't a node
-identity: no running cluster accepts it, because only the Node CA signs
-nodes, and the only command that takes it is `relish council recover
---recovery-identity`. Recovery checks the restored cluster's root signed it,
+valid for an hour (`--ttl`, up to `7d`), and nothing else: no private key, so
+nothing can use it for TLS, and a key usage no TLS client or server accepts.
+It isn't a node identity either. The only command that takes it is `relish
+council recover --recovery-identity`, which checks the restored cluster's
+root signed it and that it hasn't expired by the recovering machine's clock,
 gives the machine a node certificate from the restored Node CA with a key
-made on the machine, revokes the recovery identity so it can't be used again,
-revokes the certificate any old machine of the same name held, and records
-the use in the node's audit log as `council.recovery-identity-used`, which
-`relish audit` and `relish timeline` show. Treat the file like a key while it
-lives, and delete it once the machine has recovered.
+made on the machine, and revokes two certificates in the recovered council:
+the recovery identity, and whatever certificate an old machine of the same
+name held. It writes the use into that node's audit log as
+`council.recovery-identity-used`, which `relish audit` and `relish timeline`
+show while you ask that node; the audit record stays on that machine, and
+what the council replicates is the revocation.
+
+Be clear about what that buys you. It's a record of your consent, not a
+lock: anyone who holds a council backup and the master key can issue node
+certificates without a recovery identity, so those two are what you guard.
+"Revoked" means the recovered council won't take the same file again; a
+council restored from an older backup, from before the revocation, would
+take it again until it expires. That's why it lasts an hour by default.
+Delete it once the machine has recovered.
 
 Losing every node loses what changed after the newest backup and the newest
 archive. The council comes back as the newest backup has it, and each volume
@@ -1544,7 +1554,9 @@ nodes were `node-01`, `node-02` and `node-03`.
    rm recovery-node-01.pem
    ```
 
-   The old voters don't answer, so it doesn't need `--force`.
+   The old voters don't answer, so it doesn't need `--force`. Once the
+   cluster is up, decommission the old names that aren't coming back
+   (step 7), so nothing waits for them and they can't be enrolled again.
 
 4. Start Bun on it. It comes up as a one-voter council on a new recovery
    epoch, with the old apps, tokens and join tokens. Your old administrator

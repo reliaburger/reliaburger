@@ -1623,9 +1623,12 @@ enum CouncilCommand {
         force: bool,
         /// A recovery identity from `relish council recovery-identity`, for
         /// a new machine with no node identity. Recovery checks this
-        /// cluster's root signed it, issues the machine a node certificate
-        /// from the restored Node CA, revokes the identity so it can't be
-        /// used again, and records the use in the node's audit log.
+        /// cluster's root signed it and that it hasn't expired (by this
+        /// machine's clock), issues the machine a node certificate from the
+        /// restored Node CA, revokes the recovery identity in the recovered
+        /// council so it won't take it again, and records the use in this
+        /// node's audit log. A council restored from an older backup could
+        /// still take it until it expires.
         #[arg(long, requires = "master_key")]
         recovery_identity: Option<std::path::PathBuf>,
         /// Where to write the node identity `--recovery-identity` issues:
@@ -1639,10 +1642,14 @@ enum CouncilCommand {
     /// For a cluster that lost every machine: a new machine has no node
     /// identity, and no member is left to issue one. Run this on your own
     /// machine, where the root backup lives; it never contacts a cluster.
-    /// It writes a short-lived certificate and key, signed by the root, that
-    /// names one node. Copy it to the first new machine and pass it to
-    /// `relish council recover --recovery-identity`. No running cluster
-    /// accepts it as a node: only recovery does.
+    /// It writes a short-lived certificate, signed by the root, that names
+    /// one node and carries no private key, so nothing can use it for TLS.
+    /// Copy it to the first new machine and pass it to `relish council
+    /// recover --recovery-identity`, the only command that accepts it.
+    ///
+    /// It's the operator's signed consent to a recovery, not a lock:
+    /// whoever holds a council backup and the master key can issue node
+    /// certificates without it.
     RecoveryIdentity {
         /// The sealed root backup `relish init` or `relish ca backup` wrote.
         #[arg(long)]
@@ -1653,9 +1660,11 @@ enum CouncilCommand {
         /// Where to write the recovery identity (owner-only; must not exist).
         #[arg(long)]
         out: PathBuf,
-        /// How long it stays usable: an integer followed by m, h or d
-        /// (1m to 7d).
-        #[arg(long, default_value = "24h", value_parser = parse_recovery_identity_ttl)]
+        /// How long it stays usable, by the recovering machine's clock: an
+        /// integer followed by m, h or d (1m to 7d). An hour by default,
+        /// because a council restored from a backup older than its use would
+        /// still take it until then.
+        #[arg(long, default_value = "1h", value_parser = parse_recovery_identity_ttl)]
         ttl: u64,
         /// Read the backup's passphrase from the first line of this file
         /// instead of asking.

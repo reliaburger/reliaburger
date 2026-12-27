@@ -2179,7 +2179,8 @@ async fn install_recovered_identity(
         |e| {
             RelishError::Recovery(format!(
                 "the council was recovered, but the node identity couldn't be written to {}: \
-                 {e}. Remove that directory and run the recovery again",
+                 {e}. The recovered state already records this recovery identity as used: \
+                 remove that directory, mint a new recovery identity and run the recovery again",
                 prepared.identity_dir.display()
             ))
         },
@@ -2232,6 +2233,8 @@ async fn install_recovered_identity(
             identity.node_id, claim.epoch, recovery.serial
         ),
     };
+    // The audit log is this node's own: the record stays on this machine.
+    // What the council replicates is the CRL entry `exchange` added.
     // No bound: this log may belong to a survivor whose `[storage]
     // audit_max_bytes` is larger than the default, and opening it with a
     // smaller bound would trim its history. Bun applies its own on start.

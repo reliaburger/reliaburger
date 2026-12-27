@@ -1920,6 +1920,14 @@ impl StateMachineInner {
                         .to_string(),
                     });
                 }
+                // Checked before the token is spent, so a refusal keeps it.
+                if self.state.security_state.next_serial
+                    >= crate::sesame::types::ORDINARY_SERIAL_LIMIT
+                {
+                    return Some(CouncilResponse::Refused {
+                        reason: crate::sesame::types::SerialSpaceExhausted.to_string(),
+                    });
+                }
                 let Some(token) = self
                     .state
                     .security_state
@@ -1932,8 +1940,14 @@ impl StateMachineInner {
                     });
                 };
                 token.consumed = true;
-                let serial = self.state.security_state.next_serial;
-                self.state.security_state.next_serial += 1;
+                let serial = match self.state.security_state.next_serial() {
+                    Ok(serial) => serial.0,
+                    Err(exhausted) => {
+                        return Some(CouncilResponse::Refused {
+                            reason: exhausted.to_string(),
+                        });
+                    }
+                };
                 crate::sesame::ca_rotation::record_node_leaf(
                     &mut self.state.security_state,
                     &node_id,
@@ -2048,9 +2062,12 @@ impl StateMachineInner {
             }
             RaftRequest::AllocateSerial => {
                 // Return the pre-increment value as this entry's serial.
-                let serial = self.state.security_state.next_serial;
-                self.state.security_state.next_serial += 1;
-                return Some(CouncilResponse::SerialAllocated { serial });
+                return Some(match self.state.security_state.next_serial() {
+                    Ok(serial) => CouncilResponse::SerialAllocated { serial: serial.0 },
+                    Err(exhausted) => CouncilResponse::Refused {
+                        reason: exhausted.to_string(),
+                    },
+                });
             }
             RaftRequest::RotateSecretKey {
                 scope,
@@ -3637,8 +3654,14 @@ impl StateMachineInner {
                         .to_string(),
                     });
                 }
-                let serial = self.state.security_state.next_serial;
-                self.state.security_state.next_serial += 1;
+                let serial = match self.state.security_state.next_serial() {
+                    Ok(serial) => serial.0,
+                    Err(exhausted) => {
+                        return Some(CouncilResponse::Refused {
+                            reason: exhausted.to_string(),
+                        });
+                    }
+                };
                 crate::sesame::ca_rotation::record_node_leaf(
                     &mut self.state.security_state,
                     node_id,
@@ -9792,6 +9815,45 @@ mod tests {
         let tokens = &inner.state.security_state.join_tokens;
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0].token_hash, [0xBB; 32]);
+    }
+
+    /// Recovery identities take their serials from `[2^62, 2^63)` (#3308),
+    /// so the council refuses to hand out a serial there: a CRL entry that
+    /// records a spent recovery identity can never revoke a real leaf.
+    #[test]
+    fn serial_allocation_stops_below_the_recovery_serial_range() {
+        let mut inner = StateMachineInner::default();
+        inner.state.security_state.next_serial = 1 << 62;
+        assert!(matches!(
+            inner.apply_request(&RaftRequest::AllocateSerial),
+            Some(CouncilResponse::Refused { .. })
+        ));
+        assert!(matches!(
+            inner.apply_request(&RaftRequest::AllocateNodeSerial {
+                node_id: "node-01".into()
+            }),
+            Some(CouncilResponse::Refused { .. })
+        ));
+        inner.apply_request(&RaftRequest::CreateJoinToken(
+            crate::sesame::types::JoinToken {
+                token_hash: [0xAB; 32],
+                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
+                consumed: false,
+                attestation_mode: crate::sesame::types::AttestationMode::None,
+                node_id: "node-02".to_string(),
+            },
+        ));
+        assert!(matches!(
+            inner.apply_request(&RaftRequest::ConsumeJoinTokenForIssue {
+                token_hash: [0xAB; 32],
+            }),
+            Some(CouncilResponse::Refused { .. })
+        ));
+        assert!(
+            !inner.state.security_state.join_tokens[0].consumed,
+            "a refused join keeps its token"
+        );
+        assert_eq!(inner.state.security_state.next_serial, 1 << 62);
     }
 
     #[test]

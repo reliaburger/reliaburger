@@ -6,11 +6,18 @@
 //! operator still holds two things no node does: the root CA backup and its
 //! secret. `relish council recovery-identity` opens the backup on the
 //! operator's own machine and signs a *recovery identity* with the root key:
-//! a short-lived certificate and key naming one node. The root backup never
-//! goes near a node.
+//! a short-lived certificate naming one node. The root backup never goes
+//! near a node.
 //!
 //! A recovery identity is deliberately not a node identity:
 //!
+//! - It's a signed voucher, not a credential: the certificate is signed over
+//!   a throwaway public key whose private half is dropped at once, so nobody
+//!   can complete a TLS handshake with it.
+//! - Its only extended key usage is a private OID ([`RECOVERY_EKU_OID`]), so
+//!   a verifier that checks key usage (rustls and webpki do) refuses it for
+//!   server and client auth, even one that anchors on the root, as a
+//!   workload trusting its `ca.pem` does.
 //! - The root signs it directly. Every node verifier anchors on the Node CAs
 //!   (PKI2), so no member of any cluster accepts it on its internal
 //!   transports, and `identity_store` refuses it as a node's identity.
@@ -24,15 +31,21 @@
 //! --recovery-identity`, which [`exchange`]s it, offline, for an ordinary
 //! node leaf from the Node CA in the restored state: it checks the root in
 //! that state signed it, refuses it once the state records it as used, and
-//! records the use by revoking its serial, so the recovered cluster's CRL
-//! says a recovery identity was spent and a later recovery from a newer
-//! backup can't spend it again.
+//! records the use by revoking its serial.
+//!
+//! Those checks are a record, not a security boundary. Whoever holds a
+//! council backup and the master key can unwrap the Node CA and sign node
+//! leaves without any recovery identity; what the recovery identity adds is
+//! the operator's explicit, root-signed consent, and a trace of it. Its
+//! revocation means "this recovered cluster won't take it again": a council
+//! restored from an older backup, which predates the revocation, takes it
+//! again until it expires, and the recovering machine's clock judges that.
 
 use std::time::{Duration, SystemTime};
 
 use rcgen::{
-    CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose, SanType,
-    SerialNumber as RcgenSerial,
+    CertificateParams, CustomExtension, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose,
+    SanType, SerialNumber as RcgenSerial,
 };
 
 use super::ca;
@@ -45,8 +58,11 @@ use super::types::{CaRole, CrlEntry, SecurityState, SerialNumber};
 /// The URI a recovery identity names its node with, followed by the node id.
 pub const RECOVERY_URI_PREFIX: &str = "urn:reliaburger:recovery-identity:";
 
-/// How long a recovery identity lasts unless the operator asks otherwise.
-pub const DEFAULT_LIFETIME: Duration = Duration::from_secs(24 * 3600);
+/// How long a recovery identity lasts unless the operator asks otherwise. An
+/// hour is enough to copy it to a machine and recover; anyone who finds the
+/// file later, with a council backup and the master key, could otherwise
+/// still spend it on a council restored from a backup older than its use.
+pub const DEFAULT_LIFETIME: Duration = Duration::from_secs(3600);
 
 /// The shortest lifetime accepted: enough to copy the file to a machine.
 pub const MIN_LIFETIME: Duration = Duration::from_secs(60);
@@ -55,10 +71,33 @@ pub const MIN_LIFETIME: Duration = Duration::from_secs(60);
 /// not a credential to keep.
 pub const MAX_LIFETIME: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// Recovery serials are random in `[2^62, 2^63)`, far above anything the
-/// council's counter hands out, so the CRL entry that records a use can
-/// never revoke an ordinary certificate.
-const SERIAL_FLOOR: u64 = 1 << 62;
+/// Recovery serials are random in `[2^62, 2^63)`. The council's counter
+/// refuses to hand out a serial at or above
+/// [`ORDINARY_SERIAL_LIMIT`](super::types::ORDINARY_SERIAL_LIMIT), the same
+/// number, so the CRL entry that records a use can never revoke an ordinary
+/// certificate.
+const SERIAL_FLOOR: u64 = super::types::ORDINARY_SERIAL_LIMIT;
+
+/// The private OID a recovery identity's extended key usage names, and
+/// nothing else: `2.25.336756476702851688118157643667337467040`, a UUID OID
+/// (ITU-T X.667), so it needs no registered arc. Its DER content bytes.
+pub const RECOVERY_EKU_OID: &[u8] = &[
+    0x69, 0x83, 0xfa, 0xd8, 0xf8, 0x8c, 0x9a, 0x84, 0xc2, 0x82, 0xf3, 0x93, 0xd3, 0x8a, 0xb6, 0xb6,
+    0x8e, 0xd5, 0xa9, 0x20,
+];
+
+/// The extendedKeyUsage extension's own OID, 2.5.29.37.
+const EXTENDED_KEY_USAGE: &[u64] = &[2, 5, 29, 37];
+
+/// The extendedKeyUsage extension's value: `SEQUENCE { OID }`. rcgen's own
+/// key usage type can't spell an arc wider than 64 bits, so we encode it.
+fn recovery_eku_extension() -> CustomExtension {
+    let mut oid = vec![0x06, RECOVERY_EKU_OID.len() as u8];
+    oid.extend_from_slice(RECOVERY_EKU_OID);
+    let mut value = vec![0x30, oid.len() as u8];
+    value.extend_from_slice(&oid);
+    CustomExtension::from_oid_content(EXTENDED_KEY_USAGE, value)
+}
 
 /// Errors from minting, reading or exchanging a recovery identity.
 #[derive(Debug, thiserror::Error)]
@@ -77,9 +116,6 @@ pub enum RecoveryIdentityError {
 
     #[error("not a recovery identity file: {0}")]
     Malformed(String),
-
-    #[error("the recovery identity's key doesn't match its certificate")]
-    KeyMismatch,
 
     #[error("the recovery identity was signed by {issuer}, not this cluster's root {expected}")]
     ForeignRoot { expected: String, issuer: String },
@@ -112,11 +148,14 @@ pub enum RecoveryIdentityError {
 
     #[error("failed to issue the node's certificate: {0}")]
     IssueFailed(String),
+
+    #[error(transparent)]
+    SerialSpaceExhausted(#[from] super::types::SerialSpaceExhausted),
 }
 
-/// A recovery identity: a root-signed certificate naming one node, and its
-/// private key.
-#[derive(Clone)]
+/// A recovery identity: a root-signed certificate naming one node. It has no
+/// private key: the key it was signed over was thrown away at mint.
+#[derive(Debug, Clone)]
 pub struct RecoveryIdentity {
     /// The node it lets a new machine become.
     pub node_id: String,
@@ -124,19 +163,6 @@ pub struct RecoveryIdentity {
     pub serial: SerialNumber,
     /// The certificate, DER.
     pub certificate_der: Vec<u8>,
-    /// The private key, PKCS#8 DER.
-    pub private_key_der: Vec<u8>,
-}
-
-// A derived `Debug` would print the private key.
-impl std::fmt::Debug for RecoveryIdentity {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RecoveryIdentity")
-            .field("node_id", &self.node_id)
-            .field("serial", &self.serial)
-            .field("private_key_der", &"<redacted>")
-            .finish_non_exhaustive()
-    }
 }
 
 /// Sign a recovery identity for `node_id` with the root key in `backup`,
@@ -183,19 +209,22 @@ pub fn mint(
         .try_into()
         .map_err(|e: rcgen::Error| RecoveryIdentityError::SignFailed(e.to_string()))?;
     params.subject_alt_names = vec![SanType::URI(uri)];
+    params.custom_extensions = vec![recovery_eku_extension()];
     ca::set_validity(&mut params, lifetime)
         .and_then(|()| ca::bound_leaf_validity(&mut params, &root_params))
         .map_err(|e| RecoveryIdentityError::SignFailed(e.to_string()))?;
 
-    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+    // A throwaway key: the certificate needs a public key to be signed over,
+    // and the private half is dropped at the end of this function, so the
+    // file is a voucher no one can complete a TLS handshake with.
+    let throwaway = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .map_err(|e| RecoveryIdentityError::SignFailed(e.to_string()))?;
-    let certificate = ca::sign_as_issuer(params, &key, &root_params, &root_keypair)
+    let certificate = ca::sign_as_issuer(params, &throwaway, &root_params, &root_keypair)
         .map_err(|e| RecoveryIdentityError::SignFailed(e.to_string()))?;
     Ok(RecoveryIdentity {
         node_id: node_id.to_string(),
         serial,
         certificate_der: certificate.der().to_vec(),
-        private_key_der: key.serialize_der(),
     })
 }
 
@@ -208,40 +237,38 @@ fn random_serial() -> Result<SerialNumber, RecoveryIdentityError> {
 }
 
 impl RecoveryIdentity {
-    /// The file `relish council recovery-identity` writes: the certificate
-    /// then the key, PEM.
+    /// The file `relish council recovery-identity` writes: the certificate,
+    /// PEM, and nothing else.
     pub fn to_pem(&self) -> String {
-        let certificate = pem::Pem::new("CERTIFICATE", self.certificate_der.clone());
-        let key = pem::Pem::new("PRIVATE KEY", self.private_key_der.clone());
-        format!("{}{}", pem::encode(&certificate), pem::encode(&key))
+        pem::encode(&pem::Pem::new("CERTIFICATE", self.certificate_der.clone()))
     }
 
     /// Read a recovery identity file back. It must hold exactly one
-    /// certificate and its key, and the certificate must be shaped like a
-    /// recovery identity. Who signed it is [`exchange`]'s question.
+    /// certificate and nothing else, shaped like a recovery identity. Who
+    /// signed it is [`exchange`]'s question.
     pub fn from_pem(text: &str) -> Result<Self, RecoveryIdentityError> {
         let blocks = pem::parse_many(text)
             .map_err(|e| RecoveryIdentityError::Malformed(format!("not PEM: {e}")))?;
-        let only = |tag: &str| -> Result<Vec<u8>, RecoveryIdentityError> {
-            let mut found = blocks.iter().filter(|block| block.tag() == tag);
-            match (found.next(), found.next()) {
-                (Some(block), None) => Ok(block.contents().to_vec()),
-                _ => Err(RecoveryIdentityError::Malformed(format!(
-                    "expected exactly one {tag} block"
-                ))),
-            }
+        let [block] = blocks.as_slice() else {
+            return Err(RecoveryIdentityError::Malformed(
+                "expected exactly one CERTIFICATE block".into(),
+            ));
         };
-        let certificate_der = only("CERTIFICATE")?;
-        let private_key_der = only("PRIVATE KEY")?;
+        if block.tag() != "CERTIFICATE" {
+            return Err(RecoveryIdentityError::Malformed(format!(
+                "expected a CERTIFICATE block, found {}",
+                block.tag()
+            )));
+        }
+        let certificate_der = block.contents().to_vec();
         let node_id = recovery_node_id(&certificate_der)?;
-        check_key_matches(&certificate_der, &private_key_der)?;
+        check_recovery_eku(&certificate_der)?;
         let serial = cert::serial_from_der(&certificate_der)
             .map_err(|e| RecoveryIdentityError::Malformed(e.to_string()))?;
         Ok(Self {
             node_id,
             serial,
             certificate_der,
-            private_key_der,
         })
     }
 
@@ -290,22 +317,30 @@ fn recovery_node_id(certificate_der: &[u8]) -> Result<String, RecoveryIdentityEr
     Ok(node_id.clone())
 }
 
-fn check_key_matches(
-    certificate_der: &[u8],
-    private_key_der: &[u8],
-) -> Result<(), RecoveryIdentityError> {
-    let key = rustls::pki_types::PrivateKeyDer::try_from(private_key_der.to_vec())
-        .map_err(|e| RecoveryIdentityError::Malformed(format!("private key: {e}")))?;
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
-        .map_err(|e| RecoveryIdentityError::Malformed(format!("private key: {e}")))?;
-    rustls::sign::CertifiedKey::new(
-        vec![rustls::pki_types::CertificateDer::from(
-            certificate_der.to_vec(),
-        )],
-        signing_key,
-    )
-    .keys_match()
-    .map_err(|_| RecoveryIdentityError::KeyMismatch)
+/// The certificate's extended key usage names the recovery OID and nothing
+/// else: no server auth, no client auth.
+fn check_recovery_eku(certificate_der: &[u8]) -> Result<(), RecoveryIdentityError> {
+    let (_, certificate) = x509_parser::parse_x509_certificate(certificate_der)
+        .map_err(|e| RecoveryIdentityError::Malformed(format!("certificate: {e}")))?;
+    let usage = certificate
+        .extended_key_usage()
+        .map_err(|e| RecoveryIdentityError::Malformed(format!("key usage: {e}")))?
+        .ok_or_else(|| RecoveryIdentityError::Malformed("it has no extended key usage".into()))?
+        .value;
+    let only_ours = !(usage.any
+        || usage.server_auth
+        || usage.client_auth
+        || usage.code_signing
+        || usage.email_protection
+        || usage.time_stamping
+        || usage.ocsp_signing)
+        && matches!(usage.other.as_slice(), [oid] if oid.as_bytes() == RECOVERY_EKU_OID);
+    if !only_ours {
+        return Err(RecoveryIdentityError::Malformed(
+            "its extended key usage isn't the recovery identity's alone".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// What [`exchange`] issued.
@@ -368,15 +403,18 @@ pub fn exchange(
         .clone();
     let (ca_keypair, ca_params) = ca::ca_signing_material(&node_ca, wrapping_ikm)
         .map_err(|e| RecoveryIdentityError::IssueFailed(e.to_string()))?;
-    // A fresh key, made here: the node's long-lived key never travels. The
-    // recovery identity's key only proved the file was whole.
+    // A fresh key, made here: the node's long-lived key never travels.
     let (csr_der, private_key_der) = ca::create_node_csr(node_id)
         .map_err(|e| RecoveryIdentityError::IssueFailed(e.to_string()))?;
-    let serial = state.next_serial;
+    // Checked here, allocated below: a refusal must leave `state` as it was.
+    if state.next_serial >= super::types::ORDINARY_SERIAL_LIMIT {
+        return Err(super::types::SerialSpaceExhausted.into());
+    }
+    let serial = SerialNumber(state.next_serial);
     let (certificate_der, serial) = ca::sign_node_csr(
         &csr_der,
         node_id,
-        SerialNumber(serial),
+        serial,
         ca::NODE_LEAF_LIFETIME,
         &ca_keypair,
         &ca_params,
@@ -398,7 +436,7 @@ pub fn exchange(
     })
     .map_err(|e| RecoveryIdentityError::IssueFailed(e.to_string()))?;
 
-    state.next_serial += 1;
+    state.next_serial()?;
     // A new machine: it trusts and holds a leaf from the active Node CA, as
     // a joiner does. Dropping the old record first makes `record_node_leaf`
     // see it that way rather than carry the dead machine's acknowledgements.
@@ -528,10 +566,6 @@ mod tests {
                 .validate_node_leaf(&identity.certificate_der)
                 .is_ok()
         );
-        assert_ne!(
-            identity.private_key_der, recovery.private_key_der,
-            "the node's key is made where the exchange runs"
-        );
         assert_eq!(cluster.state.next_serial, next + 1);
         assert_eq!(
             cluster.state.node_leaves["node-04"].serial,
@@ -584,26 +618,23 @@ mod tests {
     }
 
     #[test]
-    fn a_file_without_its_key_or_with_another_key_is_refused() {
-        let cluster = cluster("recover-key");
+    fn a_file_with_anything_but_one_certificate_is_refused() {
+        let cluster = cluster("recover-blocks");
         let recovery = mint_for(&cluster, "node-01");
-        let certificate_only = pem::encode(&pem::Pem::new(
-            "CERTIFICATE",
-            recovery.certificate_der.clone(),
-        ));
-        assert!(matches!(
-            RecoveryIdentity::from_pem(&certificate_only),
-            Err(RecoveryIdentityError::Malformed(_))
-        ));
-        let other = mint_for(&cluster, "node-01");
-        let swapped = RecoveryIdentity {
-            private_key_der: other.private_key_der,
-            ..recovery
-        };
-        assert!(matches!(
-            RecoveryIdentity::from_pem(&swapped.to_pem()),
-            Err(RecoveryIdentityError::KeyMismatch)
-        ));
+        let key = pem::encode(&pem::Pem::new("PRIVATE KEY", vec![1, 2, 3]));
+        for text in [
+            format!("{}{key}", recovery.to_pem()),
+            format!("{}{}", recovery.to_pem(), recovery.to_pem()),
+            key.clone(),
+        ] {
+            assert!(
+                matches!(
+                    RecoveryIdentity::from_pem(&text),
+                    Err(RecoveryIdentityError::Malformed(_))
+                ),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -617,11 +648,8 @@ mod tests {
             &hierarchy.node.certificate_params,
         )
         .unwrap();
-        let file = format!(
-            "{}{}",
-            pem::encode(&pem::Pem::new("CERTIFICATE", leaf)),
-            pem::encode(&pem::Pem::new("PRIVATE KEY", key))
-        );
+        let _ = key;
+        let file = pem::encode(&pem::Pem::new("CERTIFICATE", leaf));
         assert!(matches!(
             RecoveryIdentity::from_pem(&file),
             Err(RecoveryIdentityError::Malformed(_))
@@ -710,6 +738,69 @@ mod tests {
             ),
             Err(RecoveryIdentityError::InvalidLifetime)
         ));
+    }
+
+    #[test]
+    fn the_minted_file_holds_no_private_key() {
+        let cluster = cluster("recover-voucher");
+        let pem = mint_for(&cluster, "node-01").to_pem();
+        assert!(!pem.contains("PRIVATE KEY"), "{pem}");
+        let blocks = pem::parse_many(&pem).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].tag(), "CERTIFICATE");
+    }
+
+    /// `trust::workload_ca_bundle` puts every trusted root in each
+    /// workload's `ca.pem`, so a workload that accepts "chains to ca.pem"
+    /// anchors on the root. It must still refuse a recovery identity, for
+    /// client and for server auth.
+    #[test]
+    fn a_root_anchored_webpki_verifier_refuses_it_for_client_and_server_auth() {
+        use rustls::pki_types::{CertificateDer, UnixTime};
+        use std::sync::Arc;
+        let cluster = cluster("recover-webpki");
+        let recovery = mint_for(&cluster, "node-01");
+        let root = cluster.state.trusted_cas(CaRole::Root)[0]
+            .certificate_der
+            .clone();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(root)).unwrap();
+        let roots = Arc::new(roots);
+        let provider = Arc::new(crate::tls_provider::ring());
+        let client = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            roots.clone(),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        let now = UnixTime::now();
+
+        // The control: a node leaf under the root passes the same verifier.
+        let node_ca = cluster.state.active_ca(CaRole::Node).unwrap().clone();
+        let (ca_key, ca_params) = ca::ca_signing_material(&node_ca, &IKM).unwrap();
+        let (node_leaf, _, _) =
+            ca::issue_node_cert("node-01", SerialNumber(99), &ca_key, &ca_params).unwrap();
+        client
+            .verify_client_cert(
+                &CertificateDer::from(node_leaf),
+                &[CertificateDer::from(node_ca.certificate_der.clone())],
+                now,
+            )
+            .unwrap();
+
+        let leaf = CertificateDer::from(recovery.certificate_der.clone());
+        assert!(client.verify_client_cert(&leaf, &[], now).is_err());
+        let parsed = rustls::server::ParsedCertificate::try_from(&leaf).unwrap();
+        assert!(
+            rustls::client::verify_server_cert_signed_by_trust_anchor(
+                &parsed,
+                &roots,
+                &[],
+                now,
+                provider.signature_verification_algorithms.all,
+            )
+            .is_err()
+        );
     }
 
     /// No verifier takes a recovery identity for a node: the node verifiers

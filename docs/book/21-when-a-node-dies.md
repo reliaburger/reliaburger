@@ -545,6 +545,20 @@ one of those checks on purpose:
 - It carries no DNS name and no IP address, so nothing that checks a
   hostname accepts it as a server. And it says `CA:FALSE`, so it can't sign.
 
+The first version shipped the certificate with its private key, and a
+security review found the hole in that list. `trust::workload_ca_bundle`
+puts every trusted root in each workload's `ca.pem`, so any workload that
+accepts "chains to `ca.pem`" as a client check anchors on the root too. A
+certificate with no extended key usage counts as good for anything, so the
+file was a perfectly valid client certificate for every such workload.
+Two changes closed it. The file no longer holds a key: `mint` signs the
+certificate over a throwaway key pair and drops the private half before it
+returns, so the file is a signed voucher nobody can complete a handshake
+with. And the certificate's extended key usage now names one private OID
+and nothing else, so rustls and webpki refuse it for server and client auth
+whatever they anchor on. A test builds exactly that workload's verifier,
+anchored on the root, and checks it says no.
+
 `relish council recovery-identity` runs on the operator's machine, where the
 backup lives, and never talks to a cluster. The heart of it is a handful of
 certificate parameters:
@@ -567,12 +581,20 @@ whose type it doesn't know yet is an error ("type annotations needed"). Naming
 the argument's type settles it. In Go you'd never meet this, because the
 error is always `error`; in Rust every conversion brings its own.
 
+rcgen can describe an extended key usage it knows, but our OID is a UUID OID
+(`2.25.` followed by a 128-bit number), and rcgen's `Other(Vec<u64>)` can't
+hold a 128-bit arc. So the extension is a `CustomExtension` whose bytes we
+encode ourselves: a DER `SEQUENCE` holding one `OBJECT IDENTIFIER`, 24 bytes
+in all, with the OID's content as a `const` byte array. It's the one place in
+the codebase that writes DER by hand, and the test that reads the certificate
+back with x509-parser is what keeps it honest.
+
 The one command that accepts the file is `relish council recover
 --recovery-identity`. It already runs offline on the new machine with the
 master key, so it has everything it needs to turn the recovery identity into
 a real node identity on the spot. `exchange`, in
 `src/sesame/recovery_identity.rs`, checks that a root in the restored state
-signed it, that it's inside its 24 hours, that the state doesn't already
+signed it, that it's inside its hour, that the state doesn't already
 record it as used, and that nobody decommissioned the name. Then it unwraps
 the Node CA with the master key, signs a leaf for a key it makes there and
 then, and changes the restored state the way a join would: the next serial,
@@ -585,18 +607,31 @@ recovery identity. We thought about a new field in the security state, and a
 revocation list entry does the job without one: the council replicates it,
 every later backup holds it, and a recovery from such a backup refuses the
 same file as `AlreadyUsed`. Recovery serials are random numbers between 2^62
-and 2^63, far above anything the council's counter will reach, so the entry
-can't revoke a real certificate by accident. The record people read is an
-audit entry, `council.recovery-identity-used`, which recover writes straight
-into the node's audit log before Bun starts, so `relish audit` and `relish
-timeline` show it from the recovered node's first minute.
+and 2^63. The council's counter starts near 1 and moves by one per
+certificate, so it would never get there, but "never" rests on nobody
+hand-editing a state, so the counter now refuses outright at 2^62
+(`SecurityState::next_serial` returns a `Result`, and every place that
+bumped the counter by hand goes through it). The CRL entry can't revoke a
+real certificate by accident. The record people read is an audit entry,
+`council.recovery-identity-used`, which recover writes straight into the
+node's audit log before Bun starts, so `relish audit` and `relish timeline`
+show it from the recovered node's first minute. That log is the node's own;
+only the revocation travels with the council.
 
-What it doesn't do is stop someone with the backup and its passphrase from
-minting. Nothing can: the root key signs anything it's asked to. The design
-is about the file that gets copied around on a bad day, not the key. If that
-file leaks, its holder can't talk to any node, can't fool `relish`, and has a
-day at most before it's useless; to use it at all they'd also need the master
-key and the bucket.
+Now the honest part. None of these checks is a security boundary. Whoever
+holds a council backup and the master key can unwrap the Node CA and sign
+node certificates with no recovery identity at all; that's what recover
+itself does. What the recovery identity adds is the operator's explicit,
+root-signed consent, and a trace of it. "Revoked" means this recovered
+council won't take it again, nothing more: a council restored from an older
+backup, from before the revocation, takes the same file again until it
+expires, and the recovering machine's clock is the one that decides when
+that is. That's why the default lifetime is an hour, not the day the first
+version had. And nothing stops someone with the root backup and its
+passphrase from minting, because the root key signs anything it's asked to.
+The design is about the file that gets copied around on a bad day: if it
+leaks, its holder can't complete a TLS handshake with it, and has at most an
+hour before it's useless.
 
 So the manual's "Restoring onto a clean machine" now asks you to keep three
 things: the bucket, the master key, and the root backup with whatever opens

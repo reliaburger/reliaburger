@@ -269,9 +269,10 @@ fn open_backup(file: &Path, key: &BackupKey) -> Result<RootBackup, RelishError> 
 /// with the root key, on the operator's machine (#3308).
 ///
 /// It opens the backup here, as `ca verify` does, and never talks to a
-/// cluster: the cluster it's for is gone. The file it writes is owner-only
-/// and refuses to overwrite anything. Only `relish council recover
-/// --recovery-identity` accepts it.
+/// cluster: the cluster it's for is gone. The file holds only a certificate
+/// (no private key); it's written owner-only, as hygiene, and never
+/// overwrites anything. Only `relish council recover --recovery-identity`
+/// accepts it.
 pub fn council_recovery_identity(
     root_backup: &Path,
     key: &BackupKey,
@@ -323,7 +324,15 @@ impl std::fmt::Display for MintedRecoveryIdentity {
         )?;
         writeln!(
             f,
-            "--recovery-identity`, then delete it. No running cluster accepts it."
+            "--recovery-identity` before it expires, then delete it. It holds no private"
+        )?;
+        writeln!(
+            f,
+            "key and no running cluster accepts it; the recovered council won't take it"
+        )?;
+        writeln!(
+            f,
+            "twice, but a council restored from an older backup would until it expires."
         )
     }
 }
