@@ -2372,14 +2372,14 @@ mod tests {
     }
 
     /// Start `app` (replica 0 in `default`) as a container under a writer
-    /// lease that runs out 13 s from now, drop the grill as a dead Bun
-    /// would, and return when its owner was first seen to have stopped it,
-    /// the lease's expiry, and a grill to inspect what's left (#2114).
-    async fn leased_container_left_to_its_owner(
+    /// lease that runs out `seconds` from now, refused first without one
+    /// (#2114). Its command line carries `{app}-marker`.
+    async fn start_leased_container(
         tmp: &std::path::Path,
         app: &str,
         script: &str,
-    ) -> (u64, u64, RuncGrill, InstanceId, KillOnDrop) {
+        seconds: u64,
+    ) -> (RuncGrill, InstanceId, u64, KillOnDrop) {
         use crate::moves::writer_lease::{LEASE, book};
         let id = InstanceId(format!("default__{app}-0"));
         remove_test_network(&id);
@@ -2392,6 +2392,9 @@ mod tests {
             ),
         );
         spec.writer_lease = true;
+        // A cgroup of its own, as Bun gives every container: the one the
+        // owner's guardian empties if the owner dies (#3269).
+        spec.linux.cgroups_path = Some(format!("/reliaburger-test/{}", id.0));
         let kill = KillOnDrop {
             grill: grill.clone(),
             id: id.clone(),
@@ -2406,10 +2409,121 @@ mod tests {
         book().place(&[(replica.clone(), 0)].into_iter().collect(), now);
         let refused = grill.start(&id).await.unwrap_err().to_string();
         assert!(refused.contains("standby-protected"), "{refused}");
-        let sent = (now + 13_000_000_000).saturating_sub(LEASE.as_nanos() as u64);
+        let sent = (now + seconds * 1_000_000_000).saturating_sub(LEASE.as_nanos() as u64);
         let expires = book().grant(&replica, 0, sent).unwrap().expires_ns;
         grill.start(&id).await.unwrap();
         assert_eq!(grill.state(&id).await.ok(), Some(ContainerState::Running));
+        (grill, id, expires, kill)
+    }
+
+    /// The PID of the process whose command line is `runc ... run ...`
+    /// for `id`, and its parent's: the launcher's workload owner.
+    fn runc_launcher_and_owner(id: &InstanceId) -> (i32, i32) {
+        let mut seen = Vec::new();
+        for entry in std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+        {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                continue;
+            };
+            let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            // Each argument ends with a NUL, so the split ends with an
+            // empty one.
+            let args: Vec<String> = cmdline
+                .split(|byte| *byte == 0)
+                .filter(|arg| !arg.is_empty())
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .collect();
+            if args.iter().any(|arg| arg.contains(&id.0)) {
+                seen.push(args.join(" "));
+            }
+            let is_launcher = args.iter().any(|arg| arg == "run")
+                && args.iter().any(|arg| arg == "--bundle")
+                && args.last() == Some(&id.0);
+            if !is_launcher {
+                continue;
+            }
+            let stat = std::fs::read_to_string(entry.path().join("stat")).unwrap();
+            let parent = stat
+                .rsplit_once(") ")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            return (pid, parent);
+        }
+        panic!("no runc launcher for {id} among {seen:#?}");
+    }
+
+    /// #3269: the owner of a leased container dies (the OOM killer, say)
+    /// while Bun is gone. Nothing is left to stop the container before its
+    /// lease runs out, so it must go with its owner: every one of its
+    /// processes gone before the lease is.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_container_under_a_writer_lease_dies_with_its_owner() {
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let (grill, id, expires, _kill) = start_leased_container(
+            tmp.path(),
+            "owner-death",
+            "trap '' TERM; while :; do sleep 0.1; done",
+            30,
+        )
+        .await;
+        let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+        assert!(!processes_marked("owner-death-marker").is_empty());
+        let (_, owner) = runc_launcher_and_owner(&id);
+        // Bun goes away, then the owner dies without a word.
+        drop(grill);
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(owner),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !processes_marked("owner-death-marker").is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let left: Vec<String> = processes_marked("owner-death-marker")
+                .into_iter()
+                .map(|pid| {
+                    let cgroup =
+                        std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+                    format!("{pid} in {}", cgroup.trim())
+                })
+                .collect();
+            panic!(
+                "container processes outlived their owner: {left:?}; still naming it: {:?}",
+                processes_marked(&id.0)
+            )
+        });
+        assert!(
+            crate::onion::lease::boot_clock_ns() < expires,
+            "gone only after the lease ran out"
+        );
+    }
+
+    /// Start `app` (replica 0 in `default`) as a container under a writer
+    /// lease that runs out 13 s from now, drop the grill as a dead Bun
+    /// would, and return when its owner was first seen to have stopped it,
+    /// the lease's expiry, and a grill to inspect what's left (#2114).
+    async fn leased_container_left_to_its_owner(
+        tmp: &std::path::Path,
+        app: &str,
+        script: &str,
+    ) -> (u64, u64, RuncGrill, InstanceId, KillOnDrop) {
+        let (grill, id, expires, kill) = start_leased_container(tmp, app, script, 13).await;
         // Bun goes away: only the owner is left to stop it.
         let observer = grill.clone();
         drop(grill);

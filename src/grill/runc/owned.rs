@@ -483,8 +483,15 @@ impl RuncGrill {
                 let sources = intent.spec.host_path_sources.clone();
                 // A workload under a writer lease (#2114) starts only with
                 // a lease from this Bun's book, which its owner enforces.
+                // The owner's own child is `runc run`, not the container,
+                // so it's told the container's cgroup: if the owner dies,
+                // that cgroup is emptied (#3269). A rootless container has
+                // none of its own, and rests on the owner alone.
                 let writer_lease = if intent.spec.writer_lease {
-                    Some(crate::grill::process_control::book_lease(&id)?)
+                    Some(crate::moves::writer_lease::LeasedStart {
+                        lease: crate::grill::process_control::book_lease(&id)?,
+                        cgroup: intent.spec.linux.host_cgroup_path(),
+                    })
                 } else {
                     None
                 };
