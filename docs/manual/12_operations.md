@@ -1095,9 +1095,9 @@ paused for 90 seconds comes back believing no time has passed
 failed over meanwhile, the old home goes on writing until its next renewal
 is refused, which revokes the lease and kills the app at once: about 10
 seconds, or up to a minute if it can't reach the leader. Those writes stay
-on the old home's copy, not the standby. `relish volumes failover --yes`
-skips the lease wait on your word that the old home is off: off has to mean
-not paused as well. On arm64 QEMU with KVM,
+on the old home's copy, not the standby. The manual failover
+0.4.2 adds skips the lease wait on your word that the old home is off: off
+has to mean not paused as well. On arm64 QEMU with KVM,
 `-cpu host,kvm-no-adjvtime=on` keeps the guest's clocks counting through a
 pause, which closes the gap. Suspending the whole host (a laptop's sleep)
 is fine: the lease's clock, `CLOCK_BOOTTIME`, counts through a suspend.
