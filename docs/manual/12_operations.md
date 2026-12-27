@@ -1087,6 +1087,10 @@ What you'll notice:
   kills the old home at once.
 - Leaders changing faster than every 80 seconds delay a failover, since
   each new leader counts the home's silence from its own takeover.
+- A council recovered with `relish council recover`, from a backup or with
+  `--force`, grants no lease for its first 80 seconds, so every app with a
+  standby stops for a while (see [a walk through a
+  recovery](#a-walk-through-a-recovery)).
 
 **Don't pause a VM that runs an app with a standby.** A hypervisor that
 pauses a whole VM stops its clocks too: on QEMU with KVM or HVF, a guest
@@ -1508,6 +1512,22 @@ The whole council is gone, and one worker survives with backups turned on
    relish council status
    relish status
    ```
+
+   For its first 80 seconds as leader (one writer lease plus its margin),
+   the recovered council grants no
+   [writer lease](#the-writer-lease), so apps with a standby stop and
+   start again once it does
+   ([#3285](https://github.com/reliaburger/reliaburger/issues/3285)). The
+   backup doesn't say what the lost council granted: it may have failed an
+   app over to its standby after the backup was taken, and the restored
+   state puts it back on its old home. Waiting out every lease the lost
+   council could have granted keeps the two from writing at once. Every
+   recovery holds, with `--force` or without, and so does each new leader
+   until one has held for the whole 80 seconds. The leader answers each
+   renewal with `the council was recovered and grants no writer lease for
+   ... ms more`, and the node's journal says `waits for its writer lease`
+   until the hold is over. The app comes back on the restored state's node, with the data that node
+   holds, which may be older than the standby's.
 
 4. Before an old voter comes back, stop it and wipe its replaced council
    state, so it rejoins as a fresh member (next section). It never heard of

@@ -730,13 +730,19 @@ pub(super) async fn writer_lease_renew_handler(
         );
     }
     let node = crate::meat::NodeId(request.node_id.clone());
+    // A recovered council holds every grant for a lease and its margin
+    // (#3285). Read before the lock: a live council only clears it.
+    let recovered = council
+        .read_desired(|desired| desired.recovered_council)
+        .await;
     // The placement is read under the contacts lock, after the proof, so
     // a failover can't commit between the read and the grant (#2114).
-    let answer = crate::moves::writer_lease::renew_locked(
+    let renewed = crate::moves::writer_lease::renew_locked(
         council.writer_contacts(),
         council.current_term(),
         &node,
         &request.replicas,
+        recovered.as_ref(),
         || {
             council.read_desired(|desired| {
                 request
@@ -750,7 +756,19 @@ pub(super) async fn writer_lease_renew_handler(
         },
     )
     .await;
-    Json(answer).into_response()
+    if let Some(recovery_epoch) = renewed.hold_served {
+        // Served: record it, so the next leader doesn't hold again. Off
+        // the answer's path; a write that's lost only means the next
+        // leader holds once more.
+        let council = std::sync::Arc::clone(council);
+        tokio::spawn(async move {
+            let request = crate::council::RaftRequest::RecoveryGrantHoldServed { recovery_epoch };
+            if let Err(error) = council.write(request).await {
+                crate::diag!("writer lease: recording the served recovery hold failed: {error}");
+            }
+        });
+    }
+    Json(renewed.answer).into_response()
 }
 
 /// The most replicas one renewal may name: a node runs one replica of each
