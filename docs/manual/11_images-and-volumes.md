@@ -878,7 +878,17 @@ The manifest also records what a restore needs before it opens the archive:
 `cluster` (the root CA fingerprint `relish` shows as the cluster id),
 `written_by` (the release), and under `volume` the `backend`, the
 `size_bytes` the volume was created with and the container user (`owner`) it
-was last handed to.
+was last handed to. Its `authentication` is an HMAC of the rest under a key
+derived from the master key, and the archive's sealed header names the
+snapshot it holds, so a restore refuses a manifest someone edited or pointed
+at another app's or another snapshot's archive (`manifest_mismatch`).
+
+What the seal doesn't hide: manifests are plain JSON, so anyone who can read
+the bucket sees each archive's cluster id, node, namespace, app, volume
+path, snapshot name and time, sizes, the volume's backend, size and owner,
+and the release that wrote it. Object keys carry the namespace, app, node
+and volume too. Only file names and contents are sealed. Archives written by
+0.4.1 and earlier stay unsealed in the bucket until you delete them.
 
 To see what a destination holds for an app, ask it directly:
 
@@ -889,15 +899,21 @@ relish snapshot list db --from s3://backups/volumes
 It lists the archives every node uploaded for the app, newest first, with
 the node, volume, snapshot and size, and the manifest key that names each
 one. It reads manifests only, so it needs no master key and no running
-cluster, the same as `relish council backups`. A manifest it can't read is
-listed as `unreadable`, with the reason, rather than left out.
+cluster, the same as `relish council backups`, and so nothing it prints is
+authenticated: anyone with write access to the bucket can change what it
+shows. It strips terminal escapes from what it prints, and in `-o json`
+marks every string as `untrusted`. A manifest it can't read, or one filed
+under another app, node or volume than it names, is listed as `unreadable`,
+with the reason, rather than left out. It reads at most 10,000 manifests of
+up to 64 KiB each.
 
 Restoring an archive onto a node is still to come in 0.4.2
 ([#2115](https://github.com/reliaburger/reliaburger/issues/2115)); the reader
 it will use is in place. It checks an archive in order, and each problem
 fails with its own reason (and `code` in JSON output): a manifest it can't read, including one
-from 0.4.1 or earlier, whose archive isn't sealed (`manifest_unreadable`); an
-archive another cluster wrote (`other_cluster`); a missing archive
+from 0.4.1 or earlier, whose archive isn't sealed (`manifest_unreadable`); a
+manifest that doesn't match its place or its archive, or whose authentication
+fails (`manifest_mismatch`); an archive another cluster wrote (`other_cluster`); a missing archive
 (`archive_missing`); one shorter than its manifest says (`truncated`); one
 whose bytes don't match its digest or whose seal doesn't hold (`corrupted`);
 and one sealed under another master key (`wrong_key`). A restore that fails
