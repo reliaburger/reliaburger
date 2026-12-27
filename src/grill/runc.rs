@@ -2394,7 +2394,7 @@ mod tests {
         spec.writer_lease = true;
         // A cgroup of its own, as Bun gives every container: the one the
         // owner's guardian empties if the owner dies (#3269).
-        spec.linux.cgroups_path = Some(format!("/reliaburger-test/{}", id.0));
+        spec.linux.cgroups_path = Some(format!("/reliaburger/test-lease/{}", id.0));
         let kill = KillOnDrop {
             grill: grill.clone(),
             id: id.clone(),
@@ -2459,6 +2459,131 @@ mod tests {
             return (pid, parent);
         }
         panic!("no runc launcher for {id} among {seen:#?}");
+    }
+
+    /// The owner's guardian (#3269): its child with the owner's own command
+    /// line, since it's a fork that never execs.
+    fn guardian_of(owner: i32) -> Option<i32> {
+        let cmdline = |pid: i32| std::fs::read(format!("/proc/{pid}/cmdline")).ok();
+        let own = cmdline(owner)?;
+        std::fs::read_to_string(format!("/proc/{owner}/task/{owner}/children"))
+            .ok()?
+            .split_whitespace()
+            .filter_map(|pid| pid.parse().ok())
+            .find(|pid| cmdline(*pid).as_ref() == Some(&own))
+    }
+
+    /// Wait up to 10 s for every process carrying `marker` to be gone, and
+    /// require that before `expires`.
+    async fn all_gone_before(marker: &str, expires: u64) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !processes_marked(marker).is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("container processes left: {:?}", processes_marked(marker)));
+        assert!(
+            crate::onion::lease::boot_clock_ns() < expires,
+            "gone only after the lease ran out"
+        );
+    }
+
+    /// Review of #3277: the guardian is itself a process something can
+    /// kill. Its owner forks another at once, in the root cgroup, and the
+    /// container still dies with the owner after that.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_container_keeps_its_fence_when_its_guardian_dies() {
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let (grill, id, expires, _kill) = start_leased_container(
+            tmp.path(),
+            "guardian-death",
+            "trap '' TERM; while :; do sleep 0.1; done",
+            30,
+        )
+        .await;
+        let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+        let (_, owner) = runc_launcher_and_owner(&id);
+        let first = guardian_of(owner).expect("a leased container's owner has a guardian");
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(first),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .unwrap();
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(next) = guardian_of(owner).filter(|pid| *pid != first) {
+                    return next;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the owner never replaced its guardian");
+        let cgroup = std::fs::read_to_string(format!("/proc/{second}/cgroup")).unwrap();
+        assert_eq!(
+            cgroup.trim(),
+            "0::/",
+            "the new guardian left its owner's cgroup"
+        );
+        assert!(!processes_marked("guardian-death-marker").is_empty());
+        drop(grill);
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(owner),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .unwrap();
+        all_gone_before("guardian-death-marker", expires).await;
+    }
+
+    /// Review of #3277: the owner sits in Bun's unit's cgroup, which can be
+    /// killed as a unit (`systemctl kill`, `memory.oom.group`). The guardian
+    /// lives in the root cgroup, so it outlives such a kill and fences the
+    /// container. The test moves the owner into a cgroup of its own, with
+    /// its guardian if the guardian shares the owner's cgroup, so killing
+    /// it is the unit's kill without killing the test.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_container_dies_when_its_owners_cgroup_is_killed() {
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let (grill, id, expires, _kill) = start_leased_container(
+            tmp.path(),
+            "owner-cgroup",
+            "trap '' TERM; while :; do sleep 0.1; done",
+            30,
+        )
+        .await;
+        let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+        let (_, owner) = runc_launcher_and_owner(&id);
+        let cgroup_of =
+            |pid: i32| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+        let guardian = guardian_of(owner).expect("a leased container's owner has a guardian");
+        let shares_the_owners_cgroup = cgroup_of(guardian) == cgroup_of(owner);
+        let unit = std::path::PathBuf::from(format!(
+            "/sys/fs/cgroup/rbtest-owner-unit-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&unit).unwrap();
+        std::fs::write(unit.join("cgroup.procs"), owner.to_string()).unwrap();
+        if shares_the_owners_cgroup {
+            std::fs::write(unit.join("cgroup.procs"), guardian.to_string()).unwrap();
+        }
+        drop(grill);
+        std::fs::write(unit.join("cgroup.kill"), "1").unwrap();
+        all_gone_before("owner-cgroup-marker", expires).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::fs::remove_dir(&unit).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the owner's cgroup never emptied"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     /// #3269: the owner of a leased container dies (the OOM killer, say)

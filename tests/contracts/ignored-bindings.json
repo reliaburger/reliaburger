@@ -204,6 +204,18 @@
     "test": "grill::runc::tests::runc_container_under_a_writer_lease_dies_with_its_owner"
   },
   {
+    "source": "src/grill/runc.rs",
+    "function": "runc_container_keeps_its_fence_when_its_guardian_dies",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_container_keeps_its_fence_when_its_guardian_dies"
+  },
+  {
+    "source": "src/grill/runc.rs",
+    "function": "runc_container_dies_when_its_owners_cgroup_is_killed",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_container_dies_when_its_owners_cgroup_is_killed"
+  },
+  {
     "source": "src/grill/snapshot.rs",
     "function": "btrfs_snapshot_restore_recovers_corrupted_data",
     "binary": "reliaburger",
