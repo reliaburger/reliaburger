@@ -16723,6 +16723,7 @@ mod tests {
                 recorded_at_unix_ms: 0,
                 epoch: 0,
                 bytes: 1,
+                volume_ids: Default::default(),
             },
             at_unix_ms: 20,
         }))

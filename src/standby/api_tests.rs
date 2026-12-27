@@ -291,6 +291,7 @@ async fn the_leader_records_a_cut_only_from_the_standby_at_its_generation() {
                     "recorded_at_unix_ms": 0,
                     "epoch": 0,
                     "bytes": 42,
+                    "volume_ids": { "/data": "v1" },
                 },
             }),
         )

@@ -647,6 +647,14 @@ pub struct Compatibility {
 /// in the desired-apps answer, with its `seeding_for_secs` and
 /// `new_volume`, left out when unset. The release's bumps keep older nodes
 /// out; an older `relish` ignores the fields it doesn't know.
+/// The volume's identity (#2114, review of #3288):
+/// `StandbyRecord::last_whole_cut` and `StandbyCut::volume_ids`, both
+/// required, in council state and its Raft entries (state); `volume_ids` in
+/// the cut a home answers and in `POST /v1/standby/report` (protocol), and
+/// each `ReceivedVolume::identity` in a standby's receipts and the
+/// `*.taken.json` marks (node state). A managed volume's record gains
+/// `identity`, defaulted: a record written before it is given one the
+/// first time a cut asks.
 /// A cordoned node with no fresh report (#3215): `ClusterCapacity` gains
 /// `not_reporting_cordons`, defaulted and left out when empty, in `GET
 /// /v1/cluster/capacity`. An older `relish` ignores it and shows such a

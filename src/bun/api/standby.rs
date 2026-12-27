@@ -182,7 +182,12 @@ pub(super) async fn standby_cut_handler(
             cuts.reusable(&namespace, &app, &volumes, generation, recorded, not_before)
         {
             let sequence = parse_cut_name(&taken.name).map_or(0, |(_, sequence)| sequence);
-            return Ok((taken.name, sequence, taken.taken_at_unix_ms));
+            return Ok((
+                taken.name,
+                sequence,
+                taken.taken_at_unix_ms,
+                taken.volume_ids,
+            ));
         }
         if let Some(full) = floor_refusal_at(cuts.root())? {
             return Err(CopyError::Full(full));
@@ -190,17 +195,18 @@ pub(super) async fn standby_cut_handler(
         let sequence = cuts.next_sequence(&namespace, &app, &volumes, generation, recorded)?;
         let name = cut_name(generation, sequence);
         let taken_at_unix_ms = now_unix_ms();
-        cuts.take(&namespace, &app, &volumes, &name)?;
-        cuts.mark_taken(&namespace, &app, &name, taken_at_unix_ms)?;
-        Ok::<_, CopyError>((name, sequence, taken_at_unix_ms))
+        let volume_ids = cuts.take(&namespace, &app, &volumes, &name)?;
+        cuts.mark_taken(&namespace, &app, &name, taken_at_unix_ms, &volume_ids)?;
+        Ok::<_, CopyError>((name, sequence, taken_at_unix_ms, volume_ids))
     })
     .await;
     match taken {
-        Ok(Ok((name, sequence, taken_at_unix_ms))) => Json(CutTaken {
+        Ok(Ok((name, sequence, taken_at_unix_ms, volume_ids))) => Json(CutTaken {
             name,
             sequence,
             taken_at_unix_ms,
             epoch: order.epoch,
+            volume_ids,
         })
         .into_response(),
         Ok(Err(error)) => refuse(StatusCode::CONFLICT, error.to_string()),

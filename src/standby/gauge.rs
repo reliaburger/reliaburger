@@ -11,7 +11,12 @@
 //!   `max_loss` plus [`super::types::SEED_ALLOWANCE_SECS`]; `standby_seeding_slow` fires
 //!   past 1;
 //! - while no node can hold one, `reliaburger_standby_lost` at 1;
-//!   `standby_lost` fires on it.
+//!   `standby_lost` fires on it;
+//! - when the app was started afresh on this node with a new volume and
+//!   its standby keeps the last copy of the old one,
+//!   `reliaburger_standby_new_volume` at 1, instead of the others (the
+//!   old home is gone, so this node writes it); `standby_new_volume`
+//!   fires on it.
 //!
 //! The home, not the standby, because the alerts matter most when the
 //! standby is the node that's cut off: the home keeps hearing the leader.
@@ -42,6 +47,10 @@ pub const SEEDING_METRIC: &str = "reliaburger_standby_seeding_ratio";
 /// 1 while no node can hold the app's standby.
 pub const LOST_METRIC: &str = "reliaburger_standby_lost";
 
+/// 1 while the app runs on a new volume and its standby keeps the old
+/// one's last copy.
+pub const NEW_VOLUME_METRIC: &str = "reliaburger_standby_new_volume";
+
 static HOMES: LazyLock<Mutex<BTreeMap<String, Vec<HomeStandby>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
@@ -71,6 +80,10 @@ pub fn samples_for(homes: &[HomeStandby], now_unix_ms: u64) -> Vec<(MetricKey, f
             )
         };
         let window = home.max_loss_ms.max(1) as f64;
+        if home.new_volume {
+            samples.push((key(NEW_VOLUME_METRIC), 1.0));
+            continue;
+        }
         match (home.phase, home.taken_at_unix_ms) {
             (StandbyPhase::Lost, _) => samples.push((key(LOST_METRIC), 1.0)),
             (_, Some(taken_at)) => {
@@ -115,6 +128,7 @@ mod tests {
             max_loss_ms: 300_000,
             assigned_at_unix_ms: 1_000,
             taken_at_unix_ms: taken_at,
+            new_volume: false,
         }
     }
 
@@ -154,6 +168,13 @@ mod tests {
         let lost = by_name(&samples_for(&[home(StandbyPhase::Lost, None)], 5));
         assert_eq!(lost.len(), 1);
         assert_eq!(lost[LOST_METRIC], 1.0);
+        // Review of #3288: an app started afresh on a new volume, whose
+        // standby keeps the old copy, says only that.
+        let mut pinned = home(StandbyPhase::Current, Some(1_000));
+        pinned.new_volume = true;
+        let pinned = by_name(&samples_for(&[pinned], 999_999));
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[NEW_VOLUME_METRIC], 1.0);
     }
 
     /// Review of #3288: the age is computed when it's read, so it keeps

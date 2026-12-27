@@ -689,10 +689,48 @@ But an operator can write the node off, by decommissioning it or changing
 the app's labels, and then the scheduler does start it afresh. The leader
 can tell, because a move that carries a volume always hands the replica a
 new ownership epoch: a replica on another node at no later epoch is on a
-new volume. `StandbyRecord::new_volume_elsewhere` says so, and the leader
-then leaves the record alone, so the standby keeps its copy pinned. `relish
-wtf` reports it as `standby-new-volume`, and dropping `[standby]` from the
-app is how an operator says the old copy can go.
+new volume.
+
+The first guard we wrote for this took a second review to get right, and
+its holes are worth listing, because each one deleted the only copy. It
+was checked after the rule for a replica that lands on its own standby, so
+a fresh start *on* the standby node slipped past it. It applied only while
+the record was `Current`, so a fresh start while a new standby was still
+seeding, or while none could be found, slipped past it too: the record
+had already forgotten the old copy, since a new assignment cleared
+`last_cut`. And it said nothing about a volume made again on the *same*
+node, a replaced disk, which the full-send fallback would happily copy.
+
+The fix starts with what the record remembers. `StandbyRecord` gains
+
+```rust
+pub last_whole_cut: Option<WholeCut>,
+```
+
+the newest whole cut recorded for any generation, with the node that holds
+it and the generation it was received for. A new assignment and a loss
+carry it over; only a newer whole cut replaces it. `last_cut` stays what it
+was, the current generation's newest cut, the parent of its next
+increment. Two methods read the new field: `settled()`, true once the
+current generation's standby holds a whole cut, which is what the
+placement poll's `unsettled` list is now made of; and `usable_cut()`, the
+copy a failover could start from, which no longer goes blank while a new
+standby seeds. The guard, `new_volume_elsewhere`, is now "the replica is on
+another node at no later epoch, and some node holds a whole cut", and
+`place::next` checks it before anything else, since every other rule
+assumes the replica's volume is the one the record copies.
+
+The same-node case needs something the epoch can't give: a way to tell one
+volume from another at the same path. Each managed volume now gets a random
+128-bit identity when it's created, kept in the provisioning record beside
+it (`VolumeManager::identity_of`). `relish snapshot restore` swaps the
+subvolume but keeps the record, so a restore in place keeps the identity;
+a wiped volumes directory, a new disk or a reinstalled node makes a new
+one. The home sends each volume's identity with the cut, the standby writes
+it into its receipt, and the council refuses to record a cut whose
+identities differ from the last whole cut's at the same epoch, with
+`StandbyRefusal::OtherVolume`. A move's new epoch skips the check, since
+the move carried the data.
 
 ### What the tests check
 
@@ -715,8 +753,14 @@ app is how an operator says the old copy can go.
   `after_a_role_change_each_side_is_judged_on_its_own` cover the rest, and
   `forgetting_an_app_takes_every_cut_and_receipt_and_leaves_the_others` the
   deleting itself.
-- `a_replica_started_afresh_elsewhere_never_reseeds_over_the_last_copy`
-  writes a home off and checks the record, and so the copy, stays.
+- `a_replica_started_afresh_elsewhere_never_reseeds_over_the_last_copy`,
+  `a_replica_started_afresh_on_its_standby_keeps_the_copy` and
+  `a_replica_started_afresh_while_reseeding_or_lost_keeps_the_copy` write a
+  home off in each of the ways review found, and check the record, and so
+  the copy, stays; `the_last_whole_cut_outlives_a_reseed_and_a_loss` and
+  `a_cut_of_a_volume_recreated_in_place_is_refused` pin the record's side,
+  and `a_volume_made_again_at_the_same_path_has_another_identity` the
+  volume's.
 - `seeding_and_lost_standbys_have_their_own_series`,
   `the_age_grows_between_polls` and
   `a_slow_seed_and_a_lost_standby_fire_their_own_rules` cover the alerts'

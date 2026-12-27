@@ -135,6 +135,22 @@ pub struct HomeStandby {
     /// When the home took the newest recorded cut, clamped to the leader's
     /// clock, if one is recorded.
     pub taken_at_unix_ms: Option<u64>,
+    /// The app was started afresh on this node with a new volume, after
+    /// its old home was written off, and its standby keeps the last copy
+    /// of the old one ([`super::StandbyRecord::new_volume_elsewhere`]).
+    /// This node writes the gauges then: the old home is gone.
+    pub new_volume: bool,
+}
+
+/// Where `app`'s first replica is placed now, and at what ownership
+/// epoch.
+pub fn placed(state: &crate::council::types::DesiredState, app: &AppId) -> Option<(NodeId, u64)> {
+    let placement = state.scheduling.get(app)?.first()?;
+    let epoch = state.moves.epoch(&crate::moves::Replica {
+        app: app.clone(),
+        ordinal: placement.ordinal,
+    });
+    Some((placement.node_id.clone(), epoch))
 }
 
 /// What the leader tells `node` about the cluster's standbys besides its
@@ -148,7 +164,7 @@ pub fn standing(state: &crate::council::types::DesiredState, node: &NodeId) -> S
             state
                 .standbys
                 .get(app)
-                .is_none_or(|record| record.usable_cut().is_none())
+                .is_none_or(|record| !record.settled())
         })
         .map(|(app, _)| app.clone())
         .collect();
@@ -156,8 +172,16 @@ pub fn standing(state: &crate::council::types::DesiredState, node: &NodeId) -> S
         .standbys
         .records
         .values()
-        .filter(|record| &record.home == node)
         .filter_map(|record| {
+            let new_volume = placed(state, &record.app)
+                .filter(|(home, epoch)| record.new_volume_elsewhere(home, *epoch));
+            let ours = match &new_volume {
+                Some((home, _)) => home == node,
+                None => &record.home == node,
+            };
+            if !ours {
+                return None;
+            }
             let standby = state.apps.get(&record.app)?.standby.as_ref()?;
             Some(HomeStandby {
                 app: record.app.clone(),
@@ -165,6 +189,7 @@ pub fn standing(state: &crate::council::types::DesiredState, node: &NodeId) -> S
                 max_loss_ms: standby.max_loss.as_millis(),
                 assigned_at_unix_ms: record.assigned_at_unix_ms,
                 taken_at_unix_ms: record.last_cut.as_ref().map(|cut| cut.taken_at_unix_ms),
+                new_volume: new_volume.is_some(),
             })
         })
         .collect();
@@ -276,6 +301,7 @@ mod tests {
             taken_at_unix_ms: 1_000,
             epoch: 0,
             bytes: 1,
+            volume_ids: Default::default(),
         });
         assert!(!order.due(Some(Duration::from_millis(149_999))));
         assert!(order.due(Some(Duration::from_millis(150_000))));
@@ -314,6 +340,7 @@ mod tests {
                         taken_at_unix_ms: 7,
                         epoch: 0,
                         bytes: 1,
+                        volume_ids: Default::default(),
                     },
                     at_unix_ms: 9,
                 },
@@ -366,6 +393,16 @@ mod tests {
         assert_eq!(lost.unsettled, vec![db()]);
         assert_eq!(lost.homes[0].phase, StandbyPhase::Lost);
         assert_eq!(lost.homes[0].assigned_at_unix_ms, 30);
+
+        // Written off: the app starts afresh on c at the same epoch. b's
+        // whole cut is the only copy, the record says so, and c writes the
+        // gauges, since a is gone.
+        state.scheduling.get_mut(&db()).unwrap()[0].node_id = NodeId::new("c");
+        assert_eq!(standing(&state, &NodeId::new("c")).unsettled, vec![db()]);
+        let pinned = standing(&state, &NodeId::new("c")).homes;
+        assert_eq!(pinned.len(), 1);
+        assert!(pinned[0].new_volume);
+        assert!(standing(&state, &a).homes.is_empty());
 
         // No [standby] any more, or no app: nothing to keep.
         state.apps.get_mut(&db()).unwrap().standby = None;
