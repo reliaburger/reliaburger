@@ -23,6 +23,7 @@ Not released yet: this is what the train carries.
 
 - `relish drain status -o json` and `GET /v1/nodes/{node}/drain` gain `waiting`: the replicas the drain would move that no other node can take, each with its `app`, `ordinal`, the scheduler's `reason` and, when labels are the reason, the app's `required` labels ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
 - `relish wtf` reports a drain with a waiting replica as the `drain-waiting` finding, and the timeline records it once per wait as the `placement.drain_waiting` decision ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
+- `[app.x.standby]` with `max_loss` (from `1m` to `24h`): the leader gives a volume app with one replica a standby node, another ready node with its labels and its volumes directory on Btrfs, preferring one with room, and keeps a record of it in the council. A standby node dead for two minutes, retired, or no longer fitting hands it on, and an app that moves re-seeds it. `relish apply` refuses a standby by name for an app with several replicas, an autoscaler, a daemon set, a host-path volume or no managed volume, on a standalone node, on a cluster with no Btrfs volumes, and for an app running on a node without them; such an app is placed only on Btrfs nodes. Declaring a standby restarts nothing. The copies themselves follow on the train ([#2114](https://github.com/reliaburger/reliaburger/issues/2114)).
 
 ### Changed
 

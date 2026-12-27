@@ -4071,8 +4071,8 @@ fn build_endpoint_catalog(
 /// current commitments — real numbers since the reporting wiring).
 ///
 /// Nodes without a report yet are omitted: scheduling against unknown
-/// capacity is guessing.
-fn build_cluster_cache(
+/// capacity is guessing. The standby loop (#2114) builds the same view.
+pub(crate) fn build_cluster_cache(
     members: &[MembershipSnapshot],
     reports: &AggregatedState,
 ) -> ClusterStateCache {
@@ -4943,6 +4943,9 @@ fn node_share_spec(assignment: &NodeAssignment) -> AppSpec {
     spec.ordinals = Some(assignment.ordinals.clone());
     spec.owner = None;
     spec.provenance = None;
+    // The standby is the leader's and the home's to run (#2114): a node
+    // redeploys when its share changes, and declaring one restarts nothing.
+    spec.standby = None;
     spec
 }
 
@@ -5513,6 +5516,29 @@ async fn deploy_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2114: a node's share of an app leaves the standby out, so declaring
+    /// one, or changing its window, redeploys nothing.
+    #[test]
+    fn a_nodes_share_leaves_the_standby_out() {
+        let spec: AppSpec = toml::from_str(
+            "image = 'postgres:17'\n[[volumes]]\npath = '/data'\n[standby]\nmax_loss = '5m'\n",
+        )
+        .unwrap();
+        let mut plain = spec.clone();
+        plain.standby = None;
+        let share = |spec: &AppSpec| {
+            node_share_spec(&NodeAssignment {
+                name: "db".into(),
+                namespace: "default".into(),
+                ordinals: vec![0],
+                spec: spec.clone(),
+                held: false,
+            })
+        };
+        assert_eq!(share(&spec), share(&plain));
+        assert_eq!(share(&spec).standby, None);
+    }
     use crate::reporting::types::{ResourceUsage, StateReport};
     use std::collections::HashMap;
     use std::time::{Instant, SystemTime};
@@ -8957,6 +8983,7 @@ image = "web:v1"
                 secret_providers: Default::default(),
                 runtime_knobs: Default::default(),
                 shared_network: false,
+                volume_snapshots: false,
             },
             egress_enforcement: Vec::new(),
             egress_degraded: false,

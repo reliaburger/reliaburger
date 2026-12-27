@@ -341,6 +341,10 @@ pub fn rollout_fingerprint(spec: &crate::config::app::AppSpec) -> String {
     version.ordinals = None;
     version.owner = None;
     version.provenance = None;
+    // A standby (#2114) is the leader's and the home node's business: a
+    // replica runs the same with or without one, so declaring one, or
+    // changing its window, restarts nothing.
+    version.standby = None;
     // Serialising a spec can't fail: every field is plain data. An empty
     // string would still be a stable (if useless) fingerprint.
     let bytes = serde_json::to_vec(&version).unwrap_or_default();
@@ -1990,6 +1994,19 @@ mod tests {
         let mut claimed = spec.clone();
         claimed.owner = Some("pg-failover".into());
         assert_eq!(rollout_fingerprint(&spec), rollout_fingerprint(&claimed));
+    }
+
+    /// #2114: a standby copy changes nothing about how the replica runs,
+    /// so declaring one, or changing its window, is no new version.
+    #[test]
+    fn a_standby_is_not_part_of_the_version() {
+        let spec: crate::config::app::AppSpec =
+            toml::from_str("image = 'db:v1'\n[[volumes]]\npath = '/data'").unwrap();
+        let mut standby = spec.clone();
+        standby.standby = Some(crate::standby::StandbySpec {
+            max_loss: "5m".parse().unwrap(),
+        });
+        assert_eq!(rollout_fingerprint(&spec), rollout_fingerprint(&standby));
     }
 
     /// #1124: which template made an app isn't part of its version either,

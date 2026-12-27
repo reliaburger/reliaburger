@@ -612,6 +612,16 @@ pub struct Compatibility {
 /// its first `set_at_unix_ms`, where 0.4.1 stored the new start. Two
 /// replicas applying one log would store different marks, so this makes
 /// the release's state bump (81 -> 82).
+/// Standby copies (#2114): `AppSpec::standby` (`[app.x.standby]` with
+/// `max_loss`), in every applied config the council stores (state); a
+/// node's share of the app leaves it out, so nodes never see it.
+/// `DesiredState::standbys` (no serde default), each app's
+/// `StandbyRecord`, and `RaftRequest::Standby`, the leader's entries that
+/// assign, cut, lose and clear a standby (state). An older node can't read
+/// the entry or the snapshot; the release's bumps already keep it out.
+/// `NodeCapabilities::volume_snapshots`, in every capability report a node
+/// sends the leader (protocol): postcard has no field names, so a 0.4.1
+/// leader can't decode a 0.4.2 node's report, or the other way round.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

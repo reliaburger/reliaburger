@@ -863,3 +863,55 @@ at the archive's key that isn't that archive (cut short, or zeroed by a
 before trusting it; S3 and GCS store objects whole, so there it checks the
 size. A multipart upload cut off by a power cut leaves its parts on S3 until
 a lifecycle rule aborts incomplete uploads, so give the bucket one.
+
+## Standby copies
+
+A managed volume lives on one node, so when that node dies, its app waits for
+it to come back. A standby changes that for an app with one replica: a second
+node keeps a recent copy of the app's managed volumes, and the app states how
+old that copy may get.
+
+```toml
+[app.db]
+image = "postgres:17"
+
+[[app.db.volumes]]
+path = "/var/lib/postgresql/data"
+size = "10Gi"
+
+[app.db.standby]
+max_loss = "5m"          # the data-loss window this app accepts
+```
+
+`max_loss` is the most recent data the app accepts to lose if its node dies:
+from `1m` to `24h`, written like the other durations (`"90s"`, `"5m"`,
+`"1h"`). The copy is asynchronous. There's no synchronous replication, so a
+failover loses whatever was written since the last complete copy, and the
+promise is that this is bounded, stated in advance, and visible when it's at
+risk. Declaring a standby, or changing its window, restarts nothing.
+
+The leader picks the standby node: another node that's ready, carries every
+`placement.required` label of the app, has its volumes directory on Btrfs and
+isn't cordoned or retired. It prefers one with room for the app today, then
+the one holding the fewest standbys. It reserves nothing on that node, so on
+a small cluster a standby costs disk, not CPU or memory. A standby stays on
+its node while that node can hold it: a node that reboots keeps its copy. One
+that gossip has called dead for two minutes, or that's retired, or whose
+labels or volumes no longer fit, hands the standby to another node, which
+starts again from a full copy. So does a move of the app to another node.
+When no node can hold one, the standby is `lost`, with the reason.
+
+Some apps can't have a standby, and `relish apply` refuses them by name:
+
+- an app with more than one replica, an autoscaled app or a daemon set. A
+  standby copies one replica's volumes; apps with replicas usually replicate
+  their own data;
+- an app with a host-path volume (`source`), whose data stays on its node,
+  or with no managed volume at all;
+- on a cluster where no node has its `[storage] volumes` directory on Btrfs,
+  or for an app that already runs on a node without one. Only Btrfs gives a
+  consistent copy of a volume that's being written, and every appliance node
+  has it. Move such an app to a Btrfs node first (`relish move`);
+- on a standalone node, which has no second node to hold the copy.
+
+An app with a standby is placed only on nodes with Btrfs volumes.

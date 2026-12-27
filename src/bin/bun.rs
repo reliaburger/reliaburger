@@ -2320,6 +2320,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         // The autoscaler leaves starting instances out of its averages
         // (#634), and the reports say which they are.
         let autoscaler_reports = aggregated_rx.clone();
+        let standby_reports = aggregated_rx.clone();
         if let Some(council) = &api_council {
             capacity_admission = Some(reliaburger::cluster::orchestrate::spawn_leader_scheduler(
                 Arc::clone(council),
@@ -2468,6 +2469,13 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 tokio::spawn(reliaburger::bun::moves::run_move_leader(
                     Arc::clone(council),
                     membership_rx.clone(),
+                    shutdown.clone(),
+                ));
+                // Standby copies (#2114): so does the standby's.
+                tokio::spawn(reliaburger::bun::standby::run_standby_leader(
+                    Arc::clone(council),
+                    membership_rx.clone(),
+                    standby_reports.clone(),
                     shutdown.clone(),
                 ));
             }

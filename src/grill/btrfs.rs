@@ -58,6 +58,21 @@ pub fn is_btrfs(_path: &Path) -> bool {
     false
 }
 
+/// Whether this node can take and receive consistent cuts of the managed
+/// volumes under `volumes_dir` (#2114): Bun runs as root on Linux, and the
+/// directory, or before it exists the nearest directory above it, is on
+/// Btrfs. Every volume it provisions is then a subvolume
+/// ([`select_backend`]), which `btrfs send` and `receive` need.
+pub fn takes_consistent_cuts(volumes_dir: &Path) -> bool {
+    if !cfg!(target_os = "linux") || !nix::unistd::geteuid().is_root() {
+        return false;
+    }
+    volumes_dir
+        .ancestors()
+        .find(|dir| dir.exists())
+        .is_some_and(is_btrfs)
+}
+
 // ---------------------------------------------------------------------------
 // Argv generation (pure — unit-tested everywhere)
 // ---------------------------------------------------------------------------

@@ -306,7 +306,8 @@ impl fmt::Display for UnplacedReason {
             }
             UnplacedReason::NoCapableNode => {
                 "no ready node can enforce its egress or DNS needs, run its host binary, \
-                 call its secret providers or allow its runtime knobs"
+                 call its secret providers, allow its runtime knobs or, for a standby, \
+                 snapshot its volumes on Btrfs"
             }
             UnplacedReason::HostPortTaken => {
                 "every node that could run it already has its port taken"

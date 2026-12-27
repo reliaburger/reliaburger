@@ -50,6 +50,7 @@ pub mod reusable_executor;
 pub mod runtime_threads;
 pub mod snapshot_worker;
 pub mod spec_read;
+pub mod standby;
 pub mod summary;
 pub mod supervisor;
 pub mod task_array_api;

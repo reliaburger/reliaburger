@@ -3861,6 +3861,20 @@ impl StateMachineInner {
                     return Some(refusal);
                 }
             }
+            RaftRequest::Standby(change) => {
+                let admission = crate::standby::StandbyAdmission {
+                    has_standby: self
+                        .state
+                        .apps
+                        .get(change.app())
+                        .is_some_and(|spec| spec.standby.is_some()),
+                };
+                if let Err(refusal) = self.state.standbys.apply(change, &admission) {
+                    return Some(CouncilResponse::Refused {
+                        reason: refusal.to_string(),
+                    });
+                }
+            }
             RaftRequest::Address(change) => {
                 if let Err(refusal) = self.state.addresses.apply(change) {
                     return Some(CouncilResponse::Refused {
@@ -16646,6 +16660,44 @@ mod tests {
             .find(|placement| placement.ordinal == ordinal)
             .map(|placement| placement.node_id.0.clone())
             .unwrap()
+    }
+
+    /// #2114: the council admits a standby only for an app whose spec has
+    /// one, and every replica of the log stores the same record.
+    #[test]
+    fn a_standby_is_assigned_only_to_an_app_that_declares_one() {
+        let mut inner = StateMachineInner::default();
+        let assign = |app: &AppId| {
+            RaftRequest::Standby(Box::new(crate::standby::StandbyChange::Assign {
+                app: app.clone(),
+                home: NodeId::new("a"),
+                node: NodeId::new("b"),
+                reason: None,
+                at_unix_ms: 1,
+            }))
+        };
+        let plain = placed_web(&mut inner, web_spec("web:v1"), &["a"]);
+        assert!(refusal(inner.apply_request(&assign(&plain))).contains("has no [standby]"));
+        let db = AppId::new("db", "default");
+        let spec: AppSpec = toml::from_str(
+            "image = 'postgres:17'\n[[volumes]]\npath = '/data'\n[standby]\nmax_loss = '5m'\n",
+        )
+        .unwrap();
+        assert!(
+            inner
+                .apply_request(&RaftRequest::AppSpec {
+                    app_id: db.clone(),
+                    spec: Box::new(spec),
+                })
+                .is_none()
+        );
+        assert!(inner.apply_request(&assign(&db)).is_none());
+        let record = inner.state.standbys.get(&db).unwrap();
+        assert_eq!(record.node, Some(NodeId::new("b")));
+        assert_eq!(record.generation, 1);
+        let json = serde_json::to_string(&inner.state).unwrap();
+        let back: crate::council::types::DesiredState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.standbys, inner.state.standbys);
     }
 
     #[test]

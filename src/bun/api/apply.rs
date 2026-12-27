@@ -112,6 +112,19 @@ fn acme_refusal_standalone(state: &ApiState, config: &Config) -> Option<Response
     )))
 }
 
+/// Refuse `[standby]` on a standalone node (#2114): there's no second node
+/// to hold the copy.
+fn standby_refusal_standalone(state: &ApiState, config: &Config) -> Option<Response> {
+    if state.council.is_some() {
+        return None;
+    }
+    let (name, _) = config.app.iter().find(|(_, spec)| spec.standby.is_some())?;
+    Some(acme_refused(format!(
+        "app {name:?} has [standby], which needs a cluster: a standalone node has no \
+         second node to hold the copy"
+    )))
+}
+
 /// Refuse a `tls = "acme"` route when the cluster has no ACME settings
 /// (#1667): no contact means no account, so the route could never get a
 /// certificate. Asked on the leader, after a follower forwards the apply,
@@ -134,6 +147,72 @@ async fn acme_refusal_on_leader(
          in node.toml on the council nodes and restart them, or run `relish acme --set \
          node.toml`. Use tls = \"cluster\" meanwhile"
     )))
+}
+
+/// Refuse an app's `[standby]` the cluster can't give it (#2114, decided
+/// question 5): no node has its volumes on Btrfs, or the app already runs
+/// on a node that hasn't. Asked on the leader, which holds the nodes'
+/// capability reports.
+async fn standby_refusal_on_leader(
+    state: &ApiState,
+    council: &crate::council::CouncilNode,
+    config: &Config,
+) -> Option<Response> {
+    let wanted: Vec<(&String, crate::meat::types::AppId)> = config
+        .app
+        .iter()
+        .filter(|(_, spec)| spec.standby.is_some())
+        .map(|(name, spec)| {
+            (
+                name,
+                crate::meat::types::AppId::new(
+                    name,
+                    spec.namespace.as_deref().unwrap_or("default"),
+                ),
+            )
+        })
+        .collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    // Copied out of the watch in one statement: never hold its borrow.
+    let snapshots: std::collections::BTreeMap<crate::meat::NodeId, bool> = state
+        .aggregated_rx
+        .as_ref()
+        .map_or_else(Default::default, |rx| {
+            rx.borrow()
+                .capabilities
+                .iter()
+                .map(|(node, report)| (node.clone(), report.capabilities.volume_snapshots))
+                .collect()
+        });
+    let homes: Vec<Option<crate::meat::NodeId>> = council
+        .read_desired(|desired| {
+            wanted
+                .iter()
+                .map(|(_, app)| {
+                    desired
+                        .scheduling
+                        .get(app)
+                        .and_then(|placements| placements.first())
+                        .map(|placement| placement.node_id.clone())
+                })
+                .collect()
+        })
+        .await;
+    wanted
+        .iter()
+        .zip(&homes)
+        .find_map(|((name, _), home)| {
+            crate::standby::place::apply_refusal(name, &snapshots, home.as_ref())
+        })
+        .map(|reason| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": reason })),
+            )
+                .into_response()
+        })
 }
 
 pub(super) async fn apply_handler(
@@ -198,6 +277,9 @@ pub(super) async fn apply_handler(
             .into_response();
     }
 
+    if let Some(refusal) = standby_refusal_standalone(&state, &config) {
+        return refusal;
+    }
     if let Some(refusal) = acme_refusal_standalone(&state, &config) {
         return refusal;
     }
@@ -925,6 +1007,9 @@ pub(super) async fn cluster_apply(
     }
 
     if let Some(refusal) = acme_refusal_on_leader(&council, &config).await {
+        return refusal;
+    }
+    if let Some(refusal) = standby_refusal_on_leader(&state, &council, &config).await {
         return refusal;
     }
 

@@ -411,6 +411,10 @@ pub enum RaftRequest {
     /// The state machine admits a request against desired state, and an
     /// activation places the replica on its target in the same entry.
     Move(Box<crate::moves::MoveChange>),
+    /// Assign, record a cut of, lose or clear an app's standby copy
+    /// (#2114). The leader writes all but a clear, which follows the app's
+    /// spec; the state machine admits each against desired state.
+    Standby(Box<crate::standby::StandbyChange>),
     /// Finish an OS rollout: archive it to history and clear the slot.
     OsRolloutClear { rollout_id: String },
     /// Cordon a node for `reason`, set by `set_by` at `set_at_unix_ms`
@@ -1153,6 +1157,11 @@ pub struct DesiredState {
     /// and each moved replica's ownership epoch. No serde default: a
     /// snapshot that lost it would forget which node may run a replica.
     pub moves: crate::moves::Moves,
+    /// Standby copies (#2114): which node holds each standby-protected
+    /// app's copy, and the newest complete cut it holds. No serde default:
+    /// a snapshot that lost it would forget how old every copy is, and a
+    /// failover could start from a cut it can't vouch for.
+    pub standbys: crate::standby::Standbys,
     /// Durable ownership of the single cluster-wide node-chaos slot.
     pub node_fault_reservations: crate::smoker::reservation::NodeFaultReservations,
     /// How many voters the council grows to, when the cluster was created
