@@ -2872,6 +2872,12 @@ enum SnapshotAction {
         /// app fits on.
         #[arg(long, requires = "from")]
         to: Option<String>,
+        /// State that the app's home NODE is powered off. Needed when gossip
+        /// can't see the home: a node cut off from the cluster may still run
+        /// the app, and the restore goes on without its fence only on your
+        /// word.
+        #[arg(long = reliaburger::moves::restore::NODE_IS_OFF, value_name = "NODE", requires = "from")]
+        node_is_off: Option<String>,
         /// Namespace (default: "default").
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
@@ -3511,6 +3517,7 @@ async fn main() -> ExitCode {
                 from: Some(from),
                 archive,
                 to,
+                node_is_off,
                 namespace,
                 volume: _,
             } => {
@@ -3520,6 +3527,7 @@ async fn main() -> ExitCode {
                     from,
                     archive,
                     to.as_deref(),
+                    node_is_off.as_deref(),
                     cli.output,
                 )
                 .await
@@ -9008,6 +9016,8 @@ mod tests {
             "default/db/a/data/manifests/1-x.json",
             "--to",
             "node-2",
+            "--node-is-off",
+            "node-1",
         ])
         .unwrap();
         match cli.command {
@@ -9018,6 +9028,7 @@ mod tests {
                         from,
                         archive,
                         to,
+                        node_is_off,
                         ..
                     },
             } => {
@@ -9025,6 +9036,7 @@ mod tests {
                 assert_eq!(from.as_deref(), Some("s3://backups/rb"));
                 assert_eq!(archive, vec!["default/db/a/data/manifests/1-x.json"]);
                 assert_eq!(to.as_deref(), Some("node-2"));
+                assert_eq!(node_is_off.as_deref(), Some("node-1"));
             }
             _ => panic!("expected a restore from an object store"),
         }

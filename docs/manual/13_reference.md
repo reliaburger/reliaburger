@@ -68,7 +68,7 @@ Changing it:
 | `fault list`, `fault clear` | `faults` and `warnings`; the node's `message` |
 | `fault scenario` | each step's `outcome` once the run ends; with `--dry-run`, the timeline |
 | `snapshot restore`, `snapshot delete` | the `change`, `app`, `namespace` and `snapshot` |
-| `snapshot restore --from` | the restore's move record, as `move status ID` prints it, with `mode: "restore"` and a `restore` object: `from`, each volume's `archives` (`volume`, `manifest`, `size_bytes`) and, once it has failed, the reader's `failure` code |
+| `snapshot restore --from` | the restore's move record, as `move status ID` prints it, with `mode: "restore"` and a `restore` object: `from`, each volume's `archives` (`volume`, `manifest`, `size_bytes`), `home_off` (the node `--node-is-off` named), `app_stopped`, and, once it has failed, the reader's `failure` code |
 | `images delete` | the `repository` and `tag` |
 | `build` | each image built: its `name`, `build_id`, `context_digest` and `image` |
 | `sign` | the `image`, the `digest` it signed and the cluster's `message` |

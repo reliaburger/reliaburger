@@ -5985,27 +5985,7 @@ pub fn choose_archives(
 ) -> Result<Vec<crate::moves::RestoreChoice>, RelishError> {
     let mut chosen: Vec<crate::moves::RestoreChoice> = Vec::new();
     if named.is_empty() {
-        // `listed` is newest first, so the first of each volume wins.
-        for archive in listed {
-            if let Ok(manifest) = archive.manifest
-                && !chosen
-                    .iter()
-                    .any(|choice| choice.volume == manifest.volume_path)
-            {
-                chosen.push(crate::moves::RestoreChoice {
-                    volume: manifest.volume_path,
-                    manifest: archive.manifest_key,
-                });
-            }
-        }
-        if chosen.is_empty() {
-            return Err(RelishError::Recovery(
-                "the store holds no readable archive for the app; `relish snapshot list --from` \
-                 says why"
-                    .to_string(),
-            ));
-        }
-        return Ok(chosen);
+        return newest_whole_snapshot(listed);
     }
     let mut listed = listed;
     for key in named {
@@ -6044,6 +6024,60 @@ pub fn choose_archives(
     Ok(chosen)
 }
 
+/// The newest snapshot with a readable archive for every volume the store
+/// holds for the app, so the volumes come back from one moment (#3265
+/// review). A snapshot is one node's name for one sweep: every volume's
+/// archive from that node under that name. `listed` is newest first.
+fn newest_whole_snapshot(
+    listed: Vec<crate::grill::archive::ListedArchive>,
+) -> Result<Vec<crate::moves::RestoreChoice>, RelishError> {
+    let readable: Vec<_> = listed
+        .into_iter()
+        .filter_map(|archive| archive.manifest.ok().map(|m| (archive.manifest_key, m)))
+        .collect();
+    let mut volumes: Vec<&str> = readable
+        .iter()
+        .map(|(_, manifest)| manifest.volume_path.as_str())
+        .collect();
+    volumes.sort_unstable();
+    volumes.dedup();
+    if volumes.is_empty() {
+        return Err(RelishError::Recovery(
+            "the store holds no readable archive for the app; `relish snapshot list --from` \
+             says why"
+                .to_string(),
+        ));
+    }
+    let mut tried: Vec<(&str, &str)> = Vec::new();
+    for (_, newest) in &readable {
+        let snapshot = (newest.node.as_str(), newest.snapshot.as_str());
+        if tried.contains(&snapshot) {
+            continue;
+        }
+        tried.push(snapshot);
+        let mut chosen = Vec::new();
+        for volume in &volumes {
+            if let Some((key, manifest)) = readable.iter().find(|(_, manifest)| {
+                (manifest.node.as_str(), manifest.snapshot.as_str()) == snapshot
+                    && manifest.volume_path == *volume
+            }) {
+                chosen.push(crate::moves::RestoreChoice {
+                    volume: manifest.volume_path.clone(),
+                    manifest: key.clone(),
+                });
+            }
+        }
+        if chosen.len() == volumes.len() {
+            return Ok(chosen);
+        }
+    }
+    Err(RelishError::Recovery(format!(
+        "no snapshot in the store has a readable archive for every volume ({}); name one \
+         archive per volume with --archive",
+        volumes.join(", ")
+    )))
+}
+
 /// The archive key a listed manifest names, so `--archive` takes either.
 fn archive_key_of(archive: &crate::grill::archive::ListedArchive) -> Option<&String> {
     archive
@@ -6064,6 +6098,7 @@ pub async fn snapshot_restore_from(
     from: &str,
     archives: &[String],
     to: Option<&str>,
+    node_is_off: Option<&str>,
     output: OutputFormat,
 ) -> Result<(), RelishError> {
     let store = crate::grill::archive::ArchiveStore::from_url(from)
@@ -6078,6 +6113,7 @@ pub async fn snapshot_restore_from(
         from: from.to_string(),
         archives: choose_archives(listed, archives)?,
         to: to.map(str::to_string),
+        node_is_off: node_is_off.map(str::to_string),
     };
     let record = BunClient::default_local().restore_request(&command).await?;
     print_output(&super::move_cmd::Shown(record), output)
@@ -6176,10 +6212,26 @@ mod tests {
         }
     }
 
-    /// #2115: with no `--archive`, a restore takes the newest readable
-    /// archive of each volume (the listing is newest first).
+    fn taken(
+        key: &str,
+        volume: &str,
+        node: &str,
+        snapshot: &str,
+    ) -> crate::grill::archive::ListedArchive {
+        let mut archive = listed(key, volume);
+        if let Ok(manifest) = archive.manifest.as_mut() {
+            manifest.node = node.to_string();
+            manifest.snapshot = snapshot.to_string();
+        }
+        archive
+    }
+
+    /// #3265 review: with no `--archive`, a restore takes the newest
+    /// snapshot with a readable archive for every volume, so the volumes
+    /// come back from one moment, skipping a newer one that lacks a volume
+    /// (the listing is newest first).
     #[test]
-    fn a_restore_takes_the_newest_readable_archive_of_each_volume() {
+    fn a_restore_takes_the_newest_snapshot_that_covers_every_volume() {
         let unreadable = crate::grill::archive::ListedArchive {
             manifest_key: "m0".into(),
             manifest: Err(crate::grill::archive::ArchiveError::ManifestMissing {
@@ -6189,9 +6241,10 @@ mod tests {
         let chosen = super::choose_archives(
             vec![
                 unreadable,
-                listed("m1", "/data"),
-                listed("m2", "/logs"),
-                listed("m3", "/data"),
+                taken("m1", "/data", "a", "300"),
+                taken("m2", "/data", "a", "200"),
+                taken("m3", "/logs", "a", "200"),
+                taken("m4", "/logs", "a", "100"),
             ],
             &[],
         )
@@ -6200,8 +6253,18 @@ mod tests {
             .iter()
             .map(|choice| (choice.volume.as_str(), choice.manifest.as_str()))
             .collect();
-        assert_eq!(picked, [("/data", "m1"), ("/logs", "m2")]);
+        assert_eq!(picked, [("/data", "m2"), ("/logs", "m3")]);
         assert!(super::choose_archives(Vec::new(), &[]).is_err());
+        let torn = super::choose_archives(
+            vec![
+                taken("m1", "/data", "a", "300"),
+                taken("m2", "/logs", "b", "300"),
+            ],
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(torn.contains("name one archive per volume"), "{torn}");
     }
 
     /// #2115: a named archive must be in the store and readable (its

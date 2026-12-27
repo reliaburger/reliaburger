@@ -281,6 +281,24 @@ pub enum ArchiveError {
     Unpack { archive: String, reason: String },
     #[error("restore destination {path} already exists")]
     DestinationExists { path: PathBuf },
+    #[error(
+        "archive {archive} needs {needed} bytes free on the volumes filesystem and only \
+         {available} are; free some space and restore again"
+    )]
+    NoSpace {
+        archive: String,
+        needed: u64,
+        available: u64,
+    },
+    #[error(
+        "archive {archive} holds {needed} bytes, more than the volume's size of {size}; give \
+         the volume a larger `size` and restore again"
+    )]
+    VolumeTooSmall {
+        archive: String,
+        needed: u64,
+        size: u64,
+    },
     #[error("manifest {manifest} is for {found}, not {expected}")]
     OtherVolume {
         manifest: String,
@@ -309,10 +327,32 @@ impl ArchiveError {
             Self::Unpack { .. } => "unpack_failed",
             Self::DestinationExists { .. } => "destination_exists",
             Self::OtherVolume { .. } => "other_volume",
+            Self::NoSpace { .. } => "no_space",
+            Self::VolumeTooSmall { .. } => "volume_too_small",
             Self::Store(_) => "object_store",
             Self::Io(_) => "io",
         }
     }
+
+    /// Every code [`ArchiveError::code`] gives.
+    pub const CODES: &'static [&'static str] = &[
+        "invalid_destination",
+        "manifest_missing",
+        "manifest_unreadable",
+        "manifest_mismatch",
+        "other_cluster",
+        "archive_missing",
+        "truncated",
+        "corrupted",
+        "wrong_key",
+        "unpack_failed",
+        "destination_exists",
+        "other_volume",
+        "no_space",
+        "volume_too_small",
+        "object_store",
+        "io",
+    ];
 
     fn from_read(manifest: &str, archive: &str, problem: ReadProblem) -> Self {
         let archive = archive.to_string();
@@ -580,6 +620,7 @@ impl ArchiveStore {
                 destination,
                 into: Into_::New,
                 expect: None,
+                room: None,
                 progress: None,
             },
         )
@@ -606,6 +647,7 @@ impl ArchiveStore {
         seal: &Arc<ArchiveSeal>,
         staging: &Path,
         expect: &ArchiveVolume,
+        room: Room,
         progress: Arc<std::sync::atomic::AtomicU64>,
     ) -> Result<ArchiveManifest, ArchiveError> {
         self.restore(
@@ -615,6 +657,7 @@ impl ArchiveStore {
                 destination: staging,
                 into: Into_::EmptyStaging,
                 expect: Some(expect),
+                room: Some(room),
                 progress: Some(progress),
             },
         )
@@ -631,6 +674,7 @@ impl ArchiveStore {
             destination,
             into,
             expect,
+            room,
             progress,
         } = unpacking;
         let key = object_store::path::Path::from(manifest_key);
@@ -667,6 +711,11 @@ impl ArchiveStore {
         // header's few bytes, and fetch the archive only after.
         self.check_before_download(manifest_key, &manifest, seal)
             .await?;
+        // The sizes are the authenticated manifest's now: refuse an archive
+        // that can't fit before a byte of it lands (#3265 review).
+        if let Some(room) = room {
+            room.check(&manifest)?;
+        }
         let download = self
             .download(&manifest, &parent, progress.as_deref())
             .await?;
@@ -835,9 +884,21 @@ impl ArchiveStore {
             if let Some(progress) = progress {
                 progress.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
             }
-            file.write_all(chunk)
-                .await
-                .map_err(|e| ArchiveError::Io(format!("download spool: {e}")))?;
+            file.write_all(chunk).await.map_err(|e| {
+                // A full disk or quota won't empty itself: fail for good.
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+                ) {
+                    ArchiveError::NoSpace {
+                        archive: manifest.archive.clone(),
+                        needed: manifest.archive_bytes,
+                        available: found.saturating_sub(chunk.len() as u64),
+                    }
+                } else {
+                    ArchiveError::Io(format!("download spool: {e}"))
+                }
+            })?;
         }
         file.flush()
             .await
@@ -882,10 +943,56 @@ enum Into_ {
 }
 
 /// What one restore unpacks, where, and what it checks on the way.
+/// The room a restore has where it unpacks (#2115): the volumes
+/// filesystem's free bytes, which the download spool also takes, and the
+/// size the restored volume gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    /// Free bytes on the filesystem the spool and the staging are on.
+    pub free_bytes: u64,
+    /// The size the restored volume gets, if it has one.
+    pub volume_size: Option<u64>,
+    /// Whether the unpacked files take that filesystem's free space too:
+    /// not for a loop image, which is allocated in full beforehand.
+    pub unpacks_here: bool,
+}
+
+impl Room {
+    /// Whether `manifest`'s archive fits: its files in the volume's size,
+    /// and the spool and the files in the free space, with a tenth spare.
+    pub fn check(&self, manifest: &ArchiveManifest) -> Result<(), ArchiveError> {
+        // What the snapshot held, or for one that didn't say, at least
+        // what its archive holds.
+        let unpacked = manifest.snapshot_bytes.max(manifest.archive_bytes);
+        if let Some(size) = self.volume_size
+            && manifest.snapshot_bytes > size
+        {
+            return Err(ArchiveError::VolumeTooSmall {
+                archive: manifest.archive.clone(),
+                needed: manifest.snapshot_bytes,
+                size,
+            });
+        }
+        let needed =
+            manifest
+                .archive_bytes
+                .saturating_add(if self.unpacks_here { unpacked } else { 0 });
+        if self.free_bytes < needed.saturating_add(needed / 10) {
+            return Err(ArchiveError::NoSpace {
+                archive: manifest.archive.clone(),
+                needed,
+                available: self.free_bytes,
+            });
+        }
+        Ok(())
+    }
+}
+
 struct Unpacking<'a> {
     destination: &'a Path,
     into: Into_,
     expect: Option<&'a ArchiveVolume>,
+    room: Option<Room>,
     progress: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 

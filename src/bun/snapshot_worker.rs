@@ -2683,6 +2683,13 @@ mod tests {
         assert_eq!(std::fs::read(out.path().join("keep")).unwrap(), b"mine");
     }
 
+    /// Room enough for any test archive.
+    const ROOMY: crate::grill::archive::Room = crate::grill::archive::Room {
+        free_bytes: u64::MAX,
+        volume_size: None,
+        unpacks_here: true,
+    };
+
     fn db_data() -> crate::grill::archive::ArchiveVolume {
         crate::grill::archive::ArchiveVolume {
             namespace: "default".into(),
@@ -2708,6 +2715,7 @@ mod tests {
                 &test_seal(),
                 &staging,
                 &db_data(),
+                ROOMY,
                 progress.clone(),
             )
             .await
@@ -2755,6 +2763,7 @@ mod tests {
                 &test_seal(),
                 &staging,
                 &db_data(),
+                ROOMY,
                 progress.clone(),
             )
             .await
@@ -2775,12 +2784,98 @@ mod tests {
                 &other_key,
                 &staging,
                 &db_data(),
+                ROOMY,
                 progress.clone(),
             )
             .await
             .unwrap_err();
         assert_eq!(error.code(), "wrong_key", "{error}");
         assert_eq!(progress.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// #3265 review: an archive that can't fit is refused by the
+    /// authenticated manifest's sizes before a byte downloads, for good:
+    /// bigger than the volume's size, or than the volumes filesystem's free
+    /// space for the spool and the files.
+    #[tokio::test]
+    async fn an_archive_that_cant_fit_is_refused_before_it_downloads() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, &incompressible(100_000)).await;
+        let out = tempfile::tempdir().unwrap();
+        let staging = out.path().join("staged");
+        std::fs::create_dir(&staging).unwrap();
+        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let cramped = crate::grill::archive::Room {
+            free_bytes: 50_000,
+            ..ROOMY
+        };
+        let error = read_back(&store)
+            .restore_into_staging(
+                &manifest,
+                &test_seal(),
+                &staging,
+                &db_data(),
+                cramped,
+                progress.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "no_space", "{error}");
+        assert!(!crate::moves::restore::worth_retrying(&error));
+        let small = crate::grill::archive::Room {
+            volume_size: Some(1_000),
+            ..ROOMY
+        };
+        let listed = read_back(&store).list("default", "db").await.unwrap();
+        let snapshot_bytes = listed[0].manifest.as_ref().unwrap().snapshot_bytes;
+        if snapshot_bytes > 1_000 {
+            let error = read_back(&store)
+                .restore_into_staging(
+                    &manifest,
+                    &test_seal(),
+                    &staging,
+                    &db_data(),
+                    small,
+                    progress.clone(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "volume_too_small", "{error}");
+        }
+        assert_eq!(progress.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(
+            std::fs::read_dir(out.path()).unwrap().count(),
+            1,
+            "no spool"
+        );
+    }
+
+    /// The room check on its own: the files must fit the volume's size, and
+    /// the spool plus the files (or the spool alone, for a loop image
+    /// allocated beforehand) the free space with a tenth spare.
+    #[test]
+    fn the_room_check_counts_the_spool_and_the_files_where_they_land() {
+        let mut manifest = crate::grill::archive::manifest::tests::sample();
+        manifest.archive_bytes = 100;
+        manifest.snapshot_bytes = 1_000;
+        let room = |free, size, unpacks_here| crate::grill::archive::Room {
+            free_bytes: free,
+            volume_size: size,
+            unpacks_here,
+        };
+        assert!(room(1_210, None, true).check(&manifest).is_ok());
+        assert_eq!(
+            room(1_209, None, true).check(&manifest).unwrap_err().code(),
+            "no_space"
+        );
+        assert!(room(110, Some(1_000), false).check(&manifest).is_ok());
+        assert_eq!(
+            room(u64::MAX, Some(999), true)
+                .check(&manifest)
+                .unwrap_err()
+                .code(),
+            "volume_too_small"
+        );
     }
 
     /// #2115: an archive of another app or volume never lands in a volume,
@@ -2799,7 +2894,14 @@ mod tests {
             ..db_data()
         };
         let error = read_back(&store)
-            .restore_into_staging(&manifest, &test_seal(), &staging, &other, progress.clone())
+            .restore_into_staging(
+                &manifest,
+                &test_seal(),
+                &staging,
+                &other,
+                ROOMY,
+                progress.clone(),
+            )
             .await
             .unwrap_err();
         assert_eq!(error.code(), "other_volume", "{error}");
@@ -2811,6 +2913,7 @@ mod tests {
                 &test_seal(),
                 &staging,
                 &db_data(),
+                ROOMY,
                 progress.clone(),
             )
             .await
@@ -2821,7 +2924,7 @@ mod tests {
         std::fs::remove_file(staging.join("keep")).unwrap();
         let other_key = Arc::new(ArchiveSeal::new([9; 32], TEST_CLUSTER.to_string()));
         let error = read_back(&store)
-            .restore_into_staging(&manifest, &other_key, &staging, &db_data(), progress)
+            .restore_into_staging(&manifest, &other_key, &staging, &db_data(), ROOMY, progress)
             .await
             .unwrap_err();
         assert_eq!(error.code(), "wrong_key", "{error}");

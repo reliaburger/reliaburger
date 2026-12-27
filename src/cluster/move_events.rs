@@ -232,6 +232,12 @@ fn life_details(change: &str, record: &MoveRecord) -> BTreeMap<String, String> {
         if let Some(failure) = &restore.failure {
             details.insert("failure".to_string(), failure.clone());
         }
+        if let Some(off) = &restore.home_off {
+            details.insert("node_is_off".to_string(), off.clone());
+        }
+        if restore.app_stopped {
+            details.insert("app_stopped".to_string(), "true".to_string());
+        }
     }
     details
 }
@@ -276,13 +282,20 @@ fn requested_event(record: &MoveRecord) -> MoveEvent {
     let message = match &record.restore {
         Some(restore) => format!(
             "restore {} requested by {}: {} from the archives in {} to {}{volumes}, replacing \
-             its copy on {}",
+             its copy on {}{}",
             record.id,
             asked_by(record),
             replica_name(&record.replica),
             clipped(&restore.from),
             record.target,
             record.source,
+            restore
+                .home_off
+                .as_ref()
+                .map_or_else(String::new, |off| format!(
+                    ", on {}'s word that {off} is powered off",
+                    asked_by(record)
+                )),
         ),
         None => format!(
             "move {} requested by {}: {} from {} to {}, cold{volumes}",
@@ -357,12 +370,22 @@ fn ending_event(record: &MoveRecord) -> Option<MoveEvent> {
                 .changed_at_unix_ms
                 .saturating_sub(record.requested_at_unix_ms)
                 / 1000;
-            let message = format!(
-                "{} {id} completed after {}: {replica} runs healthy on {}",
-                noun(record),
-                duration_words(took),
-                record.target
-            );
+            let message = if record.restore.as_ref().is_some_and(|r| r.app_stopped) {
+                format!(
+                    "restore {id} completed after {}: {replica}'s volumes are the archive's on \
+                     {}, its home; the app stays stopped until you apply it again (`relish \
+                     apply`)",
+                    duration_words(took),
+                    record.target
+                )
+            } else {
+                format!(
+                    "{} {id} completed after {}: {replica} runs healthy on {}",
+                    noun(record),
+                    duration_words(took),
+                    record.target
+                )
+            };
             let mut event = life_event("completed", record, EventSeverity::Info, message);
             event
                 .details
@@ -562,6 +585,8 @@ mod tests {
                 from: "s3://backups/volumes".into(),
                 archives: Vec::new(),
                 failure: (phase == MovePhase::Cancelled).then(|| "corrupted".to_string()),
+                home_off: None,
+                app_stopped: false,
             }),
             reason: (phase == MovePhase::Cancelled)
                 .then(|| "n3 couldn't restore the archive (corrupted): digest".to_string()),
@@ -588,6 +613,48 @@ mod tests {
             cancelled[0].message
         );
         assert_eq!(cancelled[0].details["failure"], "corrupted");
+    }
+
+    /// #3265 review: the timeline names the operator's statement that the
+    /// home is powered off, and a stopped app's completed restore says the
+    /// app stays stopped and how to start it.
+    #[test]
+    fn a_restore_names_the_off_statement_and_a_stopped_apps_next_step() {
+        let restore = |phase| MoveRecord {
+            mode: MoveMode::Restore,
+            cause: crate::moves::MoveCause::Operator,
+            requested_by: "alice".into(),
+            restore: Some(crate::moves::RestoreSource {
+                from: "s3://backups/volumes".into(),
+                archives: Vec::new(),
+                failure: None,
+                home_off: Some("n1".into()),
+                app_stopped: true,
+            }),
+            ..record(4, phase)
+        };
+        let mut observer = leading();
+        let requested = observer.observe(&moves(&[restore(MovePhase::Requested)]));
+        assert!(
+            requested[0]
+                .message
+                .contains("on alice's word that n1 is powered off"),
+            "{}",
+            requested[0].message
+        );
+        assert_eq!(requested[0].details["node_is_off"], "n1");
+        let done = observer.observe(&moves(&[restore(MovePhase::Completed)]));
+        let completed = done
+            .iter()
+            .find(|event| event.details[CHANGE_KEY] == "completed")
+            .unwrap();
+        assert!(
+            completed
+                .message
+                .contains("stays stopped until you apply it again"),
+            "{}",
+            completed.message
+        );
     }
 
     /// A new leader finds moves its predecessor already recorded. It seeds

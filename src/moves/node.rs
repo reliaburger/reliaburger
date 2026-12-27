@@ -165,6 +165,14 @@ pub enum MoveReport {
         /// The node reporting.
         node: NodeId,
     },
+    /// The target of a restore holds the restored copy at the live path
+    /// (#3265 review): for a stopped app, nothing starts there to say so.
+    Switched {
+        /// The move.
+        id: MoveId,
+        /// The node reporting.
+        node: NodeId,
+    },
     /// The target of a restore couldn't unpack its archive, and never will
     /// (#2115): the archive is missing, corrupted, truncated, sealed under
     /// another key or by another cluster, or this node has no key to open
@@ -202,6 +210,7 @@ impl MoveReport {
             | MoveReport::Hashing { id, .. }
             | MoveReport::Refused { id, .. }
             | MoveReport::RestoreFailed { id, .. }
+            | MoveReport::Switched { id, .. }
             | MoveReport::Healthy { id, .. } => *id,
         }
     }
@@ -217,6 +226,7 @@ impl MoveReport {
             | MoveReport::Hashing { node, .. }
             | MoveReport::Refused { node, .. }
             | MoveReport::RestoreFailed { node, .. }
+            | MoveReport::Switched { node, .. }
             | MoveReport::Healthy { node, .. } => node,
         }
     }

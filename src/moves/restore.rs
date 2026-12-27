@@ -21,6 +21,102 @@ use crate::grill::archive::{ArchiveError, ArchiveSeal};
 /// The code a target reports when it has no master key to open archives.
 pub const NO_MASTER_KEY: &str = "no_master_key";
 
+/// The code a target reports for a restore source it won't open: a URL
+/// with credentials in it, or one too long (#3265 review).
+pub const INVALID_SOURCE: &str = "invalid_source";
+
+/// The long name of the flag by which an operator states that a restore's
+/// home node is powered off: `relish snapshot restore --node-is-off NODE`.
+/// Gossip can't tell a dead node from a cut-off one that still runs the
+/// app, so a restore that skips the home's fence needs this statement
+/// (#3265 review). Kept in one place so it can be renamed in one place.
+pub const NODE_IS_OFF: &str = "node-is-off";
+
+/// The flag as an operator types it.
+pub fn node_is_off_flag() -> String {
+    format!("--{NODE_IS_OFF}")
+}
+
+/// The longest `from` URL, manifest key or volume path a restore takes.
+pub const MAX_SOURCE_BYTES: usize = 1024;
+
+/// The most archives one restore takes: one per volume.
+pub const MAX_ARCHIVES: usize = 32;
+
+/// Check a restore's source before it goes into the council, which any
+/// token may read (`GET /v1/moves`): a `file://`, `s3://` or `gs://` URL
+/// with no user, password, query or fragment, so no credential or
+/// presigned URL is ever stored, and bounded lengths and count. The target
+/// checks the same before it opens anything.
+pub fn check_source(source: &crate::moves::RestoreSource) -> Result<(), String> {
+    if source.from.len() > MAX_SOURCE_BYTES {
+        return Err(format!(
+            "the store URL is longer than {MAX_SOURCE_BYTES} bytes"
+        ));
+    }
+    let url = url::Url::parse(&source.from)
+        .map_err(|error| format!("{:?} isn't a URL: {error}", source.from))?;
+    if !matches!(url.scheme(), "file" | "s3" | "gs") {
+        return Err(format!(
+            "the store must be file://, s3:// or gs://, not {}://",
+            url.scheme()
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(
+            "the store URL carries a user or password; give the nodes credentials in their \
+             environment instead, as the snapshot schedule takes them"
+                .to_string(),
+        );
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(
+            "the store URL has a query or fragment (a presigned URL?); name the bucket and \
+             prefix only"
+                .to_string(),
+        );
+    }
+    if source.archives.is_empty() || source.archives.len() > MAX_ARCHIVES {
+        return Err(format!(
+            "a restore takes 1 to {MAX_ARCHIVES} archives, not {}",
+            source.archives.len()
+        ));
+    }
+    for archive in &source.archives {
+        if archive.manifest.len() > MAX_SOURCE_BYTES || archive.volume.len() > MAX_SOURCE_BYTES {
+            return Err(format!(
+                "a manifest key or volume path is longer than {MAX_SOURCE_BYTES} bytes"
+            ));
+        }
+        if archive.manifest.is_empty() || archive.manifest.chars().any(char::is_control) {
+            return Err("a manifest key is empty or holds control characters".to_string());
+        }
+    }
+    if let Some(node) = &source.home_off
+        && (node.is_empty() || node.len() > MAX_SOURCE_BYTES)
+    {
+        return Err("the node named as powered off is empty or too long".to_string());
+    }
+    Ok(())
+}
+
+/// Whether `code` is one a restore's target may report: the archive
+/// reader's, or this module's own.
+pub fn known_code(code: &str) -> bool {
+    ArchiveError::CODES.contains(&code) || code == NO_MASTER_KEY || code == INVALID_SOURCE
+}
+
+/// What an operator can do about a restore that failed with `code`, if
+/// there's more to say than the reason.
+pub fn hint(code: &str) -> Option<&'static str> {
+    match code {
+        "manifest_mismatch" | "corrupted" | "truncated" | "archive_missing" => Some(
+            "name another (older) archive with --archive; `relish snapshot list --from` lists them",
+        ),
+        _ => None,
+    }
+}
+
 // A std mutex: every use is a short synchronous read or write, never held
 // across an `.await`, as `serving`'s registries are.
 fn seals() -> MutexGuard<'static, BTreeMap<String, Arc<ArchiveSeal>>> {

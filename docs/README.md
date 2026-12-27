@@ -1691,11 +1691,13 @@ that name take `--volume`. `retain` must be at least 1 when `interval_secs` is s
 
 From 0.4.2 an archive comes back onto any node, Btrfs or not:
 `relish snapshot restore APP --from URL [--archive KEY] [--to NODE]` is a cold
-move whose source is the archive. Stop the app first (or its home is dead);
-the target unpacks the archive into private staging with the volume's size,
-activation switches it in, and the app starts there. `relish move status`
-follows it, and a failed archive is reported by its code (`corrupted`,
-`wrong_key`, `other_cluster`, ...).
+move whose source is the archive. Stop the app first; when gossip can't see
+its home, add `--node-is-off NODE` to state that the home is powered off. The
+target unpacks the archive into private staging with the volume's size, and
+activation switches it in and makes the target the app's home; a stopped app
+stays stopped until you apply it again. `relish move status` follows it, and
+a failed archive is reported by its code (`corrupted`, `wrong_key`,
+`no_space`, ...).
 
 ### Apps
 

@@ -41,6 +41,9 @@ pub struct MoveGuard {
     /// Moves this node can't carry the volumes of, and why, found before
     /// the source stops the replica ([`MoveGuard::vet`]).
     refusals: std::collections::BTreeMap<crate::moves::MoveId, String>,
+    /// Restores whose restored copy this node, as their target, has
+    /// switched in at the live path (#3265 review).
+    switched: std::collections::BTreeSet<crate::moves::MoveId>,
     /// Restores whose archive this node, as their target, can't unpack and
     /// never will: the archive reader's code, and why (#2115).
     restore_failures: std::collections::BTreeMap<crate::moves::MoveId, (String, String)>,
@@ -374,6 +377,12 @@ impl MoveGuard {
             }
         }
         for order in &assignments.moves.incoming {
+            if order.phase.past_activation() && self.switched.contains(&order.id) {
+                reports.push(MoveReport::Switched {
+                    id: order.id,
+                    node: NodeId(node_name.to_string()),
+                });
+            }
             if let Some((code, reason)) = self.restore_failures.get(&order.id)
                 && !order.phase.activated()
                 && !order.phase.is_finished()
@@ -561,12 +570,18 @@ impl MoveGuard {
                 }
                 phase if phase.past_activation() => {
                     let switched = switch_in(&volumes_dir, order).await;
-                    if let Err(reason) = switched {
-                        crate::diag!(
-                            "moves: {} can't start here yet: its moved volume isn't in place ({reason})",
-                            order.replica
-                        );
-                        strip_replica(assignments, &order.replica);
+                    match switched {
+                        Err(reason) => {
+                            crate::diag!(
+                                "moves: {} can't start here yet: its moved volume isn't in place ({reason})",
+                                order.replica
+                            );
+                            strip_replica(assignments, &order.replica);
+                        }
+                        Ok(()) if order.restore.is_some() => {
+                            self.switched.insert(order.id);
+                        }
+                        Ok(()) => {}
                     }
                 }
                 _ => {}
@@ -574,6 +589,7 @@ impl MoveGuard {
         }
         let live: std::collections::BTreeSet<_> = incoming.iter().map(|order| order.id).collect();
         self.imported.retain(|id| live.contains(id));
+        self.switched.retain(|id| live.contains(id));
         // An import whose move this node no longer hears of stops too.
         for (id, stop) in &self.stops {
             if !live.contains(id) {
@@ -877,14 +893,13 @@ async fn restore_volumes(
             }
         }
     };
+    // Never open a source the council shouldn't have stored (#3265 review).
+    crate::moves::restore::check_source(&restore).map_err(|reason| ImportFailure::Archive {
+        code: crate::moves::restore::INVALID_SOURCE.to_string(),
+        reason,
+    })?;
     let store =
         crate::grill::archive::ArchiveStore::from_url(&restore.from).map_err(archive_failure)?;
-    {
-        let volumes_dir = volumes_dir.clone();
-        tokio::task::spawn_blocking(move || free_bytes(&volumes_dir))
-            .await
-            .map_err(|error| error.to_string())??;
-    }
     for archive in &restore.archives {
         if stop.load(Ordering::Relaxed) {
             return Err("the restore was cancelled".to_string().into());
@@ -909,28 +924,38 @@ async fn restore_volumes(
             let volume = archive.volume.clone();
             let size = archive.size_bytes;
             let id = order.id;
-            tokio::task::spawn_blocking(move || -> Result<bool, ImportFailure> {
-                let done = crate::moves::volume::read_receipt(&paths.receipt)
-                    .map_err(|error| error.to_string())?
-                    .is_some_and(|receipt| receipt.move_id == id)
-                    && paths.staged.is_dir();
-                if done {
-                    return Ok(true);
-                }
-                // An earlier attempt's receipt-less staging is nothing:
-                // emptied, and filled again.
-                crate::grill::volume::VolumeManager::new(volumes_dir)
-                    .prepare_move_staging(&paths.staged, Path::new(&volume), size)
-                    .map_err(|error| ImportFailure::Refuse(format!("staging {volume}: {error}")))?;
-                clear_staging_contents(&paths.staged).map_err(|error| error.to_string())?;
-                Ok(false)
-            })
+            tokio::task::spawn_blocking(
+                move || -> Result<Option<crate::grill::archive::Room>, ImportFailure> {
+                    let done = crate::moves::volume::read_receipt(&paths.receipt)
+                        .map_err(|error| error.to_string())?
+                        .is_some_and(|receipt| receipt.move_id == id)
+                        && paths.staged.is_dir();
+                    if done {
+                        return Ok(None);
+                    }
+                    // An earlier attempt's receipt-less staging is nothing:
+                    // emptied, and filled again.
+                    let backend = crate::grill::volume::VolumeManager::new(volumes_dir.clone())
+                        .prepare_move_staging(&paths.staged, Path::new(&volume), size)
+                        .map_err(|error| {
+                            ImportFailure::Refuse(format!("staging {volume}: {error}"))
+                        })?;
+                    clear_staging_contents(&paths.staged).map_err(|error| error.to_string())?;
+                    // Measured once the staging is made: a loop image is
+                    // allocated in full, and holds the files itself.
+                    Ok(Some(crate::grill::archive::Room {
+                        free_bytes: free_bytes(&volumes_dir)?,
+                        volume_size: size,
+                        unpacks_here: backend != crate::grill::btrfs::VolumeBackend::LoopMount,
+                    }))
+                },
+            )
             .await
             .map_err(|error| error.to_string())??
         };
-        if staging {
+        let Some(room) = staging else {
             continue;
-        }
+        };
         let expect = crate::grill::archive::ArchiveVolume {
             namespace: order.replica.app.namespace.clone(),
             app: order.replica.app.name.clone(),
@@ -942,6 +967,7 @@ async fn restore_volumes(
                 &seal,
                 &paths.staged,
                 &expect,
+                room,
                 written.clone(),
             )
             .await
@@ -1602,6 +1628,8 @@ mod tests {
                     size_bytes: None,
                 }],
                 failure: None,
+                home_off: None,
+                app_stopped: false,
             }),
         }
     }
@@ -1680,6 +1708,28 @@ mod tests {
             b"from the archive"
         );
         assert_eq!(std::fs::read(paths.displaced.join("rows")).unwrap(), b"old");
+        // The old copy set aside is a volume of its own, which `relish
+        // volumes` lists and `relish volumes delete` removes: nothing
+        // removes it unasked (#3265 review).
+        crate::grill::volume::record_moved_volume(&paths.displaced, None).unwrap();
+        let listed = crate::grill::volume::VolumeManager::new(volumes.path().to_path_buf())
+            .provisioned_volumes("default", "db");
+        assert!(
+            listed.contains(&"/data.move-displaced-m3".to_string()),
+            "{listed:?}"
+        );
+    }
+
+    /// #3265 review: a target never opens a restore source with
+    /// credentials or a query in it, whatever the council stored.
+    #[tokio::test]
+    async fn a_restore_target_refuses_a_source_with_credentials() {
+        let volumes = tempfile::tempdir().unwrap();
+        let order = restore_order_from("s3://key:secret@bucket/prefix", "m.json");
+        match run_restore(volumes.path(), &order, restore_seal()).await {
+            Err(ImportFailure::Archive { code, .. }) => assert_eq!(code, "invalid_source"),
+            other => panic!("expected invalid_source: {other:?}"),
+        }
     }
 
     /// As root on Linux with Btrfs tools (#2115, the 0.4.2 plan's group 2
@@ -1746,7 +1796,40 @@ mod tests {
                 restore.archives[0].size_bytes = size;
             }
             order.sized = size.is_some();
-            let restored = run_restore(&volumes, &order, restore_seal()).await;
+            // A cancelled restore's staging goes, whatever made it: the
+            // loop image unmounted and removed, the subvolume deleted
+            // (#3265 review).
+            let cancelled = MoveOrder {
+                id: crate::moves::MoveId(9),
+                phase: MovePhase::Cancelled,
+                ..order.clone()
+            };
+            let cancelled_ok = run_restore(&volumes, &cancelled, restore_seal())
+                .await
+                .map_err(|failure| format!("{failure:?}"))
+                .and(clear_staging(&volumes, &cancelled).await)
+                .and_then(|()| {
+                    let live = crate::grill::volume::managed_host_path(
+                        &volumes,
+                        "default",
+                        "db",
+                        Path::new("/data"),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let staged = crate::moves::volume::MovePaths::of(&live, cancelled.id);
+                    let leftovers = [
+                        staged.staged.exists(),
+                        staged.receipt.exists(),
+                        crate::moves::volume::image_path(&staged.staged).exists(),
+                    ];
+                    if leftovers.iter().any(|left| *left) {
+                        return Err(format!("the cancelled staging left {leftovers:?}"));
+                    }
+                    Ok(())
+                });
+            let restored = cancelled_ok
+                .map_err(ImportFailure::Retry)
+                .and(run_restore(&volumes, &order, restore_seal()).await);
             let live = crate::grill::volume::managed_host_path(
                 &volumes,
                 "default",
