@@ -401,6 +401,16 @@ taken away while its lease still runs stays in the book, unplaced, for one
 more renewal: nothing can start under it, but the leader's answer still
 reaches its owner.
 
+Whatever the refusal, the book drops its own copy of the lease, even when it
+leaves the running replica alone. Otherwise a crash and restart a second
+later would start the replica again under a lease the leader has just said
+this node shouldn't hold. And a refusal can say something the placement poll
+can't: that the council's epoch is now *lower* than the one the book holds.
+That happens after `relish council recover --force`, or a restore from a
+backup. The book ignores a lower epoch from the poll, since normally that
+means a stale answer, so it follows the leader's refusal instead, and the
+next renewal leases the replica at the epoch the council has now.
+
 ### The leader: memory per term, shared with the failover address
 
 The leader answers `POST /v1/moves/writer-leases/renew` after a leadership

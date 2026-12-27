@@ -708,7 +708,9 @@ impl LeaseBook {
     /// epochs, as of boot-clock time `now_ns`.
     ///
     /// A replica placed at a newer epoch starts again with no lease; an
-    /// older epoch than the one held is a stale answer and changes nothing.
+    /// older epoch than the one held is taken as a stale answer and changes
+    /// nothing here. If the council really went back, the leader's next
+    /// refusal says so, and [`apply`](Self::apply) follows it.
     /// A replica no longer placed here, whose lease still runs, stays in
     /// the next renewal, unplaced: the placement poll can beat the renewal
     /// to the news of a failover, and the failover's refusal is what kills
@@ -787,12 +789,15 @@ impl LeaseBook {
     /// Apply the leader's answer to a renewal Bun sent at `sent_ns`, and
     /// return what the workload owners must be told.
     ///
-    /// A refusal that says the replica is failing over, or has, revokes its
-    /// lease at once, placed here or just taken away: a home that wakes
-    /// from a frozen VM with time left on its own clock stops at its next
-    /// renewal, not when that time runs out (#3251). Any other refusal
-    /// leaves the running replica to the reconciler's graceful stop, which
-    /// the lease nobody renews still bounds.
+    /// Every refusal drops the book's lease, so nothing starts the replica
+    /// here again until a grant. A refusal that says the replica is
+    /// failing over, or has, also revokes the running one's lease at once,
+    /// placed here or just taken away: a home that wakes from a frozen VM
+    /// with time left on its own clock stops at its next renewal, not when
+    /// that time runs out (#3251). Any other refusal leaves the running
+    /// replica to the reconciler's graceful stop, which the lease nobody
+    /// renews still bounds. A refusal naming a lower epoch than the one
+    /// held means the council went back, and the book follows it.
     pub fn apply(&self, answer: &WriterRenewAnswer, sent_ns: u64) -> Vec<LeasePush> {
         let mut pushes = Vec::new();
         for granted in &answer.granted {
@@ -804,8 +809,24 @@ impl LeaseBook {
             }
         }
         for refused in &answer.refused {
-            if refused.refusal.revokes() && self.entries().contains_key(&refused.replica) {
-                self.revoke(&refused.replica);
+            let mut entries = self.entries();
+            let Some(entry) = entries.get_mut(&refused.replica) else {
+                continue;
+            };
+            // Any refusal ends the lease here: a restart mustn't start the
+            // replica again on a node the leader just said isn't its home.
+            // Only a failover's also kills the running one at once.
+            entry.lease = None;
+            // An epoch below the one held means the council went back
+            // (`relish council recover --force`, a restore): follow it, or
+            // the placement poll's lower epoch would look stale for ever.
+            if let WriterRefusal::EpochMoved { asked, current } = refused.refusal
+                && asked == entry.epoch
+                && current < asked
+            {
+                entry.epoch = current;
+            }
+            if refused.refusal.revokes() {
                 pushes.push(LeasePush::Revoke {
                     replica: refused.replica.clone(),
                 });
@@ -1453,7 +1474,66 @@ mod tests {
         );
         assert!(book.start_lease(&replica(1), 1).is_err());
         assert!(book.is_placed(&replica(1)));
-        assert!(book.start_lease(&replica(2), 1).is_ok());
+        // Not revoked, so not killed: the reconciler stops it with its
+        // grace. But the lease is gone, so a restart can't start it again
+        // on a node the leader just said isn't its home.
+        assert!(book.start_lease(&replica(2), 1).is_err());
+        assert!(book.is_placed(&replica(2)));
+        assert!(book.start_lease(&replica(3), 1).is_err());
+    }
+
+    /// `relish council recover --force`, or a restore from a backup, can
+    /// put a replica's epoch back. The placement poll's lower epoch looks
+    /// stale and changes nothing, but the leader's answer says the epoch it
+    /// holds is lower than the one asked: the book follows it, and the
+    /// next renewal leases the replica again.
+    #[test]
+    fn a_council_whose_epochs_went_back_is_followed_from_its_answer() {
+        let book = LeaseBook::default();
+        book.place(&BTreeMap::from([(replica(0), 5)]), 0);
+        book.grant(&replica(0), 5, 0);
+        book.place(&BTreeMap::from([(replica(0), 2)]), 0);
+        assert_eq!(
+            book.renewals(),
+            vec![ReplicaGrant {
+                replica: replica(0),
+                epoch: 5
+            }]
+        );
+        let went_back = WriterRenewAnswer {
+            granted: Vec::new(),
+            refused: vec![WriterRefused {
+                replica: replica(0),
+                refusal: WriterRefusal::EpochMoved {
+                    asked: 5,
+                    current: 2,
+                },
+            }],
+        };
+        assert!(book.apply(&went_back, 0).is_empty());
+        assert_eq!(
+            book.renewals(),
+            vec![ReplicaGrant {
+                replica: replica(0),
+                epoch: 2
+            }]
+        );
+        assert_eq!(book.grant(&replica(0), 2, 0), Some(at(2, 60 * SECOND)));
+        assert!(book.start_lease(&replica(0), SECOND).is_ok());
+        // A newer epoch than the one held is a move this node hasn't been
+        // placed at yet: the placement poll brings it, not the answer.
+        let ahead = WriterRenewAnswer {
+            granted: Vec::new(),
+            refused: vec![WriterRefused {
+                replica: replica(0),
+                refusal: WriterRefusal::EpochMoved {
+                    asked: 2,
+                    current: 3,
+                },
+            }],
+        };
+        book.apply(&ahead, 0);
+        assert_eq!(book.renewals()[0].epoch, 2);
     }
 
     /// #3251 with the placement poll first: the poll takes the replica
