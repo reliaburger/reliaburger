@@ -933,6 +933,16 @@ impl LeaseBook {
     /// replica to the reconciler's graceful stop, which the lease nobody
     /// renews still bounds. A refusal naming a lower epoch than the one
     /// held means the council went back, and the book follows it.
+    ///
+    /// `not_protected` drops the lease too, on purpose. It means the app no
+    /// longer has a standby, so the reconciler's next pass takes the replica
+    /// out of the book and nothing needs a lease to start it again. The
+    /// instance that's running keeps the lease its owner holds, which nobody
+    /// renews now, so it stops when that runs out and Bun starts it again
+    /// without one: one restart, as declaring the standby cost one. In the
+    /// moment between the leader's spec changing and the node's poll, the
+    /// refusal is transient, and a restart then waits a poll for its
+    /// placement.
     pub fn apply(&self, answer: &WriterRenewAnswer, sent_ns: u64) -> Vec<LeasePush> {
         let mut pushes = Vec::new();
         for granted in &answer.granted {
@@ -1789,6 +1799,49 @@ mod tests {
         };
         book.apply(&ahead, 0);
         assert_eq!(book.renewals()[0].epoch, 2);
+    }
+
+    /// The whole path after a council recovery, in the order a node sees
+    /// it: the placement poll brings the lower epoch first (ignored), the
+    /// leader's refusal names it (followed), the next poll repeats it
+    /// (now the same epoch), and the next renewal is granted.
+    #[test]
+    fn after_a_council_recovery_the_next_renewal_leases_the_replica() {
+        let book = LeaseBook::default();
+        book.place(&BTreeMap::from([(replica(0), 7)]), 0);
+        book.grant(&replica(0), 7, 0);
+        book.place(&BTreeMap::from([(replica(0), 3)]), SECOND);
+        assert_eq!(book.renewals()[0].epoch, 7);
+        let refused = WriterRenewAnswer {
+            granted: Vec::new(),
+            refused: vec![WriterRefused {
+                replica: replica(0),
+                refusal: WriterRefusal::EpochMoved {
+                    asked: 7,
+                    current: 3,
+                },
+            }],
+        };
+        assert!(book.apply(&refused, SECOND).is_empty());
+        book.place(&BTreeMap::from([(replica(0), 3)]), 2 * SECOND);
+        assert!(book.is_placed(&replica(0)));
+        let renewals = book.renewals();
+        assert_eq!(renewals[0].epoch, 3);
+        let granted = WriterRenewAnswer {
+            granted: renewals,
+            refused: Vec::new(),
+        };
+        assert_eq!(
+            book.apply(&granted, 3 * SECOND),
+            vec![LeasePush::Extend {
+                replica: replica(0),
+                lease: at(3, 63 * SECOND)
+            }]
+        );
+        assert_eq!(
+            book.start_lease(&replica(0), 4 * SECOND),
+            Ok(at(3, 63 * SECOND))
+        );
     }
 
     /// #3251 with the placement poll first: the poll takes the replica
