@@ -5633,6 +5633,7 @@ mod tests {
         let mut wider = spec.clone();
         wider.standby = Some(crate::standby::StandbySpec {
             max_loss: "2h".parse().unwrap(),
+            failover: crate::standby::spec::FailoverMode::Auto,
         });
         assert_eq!(share(&spec), share(&wider));
         assert_eq!(share(&plain).standby, None);
@@ -6098,6 +6099,7 @@ mod tests {
                     volumes: Vec::new(),
                     peer: None,
                     sized: false,
+                    failover_cut: None,
                 }],
                 incoming: vec![],
             },
@@ -10518,6 +10520,7 @@ image = "web:v1"
                 changed_at_unix_ms: 1,
                 reason: None,
                 stopped_in: None,
+                failover: None,
                 carries_volumes: false,
                 volumes: Vec::new(),
                 imported_bytes: 0,
@@ -11427,6 +11430,7 @@ image = "web:v1"
                 sized_volumes: false,
                 reason: Some("target home is down".into()),
                 stopped_in: Some(crate::moves::MovePhase::ActivationAuthorised),
+                failover: None,
             },
         );
         desired.moves.epochs.insert(replica.clone(), 1);
@@ -13584,6 +13588,7 @@ image = "web:v1"
                 sized_volumes: false,
                 reason: None,
                 stopped_in: None,
+                failover: None,
             },
         );
         let events = Arc::new(tokio::sync::RwLock::new(EventStore::new()));

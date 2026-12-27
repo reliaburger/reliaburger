@@ -472,21 +472,16 @@ pub(crate) async fn copy_cut(
         return Err(format!("{} answered with cut {:?}", order.home, taken.name));
     }
     // The parent both sides hold: the cut the leader recorded, if this node
-    // still holds it whole.
-    let parent = match &order.last_cut {
-        Some(last) => {
-            let held = HeldCuts::new(&volumes_dir);
-            let (namespace, app, name) = (namespace.clone(), app.clone(), last.name.clone());
-            tokio::task::spawn_blocking(move || {
-                held.whole(&namespace, &app)
-                    .map(|whole| whole.iter().any(|receipt| receipt.name == name))
-            })
+    // still holds it whole; or, before the first of this generation, the
+    // base a failover left, if this node (the old home) still holds the cut
+    // it took itself.
+    let parent = {
+        let (namespace, app, order) = (namespace.clone(), app.clone(), order.clone());
+        let volumes_dir = volumes_dir.clone();
+        tokio::task::spawn_blocking(move || parent_held(&volumes_dir, &namespace, &app, &order))
             .await
             .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())?
-            .then(|| last.name.clone())
-        }
-        None => None,
     };
     let mut volumes = Vec::new();
     for volume in &order.volumes {
@@ -550,6 +545,34 @@ pub(crate) async fn copy_cut(
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
     Ok(receipt)
+}
+
+/// The cut an incremental send to this node, the standby of `order`, may
+/// go against: the recorded cut, received here whole, or (before any is
+/// recorded) the failover's base, which this node took as the home and
+/// still holds in every volume. `None`: a full send.
+pub(crate) fn parent_held(
+    volumes_dir: &std::path::Path,
+    namespace: &str,
+    app: &str,
+    order: &StandbyOrder,
+) -> Result<Option<String>, super::copy::CopyError> {
+    if let Some(last) = &order.last_cut {
+        let whole = HeldCuts::new(volumes_dir).whole(namespace, app)?;
+        return Ok(whole
+            .iter()
+            .any(|receipt| receipt.name == last.name)
+            .then(|| last.name.clone()));
+    }
+    let Some(base) = &order.base else {
+        return Ok(None);
+    };
+    let home = HomeCuts::new(volumes_dir);
+    let held_everywhere = order.volumes.iter().all(|volume| {
+        home.path(namespace, app, volume, &base.name)
+            .is_ok_and(|path| path.is_dir())
+    });
+    Ok(held_everywhere.then(|| base.name.clone()))
 }
 
 /// Stream one volume's copy in cut `name` from the home into this node.
@@ -679,6 +702,7 @@ mod tests {
                 epoch: 0,
                 bytes: 1,
             }),
+            base: None,
         }
     }
 

@@ -501,6 +501,18 @@ impl MoveGuard {
                         crate::diag!("moves: can't clear {}'s staged volumes: {reason}", order.id);
                     }
                 }
+                phase if phase.past_activation() && order.failover_cut.is_some() => {
+                    let sizes = volume_sizes(assignments, order);
+                    let activated = activate_failover(&volumes_dir, order, sizes).await;
+                    if let Err(reason) = activated {
+                        crate::diag!(
+                            "moves: {} can't start here yet: the standby's cut it failed over \
+                             to isn't live ({reason})",
+                            order.replica
+                        );
+                        strip_replica(assignments, &order.replica);
+                    }
+                }
                 phase if phase.past_activation() => {
                     let switched = switch_in(&volumes_dir, order).await;
                     if let Err(reason) = switched {
@@ -552,7 +564,9 @@ impl MoveGuard {
                     volume.clone(),
                 ));
         }
-        if order.phase == MovePhase::Completed {
+        // A failover's old copy may hold the writes the failover lost: it's
+        // kept until an operator removes it (#2114, decided question 8).
+        if order.phase == MovePhase::Completed && order.failover_cut.is_none() {
             changed |= self.tombstones.complete(order.id);
         }
         if changed {
@@ -576,7 +590,7 @@ impl MoveGuard {
         let mut changed = false;
         for order in outgoing
             .iter()
-            .filter(|order| order.phase == MovePhase::Completed)
+            .filter(|order| order.phase == MovePhase::Completed && order.failover_cut.is_none())
         {
             changed |= self.tombstones.complete(order.id);
         }
@@ -940,6 +954,61 @@ async fn switch_in(volumes_dir: &Path, order: &MoveOrder) -> Result<(), String> 
             }
         }
         Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Each of `order`'s volumes with its size limit, from the app's spec in
+/// this pass's assignment.
+fn volume_sizes(assignments: &NodeAssignments, order: &MoveOrder) -> Vec<(String, Option<u64>)> {
+    let spec = assignments
+        .apps
+        .iter()
+        .find(|app| {
+            app.name == order.replica.app.name && app.namespace == order.replica.app.namespace
+        })
+        .map(|app| &app.spec);
+    order
+        .volumes
+        .iter()
+        .map(|volume| {
+            let size = spec.and_then(|spec| {
+                spec.volumes
+                    .iter()
+                    .find(|declared| {
+                        crate::bun::volume_retirement::mount_path_name(&declared.path) == *volume
+                    })
+                    .and_then(|declared| declared.size.as_deref())
+                    .and_then(|size| crate::grill::volume::parse_volume_size(size).ok())
+            });
+            (volume.clone(), size)
+        })
+        .collect()
+}
+
+/// Make the standby's cut a failover started from the live volumes here,
+/// after the failover (#2114). Done already is fine.
+async fn activate_failover(
+    volumes_dir: &Path,
+    order: &MoveOrder,
+    sizes: Vec<(String, Option<u64>)>,
+) -> Result<(), String> {
+    let Some(cut) = order.failover_cut.clone() else {
+        return Ok(());
+    };
+    let volumes_dir = volumes_dir.to_path_buf();
+    let order = order.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::standby::activate::activate(
+            &volumes_dir,
+            &order.replica.app.namespace,
+            &order.replica.app.name,
+            &sizes,
+            &cut,
+            order.id,
+            order.epoch + 1,
+        )
     })
     .await
     .map_err(|error| error.to_string())?
@@ -1424,6 +1493,7 @@ mod tests {
             volumes: vec!["/data".into()],
             peer: Some(crate::meat::NodeId("b".into())),
             sized: false,
+            failover_cut: None,
         }
     }
 
@@ -1559,6 +1629,7 @@ mod tests {
                         volumes: Vec::new(),
                         peer: None,
                         sized: false,
+                        failover_cut: None,
                         replica: web(1),
                         epoch: 0,
                         phase,

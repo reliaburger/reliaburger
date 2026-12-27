@@ -415,6 +415,11 @@ pub enum RaftRequest {
     /// (#2114). The leader writes all but a clear, which follows the app's
     /// spec; the state machine admits each against desired state.
     Standby(Box<crate::standby::StandbyChange>),
+    /// Fail a standby-protected replica over onto its standby's newest cut
+    /// (#2114): its epoch, its placement, a move record already activated
+    /// and the standby record's hand-over, all in this one entry. The state
+    /// machine admits it against desired state.
+    Failover(Box<crate::standby::failover::FailoverChange>),
     /// Finish an OS rollout: archive it to history and clear the slot.
     OsRolloutClear { rollout_id: String },
     /// Cordon a node for `reason`, set by `set_by` at `set_at_unix_ms`

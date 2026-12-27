@@ -192,7 +192,10 @@ fn clipped(reason: &str) -> String {
 fn asked_by(record: &MoveRecord) -> String {
     match &record.cause {
         MoveCause::Drain { node } => format!("the drain of {node}"),
-        MoveCause::Operator => record.requested_by.clone(),
+        MoveCause::Failover { automatic: true } => "the leader".to_string(),
+        MoveCause::Operator | MoveCause::Failover { automatic: false } => {
+            record.requested_by.clone()
+        }
     }
 }
 
@@ -473,6 +476,7 @@ mod tests {
             imported_bytes: 0,
             reason: None,
             stopped_in: None,
+            failover: None,
         }
     }
 
@@ -485,6 +489,7 @@ mod tests {
                 .collect(),
             epochs: BTreeMap::new(),
             council_id: None,
+            failed_over: BTreeMap::new(),
         }
     }
 

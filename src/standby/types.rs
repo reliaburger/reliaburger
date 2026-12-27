@@ -37,9 +37,10 @@
 //! re-seeds, even with the home unchanged (a cancelled move hands the
 //! replica back to its source at a new epoch): the leader can't tell a
 //! volume that came back untouched from one that didn't, and a full send is
-//! the price of never building on a cut of someone else's data. Group 4's
-//! failover will rewrite the record in the same entry as its activation,
-//! through the same fields.
+//! the price of never building on a cut of someone else's data. A failover
+//! rewrites the record in the same entry as its activation
+//! ([`Standbys::hand_over`]), with the old home as the new standby and the
+//! activated cut as its `base`.
 //!
 //! Cuts are ordered by a **sequence** the home numbers within a generation,
 //! never by a clock. The home's clock only says when a cut was taken, for
@@ -161,8 +162,9 @@ pub struct StandbyRecord {
     pub last_cut: Option<StandbyCut>,
     /// A cut both the home and the standby of this generation already hold
     /// from an earlier one, which its first send may go against instead of
-    /// a full seed. Group 4 sets it when a failed-over app's old home
-    /// becomes its standby; `None` means seed in full.
+    /// a full seed. A failover sets it ([`Standbys::hand_over`]): the cut it
+    /// activated, which the old home, now the standby, took itself; `None`
+    /// means seed in full.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<StandbyCut>,
     /// Whether the standby node had room for the app's requests when it was
@@ -619,6 +621,47 @@ impl Standbys {
                 StandbyApplied::Unchanged
             }),
         }
+    }
+
+    /// Rewrite `app`'s record for a failover (#2114), in the failover's own
+    /// entry: the replica's new home is `home`, at `epoch`; its standby is
+    /// the old home, `node`, in a new generation that starts from `base`,
+    /// the cut the failover activated, which both nodes hold. The old home
+    /// may never come back: then the leader hands the standby on, as for
+    /// any standby node that's gone.
+    pub fn hand_over(
+        &mut self,
+        app: &AppId,
+        home: &NodeId,
+        node: &NodeId,
+        epoch: u64,
+        base: StandbyCut,
+        at_unix_ms: u64,
+    ) {
+        let ordinal = self.records.get(app).map_or(0, |record| record.ordinal);
+        self.last_generation += 1;
+        self.records.insert(
+            app.clone(),
+            StandbyRecord {
+                app: app.clone(),
+                home: home.clone(),
+                ordinal,
+                epoch,
+                node: Some(node.clone()),
+                generation: self.last_generation,
+                phase: StandbyPhase::Seeding,
+                last_cut: None,
+                base: Some(base),
+                // It ran the app until now.
+                fits: true,
+                assigned_at_unix_ms: at_unix_ms,
+                changed_at_unix_ms: at_unix_ms,
+                reason: Some(bounded(&format!(
+                    "{app} failed over from {node} to {home}; {node} becomes its standby once it's \
+                     back"
+                ))),
+            },
+        );
     }
 
     fn room_for(&self, app: &AppId) -> Result<(), StandbyRefusal> {

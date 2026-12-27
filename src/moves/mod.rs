@@ -82,6 +82,7 @@ pub fn node_view(
             volumes: volumes(),
             peer: Some(peer.clone()),
             sized: record.sized_volumes,
+            failover_cut: record.failover.as_ref().map(|facts| facts.cut.name.clone()),
         };
         let live = !record.phase.is_finished();
         // A source also hears of a move that has just ended, so it labels
@@ -322,6 +323,7 @@ mod view_tests {
             sized_volumes: false,
             reason: None,
             stopped_in: None,
+            failover: None,
         };
         state.moves.records.insert(record.id, record);
         state

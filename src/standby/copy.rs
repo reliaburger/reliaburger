@@ -522,6 +522,36 @@ impl HomeCuts {
         Ok(args)
     }
 
+    /// The argv of `btrfs send` for `volume`'s copy in cut `name`, against
+    /// a parent at `parent`, which isn't one of this node's own cuts: the
+    /// cut a failover activated, which this node, the new home, received as
+    /// the standby ([`HeldCuts::path`]). Both paths checked to exist first.
+    pub fn send_args_against(
+        &self,
+        namespace: &str,
+        app: &str,
+        volume: &str,
+        name: &str,
+        parent: &Path,
+    ) -> Result<Vec<String>, CopyError> {
+        let cut = self.path(namespace, app, volume, name)?;
+        if !cut.is_dir() {
+            return Err(CopyError::Missing(format!("cut {name} of {volume}")));
+        }
+        if !parent.is_dir() {
+            return Err(CopyError::MissingParent(format!(
+                "{} of {volume}",
+                parent.display()
+            )));
+        }
+        Ok(vec![
+            "send".to_string(),
+            "-p".to_string(),
+            parent.to_string_lossy().into_owned(),
+            cut.to_string_lossy().into_owned(),
+        ])
+    }
+
     /// Delete every cut of the app's `volumes` that [`home_prune`] says to,
     /// given the cut the leader recorded. Returns what it deleted.
     pub fn prune(

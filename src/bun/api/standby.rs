@@ -259,13 +259,24 @@ pub(super) async fn standby_stream_handler(
             ),
         );
     }
-    let args = match crate::standby::copy::HomeCuts::new(&volumes_dir).send_args(
-        namespace,
-        app,
-        volume,
-        cut,
-        parent.map(String::as_str),
-    ) {
+    // Before the first cut of a generation a failover started, the parent
+    // may be the cut it activated, which this node holds as the old
+    // standby, not as a cut of its own (#2114).
+    let base = parent.filter(|parent| {
+        order.last_cut.is_none()
+            && order
+                .base
+                .as_ref()
+                .is_some_and(|base| &base.name == *parent)
+    });
+    let home_cuts = crate::standby::copy::HomeCuts::new(&volumes_dir);
+    let built = match base {
+        Some(base) => crate::standby::copy::HeldCuts::new(&volumes_dir)
+            .path(namespace, app, volume, base)
+            .and_then(|held| home_cuts.send_args_against(namespace, app, volume, cut, &held)),
+        None => home_cuts.send_args(namespace, app, volume, cut, parent.map(String::as_str)),
+    };
+    let args = match built {
         Ok(args) => args,
         // The parent, as opposed to the cut: the standby sends for it whole.
         Err(error @ crate::standby::copy::CopyError::MissingParent(_)) => {

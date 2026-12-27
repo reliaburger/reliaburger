@@ -700,6 +700,40 @@ impl StateMachineInner {
         None
     }
 
+    /// Apply a failover (#2114): the move and standby records, then the
+    /// replica's placement on its new home, in this one entry.
+    fn apply_failover(
+        &mut self,
+        change: &crate::standby::failover::FailoverChange,
+    ) -> Option<CouncilResponse> {
+        let applied = match crate::standby::failover::apply(&mut self.state, change) {
+            Ok(applied) => applied,
+            Err(refusal) => {
+                return Some(CouncilResponse::Refused {
+                    reason: refusal.to_string(),
+                });
+            }
+        };
+        if let crate::standby::failover::FailoverApplied::Activated { replica, target } = applied {
+            let mut placements = self
+                .state
+                .scheduling
+                .get(&replica.app)
+                .cloned()
+                .unwrap_or_default();
+            for placement in &mut placements {
+                if placement.ordinal == replica.ordinal {
+                    placement.node_id = target.clone();
+                }
+            }
+            self.write_scheduling_decision(&crate::meat::SchedulingDecision {
+                app_id: replica.app.clone(),
+                placements,
+            });
+        }
+        None
+    }
+
     /// Write one checked decision of a placement pass.
     fn write_scheduling_decision(&mut self, decision: &crate::meat::SchedulingDecision) {
         // A stop commits an empty decision; where the app ran must
@@ -3867,6 +3901,11 @@ impl StateMachineInner {
                     return Some(CouncilResponse::Refused {
                         reason: refusal.to_string(),
                     });
+                }
+            }
+            RaftRequest::Failover(change) => {
+                if let Some(refusal) = self.apply_failover(change) {
+                    return Some(refusal);
                 }
             }
             RaftRequest::Address(change) => {
