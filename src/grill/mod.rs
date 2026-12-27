@@ -333,6 +333,12 @@ pub enum GrillError {
 
     #[error("image pull failed: {0}")]
     ImagePull(image::ImageError),
+    /// The instance's writer lease (#2114) couldn't be extended or ended.
+    #[error("container {instance} writer lease: {reason}")]
+    WriterLease {
+        instance: InstanceId,
+        reason: String,
+    },
 }
 
 crate::error_chain::cause_from!(
@@ -638,6 +644,34 @@ pub trait Grill: Send + Sync {
     {
         let _ = instance;
         std::future::ready(Ok(None))
+    }
+
+    /// Extend a running instance's writer lease (#2114) to `lease`'s expiry
+    /// on the boot clock, for the epoch the instance runs at. Returns the expiry its workload owner now holds,
+    /// which never moves earlier. A runtime whose owner can't enforce a
+    /// lease refuses.
+    fn renew_writer_lease(
+        &self,
+        instance: &InstanceId,
+        lease: crate::moves::writer_lease::WriterLease,
+    ) -> impl std::future::Future<Output = Result<u64, GrillError>> + Send {
+        let _ = lease;
+        std::future::ready(Err(GrillError::WriterLease {
+            instance: instance.clone(),
+            reason: "this runtime can't enforce a writer lease".into(),
+        }))
+    }
+
+    /// End a running instance's writer lease now (#2114): its workload
+    /// owner kills it, and no later grant revives the lease.
+    fn revoke_writer_lease(
+        &self,
+        instance: &InstanceId,
+    ) -> impl std::future::Future<Output = Result<(), GrillError>> + Send {
+        std::future::ready(Err(GrillError::WriterLease {
+            instance: instance.clone(),
+            reason: "this runtime can't enforce a writer lease".into(),
+        }))
     }
 
     /// Identities this runtime keeps metadata for although no backend has a
@@ -1041,6 +1075,17 @@ impl Grill for AnyGrill {
         self.runtime_kind() == kind
     }
     async fn create(&self, instance: &InstanceId, spec: &OciSpec) -> Result<(), GrillError> {
+        // Apple Container has no workload owner to enforce a writer lease
+        // (#2114), so it can't run an app with a standby.
+        #[cfg(target_os = "macos")]
+        if spec.writer_lease && matches!(self, AnyGrill::Apple(_)) {
+            return Err(GrillError::StartFailed {
+                instance: instance.clone(),
+                reason: "an app with a standby needs a runtime whose workload owner enforces \
+                         its writer lease; Apple Container has none"
+                    .into(),
+            });
+        }
         match self {
             AnyGrill::Process(g) => g.create(instance, spec).await,
             #[cfg(target_os = "linux")]
@@ -1061,6 +1106,34 @@ impl Grill for AnyGrill {
             AnyGrill::Mixed(g) => g.start(instance).await,
             #[cfg(target_os = "macos")]
             AnyGrill::Apple(g) => g.start(instance).await,
+        }
+    }
+
+    async fn renew_writer_lease(
+        &self,
+        instance: &InstanceId,
+        lease: crate::moves::writer_lease::WriterLease,
+    ) -> Result<u64, GrillError> {
+        match self {
+            AnyGrill::Process(g) => g.renew_writer_lease(instance, lease).await,
+            #[cfg(target_os = "linux")]
+            AnyGrill::Runc(g) => g.renew_writer_lease(instance, lease).await,
+            #[cfg(target_os = "linux")]
+            AnyGrill::Mixed(g) => g.renew_writer_lease(instance, lease).await,
+            #[cfg(target_os = "macos")]
+            AnyGrill::Apple(g) => g.renew_writer_lease(instance, lease).await,
+        }
+    }
+
+    async fn revoke_writer_lease(&self, instance: &InstanceId) -> Result<(), GrillError> {
+        match self {
+            AnyGrill::Process(g) => g.revoke_writer_lease(instance).await,
+            #[cfg(target_os = "linux")]
+            AnyGrill::Runc(g) => g.revoke_writer_lease(instance).await,
+            #[cfg(target_os = "linux")]
+            AnyGrill::Mixed(g) => g.revoke_writer_lease(instance).await,
+            #[cfg(target_os = "macos")]
+            AnyGrill::Apple(g) => g.revoke_writer_lease(instance).await,
         }
     }
 

@@ -481,6 +481,20 @@ impl RuncGrill {
                 ];
                 let bundle = runtime.bundle_base.join(&id.0);
                 let sources = intent.spec.host_path_sources.clone();
+                // A workload under a writer lease (#2114) starts only with
+                // a lease from this Bun's book, which its owner enforces.
+                // The owner's own child is `runc run`, not the container,
+                // so it's told the container's cgroup: if the owner dies,
+                // that cgroup is emptied (#3269). A rootless container has
+                // none of its own, and rests on the owner alone.
+                let writer_lease = if intent.spec.writer_lease {
+                    Some(crate::moves::writer_lease::LeasedStart {
+                        lease: crate::grill::process_control::book_lease(&id)?,
+                        cgroup: intent.spec.linux.host_cgroup_path(),
+                    })
+                } else {
+                    None
+                };
                 let result = async {
                     // runc mounts by name, so each host path reaches it as a
                     // staging point bound to what the node opened and
@@ -492,11 +506,12 @@ impl RuncGrill {
                         }
                     };
                     context
-                        .start_role(
+                        .start_role_leased(
                             RuntimeRole::Launcher,
                             &runtime.runc_program,
                             &args,
                             &BTreeMap::new(),
+                            writer_lease,
                         )
                         .await?;
                     if runtime.rootless {
@@ -823,6 +838,21 @@ impl RuncGrill {
     pub(super) async fn owned_kill(&self, instance: &InstanceId) -> Result<(), GrillError> {
         self.owned_operation(instance, |runtime, id, context| async move {
             runtime.owned_cleanup(&id, &context).await
+        })
+        .await
+    }
+
+    /// Extend the writer lease (#2114) of the launcher that owns a running
+    /// container, or end it now when `lease` is `None`.
+    pub(super) async fn owned_writer_lease(
+        &self,
+        instance: &InstanceId,
+        lease: Option<crate::moves::writer_lease::WriterLease>,
+    ) -> Result<u64, GrillError> {
+        self.owned_operation(instance, move |_runtime, _id, context| async move {
+            context
+                .role_writer_lease(RuntimeRole::Launcher, lease)
+                .await
         })
         .await
     }

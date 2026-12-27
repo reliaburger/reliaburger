@@ -190,6 +190,16 @@ Both proptests also pass at 4,096 cases each (`PROPTEST_CASES=4096`, 19 s).
 - **A stop that finishes.** The owner's budget assumes a SIGKILL ends the
   container within `stop_max`. A process stuck in uninterruptible sleep on a
   dead disk can outlast it.
+- **An owner that lives, or a cgroup.** If the owner itself dies (the OOM
+  killer, say), nothing stops its workload before the lease runs out. Group
+  4 arms a parent-death signal for a leased host process on Linux, and a
+  guardian the owner forks before the workload starts empties the
+  workload's cgroup (`cgroup.kill`) the moment the owner's end of their
+  pipe closes, which covers a container's processes too (#3269). What's
+  left rests on Linux with cgroup v2: a rootless node whose containers have
+  no cgroup of their own, and macOS, rely on the owner alone; and someone
+  who kills both the owner and its guardian on purpose gets what they
+  asked for.
 - **For liveness only:** once the faults stop, messages arrive within 1.5 s
   and a leader stays elected. Each new leader counts silence from its own
   takeover, so leaders changing faster than every 80 s delay a failover. They
