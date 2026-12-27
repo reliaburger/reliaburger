@@ -190,6 +190,11 @@ Both proptests also pass at 4,096 cases each (`PROPTEST_CASES=4096`, 19 s).
 - **A stop that finishes.** The owner's budget assumes a SIGKILL ends the
   container within `stop_max`. A process stuck in uninterruptible sleep on a
   dead disk can outlast it.
+- **An owner that lives.** If the owner itself dies (the OOM killer, say),
+  nothing stops its workload before the lease runs out. Group 4 arms a
+  parent-death signal for a leased host process on Linux, so the kernel
+  kills it with its owner; a container's owner runs `runc run`, so there
+  the signal kills runc and the container outlives it (review of #3263).
 - **For liveness only:** once the faults stop, messages arrive within 1.5 s
   and a leader stays elected. Each new leader counts silence from its own
   takeover, so leaders changing faster than every 80 s delay a failover. They

@@ -12543,6 +12543,7 @@ fn adoption_record(
             reusable_executor: false,
             host_process: false,
             initialiser: false,
+            writer_lease: false,
             port_mapping: None,
             stop: None,
             root: crate::grill::oci::OciRoot {

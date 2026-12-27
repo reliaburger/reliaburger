@@ -320,6 +320,7 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(Post, "/v1/moves/{id}/cancel", Admin, Cluster(ADMIN)),
     gated(Post, "/v1/moves/{id}/resolve", Admin, Cluster(ADMIN)),
     route(Post, "/v1/moves/report", System),
+    route(Post, "/v1/moves/writer-leases/renew", System),
     // A source serves its frozen volume copy to the move's target only.
     route(Get, "/v1/moves/{id}/volumes", System),
     route(Get, "/v1/moves/{id}/volumes/chunk", System),

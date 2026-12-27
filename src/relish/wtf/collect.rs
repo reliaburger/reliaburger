@@ -1994,6 +1994,7 @@ mod tests {
     fn service_evidence_uses_desire_even_when_resolver_has_no_entry() {
         let evidence = collect_services(
             Ok(vec![crate::bun::diagnostics::DesiredAppEvidence {
+                drain_waiting: Vec::new(),
                 moving_copies: Vec::new(),
                 owner: None,
                 app: "api".to_string(),
@@ -2532,6 +2533,7 @@ mod tests {
             node("node-2", Err("volumes: timed out".into())),
         ];
         let db = crate::bun::diagnostics::DesiredAppEvidence {
+            drain_waiting: Vec::new(),
             moving_copies: Vec::new(),
             app: "db".into(),
             namespace: "prod".into(),
@@ -2668,6 +2670,7 @@ mod tests {
             volumes: Err("unused".into()),
         }];
         let desired = Ok(vec![crate::bun::diagnostics::DesiredAppEvidence {
+            drain_waiting: Vec::new(),
             moving_copies: Vec::new(),
             owner: None,
             app: "web".to_string(),

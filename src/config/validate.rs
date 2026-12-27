@@ -489,6 +489,16 @@ fn validate_app(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError
     }
     validate_app_replicas(name, app)?;
     validate_app_resilience(name, app)?;
+    // The writer lease fences only the main container (#2114).
+    if crate::moves::writer_lease::standby_protected(app)
+        && let Some(reason) = crate::moves::writer_lease::unfenced_containers(app)
+    {
+        return Err(ConfigError::Validation {
+            field: "standby".to_string(),
+            context: format!("app {name:?}"),
+            reason,
+        });
+    }
     validate_network_policy(
         &format!("app {name:?}"),
         app.firewall.as_ref(),
