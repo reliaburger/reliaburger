@@ -3644,6 +3644,84 @@ mod tests {
         assert_eq!(own.exit_code, 0, "{}", own.output);
     }
 
+    /// #3274: a managed volume is mounted `nosuid,nodev`. Whatever lands
+    /// in it (written by the app, restored from an archive, carried by a
+    /// move) can't raise the app's privilege: a setuid-root binary runs as
+    /// the app's own user, and a device node, even one the device cgroup
+    /// allows, can't be opened.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_a_setuid_binary_or_device_node_in_a_managed_volume_gives_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let id = InstanceId("default__nosuid-0".to_string());
+        remove_test_network(&id);
+        let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+        let volume = crate::grill::volume::VolumeManager::new(tmp.path().join("volumes"))
+            .create_managed_volume("default", "nosuid", std::path::Path::new("/data"), None)
+            .unwrap();
+        // Debian's `id` reports the effective uid; Alpine's is BusyBox,
+        // which drops a setuid euid itself and would prove nothing.
+        let (grill, spec) = image_app(
+            tmp.path(),
+            &id,
+            &format!(
+                "image = \"{REDIS_IMAGE}\"\nrun_as_user = 999\nrun_as_group = 999\n\
+                 command = [\"sleep\", \"3613\"]\n[[volumes]]\npath = \"/data\"\n"
+            ),
+        );
+        grill.create(&id, &spec).await.unwrap();
+        grill.start(&id).await.unwrap();
+        let target = container_process(b"sleep\x003613\x00");
+
+        // What an archive or a moved copy could carry: `id`, setuid to the
+        // container's root, and a world-writable /dev/null (1:3), which
+        // runc's device cgroup allows.
+        let planted = volume.join("id");
+        std::fs::copy(format!("/proc/{target}/root/usr/bin/id"), &planted).unwrap();
+        let root = crate::grill::userns::HOST_ID_BASE;
+        std::os::unix::fs::chown(&planted, Some(root), Some(root)).unwrap();
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        let device = volume.join("null");
+        nix::sys::stat::mknod(
+            &device,
+            nix::sys::stat::SFlag::S_IFCHR,
+            nix::sys::stat::Mode::from_bits_truncate(0o666),
+            nix::sys::stat::makedev(1, 3),
+        )
+        .unwrap();
+        std::fs::set_permissions(&device, std::fs::Permissions::from_mode(0o666)).unwrap();
+
+        let run = |command: &[&str]| {
+            let argv: Vec<String> = command.iter().map(|part| part.to_string()).collect();
+            let grill = &grill;
+            let id = &id;
+            async move { grill.exec(id, &argv).await.unwrap() }
+        };
+        let euid = run(&["/data/id", "-u"]).await;
+        let opened = run(&["sh", "-c", "echo burger > /data/null && echo opened"]).await;
+        let control = run(&["sh", "-c", "echo burger > /dev/null && echo opened"]).await;
+        let mounted = run(&["grep", " /data ", "/proc/self/mounts"]).await;
+        grill.kill(&id).await.unwrap();
+
+        assert_eq!(euid.exit_code, 0, "{}", euid.output);
+        assert_eq!(euid.output.trim(), "999", "the setuid bit took effect");
+        assert_ne!(
+            opened.exit_code, 0,
+            "the device opened: {}; /data is {}",
+            opened.output, mounted.output
+        );
+        assert!(
+            opened.output.contains("denied"),
+            "refused by nodev, not something else: {}",
+            opened.output
+        );
+        assert_eq!(control.output.trim(), "opened", "{}", control.output);
+    }
+
     /// The capabilities a container can't use whatever it holds: the kernel
     /// checks each against the node's own user namespace (#1474). On the
     /// host, as root, each probe's operation works; inside the container's

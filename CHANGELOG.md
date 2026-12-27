@@ -28,6 +28,7 @@ Not released yet: this is what the train carries.
 
 ### Changed
 
+- Managed volumes are mounted into containers `nosuid,nodev`, under runc and rootless runc. A set-uid binary in a volume (written by the app, restored from an archive or carried by a move) runs as the user who starts it, and a device node in one can't be opened. Keep set-uid helpers in the image and ask for devices with the `devices` runtime knob. Host-path volumes are mounted as before ([#3274](https://github.com/reliaburger/reliaburger/issues/3274)).
 - The timeline's drain start counts the replicas it found as `N replicas to move or wait`: it's written before the scheduler has said which of them no other node can take, and the `placement.drain_waiting` decision after it names those ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
 
 ### Fixed
