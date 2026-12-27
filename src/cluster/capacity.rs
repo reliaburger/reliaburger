@@ -100,6 +100,9 @@ pub enum MoveFitError {
     },
 }
 
+/// How long the API waits for the scheduler's resilience assessment.
+const RESILIENCE_WAIT: Duration = Duration::from_secs(8);
+
 /// What losing a node would do to every app (#631), asked of the leader's
 /// scheduler, which alone holds the capacity and placement it's judged
 /// from.
@@ -238,7 +241,7 @@ impl CapacityAdmission {
 
 impl CapacityAdmission {
     /// Ask the live scheduling loop what losing a node would do to every
-    /// app (#631), within ten seconds. A forecast from what the nodes last
+    /// app (#631), within [`RESILIENCE_WAIT`]. A forecast from what the nodes last
     /// reported: nothing is reserved or committed. Like a forecast, it
     /// answers "busy" at once when the channel is full, so repeated
     /// questions can't crowd out admission.
@@ -256,16 +259,19 @@ impl CapacityAdmission {
                     CapacityAdmissionError::Unavailable("scheduler stopped".into())
                 }
             })?;
-        tokio::time::timeout(Duration::from_secs(10), receiver)
+        // Shorter than the 10 s `relish` gives the request, so the caller
+        // reads this answer rather than its own timeout.
+        tokio::time::timeout(RESILIENCE_WAIT, receiver)
             .await
             .map_err(|_| {
-                CapacityAdmissionError::Unavailable("the scheduler didn't answer in 10s".into())
+                CapacityAdmissionError::Unavailable(format!(
+                    "the scheduler didn't finish the assessment in {}s",
+                    RESILIENCE_WAIT.as_secs()
+                ))
             })?
             .map_err(|_| {
                 CapacityAdmissionError::Unavailable(
-                    "the leader is still learning what runs where, or no node has reported its \
-                     capacity"
-                        .into(),
+                    "the scheduler dropped the question; ask again in a moment".into(),
                 )
             })
     }

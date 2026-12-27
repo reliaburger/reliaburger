@@ -507,7 +507,10 @@ fn render_resilience(
         return;
     };
     if app.losses.is_empty() {
-        let _ = writeln!(out, "  Node loss: nothing is placed, so nothing is lost");
+        let _ = writeln!(
+            out,
+            "  Node loss: no replica is placed, so it serves nothing to lose yet"
+        );
     }
     for (index, outcome) in app.losses.iter().enumerate() {
         let label = if index == 0 { "Node loss:" } else { "" };
@@ -515,7 +518,10 @@ fn render_resilience(
     }
     for goal in &app.goals {
         let verdict = match &goal.verdict {
-            Verdict::Met => "met".to_string(),
+            Verdict::Met => match &goal.caveat {
+                Some(caveat) => format!("met, {caveat}"),
+                None => "met".to_string(),
+            },
             Verdict::NotMet { reasons } => format!("not met: {}", reasons.join("; ")),
             Verdict::Unknown { reason } => format!("unknown: {reason}"),
         };
@@ -529,7 +535,7 @@ fn render_resilience(
     if !exposed.is_empty() {
         let _ = writeln!(
             out,
-            "  Council:   losing {} takes the council's majority ({} of {} voters must answer): \
+            "  Council:   losing {} takes the council's majority (it needs {} of its {} {}): \
              nothing can be rescheduled until it's back",
             exposed
                 .iter()
@@ -538,6 +544,11 @@ fn render_resilience(
                 .join(" or "),
             resilience.council.majority,
             resilience.council.voters.len(),
+            if resilience.council.voters.len() == 1 {
+                "voter"
+            } else {
+                "voters"
+            },
         );
     }
 }
@@ -652,6 +663,7 @@ mod tests {
                 verdict: Verdict::NotMet {
                     reasons: vec![lose_node_1.describe()],
                 },
+                caveat: None,
             }],
             losses: vec![lose_node_1, lose_node_2],
         };
@@ -681,7 +693,8 @@ mod tests {
         assert!(
             output.contains(
                 "  Node loss: if node-1 dies: it keeps serving on 1 replica, but nothing can be \
-                 rescheduled until the council has a majority again\n"
+                 rescheduled until the council has a majority again, and a minute after the \
+                 leader goes each node routes only to the replicas on itself\n"
             ),
             "{output}"
         );
@@ -697,7 +710,10 @@ mod tests {
             "{output}"
         );
         assert!(
-            output.contains("  Council:   losing node-1 takes the council's majority"),
+            output.contains(
+                "  Council:   losing node-1 takes the council's majority (it needs 1 of its 1 \
+                 voter): nothing can be rescheduled until it's back"
+            ),
             "{output}"
         );
         let json = serde_json::to_value(&inspection).unwrap();

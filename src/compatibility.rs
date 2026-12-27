@@ -614,7 +614,8 @@ pub struct Compatibility {
 /// the release's state bump (81 -> 82).
 /// Resilience goals (#631): `PlacementSpec` gains `survive_node_loss` and
 /// `spread_across`, in every applied config the council stores (state).
-/// Nodes never see them, since a node's share of an app leaves them out.
+/// A node gets the full spec and strips them from its share, so they
+/// never change what it runs.
 /// A 0.4.1 binary can't read state that holds one, so this rides on the
 /// release's state bump (81 -> 82), which #3206 made. `GET
 /// /v1/resilience` is new; an older leader answers it 404.

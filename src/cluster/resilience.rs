@@ -44,6 +44,9 @@ pub struct ClusterView<'a> {
     /// Members the leader has no fresh evidence from, each with why. Any at
     /// all makes the whole assessment unknown.
     pub stale: Vec<String>,
+    /// Whether everyone who asked has stopped waiting. It's checked before
+    /// each app, so an answer nobody will read stops early.
+    pub abandoned: &'a dyn Fn() -> bool,
 }
 
 /// The answer to "what happens if a node dies?", for every app the
@@ -246,9 +249,10 @@ impl LossOutcome {
             Replacement::WaitsForVolume { node } => format!(
                 "and its replica there waits for {node} to come back: the only copy of its volume is there"
             ),
-            Replacement::NoQuorum => {
-                "but nothing can be rescheduled until the council has a majority again".to_string()
-            }
+            Replacement::NoQuorum => "but nothing can be rescheduled until the council has a \
+                 majority again, and a minute after the leader goes each node routes only to \
+                 the replicas on itself"
+                .to_string(),
             Replacement::HeldByMove { node } => {
                 format!("and a move in flight holds its replica on {node}")
             }
@@ -358,6 +362,11 @@ pub struct GoalAssessment {
     pub goal: Goal,
     /// Whether it holds today.
     pub verdict: Verdict,
+    /// What the verdict takes on trust: a replacement needs the app's image,
+    /// and where its copies are isn't checked here (`relish wtf`'s
+    /// `registry-redundancy` check covers images with too few copies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caveat: Option<String>,
 }
 
 /// A resilience goal from `[app.NAME.placement]`.
@@ -406,12 +415,14 @@ pub enum Verdict {
 /// for each imagined loss, and nothing is written anywhere.
 pub fn assess(view: &ClusterView<'_>) -> Assessment {
     let council = CouncilMargin::new(view.voters, &view.members.alive);
-    if !view.stale.is_empty() {
+    let mut stale = view.stale.clone();
+    stale.extend(placed_off_the_cluster(view));
+    if !stale.is_empty() {
         return Assessment {
             unknown: Some(format!(
                 "the leader has no fresh evidence from every node ({}), so it can't say what \
                  losing one would do",
-                view.stale.join("; ")
+                stale.join("; ")
             )),
             council,
             apps: Vec::new(),
@@ -428,18 +439,146 @@ pub fn assess(view: &ClusterView<'_>) -> Assessment {
         .filter(|app| !view.desired.stopped_apps.contains(*app))
         .collect();
     app_ids.sort();
-    let apps = app_ids
-        .into_iter()
-        .filter_map(|app| {
-            let spec = view.desired.apps.get(app)?;
-            Some(assess_app(&mut passes, &council, app, spec))
-        })
-        .collect();
+    let mut apps = Vec::with_capacity(app_ids.len());
+    for app in app_ids {
+        if (view.abandoned)() {
+            return Assessment {
+                unknown: Some("nobody is waiting for this assessment any more".to_string()),
+                council,
+                apps: Vec::new(),
+            };
+        }
+        if let Some(spec) = view.desired.apps.get(app) {
+            apps.push(assess_app(&mut passes, &council, app, spec));
+        }
+    }
     Assessment {
         unknown: None,
         council,
         apps,
     }
+}
+
+/// The nodes that hold a placement of an app that isn't stopped but aren't
+/// in the scheduler's cache: gossip may have reaped a dead node while the
+/// council still places a replica there. A replica nobody can see may or
+/// may not serve, so they make the assessment unknown, by name.
+fn placed_off_the_cluster(view: &ClusterView<'_>) -> Vec<String> {
+    let mut nodes: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (app, placements) in &view.desired.scheduling {
+        if view.desired.stopped_apps.contains(app) || !view.desired.apps.contains_key(app) {
+            continue;
+        }
+        for placement in placements {
+            if view.cache.get_node(&placement.node_id).is_none() {
+                nodes
+                    .entry(placement.node_id.0.as_str())
+                    .or_default()
+                    .insert(app.name.as_str());
+            }
+        }
+    }
+    nodes
+        .into_iter()
+        .map(|(node, apps)| {
+            let apps: Vec<&str> = apps.into_iter().collect();
+            format!(
+                "{node} holds a replica of {} but sent no fresh report",
+                apps.join(", ")
+            )
+        })
+        .collect()
+}
+
+/// What the leader's scheduling loop hands an assessment: its own copies,
+/// so the work runs off the loop.
+pub(crate) struct Inputs {
+    pub cache: ClusterStateCache,
+    pub desired: DesiredState,
+    pub members: PassMembers,
+    pub dns_required: bool,
+    pub voters: BTreeSet<String>,
+    pub stale: Vec<String>,
+}
+
+/// One assessment at a time (#631): everyone who asks while one runs gets
+/// its answer, so an agent polling `relish wtf` can't stack them up.
+#[derive(Clone, Default)]
+pub(crate) struct InFlight(
+    std::sync::Arc<tokio::sync::Mutex<Option<Vec<tokio::sync::oneshot::Sender<Assessment>>>>>,
+);
+
+impl InFlight {
+    /// Wait for the assessment in flight, or start one: `true` when the
+    /// caller has to start it.
+    pub async fn join(&self, waiter: tokio::sync::oneshot::Sender<Assessment>) -> bool {
+        let mut waiting = self.0.lock().await;
+        match waiting.as_mut() {
+            Some(waiters) => {
+                waiters.push(waiter);
+                false
+            }
+            None => {
+                *waiting = Some(vec![waiter]);
+                true
+            }
+        }
+    }
+
+    /// Whether everyone waiting has given up. Only from a blocking thread.
+    pub fn abandoned(&self) -> bool {
+        self.0
+            .blocking_lock()
+            .as_ref()
+            .is_none_or(|waiters| waiters.iter().all(|waiter| waiter.is_closed()))
+    }
+
+    /// Hand `assessment` to everyone waiting and end the run. Only from a
+    /// blocking thread.
+    pub fn finish(&self, assessment: Assessment) {
+        let waiters = self.0.blocking_lock().take().unwrap_or_default();
+        for waiter in waiters {
+            let _ = waiter.send(assessment.clone());
+        }
+    }
+}
+
+/// Ends a run when dropped, whatever happened to it.
+struct EndsRun(InFlight);
+
+impl Drop for EndsRun {
+    fn drop(&mut self) {
+        let _ = (self.0).0.blocking_lock().take();
+    }
+}
+
+/// Answer `waiter`: it joins the assessment in flight, or this starts one
+/// on a blocking thread, which stops early once nobody waits.
+pub(crate) async fn answer(
+    in_flight: &InFlight,
+    waiter: tokio::sync::oneshot::Sender<Assessment>,
+    inputs: Inputs,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !in_flight.join(waiter).await {
+        return None;
+    }
+    let run = in_flight.clone();
+    Some(tokio::task::spawn_blocking(move || {
+        // Should the assessment panic, the run still ends: its waiters see
+        // their question dropped, and the next one starts afresh.
+        let _ends = EndsRun(run.clone());
+        let abandoned = || run.abandoned();
+        let assessment = assess(&ClusterView {
+            cache: &inputs.cache,
+            desired: &inputs.desired,
+            members: &inputs.members,
+            dns_required: inputs.dns_required,
+            voters: &inputs.voters,
+            stale: inputs.stale,
+            abandoned: &abandoned,
+        });
+        run.finish(assessment);
+    }))
 }
 
 /// The placement passes planned so far, one per set of lost nodes, so
@@ -519,6 +658,7 @@ fn assess_app(
         goals.push(GoalAssessment {
             goal: Goal::SurviveNodeLoss,
             verdict: verdict(placements, &losses),
+            caveat: image_caveat(spec),
         });
     }
     if let Some(label) = placement.and_then(|p| p.spread_across.as_deref()) {
@@ -529,6 +669,7 @@ fn assess_app(
                 label: label.to_string(),
             },
             verdict,
+            caveat: image_caveat(spec),
         });
     }
     AppAssessment {
@@ -536,7 +677,7 @@ fn assess_app(
         placed: u32::try_from(placements.len()).unwrap_or(u32::MAX),
         nodes: nodes.into_iter().collect(),
         daemon: spec.replicas == Replicas::DaemonSet,
-        volume: has_managed_volume(spec),
+        volume: has_local_volume(spec),
         goals,
         losses,
     }
@@ -552,21 +693,25 @@ fn verdict<'a>(
             reasons: vec!["no replica is placed, so it serves nothing now".to_string()],
         };
     }
+    // A loss the app definitely doesn't come through settles the goal,
+    // whatever another loss can't decide.
     let mut reasons = Vec::new();
+    let mut unknown = None;
     for outcome in losses {
         if let Replacement::Unknown { reason } = &outcome.replacement {
-            return Verdict::Unknown {
-                reason: format!("if {} dies: {reason}", outcome.loss),
-            };
-        }
-        if !outcome.survives() {
+            if outcome.serving == Serving::Stops {
+                reasons.push(outcome.describe());
+            } else if unknown.is_none() {
+                unknown = Some(format!("if {} dies: {reason}", outcome.loss));
+            }
+        } else if !outcome.survives() {
             reasons.push(outcome.describe());
         }
     }
-    if reasons.is_empty() {
-        Verdict::Met
-    } else {
-        Verdict::NotMet { reasons }
+    match (reasons.is_empty(), unknown) {
+        (false, _) => Verdict::NotMet { reasons },
+        (true, Some(reason)) => Verdict::Unknown { reason },
+        (true, None) => Verdict::Met,
     }
 }
 
@@ -654,10 +799,13 @@ struct Exposure<'a> {
 impl Exposure<'_> {
     fn outcome(&self, passes: &mut Passes<'_>, loss: Loss) -> LossOutcome {
         let lost = loss.lost_nodes();
+        // Only a replica on a node the leader has a fresh report from
+        // counts: one on a node gossip has reaped may not run at all.
+        let cache = passes.view.cache;
         let survivors = self
             .placements
             .iter()
-            .filter(|p| !lost.contains(&p.node_id))
+            .filter(|p| !lost.contains(&p.node_id) && cache.get_node(&p.node_id).is_some())
             .count();
         let serving = if survivors == 0 {
             Serving::Stops
@@ -666,19 +814,22 @@ impl Exposure<'_> {
                 replicas: u32::try_from(survivors).unwrap_or(u32::MAX),
             }
         };
-        let volume_home = self
+        // A daemon set's copy keeps a managed volume on its node too: it
+        // doesn't wait for it, but the data there is lost all the same.
+        let data_home = self
             .placements
             .iter()
             .find(|p| lost.contains(&p.node_id))
-            .filter(|_| has_managed_volume(self.spec))
+            .filter(|_| has_local_volume(self.spec))
             .map(|p| p.node_id.0.clone());
         // TODO(#2114): read the app's standby record here, and report the
         // standby and its copy's age instead of the only copy, once standby
         // copies exist.
-        let data = match &volume_home {
+        let data = match &data_home {
             Some(node) => DataOutcome::OnlyCopy { node: node.clone() },
             None => DataOutcome::NotAtRisk,
         };
+        let volume_home = data_home.filter(|_| has_managed_volume(self.spec));
         let council_keeps_quorum = self.council.keeps_quorum_without(&lost);
         let replacement = if self.spec.replicas == Replicas::DaemonSet {
             Replacement::NotNeeded
@@ -711,17 +862,32 @@ impl Exposure<'_> {
                 reason: reason.to_string(),
             };
         }
-        if let Some(short) = plan.unschedulable.get(self.app) {
-            return Replacement::Short {
-                missing: short.wanted.saturating_sub(short.placed),
-                reason: short.reason.to_string(),
-            };
-        }
         let decided = plan
             .decisions
             .iter()
             .find(|decision| &decision.app_id == self.app);
         let after = decided.map_or(self.placements, |decision| decision.placements.as_slice());
+        if let Some(short) = plan.unschedulable.get(self.app) {
+            // What it was short of before the loss isn't the loss's doing,
+            // as a forecast leaves it out (#1682).
+            let already = desired
+                .unschedulable
+                .get(self.app)
+                .map_or(0, |before| before.wanted.saturating_sub(before.placed));
+            let missing = short
+                .wanted
+                .saturating_sub(short.placed)
+                .saturating_sub(already);
+            if missing > 0 {
+                return Replacement::Short {
+                    missing,
+                    reason: short.reason.to_string(),
+                };
+            }
+            return Replacement::Restored {
+                onto: self.new_nodes(after, lost),
+            };
+        }
         if let Some(stuck) = after.iter().find(|p| lost.contains(&p.node_id)) {
             let replica = crate::moves::Replica {
                 app: self.app.clone(),
@@ -740,6 +906,14 @@ impl Exposure<'_> {
                 },
             };
         }
+        Replacement::Restored {
+            onto: self.new_nodes(after, lost),
+        }
+    }
+
+    /// The nodes of the placements in `after` that are new, off the lost
+    /// nodes.
+    fn new_nodes(&self, after: &[Placement], lost: &BTreeSet<NodeId>) -> Vec<String> {
         let before: HashSet<(&NodeId, u32)> = self
             .placements
             .iter()
@@ -747,13 +921,28 @@ impl Exposure<'_> {
             .collect();
         let onto: BTreeSet<String> = after
             .iter()
-            .filter(|p| !before.contains(&(&p.node_id, p.ordinal)))
+            .filter(|p| !lost.contains(&p.node_id) && !before.contains(&(&p.node_id, p.ordinal)))
             .map(|p| p.node_id.0.clone())
             .collect();
-        Replacement::Restored {
-            onto: onto.into_iter().collect(),
-        }
+        onto.into_iter().collect()
     }
+}
+
+/// The caveat every goal of an image app carries: a replacement has to get
+/// the image somewhere.
+fn image_caveat(spec: &AppSpec) -> Option<String> {
+    spec.image.as_ref().map(|image| {
+        format!(
+            "if the nodes left can still get {image}: image copies aren't checked (`relish wtf`'s \
+             registry-redundancy is)"
+        )
+    })
+}
+
+/// Whether an app keeps any managed volume (one with no host `source`) on
+/// the node it runs on, daemon sets included.
+fn has_local_volume(spec: &AppSpec) -> bool {
+    spec.volumes.iter().any(|volume| volume.source.is_none())
 }
 
 #[cfg(test)]

@@ -366,6 +366,8 @@ pub fn spawn_leader_scheduler(
         // The rollout records this leader has seen committed, which it turns
         // into events (#3076). A new leader's first read is its baseline.
         let mut rollout_observer = super::rollout::RolloutObserver::default();
+        // The resilience assessment in flight, if any (#631).
+        let assessing = super::resilience::InFlight::default();
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
         'tick: loop {
             let capacity_request = tokio::select! {
@@ -738,23 +740,19 @@ pub fn spawn_leader_scheduler(
                         // hold its borrow (CLAUDE.md, #1273).
                         let voters = council_voters(&council.metrics().borrow());
                         let stale = stale_for_assessment(&members, &pass_members, &cache);
-                        let desired = desired.clone();
-                        let pass_members = pass_members.clone();
                         // One what-if pass per node and failure domain is
                         // CPU work, so it runs off the runtime and this tick
-                        // goes on to the next.
-                        tokio::task::spawn_blocking(move || {
-                            let assessment =
-                                super::resilience::assess(&super::resilience::ClusterView {
-                                    cache: &cache,
-                                    desired: &desired,
-                                    members: &pass_members,
-                                    dns_required,
-                                    voters: &voters,
-                                    stale,
-                                });
-                            let _ = request.response.send(assessment);
-                        });
+                        // goes on to the next. A question asked while one
+                        // runs waits for that one.
+                        let inputs = super::resilience::Inputs {
+                            cache,
+                            desired,
+                            members: pass_members,
+                            dns_required,
+                            voters,
+                            stale,
+                        };
+                        super::resilience::answer(&assessing, request.response, inputs).await;
                         continue 'tick;
                     }
                     Some(super::capacity::SchedulerRequest::Admit(request)) => Some(*request),
@@ -3320,7 +3318,11 @@ fn nodes_in_state(members: &[MembershipSnapshot], state: NodeState) -> HashSet<N
         .collect()
 }
 
-/// The council's voters by node name, from its Raft metrics.
+/// The council's voters by node name, from its Raft metrics. During a
+/// membership change openraft's config is joint (old and new voter sets
+/// at once); this takes the union, so an assessment then reads one
+/// majority over both rather than one per set, which is close enough for a
+/// forecast and only lasts while the change commits.
 fn council_voters(
     metrics: &openraft::RaftMetrics<u64, crate::council::types::CouncilNodeInfo>,
 ) -> BTreeSet<String> {

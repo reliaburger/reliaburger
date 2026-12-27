@@ -559,13 +559,6 @@ pub struct PlacementSpec {
     pub spread_across: Option<String>,
 }
 
-impl PlacementSpec {
-    /// Whether the app declares a resilience goal.
-    pub fn has_resilience_goal(&self) -> bool {
-        self.survive_node_loss || self.spread_across.is_some()
-    }
-}
-
 impl AppSpec {
     /// Take out the resilience goals (#631), and a `[placement]` table they
     /// leave empty. A goal is checked by the assessment, never run with, so
@@ -1285,11 +1278,10 @@ mod tests {
         let placement = app.placement.unwrap();
         assert!(placement.survive_node_loss);
         assert_eq!(placement.spread_across.as_deref(), Some("zone"));
-        assert!(placement.has_resilience_goal());
 
         let plain = parse_app("image = \"a:1\"\n[placement]\nrequired = [\"zone=a\"]\n");
         let placement = plain.placement.unwrap();
-        assert!(!placement.has_resilience_goal());
+        assert!(!placement.survive_node_loss && placement.spread_across.is_none());
         let json = serde_json::to_string(&placement).unwrap();
         assert!(!json.contains("survive_node_loss"), "{json}");
         assert!(!json.contains("spread_across"), "{json}");

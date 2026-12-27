@@ -3660,12 +3660,7 @@ fn check_resilience(inputs: &WtfInputs, report: &mut WtfReport) {
                         id: "resilience-goal-unmet".to_string(),
                         title: format!("app {} doesn't meet its goal {}", app.app, goal.goal),
                         details: reasons.clone(),
-                        suggestion: format!(
-                            "`relish inspect {}` shows what losing each node does; more replicas, \
-                             nodes with room (and, for a spread goal, nodes with the label) or \
-                             three council voters close the gap",
-                            app.app.name
-                        ),
+                        suggestion: resilience_suggestion(app),
                         correlated_events: Vec::new(),
                         affected_resource: resource.clone(),
                         cause: None,
@@ -3690,19 +3685,22 @@ fn check_resilience(inputs: &WtfInputs, report: &mut WtfReport) {
         .collect();
     let serving = apps.len() - stopping.len();
     let mut description = format!(
-        "{serving} of {} {} keep{} serving whichever node dies",
-        apps.len(),
-        if apps.len() == 1 { "app" } else { "apps" },
-        if serving == 1 && apps.len() == 1 {
-            "s"
-        } else {
-            ""
-        },
+        "apps that keep serving whichever node dies: {serving} of {}",
+        apps.len()
     );
     if !stopping.is_empty() {
+        let mut named: Vec<String> = stopping
+            .iter()
+            .take(RESILIENCE_APPS_NAMED)
+            .cloned()
+            .collect();
+        if stopping.len() > RESILIENCE_APPS_NAMED {
+            named.push(format!("{} more", stopping.len() - RESILIENCE_APPS_NAMED));
+        }
         description.push_str(&format!(
-            "; {} would stop until a replacement starts (`relish inspect APP` says why)",
-            stopping.join(", ")
+            "; losing one node would stop {} (`relish inspect APP` says which node and \
+             whether it comes back)",
+            named.join(", ")
         ));
     }
     let critical = assessment.council.critical_voters();
@@ -3716,6 +3714,35 @@ fn check_resilience(inputs: &WtfInputs, report: &mut WtfReport) {
         id: "resilience".to_string(),
         description,
     });
+}
+
+/// How many apps the `resilience` OK row names before it counts the rest.
+const RESILIENCE_APPS_NAMED: usize = 10;
+
+/// The next step for an unmet goal: what closes the gap for the losses it
+/// fails, and the council only when its majority is one of them.
+fn resilience_suggestion(app: &crate::cluster::resilience::AppAssessment) -> String {
+    use crate::cluster::resilience::{Goal, Replacement};
+    let mut remedies = vec!["more replicas", "nodes with room"];
+    if app
+        .goals
+        .iter()
+        .any(|goal| matches!(goal.goal, Goal::SpreadAcross { .. }))
+    {
+        remedies.push("nodes with the label");
+    }
+    if app
+        .losses
+        .iter()
+        .any(|outcome| outcome.replacement == Replacement::NoQuorum)
+    {
+        remedies.push("three council voters");
+    }
+    format!(
+        "`relish inspect {}` shows what losing each node does; {} close the gap",
+        app.app.name,
+        remedies.join(", ")
+    )
 }
 
 /// The `cordons` check (#656): every cordoned node, with each reason the
@@ -8437,6 +8464,7 @@ pub(super) mod tests {
                         verdict: Verdict::NotMet {
                             reasons: vec![web_loss.describe()],
                         },
+                        caveat: None,
                     }],
                     vec![web_loss],
                 ),
@@ -8459,6 +8487,7 @@ pub(super) mod tests {
                         verdict: Verdict::Unknown {
                             reason: "node-2 has no `zone` label".into(),
                         },
+                        caveat: None,
                     }],
                     vec![outcome("node-2", Serving::Stops)],
                 ),
@@ -8487,6 +8516,12 @@ pub(super) mod tests {
             ]
         );
         assert!(finding.suggestion.contains("relish inspect web"));
+        // Its council keeps a majority, so the council isn't the remedy.
+        assert!(
+            !finding.suggestion.contains("council"),
+            "{}",
+            finding.suggestion
+        );
         assert!(finding_on(&report, "resilience-goal-unmet", "app.api/default").is_none());
         let unknown = report
             .unknown
@@ -8504,7 +8539,7 @@ pub(super) mod tests {
         let ok = report.ok.iter().find(|ok| ok.id == "resilience").unwrap();
         assert_eq!(
             ok.description,
-            "1 of 1 app keeps serving whichever node dies"
+            "apps that keep serving whichever node dies: 1 of 1"
         );
     }
 
@@ -8522,8 +8557,9 @@ pub(super) mod tests {
         let ok = report.ok.iter().find(|ok| ok.id == "resilience").unwrap();
         assert_eq!(
             ok.description,
-            "1 of 3 apps keep serving whichever node dies; default/web, default/db would stop \
-             until a replacement starts (`relish inspect APP` says why)"
+            "apps that keep serving whichever node dies: 1 of 3; losing one node would stop \
+             default/web, default/db (`relish inspect APP` says which node and whether it \
+             comes back)"
         );
         assert!(
             report

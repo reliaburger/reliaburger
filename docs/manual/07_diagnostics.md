@@ -559,8 +559,12 @@ nowhere to go. A volume app's replica waits for its node, `the only copy of
 its volume is there`, whatever room the others have. And when the node is
 the council's only voter (or one of two), the line ends `nothing can be
 rescheduled until the council has a majority again`, since the leader can't
-commit a placement without one. `inspect` adds a `Council:` line when the
-app runs on such a node.
+commit a placement without one. The replicas left keep running, but a minute
+after the leader goes each node routes only to the replicas on itself: no
+leader renews the lease on its view of the others. So "keeps serving" then
+means through the nodes that run a replica. `inspect` adds a `Council:` line
+when the app runs on such a node. A council of three voters keeps its
+majority without any one of them.
 
 Say what you expect, and `wtf` checks it for you. Two goals go under
 `[placement]`, one line each:
@@ -585,26 +589,52 @@ a zone of its own: the goal is unknown until you label it.
 A goal is something `wtf` checks, not something the scheduler places by.
 Declaring one restarts nothing, and the scheduler won't move replicas to
 meet it; `required` and `preferred` labels do that. A goal the cluster
-can't meet is a warning, one line per loss it doesn't come through:
+can't meet is a warning, one line per loss it doesn't come through. Its next
+step names what closes the gap for those losses, and the council only when
+its majority is one of them:
 
 ```text
 WARNING [resilience-goal-unmet] app default/web doesn't meet its goal spread_across = "zone" (app.web/default)
   every replica is in zone=a
-  next: `relish inspect web` shows what losing each node does; more replicas, nodes with room (and, for a spread goal, nodes with the label) or three council voters close the gap
+  next: `relish inspect web` shows what losing each node does; more replicas, nodes with room, nodes with the label close the gap
 ```
 
+A goal that holds says what it takes on trust on its `Goal:` line in
+`inspect`: `met, if the nodes left can still get nginx:1.27`. A replacement
+has to get the image from somewhere, and where its copies are isn't checked
+here (`registry-redundancy` reports images with too few copies). If the
+replacement can't be decided at all, as when the leader's pass is full and
+leaves the app to the next one, the goal is unknown, unless another loss
+already fails it.
+
 Apps without a goal raise nothing, because one replica may be exactly what
-you meant. They count towards the `resilience` OK row, which names the
-ones a single node would stop.
+you meant. They count towards the `resilience` OK row, `apps that keep
+serving whichever node dies: 4 of 6`, which names up to ten of the ones a
+single node would stop.
 
 The answer is honest about what it can't see. If any member isn't alive or
-hasn't sent the leader a fresh report, the whole assessment is UNKNOWN and
+hasn't sent the leader a fresh report, or the council still places a replica
+on a node gossip has already forgotten, the whole assessment is UNKNOWN and
 says which node: there's no way to say what losing a node does while
 another is already in doubt. It counts placed replicas, not healthy ones
 (the other checks report replicas that are placed but failing). It doesn't
 look at image copies (`registry-redundancy` does), and it doesn't yet know
 about standby copies of volumes, so today a volume app on a dead node always
 waits for it. The check needs an unscoped token, like `relish nodes`.
+
+The leader runs one assessment at a time. A question asked while one runs
+gets that one's answer, and one nobody waits for any more stops early, so
+an agent polling `relish wtf` costs one at a time. On 50 nodes running 500
+apps of three replicas it took 0.4 s on a debug build on our Mac Studio.
+
+`relish inspect -o json` carries the whole answer: `resilience` holds one
+entry per namespace with the app's name (its `losses`, each with `serving`,
+`replacement`, `data` and `council_keeps_quorum`, and its `goals`, each
+with its `verdict` and `caveat`), `resilience_error` says why the leader
+couldn't assess when it couldn't (and `resilience` is then `null`), and
+`council` has the voters, the ones answering and the majority. A standalone
+agent leaves all three out. `GET /v1/resilience` answers the same for
+every app.
 
 ### A runc that loses exec exits
 

@@ -894,6 +894,7 @@ mod tests {
         include_str!("api/policies.rs"),
         include_str!("api/port_forward.rs"),
         include_str!("api/registry.rs"),
+        include_str!("api/resilience.rs"),
         include_str!("api/secrets.rs"),
         include_str!("api/snapshots.rs"),
         include_str!("api/status.rs"),

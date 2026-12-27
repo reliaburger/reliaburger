@@ -80,7 +80,7 @@ impl ProcessWorkloadCapability {
 }
 
 /// Per-node state as seen by the scheduler.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SchedulerNodeState {
     /// Node identifier.
     pub node_id: NodeId,
@@ -141,7 +141,7 @@ impl SchedulerNodeState {
 }
 
 /// The scheduler's view of the cluster.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ClusterStateCache {
     nodes: HashMap<NodeId, SchedulerNodeState>,
     accounted_instances: HashMap<(NodeId, AppId, u32), Resources>,
