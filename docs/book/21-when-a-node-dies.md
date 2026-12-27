@@ -1496,13 +1496,62 @@ another node, which seeds in full.
 
 ### By hand
 
-`relish volumes failover db --yes` is the same `commit` with a silence
-bound of zero and the operator's name in `requested_by`. It's refused while
-gossip still sees the home, because the one thing it skips is the wait that
-makes an unseen home safe, and an operator who can see the home in `relish
-nodes` should use `relish move` instead. Spike F1 was blunt about the rest:
-it can't be safer than the operator's word that the node is off, and a
-paused VM isn't off.
+`relish volumes failover db --yes` is the same `commit`, with the
+operator's name in `requested_by` and gossip's two minutes skipped: the
+operator has seen the node is off. The lease's wait isn't skipped (see the
+reviews, below), and the home must be dead in gossip's roster. Spike F1 was
+blunt about the rest: a paused VM isn't off, and if it's paused for longer
+than the lease and then thawed, it writes until its next renewal is
+refused.
+
+### What two reviews changed
+
+Two independent reviews of the first version found no way for the
+automatic path to make two writers, and five places where it was too
+eager or too stuck.
+
+The manual path was the dangerous one. `relish volumes failover --yes`
+used to skip the writer lease's wait altogether, on the operator's word
+that the home was off, and the only check was that this leader's gossip
+table didn't list the home as alive. A leader that had just restarted has
+an empty table; a home cut off by a partition is "suspect", not dead, and
+still writing for up to a minute. So `--yes` now skips only gossip's two
+minutes. The lease's 80 seconds always hold, counted as the automatic path
+counts them, and the refusal says how many are left. The home must be dead
+or gone in the node's own gossip roster, and the standby alive.
+
+The automatic path was too willing to lose data the app never agreed to
+lose. A standby that was dead for a week and came back for a minute could
+be failed over onto, losing a week. So the leader now asks, in
+`standby::failover::withheld`, how old the copy was when the home was last
+heard from (now minus the home's silence, on the leader's own clock) and
+leaves anything past `max_loss` plus a minute to the operator. The minute
+is the slack the copy's own plumbing needs: a cut is recorded only after
+the standby has received and reported it, seconds to half a minute after
+it was taken, and the leader hears from the home only every ten seconds.
+It also leaves a cordoned home alone: a node someone is draining, or an OS
+rollout is rebooting, is planned downtime, and failing over would trade a
+known wait for up to `max_loss` of lost writes.
+
+Then the case nobody had thought of. A drain asks for a cold move; the
+move is cancelled (the target refused, say), which hands the replica back
+to its source at the *next* epoch; and then the source dies. Its standby
+holds a perfectly good copy, but it was taken at the old epoch, and
+`usable_for` insisted on the current one. The copy was right to be
+suspicious of: an epoch change usually means the volume moved. But a
+cancelled move never activated, so the volume never left.
+`bridged_by_cancels` checks exactly that, epoch by epoch, from the move
+records: every epoch between the cut's and the replica's came from a move
+that ended cancelled. A forgotten record proves nothing, so it doesn't
+bridge.
+
+A failover whose new home can't start the copy (it was pruned, the disk
+failed) is held for recovery by the ordinary move loop after ten minutes,
+which also stops it counting against the two-at-a-time limit; `relish wtf`
+now says `failover-needs-recovery`. And a home whose failed-over volume
+wasn't live yet could still answer a standby's "take a cut" with whatever
+was at the live path, so the cut handler now refuses until the switch is
+done.
 
 ### What the tests check
 
@@ -1513,6 +1562,13 @@ paused VM isn't off.
   rests on, and `a_failover_is_not_a_new_volume_elsewhere` the pin above.
 - `after_a_failover_the_old_home_is_told_so_and_the_new_one_is_granted`
   runs the writer lease's grant decision on the result.
+- `the_leader_fails_over_only_onto_a_copy_within_its_window`,
+  `a_planned_downtime_waits_rather_than_fail_over`,
+  `a_cancelled_move_leaves_the_copy_usable` and
+  `a_failover_that_never_starts_needs_recovery_and_stops_counting` cover the
+  reviews' items, and through the API
+  `a_failover_by_hand_waits_out_the_lease_and_needs_the_home_dead` and
+  `the_leader_leaves_a_week_old_copy_to_its_operator`.
 - `the_leader_fails_over_the_longest_dead_first_a_few_at_a_time` is the
   storm rule, and `a_held_back_standby_is_failed_over_only_by_an_operator`
   keeps the leader away from a copy kept for a volume the app no longer

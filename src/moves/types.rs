@@ -307,7 +307,12 @@ pub struct FailoverFacts {
     pub max_loss_ms: u64,
     /// How old the cut was when the failover activated, in milliseconds:
     /// the writes the home took after the cut, up to this long's worth, are
-    /// on the old home's copy and not on the new one.
+    /// on the old home's copy and not on the new one. Both ends are leader
+    /// wall clocks: the failover's leader's now, and the cut's time, which
+    /// the leader that recorded it clamped to its own clock. Two leaders'
+    /// clocks, kept close by NTP; it's an estimate shown to people, and no
+    /// decision rests on it. If the new home activated a newer cut than
+    /// this one (the named one pruned), it lost less: this is the bound.
     pub cut_age_ms: u64,
     /// How long this leader had seen the home dead when it decided, in
     /// milliseconds; `None` for an operator's failover.
