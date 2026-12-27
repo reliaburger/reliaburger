@@ -106,11 +106,9 @@ pub fn authenticate_manifest(
     manifest: &mut ArchiveManifest,
     seal: &ArchiveSeal,
 ) -> Result<(), seal::SealError> {
-    let tag = seal::manifest_tag(
-        seal.master_key(),
-        &manifest_salt(manifest),
-        &manifest::canonical_bytes(manifest),
-    )?;
+    let canonical = manifest::canonical_bytes(manifest)
+        .map_err(|e| seal::SealError::Crypto(format!("manifest serialise: {e}")))?;
+    let tag = seal::manifest_tag(seal.master_key(), &manifest_salt(manifest), &canonical)?;
     manifest.authentication = hex::encode(tag);
     Ok(())
 }
@@ -120,10 +118,14 @@ fn manifest_authentic(manifest: &ArchiveManifest, seal: &ArchiveSeal) -> bool {
     let Ok(tag) = hex::decode(&manifest.authentication) else {
         return false;
     };
+    // A manifest that won't serialise can't be authentic.
+    let Ok(canonical) = manifest::canonical_bytes(manifest) else {
+        return false;
+    };
     seal::manifest_tag_matches(
         seal.master_key(),
         &manifest_salt(manifest),
-        &manifest::canonical_bytes(manifest),
+        &canonical,
         &tag,
     )
     .unwrap_or(false)
