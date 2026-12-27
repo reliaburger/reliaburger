@@ -1608,6 +1608,15 @@ lands. `relish wtf` raises `drain-waiting`, a warning, while the drain is
 within its timeout: nothing will finish this drain except a change somewhere
 else.
 
+That tick or two matters for the `started` line too. It's written when the
+observer first sees the drain, and by then the scheduler hasn't yet said
+which replicas no node can take, so a replica that's about to wait is still
+in `moving`. "2 replicas to move" would be a promise the drain can't keep, so
+the start says `2 replicas to move or wait`, and the `placement.drain_waiting`
+decision after it says which. If the pass has already sorted them, as when a
+drain starts again, it says `1 replica to move, 1 replica with no node to
+move to`.
+
 `relish apps` reads the same shortfall from `desired.unschedulable`, and at
 first printed it the way it prints any short app: `pin-web (namespace
 default) is unschedulable: placed 0 of 2 replicas`, while both replicas ran
