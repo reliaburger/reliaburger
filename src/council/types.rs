@@ -787,6 +787,12 @@ pub enum RaftRequest {
     RolloutsAdvanced {
         advances: Vec<crate::meat::deploy_types::RolloutAdvance>,
     },
+    /// The leader has held every writer-lease grant for
+    /// [`crate::moves::writer_lease::RECOVERY_GRANT_HOLD`] since it took
+    /// over the council that recovery `recovery_epoch` started (#3285).
+    /// Clears [`DesiredState::recovered_council`] only if it's still that
+    /// recovery's: one written for an older recovery changes nothing.
+    RecoveryGrantHoldServed { recovery_epoch: u64 },
 }
 
 /// What a start does with the paused run it replaces, named by id so a
@@ -1169,6 +1175,15 @@ pub struct DesiredState {
     /// `None` keeps the reconciler's default cap of seven.
     #[serde(default)]
     pub council_size: Option<crate::council::selection::CouncilSize>,
+    /// The recovery that started this council, while its leader still
+    /// holds writer-lease grants (#3285). Set by every recovery, from a
+    /// backup or a voter's own directory, `--force` or not: the lost
+    /// council's grants aren't in the restored state, so a lease it gave
+    /// the node it promoted may still run. A leader grants no writer lease
+    /// until it has led for one lease plus the margin, then clears this
+    /// with [`RaftRequest::RecoveryGrantHoldServed`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_council: Option<crate::moves::writer_lease::RecoveredCouncil>,
     /// Log position of the last applied entry.
     pub last_applied_log: Option<openraft::LogId<u64>>,
     /// Last known membership configuration.
@@ -1279,6 +1294,14 @@ impl DesiredState {
     pub fn enter_recovery_epoch(&mut self, floor: u64) {
         self.recovery_epoch = self.recovery_epoch.max(floor).saturating_add(1);
         self.recovery_id = Some(RecoveryId::random());
+        self.recovered_council = Some(crate::moves::writer_lease::RecoveredCouncil {
+            recovery_epoch: self.recovery_epoch,
+            at_unix_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| {
+                    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                }),
+        });
         self.last_applied_log = None;
         self.last_membership = StoredMembership::default();
         self.endpoint_withdrawals

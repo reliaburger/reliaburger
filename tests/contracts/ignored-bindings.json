@@ -175,6 +175,12 @@
   },
   {
     "source": "src/grill/runc.rs",
+    "function": "runc_a_setuid_binary_or_device_node_in_a_managed_volume_gives_nothing",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_a_setuid_binary_or_device_node_in_a_managed_volume_gives_nothing"
+  },
+  {
+    "source": "src/grill/runc.rs",
     "function": "runc_capability_knobs_work_only_where_the_container_owns_the_check",
     "binary": "reliaburger",
     "test": "grill::runc::tests::runc_capability_knobs_work_only_where_the_container_owns_the_check"
@@ -184,6 +190,36 @@
     "function": "runc_sysctl_and_device_knobs_take_effect_inside_the_container",
     "binary": "reliaburger",
     "test": "grill::runc::tests::runc_sysctl_and_device_knobs_take_effect_inside_the_container"
+  },
+  {
+    "source": "src/grill/runc.rs",
+    "function": "runc_container_under_a_writer_lease_stops_before_it_runs_out_without_bun",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_container_under_a_writer_lease_stops_before_it_runs_out_without_bun"
+  },
+  {
+    "source": "src/grill/runc.rs",
+    "function": "runc_container_that_ignores_its_stop_is_killed_before_its_lease_runs_out",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_container_that_ignores_its_stop_is_killed_before_its_lease_runs_out"
+  },
+  {
+    "source": "src/grill/runc.rs",
+    "function": "runc_container_under_a_writer_lease_dies_with_its_owner",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_container_under_a_writer_lease_dies_with_its_owner"
+  },
+  {
+    "source": "src/grill/runc.rs",
+    "function": "runc_container_keeps_its_fence_when_its_guardian_dies",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_container_keeps_its_fence_when_its_guardian_dies"
+  },
+  {
+    "source": "src/grill/runc.rs",
+    "function": "runc_container_dies_when_its_owners_cgroup_is_killed",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_container_dies_when_its_owners_cgroup_is_killed"
   },
   {
     "source": "src/grill/snapshot.rs",
@@ -1585,6 +1621,12 @@
   },
   {
     "source": "tests/owned_rootless.rs",
+    "function": "rootless_managed_volume_mount_is_nosuid_and_nodev",
+    "binary": "reliaburger::owned_rootless",
+    "test": "rootless_managed_volume_mount_is_nosuid_and_nodev"
+  },
+  {
+    "source": "tests/owned_rootless.rs",
     "function": "rootless_port_and_launcher_survive_recovery_and_helper_replacement",
     "binary": "reliaburger::owned_rootless",
     "test": "rootless_port_and_launcher_survive_recovery_and_helper_replacement"
@@ -1978,6 +2020,12 @@
     "function": "ingress_reaches_nodes_without_local_replicas",
     "binary": "reliaburger::placement",
     "test": "ingress_reaches_nodes_without_local_replicas"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_joining_node_answers_503_not_404_until_its_routes_arrive",
+    "binary": "reliaburger::placement",
+    "test": "a_joining_node_answers_503_not_404_until_its_routes_arrive"
   },
   {
     "source": "tests/placement.rs",
@@ -2694,6 +2742,12 @@
     "test": "a_failover_address_has_one_holder_through_crashes_handovers_and_a_leader_loss"
   },
   {
+    "source": "tests/cluster_failover.rs",
+    "function": "an_event_stream_on_a_follower_carries_every_survivors_events_after_a_leader_change",
+    "binary": "reliaburger::cluster_failover",
+    "test": "an_event_stream_on_a_follower_carries_every_survivors_events_after_a_leader_change"
+  },
+  {
     "source": "tests/process_recovery.rs",
     "function": "cgroup_orphan_of_an_owner_killed_with_bun_is_killed_and_bun_starts",
     "binary": "reliaburger::process_recovery",
@@ -2704,6 +2758,12 @@
     "function": "a_cold_move_carries_a_replica_to_another_node",
     "binary": "reliaburger::placement",
     "test": "a_cold_move_carries_a_replica_to_another_node"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_follower_answers_what_losing_each_node_would_do",
+    "binary": "reliaburger::placement",
+    "test": "a_follower_answers_what_losing_each_node_would_do"
   },
   {
     "source": "src/grill/volume.rs",
@@ -2746,6 +2806,12 @@
     "function": "a_cold_move_carries_a_volume_and_its_data_to_another_node",
     "binary": "reliaburger::placement",
     "test": "a_cold_move_carries_a_volume_and_its_data_to_another_node"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_cold_move_over_node_certificates_waits_out_a_long_hash",
+    "binary": "reliaburger::placement",
+    "test": "a_cold_move_over_node_certificates_waits_out_a_long_hash"
   },
   {
     "source": "tests/placement.rs",

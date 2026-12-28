@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::bun::agent::InstanceStatus;
 use crate::cluster::orchestrate::NodeAssignments;
@@ -27,13 +27,9 @@ pub struct MoveGuard {
     /// Moves whose managed volumes this node, as their target, holds a
     /// durable, verified copy of.
     imported: std::collections::BTreeSet<crate::moves::MoveId>,
-    /// Imports in flight, one task per move, with the bytes each has
-    /// written so far.
+    /// Imports in flight, one task per move, with how far each has got.
     imports: std::collections::HashMap<crate::moves::MoveId, ImportTask>,
-    progress: std::collections::HashMap<
-        crate::moves::MoveId,
-        std::sync::Arc<std::sync::atomic::AtomicU64>,
-    >,
+    progress: std::collections::HashMap<crate::moves::MoveId, Arc<ImportProgress>>,
     /// Each import's stop flag. A blocking import can't be aborted, so a
     /// cancelled move sets this and clears its staging only once the
     /// import has stopped (#657 step 2 review round 2, R2S-3).
@@ -336,11 +332,13 @@ impl MoveGuard {
                 });
             }
         }
-        for (id, written) in &self.progress {
+        for (id, progress) in &self.progress {
             reports.push(MoveReport::Importing {
                 id: *id,
                 node: NodeId(node_name.to_string()),
-                bytes: written.load(std::sync::atomic::Ordering::Relaxed),
+                bytes: progress.bytes.load(Ordering::Relaxed),
+                entries: progress.entries.load(Ordering::Relaxed),
+                started_at_unix_ms: progress.started_at_unix_ms,
             });
         }
         // A source says how far its hashing is, once a target has asked
@@ -349,15 +347,15 @@ impl MoveGuard {
         // (#3138).
         for order in &assignments.moves.outgoing {
             if order.phase == MovePhase::SourceFenced
-                && let Some((bytes, entries, done)) =
-                    crate::moves::serving::hashing(node_name, order.id)
+                && let Some(counts) = crate::moves::serving::hashing(node_name, order.id)
             {
                 reports.push(MoveReport::Hashing {
                     id: order.id,
                     node: NodeId(node_name.to_string()),
-                    bytes,
-                    entries,
-                    done,
+                    bytes: counts.bytes,
+                    entries: counts.entries,
+                    done: counts.done,
+                    started_at_unix_ms: counts.started_at_unix_ms,
                 });
             }
         }
@@ -366,6 +364,19 @@ impl MoveGuard {
 }
 
 type ImportTask = tokio::task::JoinHandle<Result<(), ImportFailure>>;
+
+/// How far one import has got: the import's blocking thread counts, and
+/// the node's reports read.
+#[derive(Default)]
+struct ImportProgress {
+    /// Bytes fetched and written.
+    bytes: AtomicU64,
+    /// Files, directories and links made (#3176).
+    entries: AtomicU64,
+    /// When this attempt started, in milliseconds since the Unix epoch: a
+    /// retry starts from zero under a later one (#3175).
+    started_at_unix_ms: u64,
+}
 
 /// Why an import didn't finish.
 #[derive(Debug)]
@@ -735,20 +746,35 @@ impl MoveGuard {
             return;
         };
         let base = links.cluster_http.url(&address.to_string(), "");
-        let client = links.cluster_http.client();
+        // Bound to the source (#3273): the volume is only taken from the
+        // node the leader named, not from any node the cluster CA signed,
+        // whoever answers at that address.
+        let client = match links.cluster_http.client_bound_to(&source.0) {
+            Ok(client) => client,
+            Err(error) => {
+                crate::diag!(
+                    "moves: no client bound to {source} for {}'s volumes: {error}",
+                    order.id
+                );
+                return;
+            }
+        };
         let token = links.service_token.clone();
         let id = order.id;
         let order = order.clone();
         let volumes_dir = volumes_dir.to_path_buf();
-        let written = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let counted = written.clone();
+        let progress = Arc::new(ImportProgress {
+            started_at_unix_ms: crate::moves::serving::attempt_started_now(),
+            ..ImportProgress::default()
+        });
+        let counted = progress.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let task = tokio::spawn(async move {
             import_volumes(client, token, base, volumes_dir, order, counted, stopped).await
         });
         self.imports.insert(id, task);
-        self.progress.insert(id, written);
+        self.progress.insert(id, progress);
         self.stops.insert(id, stop);
     }
 }
@@ -761,7 +787,7 @@ async fn import_volumes(
     base: String,
     volumes_dir: PathBuf,
     order: MoveOrder,
-    written: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    progress: Arc<ImportProgress>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), ImportFailure> {
     let get = move |url: String| {
@@ -829,7 +855,7 @@ async fn import_volumes(
         let get = get.clone();
         let handle = handle.clone();
         let (id, epoch, volume) = (order.id, order.epoch, manifest.volume.clone());
-        let written = written.clone();
+        let progress = progress.clone();
         let stop = stop.clone();
         let staging_dir = volumes_dir.clone();
         tokio::task::spawn_blocking(move || {
@@ -853,11 +879,18 @@ async fn import_volumes(
                             .and_then(reqwest::Response::error_for_status)
                             .map_err(std::io::Error::other)?;
                     let bytes = response.bytes().await.map_err(std::io::Error::other)?;
-                    written.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    progress
+                        .bytes
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                     Ok(bytes.to_vec())
                 })
             };
-            let cancelled = |_| stop.load(Ordering::Relaxed);
+            let cancelled = |step: crate::moves::volume::Step| {
+                if step.made_an_entry() {
+                    progress.entries.fetch_add(1, Ordering::Relaxed);
+                }
+                stop.load(Ordering::Relaxed)
+            };
             // The staging root, made as this node would make the volume: a
             // plain directory, a Btrfs subvolume, or a mounted loop image
             // (#657 step 3).
@@ -1424,6 +1457,131 @@ mod tests {
             volumes: vec!["/data".into()],
             peer: Some(crate::meat::NodeId("b".into())),
             sized: false,
+        }
+    }
+
+    /// A source's agent API over required mTLS, presenting `node`'s leaf
+    /// from `hierarchy`. It answers every request 404 and counts the
+    /// requests that got past the handshake.
+    async fn tls_source(
+        hierarchy: &crate::sesame::ca::CaHierarchy,
+        node: &str,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicU64>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let identity = node_identity(hierarchy, node, 20);
+        let config =
+            crate::sesame::mtls::build_mtls_server_config(&identity, Default::default()).unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let Ok(mut stream) = acceptor.accept(socket).await else {
+                    continue;
+                };
+                let mut head = [0u8; 1024];
+                if stream.read(&mut head).await.unwrap_or(0) > 0 {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (address, requests)
+    }
+
+    fn node_identity(
+        hierarchy: &crate::sesame::ca::CaHierarchy,
+        node: &str,
+        serial: u64,
+    ) -> crate::sesame::identity_store::NodeIdentity {
+        let (certificate_der, private_key_der, serial) = crate::sesame::ca::issue_node_cert(
+            node,
+            crate::sesame::types::SerialNumber(serial),
+            &hierarchy.node.signing_keypair,
+            &hierarchy.node.certificate_params,
+        )
+        .unwrap();
+        let now = std::time::SystemTime::now();
+        crate::sesame::identity_store::NodeIdentity {
+            node_id: node.to_string(),
+            certificate_der,
+            private_key_der,
+            serial,
+            ca_generation: 0,
+            trust: crate::sesame::trust::TrustSet::single(
+                hierarchy.node.ca.certificate_der.clone(),
+                hierarchy.root.ca.certificate_der.clone(),
+            ),
+            node_ca_der: hierarchy.node.ca.certificate_der.clone(),
+            root_ca_der: hierarchy.root.ca.certificate_der.clone(),
+            not_before: now - std::time::Duration::from_secs(60),
+            not_after: now + std::time::Duration::from_secs(24 * 3600),
+        }
+    }
+
+    /// #3273: a cold move's target dials its source bound to the source's
+    /// node id (PKI3), not just to the cluster CA. A server at the source's
+    /// address holding another node's certificate, signed by the same CA, is
+    /// refused in the handshake: no request reaches it, so not one byte of a
+    /// volume can come from it. The source itself is let through.
+    #[tokio::test]
+    async fn an_import_refuses_a_source_presenting_another_nodes_certificate() {
+        let hierarchy = crate::sesame::ca::generate_ca_hierarchy("test", b"ikm").unwrap();
+        let identity_dir = tempfile::tempdir().unwrap();
+        crate::sesame::identity_store::save(
+            identity_dir.path(),
+            &node_identity(&hierarchy, "a", 10),
+        )
+        .unwrap();
+        let live = crate::sesame::credentials::LiveNodeIdentity::load(identity_dir.path()).unwrap();
+        let http = crate::cluster::ClusterHttp::live(live, Default::default()).unwrap();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel(1);
+        // The move's source is node "b" (see `order`).
+        for (presented, reaches) in [("c", false), ("b", true)] {
+            let (address, requests) = tls_source(&hierarchy, presented).await;
+            let mut directory = crate::mustard::directory::NodeDirectory::default();
+            directory.endpoints.insert(
+                crate::meat::NodeId("b".into()),
+                crate::mustard::directory::NodeEndpoints {
+                    api_address: address,
+                    reporting_address: address,
+                },
+            );
+            let (_directory_tx, directory) = tokio::sync::watch::channel(directory);
+            let links = VolumeLinks {
+                cmd_tx: &cmd_tx,
+                cluster_http: &http,
+                service_token: &None,
+                directory: &directory,
+                node_name: "a",
+                policy: Default::default(),
+            };
+            let volumes = tempfile::tempdir().unwrap();
+            let mut guard = MoveGuard::default();
+            guard.start_import(&links, volumes.path(), &order(4, MovePhase::SourceFenced));
+            let task = guard.imports.remove(&MoveId(4)).expect("an import started");
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+                .await
+                .expect("the import ends")
+                .unwrap();
+            assert!(outcome.is_err(), "{presented}: the stub serves nothing");
+            assert_eq!(
+                requests.load(Ordering::Relaxed) > 0,
+                reaches,
+                "{presented}'s certificate"
+            );
+            assert_eq!(
+                std::fs::read_dir(volumes.path()).unwrap().count(),
+                0,
+                "{presented}: nothing staged"
+            );
         }
     }
 

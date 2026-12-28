@@ -236,7 +236,24 @@ timed test pulls from the internet any more:
 
 The mirror is untrusted by design: Bun verifies the full digest chain whichever registry
 answers, and falls back to the upstream when a mirror fails. Adding an image means adding
-its digest to both lists and running `make test-images`. The OCI interruption
+its digest to both lists and running `make test-images`.
+
+The appliance workflow's seeded pair uses the same mirror for the tour's burger build
+([#3281](https://github.com/reliaburger/reliaburger/issues/3281)). ECR Public refused the
+nodes' anonymous pulls of the Dockerfile's Go image with `toomanyrequests` once the
+shared runner address had used its quota, failing a test of Buildah on a third party's
+quota. `mirror.py warm --dockerfile examples/demo/burger/Dockerfile` reads the
+digest-pinned `FROM` images, fetches them with retries and, for ECR Public's copy of a
+Docker Hub official image, from Docker Hub by the same digest when ECR Public refuses.
+The workflow keeps the result in the Actions cache keyed on the Dockerfile, so most runs
+fetch nothing. `seeded-pair.sh` serves it on the test bridge (`10.42.0.1:5099`) and gives
+each node a `/etc/containers/registries.conf.d` drop-in from `mirror.py registries-conf`
+that lists the mirror first, so Buildah pulls from the runner and still checks every
+digest. If the warm fails, the nodes pull from ECR Public through the runner's NAT as
+before, and a build refused with `toomanyrequests` is retried after two, then four,
+minutes.
+
+The OCI interruption
 qualification (`scripts/release/qualify-oci-interruptions.sh`) needs neither: its
 fixtures use local root filesystems inside a network namespace with no uplink.
 
@@ -515,6 +532,15 @@ included once at the suite root and reached through `crate::`.
 Multi-node tests start their clusters through `tests/support/cluster.rs`: the fully wired
 `bun --cluster` node, the in-memory five-node council, `local`, `wait_until` and the leader
 waits all live there, so include it rather than copying another start-up helper.
+
+A wired node is a plaintext development node unless its `WiredNodeOptions::node_identity`
+holds a node certificate (#3181). Then its API speaks TLS as Bun's does
+(`serve_router_over_tls`, so handlers see the certificate from the handshake), every
+node-to-node API call goes over mTLS with that certificate (`ClusterHttp::secure`), and
+moved volumes need no insecure opt-in. Gossip and Raft stay plaintext. The test gives the
+nodes a service token, writes the CAs into the council's security state (a peer's
+certificate is checked against them), and reaches the API with `BunClient::new_with_ca`.
+`placement`'s `NodeSetup::node_certificate` wires all of that for its nodes.
 
 A cluster test shares nothing with another test or with an earlier run. `make test-cluster`
 runs its binaries side by side, and #721 found two ways that went wrong in

@@ -4356,6 +4356,7 @@ async fn leader_loss_mid_array(template: serde_json::Value) {
                 task_arrays_on_agent_budget: None,
                 process_only: false,
                 council_size_cap: None,
+                node_identity: None,
             })
             .await,
         );

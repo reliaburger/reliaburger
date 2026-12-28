@@ -52,6 +52,7 @@ fn desired_app_diagnostics_filter_to_the_token_scope() {
         scoped_namespaces: Some(vec!["tenant-a".to_string()]),
     };
     let evidence = |app: &str, namespace: &str| crate::bun::diagnostics::DesiredAppEvidence {
+        drain_waiting: Vec::new(),
         moving_copies: Vec::new(),
         owner: None,
         app: app.to_string(),
@@ -9696,6 +9697,64 @@ fn council_app_evidence_carries_the_quota_block() {
     assert_eq!(evidence[1].blocked, Some(reason));
 }
 
+/// #3238: an app whose replicas run on a draining node, and whose
+/// replacements no other node can take, carries those replicas with the
+/// scheduler's reason and the labels it looked for, so `relish apps` can
+/// say it's the replacements that can't be placed, not the app.
+#[test]
+fn council_app_evidence_carries_the_replicas_a_drain_cannot_replace() {
+    let mut desired = crate::council::types::DesiredState::default();
+    let pinned = crate::meat::types::AppId::new("pin-web", "default");
+    desired.apps.insert(
+        pinned.clone(),
+        toml::from_str("image = \"x:1\"\nreplicas = 2\n[placement]\nrequired = [\"pin=yes\"]\n")
+            .unwrap(),
+    );
+    let on_n1 = |ordinal| crate::meat::types::Placement {
+        node_id: crate::meat::types::NodeId::new("n1"),
+        resources: Default::default(),
+        ordinal,
+    };
+    desired
+        .scheduling
+        .insert(pinned.clone(), vec![on_n1(0), on_n1(1)]);
+    desired.unschedulable.insert(
+        pinned,
+        crate::meat::types::Unschedulable {
+            placed: 0,
+            wanted: 2,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+        },
+    );
+    // Not draining yet: the shortfall is the app's own.
+    assert!(
+        council_app_evidence(&desired, None)[0]
+            .drain_waiting
+            .is_empty()
+    );
+
+    desired.drains.insert(
+        "n1".to_string(),
+        crate::cluster::drain::DrainRecord {
+            set_by: "alice".into(),
+            owner: crate::cluster::drain::DrainOwner::Operator,
+            started_at_unix_secs: 100,
+            timeout_secs: 60,
+            force: false,
+            forced_stops: Vec::new(),
+            move_volumes: false,
+        },
+    );
+    let evidence = council_app_evidence(&desired, None);
+    let waiting = &evidence[0].drain_waiting;
+    let ordinals: Vec<u32> = waiting.iter().map(|wait| wait.ordinal).collect();
+    assert_eq!(ordinals, [0, 1]);
+    assert_eq!(
+        waiting[0].why(),
+        "no ready node has its required labels (pin=yes)"
+    );
+}
+
 /// #2880: an app with a CPU autoscaler carries the replicas it wants (its
 /// override once it has scaled) and its max, so `wtf` can tell throttling
 /// the autoscaler answers from throttling nothing will. A memory autoscaler
@@ -9911,6 +9970,7 @@ fn council_app_evidence_names_the_nodes_holding_an_apps_volume() {
 #[test]
 fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
     let ledger = crate::bun::diagnostics::DesiredAppEvidence {
+        drain_waiting: Vec::new(),
         moving_copies: Vec::new(),
         owner: None,
         app: "ledger".into(),
@@ -9964,6 +10024,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
     failed.state = "failed".into();
     let desired = vec![
         crate::bun::diagnostics::DesiredAppEvidence {
+            drain_waiting: Vec::new(),
             moving_copies: Vec::new(),
             owner: None,
             app: "web".into(),
@@ -9983,6 +10044,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             cpu_autoscale: None,
         },
         crate::bun::diagnostics::DesiredAppEvidence {
+            drain_waiting: Vec::new(),
             moving_copies: Vec::new(),
             owner: None,
             app: "pending".into(),
@@ -15254,6 +15316,7 @@ async fn a_stopped_apps_volume_is_removed_and_the_answer_says_it_starts_empty() 
             match command {
                 AgentCommand::DesiredApps { response } => {
                     let _ = response.send(vec![crate::bun::diagnostics::DesiredAppEvidence {
+                        drain_waiting: Vec::new(),
                         moving_copies: Vec::new(),
                         app: "web".into(),
                         namespace: "prod".into(),
@@ -15316,6 +15379,7 @@ async fn a_volume_an_app_still_claims_is_refused_naming_the_app_and_node() {
             match command {
                 AgentCommand::DesiredApps { response } => {
                     let _ = response.send(vec![crate::bun::diagnostics::DesiredAppEvidence {
+                        drain_waiting: Vec::new(),
                         moving_copies: Vec::new(),
                         app: "web".into(),
                         namespace: "prod".into(),
@@ -15437,6 +15501,88 @@ async fn admin_cordons_drains_and_uncordons_a_node() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     shutdown.cancel();
     council.shutdown().await.unwrap();
+}
+
+/// #631: `GET /v1/resilience` needs a cluster: a standalone node says so,
+/// with 503, never an empty "nothing at risk". The leader with no scheduler
+/// wired (this harness) says that.
+#[tokio::test]
+async fn a_resilience_assessment_needs_a_cluster_and_its_scheduler() {
+    let (reader, plaintext) = named_user_token("rita", crate::sesame::types::ApiRole::ReadOnly);
+    let (app, shutdown) = setup_with_auth_leases_events_and_council(
+        vec![reader.clone()],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        crate::bun::capabilities::StaticCapabilities::default(),
+        None,
+        None,
+        None,
+    )
+    .await;
+    let (status, body) = get_authenticated(app, "/v1/resilience", &plaintext).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(String::from_utf8_lossy(&body).contains("standalone"));
+    shutdown.cancel();
+
+    let council = seeded_council("resilience-api").await;
+    let (app, shutdown) = setup_with_auth_leases_events_and_council(
+        vec![reader],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        crate::bun::capabilities::StaticCapabilities::default(),
+        None,
+        None,
+        Some(council.clone()),
+    )
+    .await;
+    let (status, body) = get_authenticated(app, "/v1/resilience", &plaintext).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(String::from_utf8_lossy(&body).contains("no scheduler"));
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+}
+
+/// #631: the assessment names every app and node, so a namespace-scoped
+/// token is refused.
+#[tokio::test]
+async fn a_scoped_token_is_refused_the_resilience_assessment() {
+    let (app, shutdown, tok) = setup_scoped_to_namespace("team-a").await;
+    assert_eq!(
+        get_status(app, "/v1/resilience", Some(&tok)).await,
+        StatusCode::FORBIDDEN
+    );
+    shutdown.cancel();
+}
+
+/// #631: a follower forwards the read to the leader as the caller, and a
+/// node that a forward reached but doesn't lead refuses rather than loop.
+#[tokio::test]
+async fn a_follower_forwards_the_resilience_assessment_to_the_leader() {
+    let (reader, key) = a_user_token(crate::sesame::types::ApiRole::ReadOnly);
+    let (follower, seen, nodes) = follower_of_a_recording_leader(reader).await;
+    let (status, reply) =
+        send_bounded(follower.clone(), "GET", "/v1/resilience", &key, "", &[]).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    assert!(reply.contains("recorded by the leader"), "{reply}");
+    let seen = seen.lock().await.clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, "/v1/resilience");
+    assert_eq!(seen[0].1.as_deref(), Some(format!("Bearer {key}").as_str()));
+
+    let (status, reply) = send_bounded(
+        follower,
+        "GET",
+        "/v1/resilience",
+        &key,
+        "",
+        &[(super::upgrade::UPGRADE_FORWARDED_HEADER, "1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert!(reply.contains("named the leader but isn't"), "{reply}");
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
 }
 
 /// #3098, found by #656's exit test: a forced drain's first answer, the one
