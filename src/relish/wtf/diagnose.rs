@@ -8302,6 +8302,7 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            volume_held_on: Vec::new(),
         }]);
 
         let report = diagnose(&inputs);
