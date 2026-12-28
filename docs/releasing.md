@@ -2101,6 +2101,15 @@ still need a person, so the lane is an afternoon with someone nearby, not a
 night. It doesn't need the quiet Studio: the machines are its own, and only
 the laptop that routes them is busy.
 
+For 0.4.2 the lane also runs the release's exit test by hand
+([#2114](https://github.com/reliaburger/reliaburger/issues/2114)): a power
+cut to the home of a PostgreSQL with a standby, the failover, the old home's
+return as the standby, a running home cut off from the cluster, and a
+restore and a rehearsal from an archive.
+[`image/lab/hardware/exit-test-0.4.2.md`](../image/lab/hardware/exit-test-0.4.2.md)
+is its run sheet, rehearsed on the QEMU lab first. The plan's question 15
+makes the Wyse run the one that gates the tag.
+
 ### Code freeze
 
 The release checklist around a freeze:

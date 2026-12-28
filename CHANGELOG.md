@@ -28,6 +28,7 @@ Not released yet: this is what the train carries.
 - `relish wtf` reports a drain with a waiting replica as the `drain-waiting` finding, and the timeline records it once per wait as the `placement.drain_waiting` decision ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
 - `relish inspect APP` says what losing each node the app runs on would do: whether it keeps serving, whether the survivors take its replacements (or why not), whether its volume is only on that node, and whether the council keeps its majority. The leader works it out by running its own placement pass with the node gone; asking moves nothing. `GET /v1/resilience` returns it for every app ([#631](https://github.com/reliaburger/reliaburger/issues/631)).
 - Two resilience goals under `[app.NAME.placement]`: `survive_node_loss = true` and `spread_across = "LABEL"`. `relish wtf` checks them in a new `resilience` check and reports a goal the cluster can't meet as `resilience-goal-unmet`; a node without the label makes a spread goal unknown. Declaring a goal restarts nothing, `relish rollback` keeps today's goals, and the scheduler doesn't place by it ([#631](https://github.com/reliaburger/reliaburger/issues/631)).
+- The hardware lane has a run sheet for 0.4.2's exit test (#2114), `image/lab/hardware/exit-test-0.4.2.md`: a power cut to the home of a PostgreSQL with a standby, the failover, the old home's return, a running home cut off from the cluster, and a restore and a rehearsal from an archive. It's a draft that hasn't been run yet.
 
 ### Changed
 
