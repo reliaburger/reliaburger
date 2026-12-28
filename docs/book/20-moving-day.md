@@ -2293,6 +2293,29 @@ rollout did before drains. `resume` refuses a node whose drain hasn't
 stalled, so it can't be used to skip a drain pre-emptively, and the audit
 record names the node.
 
+The flag is for one drain. At first nothing cleared it, and a review found
+what that cost (#3197): skip a node's drain, have its update fail, retry it
+with a plain `relish os resume`, and the node went Failed, Pending, Draining
+with `skip_drain` still set, so it rebooted again with whatever ran on it.
+The operator had asked to skip one drain, not every later one. Now `enter`,
+the one function that moves a node between phases, clears the flag whenever
+the new phase isn't `Draining`:
+
+```rust
+fn enter(node: &mut OsNodeRecord, phase: OsNodePhase, now: u64) {
+    if phase != OsNodePhase::Draining {
+        node.skip_drain = false;
+    }
+    node.phase = phase;
+    node.since = now;
+    node.retrying_since = None;
+}
+```
+
+`resume` sets the flag and then enters `Draining`, which keeps it; the
+directive that follows enters `Updating`, which drops it. Putting the rule
+in `enter` means no path out of `Draining` can forget it.
+
 None of this covers a volume app yet. It's blocked, the rollout doesn't wait
 for it, and it goes down with its node for the reboot, as before. That
 changes with cold moves (#657). Nor does it cover a replica whose host port
@@ -3107,6 +3130,19 @@ a way to lose or leak the very data the move exists to keep:
   catches any new way to ask for a move that forgets to say), and the
   source checks again. Development clusters opt in with
   `[security] allow_insecure_volume_transfer`.
+- **And who is answering?** The target was the mirror image of that
+  check, and a later review found it missing. It dialled the source with
+  the node's shared client, which checks only that the server's leaf was
+  signed by the cluster CA. Any node of the cluster, answering at the
+  source's address (or at an address a poisoned gossip entry put there),
+  could have fed the target a volume. Now `start_import` asks
+  `ClusterHttp::client_bound_to(source)` for a client whose verifier also
+  wants the source's node-id in the leaf (the PKI3 binding the Raft
+  transport already uses), and a test stands up a server with another
+  node's certificate at the source's address and checks that no request
+  ever reaches it (#3273). The bound client is built per import rather
+  than kept: it's for one node, and an import is rare enough that a fresh
+  TLS configuration costs nothing worth saving.
 - **A file can carry more than its bytes.** A setuid binary copied from a
   peer would run as its owner on this node, so the import clears the
   setuid and setgid bits.

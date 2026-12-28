@@ -241,7 +241,7 @@ impl OwnedCommands {
     pub async fn start_leased(
         &self,
         id: &CommandId,
-        writer_lease: Option<crate::moves::writer_lease::WriterLease>,
+        writer_lease: Option<crate::moves::writer_lease::LeasedStart>,
     ) -> Result<(), CommandError> {
         self.control.start_leased(&id.0, writer_lease).await?;
         Ok(())

@@ -18,7 +18,7 @@ use super::process_owner::{self, OwnerPhase, OwnerRecord, ProcessLaunch, remove_
 use super::{InstanceId, OrphanOutcome, OrphanStop};
 use crate::durable::validate_directory;
 use crate::file_lock::{FileLock, FileLockError};
-use crate::moves::writer_lease::WriterLease;
+use crate::moves::writer_lease::{LeasedStart, WriterLease};
 
 /// How long Bun waits on an owner's exec socket for the answer.
 ///
@@ -655,7 +655,7 @@ impl ProcessControl {
     pub(crate) async fn start_leased(
         &self,
         id: &InstanceId,
-        writer_lease: Option<WriterLease>,
+        writer_lease: Option<LeasedStart>,
     ) -> io::Result<OwnerRecord> {
         // Cancellation can leave a blocking mutation queued behind another
         // operation. Bind its authority before queueing that mutation, so it
@@ -687,7 +687,7 @@ impl ProcessControl {
             }
             let writer_lease = match writer_lease {
                 Some(lease) => Some(lease),
-                None if record.launch.spec.writer_lease => Some(book_lease(&id)?),
+                None if record.launch.spec.writer_lease => Some(book_lease(&id)?.into()),
                 None => None,
             };
             let output = OpenOptions::new()
@@ -702,8 +702,8 @@ impl ProcessControl {
                 .arg(&directory)
                 .arg("--generation")
                 .arg(&record.nonce);
-            if let Some(lease) = writer_lease {
-                owner.args(process_owner::lease_arguments(lease));
+            if let Some(start) = &writer_lease {
+                owner.args(process_owner::lease_arguments(start));
             }
             let mut child = owner
                 .process_group(0)
