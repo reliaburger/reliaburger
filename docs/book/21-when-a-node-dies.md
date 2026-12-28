@@ -1278,6 +1278,45 @@ The leader's plan (`moves::plan::next`) changes in three places:
    home is up". So the leader now holds a running app's restore for up to
    two minutes (`RESTORE_HOME_GRACE_MS`, which a test keeps above the
    leader's `DOWN_AFTER`) before it believes the home is really back.
+
+   The clean-machine drill then timed it. Each restore from a dead home sat
+   in `requested` for 30.4 seconds before its target took it, while the
+   download, the check and the unpack together took two to four. The
+   homes had been dead for minutes. But the leader's clock for "dead for
+   30 seconds" only started when a move first named the node, so every
+   restore from a new dead home waited the whole delay again (#3310).
+
+   Our first fix had every node note, once a round, which members gossip
+   calls dead, and start a node's clock there. It made the test pass in
+   1.8 seconds, and it was wrong. The move loop read the membership watch
+   the scheduler uses, and that watch lists only live members: a node
+   that goes Dead simply drops out of it. So the loop never saw anyone
+   die. Every missing node fell back to "gone since this Bun started", and
+   on any Bun up for 30 seconds a single fresh Dead verdict made a node
+   down at once. The review caught it before it merged. Our own test was
+   the clean-machine case, a home dead for a long while, so it couldn't
+   tell the two apart.
+
+   The second version reads gossip's roster instead, which still lists
+   Dead and Left members until gossip reaps them. `Watch::watch_members`
+   times a node from the round gossip first calls it dead. For a node the
+   roster no longer lists at all, it uses the last time this Bun saw it
+   alive or suspect. Gossip removes down members after its cleanup
+   timeout, and sometimes at once, so the roster alone can't be trusted
+   to remember a death. Only a node this Bun never saw alive, as a
+   recovered council's lost machines aren't, counts from the Bun's first
+   look at a roster that lists anyone. An empty roster, before gossip
+   starts, starts nothing, and until the loop has seen a roster it calls no
+   node down at all (`Watch::on_gossip`). The clocks also outlive a change of leader,
+   since they're the Bun's view of gossip, not of its lead.
+
+   Two cluster tests pin the difference down. In the first, a restore is
+   requested five seconds after its home died, on Buns that have run for
+   longer than 30 seconds. It waits out the rest of the delay. In the
+   second, the two surviving nodes restart, so neither Bun ever saw the
+   home alive. Once they've watched gossip for 30 seconds, a fresh node
+   takes the restore in under two seconds: one pass of the target's
+   reconcile loop (every two seconds) and one leader round (every second).
 3. **A failed archive cancels with its code.** The target reports
    `RestoreFailed { code, reason }`, and the leader cancels the restore with
    `MoveChange::RestoreFailed`, which records the reader's code on the
