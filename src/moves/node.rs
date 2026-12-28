@@ -118,13 +118,21 @@ pub enum MoveReport {
         entries: u64,
         /// Whether the manifests are built: nothing more will grow.
         done: bool,
+        /// When this hashing started, in milliseconds since the Unix epoch
+        /// by the source's clock. A hashing that starts again (one that
+        /// failed, or a Bun restart) counts from zero under a later start,
+        /// and the leader takes it as a new attempt, not as a count that
+        /// went back (#3175).
+        started_at_unix_ms: u64,
     },
     /// The target is importing the replica's managed volumes and has
-    /// written `bytes` so far: the leader's stall deadline runs from the
-    /// last growth, so a large volume isn't cancelled while it copies, and
-    /// it measures the import's pace from the count, starting at the first
-    /// byte. Zero bytes means the target is still waiting for the source's
-    /// manifests.
+    /// written `bytes` and finished `entries` so far: the leader's stall
+    /// deadline runs from the last growth of either, so a large volume
+    /// isn't cancelled while it copies, and it measures the import's pace
+    /// from the counts, starting at the first byte or entry. Each entry
+    /// counts as the hashing's do (#3176): a volume of empty or tiny files
+    /// moves few bytes, and syncs every file. Zero of both means the target
+    /// is still waiting for the source's manifests.
     Importing {
         /// The move.
         id: MoveId,
@@ -132,6 +140,12 @@ pub enum MoveReport {
         node: NodeId,
         /// Bytes written so far.
         bytes: u64,
+        /// Files, directories and links made (and synced) so far.
+        entries: u64,
+        /// When this import started, in milliseconds since the Unix epoch
+        /// by the target's clock. An import that fails and starts again
+        /// counts from zero under a later start (#3175).
+        started_at_unix_ms: u64,
     },
     /// The target holds a durable, verified copy of the replica's managed
     /// volumes for the move at `epoch` (its import receipt is on disk).
