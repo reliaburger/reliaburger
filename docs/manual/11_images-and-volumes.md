@@ -594,6 +594,11 @@ one). A bigger `cpu` or `memory` request doesn't move it, even when its node is
 now short of room. A host-path volume is never chowned: make it readable (or writable) by
 the container's mapped user yourself.
 
+A managed volume is mounted `nosuid,nodev`: a set-uid binary in it gains
+nothing, and a device node in it can't be opened (see `security`). Keep
+set-uid helpers in the image, and ask for a device with the `devices`
+runtime knob.
+
 Two managed volumes of one app can't nest: an app that asks for both `/data`
 and `/data/sub` is refused at deploy time.
 

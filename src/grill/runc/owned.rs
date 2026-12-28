@@ -483,11 +483,32 @@ impl RuncGrill {
                 let sources = intent.spec.host_path_sources.clone();
                 // A workload under a writer lease (#2114) starts only with
                 // a lease from this Bun's book, which its owner enforces.
+                // The owner's own child is `runc run`, not the container,
+                // so it's told the container's cgroup: if the owner dies,
+                // that cgroup is emptied (#3269). A container with no cgroup
+                // of Reliaburger's (a rootless one) would have no such fence,
+                // so it doesn't start under a lease at all (#3284).
                 let writer_lease = if intent.spec.writer_lease {
-                    Some(crate::grill::process_control::book_lease(&id)?)
+                    let cgroup = intent
+                        .spec
+                        .linux
+                        .host_cgroup_path()
+                        .filter(|path| path.starts_with("/sys/fs/cgroup/reliaburger"))
+                        .ok_or_else(|| {
+                            io::Error::other(
+                                "an app with a standby needs a container cgroup its writer \
+                                 lease can kill if the workload owner dies, and this node gives \
+                                 it none (a rootless node has no such fence, #3284)",
+                            )
+                        })?;
+                    Some(crate::moves::writer_lease::LeasedStart {
+                        lease: crate::grill::process_control::book_lease(&id)?,
+                        cgroup: Some(cgroup),
+                    })
                 } else {
                     None
                 };
+                let fence = writer_lease.as_ref().and_then(|start| start.cgroup.clone());
                 let result = async {
                     // runc mounts by name, so each host path reaches it as a
                     // staging point bound to what the node opened and
@@ -513,6 +534,17 @@ impl RuncGrill {
                     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
                     loop {
                         if runtime.owned_running_pid(&id, &context).await?.is_some() {
+                            // The guardian's fence must work before the
+                            // container runs on under it (#3269).
+                            if let Some(cgroup) = &fence
+                                && !cgroup.join("cgroup.kill").exists()
+                            {
+                                return Ok(Some(RuncRunFailure::Failed(format!(
+                                    "{} has no cgroup.kill: the writer lease needs cgroup v2 \
+                                     on Linux 5.14 or later to fence its container",
+                                    cgroup.display()
+                                ))));
+                            }
                             return Ok(None);
                         }
                         if let Some(CommandState::Retired { exit_code }) =

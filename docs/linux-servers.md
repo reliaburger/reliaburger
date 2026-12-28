@@ -29,7 +29,10 @@ Every node must meet the following minimum specification:
   Other distributions may work, but we haven't tested them.
 - **Kernel**: Linux 5.8 or later with cgroup v2 enabled. Job executors use
   `cgroup.kill` from 5.14 when it's there and fall back to freezing and killing
-  each task on older kernels, so 5.8 is the minimum for them too.
+  each task on older kernels, so 5.8 is the minimum for them too. An app with
+  a standby needs Linux 5.14 with cgroup v2 and rootful runc: its writer lease
+  kills the container through `cgroup.kill` if the process that owns it dies,
+  and Bun refuses to start it, by name, on a node that can't.
 - **Privileges**: Root or `sudo` access on all three nodes.
 - **BPF filesystem**: `bpffs` mounted at `/sys/fs/bpf`.
 - **Resources**: At least 2 CPU cores, 2 GiB RAM, and 10 GiB available disk space per node.

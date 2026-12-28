@@ -236,7 +236,24 @@ timed test pulls from the internet any more:
 
 The mirror is untrusted by design: Bun verifies the full digest chain whichever registry
 answers, and falls back to the upstream when a mirror fails. Adding an image means adding
-its digest to both lists and running `make test-images`. The OCI interruption
+its digest to both lists and running `make test-images`.
+
+The appliance workflow's seeded pair uses the same mirror for the tour's burger build
+([#3281](https://github.com/reliaburger/reliaburger/issues/3281)). ECR Public refused the
+nodes' anonymous pulls of the Dockerfile's Go image with `toomanyrequests` once the
+shared runner address had used its quota, failing a test of Buildah on a third party's
+quota. `mirror.py warm --dockerfile examples/demo/burger/Dockerfile` reads the
+digest-pinned `FROM` images, fetches them with retries and, for ECR Public's copy of a
+Docker Hub official image, from Docker Hub by the same digest when ECR Public refuses.
+The workflow keeps the result in the Actions cache keyed on the Dockerfile, so most runs
+fetch nothing. `seeded-pair.sh` serves it on the test bridge (`10.42.0.1:5099`) and gives
+each node a `/etc/containers/registries.conf.d` drop-in from `mirror.py registries-conf`
+that lists the mirror first, so Buildah pulls from the runner and still checks every
+digest. If the warm fails, the nodes pull from ECR Public through the runner's NAT as
+before, and a build refused with `toomanyrequests` is retried after two, then four,
+minutes.
+
+The OCI interruption
 qualification (`scripts/release/qualify-oci-interruptions.sh`) needs neither: its
 fixtures use local root filesystems inside a network namespace with no uplink.
 

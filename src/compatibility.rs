@@ -612,6 +612,11 @@ pub struct Compatibility {
 /// workload owner's record and a runc intent keep on disk. A 0.4.1 leader
 /// has no such route; a 0.4.1 owner reads no such flag and would run a
 /// protected workload unfenced. Both sit under this release's bump.
+/// A recovered council holds writer-lease grants (#3285): council state
+/// gains `recovered_council` (left out when empty), the Raft log gains
+/// `RaftRequest::RecoveryGrantHoldServed`, and `WriterRefusal` gains
+/// `RecoveryHold` in the renewal's answer. A 0.4.1 node can't apply the
+/// new entry or read the new refusal; both sit under this release's bump.
 /// A drain started again keeps its cordon mark (#3206): no field changes,
 /// but the state machine stores another value. After `DrainStart` on a
 /// node the same setter is already draining, the node's drain mark keeps
@@ -626,6 +631,13 @@ pub struct Compatibility {
 /// gains `drain_waiting`, defaulted and left out when empty, in `GET
 /// /v1/diagnostics/apps`. It denies unknown fields, so a 0.4.1 `relish` can't
 /// read a 0.4.2 answer for an app that has some; the bump above covers it.
+/// Resilience goals (#631): `PlacementSpec` gains `survive_node_loss` and
+/// `spread_across`, in every applied config the council stores (state).
+/// A node gets the full spec and strips them from its share, so they
+/// never change what it runs.
+/// A 0.4.1 binary can't read state that holds one, so this rides on the
+/// release's state bump (81 -> 82), which #3206 made. `GET
+/// /v1/resilience` is new; an older leader answers it 404.
 /// A copy's entries (#3176): `MoveReport::Importing` gains a required
 /// `entries` (protocol), and `MoveChange::Progress` a required `entries`
 /// and `MoveRecord` `imported_entries` (state). All under this release's

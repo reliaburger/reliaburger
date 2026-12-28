@@ -13,6 +13,7 @@ mod cutover;
 mod exec_target;
 mod fault_coverage;
 mod finalise_inventory;
+mod inventory_retry;
 mod job_faults;
 mod loop_harness;
 mod loop_rule;
