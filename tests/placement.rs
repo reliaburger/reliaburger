@@ -7793,3 +7793,145 @@ async fn request_less_apps_spread_over_the_cluster() {
         }
     }
 }
+
+/// #631: a follower asks for the resilience assessment and the leader's
+/// scheduler answers it, from real placements and reported capacity. Three
+/// replicas on three nodes survive any one; one replica doesn't. Asking
+/// moves nothing: the placements are the same before and after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_follower_answers_what_losing_each_node_would_do() {
+    use reliaburger::cluster::resilience::{Goal, Serving, Verdict};
+
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("r1", base, vec![], &shutdown).await;
+    let n2 = start_node("r2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("r3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            nodes.iter().any(|n| *n.thinks_leader.borrow())
+        })
+        .await,
+        "no leader elected"
+    );
+
+    let config = reliaburger::config::Config::parse(
+        r#"
+        [app.web]
+        script = "exec sleep 600"
+        replicas = 3
+
+        [app.web.placement]
+        survive_node_loss = true
+
+        [app.solo]
+        script = "exec sleep 600"
+
+        [app.solo.placement]
+        survive_node_loss = true
+    "#,
+    )
+    .unwrap();
+    let placements = |desired: &reliaburger::council::types::DesiredState| {
+        let mut placed: Vec<(String, String, u32)> = desired
+            .scheduling
+            .iter()
+            .flat_map(|(app, placements)| {
+                placements
+                    .iter()
+                    .map(move |p| (app.name.clone(), p.node_id.0.clone(), p.ordinal))
+            })
+            .collect();
+        placed.sort();
+        placed
+    };
+    let council = n1.handle.council.clone().expect("a council");
+
+    // Apply until web is placed on all three nodes and solo on one, then
+    // ask a follower until the leader can answer with every node fresh.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let mut last_apply: Option<tokio::time::Instant> = None;
+    let mut last = String::new();
+    let assessment = loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no assessment of web on three nodes; last: {last}"
+        );
+        let desired = council.desired_state().await;
+        let placed = placements(&desired);
+        if placed.len() < 4 {
+            if last_apply.is_none_or(|t| t.elapsed() >= Duration::from_secs(8)) {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(15), n1.client.apply(&config)).await;
+                last_apply = Some(tokio::time::Instant::now());
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        }
+        let follower = nodes
+            .iter()
+            .find(|n| !*n.thinks_leader.borrow())
+            .expect("a follower");
+        match follower.client.resilience().await {
+            Ok(assessment)
+                if assessment.unknown.is_none()
+                    && assessment
+                        .apps
+                        .iter()
+                        .any(|app| app.app.name == "web" && app.nodes.len() == 3) =>
+            {
+                let after = placements(&council.desired_state().await);
+                assert_eq!(placed, after, "asking for an assessment moved a replica");
+                break assessment;
+            }
+            Ok(assessment) => last = format!("{assessment:?}"),
+            Err(error) => last = error.to_string(),
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+
+    let web = assessment
+        .apps
+        .iter()
+        .find(|app| app.app.name == "web")
+        .unwrap();
+    assert_eq!(web.losses.len(), 3, "{web:?}");
+    for outcome in &web.losses {
+        assert_eq!(
+            outcome.serving,
+            Serving::Keeps { replicas: 2 },
+            "{outcome:?}"
+        );
+    }
+    let solo = assessment
+        .apps
+        .iter()
+        .find(|app| app.app.name == "solo")
+        .unwrap();
+    assert_eq!(solo.losses.len(), 1, "{solo:?}");
+    assert_eq!(solo.losses[0].serving, Serving::Stops);
+    assert_eq!(solo.goals[0].goal, Goal::SurviveNodeLoss);
+    assert!(
+        matches!(solo.goals[0].verdict, Verdict::NotMet { .. }),
+        "{solo:?}"
+    );
+    // Whether web's goal holds depends on the council: with one or two
+    // voters, losing one means nothing can be rescheduled.
+    let council_at_risk = !assessment.council.critical_voters().is_empty();
+    assert_eq!(
+        web.goals[0].verdict == Verdict::Met,
+        !council_at_risk,
+        "{web:?} with council {:?}",
+        assessment.council
+    );
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}

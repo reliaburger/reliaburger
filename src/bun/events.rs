@@ -13,6 +13,19 @@ use tokio::sync::broadcast;
 /// Maximum number of historical events retained in memory.
 pub const EVENT_BUFFER_CAP: usize = 1024;
 
+/// How often a followed event stream carries a keep-alive when it has no
+/// event to send: an SSE comment on `/v1/events?follow=true`, and a ping from
+/// `relish tui` on the WebSocket. The manual promises it to controllers, so a
+/// client can tell a quiet stream from a dead one (#3220).
+pub const FOLLOW_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long a followed event stream may stay silent, keep-alives included,
+/// before its reader counts it as dead and opens it again: three keep-alives
+/// missed. A peer that lost power never closes the connection, and TCP only
+/// notices a dead peer when it sends (#3220).
+pub const FOLLOW_IDLE: std::time::Duration =
+    std::time::Duration::from_secs(3 * FOLLOW_KEEP_ALIVE.as_secs());
+
 /// A cluster event suitable for display and streaming.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClusterEvent {
