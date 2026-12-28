@@ -280,9 +280,14 @@ impl LossOutcome {
                 after_secs,
                 max_loss_secs,
             } => {
+                let lost = match &self.loss {
+                    Loss::Node { node } => node.as_str(),
+                    Loss::Domain { .. } => "its home",
+                };
                 let mut sentence = format!(
-                    "and {onto}, its standby, starts it about {} later, once the leader fails \
-                     it over, losing up to the last {} of writes",
+                    "and {onto}, its standby, starts it at least about {} later, once gossip \
+                     calls {lost} dead and the leader fails it over, losing up to the last {} \
+                     of writes",
                     short_duration(*after_secs),
                     short_duration(*max_loss_secs)
                 );
@@ -408,11 +413,10 @@ pub enum Replacement {
         node: String,
         /// Why its standby doesn't take over, every reason, when it has a
         /// `[standby]` (#3305). Empty for an app without one.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         no_failover: Vec<String>,
         /// The failover an operator can still run, when the standby holds a
-        /// copy to start from and the council could commit it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// copy to start from and the council isn't known to have lost its
+        /// majority.
         by_hand: Option<HandFailover>,
     },
     /// The app has a standby, and the leader fails it over there by itself
@@ -421,8 +425,11 @@ pub enum Replacement {
     FailsOver {
         /// The standby it starts on.
         onto: String,
-        /// How long the leader waits before it fails over, in seconds; the
-        /// app's own start comes on top.
+        /// The least the leader waits before it fails over, in seconds:
+        /// gossip has to call the home dead first, and the leader fails
+        /// over at most [`failover::MAX_FAILOVERS_AT_ONCE`] apps at a time,
+        /// so several apps of one node come back one batch after another.
+        /// The app's own start comes on top.
         after_secs: u64,
         /// The app's `max_loss`, in seconds: the most recent writes it can
         /// lose.
@@ -468,6 +475,22 @@ pub struct HandFailover {
 /// majority too.
 const NO_MAJORITY: &str = "the council loses its majority, so nobody can commit the failover";
 
+/// The reason a standby isn't promised when the council's voters aren't
+/// known.
+const MAJORITY_UNKNOWN: &str =
+    "the council's voters aren't known, so whether a failover could be committed is unknown";
+
+/// A council refusal of the failover, as a clause after "its standby
+/// doesn't take over, as".
+fn refusal_clause(refusal: &failover::FailoverRefusal) -> String {
+    match refusal {
+        failover::FailoverRefusal::NotPlaced { replica, .. } => {
+            format!("the council doesn't place {replica} on a home a failover could start from")
+        }
+        other => other.to_string(),
+    }
+}
+
 /// Whether a loss takes an app's only copy of its data with it.
 ///
 /// Volume archives in the object store aren't read here yet.
@@ -488,8 +511,11 @@ pub enum DataOutcome {
         node: String,
         /// The node that holds the copy.
         standby: String,
-        /// How old the copy is now, in seconds: what starting from it would
-        /// lose, were the node to die now.
+        /// How old the copy is now, on the leader's clock, in seconds: what
+        /// starting from it would lose, were the node to die now. The
+        /// leader itself counts the age to when it last heard from the
+        /// home, and allows `max_loss` plus [`failover::FRESHNESS_SLACK`],
+        /// so a copy near that edge can be judged either way by the two.
         copy_age_secs: u64,
     },
 }
@@ -1045,12 +1071,25 @@ impl Exposure<'_> {
         };
         let change = match failover::manual(view.desired, self.app, None) {
             Ok(change) => change,
-            Err(refusal) => return waits(vec![refusal.to_string()], None),
+            Err(refusal) => return waits(vec![refusal_clause(&refusal)], None),
         };
+        // The standby copies one replica's volume: the failover starts from
+        // that replica's home, which must be the node this loss takes.
+        if change.from.0 != home {
+            return waits(
+                vec![format!(
+                    "its standby copies the replica on {}, not the one on {home}",
+                    change.from
+                )],
+                None,
+            );
+        }
         let fences = view
             .cache
             .get_node(&change.to)
             .map(|node| node.capabilities.writer_lease);
+        // As if the home died this moment: the copy's age is counted to
+        // now, where the leader counts it to the home's last renewal.
         let mut no_failover: Vec<String> =
             failover::withheld_all(view.desired, &change, view.now_unix_ms, fences)
                 .iter()
@@ -1059,10 +1098,12 @@ impl Exposure<'_> {
         if lost.contains(&change.to) || !view.members.alive.contains(&change.to) {
             no_failover.push(format!("{}, its standby, isn't alive in gossip", change.to));
         }
-        let committable = council_keeps_quorum != Some(false);
-        if !committable {
-            no_failover.push(NO_MAJORITY.to_string());
+        match council_keeps_quorum {
+            Some(true) => {}
+            Some(false) => no_failover.push(NO_MAJORITY.to_string()),
+            None => no_failover.push(MAJORITY_UNKNOWN.to_string()),
         }
+        let committable = council_keeps_quorum != Some(false);
         if no_failover.is_empty() {
             return Replacement::FailsOver {
                 onto: change.to.0,

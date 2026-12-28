@@ -703,8 +703,7 @@ pub struct Compatibility {
 /// release's state bump (81 -> 82), which #3206 made. `GET
 /// /v1/resilience` is new; an older leader answers it 404.
 /// The assessment knows standbys (#3305): `Replacement` gains `fails_over`,
-/// `waits_for_volume` gains `no_failover` and `by_hand` (both left out when
-/// empty), and `DataOutcome` gains `standby_copy`, in `GET /v1/resilience`
+/// `waits_for_volume` gains `no_failover` and `by_hand` (both required), and `DataOutcome` gains `standby_copy`, in `GET /v1/resilience`
 /// (a follower forwards the leader's answer) and `relish inspect -o json`.
 /// An older reader can't decode the new variants; the bump above covers it.
 ///

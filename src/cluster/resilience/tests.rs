@@ -926,8 +926,10 @@ fn fencing(name: &str) -> SchedulerNodeState {
     state
 }
 
+/// Three nodes that can each hold a standby, all three council voters, so
+/// losing any one leaves a majority to commit a failover.
 fn standby_nodes() -> Cluster {
-    Cluster::new(vec![fencing("n1"), fencing("n2"), fencing("n3")])
+    Cluster::new(vec![fencing("n1"), fencing("n2"), fencing("n3")]).voters(&["n1", "n2", "n3"])
 }
 
 impl Cluster {
@@ -1029,8 +1031,8 @@ fn a_settled_standby_brings_the_app_back_when_its_home_dies() {
     assert_eq!(
         outcome.describe(),
         "if n1 dies: it stops serving: every replica is there, and n2, its standby, starts \
-         it about 2m later, once the leader fails it over, losing up to the last 5m of writes \
-         (the copy there is 1m 40s old now)"
+         it at least about 2m later, once gossip calls n1 dead and the leader fails it over, \
+         losing up to the last 5m of writes (the copy there is 1m 40s old now)"
     );
     let Verdict::NotMet { reasons } = &db.goals[0].verdict else {
         panic!("{db:?}");
@@ -1217,7 +1219,9 @@ fn a_standby_that_cant_fence_leaves_the_app_waiting() {
 /// #3305: the leader fails over only onto a standby gossip says is alive.
 #[test]
 fn a_standby_gossip_doesnt_list_alive_leaves_the_app_waiting() {
-    let mut cluster = standby_nodes();
+    // n3 alone votes, so losing n1 with n2 already silent keeps the
+    // majority, and the only reason left is n2's.
+    let mut cluster = standby_nodes().voters(&["n3"]);
     cluster.settled_db(STANDBY_DB, "n1", "n2");
     cluster.members.alive.remove(&NodeId::new("n2"));
     let reasons = waiting_reasons(on_node(app(&cluster.assess(), "db"), "n1"));
@@ -1237,6 +1241,101 @@ fn without_a_majority_the_standby_cant_take_over() {
     assert_eq!(
         reasons,
         vec!["the council loses its majority, so nobody can commit the failover".to_string()]
+    );
+}
+
+/// #3305 review: with the council's voters unknown, nobody can say a
+/// failover would be committed, so the assessment doesn't promise one.
+#[test]
+fn with_the_voters_unknown_the_standby_isnt_promised() {
+    let mut cluster = Cluster::new(vec![fencing("n1"), fencing("n2"), fencing("n3")]);
+    cluster.settled_db(STANDBY_DB, "n1", "n2");
+    let outcome = on_node(app(&cluster.assess(), "db"), "n1").clone();
+    assert_eq!(
+        waiting_reasons(&outcome),
+        vec![
+            "the council's voters aren't known, so whether a failover could be committed is \
+             unknown"
+                .to_string()
+        ]
+    );
+    // An operator could still try.
+    assert!(matches!(
+        outcome.replacement,
+        Replacement::WaitsForVolume {
+            by_hand: Some(_),
+            ..
+        }
+    ));
+}
+
+/// #3305 review: the standby copies one replica's volume. Losing the node
+/// of another replica (which only an app the council admitted before its
+/// `[standby]` could have) isn't judged by that copy.
+#[test]
+fn a_standby_doesnt_answer_for_another_replicas_node() {
+    let mut cluster = standby_nodes();
+    let db = cluster.settled_db(STANDBY_DB, "n1", "n2");
+    cluster
+        .desired
+        .scheduling
+        .get_mut(&db)
+        .unwrap()
+        .push(Placement {
+            node_id: NodeId::new("n3"),
+            resources: Resources::default(),
+            ordinal: 1,
+        });
+    let reasons = waiting_reasons(on_node(app(&cluster.assess(), "db"), "n3"));
+    assert_eq!(
+        reasons,
+        vec!["its standby copies the replica on n1, not the one on n3".to_string()]
+    );
+}
+
+/// #3305 review: each refusal the council could give reads as a clause
+/// after "its standby doesn't take over, as".
+#[test]
+fn every_failover_refusal_reads_as_a_clause() {
+    use crate::standby::failover::FailoverRefusal;
+    let refusals = [
+        FailoverRefusal::NoStandby("default/db".into()),
+        FailoverRefusal::NotPlaced {
+            replica: "default/db/0".into(),
+            named: "its home".into(),
+            epoch: 0,
+            actual: "nowhere".into(),
+            actual_epoch: 0,
+        },
+        FailoverRefusal::NoUsableCut {
+            app: "default/db".into(),
+            why: ": its standby is still seeding, and no node holds a whole copy yet".into(),
+        },
+        FailoverRefusal::OtherCut {
+            app: "default/db".into(),
+            held: "g1-2".into(),
+            generation: 1,
+            node: "n2".into(),
+            named: "cut g1-1 of generation 1 on n2".into(),
+        },
+        FailoverRefusal::Moving {
+            replica: "default/db/0".into(),
+            id: "7".into(),
+        },
+        FailoverRefusal::Retired("n2".into()),
+    ];
+    for refusal in &refusals {
+        let clause = refusal_clause(refusal);
+        assert!(!clause.contains("nowhere"), "{clause}");
+        assert!(!clause.contains(" at epoch "), "{clause}");
+        assert!(
+            !clause.starts_with(char::is_uppercase) && !clause.ends_with('.'),
+            "{clause}"
+        );
+    }
+    assert_eq!(
+        refusal_clause(&refusals[1]),
+        "the council doesn't place default/db/0 on a home a failover could start from"
     );
 }
 
@@ -1507,12 +1606,14 @@ fn add_standby(desired: &mut DesiredState, nodes: usize, index: usize, case: &St
 }
 
 /// The node the leader's own failover loop would start `db` on, its home
-/// dead for `failover_after` and silent past its lease: its candidates, its
-/// reasons to hold back and its decision, as `bun::failover` calls them.
+/// dead for `failover_after` and silent past its lease, with `quorum` the
+/// leader's proof of its majority: its candidates, its reasons to hold back
+/// and its decision, as `bun::failover` calls them.
 fn leader_fails_over(
     desired: &DesiredState,
     cache: &ClusterStateCache,
     db: &AppId,
+    quorum: bool,
 ) -> Option<NodeId> {
     use crate::moves::writer_lease::{FAILOVER_AFTER, FailoverTimings, LEASE, MARGIN};
     use crate::standby::failover::{Candidate, candidates, decide, withheld};
@@ -1532,7 +1633,7 @@ fn leader_fails_over(
         home_silence: LEASE + MARGIN,
         standby_alive: true,
     };
-    let decided = decide(vec![candidate], 0, true, &FailoverTimings::default());
+    let decided = decide(vec![candidate], 0, quorum, &FailoverTimings::default());
     (!decided.is_empty()).then_some(to)
 }
 
@@ -1583,7 +1684,9 @@ proptest! {
         let desired = placed(&generated);
         let (cache, alive) = cache_without(&generated, &BTreeSet::new());
         let members = PassMembers { alive, ..PassMembers::default() };
-        let voters = BTreeSet::new();
+        // Every node votes, so the council's majority is known, and losing
+        // a node of two takes it.
+        let voters: BTreeSet<String> = (0..generated.nodes.len()).map(node_name).collect();
         let assessment = assess(&ClusterView {
             cache: &cache,
             desired: &desired,
@@ -1604,7 +1707,9 @@ proptest! {
                 prop_assert_eq!(assessed.losses.len(), 1);
                 let outcome = &assessed.losses[0];
                 prop_assert_eq!(outcome.serving, Serving::Stops);
-                match (&outcome.replacement, leader_fails_over(&desired, &cache, &assessed.app)) {
+                let quorum = outcome.council_keeps_quorum == Some(true);
+                let leader = leader_fails_over(&desired, &cache, &assessed.app, quorum);
+                match (&outcome.replacement, leader) {
                     (Replacement::FailsOver { onto, .. }, Some(to)) => {
                         prop_assert_eq!(onto, &to.0);
                     }
@@ -1638,6 +1743,11 @@ proptest! {
                     Replacement::Short { .. } => prop_assert!(
                         after < before.len(),
                         "{:?} said short, the pass placed {} of {}", outcome, after, before.len()
+                    ),
+                    Replacement::NoQuorum => prop_assert_eq!(
+                        outcome.council_keeps_quorum,
+                        Some(false),
+                        "{:?} said no quorum", outcome
                     ),
                     other => prop_assert!(false, "unexpected {:?}", other),
                 }

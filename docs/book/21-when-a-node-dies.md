@@ -1635,18 +1635,32 @@ withheld_all(state, change, home_heard_unix_ms, target_fences)
 `next()` hands back the first as an `Option`, `None` when the vector is
 empty: exactly the old signature, from the same checks, in the same order.
 The assessment passes "now" as the moment the home was last heard from, as
-if it died this second, so the copy's age is today's age.
+if it died this second, so the copy's age is today's age. The leader, when
+it really happens, counts to the home's last renewal instead and allows
+`max_loss` plus a minute, so a copy right at that edge can be judged one way
+by the forecast and the other by the leader. That's why the gate's lane
+shouldn't read the edge strictly.
+
+The first review of this PR tightened three more things. "About two
+minutes" became "at least about two minutes": gossip has to call the home
+dead before the clock starts, and the leader fails over two apps at a time,
+so a node holding five databases brings them back in three rounds. A
+council whose voters aren't known can't be promised a commit, so that's
+named as a reason too, never quietly assumed. And a council refusal is
+shown as a clause after "its standby doesn't take over, as", so
+`NotPlaced`, whose message names epochs and could say "on nowhere", gets
+its own wording there.
 
 What comes back is a new `Replacement::FailsOver` with the standby, the
 leader's wait (`FAILOVER_AFTER`, two minutes) and the app's `max_loss`, and
 the sentence `relish inspect` prints:
 
 ```text
-if node-3 dies: it stops serving: every replica is there, and node-2, its standby, starts it about 2m later, once the leader fails it over, losing up to the last 5m of writes (the copy there is 1m 40s old now)
+if node-3 dies: it stops serving: every replica is there, and node-2, its standby, starts it at least about 2m later, once gossip calls node-3 dead and the leader fails it over, losing up to the last 5m of writes (the copy there is 1m 40s old now)
 ```
 
-It still says "stops serving", because it does, for two minutes and a
-start. So `survive_node_loss` isn't met by a standby, and we kept it that
+It still says "stops serving", because it does, for two minutes or more
+and a start. So `survive_node_loss` isn't met by a standby, and we kept it that
 way on purpose: the goal means keeps serving, and a failover is a short
 outage, not none. `relish wtf`'s OK row names such an app apart ("would
 stop until its standby takes over"), so it doesn't sit in the same list as

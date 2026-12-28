@@ -575,11 +575,17 @@ council keeps its majority to commit the failover. Then the line says when
 it comes back, and what it loses:
 
 ```text
-  Node loss: if node-1 dies: it stops serving: every replica is there, and node-2, its standby, starts it about 2m later, once the leader fails it over, losing up to the last 5m of writes (the copy there is 1m 40s old now)
+  Node loss: if node-1 dies: it stops serving: every replica is there, and node-2, its standby, starts it at least about 2m later, once gossip calls node-1 dead and the leader fails it over, losing up to the last 5m of writes (the copy there is 1m 40s old now)
 ```
 
-The two minutes are the leader's wait before it calls the node dead; the
-app's own start comes on top. Otherwise the replica waits for its node, and
+The two minutes are the least the leader waits: gossip must call the node
+dead first, and the leader fails over at most two apps at a time, so
+several apps of one node come back one pair after another. The app's own
+start comes on top. The copy's age is counted to now, as if the node died
+this moment, while the leader counts it to when it last heard from the
+node and allows `max_loss` plus a minute, so a copy right at that edge may
+go either way. If the council's voters aren't known, the line doesn't
+promise a failover and says so. Otherwise the replica waits for its node, and
 the line names every reason the standby doesn't take over, then the
 `relish volumes failover` that would start it by hand when there's a copy
 to start from:
