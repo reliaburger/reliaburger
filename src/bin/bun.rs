@@ -114,6 +114,11 @@ enum Command {
         /// (#3294). The owner takes no extension from an older council.
         #[arg(long, default_value_t = 0)]
         writer_lease_recovery_epoch: u64,
+        /// The cgroup to empty if this owner dies while the leased
+        /// workload runs (#3269): a runc container's. Defaults to the
+        /// workload's own cgroup.
+        #[arg(long, requires = "writer_lease_ns")]
+        writer_lease_cgroup: Option<PathBuf>,
     },
     /// Internal workload activation gate; never executes before durable ownership.
     #[command(name = "__process-exec-gate", hide = true)]
@@ -969,15 +974,19 @@ fn main() -> anyhow::Result<()> {
             writer_lease_ns,
             writer_lease_epoch,
             writer_lease_recovery_epoch,
+            writer_lease_cgroup,
         }) => {
             let writer_lease =
                 writer_lease_epoch
                     .zip(*writer_lease_ns)
                     .map(
-                        |(epoch, expires_ns)| reliaburger::moves::writer_lease::WriterLease {
-                            epoch,
-                            expires_ns,
-                            recovery_epoch: *writer_lease_recovery_epoch,
+                        |(epoch, expires_ns)| reliaburger::moves::writer_lease::LeasedStart {
+                            lease: reliaburger::moves::writer_lease::WriterLease {
+                                epoch,
+                                expires_ns,
+                                recovery_epoch: *writer_lease_recovery_epoch,
+                            },
+                            cgroup: writer_lease_cgroup.clone(),
                         },
                     );
             if *detach {

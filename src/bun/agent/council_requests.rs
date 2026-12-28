@@ -364,11 +364,15 @@ mod tests {
     #[tokio::test]
     async fn a_leader_that_cannot_confirm_it_leads_leaves_the_join_token_for_a_retry() {
         let (nodes, network, token) = council_with_a_join_token().await;
+        // Node 1 must still lead after the heal, so no voter may campaign.
+        // Not `hold_elections_until`: a follower's hold ends as soon as
+        // another voter leads, which node 1 already does (#3295).
         for node in &nodes {
-            node.hold_elections_until(Instant::now() + Duration::from_secs(60));
+            node.raft().runtime_config().elect(false);
         }
         network.partition(1, 2).await;
         network.partition(1, 3).await;
+        let partitioned_at = Instant::now();
 
         // A hang guard: the join fails once its leadership confirmation
         // times out, however slowly a busy host gets there (#2955).
@@ -377,6 +381,17 @@ mod tests {
             matches!(refused, Ok(Err(_))),
             "the join should fail once the leader can't confirm it leads"
         );
+
+        // Keep the partition until a follower that could campaign would
+        // have: openraft's leader lease plus its longest election timeout
+        // after the last heartbeat. The confirmation above gives up after
+        // about 3 s, inside that window, so a follower allowed to campaign
+        // deposed node 1 only on a slow run (#3295). Waiting it out makes
+        // such a follower fail the test every run.
+        let config = crate::council::types::CouncilConfig::default();
+        let campaign_point =
+            Duration::from_millis(2 * config.election_timeout_max_ms) + Duration::from_millis(500);
+        tokio::time::sleep(campaign_point.saturating_sub(partitioned_at.elapsed())).await;
 
         network.heal().await;
         // The healed followers' first heartbeat answers can miss one
