@@ -1080,7 +1080,9 @@ the app:
   your app, its database or its queue either, whatever addresses its plain
   settings name;
 - no `pre_stop` hook, runtime knobs, metrics scraping, placement
-  preferences (it keeps required labels) or config files from host paths.
+  preferences (it keeps required labels) or config files from host paths;
+- no `[standby]` and no resilience goals: the copy is thrown away, so it
+  keeps no copy of its own on another node.
 
 `--allow-egress` runs the copy with the app's own allowlist instead, for an
 app that must reach something to start, or a cluster whose nodes can't
