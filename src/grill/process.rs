@@ -757,6 +757,16 @@ impl super::Grill for ProcessGrill {
             .unwrap_or_default()
     }
 
+    /// A leased host process dies with its owner only where it runs in a
+    /// cgroup of its own, which the owner's guardian empties (#3269): an
+    /// owned runtime on rootful cgroup v2 Linux. The parent-death signal
+    /// alone reaches only the owner's direct child, not a script's children
+    /// or a server's workers, and a set-uid binary's `exec` clears it
+    /// (#3284). macOS has neither.
+    fn enforces_writer_lease(&self) -> bool {
+        self.places_host_processes()
+    }
+
     /// The owned execution gate joins the spec's cgroup before it runs the
     /// command, on rootful cgroup v2 Linux.
     fn places_host_processes(&self) -> bool {
@@ -2009,6 +2019,20 @@ pub(crate) mod tests {
                 assert_eq!(grill.exit_code(&id).await.unwrap(), Some(exit));
             }
         }
+    }
+
+    /// #3284 review: the parent-death signal reaches only the owner's
+    /// direct child, so a script's children or a forking server's workers
+    /// would outlive an owner the OOM killer took. A host process enforces
+    /// a writer lease only where it runs in a cgroup of its own, which the
+    /// owner's guardian empties (#3269): an owned runtime on rootful cgroup
+    /// v2 Linux. A runtime with no owners, as here, can't, on any OS.
+    #[test]
+    fn host_processes_enforce_a_writer_lease_only_in_a_cgroup_of_their_own() {
+        let grill = ProcessGrill::new();
+        assert!(!grill.places_host_processes());
+        assert!(!grill.enforces_writer_lease());
+        assert!(!crate::grill::AnyGrill::Process(grill).enforces_writer_lease());
     }
 
     #[tokio::test]
