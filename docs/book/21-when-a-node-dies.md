@@ -602,15 +602,13 @@ the node has heard:
 pub struct WriterRenewRequest {
     pub node_id: String,
     pub replicas: Vec<ReplicaGrant>,
-    #[serde(default)]
     pub recovery_epoch: u64,
 }
 ```
 
-`#[serde(default)]` lets a request without the field parse as epoch 0, the
-epoch a council no recovery started is at. We don't need it for
-compatibility (there's none before 1.0); it just makes 0 mean what it
-already means.
+Epoch 0 is a council no recovery started. The field is required: a node
+from before this change can't join anyway, since 0.4.2's protocol bump
+keeps it out, and a default would only hide a renewal that forgot it.
 
 Three rules use the number, one per party:
 
@@ -620,9 +618,9 @@ Three rules use the number, one per party:
   extending it, so the lease runs out on its own.
 - **The workload owner** remembers the newest epoch it has taken an
   extension from, starting with the lease it was launched under, and
-  refuses one from an older council. Bun forgets everything when it
-  restarts; the owner doesn't, because it outlives Bun. That's condition 1
-  of the spike again: the part that must hold is the part that survives.
+  refuses one from an older council. The owner outlives Bun, so a running
+  app keeps the rule through a Bun restart. That's condition 1 of the
+  spike again: the part that must hold is the part that survives.
 - **The old leader** refuses every replica in a renewal that names a newer
   epoch than its own, with `OlderCouncil`, and records nothing. The node
   would ignore its grant anyway. The refusal is there so the old council's
@@ -663,6 +661,56 @@ an old grant once it has seen the new council, the owner never extends by
 one once it has taken a newer grant, and the old council never grants a
 node that names the new one. Switch off the owner's check and the test
 finds the Bun restart that breaks it.
+
+### Surviving a Bun restart
+
+The book lives in Bun's memory, and the first version stopped there. The
+owner covers a running app, but what about one that isn't running yet? A
+Bun that restarts on a node reaching both councils starts with an empty
+book, asks whoever leads, and if the old council answers first, it grants
+a lease the restarted Bun happily starts an app under (#3313).
+
+So the newest epoch goes on disk, in `writer-lease/recovery-epoch.json`
+under the data directory, as `RecoveryEpochRecord`. Two details make it
+right.
+
+**It's per boot.** A lease never survives a reboot, so the epoch shouldn't
+either: after a reboot, the node is as new as its leases. The record names
+the kernel's boot identity (`current_boot_id`, the same one a process
+owner's record carries: `/proc/sys/kernel/random/boot_id` on Linux,
+`kern.bootsessionuuid` on macOS), and one from another boot loads as 0.
+
+**It's written before it's acted on.** `renew_once` stores a newer epoch
+before it applies the answer that brought it:
+
+```rust
+if let Some(record) = record
+    && answer.recovery_epoch > book.recovery_epoch()
+{
+    let (record, epoch) = (record.clone(), answer.recovery_epoch);
+    let stored = tokio::task::spawn_blocking(move || record.store(epoch)).await;
+    if let Err(error) = stored.map_err(io::Error::other).and_then(|stored| stored) {
+        // log it
+        return Vec::new();
+    }
+}
+book.apply(&answer, sent_ns)
+```
+
+`if let ... && ...` is a let chain, stable since Rust 1.88 in the 2024
+edition: the pattern and the condition in one `if`. The store syncs the file and its directory, so
+it's blocking I/O, and goes to `spawn_blocking`, which runs it on tokio's
+thread pool for blocking work. `.await` on that gives a `Result` of the
+task, wrapping the store's own `Result`; `map_err` and `and_then` flatten
+the two. If the store fails, the answer is dropped, as if it never came.
+Apply first and a crash between the two would bring Bun back with the old
+epoch and a lease from the new council already in the owner's hands; the
+owner would hold, but the book wouldn't.
+
+Loading is the other end. `run_writer_lease_renewals` loads the record
+before its first renewal, and if the file is there but can't be read, it
+asks for no lease at all until it can. A corrupt file might hide a newer
+epoch, and guessing 0 is the one guess that could make two writers.
 
 What the epoch can't do is reach a node that never hears from the recovered
 council. The node the old council promoted, cut off on the old side, keeps

@@ -1624,7 +1624,9 @@ fn principal_body(path: &str) -> Option<&'static str> {
             r#"{"node":"node-1","app":{"name":"db","namespace":"default"},"generation":1,"cut":{"name":"g1-1","sequence":1,"taken_at_unix_ms":1,"recorded_at_unix_ms":0,"epoch":0,"bytes":0}}"#
         }
         "/v1/standby/cut" => r#"{"app":{"name":"db","namespace":"default"},"generation":1}"#,
-        "/v1/moves/writer-leases/renew" => r#"{"node_id":"node-1","replicas":[]}"#,
+        "/v1/moves/writer-leases/renew" => {
+            r#"{"node_id":"node-1","replicas":[],"recovery_epoch":0}"#
+        }
         "/v1/rollouts/failed" => {
             r#"{"app_name":"web","namespace":"default","node":"node-1","fingerprint":"0","reason":"test"}"#
         }

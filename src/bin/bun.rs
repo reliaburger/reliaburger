@@ -2542,18 +2542,34 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 api_port as i32 - config.cluster.raft_port as i32,
             ));
             // Writer leases (#2114): renew the leases on this node's
-            // standby-protected replicas, on a task of their own.
-            tokio::spawn(reliaburger::bun::writer_leases::run_writer_lease_renewals(
-                reliaburger::bun::addresses::HttpLeaderLink::new(
-                    cluster_http.clone().with_bearer(service_token.clone()),
-                    metrics_rx.clone(),
-                    directory_rx.clone(),
-                    api_port as i32 - config.cluster.raft_port as i32,
-                ),
-                node_name.clone(),
-                cmd_tx.clone(),
-                shutdown.clone(),
-            ));
+            // standby-protected replicas, on a task of their own. With no
+            // boot identity there's no per-boot record of the newest
+            // council (#3313), so no lease is asked for, and no protected
+            // app starts here.
+            match reliaburger::bun::writer_leases::RecoveryEpochRecord::for_this_boot(
+                &config.storage.data,
+            ) {
+                Ok(record) => {
+                    tokio::spawn(reliaburger::bun::writer_leases::run_writer_lease_renewals(
+                        reliaburger::bun::addresses::HttpLeaderLink::new(
+                            cluster_http.clone().with_bearer(service_token.clone()),
+                            metrics_rx.clone(),
+                            directory_rx.clone(),
+                            api_port as i32 - config.cluster.raft_port as i32,
+                        ),
+                        record,
+                        node_name.clone(),
+                        cmd_tx.clone(),
+                        shutdown.clone(),
+                    ));
+                }
+                Err(error) => {
+                    reliaburger::diag!(
+                        "writer lease: can't read this boot's identity ({error}); asking for \
+                         no writer lease, so no app with a standby starts on this node"
+                    );
+                }
+            }
             // The reconciler checks it before a source stops anything (#657).
             reliaburger::moves::serving::set_transfer_policy(
                 &node_name,

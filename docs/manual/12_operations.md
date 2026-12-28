@@ -1617,9 +1617,14 @@ The whole council is gone, and one worker survives with backups turned on
    ([#3294](https://github.com/reliaburger/reliaburger/issues/3294)). A node
    that has had an answer from the recovered council ignores every answer
    from the old one, grant or refusal, and the old leader refuses it too,
-   saying `this council was replaced by a recovery`. The workload owner remembers the newest council it has had a
-   lease from, so it refuses the old council's extension even after Bun
-   restarts. The old council's lease isn't cut short: nobody extends it,
+   saying `this council was replaced by a recovery`. Bun writes the newest
+   epoch it has heard to `writer-lease/recovery-epoch.json` in its data
+   directory before it acts on it, so a restarted Bun keeps refusing the
+   old council
+   ([#3313](https://github.com/reliaburger/reliaburger/issues/3313)); the
+   file names the kernel boot it was written in, and a reboot starts clean,
+   as the leases do. The workload owner remembers the newest council it
+   has had a lease from too. The old council's lease isn't cut short: nobody extends it,
    so the app stops within a minute, and starts again under the recovered
    council's lease once the hold is over.
 
@@ -1627,11 +1632,15 @@ The whole council is gone, and one worker survives with backups turned on
    council: one cut off with the old majority, such as the node it
    promoted, goes on running under the old council's leases for as long as
    the partition lasts, while the recovered council grants the old home.
-   That's two writers. A Bun that restarts on a node that reaches both
-   forgets which council is newer until the recovered one answers, so it
-   can start an app that isn't running under the old council's lease. So
-   stop the old voters, or cut them off from every worker, before you
-   recover with `--force`.
+   That's two writers. A node that reboots forgets too: its record is from
+   the old boot, so until the recovered council answers it, it can take a
+   lease from the old one. So stop the old voters, or cut them off from
+   every worker, before you recover with `--force`.
+
+   If Bun can't read `writer-lease/recovery-epoch.json` (its journal says
+   `can't read ...`), it asks for no writer lease until it can, so no app
+   with a standby starts on that node. Remove the file only if you know no
+   council was recovered on this boot.
 
 4. Before an old voter comes back, stop it and wipe its replaced council
    state, so it rejoins as a fresh member (next section). It never heard of
