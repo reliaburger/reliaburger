@@ -1092,6 +1092,14 @@ What you'll notice:
 - An app with a standby needs a runtime whose workload owner can enforce the
   lease: `runc`, or `process` with its durable owner. Apple Container has
   none, and refuses such an app.
+- If the owner process itself dies (the OOM killer, say), its app goes with
+  it: a small guardian process, one per protected app, kills the app's
+  cgroup. The guardian lives in the root cgroup, so stopping Bun's unit hard
+  doesn't take it too, and if the guardian dies, its owner starts another.
+  It needs cgroup v2 on Linux 5.14 or later and rootful runc: Bun refuses to
+  start an app with a standby, saying why, on a node without `cgroup.kill`
+  or on a rootless node, whose containers get no cgroup of their own
+  ([#3284](https://github.com/reliaburger/reliaburger/issues/3284)).
 - Declaring a standby on a running app restarts each of its replicas once,
   so that the replica runs under a lease from its start.
 - The lease fences the app's own container only, so `relish apply` refuses

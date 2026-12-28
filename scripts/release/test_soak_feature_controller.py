@@ -125,10 +125,16 @@ class Controller(unittest.TestCase):
         endpoint = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.log = soak_controller.Log(self.directory / "log.jsonl")
         self.controller = soak_controller.Controller(self.directory, endpoint, self.log)
+        self.runner = None
 
     def tearDown(self):
-        self.controller.stop.set()
-        self.controller.wake.set()
+        # Every thread that writes log.jsonl ends before the directory goes:
+        # a stream thread still writing its last line failed the cleanup
+        # (flakes.md, #3279's CI).
+        self.controller.shutdown()
+        if self.runner is not None:
+            self.runner.join(10)
+            self.assertFalse(self.runner.is_alive(), "the controller outlived its shutdown")
         self.server.shutdown()
         self.server.server_close()
         self.temporary.cleanup()
@@ -138,8 +144,9 @@ class Controller(unittest.TestCase):
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def start(self):
-        threading.Thread(target=self.controller.run, kwargs=dict(check_every=0.1, alive_every=0.2),
-                         daemon=True).start()
+        self.runner = threading.Thread(target=self.controller.run, kwargs=dict(check_every=0.1, alive_every=0.2),
+                                       daemon=True)
+        self.runner.start()
 
     def test_it_waits_for_its_token_and_then_applies_the_count_with_its_owner(self):
         (self.directory / "replicas").write_text("2\n")
@@ -192,6 +199,24 @@ class Controller(unittest.TestCase):
         self.assertTrue(wait_for(lambda: self.server.streams >= 2, seconds=4))
         closed = [r for r in self.records() if r["kind"] == "stream-closed"]
         self.assertTrue(closed and "timed out" in closed[0]["reason"], closed)
+
+    def test_shutdown_ends_a_stream_blocked_on_a_silent_node_and_writes_last(self):
+        # The stream thread sat in a read for up to STREAM_IDLE after the
+        # controller stopped, then logged stream-closed into a directory the
+        # test had already removed.
+        (self.directory / "token").write_text("t\n")
+        self.server.silent = 30
+        self.start()
+        self.assertTrue(wait_for(lambda: any(r["kind"] == "stream-open" for r in self.records())))
+        started = time.monotonic()
+        self.controller.shutdown()
+        self.runner.join(5)
+        self.assertFalse(self.runner.is_alive())
+        self.assertLess(time.monotonic() - started, 3)
+        size = (self.directory / "log.jsonl").stat().st_size
+        time.sleep(0.5)
+        self.assertEqual((self.directory / "log.jsonl").stat().st_size, size, "a line after stopped")
+        self.assertEqual(self.records()[-1]["kind"], "stopped")
 
     def test_a_refused_apply_is_logged_as_an_error(self):
         (self.directory / "token").write_text("t\n")

@@ -2687,7 +2687,10 @@ async fn a_command_marked_for_a_writer_lease_never_starts_without_one() {
         .await
         .unwrap();
     let lease = at_epoch_0(reliaburger::onion::lease::boot_clock_ns() + 60_000_000_000);
-    commands.start_leased(&leased, Some(lease)).await.unwrap();
+    commands
+        .start_leased(&leased, Some(lease.into()))
+        .await
+        .unwrap();
     commands.revoke_writer_lease(&leased).await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while !matches!(
