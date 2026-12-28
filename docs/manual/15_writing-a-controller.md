@@ -331,6 +331,17 @@ token's scope before the newest `limit` are taken, so a busy namespace
 elsewhere can't push them out. Each node keeps its newest 1,024 events, and
 older ones are gone for every caller.
 
+The node you ask serves the stream, so a leader change doesn't end it: the
+stream drops only when that node's Bun stops or restarts, and then nothing
+answers on its port until Bun is back. Open it again after a second or two,
+backing off to a few seconds, and keep trying.
+
+When there's no event to send, the stream carries a keep-alive comment (a
+line starting with `:`) every 15 seconds. If nothing at all, keep-alives
+included, arrives for 45 seconds, the connection is dead, not quiet: a node
+that loses power can't close it, and your reads would wait forever. Close it
+and open a new one. A read timeout on the socket is the simplest way.
+
 Treat events as a hint to look again, not as the truth. A stream can drop
 while a node restarts, and an event can arrive twice. Re-read desired apps and
 instances on a timer too, and decide from those.

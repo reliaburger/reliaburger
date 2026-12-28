@@ -67,13 +67,7 @@ pub fn first_launch(launches: &[(&Path, &[&str])]) {
         if LAUNCHED.lock().unwrap().contains(*program) {
             continue;
         }
-        match Command::new(program)
-            .args(*args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+        match spawn_once_not_busy(program, args, started) {
             Ok(child) => running.push((*program, child)),
             Err(error) => failures.push(format!("{} did not start: {error}", program.display())),
         }
@@ -127,6 +121,39 @@ pub fn first_launch(launches: &[(&Path, &[&str])]) {
     );
 }
 
+/// Start `program`, waiting out "Text file busy" (#3253).
+///
+/// Linux refuses to `exec` a file that any process holds open for writing
+/// (`ETXTBSY`). A fixture script is written by one test process and started
+/// by many, and a writer's descriptor lives on for a moment in every child
+/// its process forks, until that child's own `exec` closes it. So a whole,
+/// published script can still be busy for an instant. The writer always
+/// lets go, so the launch tries again until it does, within
+/// [`FIRST_LAUNCH_BOUND`]; any other error is returned at once.
+fn spawn_once_not_busy(
+    program: &Path,
+    args: &[&str],
+    started: Instant,
+) -> std::io::Result<std::process::Child> {
+    loop {
+        match Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && started.elapsed() <= FIRST_LAUNCH_BOUND =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Put the shell script `body` at `path` as a hard link to the one shared,
 /// already-launched copy of that script, replacing whatever was at `path`.
 ///
@@ -169,10 +196,15 @@ fn shared_script(body: &str) -> PathBuf {
     if !path.exists() {
         // Write under a private name, then link it into place: the link
         // either creates the file whole or finds another process's copy.
-        let staged = tempfile::NamedTempFile::new_in(&directory).unwrap();
-        std::fs::write(staged.path(), &script).unwrap();
-        std::fs::set_permissions(staged.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
-        match std::fs::hard_link(staged.path(), &path) {
+        // The staging file's own handle is closed before the link, so no
+        // process can find the published name while this one still holds
+        // it open for writing (#3253).
+        let staged = tempfile::NamedTempFile::new_in(&directory)
+            .unwrap()
+            .into_temp_path();
+        std::fs::write(&staged, &script).unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o500)).unwrap();
+        match std::fs::hard_link(&staged, &path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => panic!("cannot publish {}: {error}", path.display()),

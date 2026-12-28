@@ -529,6 +529,113 @@ and says so. A node whose drain couldn't be read makes the row UNKNOWN too,
 naming the node, and that node gets no OK row. A node that has stopped reporting to the leader is asked for its
 drain, but its other cordons aren't shown until it reports again.
 
+### If a node dies
+
+Three replicas look safe. They aren't if all three sit on one node, or if
+the two nodes left after one dies have no room for the third. `relish
+inspect` and `wtf` answer the question directly: what happens to this app
+if one node dies?
+
+The leader works it out. Its scheduler runs its own placement pass with the
+node taken out, once for each node, so the answer is the one it would give
+if that node really went: the same labels, the same room on each node, the
+same namespace quotas, and the same rule that a volume app waits for the
+node holding its data. Asking moves nothing and reserves nothing.
+
+`relish inspect` prints a line for each node the app runs on:
+
+```text
+$ relish inspect web
+App: web (namespace default)
+  Replicas:  2 desired, 2 running
+  Placed:    node-1 1, node-2 1
+  Node loss: if node-1 dies: it keeps serving on 1 replica, and node-3 takes the replacement
+             if node-2 dies: it keeps serving on 1 replica, but no node can take 1 replacement: no node has room
+```
+
+Four things are told apart, because they fail apart. An app can keep
+serving and still not get its replica back: here, node-2's replica has
+nowhere to go. A volume app's replica waits for its node, `the only copy of
+its volume is there`, whatever room the others have. And when the node is
+the council's only voter (or one of two), the line ends `nothing can be
+rescheduled until the council has a majority again`, since the leader can't
+commit a placement without one. The replicas left keep running, but a minute
+after the leader goes each node routes only to the replicas on itself: no
+leader renews the lease on its view of the others. So "keeps serving" then
+means through the nodes that run a replica. `inspect` adds a `Council:` line
+when the app runs on such a node. A council of three voters keeps its
+majority without any one of them.
+
+Say what you expect, and `wtf` checks it for you. Two goals go under
+`[placement]`, one line each:
+
+```toml
+[app.web]
+image = "nginx:1.27"
+replicas = 3
+
+[app.web.placement]
+survive_node_loss = true   # keep serving, and get every replica back, whichever node dies
+spread_across = "zone"     # the same, for losing every node with one value of the zone label
+```
+
+`survive_node_loss` holds when, for every node the app runs on, it keeps
+serving and the survivors take every replacement. `spread_across` holds
+when its replicas span at least two values of the label and it comes through
+losing all the nodes with any one of them. Replicas that share a zone fail
+it however many nodes they're on. A node without the label doesn't count as
+a zone of its own: the goal is unknown until you label it.
+
+A goal is something `wtf` checks, not something the scheduler places by.
+Declaring one restarts nothing, and the scheduler won't move replicas to
+meet it; `required` and `preferred` labels do that. A goal the cluster
+can't meet is a warning, one line per loss it doesn't come through. Its next
+step names what closes the gap for those losses, and the council only when
+its majority is one of them:
+
+```text
+WARNING [resilience-goal-unmet] app default/web doesn't meet its goal spread_across = "zone" (app.web/default)
+  every replica is in zone=a
+  next: `relish inspect web` shows what losing each node does; more replicas, nodes with room, nodes with the label close the gap
+```
+
+A goal that holds says what it takes on trust on its `Goal:` line in
+`inspect`: `met, if the nodes left can still get nginx:1.27`. A replacement
+has to get the image from somewhere, and where its copies are isn't checked
+here (`registry-redundancy` reports images with too few copies). If the
+replacement can't be decided at all, as when the leader's pass is full and
+leaves the app to the next one, the goal is unknown, unless another loss
+already fails it.
+
+Apps without a goal raise nothing, because one replica may be exactly what
+you meant. They count towards the `resilience` OK row, `apps that keep
+serving whichever node dies: 4 of 6`, which names up to ten of the ones a
+single node would stop.
+
+The answer is honest about what it can't see. If any member isn't alive or
+hasn't sent the leader a fresh report, or the council still places a replica
+on a node gossip has already forgotten, the whole assessment is UNKNOWN and
+says which node: there's no way to say what losing a node does while
+another is already in doubt. It counts placed replicas, not healthy ones
+(the other checks report replicas that are placed but failing). It doesn't
+look at image copies (`registry-redundancy` does), and it doesn't yet know
+about standby copies of volumes, so today a volume app on a dead node always
+waits for it. The check needs an unscoped token, like `relish nodes`.
+
+The leader runs one assessment at a time. A question asked while one runs
+gets that one's answer, and one nobody waits for any more stops early, so
+an agent polling `relish wtf` costs one at a time. On 50 nodes running 500
+apps of three replicas it took 0.4 s on a debug build on our Mac Studio.
+
+`relish inspect -o json` carries the whole answer: `resilience` holds one
+entry per namespace with the app's name (its `losses`, each with `serving`,
+`replacement`, `data` and `council_keeps_quorum`, and its `goals`, each
+with its `verdict` and `caveat`), `resilience_error` says why the leader
+couldn't assess when it couldn't (and `resilience` is then `null`), and
+`council` has the voters, the ones answering and the majority. A standalone
+agent leaves all three out. `GET /v1/resilience` answers the same for
+every app.
+
 ### A runc that loses exec exits
 
 runc 1.3.0 to 1.3.5 and 1.4.0 to 1.4.1 can lose the exit of a `runc exec`
@@ -635,11 +742,12 @@ means, the numbers that decide it and the line of code that does (see
 | `volume-home-away` | critical | An app waits for the node holding its volume |
 | `replicas-unknown` | warning | An app's replicas are on a suspect or dead node: they may still run |
 | `unschedulable` | warning | Some of an app's replicas have no node |
-| `under-replicated` | warning | An app runs fewer replicas than it wants |
+| `under-replicated` | warning | An app runs fewer replicas than it wants; names the move when a cold move is carrying the missing replicas |
 | `rollout-failed` | warning | An app's spec failed to roll out on a node |
 | `rollout-waiting` | warning | A node out of the cluster holds a step of an app's rollout, so the rest of it waits |
 | `rollout-waiting-for-drain` | warning | A drain is moving an app's replicas off a node, so the rollout gives the node no step and completes once they've moved |
 | `jobs-waiting-on-nodes` | warning | A job run waits because every node that could run it is not ready, retired or cordoned (by an operator, a drain, a bun upgrade, an OS rollout or a node-drain fault); a cordoned node is named with every reason and who set it |
+| `resilience-goal-unmet` | warning | An app's `survive_node_loss` or `spread_across` goal doesn't hold: losing a node (or every node of one label value) stops it serving, leaves a replacement with no node, waits for the node holding its volume, or takes the council's majority |
 | `deploy-stuck` | warning | A deploy has been active for over 15 minutes |
 | `alerts-firing` | warning | An alert is firing |
 | `cpu-throttling` | warning | An app ran out of CPU quota in 25% of its periods over the last 5 minutes, held for 15, without a CPU autoscaler that has room |

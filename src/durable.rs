@@ -10,6 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 
@@ -75,31 +76,46 @@ fn open_record(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// How long an exclusive read keeps reopening a record its writer keeps
+/// replacing. A job executor's slot replaces its route record a few times
+/// for every task it runs, so a reader can meet many replacements in a row
+/// on a busy node (#3270). Each one was a complete record, so the reader
+/// waits for one that holds still, up to this long, not a fixed count.
+const REPLACEMENT_PATIENCE: Duration = Duration::from_secs(2);
+
+/// The longest pause between two reopens of a replaced record.
+const REPLACEMENT_PAUSE_CEILING: Duration = Duration::from_millis(32);
+
 /// Atomic replacement can unlink an already-open, complete record. Regular
 /// and owner-only readers validate that snapshot, which needs no live link.
-/// Exclusive readers require one link and therefore reopen a replacement;
-/// the bound prevents endless spinning on an actively replaced path.
+/// Exclusive readers require one link and therefore reopen a replacement,
+/// for up to `patience`. The pause between reopens doubles from nothing to
+/// [`REPLACEMENT_PAUSE_CEILING`], so a reader never spins hot, and its next
+/// open lands at a different point in the writer's cycle.
 fn open_validated(
     mut file: File,
     path: &Path,
     access: Access,
+    patience: Duration,
     mut before_validation: impl FnMut(&File),
 ) -> io::Result<File> {
-    let mut replacements = 0;
+    let started = Instant::now();
+    let mut pause = Duration::ZERO;
     loop {
         before_validation(&file);
         // One snapshot decides both replacement and privacy. Rechecking link
         // count in validate_file would race another rename after this check.
         let metadata = file.metadata()?;
         if access == Access::Exclusive && metadata.nlink() == 0 {
-            if replacements == 8 {
+            if started.elapsed() >= patience {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "record replaced too often while reading",
                 ));
             }
+            std::thread::sleep(pause);
+            pause = (pause * 2).clamp(Duration::from_millis(1), REPLACEMENT_PAUSE_CEILING);
             file = open_record(path)?;
-            replacements += 1;
         } else {
             validate_metadata(&metadata, access)?;
             return Ok(file);
@@ -114,7 +130,14 @@ fn open_validated(
 pub(crate) fn read_bounded(path: &Path, limit: u64, access: Access) -> io::Result<Vec<u8>> {
     let context =
         |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", path.display()));
-    let file = open_validated(open_record(path)?, path, access, |_| {}).map_err(context)?;
+    let file = open_validated(
+        open_record(path)?,
+        path,
+        access,
+        REPLACEMENT_PATIENCE,
+        |_| {},
+    )
+    .map_err(context)?;
     let too_large = || {
         io::Error::new(
             io::ErrorKind::FileTooLarge,
@@ -181,8 +204,14 @@ mod tests {
         // ...and the writer atomically replaces it before validation.
         std::fs::rename(write("second", "new"), &path).unwrap();
         assert!(super::validate_file(&opened, super::Access::Exclusive).is_err());
-        let current =
-            super::open_validated(opened, &path, super::Access::Exclusive, |_| {}).unwrap();
+        let current = super::open_validated(
+            opened,
+            &path,
+            super::Access::Exclusive,
+            super::REPLACEMENT_PATIENCE,
+            |_| {},
+        )
+        .unwrap();
         super::validate_file(&current, super::Access::Exclusive).unwrap();
         assert_eq!(std::io::read_to_string(current).unwrap(), "new");
     }
@@ -209,9 +238,14 @@ mod tests {
             std::fs::rename(write("old", "1", 0o600), &path).unwrap();
             let opened = super::open_record(&path).unwrap();
             std::fs::rename(replacement, &path).unwrap();
-            super::open_validated(opened, &path, super::Access::Exclusive, |_| {}).and_then(
-                |file| super::validate_file(&file, super::Access::Exclusive).map(|_| file),
+            super::open_validated(
+                opened,
+                &path,
+                super::Access::Exclusive,
+                super::REPLACEMENT_PATIENCE,
+                |_| {},
             )
+            .and_then(|file| super::validate_file(&file, super::Access::Exclusive).map(|_| file))
         };
         let symlink = dir.path().join("symlink");
         std::os::unix::fs::symlink(write("target", "1", 0o600), &symlink).unwrap();
@@ -227,8 +261,14 @@ mod tests {
         std::fs::rename(write("removed", "1", 0o600), &path).unwrap();
         let opened = super::open_record(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        let error =
-            super::open_validated(opened, &path, super::Access::Exclusive, |_| {}).unwrap_err();
+        let error = super::open_validated(
+            opened,
+            &path,
+            super::Access::Exclusive,
+            super::REPLACEMENT_PATIENCE,
+            |_| {},
+        )
+        .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
     }
 
@@ -249,12 +289,18 @@ mod tests {
         write(&replacement, b"2", 0o600);
         let opened = open_record(&path).unwrap();
         let mut inspected = 0;
-        let current = open_validated(opened, &path, Access::Exclusive, |_| {
-            if inspected == 0 {
-                std::fs::rename(&replacement, &path).unwrap();
-            }
-            inspected += 1;
-        })
+        let current = open_validated(
+            opened,
+            &path,
+            Access::Exclusive,
+            REPLACEMENT_PATIENCE,
+            |_| {
+                if inspected == 0 {
+                    std::fs::rename(&replacement, &path).unwrap();
+                }
+                inspected += 1;
+            },
+        )
         .unwrap();
         assert_eq!(std::io::read_to_string(current).unwrap(), "2");
     }
@@ -266,12 +312,18 @@ mod tests {
             let path = dir.path().join("owner.json");
             write(&path, b"1", 0o600);
             let mut inspections = 0;
-            let snapshot = open_validated(open_record(&path).unwrap(), &path, access, |_| {
-                let replacement = dir.path().join(format!("replacement-{inspections}"));
-                write(&replacement, b"2", 0o600);
-                std::fs::rename(replacement, &path).unwrap();
-                inspections += 1;
-            })
+            let snapshot = open_validated(
+                open_record(&path).unwrap(),
+                &path,
+                access,
+                REPLACEMENT_PATIENCE,
+                |_| {
+                    let replacement = dir.path().join(format!("replacement-{inspections}"));
+                    write(&replacement, b"2", 0o600);
+                    std::fs::rename(replacement, &path).unwrap();
+                    inspections += 1;
+                },
+            )
             .unwrap();
             assert_eq!(inspections, 1);
             assert_eq!(std::io::read_to_string(snapshot).unwrap(), "1");
@@ -291,6 +343,7 @@ mod tests {
             open_record(&path).unwrap(),
             &path,
             Access::OwnerOnly,
+            REPLACEMENT_PATIENCE,
             |_| {
                 if !replaced {
                     std::fs::rename(&replacement, &path).unwrap();
@@ -302,8 +355,13 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
+    /// A record replaced on every open is still given up on, once the
+    /// reader's patience runs out: a reader never spins forever. The
+    /// patience is zero, so the outcome doesn't depend on how fast this
+    /// host writes files: a 50 ms patience ran out during the first
+    /// replacement on CI's coverage build, before any reopen.
     #[test]
-    fn continuous_replacement_stops_after_eight_reopens() {
+    fn continuous_replacement_gives_up_when_its_patience_runs_out() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("route.json");
         write(&path, b"1", 0o600);
@@ -312,7 +370,10 @@ mod tests {
             open_record(&path).unwrap(),
             &path,
             Access::Exclusive,
+            Duration::ZERO,
             |_| {
+                // As slow as the coverage build's first write was.
+                std::thread::sleep(Duration::from_millis(60));
                 let replacement = dir.path().join(format!("replacement-{inspections}"));
                 write(&replacement, b"2", 0o600);
                 std::fs::rename(replacement, &path).unwrap();
@@ -320,8 +381,81 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert_eq!(inspections, 9);
+        assert_eq!(inspections, 1, "reopened after its patience ran out");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// A busy writer, such as a job executor's slot that starts a task
+    /// every few milliseconds, can replace a record many times while one
+    /// read is under way. Every replacement was a complete record, so the
+    /// reader keeps reading until one holds still (#3270).
+    #[test]
+    fn a_record_replaced_many_times_in_a_row_is_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("route.json");
+        write(&path, b"0", 0o600);
+        let mut inspections = 0;
+        let current = open_validated(
+            open_record(&path).unwrap(),
+            &path,
+            Access::Exclusive,
+            // Generous, so a slow host's file writes can't use it up: this
+            // test is about how many replacements a read survives.
+            Duration::from_secs(60),
+            |_| {
+                if inspections < 30 {
+                    let replacement = dir.path().join(format!("replacement-{inspections}"));
+                    write(&replacement, b"1", 0o600);
+                    std::fs::rename(replacement, &path).unwrap();
+                }
+                inspections += 1;
+            },
+        )
+        .unwrap();
+        assert_eq!(inspections, 31);
+        assert_eq!(std::io::read_to_string(current).unwrap(), "1");
+    }
+
+    /// The soak's race, with a real writer: one thread replaces a record as
+    /// fast as it can while another reads it over and over. Every read
+    /// returns one of the records written, never an error (#3270).
+    #[test]
+    fn reads_never_fail_while_a_writer_replaces_the_record_in_a_tight_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("route.json");
+        crate::sesame::identity::atomic_write_mode(&path, b"0", Some(0o600)).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let stop = stop.clone();
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let mut written = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    written += 1;
+                    let body = written.to_string();
+                    let temporary = path.with_extension(format!("tmp-{written}"));
+                    write(&temporary, body.as_bytes(), 0o600);
+                    std::fs::rename(&temporary, &path).unwrap();
+                }
+                written
+            })
+        };
+        let mut failures = Vec::new();
+        for _ in 0..2000 {
+            match read_json::<u64>(&path, 64, Access::Exclusive) {
+                Ok(_) => {}
+                Err(error) => failures.push(error.to_string()),
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let written = writer.join().unwrap();
+        assert!(written > 0, "the writer never ran");
+        assert!(
+            failures.is_empty(),
+            "{} reads failed: {:?}",
+            failures.len(),
+            &failures[..failures.len().min(3)]
+        );
     }
 
     #[test]
